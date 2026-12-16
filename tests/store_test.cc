@@ -1,0 +1,268 @@
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <gtest/gtest.h>
+
+#include <map>
+#include <random>
+#include <string>
+
+#include "rt/aligned.h"
+#include "rt/reactor.h"
+#include "store/store.h"
+
+using namespace nvosd;
+using store::Store;
+using store::StoreOptions;
+using store::Txn;
+
+namespace {
+
+hobject_t obj(const std::string& name, int64_t pool = 1) {
+  return hobject_t(object_t(name), "", CEPH_NOSNAP, std::hash<std::string>{}(name) & 0xffffffff, pool, "");
+}
+ceph::bufferlist bl(const std::string& s) {
+  ceph::bufferlist b;
+  b.append(s);
+  return b;
+}
+std::string str(const ceph::bufferlist& b) { return b.to_str(); }
+
+class StoreTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    char p[] = "/var/tmp/nvosd-store-XXXXXX";
+    int fd = mkstemp(p);
+    ASSERT_GE(fd, 0);
+    close(fd);
+    path = p;
+  }
+  void TearDown() override { unlink(path.c_str()); }
+
+  // Run a coroutine to completion on a fresh reactor.
+  template <typename F>
+  void run(F&& f) {
+    rt::Reactor r;
+    bool done = false;
+    rt::spawn([&]() -> rt::Task<void> {
+      co_await f();
+      done = true;
+    }());
+    r.run();
+    ASSERT_TRUE(done);
+  }
+  rt::Task<std::unique_ptr<Store>> open() {
+    std::string err;
+    auto s = co_await Store::open(path, opts, &err);
+    EXPECT_TRUE(s) << err;
+    co_return s;
+  }
+  rt::Task<std::string> read_all(Store& s, const hobject_t& o) {
+    ceph::bufferlist out;
+    int r = co_await s.read(o, 0, UINT64_MAX, &out);
+    co_return r < 0 ? "<" + std::to_string(r) + ">" : str(out);
+  }
+
+  std::string path;
+  StoreOptions opts{.durability = store::Durability::kLab,
+                    .log_size = 4 << 20,
+                    .ckpt_slot_size = 4 << 20};
+};
+
+TEST_F(StoreTest, WriteReadOverwriteTruncateRemove) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    auto a = obj("a");
+    Txn t1;
+    t1.write(a, 0, bl("hello world"));
+    EXPECT_EQ(co_await s->commit(std::move(t1)), 0);
+    EXPECT_EQ(co_await read_all(*s, a), "hello world");
+
+    Txn t2;  // unaligned overwrite in the middle, extends nothing
+    t2.write(a, 6, bl("WORLD"));
+    EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+    EXPECT_EQ(co_await read_all(*s, a), "hello WORLD");
+
+    Txn t3;  // write past the end leaves a hole of zeros
+    t3.write(a, 13, bl("!"));
+    EXPECT_EQ(co_await s->commit(std::move(t3)), 0);
+    EXPECT_EQ(co_await read_all(*s, a), std::string("hello WORLD\0\0!", 14));
+
+    ceph::bufferlist part;
+    EXPECT_EQ(co_await s->read(a, 4, 4, &part), 0);
+    EXPECT_EQ(str(part), "o WO");
+
+    Txn t4;
+    t4.truncate(a, 5);
+    t4.setattr(a, "_", bl("attr"));
+    t4.set_version(a, 7);
+    EXPECT_EQ(co_await s->commit(std::move(t4)), 0);
+    EXPECT_EQ(co_await read_all(*s, a), "hello");
+    EXPECT_EQ(s->lookup(a)->version, 7u);
+    EXPECT_EQ(str(s->lookup(a)->xattrs.at("_")), "attr");
+
+    Txn t5;
+    t5.remove(a);
+    EXPECT_EQ(co_await s->commit(std::move(t5)), 0);
+    EXPECT_EQ(s->lookup(a), nullptr);
+    EXPECT_EQ(co_await read_all(*s, a), "<-2>");
+    // Freed blocks are reusable only after a checkpoint passes the free.
+    EXPECT_GT(s->stats().data_bytes_used, 0u);
+    co_await s->checkpoint();
+    EXPECT_EQ(s->stats().data_bytes_used, 0u);
+    co_await s->close();
+  });
+}
+
+TEST_F(StoreTest, ReplayAfterReopen) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    {
+      auto s = co_await open();
+      for (int i = 0; i < 50; ++i) {
+        Txn t;
+        t.write(obj("o" + std::to_string(i)), 0, bl("data-" + std::to_string(i)));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+      Txn t;
+      t.remove(obj("o3"));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      // No close(): simulate a crash after the acks (lab mode, no flush, but
+      // the writes did complete).
+    }
+    auto s = co_await open();
+    EXPECT_EQ(s->stats().replayed_records, 51u);
+    EXPECT_EQ(co_await read_all(*s, obj("o7")), "data-7");
+    EXPECT_EQ(co_await read_all(*s, obj("o49")), "data-49");
+    EXPECT_EQ(s->lookup(obj("o3")), nullptr);
+    EXPECT_EQ(s->stats().objects, 49u);
+    co_await s->close();
+  });
+}
+
+TEST_F(StoreTest, LogWrapsAndCheckpointsKeepData) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);  // 4 MiB log
+    {
+      auto s = co_await open();
+      std::string big(4096, 'x');
+      for (int i = 0; i < 5000; ++i) {  // ~20 MB of records: wraps many times
+        Txn t;
+        big[0] = char('a' + i % 26);
+        t.write(obj("k" + std::to_string(i % 100)), 0, bl(big));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+      EXPECT_GT(s->stats().checkpoints, 3u);
+      // Overwrites free old blocks: after a checkpoint only the 100 live
+      // objects use space.
+      co_await s->checkpoint();
+      EXPECT_EQ(s->stats().data_bytes_used, 4096u * 100);
+    }
+    auto s = co_await open();
+    for (int k = 0; k < 100; ++k) {
+      int last = 4900 + k;  // last i with i % 100 == k
+      auto v = co_await read_all(*s, obj("k" + std::to_string(k)));
+      EXPECT_EQ(v.size(), 4096u);
+      EXPECT_EQ(v[0], char('a' + last % 26)) << "k" << k;
+    }
+    co_await s->close();
+  });
+}
+
+TEST_F(StoreTest, TornLastWriteIsNotReplayed) {
+  uint64_t alloc = 0;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    Txn t1;
+    t1.write(obj("a"), 0, bl("first"));
+    EXPECT_EQ(co_await s->commit(std::move(t1)), 0);
+    Txn t2;
+    t2.write(obj("b"), 0, bl("second"));
+    EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+    alloc = s->lookup(obj("b"))->extents.begin()->second.alloc;
+  });
+  // The record of b is on disk, but its data block is not (torn write).
+  int fd = ::open(path.c_str(), O_RDWR | O_DIRECT);
+  rt::AlignedBuf junk(4096);
+  std::memset(junk.data(), 0x5a, 4096);
+  ASSERT_EQ(pwrite(fd, junk.data(), 4096, alloc), 4096);
+  close(fd);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_EQ(co_await read_all(*s, obj("a")), "first");
+    EXPECT_EQ(s->lookup(obj("b")), nullptr);
+    co_await s->close();
+  });
+}
+
+TEST_F(StoreTest, FullDeviceReturnsEnospc) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 16 << 20, opts), 0);  // 16 MiB - 12 MiB meta
+    auto s = co_await open();
+    std::string mb(1 << 20, 'z');
+    int ok = 0, r = 0;
+    for (int i = 0; i < 10 && r == 0; ++i) {
+      Txn t;
+      t.write(obj("f" + std::to_string(i)), 0, bl(mb));
+      r = co_await s->commit(std::move(t));
+      if (r == 0) ++ok;
+    }
+    EXPECT_EQ(r, -ENOSPC);
+    EXPECT_GE(ok, 3);
+    Txn t;  // deleting makes room again (after a checkpoint)
+    t.remove(obj("f0"));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    co_await s->checkpoint();
+    Txn t2;
+    t2.write(obj("g"), 0, bl(mb));
+    EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+    co_await s->close();
+  });
+}
+
+// Random operations against a simple model, with reopens in between.
+TEST_F(StoreTest, MatchesModelAcrossReopens) {
+  std::map<std::string, std::string> model;
+  std::mt19937 rng(1234);
+  run([&]() -> rt::Task<void> { EXPECT_EQ(co_await Store::mkfs(path, 128 << 20, opts), 0); });
+  for (int round = 0; round < 6; ++round) {
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      for (auto& [k, v] : model) EXPECT_EQ(co_await read_all(*s, obj(k)), v) << k;
+      for (int i = 0; i < 400; ++i) {
+        std::string k = "m" + std::to_string(rng() % 20);
+        auto& v = model[k];
+        Txn t;
+        switch (rng() % 4) {
+          case 0:
+          case 1: {
+            uint64_t off = rng() % 9000, len = 1 + rng() % 9000;
+            std::string d(len, char('A' + rng() % 26));
+            for (auto& c : d) c = char(c + rng() % 3);
+            t.write(obj(k), off, bl(d));
+            if (v.size() < off + len) v.resize(off + len, '\0');
+            v.replace(off, len, d);
+            break;
+          }
+          case 2: {
+            uint64_t size = rng() % 12000;
+            t.truncate(obj(k), size);
+            v.resize(size, '\0');
+            break;
+          }
+          case 3:
+            t.remove(obj(k));
+            model.erase(k);
+            break;
+        }
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+      for (auto& [k, v] : model) EXPECT_EQ(co_await read_all(*s, obj(k)), v) << k;
+      if (round % 2) co_await s->close();  // else: "crash"
+    });
+  }
+}
+
+}  // namespace

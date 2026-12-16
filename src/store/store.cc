@@ -1,0 +1,929 @@
+#include "store/store.h"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <random>
+
+#include "include/crc32c.h"
+#include "include/encoding.h"
+#include "rt/aligned.h"
+
+namespace nvosd::store {
+
+namespace {
+
+constexpr uint64_t kBlock = 4096;
+constexpr uint64_t kSbMagic = 0x3142535344564f4eull;    // "NVODSSB1"
+constexpr uint64_t kCkptMagic = 0x3154504b43564f4eull;  // "NVOCKPT1"
+constexpr uint64_t kRecMagic = 0x3143455244564f4eull;   // "NVODREC1"
+constexpr uint32_t kRecWrap = 1;
+
+uint64_t blocks_for(uint64_t bytes) { return (bytes + kBlock - 1) / kBlock; }
+uint32_t crc(const char* p, size_t n) { return ceph_crc32c(-1, reinterpret_cast<const unsigned char*>(p), n); }
+
+struct Superblock {
+  uint64_t store_id = 0;
+  uint64_t dev_size = 0;
+  uint64_t ckpt_off[2] = {0, 0};
+  uint64_t ckpt_size = 0;
+  uint64_t log_off = 0, log_size = 0;
+  uint64_t data_off = 0, data_size = 0;
+
+  void encode(ceph::bufferlist& bl) const {
+    using ceph::encode;
+    encode(kSbMagic, bl);
+    encode(store_id, bl);
+    encode(dev_size, bl);
+    encode(ckpt_off[0], bl);
+    encode(ckpt_off[1], bl);
+    encode(ckpt_size, bl);
+    encode(log_off, bl);
+    encode(log_size, bl);
+    encode(data_off, bl);
+    encode(data_size, bl);
+  }
+  bool decode(ceph::bufferlist::const_iterator& p) {
+    using ceph::decode;
+    uint64_t magic;
+    decode(magic, p);
+    if (magic != kSbMagic) return false;
+    decode(store_id, p);
+    decode(dev_size, p);
+    decode(ckpt_off[0], p);
+    decode(ckpt_off[1], p);
+    decode(ckpt_size, p);
+    decode(log_off, p);
+    decode(log_size, p);
+    decode(data_off, p);
+    decode(data_size, p);
+    return true;
+  }
+};
+
+// Record header, at the start of the record's first block.
+struct RecHdr {
+  uint64_t magic;
+  uint64_t store_id;
+  uint64_t gen;   // mount generation; replay accepts only the checkpoint's
+  uint64_t lsn;
+  uint64_t vpos;  // virtual log position (monotonic)
+  uint32_t total_len;
+  uint32_t payload_len;
+  uint32_t payload_crc;
+  uint32_t flags;
+  uint32_t hdr_crc;  // over all fields above
+  uint32_t pad;
+} __attribute__((packed));
+
+// Ops as recorded in the log (resolved: allocations chosen).
+enum RecKind : uint8_t { rTouch = 1, rWrite, rTruncate, rRemove, rSetAttr, rRmAttr, rVersion };
+
+void encode_extent(const Extent& e, ceph::bufferlist& bl) {
+  using ceph::encode;
+  encode(e.alloc, bl);
+  encode(e.alloc_blocks, bl);
+  encode(e.skip, bl);
+  encode(e.len, bl);
+  encode(e.crc, bl);
+}
+void decode_extent(Extent& e, ceph::bufferlist::const_iterator& p) {
+  using ceph::decode;
+  decode(e.alloc, p);
+  decode(e.alloc_blocks, p);
+  decode(e.skip, p);
+  decode(e.len, p);
+  decode(e.crc, p);
+}
+
+}  // namespace
+
+struct Store::Impl {
+  std::string path;
+  StoreOptions opts;
+  int fd = -1;
+  Superblock sb;
+  rt::Reactor& r = rt::Reactor::current();
+
+  // Index.
+  std::map<hobject_t, Onode> objects;
+
+  // Allocation: one bit per data block, and reference counts per allocation.
+  std::vector<uint64_t> bitmap;
+  uint64_t nblocks = 0, used_blocks = 0, next_fit = 0;
+  std::map<uint64_t, uint32_t> alloc_refs;  // alloc disk offset -> pieces
+  // Freed allocations, usable after a checkpoint passes their lsn.
+  std::multimap<uint64_t, std::pair<uint64_t, uint32_t>> pending_free;
+  int active_reads = 0;
+  uint64_t released_upto = 0;  // pending frees with lsn < this may be released
+
+  // Log.
+  uint64_t gen = 0;
+  uint64_t next_lsn = 1;
+  uint64_t head_v = 0;  // next record position
+  uint64_t tail_v = 0;  // oldest position still needed (last checkpoint)
+  rt::Watermark durable;  // value = first lsn not yet durable
+  std::map<uint64_t, bool> completed;  // lsn -> done, above durable
+  rt::Watermark tail_moved;  // value = tail_v
+
+  // Checkpoints.
+  uint64_t ckpt_seq = 0;
+  int ckpt_slot = 0;  // slot holding the newest valid checkpoint
+  rt::Mutex ckpt_lock;
+  bool ckpt_wanted = false;
+  uint64_t checkpoints = 0, replayed = 0;
+  bool failed = false;
+
+  // ------------------------------------------------------------ helpers
+
+  uint64_t phys(uint64_t v) const { return sb.log_off + v % sb.log_size; }
+
+  rt::Task<int> pwrite_all(const char* buf, size_t len, uint64_t off) {
+    long res = co_await r.pwrite(fd, buf, len, off);
+    co_return res == long(len) ? 0 : (res < 0 ? int(res) : -EIO);
+  }
+  rt::Task<int> pread_all(char* buf, size_t len, uint64_t off) {
+    long res = co_await r.pread(fd, buf, len, off);
+    co_return res == long(len) ? 0 : (res < 0 ? int(res) : -EIO);
+  }
+
+  bool bit(uint64_t b) const { return bitmap[b / 64] >> (b % 64) & 1; }
+  // Idempotent: used_blocks counts only bits that change.
+  void set_bits(uint64_t b, uint64_t n, bool v) {
+    for (uint64_t i = b; i < b + n; ++i) {
+      uint64_t& w = bitmap[i / 64];
+      uint64_t m = 1ull << (i % 64);
+      if (v && !(w & m)) { w |= m; ++used_blocks; }
+      else if (!v && (w & m)) { w &= ~m; --used_blocks; }
+    }
+  }
+  // Next-fit allocation of n contiguous blocks; returns disk offset or 0.
+  uint64_t allocate(uint64_t n) {
+    if (n == 0 || n > nblocks) return 0;
+    for (int pass = 0; pass < 2; ++pass) {
+      uint64_t start = pass == 0 ? next_fit : 0;
+      uint64_t end = pass == 0 ? nblocks : next_fit + n;
+      uint64_t run = 0;
+      for (uint64_t b = start; b < std::min(end, nblocks); ++b) {
+        if (bit(b)) {
+          run = 0;
+          continue;
+        }
+        if (++run == n) {
+          uint64_t first = b + 1 - n;
+          set_bits(first, n, true);
+          next_fit = b + 1 == nblocks ? 0 : b + 1;
+          return sb.data_off + first * kBlock;
+        }
+      }
+    }
+    return 0;
+  }
+  void mark_used(const Extent& e) {
+    auto [it, inserted] = alloc_refs.try_emplace(e.alloc, 0);
+    if (inserted) set_bits((e.alloc - sb.data_off) / kBlock, e.alloc_blocks, true);
+    ++it->second;
+  }
+  void unref(const Extent& e, uint64_t lsn) {
+    auto it = alloc_refs.find(e.alloc);
+    if (it == alloc_refs.end()) return;
+    if (--it->second == 0) {
+      alloc_refs.erase(it);
+      pending_free.emplace(lsn, std::make_pair(e.alloc, e.alloc_blocks));
+    }
+  }
+  void release_frees() {
+    if (active_reads > 0) return;  // a read may still use a freed block
+    while (!pending_free.empty() && pending_free.begin()->first < released_upto) {
+      auto [off, n] = pending_free.begin()->second;
+      set_bits((off - sb.data_off) / kBlock, n, false);
+      pending_free.erase(pending_free.begin());
+    }
+  }
+
+  // Remove [lo, hi) from an object's extent map (splitting pieces).
+  void punch(Onode& on, uint64_t lo, uint64_t hi, uint64_t lsn) {
+    if (lo >= hi) return;
+    auto it = on.extents.lower_bound(lo);
+    if (it != on.extents.begin()) {
+      auto prev = std::prev(it);
+      if (prev->first + prev->second.len > lo) it = prev;
+    }
+    std::vector<std::pair<uint64_t, Extent>> keep;
+    while (it != on.extents.end() && it->first < hi) {
+      uint64_t s = it->first, e = s + it->second.len;
+      Extent x = it->second;
+      it = on.extents.erase(it);
+      if (s < lo) {  // left remainder
+        Extent l = x;
+        l.len = lo - s;
+        keep.emplace_back(s, l);
+        mark_used(l);
+      }
+      if (e > hi) {  // right remainder
+        Extent rr = x;
+        rr.skip = x.skip + (hi - s);
+        rr.len = e - hi;
+        keep.emplace_back(hi, rr);
+        mark_used(rr);
+      }
+      unref(x, lsn);
+    }
+    for (auto& [o, x] : keep) on.extents.emplace(o, x);
+  }
+
+  // Apply one recorded op to the index (live and replay share this).
+  void apply(ceph::bufferlist::const_iterator& p, uint64_t lsn) {
+    using ceph::decode;
+    uint8_t kind;
+    decode(kind, p);
+    hobject_t oid;
+    oid.decode(p);
+    switch (kind) {
+      case rTouch:
+        objects.try_emplace(oid);
+        break;
+      case rWrite: {
+        uint64_t off;
+        decode(off, p);
+        Extent e;
+        decode_extent(e, p);
+        auto& on = objects[oid];
+        punch(on, off, off + e.len, lsn);
+        mark_used(e);
+        on.extents.emplace(off, e);
+        on.size = std::max(on.size, off + e.len);
+        break;
+      }
+      case rTruncate: {
+        uint64_t size;
+        decode(size, p);
+        auto& on = objects[oid];
+        if (size < on.size) punch(on, size, on.size, lsn);
+        on.size = size;
+        break;
+      }
+      case rRemove: {
+        auto it = objects.find(oid);
+        if (it != objects.end()) {
+          punch(it->second, 0, UINT64_MAX, lsn);
+          objects.erase(it);
+        }
+        break;
+      }
+      case rSetAttr: {
+        std::string name;
+        ceph::bufferlist v;
+        decode(name, p);
+        decode(v, p);
+        objects[oid].xattrs[name] = std::move(v);
+        break;
+      }
+      case rRmAttr: {
+        std::string name;
+        decode(name, p);
+        if (auto it = objects.find(oid); it != objects.end()) it->second.xattrs.erase(name);
+        break;
+      }
+      case rVersion: {
+        uint64_t v;
+        decode(v, p);
+        objects[oid].version = v;
+        break;
+      }
+      default:
+        throw ceph::buffer::malformed_input("unknown record op");
+    }
+  }
+
+  void complete(uint64_t lsn) {
+    completed[lsn] = true;
+    uint64_t v = durable.value();
+    while (completed.count(v)) {
+      completed.erase(v);
+      ++v;
+    }
+    durable.advance(v);
+  }
+
+  // ---------------------------------------------------------- checkpoint
+
+  ceph::bufferlist encode_index() const {
+    using ceph::encode;
+    ceph::bufferlist bl;
+    encode((uint64_t)objects.size(), bl);
+    for (auto& [oid, on] : objects) {
+      oid.encode(bl);
+      encode(on.size, bl);
+      encode(on.version, bl);
+      encode((uint32_t)on.extents.size(), bl);
+      for (auto& [off, e] : on.extents) {
+        encode(off, bl);
+        encode_extent(e, bl);
+      }
+      encode((uint32_t)on.xattrs.size(), bl);
+      for (auto& [k, v] : on.xattrs) {
+        encode(k, bl);
+        encode(v, bl);
+      }
+    }
+    return bl;
+  }
+  void decode_index(ceph::bufferlist::const_iterator& p) {
+    using ceph::decode;
+    uint64_t n;
+    decode(n, p);
+    for (uint64_t i = 0; i < n; ++i) {
+      hobject_t oid;
+      oid.decode(p);
+      Onode on;
+      decode(on.size, p);
+      decode(on.version, p);
+      uint32_t ne;
+      decode(ne, p);
+      for (uint32_t j = 0; j < ne; ++j) {
+        uint64_t off;
+        decode(off, p);
+        Extent e;
+        decode_extent(e, p);
+        on.extents.emplace(off, e);
+      }
+      uint32_t nx;
+      decode(nx, p);
+      for (uint32_t j = 0; j < nx; ++j) {
+        std::string k;
+        ceph::bufferlist v;
+        decode(k, p);
+        decode(v, p);
+        on.xattrs[k] = std::move(v);
+      }
+      objects.emplace(std::move(oid), std::move(on));
+    }
+  }
+
+  // Slot content: [u32 len][u32 crc][body], body = header fields + index.
+  rt::Task<int> write_checkpoint(int slot, uint64_t seq, uint64_t lsn, uint64_t tail,
+                                 ceph::bufferlist index) {
+    using ceph::encode;
+    ceph::bufferlist body;
+    encode(kCkptMagic, body);
+    encode(sb.store_id, body);
+    encode(seq, body);
+    encode(gen, body);
+    encode(lsn, body);
+    encode(tail, body);
+    body.claim_append(index);
+    uint64_t total = 8 + body.length();
+    if (total > sb.ckpt_size) co_return -ENOSPC;
+    rt::AlignedBuf buf(rt::align_up(total));
+    uint32_t len = body.length();
+    uint32_t c = body.crc32c(-1);
+    std::memcpy(buf.data(), &len, 4);
+    std::memcpy(buf.data() + 4, &c, 4);
+    body.begin().copy(body.length(), buf.data() + 8);
+    co_return co_await pwrite_all(buf.data(), buf.size(), sb.ckpt_off[slot]);
+  }
+
+  struct CkptHead {
+    bool valid = false;
+    uint64_t seq = 0, gen = 0, lsn = 0, tail = 0;
+    ceph::bufferlist index;
+  };
+  rt::Task<CkptHead> read_checkpoint(int slot) {
+    CkptHead h;
+    rt::AlignedBuf first(kBlock);
+    if (co_await pread_all(first.data(), kBlock, sb.ckpt_off[slot]) < 0) co_return h;
+    uint32_t len, c;
+    std::memcpy(&len, first.data(), 4);
+    std::memcpy(&c, first.data() + 4, 4);
+    if (len == 0 || 8 + uint64_t(len) > sb.ckpt_size) co_return h;
+    rt::AlignedBuf all(rt::align_up(8 + uint64_t(len)));
+    if (co_await pread_all(all.data(), all.size(), sb.ckpt_off[slot]) < 0) co_return h;
+    if (crc(all.data() + 8, len) != c) co_return h;
+    ceph::bufferlist body;
+    body.append(all.data() + 8, len);
+    try {
+      using ceph::decode;
+      auto p = body.cbegin();
+      uint64_t magic, id;
+      decode(magic, p);
+      decode(id, p);
+      if (magic != kCkptMagic || id != sb.store_id) co_return h;
+      decode(h.seq, p);
+      decode(h.gen, p);
+      decode(h.lsn, p);
+      decode(h.tail, p);
+      p.copy(p.get_remaining(), h.index);
+      h.valid = true;
+    } catch (const ceph::buffer::error&) {
+    }
+    co_return h;
+  }
+
+  rt::Task<void> checkpoint() {
+    co_await ckpt_lock.lock();
+    ckpt_wanted = false;
+    uint64_t lsn = next_lsn, tail = head_v;
+    ceph::bufferlist index = encode_index();
+    co_await durable.wait_for(lsn);  // every record before it is durable
+    int slot = 1 - ckpt_slot;
+    int rc = co_await write_checkpoint(slot, ckpt_seq + 1, lsn, tail, std::move(index));
+    if (rc < 0) {
+      failed = true;  // cannot free log space; commits will fail
+      ckpt_lock.unlock();
+      co_return;
+    }
+    ++ckpt_seq;
+    ckpt_slot = slot;
+    tail_v = tail;
+    ++checkpoints;
+    released_upto = lsn;
+    release_frees();
+    tail_moved.advance(tail_v);
+    ckpt_lock.unlock();
+  }
+
+  void maybe_checkpoint() {
+    if (ckpt_wanted || ckpt_lock.locked()) return;
+    if (double(head_v - tail_v) < opts.ckpt_at * double(sb.log_size)) return;
+    ckpt_wanted = true;
+    rt::spawn(checkpoint());
+  }
+
+  // -------------------------------------------------------------- replay
+
+  // Returns false at the end of the valid log.
+  rt::Task<bool> replay_one() {
+    rt::AlignedBuf first(kBlock);
+    if (co_await pread_all(first.data(), kBlock, phys(head_v)) < 0) co_return false;
+    RecHdr h;
+    std::memcpy(&h, first.data(), sizeof h);
+    if (h.magic != kRecMagic || h.store_id != sb.store_id || h.gen != gen ||
+        h.lsn != next_lsn || h.vpos != head_v)
+      co_return false;
+    if (crc(reinterpret_cast<const char*>(&h), offsetof(RecHdr, hdr_crc)) != h.hdr_crc) co_return false;
+    if (h.flags & kRecWrap) {
+      ++next_lsn;
+      head_v = (head_v / sb.log_size + 1) * sb.log_size;
+      co_return true;
+    }
+    if (h.total_len < kBlock || h.total_len % kBlock || h.total_len > sb.log_size) co_return false;
+    rt::AlignedBuf rec(h.total_len);
+    std::memcpy(rec.data(), first.data(), kBlock);
+    if (h.total_len > kBlock &&
+        co_await pread_all(rec.data() + kBlock, h.total_len - kBlock, phys(head_v) + kBlock) < 0)
+      co_return false;
+    const char* payload = rec.data() + sizeof(RecHdr);
+    if (sizeof(RecHdr) + h.payload_len > h.total_len || crc(payload, h.payload_len) != h.payload_crc)
+      co_return false;
+    ceph::bufferlist bl;
+    bl.append(payload, h.payload_len);
+
+    // Every data extent must be intact before any op is applied.
+    try {
+      using ceph::decode;
+      auto p = bl.cbegin();
+      uint32_t nops;
+      decode(nops, p);
+      for (uint32_t i = 0; i < nops; ++i) {
+        uint8_t kind;
+        decode(kind, p);
+        hobject_t oid;
+        oid.decode(p);
+        if (kind == rWrite) {
+          uint64_t off;
+          decode(off, p);
+          Extent e;
+          decode_extent(e, p);
+          rt::AlignedBuf d(uint64_t(e.alloc_blocks) * kBlock);
+          if (co_await pread_all(d.data(), d.size(), e.alloc) < 0 || crc(d.data(), d.size()) != e.crc)
+            co_return false;
+        } else if (kind == rTruncate || kind == rVersion) {
+          uint64_t x;
+          decode(x, p);
+        } else if (kind == rSetAttr) {
+          std::string n;
+          ceph::bufferlist v;
+          decode(n, p);
+          decode(v, p);
+        } else if (kind == rRmAttr) {
+          std::string n;
+          decode(n, p);
+        }
+      }
+      p = bl.cbegin();
+      decode(nops, p);
+      for (uint32_t i = 0; i < nops; ++i) apply(p, next_lsn);
+    } catch (const ceph::buffer::error&) {
+      co_return false;
+    }
+    ++next_lsn;
+    head_v += h.total_len;
+    ++replayed;
+    co_return true;
+  }
+
+  // --------------------------------------------------------------- commit
+
+  rt::Task<int> commit(Txn txn) {
+    if (failed) co_return -EIO;
+    using ceph::encode;
+    // Resolve writes: allocate, copy into aligned buffers, checksum.
+    struct DataIo {
+      rt::AlignedBuf buf;
+      uint64_t off;
+    };
+    std::vector<DataIo> data;
+    ceph::bufferlist payload;
+    uint32_t nops = 0;
+    ceph::bufferlist ops;
+    for (auto& op : txn.ops_) {
+      ++nops;
+      switch (op.kind) {
+        case Txn::kTouch:
+          encode((uint8_t)rTouch, ops);
+          op.oid.encode(ops);
+          break;
+        case Txn::kWrite: {
+          if (op.data.length() == 0) {
+            encode((uint8_t)rTouch, ops);
+            op.oid.encode(ops);
+            break;
+          }
+          uint64_t nb = blocks_for(op.data.length());
+          uint64_t at = allocate(nb);
+          if (!at) {
+            for (auto& d : data) set_bits((d.off - sb.data_off) / kBlock, d.buf.size() / kBlock, false);
+            co_return -ENOSPC;
+          }
+          rt::AlignedBuf b(nb * kBlock);
+          op.data.begin().copy(op.data.length(), b.data());
+          Extent e;
+          e.alloc = at;
+          e.alloc_blocks = nb;
+          e.skip = 0;
+          e.len = op.data.length();
+          e.crc = crc(b.data(), b.size());
+          encode((uint8_t)rWrite, ops);
+          op.oid.encode(ops);
+          encode(op.off, ops);
+          encode_extent(e, ops);
+          data.push_back({std::move(b), at});
+          break;
+        }
+        case Txn::kTruncate:
+          encode((uint8_t)rTruncate, ops);
+          op.oid.encode(ops);
+          encode(op.off, ops);
+          break;
+        case Txn::kRemove:
+          encode((uint8_t)rRemove, ops);
+          op.oid.encode(ops);
+          break;
+        case Txn::kSetAttr:
+          encode((uint8_t)rSetAttr, ops);
+          op.oid.encode(ops);
+          encode(op.name, ops);
+          encode(op.data, ops);
+          break;
+        case Txn::kRmAttr:
+          encode((uint8_t)rRmAttr, ops);
+          op.oid.encode(ops);
+          encode(op.name, ops);
+          break;
+        case Txn::kVersion:
+          encode((uint8_t)rVersion, ops);
+          op.oid.encode(ops);
+          encode(op.off, ops);
+          break;
+      }
+    }
+    encode(nops, payload);
+    payload.claim_append(ops);
+    // allocate() set the blocks' bits, so they stay reserved while we wait
+    // for log space; apply() adds the references (set_bits is idempotent).
+
+    uint64_t rec_len = rt::align_up(sizeof(RecHdr) + payload.length());
+    if (rec_len + kBlock > sb.log_size / 4) co_return -E2BIG;
+
+    // Reserve log space (a wrap record may be needed first).
+    for (;;) {
+      uint64_t lap_end = (head_v / sb.log_size + 1) * sb.log_size;
+      uint64_t need = head_v + rec_len > lap_end ? (lap_end - head_v) + rec_len : rec_len;
+      if (head_v + need - tail_v <= sb.log_size) break;
+      if (failed) co_return -EIO;
+      if (!ckpt_lock.locked()) rt::spawn(checkpoint());
+      co_await tail_moved.wait_for(tail_v + 1);
+    }
+
+    std::vector<std::pair<rt::AlignedBuf, uint64_t>> recs;  // buffer, vpos
+    auto make_hdr = [&](rt::AlignedBuf& b, uint64_t lsn, uint64_t vpos, uint32_t total,
+                        uint32_t flags, const ceph::bufferlist* pl) {
+      RecHdr h{};
+      h.magic = kRecMagic;
+      h.store_id = sb.store_id;
+      h.gen = gen;
+      h.lsn = lsn;
+      h.vpos = vpos;
+      h.total_len = total;
+      h.flags = flags;
+      if (pl) {
+        h.payload_len = pl->length();
+        pl->begin().copy(pl->length(), b.data() + sizeof(RecHdr));
+        h.payload_crc = crc(b.data() + sizeof(RecHdr), pl->length());
+      }
+      h.hdr_crc = crc(reinterpret_cast<const char*>(&h), offsetof(RecHdr, hdr_crc));
+      std::memcpy(b.data(), &h, sizeof h);
+    };
+    uint64_t lap_end = (head_v / sb.log_size + 1) * sb.log_size;
+    if (head_v + rec_len > lap_end) {
+      rt::AlignedBuf w(kBlock);
+      make_hdr(w, next_lsn, head_v, kBlock, kRecWrap, nullptr);
+      recs.emplace_back(std::move(w), head_v);
+      ++next_lsn;
+      head_v = lap_end;
+    }
+    uint64_t lsn = next_lsn++;
+    rt::AlignedBuf rb(rec_len);
+    make_hdr(rb, lsn, head_v, rec_len, 0, &payload);
+    recs.emplace_back(std::move(rb), head_v);
+    head_v += rec_len;
+    uint64_t first_lsn = lsn - (recs.size() - 1);
+
+    // Apply to the index now: later transactions build on this one.
+    {
+      auto p = payload.cbegin();
+      uint32_t n;
+      ceph::decode(n, p);
+      for (uint32_t i = 0; i < n; ++i) apply(p, lsn);
+    }
+
+    // Record(s) and data in parallel.
+    rt::WaitGroup wg;
+    int err = 0;
+    auto io = [](Impl* s, const char* buf, size_t len, uint64_t off, rt::WaitGroup* g,
+                 int* e) -> rt::Task<void> {
+      int rc = co_await s->pwrite_all(buf, len, off);
+      if (rc < 0) *e = rc;
+      g->done();
+    };
+    wg.add(int(recs.size() + data.size()));
+    for (auto& [b, v] : recs) rt::spawn(io(this, b.data(), b.size(), phys(v), &wg, &err));
+    for (auto& d : data) rt::spawn(io(this, d.buf.data(), d.buf.size(), d.off, &wg, &err));
+    co_await wg.wait();
+    if (err < 0) {
+      failed = true;  // the index already has the change; stop accepting writes
+      co_return err;
+    }
+    for (uint64_t l = first_lsn; l <= lsn; ++l) complete(l);
+    co_await durable.wait_for(lsn + 1);
+    maybe_checkpoint();
+    co_return 0;
+  }
+
+  rt::Task<int> read(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
+    auto it = objects.find(o);
+    if (it == objects.end()) co_return -ENOENT;
+    const Onode& on = it->second;
+    if (off >= on.size) co_return 0;
+    len = std::min(len, on.size - off);
+    ceph::bufferptr result = ceph::buffer::create(len);
+    std::memset(result.c_str(), 0, len);
+    struct Piece {
+      uint64_t disk;  // aligned start
+      uint64_t span;  // aligned length
+      uint64_t from;  // offset into the aligned buffer
+      uint64_t to;    // offset into result
+      uint64_t n;
+    };
+    std::vector<Piece> pieces;
+    auto e = on.extents.lower_bound(off);
+    if (e != on.extents.begin()) {
+      auto prev = std::prev(e);
+      if (prev->first + prev->second.len > off) e = prev;
+    }
+    for (; e != on.extents.end() && e->first < off + len; ++e) {
+      uint64_t lo = std::max(off, e->first);
+      uint64_t hi = std::min(off + len, e->first + e->second.len);
+      uint64_t disk = e->second.alloc + e->second.skip + (lo - e->first);
+      uint64_t a = disk / kBlock * kBlock;
+      uint64_t b = rt::align_up(disk + (hi - lo));
+      pieces.push_back({a, b - a, disk - a, lo - off, hi - lo});
+    }
+    ++active_reads;
+    rt::WaitGroup wg;
+    int err = 0;
+    std::vector<rt::AlignedBuf> bufs;
+    bufs.reserve(pieces.size());
+    for (auto& pc : pieces) bufs.emplace_back(pc.span);
+    auto io = [](Impl* s, char* buf, size_t n, uint64_t at, rt::WaitGroup* g, int* er) -> rt::Task<void> {
+      int rc = co_await s->pread_all(buf, n, at);
+      if (rc < 0) *er = rc;
+      g->done();
+    };
+    wg.add(int(pieces.size()));
+    for (size_t i = 0; i < pieces.size(); ++i)
+      rt::spawn(io(this, bufs[i].data(), pieces[i].span, pieces[i].disk, &wg, &err));
+    co_await wg.wait();
+    --active_reads;
+    release_frees();
+    if (err < 0) co_return err;
+    for (size_t i = 0; i < pieces.size(); ++i)
+      std::memcpy(result.c_str() + pieces[i].to, bufs[i].data() + pieces[i].from, pieces[i].n);
+    out->append(std::move(result));
+    co_return 0;
+  }
+};
+
+Store::Store(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+
+Store::~Store() {
+  if (impl_ && impl_->fd >= 0) ::close(impl_->fd);
+}
+
+namespace {
+int open_device(const std::string& path, Durability d, bool create) {
+  int flags = O_RDWR | O_DIRECT | O_CLOEXEC | (create ? O_CREAT : 0);
+  if (d == Durability::kFlush) flags |= O_DSYNC;
+  return ::open(path.c_str(), flags, 0600);
+}
+}  // namespace
+
+rt::Task<int> Store::mkfs(const std::string& path, uint64_t size, StoreOptions opts) {
+  int fd = open_device(path, opts.durability, true);
+  if (fd < 0) co_return -errno;
+  struct stat st;
+  fstat(fd, &st);
+  if (S_ISREG(st.st_mode)) {
+    if (posix_fallocate(fd, 0, size) != 0) {
+      ::close(fd);
+      co_return -ENOSPC;
+    }
+  } else {
+    size = lseek(fd, 0, SEEK_END);
+  }
+  size = size / kBlock * kBlock;
+  auto impl = std::make_unique<Impl>();
+  impl->fd = fd;
+  impl->opts = opts;
+  auto& sb = impl->sb;
+  sb.store_id = std::random_device{}() | uint64_t(std::random_device{}()) << 32;
+  sb.dev_size = size;
+  sb.ckpt_size = rt::align_up(opts.ckpt_slot_size);
+  sb.ckpt_off[0] = kBlock;
+  sb.ckpt_off[1] = kBlock + sb.ckpt_size;
+  sb.log_off = kBlock + 2 * sb.ckpt_size;
+  sb.log_size = rt::align_up(opts.log_size ? opts.log_size : size / 8);
+  sb.data_off = sb.log_off + sb.log_size;
+  if (sb.data_off + 16 * kBlock > size) {
+    ::close(fd);
+    co_return -ENOSPC;
+  }
+  sb.data_size = size - sb.data_off;
+
+  ceph::bufferlist bl;
+  sb.encode(bl);
+  rt::AlignedBuf b(kBlock);
+  uint32_t len = bl.length(), c = bl.crc32c(-1);
+  std::memcpy(b.data(), &len, 4);
+  std::memcpy(b.data() + 4, &c, 4);
+  bl.begin().copy(len, b.data() + 8);
+  // Empty checkpoint in slot A: generation 1, log starts at lsn 1, pos 0.
+  impl->gen = 1;
+  int rc = co_await impl->write_checkpoint(0, 1, 1, 0, impl->encode_index());
+  if (rc == 0) {
+    // Invalidate slot B (an old checkpoint of a previous store).
+    rt::AlignedBuf zero(kBlock);
+    rc = co_await impl->pwrite_all(zero.data(), kBlock, sb.ckpt_off[1]);
+  }
+  if (rc == 0) rc = co_await impl->pwrite_all(b.data(), kBlock, 0);
+  if (rc == 0) rc = ::fsync(fd) < 0 ? -errno : 0;
+  ::close(fd);
+  impl->fd = -1;
+  co_return rc;
+}
+
+rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptions opts,
+                                             std::string* err) {
+  auto impl = std::make_unique<Impl>();
+  impl->path = path;
+  impl->opts = opts;
+  impl->fd = open_device(path, opts.durability, false);
+  if (impl->fd < 0) {
+    *err = path + ": " + std::strerror(errno);
+    co_return nullptr;
+  }
+  Store* s = new Store(std::move(impl));
+  std::unique_ptr<Store> store(s);
+  Impl& m = *s->impl_;
+
+  rt::AlignedBuf b(kBlock);
+  if (co_await m.pread_all(b.data(), kBlock, 0) < 0) {
+    *err = "cannot read the superblock";
+    co_return nullptr;
+  }
+  uint32_t len, c;
+  std::memcpy(&len, b.data(), 4);
+  std::memcpy(&c, b.data() + 4, 4);
+  ceph::bufferlist bl;
+  if (len > kBlock - 8 || crc(b.data() + 8, len) != c) {
+    *err = "no nvosd store here (run mkfs)";
+    co_return nullptr;
+  }
+  bl.append(b.data() + 8, len);
+  auto p = bl.cbegin();
+  if (!m.sb.decode(p)) {
+    *err = "bad superblock";
+    co_return nullptr;
+  }
+
+  // Newest valid checkpoint.
+  auto a = co_await m.read_checkpoint(0);
+  auto bb = co_await m.read_checkpoint(1);
+  if (!a.valid && !bb.valid) {
+    *err = "no valid checkpoint";
+    co_return nullptr;
+  }
+  auto& ck = (!bb.valid || (a.valid && a.seq > bb.seq)) ? a : bb;
+  m.ckpt_slot = &ck == &a ? 0 : 1;
+  m.ckpt_seq = ck.seq;
+  m.gen = ck.gen;
+  m.next_lsn = ck.lsn;
+  m.head_v = m.tail_v = ck.tail;
+  m.nblocks = m.sb.data_size / kBlock;
+  m.bitmap.assign((m.nblocks + 63) / 64, 0);
+  try {
+    auto ip = ck.index.cbegin();
+    m.decode_index(ip);
+  } catch (const ceph::buffer::error& e) {
+    *err = std::string("corrupt checkpoint: ") + e.what();
+    co_return nullptr;
+  }
+  for (auto& [oid, on] : m.objects)
+    for (auto& [off, e] : on.extents) m.mark_used(e);
+
+  while (co_await m.replay_one()) {
+  }
+  m.durable.advance(m.next_lsn);
+  m.tail_moved.advance(m.tail_v);
+
+  // New generation: records written from now on cannot be confused with
+  // stale records of the previous mount that lie beyond the replayed end.
+  ++m.gen;
+  co_await m.checkpoint();
+  if (m.failed) {
+    *err = "cannot write a checkpoint";
+    co_return nullptr;
+  }
+  co_return store;
+}
+
+rt::Task<int> Store::commit(Txn txn) { co_return co_await impl_->commit(std::move(txn)); }
+
+rt::Task<int> Store::read(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
+  co_return co_await impl_->read(o, off, len, out);
+}
+
+const Onode* Store::lookup(const hobject_t& o) const {
+  auto it = impl_->objects.find(o);
+  return it == impl_->objects.end() ? nullptr : &it->second;
+}
+
+std::vector<hobject_t> Store::list(int64_t pool, uint32_t max) const {
+  std::vector<hobject_t> out;
+  for (auto& [oid, on] : impl_->objects) {
+    if (oid.pool != pool) continue;
+    out.push_back(oid);
+    if (out.size() >= max) break;
+  }
+  return out;
+}
+
+rt::Task<void> Store::checkpoint() { co_await impl_->checkpoint(); }
+
+rt::Task<void> Store::close() {
+  co_await impl_->checkpoint();
+  ::close(impl_->fd);
+  impl_->fd = -1;
+}
+
+StoreStats Store::stats() const {
+  const Impl& m = *impl_;
+  StoreStats s;
+  s.objects = m.objects.size();
+  s.data_bytes_total = m.sb.data_size;
+  s.data_bytes_used = m.used_blocks * kBlock;
+  s.log_used = m.head_v - m.tail_v;
+  s.log_size = m.sb.log_size;
+  s.next_lsn = m.next_lsn;
+  s.durable_lsn = m.durable.value();
+  s.checkpoints = m.checkpoints;
+  s.replayed_records = m.replayed;
+  return s;
+}
+
+}  // namespace nvosd::store

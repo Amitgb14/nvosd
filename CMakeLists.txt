@@ -56,7 +56,11 @@ target_link_libraries(nvosd_net PUBLIC nvosd_rt ceph_deps)
 
 # The OSD: monitor session, OSDMap, boot, client op handling.
 add_library(nvosd_osd STATIC src/osd/mon_session.cc src/osd/osd.cc)
-target_link_libraries(nvosd_osd PUBLIC nvosd_net)
+target_link_libraries(nvosd_osd PUBLIC nvosd_net nvosd_store)
+
+# The store (M1 v0).
+add_library(nvosd_store STATIC src/store/store.cc)
+target_link_libraries(nvosd_store PUBLIC nvosd_rt ceph_deps)
 
 add_subdirectory(tools/probe)
 add_subdirectory(tools/osd)
@@ -68,3 +72,6 @@ find_package(GTest REQUIRED)
 add_executable(rt_test tests/rt_test.cc)
 target_link_libraries(rt_test PRIVATE nvosd_rt GTest::gtest_main)
 add_test(NAME rt_test COMMAND rt_test)
+add_executable(store_test tests/store_test.cc)
+target_link_libraries(store_test PRIVATE nvosd_store GTest::gtest_main)
+add_test(NAME store_test COMMAND store_test)

@@ -1,0 +1,150 @@
+// The object store, v0 (M1): one shard, single core.
+//
+// Device layout (4 KiB blocks):
+//   superblock | checkpoint slot A | checkpoint slot B | log ring | data
+//
+// - Data is never overwritten in place: every write goes to fresh blocks
+//   (copy-on-write); blocks freed by an overwrite or delete are reused only
+//   after a checkpoint has passed the record that freed them.
+// - Every transaction is one log record (metadata only, with a crc32c of
+//   each data extent). The record and its data are written in parallel;
+//   the transaction is acknowledged when both are durable and every
+//   earlier record is durable too (acks in log order).
+// - The index (objects -> extents, xattrs, sizes) is in memory. At mount it
+//   is rebuilt from the newest valid checkpoint plus the log; replay stops
+//   at the first record that is torn or whose data checksum does not match.
+// - Durability: kPlp and kLab issue no flushes (power-loss-protected NVMe,
+//   or a lab machine where losing the newest writes on power loss is
+//   acceptable); kFlush opens the device O_DSYNC (each write durable).
+//
+// Later (design doc): B-tree instead of the in-memory index, one shard per
+// core, small writes inside the log record, per-4K checksums on reads.
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "common/hobject.h"
+#include "include/buffer.h"
+#include "rt/reactor.h"
+#include "rt/sync.h"
+#include "rt/task.h"
+
+namespace nvosd::store {
+
+enum class Durability { kPlp, kLab, kFlush };
+
+struct StoreOptions {
+  Durability durability = Durability::kLab;
+  uint64_t log_size = 1ull << 30;        // bytes; 0 = 1/8 of the device
+  uint64_t ckpt_slot_size = 256ull << 20;
+  double ckpt_at = 0.5;                  // checkpoint when the log is this full
+};
+
+// A piece of an object's data: len bytes at byte skip of an allocation
+// (alloc_blocks 4 KiB blocks at disk offset alloc). Overwrites split pieces;
+// an allocation is freed when no piece references it.
+struct Extent {
+  uint64_t alloc = 0;
+  uint32_t alloc_blocks = 0;
+  uint32_t skip = 0;
+  uint32_t len = 0;
+  uint32_t crc = 0;  // crc32c of the whole allocation as written
+};
+
+struct Onode {
+  uint64_t size = 0;
+  uint64_t version = 0;
+  std::map<uint64_t, Extent> extents;  // logical offset -> piece
+  std::map<std::string, ceph::bufferlist, std::less<>> xattrs;
+};
+
+// One atomic change. The OSD builds one per client MOSDOp.
+class Txn {
+ public:
+  void touch(const hobject_t& o) { ops_.emplace_back(kTouch, o); }
+  void write(const hobject_t& o, uint64_t off, ceph::bufferlist data) {
+    Op op(kWrite, o);
+    op.off = off;
+    op.data = std::move(data);
+    ops_.push_back(std::move(op));
+  }
+  void truncate(const hobject_t& o, uint64_t size) {
+    Op op(kTruncate, o);
+    op.off = size;
+    ops_.push_back(std::move(op));
+  }
+  void remove(const hobject_t& o) { ops_.emplace_back(kRemove, o); }
+  void setattr(const hobject_t& o, std::string name, ceph::bufferlist v) {
+    Op op(kSetAttr, o);
+    op.name = std::move(name);
+    op.data = std::move(v);
+    ops_.push_back(std::move(op));
+  }
+  void rmattr(const hobject_t& o, std::string name) {
+    Op op(kRmAttr, o);
+    op.name = std::move(name);
+    ops_.push_back(std::move(op));
+  }
+  void set_version(const hobject_t& o, uint64_t v) {
+    Op op(kVersion, o);
+    op.off = v;
+    ops_.push_back(std::move(op));
+  }
+  bool empty() const { return ops_.empty(); }
+
+ private:
+  friend class Store;
+  enum Kind : uint8_t { kTouch = 1, kWrite, kTruncate, kRemove, kSetAttr, kRmAttr, kVersion };
+  struct Op {
+    Op(Kind k, const hobject_t& o) : kind(k), oid(o) {}
+    Kind kind;
+    hobject_t oid;
+    uint64_t off = 0;
+    ceph::bufferlist data;
+    std::string name;
+  };
+  std::vector<Op> ops_;
+};
+
+struct StoreStats {
+  uint64_t objects = 0;
+  uint64_t data_bytes_total = 0;
+  uint64_t data_bytes_used = 0;
+  uint64_t log_used = 0, log_size = 0;
+  uint64_t next_lsn = 0, durable_lsn = 0;
+  uint64_t checkpoints = 0;
+  uint64_t replayed_records = 0;
+};
+
+class Store {
+ public:
+  // Format a device or image file (created/extended to size bytes if a file).
+  static rt::Task<int> mkfs(const std::string& path, uint64_t size, StoreOptions opts);
+  // Mount: load the checkpoint, replay the log. *err explains failures.
+  static rt::Task<std::unique_ptr<Store>> open(const std::string& path, StoreOptions opts,
+                                               std::string* err);
+  ~Store();
+
+  // Apply and make durable. Returns 0 or -errno (-ENOSPC, -EIO).
+  rt::Task<int> commit(Txn txn);
+
+  // Reads see every committed transaction.
+  rt::Task<int> read(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out);
+  const Onode* lookup(const hobject_t& o) const;
+  std::vector<hobject_t> list(int64_t pool, uint32_t max) const;
+
+  rt::Task<void> checkpoint();
+  rt::Task<void> close();  // checkpoint, wait for I/O, close the device
+  StoreStats stats() const;
+
+ private:
+  struct Impl;
+  explicit Store(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace nvosd::store
