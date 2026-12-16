@@ -1,19 +1,29 @@
 #include "osd/osd.h"
 
+#include <charconv>
 #include <iostream>
 
 #include "common/dout.h"
 #include "common/errno.h"
+#include "include/Context.h"
+#include "include/rados/rados_types.h"
 #include "include/stringify.h"
+#include "messages/MOSDAlive.h"
 #include "messages/MOSDBeacon.h"
 #include "messages/MOSDBoot.h"
 #include "messages/MOSDMarkMeDown.h"
 #include "messages/MOSDOpReply.h"
+#include "messages/MOSDPGCreate2.h"
+#include "messages/MOSDPGLog.h"
+#include "messages/MOSDPGNotify2.h"
+#include "messages/MOSDPGRemove.h"
+#include "messages/MOSDPGTemp.h"
+#include "messages/MOSDPeeringOp.h"
 #include "messages/MOSDPing.h"
 #include "osd/cls_lock.h"
-#include "include/rados/rados_types.h"
-
-#include <charconv>
+#include "osd/osd_perf_counters.h"
+#include "osd/pg.h"
+#include "store/ceph_txn.h"
 
 #define dout_subsys ceph_subsys_osd
 #undef dout_prefix
@@ -27,19 +37,39 @@ namespace {
 constexpr const char* kMtimeAttr = "@mtime";
 std::string user_attr(const std::string& name) { return "_" + name; }
 
+// Our recent OSDMaps, in the store: the omap of one meta object, one key
+// per epoch. PGs advance from their epoch on disk through these at startup.
+hobject_t maps_oid() { return hobject_t(object_t("nvosd_osdmaps"), "", CEPH_NOSNAP, 0, -1, ""); }
+std::string map_key(epoch_t e) {
+  char b[16];
+  snprintf(b, sizeof b, "%010u", e);
+  return b;
+}
+// PeeringState persists a PG's epoch at least every
+// osd_pg_epoch_persisted_max_stale (40) epochs; keep well beyond that.
+constexpr size_t kMapsKept = 200;
+
+bool is_pgmeta(const hobject_t& o) { return o.pool >= 0 && o.oid.name.empty(); }
 }  // namespace
 
 Osd::Osd(CephContext* cct, OsdConfig cfg, rt::Reactor& reactor)
-    : cct_(cct), cfg_(std::move(cfg)), reactor_(reactor) {}
+    : cct_(cct), cfg_(std::move(cfg)), reactor_(reactor) {
+  perf_osd_ = build_osd_logger(cct);
+  perf_rs_ = build_recoverystate_perf(cct);
+}
 
 Osd::~Osd() {
+  pgs_.clear();
+  peers_.reset();
   if (mon_) mon_->shutdown();
+  delete perf_osd_;
+  delete perf_rs_;
 }
 
 int Osd::start(std::string* err) {
   mon_ = std::make_unique<MonSession>(
       cct_, cfg_.whoami, cfg_.public_addrs, reactor_,
-      [this](ceph::ref_t<MOSDMap> m) { handle_osdmap(std::move(m)); });
+      [this](ceph::ref_t<Message> m) { handle_mon_message(std::move(m)); });
   if (int r = mon_->start(30, err); r < 0) return r;
 
   // Same as classic OSDs with osd_crush_update_on_start.
@@ -66,15 +96,35 @@ int Osd::start(std::string* err) {
 rt::Task<int> Osd::mount(std::string* err) {
   store_ = co_await store::Store::open(cfg_.store_path, cfg_.store_opts, err);
   if (!store_) co_return -EIO;
+  if (auto* on = store_->lookup(maps_oid())) {
+    try {
+      for (auto& [k, v] : on->omap) {
+        auto m = std::make_shared<OSDMap>();
+        ceph::bufferlist bl = v;
+        m->decode(bl);
+        maps_[m->get_epoch()] = m;
+      }
+    } catch (const ceph::buffer::error& e) {
+      *err = std::string("corrupt stored osdmap: ") + e.what();
+      co_return -EIO;
+    }
+    if (!maps_.empty()) map_ = maps_.rbegin()->second;
+  }
   auto st = store_->stats();
-  std::cout << "store mounted: " << st.objects << " objects, replayed "
-            << st.replayed_records << " log records" << std::endl;
+  std::cout << "store mounted: " << st.objects << " objects, replayed " << st.replayed_records
+            << " log records";
+  if (!maps_.empty())
+    std::cout << ", maps " << maps_.begin()->first << ".." << maps_.rbegin()->first;
+  std::cout << std::endl;
   co_return 0;
 }
 
 rt::Task<void> Osd::run(net::TcpListener& listener) {
-  mon_->subscribe_osdmap(0);  // boot follows the first map
+  load_pgs();
+  mon_->subscribe_osdmap(map_ ? map_->get_epoch() + 1 : 0);  // boot follows
   rt::spawn(beacon_loop());
+  rt::spawn(pg_summary_loop());
+  rt::spawn(stats_loop());
   rt::spawn(peers_->heartbeat_loop());
   co_await server_->serve(listener);
 }
@@ -88,45 +138,124 @@ rt::Task<void> Osd::stop() {
     co_await reactor_.sleep_for(std::chrono::milliseconds(500));
   }
   if (peers_) peers_->shutdown();
+  for (auto& [id, pg] : pgs_) pg->ps().shutdown();
   if (store_) co_await store_->close();
   if (mon_) mon_->shutdown();
 }
 
+void Osd::send_to_osd(int osd, ceph::ref_t<Message> m) {
+  if (peers_) peers_->send(osd, std::move(m));
+}
+
+void Osd::send_to_mon(Message* m) { mon_->send(m); }
+
 // ------------------------------------------------------------------- maps
 
-void Osd::handle_osdmap(ceph::ref_t<MOSDMap> m) {
+void Osd::handle_mon_message(ceph::ref_t<Message> m) {
   if (stopping_) return;
-  epoch_t first = m->get_first(), last = m->get_last();
-  if (!map_) {
-    if (m->maps.empty()) {
-      mon_->subscribe_osdmap(0);
-      return;
-    }
-    auto first_map = std::make_shared<OSDMap>();
-    first_map->decode(m->maps.rbegin()->second);
-    map_ = std::move(first_map);
-  }
-  for (epoch_t e = map_->get_epoch() + 1; e <= last && e >= first; ++e) {
-    auto next = std::make_shared<OSDMap>();
-    if (auto inc = m->incremental_maps.find(e); inc != m->incremental_maps.end()) {
-      OSDMap::Incremental i;
-      auto p = inc->second.cbegin();
-      i.decode(p);
-      next->deepish_copy_from(*map_);
-      next->apply_incremental(i);
-    } else if (auto full = m->maps.find(e); full != m->maps.end()) {
-      next->decode(full->second);
-    } else {
+  switch (m->get_type()) {
+    case CEPH_MSG_OSD_MAP:
+      map_queue_.push_back(ceph::ref_cast<MOSDMap>(m));
+      if (!map_busy_) {
+        map_busy_ = true;
+        rt::spawn(process_maps());
+      }
       break;
+    case MSG_OSD_PG_CREATE2:
+      handle_pg_create(ceph::ref_cast<MOSDPGCreate2>(m));
+      break;
+  }
+}
+
+OSDMapRef Osd::get_map(epoch_t e) const {
+  auto it = maps_.find(e);
+  return it == maps_.end() ? nullptr : it->second;
+}
+
+rt::Task<int> Osd::store_map(const OSDMap& m) {
+  ceph::bufferlist bl;
+  m.encode(bl, CEPH_FEATURES_ALL | CEPH_FEATURE_RESERVED);
+  store::Txn t;
+  t.touch(maps_oid());
+  t.omap_setkeys(maps_oid(), {{map_key(m.get_epoch()), std::move(bl)}});
+  if (m.get_epoch() > kMapsKept)
+    t.omap_rmkeyrange(maps_oid(), map_key(0), map_key(m.get_epoch() - kMapsKept + 1));
+  co_return co_await store_->commit(std::move(t));
+}
+
+// Maps are applied one epoch at a time, each persisted before any PG sees
+// it (a PG's epoch on disk must never be newer than our stored maps).
+rt::Task<void> Osd::process_maps() {
+  while (!map_queue_.empty() && !stopping_) {
+    auto m = std::move(map_queue_.front());
+    map_queue_.pop_front();
+    trim_lower_bound_ = std::max(trim_lower_bound_, m->cluster_osdmap_trim_lower_bound);
+    epoch_t first = m->get_first(), last = m->get_last();
+    if (!map_ && m->maps.empty()) {
+      mon_->subscribe_osdmap(0);
+      continue;
     }
-    map_ = std::move(next);
+    std::map<spg_t, PeeringCtx> ctxs;
+    bool advanced = false;
+    for (epoch_t e = map_ ? map_->get_epoch() + 1 : m->maps.rbegin()->first; e <= last;) {
+      auto next = std::make_shared<OSDMap>();
+      if (auto inc = m->incremental_maps.find(e); inc != m->incremental_maps.end() && map_) {
+        OSDMap::Incremental i;
+        auto p = inc->second.cbegin();
+        i.decode(p);
+        next->deepish_copy_from(*map_);
+        next->apply_incremental(i);
+      } else if (auto full = m->maps.find(e); full != m->maps.end()) {
+        next->decode(full->second);
+      } else if (e < first && !m->maps.empty()) {
+        // The monitor no longer has the maps we miss: jump to its oldest.
+        std::cerr << "osd." << cfg_.whoami << ": osdmap gap " << e << ".."
+                  << m->maps.begin()->first - 1 << " (trimmed by the monitors)" << std::endl;
+        e = m->maps.begin()->first;
+        continue;
+      } else {
+        break;
+      }
+      if (int r = co_await store_map(*next); r < 0) {
+        std::cerr << "osd." << cfg_.whoami << ": cannot store osdmap " << e << ": "
+                  << cpp_strerror(r) << std::endl;
+        co_return;
+      }
+      if (stopping_) co_return;
+      map_ = next;
+      maps_[e] = next;
+      while (maps_.size() > kMapsKept) maps_.erase(maps_.begin());
+      for (auto& [id, pg] : pgs_) pg->advance_map(next, ctxs[id]);
+      advanced = true;
+      ++e;
+    }
+    if (!advanced) {
+      if (map_ && map_->get_epoch() < last) mon_->subscribe_osdmap(map_->get_epoch() + 1);
+      continue;
+    }
+    after_map();
+    for (auto& [id, pg] : pgs_) {
+      auto& ctx = ctxs[id];
+      pg->activate_map(ctx);
+      pg->dispatch(ctx);
+    }
+    mon_->got_osdmap(map_->get_epoch());
+    if (map_->get_epoch() < last) mon_->subscribe_osdmap(map_->get_epoch() + 1);
+
+    // Whatever waited for these maps.
+    epoch_t now = map_->get_epoch();
+    std::vector<std::function<void()>> ready;
+    for (auto it = waiting_for_map_.begin(); it != waiting_for_map_.end() && it->first <= now;) {
+      ready.push_back(std::move(it->second));
+      it = waiting_for_map_.erase(it);
+    }
+    for (auto& fn : ready) fn();
   }
+  map_busy_ = false;
+}
+
+void Osd::after_map() {
   epoch_t e = map_->get_epoch();
-  mon_->got_osdmap(e);
-  if (e < last) {
-    mon_->subscribe_osdmap(e + 1);
-    return;
-  }
   bool now_up = map_->is_up(cfg_.whoami) &&
                 map_->get_addrs(cfg_.whoami).legacy_equals(cfg_.public_addrs);
   if (now_up && !up_) {
@@ -134,19 +263,31 @@ void Osd::handle_osdmap(ceph::ref_t<MOSDMap> m) {
     up_epoch_ = e;
     std::cout << "osd." << cfg_.whoami << " is up in epoch " << e << " at "
               << map_->get_addrs(cfg_.whoami) << std::endl;
+    mon_->subscribe_pg_creates(last_pg_create_epoch_);
   } else if (!now_up && up_) {
     up_ = false;
     boot_sent_ = false;
-    std::cout << "osd." << cfg_.whoami << " marked down in epoch " << e
-              << ", booting again" << std::endl;
+    std::cout << "osd." << cfg_.whoami << " marked down in epoch " << e << ", booting again"
+              << std::endl;
   }
   if (!up_ && !boot_sent_) send_boot();
   peers_->on_map(map_, up_ ? up_epoch_ : 0);
+  if (pg_temp_dirty_) send_pg_temp();
+  // Not recorded yet: ask again (the monitors may have dropped it).
+  if (up_ && map_->get_up_thru(cfg_.whoami) < up_thru_wanted_)
+    mon_->send(new MOSDAlive(e, up_thru_wanted_));
+}
 
-  // Ops that waited for this map.
-  auto waiting = std::move(waiting_for_map_);
-  waiting_for_map_.clear();
-  for (auto& [c, op] : waiting) dispatch_op(std::move(c), std::move(op));
+void Osd::send_alive(epoch_t want) {
+  if (want > up_thru_wanted_) up_thru_wanted_ = want;
+  else return;
+  if (up_ && map_->get_up_thru(cfg_.whoami) < up_thru_wanted_)
+    mon_->send(new MOSDAlive(map_->get_epoch(), up_thru_wanted_));
+}
+
+void Osd::wait_for_map(epoch_t e, std::function<void()> fn) {
+  waiting_for_map_.emplace(e, std::move(fn));
+  if (map_ && !map_busy_) mon_->subscribe_osdmap(map_->get_epoch() + 1);
 }
 
 void Osd::send_boot() {
@@ -159,6 +300,9 @@ void Osd::send_boot() {
   sb.cluster_fsid = mon_->fsid();
   sb.osd_fsid = cfg_.osd_fsid;
   sb.whoami = cfg_.whoami;
+  if (!maps_.empty()) {
+    sb.insert_osdmap_epochs(maps_.begin()->first, maps_.rbegin()->first);
+  }
   auto* boot = new MOSDBoot(sb, map_->get_epoch(), up_epoch_, cfg_.public_addrs,
                             cfg_.public_addrs, cfg_.public_addrs, CEPH_FEATURES_ALL);
   auto addrs = stringify(cfg_.public_addrs);
@@ -177,13 +321,286 @@ void Osd::send_boot() {
   boot_sent_ = true;
 }
 
+// Every second: our primary PGs' stats and our OSD stats, for the mgr.
+rt::Task<void> Osd::stats_loop() {
+  uint64_t seq = 0;
+  while (!stopping_) {
+    co_await reactor_.sleep_for(std::chrono::seconds(1));
+    if (!up_ || stopping_) continue;
+    auto m = ceph::make_message<MPGStats>(mon_->fsid(), map_->get_epoch());
+    for (auto& [id, pg] : pgs_) {
+      if (!pg->ps().is_primary()) continue;
+      pg->publish_stats_to_osd();
+      if (auto s = pg->stats()) m->pg_stat[id.pgid] = *s;
+    }
+    auto st = store_->stats();
+    auto& os = m->osd_stat;
+    os.statfs.total = st.data_bytes_total;
+    os.statfs.available = st.data_bytes_total - st.data_bytes_used;
+    os.statfs.allocated = st.data_bytes_used;
+    os.statfs.data_stored = st.data_bytes_used;
+    os.num_pgs = pgs_.size();
+    os.up_from = up_epoch_;
+    os.seq = (uint64_t(up_epoch_) << 32) | ++seq;
+    os.num_osds = 1;
+    mon_->set_stats(std::move(m));
+  }
+}
+
+// Every few seconds, when it changed: how many of our primary PGs are in
+// which state (and how many replica PGs we hold).
+rt::Task<void> Osd::pg_summary_loop() {
+  std::string last;
+  while (!stopping_) {
+    co_await reactor_.sleep_for(std::chrono::seconds(3));
+    std::map<std::string, int> states;
+    int replicas = 0;
+    for (auto& [id, pg] : pgs_) {
+      if (pg->ps().is_primary()) ++states[pg_state_string(pg->ps().get_state())];
+      else ++replicas;
+    }
+    std::string line;
+    for (auto& [st, n] : states) line += " " + std::to_string(n) + " " + st;
+    line += "; " + std::to_string(replicas) + " replica";
+    if (line != last) {
+      std::cout << "osd." << cfg_.whoami << " e" << epoch() << " primary PGs:" << line
+                << std::endl;
+      last = line;
+    }
+  }
+}
+
 rt::Task<void> Osd::beacon_loop() {
   auto interval = cct_->_conf.get_val<int64_t>("osd_beacon_report_interval");
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(interval));
-    if (up_ && map_ && !stopping_)
-      mon_->send(new MOSDBeacon(map_->get_epoch(), map_->get_epoch(), ceph_clock_now(), interval));
+    if (up_ && map_ && !stopping_) {
+      // min_last_epoch_clean: the oldest last_epoch_clean among our PGs,
+      // so the monitors can trim maps.
+      epoch_t min_lec = map_->get_epoch();
+      std::vector<pg_t> pgs;
+      for (auto& [id, pg] : pgs_) {
+        if (!pg->ps().is_primary()) continue;
+        min_lec = std::min(min_lec, pg->ps().get_info().history.last_epoch_clean);
+        pgs.push_back(id.pgid);
+      }
+      auto* b = new MOSDBeacon(map_->get_epoch(), min_lec, ceph_clock_now(), interval);
+      b->pgs = std::move(pgs);
+      mon_->send(b);
+    }
   }
+}
+
+// -------------------------------------------------------------------- PGs
+
+void Osd::load_pgs() {
+  std::vector<hobject_t> metas;
+  hobject_t next;
+  for (hobject_t from; !from.is_max(); from = next) {
+    auto batch = store_->list_range(from, hobject_t::get_max(), 10000, &next);
+    for (auto& o : batch)
+      if (is_pgmeta(o)) metas.push_back(o);
+    if (batch.empty()) break;
+  }
+  for (auto& o : metas) {
+    spg_t pgid(pg_t(o.get_hash(), o.pool));
+    const store::Onode* on = store_->lookup(o);
+    epoch_t pe = 0;
+    if (auto it = on->omap.find(std::string_view(epoch_key)); it != on->omap.end()) {
+      auto p = it->second.cbegin();
+      decode(pe, p);
+    }
+    OSDMapRef pmap = get_map(pe);
+    if (!pmap && !maps_.empty() && pe < maps_.begin()->first) {
+      std::cerr << "pg " << pgid << ": its epoch " << pe << " is older than our maps; using "
+                << maps_.begin()->first << std::endl;
+      pmap = maps_.begin()->second;
+    }
+    if (!pmap || !pmap->have_pg_pool(pgid.pool())) {
+      std::cerr << "pg " << pgid << ": no map for its epoch " << pe << ", skipped" << std::endl;
+      continue;
+    }
+    auto pg = std::make_unique<PG>(*this, pgid, pmap);
+    std::string err;
+    if (int r = pg->load(&err); r < 0) {
+      std::cerr << "pg " << pgid << ": cannot load: " << err << std::endl;
+      continue;
+    }
+    PeeringCtx ctx;
+    pg->handle_initialize(ctx);
+    for (epoch_t e = pmap->get_epoch() + 1; map_ && e <= map_->get_epoch(); ++e)
+      if (auto m = get_map(e)) pg->advance_map(m, ctx);
+    pg->activate_map(ctx);
+    auto* raw = pg.get();
+    pgs_[pgid] = std::move(pg);
+    raw->dispatch(ctx);
+  }
+  if (!pgs_.empty()) std::cout << "loaded " << pgs_.size() << " PGs" << std::endl;
+}
+
+void Osd::handle_pg_create(ceph::ref_t<MOSDPGCreate2> m) {
+  for (auto& [pgid, when] : m->pgs) {
+    auto q = m->pg_extra.find(pgid);
+    if (q == m->pg_extra.end()) continue;
+    auto& [history, pi] = q->second;
+    if (!pi.empty() && m->epoch < pi.get_bounds().second) continue;
+    last_pg_create_epoch_ = std::max(last_pg_create_epoch_, m->epoch);
+    queue_pg_event(pgid, std::make_shared<PGPeeringEvent>(
+                             m->epoch, m->epoch, NullEvt(), true,
+                             new PGCreateInfo(pgid, m->epoch, history, pi, true)));
+  }
+}
+
+void Osd::after(float delay, std::function<void()> fn) {
+  rt::spawn_fn([this, delay, fn = std::move(fn)]() -> rt::Task<void> {
+    co_await reactor_.sleep_for(std::chrono::microseconds(int64_t(delay * 1e6)));
+    if (!stopping_) fn();
+  });
+}
+
+void Osd::queue_pg_event(spg_t pgid, PGPeeringEventRef evt, float delay) {
+  if (stopping_) return;
+  if (delay > 0) {
+    rt::spawn_fn([this, pgid, evt = std::move(evt), delay]() -> rt::Task<void> {
+      co_await reactor_.sleep_for(std::chrono::microseconds(int64_t(delay * 1e6)));
+      queue_pg_event(pgid, evt);
+    });
+    return;
+  }
+  reactor_.post([this, pgid, evt = std::move(evt)]() mutable { run_pg_event(pgid, std::move(evt)); });
+}
+
+void Osd::run_pg_event(spg_t pgid, PGPeeringEventRef evt) {
+  if (stopping_) return;
+  if (!map_ || evt->get_epoch_sent() > map_->get_epoch()) {
+    wait_for_map(evt->get_epoch_sent(), [this, pgid, evt] { run_pg_event(pgid, evt); });
+    return;
+  }
+  PG* pg = nullptr;
+  if (auto it = pgs_.find(pgid); it != pgs_.end()) {
+    pg = it->second.get();
+  } else if (evt->create_info) {
+    pg = create_pg(*evt->create_info);
+  }
+  if (!pg) {
+    // A query for a PG we do not have: answer with an empty info, as
+    // classic OSDs do, so the querying primary does not wait on us.
+    if (auto* q = dynamic_cast<const MQuery*>(evt->evt.get())) {
+      if (!map_->have_pg_pool(q->pgid.pool())) return;
+      pg_info_t empty(spg_t(q->pgid.pgid, q->query.to));
+      if (q->query.type == pg_query_t::LOG || q->query.type == pg_query_t::FULLLOG) {
+        send_to_osd(q->from.osd, ceph::make_message<MOSDPGLog>(q->query.from, q->query.to,
+                                                              map_->get_epoch(), empty,
+                                                              q->query.epoch_sent));
+      } else {
+        pg_notify_t n{q->query.from, q->query.to, q->query.epoch_sent, map_->get_epoch(),
+                      empty, PastIntervals(), PG_FEATURE_CLASSIC_ALL};
+        send_to_osd(q->from.osd,
+                    ceph::make_message<MOSDPGNotify2>(spg_t{q->pgid.pgid, q->query.from},
+                                                      std::move(n)));
+      }
+    }
+    ldout(cct_, 10) << "no pg " << pgid << " for " << evt->get_desc() << dendl;
+    return;
+  }
+  PeeringCtx ctx;
+  pg->do_peering_event(evt, ctx);
+  pg->dispatch(ctx);
+}
+
+PG* Osd::create_pg(const PGCreateInfo& ci) {
+  const spg_t& pgid = ci.pgid;
+  OSDMapRef start = get_map(ci.epoch);
+  if (!start) {
+    ldout(cct_, 1) << "pg " << pgid << " create at epoch " << ci.epoch
+                   << ": map not available" << dendl;
+    return nullptr;
+  }
+  if (!map_->is_up_acting_osd_shard(pgid, cfg_.whoami) ||
+      !start->is_up_acting_osd_shard(pgid, cfg_.whoami))
+    return nullptr;
+  const pg_pool_t* pool = map_->get_pg_pool(pgid.pool());
+  if (!pool || !start->have_pg_pool(pgid.pool())) return nullptr;
+  if (ci.by_mon && !pool->has_flag(pg_pool_t::FLAG_CREATING)) return nullptr;
+
+  auto pg = std::make_unique<PG>(*this, pgid, start);
+  PeeringCtx ctx;
+  pg->init_new(ci, ctx);
+  pg->handle_initialize(ctx);
+  pg->activate_map(ctx);
+  for (epoch_t e = start->get_epoch() + 1; e <= map_->get_epoch(); ++e)
+    pg->advance_map(get_map(e), ctx);
+  pg->activate_map(ctx);
+  auto* raw = pg.get();
+  pgs_[pgid] = std::move(pg);
+  raw->dispatch(ctx);
+  ldout(cct_, 5) << "created pg " << pgid << dendl;
+  return raw;
+}
+
+void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t) {
+  Context* on_applied_sync = t.get_on_applied_sync();
+  Context* on_applied = t.get_on_applied();
+  Context* on_commit = t.get_on_commit();
+  store::Txn txn;
+  std::string err;
+  if (int r = store::from_ceph(t, &txn, &err); r < 0) {
+    std::cerr << "pg " << pg.pgid() << ": " << err << std::endl;
+    ceph_abort_msg("PG transaction not supported by the store");
+  }
+  pg.commit_started();
+  spg_t pgid = pg.pgid();
+  rt::spawn_fn([this, pgid, txn = std::move(txn), on_applied_sync, on_applied,
+                on_commit]() mutable -> rt::Task<void> {
+    int r = co_await store_->commit(std::move(txn));
+    if (r < 0) {
+      std::cerr << "pg " << pgid << ": store commit failed: " << cpp_strerror(r) << std::endl;
+      ceph_abort_msg("store commit failed");
+    }
+    for (Context* c : {on_applied_sync, on_applied, on_commit})
+      if (c) c->complete(0);
+    if (auto it = pgs_.find(pgid); it != pgs_.end()) it->second->commit_finished();
+  });
+}
+
+void Osd::want_pg_temp(pg_t pgid, const std::vector<int>& acting) {
+  pg_temp_wanted_[pgid] = acting;
+  pg_temp_dirty_ = true;
+  reactor_.post([this] { send_pg_temp(); });
+}
+
+void Osd::clear_want_pg_temp(pg_t pgid) { pg_temp_wanted_.erase(pgid); }
+
+void Osd::send_pg_temp() {
+  if (!pg_temp_dirty_ || !up_ || pg_temp_wanted_.empty()) return;
+  auto* m = new MOSDPGTemp(map_->get_epoch());
+  for (auto& [pgid, acting] : pg_temp_wanted_)
+    m->pg_temp[pgid] = std::vector<int32_t>(acting.begin(), acting.end());
+  mon_->send(m);
+  pg_temp_dirty_ = false;
+}
+
+void Osd::remove_pg(spg_t pgid) {
+  reactor_.post([this, pgid] {
+    peers_->set_hb_peers((uint64_t(pgid.pool()) << 32) | pgid.ps(), {});
+    pgs_.erase(pgid);
+    waiting_for_pg_.erase(pgid);
+    ldout(cct_, 5) << "removed pg " << pgid << dendl;
+  });
+}
+
+// A new interval: ops waiting on the PG are dropped; clients resend them
+// when they see the same interval change.
+void Osd::pg_interval_change(spg_t pgid) { waiting_for_pg_.erase(pgid); }
+
+void Osd::pg_readable(spg_t pgid) {
+  auto it = waiting_for_pg_.find(pgid);
+  if (it == waiting_for_pg_.end()) return;
+  auto ops = std::move(it->second);
+  waiting_for_pg_.erase(it);
+  reactor_.post([this, ops = std::move(ops)]() mutable {
+    for (auto& [c, op] : ops) dispatch_op(std::move(c), std::move(op));
+  });
 }
 
 // -------------------------------------------------------------------- ops
@@ -204,26 +621,58 @@ void Osd::handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message>
     case MSG_OSD_PING:
       if (from_peer_osd(*c, *m)) peers_->handle_ping(std::move(c), ceph::ref_cast<MOSDPing>(m));
       return;
+    case MSG_OSD_PG_NOTIFY2:
+    case MSG_OSD_PG_QUERY2:
+    case MSG_OSD_PG_INFO2:
+    case MSG_OSD_PG_LOG:
+    case MSG_OSD_PG_LEASE:
+    case MSG_OSD_PG_LEASE_ACK:
+    case MSG_OSD_PG_TRIM:
+    case MSG_OSD_BACKFILL_RESERVE:
+    case MSG_OSD_RECOVERY_RESERVE:
+      if (from_peer_osd(*c, *m)) handle_peering_op(std::move(c), std::move(m));
+      return;
+    case MSG_OSD_PG_REMOVE:
+      if (from_peer_osd(*c, *m)) {
+        auto r = ceph::ref_cast<MOSDPGRemove>(m);
+        for (auto& pgid : r->pg_list)
+          run_pg_event(pgid, std::make_shared<PGPeeringEvent>(
+                                 r->get_epoch(), r->get_epoch(), PeeringState::DeleteStart()));
+      }
+      return;
     default:
       ldout(cct_, 1) << "unhandled message " << *m << " from " << m->get_source() << dendl;
   }
+}
+
+void Osd::handle_peering_op(std::shared_ptr<net::Msgr2Conn>, ceph::ref_t<Message> m) {
+  auto* pm = static_cast<MOSDPeeringOp*>(m.get());
+  PGPeeringEventRef evt(pm->get_event());
+  run_pg_event(pm->get_spg(), std::move(evt));
 }
 
 void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op) {
   if (stopping_ || c->closed()) return;
   if (!map_ || op->get_map_epoch() > map_->get_epoch()) {
     ++stats_.waited_for_map;
-    waiting_for_map_.emplace_back(std::move(c), std::move(op));
-    if (map_) mon_->subscribe_osdmap(map_->get_epoch() + 1);
+    wait_for_map(op->get_map_epoch(), [this, c, op] { dispatch_op(c, op); });
     return;
   }
   // Are we the primary of this PG in our map? If not, drop the op: the
   // client resends when it gets the newer map (as classic OSDs do).
-  spg_t primary;
+  spg_t spg;
   pg_t pgid = op->get_spg().pgid;
-  if (!map_->have_pg_pool(pgid.pool()) || !map_->get_primary_shard(pgid, &primary) ||
+  if (!map_->have_pg_pool(pgid.pool()) || !map_->get_primary_shard(pgid, &spg) ||
       map_->get_pg_acting_primary(pgid) != cfg_.whoami) {
     ++stats_.misdirected;
+    return;
+  }
+  auto it = pgs_.find(spg);
+  PG* pg = it == pgs_.end() ? nullptr : it->second.get();
+  if (!pg || !pg->ps().is_active() || pg->ps().state_test(PG_STATE_WAIT) ||
+      pg->ps().state_test(PG_STATE_LAGGY)) {
+    ++stats_.waited_for_pg;
+    waiting_for_pg_[spg].emplace_back(std::move(c), std::move(op));
     return;
   }
   rt::spawn(execute(std::move(c), std::move(op)));
@@ -421,7 +870,7 @@ rt::Task<int> Osd::do_ops(MOSDOp& m, uint64_t* user_version) {
                 next = pg_end;
                 break;
               }
-              if (c.snap != CEPH_NOSNAP) continue;
+              if (c.snap != CEPH_NOSNAP || is_pgmeta(c)) continue;
               if (ns != LIBRADOS_ALL_NSPACES && c.get_namespace() != ns) continue;
               librados::ListObjectImpl item;
               item.nspace = c.get_namespace();

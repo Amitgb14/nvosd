@@ -11,9 +11,13 @@ int from_ceph(ceph::os::Transaction& t, Txn* out, std::string* err) {
       case T::OP_NOP:
       case T::OP_MKCOLL:
       case T::OP_RMCOLL:
-      case T::OP_COLL_HINT:
       case T::OP_COLL_SET_BITS:
         break;
+      case T::OP_COLL_HINT: {
+        ceph::bufferlist hint;  // carries data: consume it
+        i.decode_bl(hint);
+        break;
+      }
       case T::OP_SETALLOCHINT:
         break;
       case T::OP_CREATE:

@@ -57,15 +57,15 @@ target_link_libraries(nvosd_net PUBLIC nvosd_rt ceph_deps)
 
 # The OSD: monitor session, OSDMap, boot, client op handling.
 add_library(nvosd_osd STATIC src/osd/mon_session.cc src/osd/osd.cc src/osd/cls_lock.cc
-  src/osd/peers.cc)
-target_link_libraries(nvosd_osd PUBLIC nvosd_net nvosd_store)
+  src/osd/peers.cc src/osd/pg.cc)
+target_link_libraries(nvosd_osd PUBLIC nvosd_net nvosd_store ceph_osd_reuse)
 
 # Ceph's OSD-side code we reuse unchanged (not in libceph-common): the
 # transaction encoding, PG log, and the peering state machine.
 set(_cs ${CEPH_SRC}/src)
 add_library(ceph_osd_reuse STATIC
   ${_cs}/os/Transaction.cc ${_cs}/osd/PGLog.cc ${_cs}/osd/PeeringState.cc
-  ${_cs}/osd/MissingLoc.cc ${_cs}/osd/PGStateUtils.cc)
+  ${_cs}/osd/MissingLoc.cc ${_cs}/osd/PGStateUtils.cc ${_cs}/osd/osd_perf_counters.cc)
 target_link_libraries(ceph_osd_reuse PUBLIC ceph_deps)
 # PeeringState's reaction lists exceed Boost.MPL's default size (Ceph does
 # the same).

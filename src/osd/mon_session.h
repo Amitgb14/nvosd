@@ -4,11 +4,14 @@
 #pragma once
 
 #include <functional>
+#include <mutex>
 #include <memory>
 #include <string>
 
 #include "common/async/context_pool.h"
 #include "messages/MOSDMap.h"
+#include "messages/MPGStats.h"
+#include "mgr/MgrClient.h"
 #include "mon/MonClient.h"
 #include "msg/Dispatcher.h"
 #include "msg/Messenger.h"
@@ -18,13 +21,15 @@ namespace nvosd::osd {
 
 class MonSession : public Dispatcher {
  public:
-  using MapHandler = std::function<void(ceph::ref_t<MOSDMap>)>;
+  // Gets, on the reactor, the monitor's messages for the OSD: maps and PG
+  // creates.
+  using MsgHandler = std::function<void(ceph::ref_t<Message>)>;
 
   // public_addrs: the address our msgr2 server listens on. The monitor
   // records the address this session announces as the OSD's public address,
   // so the session announces public_addrs instead of its own socket.
   MonSession(CephContext* cct, int whoami, entity_addrvec_t public_addrs,
-             rt::Reactor& reactor, MapHandler on_map);
+             rt::Reactor& reactor, MsgHandler on_msg);
   ~MonSession() override;
 
   // Blocking, before the reactor runs: connect, authenticate, fetch the
@@ -38,7 +43,12 @@ class MonSession : public Dispatcher {
   // Thread-safe.
   void subscribe_osdmap(epoch_t from);
   void got_osdmap(epoch_t e);
+  void subscribe_pg_creates(epoch_t from);
   void send(Message* m);  // takes the reference
+
+  // PG and OSD stats for the mgr: the reactor publishes a snapshot, the
+  // MgrClient (on Ceph's threads) reports the latest one.
+  void set_stats(ceph::ref_t<MPGStats> snapshot);
 
   const KeyStore* service_keys() const;
   // A cephx authorizer for connecting to a peer of this type (thread-safe).
@@ -55,10 +65,13 @@ class MonSession : public Dispatcher {
  private:
   CephContext* cct_;
   rt::Reactor& reactor_;
-  MapHandler on_map_;
+  MsgHandler on_msg_;
   ceph::async::io_context_pool poolctx_;
   std::unique_ptr<Messenger> msgr_;
   MonClient monc_;
+  MgrClient mgrc_;
+  std::mutex stats_lock_;
+  ceph::ref_t<MPGStats> stats_;
   bool started_ = false;
 };
 

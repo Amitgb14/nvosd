@@ -48,7 +48,7 @@ class Peers {
   void on_map(std::shared_ptr<const OSDMap> map, epoch_t up_epoch);
   // Peers to heartbeat (from the PGs); every up OSD is added while the
   // set is smaller than osd_heartbeat_min_peers, as Ceph does.
-  void set_hb_peers(int pg_owner, std::set<int> peers);
+  void set_hb_peers(uint64_t owner, std::set<int> peers);
   void handle_ping(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDPing> m);
   rt::Task<void> heartbeat_loop();
   void shutdown();
@@ -95,7 +95,7 @@ class Peers {
   std::shared_ptr<const OSDMap> map_;
   epoch_t up_epoch_ = 0;
   std::map<int, Peer> peers_;
-  std::map<int, std::set<int>> hb_by_owner_;  // owner (a PG id hash) -> peers
+  std::map<uint64_t, std::set<int>> hb_by_owner_;  // owner (a PG) -> peers
   bool stopping_ = false;
   Stats stats_;
 };

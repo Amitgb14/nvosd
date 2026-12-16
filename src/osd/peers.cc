@@ -142,7 +142,7 @@ void Peers::on_map(std::shared_ptr<const OSDMap> map, epoch_t up_epoch) {
   }
 }
 
-void Peers::set_hb_peers(int owner, std::set<int> peers) {
+void Peers::set_hb_peers(uint64_t owner, std::set<int> peers) {
   if (peers.empty()) hb_by_owner_.erase(owner);
   else hb_by_owner_[owner] = std::move(peers);
 }

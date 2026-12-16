@@ -1,0 +1,473 @@
+#include "osd/pg.h"
+
+#include <iostream>
+
+#include "common/dout.h"
+#include "include/Context.h"
+#include "messages/MOSDPGCreated.h"
+#include "osd/osd.h"
+#include "store/store.h"
+
+#define dout_subsys ceph_subsys_osd
+#undef dout_prefix
+#define dout_prefix gen_prefix(*_dout)
+
+namespace nvosd::osd {
+
+namespace {
+
+// Replicated pools: readable when we have the object, recoverable when
+// anyone has it (Ceph's ReplicatedBackend predicates).
+struct ReadablePred : IsPGReadablePredicate {
+  pg_shard_t whoami;
+  explicit ReadablePred(pg_shard_t w) : whoami(w) {}
+  bool operator()(const std::set<pg_shard_t>& have) const override { return have.count(whoami); }
+};
+struct RecoverablePred : IsPGRecoverablePredicate {
+  bool operator()(const std::set<pg_shard_t>& have) const override { return !have.empty(); }
+};
+
+// PGLog keeps the log and missing set protected; loading them from our
+// store needs write access (Ceph's own loaders are PGLog members).
+struct PGLogAccess : PGLog {
+  static IndexedLog& log_of(PGLog& p) { return p.*(&PGLogAccess::log); }
+  static pg_missing_tracker_t& missing_of(PGLog& p) { return p.*(&PGLogAccess::missing); }
+};
+
+// Cluster-log lines from PeeringState: to our stderr.
+struct ClogSink : OstreamTemp::OstreamTempSink {
+  void do_log(clog_type t, std::stringstream& ss) override {
+    if (t >= CLOG_WARN) std::cerr << "cluster log: " << ss.str() << std::endl;
+  }
+};
+ClogSink clog_sink;
+
+const ceph::bufferlist* omap_get(const store::Onode& on, std::string_view k) {
+  auto it = on.omap.find(k);
+  return it == on.omap.end() ? nullptr : &it->second;
+}
+
+}  // namespace
+
+PG::PG(Osd& osd, spg_t pgid, OSDMapRef map)
+    : osd_(osd),
+      pgid_(pgid),
+      whoami_(osd.whoami(), pgid.shard),
+      pgmeta_oid_(pgid.make_pgmeta_oid()),
+      ps_(osd.cct(), whoami_, pgid,
+          PGPool(map, pgid.pool(), *map->get_pg_pool(pgid.pool()),
+                 map->get_pool_name(pgid.pool())),
+          map, PG_FEATURE_CLASSIC_ALL, this, this) {
+  ps_.set_backend_predicates(new ReadablePred(whoami_), new RecoverablePred());
+}
+
+PG::~PG() = default;
+
+std::ostream& PG::gen_prefix(std::ostream& out) const {
+  return out << "nvosd osd." << whoami_.osd << " pg " << pgid_ << " ";
+}
+CephContext* PG::get_cct() const { return osd_.cct(); }
+unsigned PG::get_subsys() const { return ceph_subsys_osd; }
+
+// ------------------------------------------------------------ lifecycle
+
+void PG::init_new(const PGCreateInfo& ci, PeeringCtx& ctx) {
+  auto map = ps_.get_osdmap();
+  std::vector<int> up, acting;
+  int up_primary, acting_primary;
+  map->pg_to_up_acting_osds(pgid_.pgid, &up, &up_primary, &acting, &acting_primary);
+  int role = OSDMap::calc_pg_role(whoami_, acting);
+  const pg_pool_t* pool = map->get_pg_pool(pgid_.pool());
+  ctx.transaction.create_collection(coll_t(pgid_), pgid_.get_split_bits(pool->get_pg_num()));
+  init_pg_ondisk(ctx.transaction, pgid_, pool);
+  ps_.init(role, up, up_primary, acting, acting_primary, ci.history, ci.past_intervals,
+           ctx.transaction);
+}
+
+int PG::load(std::string* err) {
+  const store::Onode* on = osd_.store().lookup(pgmeta_oid_.hobj);
+  if (!on) {
+    *err = "no pgmeta object";
+    return -ENOENT;
+  }
+  pg_info_t info;
+  PastIntervals past_intervals;
+  try {
+    auto* v = omap_get(*on, infover_key);
+    auto* i = omap_get(*on, info_key);
+    auto* b = omap_get(*on, biginfo_key);
+    if (!v || !i || !b) {
+      *err = "incomplete PG info";
+      return -EINVAL;
+    }
+    __u8 struct_v;
+    auto p = v->cbegin();
+    decode(struct_v, p);
+    if (struct_v < pg_compat_struct_v) {
+      *err = "PG info too old (v" + std::to_string(struct_v) + ")";
+      return -EINVAL;
+    }
+    p = i->cbegin();
+    decode(info, p);
+    p = b->cbegin();
+    decode(past_intervals, p);
+    decode(info.purged_snaps, p);
+    if (auto* f = omap_get(*on, fastinfo_key); f && f->length()) {
+      pg_fast_info_t fast;
+      p = f->cbegin();
+      decode(fast, p);
+      fast.try_apply_to(&info);
+    }
+  } catch (const ceph::buffer::error& e) {
+    *err = std::string("corrupt PG info: ") + e.what();
+    return -EINVAL;
+  }
+
+  // The log, as PGLog::read_log_and_missing reads it from omap.
+  int r = ps_.init_from_disk_state(
+      std::move(info), std::move(past_intervals), [&](PGLog& pglog) -> int {
+        const pg_info_t& inf = ps_.get_info();
+        eversion_t can_rollback_to = inf.last_update;
+        eversion_t rollback_info_trimmed_to;
+        std::list<pg_log_entry_t> entries;
+        std::list<pg_log_dup_t> dups;
+        auto& missing = PGLogAccess::missing_of(pglog);
+        missing.may_include_deletes = false;
+        try {
+          for (auto& [key, val] : on->omap) {
+            if (key[0] == '_') continue;
+            auto bp = val.cbegin();
+            if (key == "divergent_priors") {
+              *err = "legacy divergent_priors in PG log";
+              return -EINVAL;
+            } else if (key == "can_rollback_to") {
+              decode(can_rollback_to, bp);
+            } else if (key == "rollback_info_trimmed_to") {
+              decode(rollback_info_trimmed_to, bp);
+            } else if (key == "may_include_deletes_in_missing") {
+              missing.may_include_deletes = true;
+            } else if (key.starts_with("missing")) {
+              hobject_t oid;
+              pg_missing_item item;
+              decode(oid, bp);
+              decode(item, bp);
+              missing.add(oid, std::move(item));
+            } else if (key.starts_with("dup_")) {
+              pg_log_dup_t dup;
+              decode(dup, bp);
+              dups.push_back(dup);
+            } else {
+              pg_log_entry_t e;
+              e.decode_with_checksum(bp);
+              entries.push_back(e);
+            }
+          }
+        } catch (const ceph::buffer::error& e) {
+          *err = std::string("corrupt PG log: ") + e.what();
+          return -EINVAL;
+        }
+        if (inf.pgid.is_no_shard()) rollback_info_trimmed_to = inf.last_update;
+        PGLogAccess::log_of(pglog) =
+            PGLog::IndexedLog(inf.last_update, inf.log_tail, can_rollback_to,
+                              rollback_info_trimmed_to, std::move(entries), std::move(dups));
+        missing.flush();
+        return 0;
+      });
+  if (r < 0) return r;
+
+  auto map = ps_.get_osdmap();
+  std::vector<int> up, acting;
+  int up_primary, acting_primary;
+  map->pg_to_up_acting_osds(pgid_.pgid, &up, &up_primary, &acting, &acting_primary);
+  ps_.init_primary_up_acting(up, acting, up_primary, acting_primary);
+  ps_.set_role(OSDMap::calc_pg_role(whoami_, acting));
+  return 0;
+}
+
+void PG::handle_initialize(PeeringCtx& ctx) {
+  ps_.handle_event(PeeringState::Initialize{}, &ctx);
+}
+
+void PG::advance_map(OSDMapRef next, PeeringCtx& ctx) {
+  std::vector<int> up, acting;
+  int up_primary, acting_primary;
+  next->pg_to_up_acting_osds(pgid_.pgid, &up, &up_primary, &acting, &acting_primary);
+  ps_.advance_map(next, ps_.get_osdmap(), up, up_primary, acting, acting_primary, ctx);
+}
+
+void PG::activate_map(PeeringCtx& ctx) {
+  ps_.activate_map(ctx);
+}
+
+void PG::do_peering_event(PGPeeringEventRef evt, PeeringCtx& ctx) {
+  if (deleted_) return;
+  if (ps_.pg_has_reset_since(evt->get_epoch_requested()) ||
+      ps_.pg_has_reset_since(evt->get_epoch_sent())) {
+    ldout(osd_.cct(), 10) << "ignoring " << evt->get_desc() << ": pg has reset" << dendl;
+    return;
+  }
+  ldout(osd_.cct(), 10) << "handling " << evt->get_desc() << dendl;
+  ps_.handle_event(evt, &ctx);
+  ps_.write_if_dirty(ctx.transaction);
+}
+
+void PG::dispatch(PeeringCtx& ctx) {
+  // Peering waits for the monitors to record our up_thru (WaitUpThru).
+  if (ps_.get_need_up_thru()) osd_.send_alive(ps_.get_info().history.same_interval_since);
+  for (auto& [osd, msgs] : ctx.message_map)
+    for (auto& m : msgs) osd_.send_to_osd(osd, m);
+  ctx.message_map.clear();
+  if (!ctx.transaction.empty()) osd_.queue_transaction(*this, std::move(ctx.transaction));
+  ctx.reset_transaction();
+}
+
+void PG::commit_finished() {
+  if (--inflight_ == 0 && flush_waiting_) {
+    flush_waiting_ = false;
+    epoch_t e = get_osdmap_epoch();
+    queue_event(std::make_shared<PGPeeringEvent>(e, e, PeeringState::IntervalFlush()));
+  }
+}
+
+void PG::queue_event(PGPeeringEventRef evt, float delay) {
+  osd_.queue_pg_event(pgid_, std::move(evt), delay);
+}
+
+// ------------------------------------------------------------- listener
+
+void PG::prepare_write(pg_info_t& info, pg_info_t& last_written_info,
+                       PastIntervals& past_intervals, PGLog& pglog, bool dirty_info,
+                       bool dirty_big_info, bool need_write_epoch,
+                       ObjectStore::Transaction& t) {
+  std::map<std::string, ceph::bufferlist> km;
+  std::string key_to_remove;
+  if (dirty_big_info || dirty_info) {
+    int r = prepare_info_keymap(osd_.cct(), &km, &key_to_remove, get_osdmap_epoch(), info,
+                                last_written_info, past_intervals, dirty_big_info,
+                                need_write_epoch, true, nullptr, this);
+    ceph_assert(r == 0);
+  }
+  pglog.write_log_and_missing(t, &km, coll_t(pgid_), pgmeta_oid_,
+                              ps_.get_pgpool().info.require_rollback());
+  if (!km.empty()) t.omap_setkeys(coll_t(pgid_), pgmeta_oid_, km);
+  if (!key_to_remove.empty()) t.omap_rmkey(coll_t(pgid_), pgmeta_oid_, key_to_remove);
+}
+
+void PG::send_cluster_message(int osd, MessageRef m, epoch_t, bool) {
+  osd_.send_to_osd(osd, std::move(m));
+}
+
+void PG::send_pg_created(pg_t pgid) { osd_.send_to_mon(new MOSDPGCreated(pgid)); }
+
+ceph::signedspan PG::get_mnow() const { return osd_.peers().mnow(); }
+
+HeartbeatStampsRef PG::get_hb_stamps(int peer) { return osd_.peers().stamps(peer); }
+
+// One pending timer each: a newer schedule replaces the older (crimson
+// cancels its timer the same way).
+void PG::schedule_renew_lease(epoch_t plr, ceph::timespan delay) {
+  uint64_t g = ++renew_gen_;
+  Osd* osd = &osd_;
+  spg_t pgid = pgid_;
+  osd_.after(std::chrono::duration<float>(delay).count(), [osd, pgid, g, plr] {
+    PG* pg = osd->find_pg(pgid);
+    if (pg && pg->renew_gen_ == g)
+      osd->queue_pg_event(pgid, std::make_shared<PGPeeringEvent>(plr, plr, RenewLease()));
+  });
+}
+
+void PG::queue_check_readable(epoch_t lpr, ceph::timespan delay) {
+  uint64_t g = ++readable_gen_;
+  Osd* osd = &osd_;
+  spg_t pgid = pgid_;
+  osd_.after(std::chrono::duration<float>(delay).count(), [osd, pgid, g, lpr] {
+    PG* pg = osd->find_pg(pgid);
+    if (pg && pg->readable_gen_ == g)
+      osd->queue_pg_event(pgid,
+                          std::make_shared<PGPeeringEvent>(lpr, lpr, PeeringState::CheckReadable()));
+  });
+}
+
+void PG::recheck_readable() {
+  bool changed = false;
+  auto mnow = get_mnow();
+  if (ps_.state_test(PG_STATE_WAIT)) {
+    auto prior = ps_.get_prior_readable_until_ub();
+    if (mnow < prior) {
+      queue_check_readable(ps_.get_last_peering_reset(), prior - mnow);
+    } else {
+      ps_.state_clear(PG_STATE_WAIT);
+      ps_.clear_prior_readable_until_ub();
+      changed = true;
+    }
+  }
+  if (ps_.state_test(PG_STATE_LAGGY)) {
+    auto ru = ps_.get_readable_until();
+    if (ru != ru.zero() && mnow < ru) {
+      ps_.state_clear(PG_STATE_LAGGY);
+      changed = true;
+    }
+  }
+  if (changed) {
+    publish_stats_to_osd();
+    if (!ps_.state_test(PG_STATE_WAIT) && !ps_.state_test(PG_STATE_LAGGY))
+      osd_.pg_readable(pgid_);
+  }
+}
+
+unsigned PG::get_target_pg_log_entries() const {
+  auto* cct = osd_.cct();
+  unsigned num_pgs = osd_.num_pgs();
+  uint64_t target = cct->_conf.get_val<uint64_t>("osd_target_pg_log_entries_per_osd");
+  uint64_t min_e = cct->_conf.get_val<uint64_t>("osd_min_pg_log_entries");
+  uint64_t max_e = cct->_conf.get_val<uint64_t>("osd_max_pg_log_entries");
+  if (num_pgs > 0 && target > 0) return std::clamp<uint64_t>(target / num_pgs, min_e, max_e);
+  return min_e;
+}
+
+bool PG::try_flush_or_schedule_async() {
+  if (inflight_ == 0) return true;
+  flush_waiting_ = true;  // IntervalFlush when the last commit completes
+  return false;
+}
+
+void PG::schedule_event_after(PGPeeringEventRef event, float delay) {
+  queue_event(std::move(event), delay);
+}
+
+// No reservation scheduler yet: grant at once.
+void PG::request_local_background_io_reservation(unsigned, PGPeeringEventURef on_grant,
+                                                 PGPeeringEventURef) {
+  queue_event(PGPeeringEventRef(std::move(on_grant)));
+}
+void PG::request_remote_recovery_reservation(unsigned, PGPeeringEventURef on_grant,
+                                             PGPeeringEventURef) {
+  queue_event(PGPeeringEventRef(std::move(on_grant)));
+}
+
+void PG::schedule_event_on_commit(ObjectStore::Transaction& t, PGPeeringEventRef on_commit) {
+  Osd* osd = &osd_;
+  spg_t pgid = pgid_;
+  t.register_on_commit(new LambdaContext(
+      [osd, pgid, on_commit](int) { osd->queue_pg_event(pgid, on_commit); }));
+}
+
+void PG::update_heartbeat_peers(std::set<int> peers) {
+  osd_.peers().set_hb_peers((uint64_t(pgid_.pool()) << 32) | pgid_.ps(), std::move(peers));
+}
+
+void PG::queue_want_pg_temp(const std::vector<int>& wanted) {
+  osd_.want_pg_temp(pgid_.pgid, wanted);
+}
+void PG::clear_want_pg_temp() { osd_.clear_want_pg_temp(pgid_.pgid); }
+
+void PG::publish_stats_to_osd() {
+  if (!ps_.is_primary()) return;
+  if (auto s = ps_.prepare_stats_for_publish(pg_stats_, object_stat_collection_t()))
+    pg_stats_ = std::move(s);
+}
+
+void PG::on_change(ObjectStore::Transaction&) { osd_.pg_interval_change(pgid_); }
+
+void PG::on_activate_complete() {
+  epoch_t e = get_osdmap_epoch();
+  if (ps_.needs_recovery()) {
+    queue_event(std::make_shared<PGPeeringEvent>(e, e, PeeringState::DoRecovery()));
+  } else if (ps_.needs_backfill()) {
+    queue_event(std::make_shared<PGPeeringEvent>(e, e, PeeringState::RequestBackfill()));
+  } else {
+    queue_event(std::make_shared<PGPeeringEvent>(e, e, PeeringState::AllReplicasRecovered()));
+  }
+  publish_stats_to_osd();
+  osd_.pg_readable(pgid_);
+}
+
+void PG::on_removal(ObjectStore::Transaction& t) {
+  Osd* osd = &osd_;
+  spg_t pgid = pgid_;
+  epoch_t e = get_osdmap_epoch();
+  t.register_on_commit(new LambdaContext([osd, pgid, e](int) {
+    osd->queue_pg_event(pgid, std::make_shared<PGPeeringEvent>(e, e, PeeringState::DeleteSome()));
+  }));
+}
+
+std::pair<ghobject_t, bool> PG::do_delete_work(ObjectStore::Transaction& t, ghobject_t next) {
+  const auto& pool = ps_.get_pgpool().info;
+  hobject_t start = next.hobj.is_min() ? pgid_.pgid.get_hobj_start() : next.hobj;
+  hobject_t end = pgid_.pgid.get_hobj_end(pool.get_pg_num());
+  uint32_t batch = osd_.cct()->_conf->osd_target_transaction_size;
+  hobject_t after;
+  auto objs = osd_.store().list_range(start, end, batch + 1, &after);
+  // A pool's last PG ends at the global maximum: stop at the pool's end.
+  std::erase_if(objs, [&](const hobject_t& o) { return o.pool != int64_t(pgid_.pool()); });
+  coll_t cid(pgid_);
+  Osd* osd = &osd_;
+  spg_t pgid = pgid_;
+  epoch_t e = get_osdmap_epoch();
+  bool only_meta = objs.size() <= 1 && (objs.empty() || objs[0] == pgmeta_oid_.hobj);
+  if (only_meta) {
+    t.remove(cid, pgmeta_oid_);
+    t.remove_collection(cid);
+    ps_.set_delete_complete();
+    deleted_ = true;
+    t.register_on_commit(new LambdaContext([osd, pgid](int) { osd->remove_pg(pgid); }));
+    return {ghobject_t(end), false};
+  }
+  for (auto& o : objs)
+    if (o != pgmeta_oid_.hobj) t.remove(cid, ghobject_t(o));
+  t.register_on_commit(new LambdaContext([osd, pgid, e](int) {
+    osd->queue_pg_event(pgid, std::make_shared<PGPeeringEvent>(e, e, PeeringState::DeleteSome()));
+  }));
+  // Restart from the beginning: what we removed is gone by then.
+  return {ghobject_t(), true};
+}
+
+epoch_t PG::cluster_osdmap_trim_lower_bound() { return osd_.trim_lower_bound(); }
+
+void PG::on_backfill_reserved() {
+  std::cerr << "pg " << pgid_ << " needs backfill: not implemented yet (M4); ops on it wait"
+            << std::endl;
+}
+
+void PG::on_recovery_reserved() {
+  std::cerr << "pg " << pgid_ << " needs recovery: not implemented yet (M4); ops on it wait"
+            << std::endl;
+}
+
+namespace {
+struct LogHandler : PGLog::LogEntryHandler {
+  ObjectStore::Transaction* t;
+  coll_t cid;
+  LogHandler(ObjectStore::Transaction* t, coll_t c) : t(t), cid(c) {}
+  void rollback(const pg_log_entry_t&) override {
+    ceph_abort_msg("rollback of a PG log entry: not used by replicated pools");
+  }
+  void rollforward(const pg_log_entry_t&) override {}
+  void trim(const pg_log_entry_t&) override {}
+  void trim_after_remove(const pg_log_entry_t&) override {}
+  void remove(const hobject_t& hoid) override { t->remove(cid, ghobject_t(hoid)); }
+  void try_stash(const hobject_t&, version_t) override {}
+  void partial_write(pg_info_t*, eversion_t, const pg_log_entry_t&) override {}
+};
+}  // namespace
+
+PGLog::LogEntryHandlerRef PG::get_log_handler(ObjectStore::Transaction& t) {
+  return std::make_unique<LogHandler>(&t, coll_t(pgid_));
+}
+
+void PG::rebuild_missing_set_with_deletes(PGLog&) {
+  ceph_abort_msg("rebuild_missing_set_with_deletes: not supported (pre-Luminous PG logs)");
+}
+
+PerfCounters& PG::get_peering_perf() { return osd_.perf_rs(); }
+PerfCounters& PG::get_perf_logger() { return osd_.perf_osd(); }
+
+void PG::log_state_enter(const char* state) {
+  ldout(osd_.cct(), 5) << "enter " << state << dendl;
+}
+
+OstreamTemp PG::get_clog_info() { return OstreamTemp(CLOG_INFO, &clog_sink); }
+OstreamTemp PG::get_clog_error() { return OstreamTemp(CLOG_ERROR, &clog_sink); }
+OstreamTemp PG::get_clog_debug() { return OstreamTemp(CLOG_DEBUG, &clog_sink); }
+
+}  // namespace nvosd::osd

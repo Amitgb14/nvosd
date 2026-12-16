@@ -437,6 +437,9 @@ TEST_F(StoreTest, CephTransactionTranslates) {
     ghobject_t o(obj("x")), meta(obj("meta"));
     ceph::os::Transaction t;
     t.create_collection(cid, 4);
+    ceph::bufferlist hint;
+    ceph::encode(uint32_t(8), hint);
+    t.collection_hint(cid, ceph::os::Transaction::COLL_HINT_EXPECTED_NUM_OBJECTS, hint);
     t.touch(cid, meta);
     auto hello = bl("hello");
     t.write(cid, o, 0, 5, hello);

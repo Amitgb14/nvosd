@@ -19,6 +19,7 @@
 #include "auth/AuthRegistry.h"
 #include "auth/KeyRing.h"
 #include "common/entity_name.h"
+#include "msg/Connection.h"
 #include "msg/Message.h"
 #include "msg/async/compression_onwire.h"
 #include "msg/async/crypto_onwire.h"
@@ -30,6 +31,27 @@
 namespace nvosd::net {
 
 class Msgr2Server;
+class Msgr2Conn;
+
+// Ceph code reads things from m->get_connection() (peer features, type,
+// address; some replies go through it), so every message we decode gets
+// one of these, standing for our connection.
+class CephConnection : public Connection {
+ public:
+  CephConnection(CephContext* cct, std::weak_ptr<Msgr2Conn> c) : Connection(cct, nullptr), c_(c) {}
+  bool is_connected() override;
+  int send_msg(MessageRef&& m) override;
+  void send_keepalive() override {}
+  void mark_down() override;
+  void mark_disposable() override {}
+  void shutdown() override { mark_down(); }
+  entity_addr_t get_peer_socket_addr() const override { return socket_addr_; }
+  void set_socket_addr(const entity_addr_t& a) { socket_addr_ = a; }
+
+ private:
+  std::weak_ptr<Msgr2Conn> c_;
+  entity_addr_t socket_addr_;
+};
 
 class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
  public:
@@ -112,6 +134,7 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   bool writing_ = false;
   bool closed_ = false;
   bool client_ = false;
+  ceph::ref_t<CephConnection> ceph_con_;  // made after the handshake
   std::function<void()> on_close_;
 };
 

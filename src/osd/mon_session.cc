@@ -3,6 +3,7 @@
 #include "auth/RotatingKeyRing.h"
 #include "common/Cond.h"
 #include "common/errno.h"
+#include "messages/MOSDPGCreate2.h"
 #include "msg/async/AsyncMessenger.h"
 
 namespace nvosd::osd {
@@ -21,15 +22,16 @@ class AnnouncingMessenger : public AsyncMessenger {
 }  // namespace
 
 MonSession::MonSession(CephContext* cct, int whoami, entity_addrvec_t public_addrs,
-                       rt::Reactor& reactor, MapHandler on_map)
+                       rt::Reactor& reactor, MsgHandler on_msg)
     : Dispatcher(cct),
       cct_(cct),
       reactor_(reactor),
-      on_map_(std::move(on_map)),
+      on_msg_(std::move(on_msg)),
       poolctx_(1),
       msgr_(new AnnouncingMessenger(cct, entity_name_t::OSD(whoami),
                                     public_addrs.front().get_nonce(), public_addrs)),
-      monc_(cct, poolctx_) {}
+      monc_(cct, poolctx_),
+      mgrc_(cct, msgr_.get(), &monc_.monmap) {}
 
 MonSession::~MonSession() { shutdown(); }
 
@@ -40,6 +42,7 @@ int MonSession::start(double timeout, std::string* err) {
   }
   msgr_->set_default_policy(Messenger::Policy::lossy_client(0));
   monc_.set_messenger(msgr_.get());
+  msgr_->add_dispatcher_tail(&mgrc_);
   msgr_->add_dispatcher_tail(this);
   msgr_->start();
   started_ = true;
@@ -56,12 +59,25 @@ int MonSession::start(double timeout, std::string* err) {
     *err = "no rotating service keys from the monitors: " + cpp_strerror(r);
     return r;
   }
+  mgrc_.set_pgstats_cb([this]() -> MPGStats* {
+    std::lock_guard l(stats_lock_);
+    auto* m = new MPGStats(monc_.get_fsid(), stats_ ? stats_->epoch : 0);
+    if (stats_) {
+      m->osd_stat = stats_->osd_stat;
+      m->pg_stat = stats_->pg_stat;
+    }
+    return m;
+  });
+  mgrc_.init();
+  monc_.sub_want("mgrmap", 0, 0);
+  monc_.renew_subs();
   return 0;
 }
 
 void MonSession::shutdown() {
   if (!started_) return;
   started_ = false;
+  mgrc_.shutdown();
   monc_.shutdown();
   msgr_->shutdown();
   msgr_->wait();
@@ -80,14 +96,29 @@ void MonSession::subscribe_osdmap(epoch_t from) {
 
 void MonSession::got_osdmap(epoch_t e) { monc_.sub_got("osdmap", e); }
 
+void MonSession::subscribe_pg_creates(epoch_t from) {
+  if (monc_.sub_want("osd_pg_creates", from, 0)) monc_.renew_subs();
+}
+
 void MonSession::send(Message* m) { monc_.send_mon_message(m); }
+
+void MonSession::set_stats(ceph::ref_t<MPGStats> snapshot) {
+  std::lock_guard l(stats_lock_);
+  stats_ = std::move(snapshot);
+}
 
 const KeyStore* MonSession::service_keys() const { return monc_.rotating_secrets.get(); }
 
 bool MonSession::ms_dispatch(Message* m) {
-  if (m->get_type() != CEPH_MSG_OSD_MAP) return false;
-  auto map = ceph::ref_t<MOSDMap>(static_cast<MOSDMap*>(m), false);
-  reactor_.post([this, map = std::move(map)]() mutable { on_map_(std::move(map)); });
+  switch (m->get_type()) {
+    case CEPH_MSG_OSD_MAP:
+    case MSG_OSD_PG_CREATE2:
+      break;
+    default:
+      return false;
+  }
+  auto ref = ceph::ref_t<Message>(m, false);
+  reactor_.post([this, ref = std::move(ref)]() mutable { on_msg_(std::move(ref)); });
   return true;
 }
 

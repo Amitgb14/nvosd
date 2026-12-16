@@ -24,6 +24,24 @@ namespace {
 }
 }  // namespace
 
+// ------------------------------------------------------- CephConnection
+
+bool CephConnection::is_connected() {
+  auto c = c_.lock();
+  return c && !c->closed();
+}
+
+int CephConnection::send_msg(MessageRef&& m) {
+  auto c = c_.lock();
+  if (!c || c->closed()) return -ENOTCONN;
+  c->send(std::move(m));
+  return 0;
+}
+
+void CephConnection::mark_down() {
+  if (auto c = c_.lock()) c->close();
+}
+
 // ---------------------------------------------------------------- server
 
 Msgr2Server::Msgr2Server(CephContext* cct, const KeyStore* keys,
@@ -434,6 +452,15 @@ void Msgr2Conn::handle_message(segment_bls_t& segments) {
   if (!raw) protocol_error("cannot decode message type " + std::to_string(h2.type));
   auto m = ceph::ref_t<Message>(raw, false);
   if (m->get_seq() <= in_seq_) return;  // old message, drop
+  if (!ceph_con_) {
+    ceph_con_ = ceph::make_ref<CephConnection>(srv_.cct_, weak_from_this());
+    ceph_con_->set_peer_type(peer_name_.type());
+    ceph_con_->set_peer_id(peer_name_.num());
+    ceph_con_->set_features(features_);
+    ceph_con_->set_socket_addr(peer_socket_addr_);
+    ceph_con_->set_peer_addr(peer_socket_addr_);
+  }
+  m->set_connection(ceph_con_);
   in_seq_ = m->get_seq();
   srv_.handler_(shared_from_this(), std::move(m));
 }
