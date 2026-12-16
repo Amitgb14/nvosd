@@ -44,10 +44,10 @@ class StoreTest : public ::testing::Test {
   void run(F&& f) {
     rt::Reactor r;
     bool done = false;
-    rt::spawn([&]() -> rt::Task<void> {
+    rt::spawn_fn([&]() -> rt::Task<void> {
       co_await f();
       done = true;
-    }());
+    });
     r.run();
     ASSERT_TRUE(done);
   }

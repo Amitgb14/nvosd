@@ -118,4 +118,17 @@ inline Detached run_detached(Task<void> t) { co_await std::move(t); }
 // reactor. The task frees itself when done.
 inline void spawn(Task<void> t) { detail::run_detached(std::move(t)); }
 
+// Spawn a lambda coroutine. Never write spawn([&]() -> Task<void> {...}()):
+// the coroutine frame keeps only a pointer to the lambda, a temporary that
+// dies at the end of that statement, so its captures dangle. spawn_fn moves
+// the lambda into a frame that outlives the call.
+template <typename F>
+Task<void> invoke_owned(F f) {
+  co_await f();
+}
+template <typename F>
+void spawn_fn(F f) {
+  spawn(invoke_owned(std::move(f)));
+}
+
 }  // namespace nvosd::rt

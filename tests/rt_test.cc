@@ -33,7 +33,7 @@ Task<int> throws() {
 TEST(Task, ChainsValuesWithoutTheReactor) {
   Reactor r;
   int got = 0;
-  spawn([&]() -> Task<void> { got = co_await chain(1000); }());
+  spawn_fn([&]() -> Task<void> { got = co_await chain(1000); });
   r.run();
   EXPECT_EQ(got, 1000 * 999 / 2 + 1000);
 }
@@ -41,13 +41,13 @@ TEST(Task, ChainsValuesWithoutTheReactor) {
 TEST(Task, PropagatesExceptions) {
   Reactor r;
   std::string msg;
-  spawn([&]() -> Task<void> {
+  spawn_fn([&]() -> Task<void> {
     try {
       co_await throws();
     } catch (const std::exception& e) {
       msg = e.what();
     }
-  }());
+  });
   r.run();
   EXPECT_EQ(msg, "boom");
 }
@@ -122,11 +122,11 @@ TEST(Reactor, SocketPairMovesBigPayload) {
   for (size_t i = 0; i < payload.size(); i += 4093) payload[i] = char('a' + i % 26);
   std::string got;
   spawn(write_all(a, payload));
-  spawn([&]() -> Task<void> {
+  spawn_fn([&]() -> Task<void> {
     got = co_await read_n(b, payload.size());
     Reactor::current().unwatch(sv[0]);
     Reactor::current().unwatch(sv[1]);
-  }());
+  });
   r.run();
   EXPECT_EQ(got.size(), payload.size());
   EXPECT_TRUE(got == payload);
@@ -146,12 +146,12 @@ TEST(Reactor, DirectIoWriteThenRead) {
   AlignedBuf w(8192), rd(8192);
   for (size_t i = 0; i < w.size(); ++i) w.data()[i] = char(i * 7);
   long wres = 0, rres = 0, sres = -1;
-  spawn([&]() -> Task<void> {
+  spawn_fn([&]() -> Task<void> {
     auto& re = Reactor::current();
     wres = co_await re.pwrite(fd, w.data(), w.size(), 65536);
     sres = co_await re.fdatasync(fd);
     rres = co_await re.pread(fd, rd.data(), rd.size(), 65536);
-  }());
+  });
   r.run();
   EXPECT_EQ(wres, 8192);
   EXPECT_EQ(sres, 0);
@@ -164,12 +164,12 @@ TEST(Reactor, DirectIoWriteThenRead) {
 TEST(Reactor, PollModeRunsTheSameCode) {
   Reactor r(ReactorOptions{.poll = true});
   int n = 0;
-  spawn([&]() -> Task<void> {
+  spawn_fn([&]() -> Task<void> {
     for (int i = 0; i < 3; ++i) {
       co_await Reactor::current().sleep_for(1ms);
       ++n;
     }
-  }());
+  });
   r.run();
   EXPECT_EQ(n, 3);
 }

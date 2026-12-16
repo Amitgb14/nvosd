@@ -135,7 +135,10 @@ class Store {
   // Reads see every committed transaction.
   rt::Task<int> read(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out);
   const Onode* lookup(const hobject_t& o) const;
-  std::vector<hobject_t> list(int64_t pool, uint32_t max) const;
+  // Objects in [begin, end) in hobject_t sort order, at most max. *next is
+  // the first object not returned, or end when the range is exhausted.
+  std::vector<hobject_t> list_range(const hobject_t& begin, const hobject_t& end,
+                                    uint32_t max, hobject_t* next) const;
 
   rt::Task<void> checkpoint();
   rt::Task<void> close();  // checkpoint, wait for I/O, close the device

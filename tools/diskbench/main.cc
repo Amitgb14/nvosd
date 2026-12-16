@@ -56,7 +56,7 @@ int main(int argc, char** argv) {
   lat.reserve(count);
   long err = 0;
 
-  spawn([&]() -> Task<void> {
+  spawn_fn([&]() -> Task<void> {
     auto& re = Reactor::current();
     uint64_t blocks = size / bs;
     for (uint64_t i = 0; i < count + 100; ++i) {  // first 100 are warm-up
@@ -68,7 +68,7 @@ int main(int argc, char** argv) {
       if (res != long(bs)) { err = res; co_return; }
       if (i >= 100) lat.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
     }
-  }());
+  });
   r.run();
   close(fd);
   if (err) { std::fprintf(stderr, "write failed: %s\n", std::strerror(-err)); return 1; }

@@ -893,13 +893,13 @@ const Onode* Store::lookup(const hobject_t& o) const {
   return it == impl_->objects.end() ? nullptr : &it->second;
 }
 
-std::vector<hobject_t> Store::list(int64_t pool, uint32_t max) const {
+std::vector<hobject_t> Store::list_range(const hobject_t& begin, const hobject_t& end,
+                                         uint32_t max, hobject_t* next) const {
   std::vector<hobject_t> out;
-  for (auto& [oid, on] : impl_->objects) {
-    if (oid.pool != pool) continue;
-    out.push_back(oid);
-    if (out.size() >= max) break;
-  }
+  auto it = impl_->objects.lower_bound(begin);
+  for (; it != impl_->objects.end() && it->first < end && out.size() < max; ++it)
+    out.push_back(it->first);
+  *next = (it != impl_->objects.end() && it->first < end) ? it->first : end;
   return out;
 }
 

@@ -1,9 +1,15 @@
 // nvosd-osd: the OSD daemon.
 //
 // Usage: nvosd-osd --osd-data DIR -c ceph.conf [--addr IP] [--port N] [--poll]
+//                  [--durability lab|plp|flush] [--mkfs [--size GiB]]
 //   DIR holds 'fsid' (the OSD's uuid, from 'ceph osd new') and 'keyring';
 //   the OSD id is the directory's name (scripts/test-cluster.sh create-osd).
+//   The store is DIR/block (an image file, or a symlink to a block device).
+//   --mkfs formats it and exits.
+#include <signal.h>
 #include <unistd.h>
+
+#include <thread>
 
 #include <filesystem>
 #include <fstream>
@@ -22,13 +28,18 @@ int main(int argc, const char** argv) {
   auto args = argv_to_vec(argc, argv);
   std::string data, addr = "127.0.0.1";
   int port = 0;
-  bool poll = false;
+  bool poll = false, mkfs = false;
+  std::string durability = "lab";
+  uint64_t size_gib = 4;
   for (auto i = args.begin(); i != args.end();) {
     std::string val;
     if (ceph_argparse_witharg(args, i, &val, "--osd-data", (char*)nullptr)) data = val;
     else if (ceph_argparse_witharg(args, i, &val, "--addr", (char*)nullptr)) addr = val;
     else if (ceph_argparse_witharg(args, i, &val, "--port", (char*)nullptr)) port = std::stoi(val);
     else if (ceph_argparse_flag(args, i, "--poll", (char*)nullptr)) poll = true;
+    else if (ceph_argparse_flag(args, i, "--mkfs", (char*)nullptr)) mkfs = true;
+    else if (ceph_argparse_witharg(args, i, &val, "--size", (char*)nullptr)) size_gib = std::stoull(val);
+    else if (ceph_argparse_witharg(args, i, &val, "--durability", (char*)nullptr)) durability = val;
     else ++i;  // ceph options, handled by global_init
   }
   if (data.empty()) {
@@ -50,6 +61,38 @@ int main(int argc, const char** argv) {
     std::cerr << "cannot read the OSD uuid from " << data << "/fsid\n";
     return 2;
   }
+  cfg.store_path = (fs::path(data) / "block").string();
+  if (durability == "lab") cfg.store_opts.durability = nvosd::store::Durability::kLab;
+  else if (durability == "plp") cfg.store_opts.durability = nvosd::store::Durability::kPlp;
+  else if (durability == "flush") cfg.store_opts.durability = nvosd::store::Durability::kFlush;
+  else {
+    std::cerr << "--durability must be lab, plp or flush\n";
+    return 2;
+  }
+
+  if (mkfs) {
+    nvosd::rt::Reactor reactor;
+    int r = -1;
+    nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
+      r = co_await nvosd::store::Store::mkfs(cfg.store_path, size_gib << 30, cfg.store_opts);
+    });
+    reactor.run();
+    if (r < 0) {
+      std::cerr << "mkfs " << cfg.store_path << ": " << strerror(-r) << "\n";
+      return 1;
+    }
+    std::cout << "formatted " << cfg.store_path << " (" << size_gib << " GiB)\n";
+    return 0;
+  }
+
+  // SIGINT/SIGTERM: blocked in every thread, taken by a waiter thread that
+  // asks the reactor for a clean stop (mark down, checkpoint).
+  sigset_t sigs;
+  sigemptyset(&sigs);
+  sigaddset(&sigs, SIGINT);
+  sigaddset(&sigs, SIGTERM);
+  pthread_sigmask(SIG_BLOCK, &sigs, nullptr);
+
   std::string name = "osd." + std::to_string(id);
   std::string keyring = (fs::path(data) / "keyring").string();
   args.push_back("-n");
@@ -77,8 +120,27 @@ int main(int argc, const char** argv) {
     std::cerr << "nvosd-osd: " << err << "\n";
     return 1;
   }
-  std::cout << name << " listening on " << cfg.public_addrs << std::endl;
-  nvosd::rt::spawn(osd.serve(listener));
+  std::cout << name << " listening on " << cfg.public_addrs << ", store "
+            << cfg.store_path << " (" << durability << ")" << std::endl;
+  int rc = 0;
+  nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
+    rc = co_await osd.run(listener);
+    if (rc < 0) reactor.stop();
+  });
+  std::thread([&] {
+    int sig;
+    sigwait(&sigs, &sig);
+    reactor.post([&] {
+      nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
+        std::cout << "stopping" << std::endl;
+        co_await osd.stop();
+        reactor.stop();
+      });
+    });
+  }).detach();
   reactor.run();
-  return 0;
+  auto& st = osd.stats();
+  std::cout << "ops " << st.ops << " (writes " << st.writes << ", reads " << st.reads
+            << ", errors " << st.errors << ", misdirected " << st.misdirected << ")" << std::endl;
+  return rc < 0 ? 1 : 0;
 }
