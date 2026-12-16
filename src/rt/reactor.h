@@ -136,6 +136,9 @@ class Reactor {
   void add_timer(Clock::time_point t, std::coroutine_handle<> h);
   void run_timers();
   void reap_aio();
+  // Ops wait here while the aio context is full (aio_depth in flight).
+  bool submit_aio(AioOp* op);
+  void submit_pending_aio();
   void poll_events(bool block);
   void run_posted();
 
@@ -144,6 +147,7 @@ class Reactor {
   int aio_efd_ = -1;
   io_context_t aio_ = nullptr;
   unsigned aio_inflight_ = 0;
+  std::deque<AioOp*> aio_pending_;
   bool stopping_ = false;
   bool keep_alive_ = false;
   int post_efd_ = -1;

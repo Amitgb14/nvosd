@@ -15,7 +15,8 @@
 //   at the first record that is torn or whose data checksum does not match.
 // - Durability: kPlp and kLab issue no flushes (power-loss-protected NVMe,
 //   or a lab machine where losing the newest writes on power loss is
-//   acceptable); kFlush opens the device O_DSYNC (each write durable).
+//   acceptable); kFlush (volatile write cache) makes commits durable with
+//   a group fdatasync: one flush covers every commit written before it.
 //
 // Later (design doc): B-tree instead of the in-memory index, one shard per
 // core, small writes inside the log record, per-4K checksums on reads.
@@ -118,6 +119,7 @@ struct StoreStats {
   uint64_t next_lsn = 0, durable_lsn = 0;
   uint64_t checkpoints = 0;
   uint64_t replayed_records = 0;
+  uint64_t flushes = 0;
 };
 
 class Store {

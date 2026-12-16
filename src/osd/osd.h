@@ -37,11 +37,14 @@ class Osd {
   Osd(CephContext* cct, OsdConfig cfg, rt::Reactor& reactor);
   ~Osd();
 
-  // Blocking startup before the reactor runs: monitor session, CRUSH
-  // location. Returns 0 or -errno; *err explains.
+  // On the reactor, first: mount the store (fails if another process has
+  // it), before we say anything to the cluster.
+  rt::Task<int> mount(std::string* err);
+  // Blocking, before the reactor serves: monitor session, CRUSH location.
+  // Returns 0 or -errno; *err explains.
   int start(std::string* err);
-  // On the reactor: mount the store, boot, serve until stop().
-  rt::Task<int> run(net::TcpListener& listener);
+  // On the reactor: boot, serve until stop().
+  rt::Task<void> run(net::TcpListener& listener);
   // On the reactor: tell the monitor we go down, close the store.
   rt::Task<void> stop();
 

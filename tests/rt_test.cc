@@ -161,6 +161,34 @@ TEST(Reactor, DirectIoWriteThenRead) {
   unlink(path);
 }
 
+// More concurrent I/O than the aio context holds: the excess waits in the
+// reactor instead of failing with EAGAIN.
+TEST(Reactor, AioBeyondQueueDepthWaits) {
+  char path[] = "/var/tmp/nvosd-rt-XXXXXX";
+  int tfd = mkstemp(path);
+  ASSERT_GE(tfd, 0);
+  close(tfd);
+  int fd = open(path, O_RDWR | O_DIRECT);
+  ASSERT_GE(fd, 0);
+  ASSERT_EQ(ftruncate(fd, 512 * 4096), 0);
+  for (bool poll : {false, true}) {
+    Reactor r(ReactorOptions{.poll = poll, .aio_depth = 4});
+    AlignedBuf buf(4096);
+    std::memset(buf.data(), 'q', 4096);
+    int ok = 0, bad = 0;
+    for (int i = 0; i < 512; ++i)
+      spawn_fn([&, i]() -> Task<void> {
+        long n = co_await Reactor::current().pwrite(fd, buf.data(), 4096, uint64_t(i) * 4096);
+        (n == 4096 ? ok : bad)++;
+      });
+    r.run();
+    EXPECT_EQ(ok, 512) << "poll=" << poll;
+    EXPECT_EQ(bad, 0);
+  }
+  close(fd);
+  unlink(path);
+}
+
 TEST(Reactor, PollModeRunsTheSameCode) {
   Reactor r(ReactorOptions{.poll = true});
   int n = 0;

@@ -1,6 +1,7 @@
 #include "store/store.h"
 
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -126,8 +127,14 @@ struct Store::Impl {
   uint64_t next_lsn = 1;
   uint64_t head_v = 0;  // next record position
   uint64_t tail_v = 0;  // oldest position still needed (last checkpoint)
-  rt::Watermark durable;  // value = first lsn not yet durable
-  std::map<uint64_t, bool> completed;  // lsn -> done, above durable
+  // value = first lsn whose I/O has not completed (contiguously)
+  rt::Watermark written;
+  // value = first lsn not yet durable (== written, except in flush mode
+  // where a group fdatasync moves it)
+  rt::Watermark durable;
+  std::map<uint64_t, bool> completed;  // lsn -> done, above written
+  bool flushing = false;
+  uint64_t flushes = 0;
   rt::Watermark tail_moved;  // value = tail_v
 
   // Checkpoints.
@@ -141,6 +148,14 @@ struct Store::Impl {
   // ------------------------------------------------------------ helpers
 
   uint64_t phys(uint64_t v) const { return sb.log_off + v % sb.log_size; }
+
+  // A write failed: the store stops. Wake every waiter; each sees `failed`.
+  void fail_store() {
+    failed = true;
+    written.advance(UINT64_MAX);
+    durable.advance(UINT64_MAX);
+    tail_moved.advance(UINT64_MAX);
+  }
 
   rt::Task<int> pwrite_all(const char* buf, size_t len, uint64_t off) {
     long res = co_await r.pwrite(fd, buf, len, off);
@@ -302,12 +317,39 @@ struct Store::Impl {
 
   void complete(uint64_t lsn) {
     completed[lsn] = true;
-    uint64_t v = durable.value();
+    uint64_t v = written.value();
     while (completed.count(v)) {
       completed.erase(v);
       ++v;
     }
-    durable.advance(v);
+    written.advance(v);
+    if (opts.durability != Durability::kFlush) {
+      durable.advance(v);
+    } else if (!flushing && durable.value() < written.value()) {
+      flushing = true;
+      rt::spawn(flusher());
+    }
+  }
+
+  // Flush mode: group commit. One fdatasync covers every record and data
+  // write completed before it started; commits completing meanwhile are
+  // covered by the next round.
+  rt::Task<void> flusher() {
+    while (durable.value() < written.value()) {
+      uint64_t target = written.value();
+      if (co_await device_flush() < 0) {
+        fail_store();
+        break;
+      }
+      ++flushes;
+      durable.advance(target);
+    }
+    flushing = false;
+  }
+  rt::Task<int> device_flush() {
+    long res = co_await r.fdatasync(fd);
+    if (res == -EINVAL || res == -EOPNOTSUPP) res = ::fdatasync(fd) < 0 ? -errno : 0;  // no aio fsync
+    co_return int(res);
   }
 
   // ---------------------------------------------------------- checkpoint
@@ -430,10 +472,15 @@ struct Store::Impl {
     uint64_t lsn = next_lsn, tail = head_v;
     ceph::bufferlist index = encode_index();
     co_await durable.wait_for(lsn);  // every record before it is durable
+    if (failed) {
+      ckpt_lock.unlock();
+      co_return;
+    }
     int slot = 1 - ckpt_slot;
     int rc = co_await write_checkpoint(slot, ckpt_seq + 1, lsn, tail, std::move(index));
+    if (rc == 0 && opts.durability == Durability::kFlush) rc = co_await device_flush();
     if (rc < 0) {
-      failed = true;  // cannot free log space; commits will fail
+      fail_store();  // cannot free log space; commits will fail
       ckpt_lock.unlock();
       co_return;
     }
@@ -618,6 +665,7 @@ struct Store::Impl {
       if (failed) co_return -EIO;
       if (!ckpt_lock.locked()) rt::spawn(checkpoint());
       co_await tail_moved.wait_for(tail_v + 1);
+      if (failed) co_return -EIO;
     }
 
     std::vector<std::pair<rt::AlignedBuf, uint64_t>> recs;  // buffer, vpos
@@ -676,11 +724,12 @@ struct Store::Impl {
     for (auto& d : data) rt::spawn(io(this, d.buf.data(), d.buf.size(), d.off, &wg, &err));
     co_await wg.wait();
     if (err < 0) {
-      failed = true;  // the index already has the change; stop accepting writes
-      co_return err;
+      fail_store();  // the index already has the change; stop accepting writes
+      co_return -EIO;
     }
     for (uint64_t l = first_lsn; l <= lsn; ++l) complete(l);
     co_await durable.wait_for(lsn + 1);
+    if (failed) co_return -EIO;
     maybe_checkpoint();
     co_return 0;
   }
@@ -746,16 +795,24 @@ Store::~Store() {
 }
 
 namespace {
+// Opens the device and takes an exclusive lock on it, so that two
+// processes never write one store. -errno on failure (-EBUSY if locked).
 int open_device(const std::string& path, Durability d, bool create) {
   int flags = O_RDWR | O_DIRECT | O_CLOEXEC | (create ? O_CREAT : 0);
-  if (d == Durability::kFlush) flags |= O_DSYNC;
-  return ::open(path.c_str(), flags, 0600);
+  int fd = ::open(path.c_str(), flags, 0600);
+  if (fd < 0) return -errno;
+  if (::flock(fd, LOCK_EX | LOCK_NB) < 0) {
+    int e = errno == EWOULDBLOCK ? EBUSY : errno;
+    ::close(fd);
+    return -e;
+  }
+  return fd;
 }
 }  // namespace
 
 rt::Task<int> Store::mkfs(const std::string& path, uint64_t size, StoreOptions opts) {
   int fd = open_device(path, opts.durability, true);
-  if (fd < 0) co_return -errno;
+  if (fd < 0) co_return fd;
   struct stat st;
   fstat(fd, &st);
   if (S_ISREG(st.st_mode)) {
@@ -814,7 +871,8 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
   impl->opts = opts;
   impl->fd = open_device(path, opts.durability, false);
   if (impl->fd < 0) {
-    *err = path + ": " + std::strerror(errno);
+    *err = path + ": " + (impl->fd == -EBUSY ? std::string("in use by another process")
+                                            : std::string(std::strerror(-impl->fd)));
     co_return nullptr;
   }
   Store* s = new Store(std::move(impl));
@@ -868,6 +926,7 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
 
   while (co_await m.replay_one()) {
   }
+  m.written.advance(m.next_lsn);
   m.durable.advance(m.next_lsn);
   m.tail_moved.advance(m.tail_v);
 
@@ -923,6 +982,7 @@ StoreStats Store::stats() const {
   s.durable_lsn = m.durable.value();
   s.checkpoints = m.checkpoints;
   s.replayed_records = m.replayed;
+  s.flushes = m.flushes;
   return s;
 }
 

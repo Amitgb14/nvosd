@@ -1,0 +1,2 @@
+== nosync run1: nvosd=lab(epoll), bluestore=nosync nvbench
+== nosync run2: nvosd=lab(epoll), bluestore=nosync nvbench

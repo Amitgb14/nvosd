@@ -42,7 +42,7 @@ class StoreTest : public ::testing::Test {
   // Run a coroutine to completion on a fresh reactor.
   template <typename F>
   void run(F&& f) {
-    rt::Reactor r;
+    rt::Reactor r(rt::ReactorOptions{.aio_depth = aio_depth});
     bool done = false;
     rt::spawn_fn([&]() -> rt::Task<void> {
       co_await f();
@@ -63,6 +63,7 @@ class StoreTest : public ::testing::Test {
     co_return r < 0 ? "<" + std::to_string(r) + ">" : str(out);
   }
 
+  unsigned aio_depth = 256;
   std::string path;
   StoreOptions opts{.durability = store::Durability::kLab,
                     .log_size = 4 << 20,
@@ -218,6 +219,67 @@ TEST_F(StoreTest, FullDeviceReturnsEnospc) {
     Txn t2;
     t2.write(obj("g"), 0, bl(mb));
     EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+    co_await s->close();
+  });
+}
+
+TEST_F(StoreTest, FlushModeGroupsCommits) {
+  opts.durability = store::Durability::kFlush;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    int done = 0;
+    rt::WaitGroup wg;
+    wg.add(64);
+    for (int i = 0; i < 64; ++i)
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        Txn t;
+        t.write(obj("g" + std::to_string(i)), 0, bl("x"));
+        if (co_await s->commit(std::move(t)) == 0) ++done;
+        wg.done();
+      });
+    co_await wg.wait();
+    EXPECT_EQ(done, 64);
+    auto st = s->stats();
+    EXPECT_GE(st.flushes, 1u);
+    EXPECT_LT(st.flushes, 64u);  // grouped
+    EXPECT_EQ(st.durable_lsn, st.next_lsn);
+    co_await s->close();
+  });
+}
+
+// Far more concurrent commits than the aio queue holds (regression: the
+// overflow failed with EAGAIN, then every later commit hung).
+TEST_F(StoreTest, ManyConcurrentCommitsOnASmallAioQueue) {
+  aio_depth = 8;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    int ok = 0;
+    rt::WaitGroup wg;
+    wg.add(2000);
+    for (int i = 0; i < 2000; ++i)
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        Txn t;
+        t.write(obj("c" + std::to_string(i % 300)), 0, bl(std::to_string(i)));
+        if (co_await s->commit(std::move(t)) == 0) ++ok;
+        wg.done();
+      });
+    co_await wg.wait();
+    EXPECT_EQ(ok, 2000);
+    co_await s->close();
+  });
+}
+
+TEST_F(StoreTest, SecondOpenIsRefused) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    std::string err;
+    auto s2 = co_await Store::open(path, opts, &err);
+    EXPECT_FALSE(s2);
+    EXPECT_NE(err.find("in use"), std::string::npos) << err;
+    EXPECT_LT(co_await Store::mkfs(path, 64 << 20, opts), 0);  // nor reformatted
     co_await s->close();
   });
 }

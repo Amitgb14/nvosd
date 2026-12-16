@@ -116,6 +116,16 @@ int main(int argc, const char** argv) {
 
   nvosd::osd::Osd osd(cct.get(), cfg, reactor);
   std::string err;
+  int mrc = 0;
+  nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
+    mrc = co_await osd.mount(&err);
+    reactor.stop();
+  });
+  reactor.run();
+  if (mrc < 0) {
+    std::cerr << "nvosd-osd: cannot mount the store: " << err << "\n";
+    return 1;
+  }
   if (int r = osd.start(&err); r < 0) {
     std::cerr << "nvosd-osd: " << err << "\n";
     return 1;
@@ -123,10 +133,7 @@ int main(int argc, const char** argv) {
   std::cout << name << " listening on " << cfg.public_addrs << ", store "
             << cfg.store_path << " (" << durability << ")" << std::endl;
   int rc = 0;
-  nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
-    rc = co_await osd.run(listener);
-    if (rc < 0) reactor.stop();
-  });
+  nvosd::rt::spawn(osd.run(listener));
   std::thread([&] {
     int sig;
     sigwait(&sigs, &sig);

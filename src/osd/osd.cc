@@ -60,32 +60,31 @@ int Osd::start(std::string* err) {
   return 0;
 }
 
-rt::Task<int> Osd::run(net::TcpListener& listener) {
-  std::string err;
-  store_ = co_await store::Store::open(cfg_.store_path, cfg_.store_opts, &err);
-  if (!store_) {
-    std::cerr << "nvosd-osd: cannot mount the store: " << err << std::endl;
-    co_return -EIO;
-  }
+rt::Task<int> Osd::mount(std::string* err) {
+  store_ = co_await store::Store::open(cfg_.store_path, cfg_.store_opts, err);
+  if (!store_) co_return -EIO;
   auto st = store_->stats();
   std::cout << "store mounted: " << st.objects << " objects, replayed "
             << st.replayed_records << " log records" << std::endl;
+  co_return 0;
+}
+
+rt::Task<void> Osd::run(net::TcpListener& listener) {
   mon_->subscribe_osdmap(0);  // boot follows the first map
   rt::spawn(beacon_loop());
   co_await server_->serve(listener);
-  co_return 0;
 }
 
 rt::Task<void> Osd::stop() {
   if (stopping_) co_return;
   stopping_ = true;
-  if (up_ && map_) {
+  if (up_ && map_ && mon_) {
     mon_->send(new MOSDMarkMeDown(mon_->fsid(), cfg_.whoami, cfg_.public_addrs,
                                   map_->get_epoch(), false));
     co_await reactor_.sleep_for(std::chrono::milliseconds(500));
   }
   if (store_) co_await store_->close();
-  mon_->shutdown();
+  if (mon_) mon_->shutdown();
 }
 
 // ------------------------------------------------------------------- maps

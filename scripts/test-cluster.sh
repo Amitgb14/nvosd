@@ -8,6 +8,14 @@
 #        scripts/test-cluster.sh ceph ARGS...          (any ceph command)
 #        scripts/test-cluster.sh create-osd            (prints the new id)
 #        scripts/test-cluster.sh env                   (CEPH_CONF, CEPH_KEYRING)
+#        scripts/test-cluster.sh bluestore-create [GiB] (classic BlueStore OSD
+#                                 on an image file; prints the id)
+#        scripts/test-cluster.sh bluestore-start ID [nosync]
+#        scripts/test-cluster.sh bluestore-stop ID
+#        scripts/test-cluster.sh nvosd-start ID [nvosd-osd options...]
+#        scripts/test-cluster.sh nvosd-stop ID   (SIGTERM, waits for exit)
+#   nosync: LD_PRELOAD shim making fsync/fdatasync no-ops (lab mode, for
+#   comparing with nvosd --durability lab; never for data you want).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 D=${NVOSD_CLUSTER:-$root/build/cluster}
@@ -87,15 +95,89 @@ create_osd() {
   echo "$id"
 }
 
+# Classic BlueStore OSD for comparisons. CRUSH device class "bluestore".
+osd_vols() { echo -v "$D/osd/$1:/var/lib/ceph/osd/ceph-$1:z" -v "$root/build:/nvosd-build:ro,z"; }
+bluestore_create() {
+  local size=${1:-4} id uuid
+  id=$(create_osd)
+  uuid=$(cat "$D/osd/$id/fsid")
+  # shellcheck disable=SC2046
+  "$RT" run --rm -i --net=host "${vols[@]}" $(osd_vols "$id") --entrypoint ceph-osd "$IMAGE" \
+    --mkfs -i "$id" --osd-uuid "$uuid" --osd-objectstore bluestore \
+    --bluestore-block-create=true --bluestore-block-size "$((size << 30))" \
+    --osd-data "/var/lib/ceph/osd/ceph-$id" --keyring "/var/lib/ceph/osd/ceph-$id/keyring" \
+    --default-log-to-file=false >/dev/null 2>&1
+  ceph_cmd osd crush add "osd.$id" 0.01 "host=$(hostname -s)" root=default >/dev/null
+  ceph_cmd osd crush rm-device-class "$id" >/dev/null 2>&1 || true
+  ceph_cmd osd crush set-device-class bluestore "$id" >/dev/null
+  echo "$id"
+}
+bluestore_start() {
+  local id=$1 env=()
+  [[ ${2:-} == nosync ]] && env=(-e LD_PRELOAD=/nvosd-build/nosync.so)
+  if [[ ${2:-} == nosync && ! -f $root/build/nosync.so ]]; then
+    printf 'int fsync(int fd){return 0;}\nint fdatasync(int fd){return 0;}\n' |
+      gcc -x c -shared -fPIC -nostdlib -O2 -o "$root/build/nosync.so" -
+  fi
+  "$RT" rm -f "nvosd-osd$id" >/dev/null 2>&1 || true
+  # shellcheck disable=SC2046
+  "$RT" run -d --name "nvosd-osd$id" --label nvosd=1 --net=host "${env[@]}" "${vols[@]}" \
+    $(osd_vols "$id") --entrypoint ceph-osd "$IMAGE" -f -i "$id" \
+    --osd-data "/var/lib/ceph/osd/ceph-$id" --keyring "/var/lib/ceph/osd/ceph-$id/keyring" \
+    --osd-class-update-on-start=false --osd-crush-update-on-start=false \
+    --default-log-to-file=false --default-log-to-stderr=true >/dev/null
+  for _ in $(seq 60); do
+    ceph_cmd osd dump -f json 2>/dev/null | python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if any(o['osd']==$id and o['up'] for o in d['osds']) else 1)" && break
+    sleep 1
+  done
+  ceph_cmd osd tree
+}
+
+# Our OSD, on the host. Log: build/osdID.log, pid: build/osdID.pid.
+nvosd_start() {
+  local id=$1; shift
+  local pidf=$root/build/osd$id.pid log=$root/build/osd$id.log
+  if [[ -f $pidf ]] && kill -0 "$(cat "$pidf")" 2>/dev/null; then
+    echo "osd.$id already running (pid $(cat "$pidf"))" >&2; return 1
+  fi
+  nohup "$root/build/nvosd/tools/osd/nvosd-osd" --osd-data "$D/osd/$id" -c "$D/etc/ceph.conf" "$@" \
+    >"$log" 2>&1 &
+  echo $! >"$pidf"
+  for _ in $(seq 60); do
+    grep -q "is up in epoch" "$log" && { cat "$log"; return 0; }
+    kill -0 "$(cat "$pidf")" 2>/dev/null || { cat "$log"; return 1; }
+    sleep 0.5
+  done
+  echo "osd.$id did not come up; see $log" >&2; return 1
+}
+nvosd_stop() {
+  local id=$1 pidf=$root/build/osd$1.pid pid
+  [[ -f $pidf ]] || return 0
+  pid=$(cat "$pidf")
+  if kill -TERM "$pid" 2>/dev/null; then
+    for _ in $(seq 120); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "osd.$id did not exit in 60s; killing" >&2; kill -9 "$pid"
+    fi
+  fi
+  rm -f "$pidf"
+  tail -1 "$root/build/osd$id.log"
+}
+
 status() { ceph_cmd -s; }
 
 case ${1:-} in
   up) up ;;
-  down) "$RT" rm -f nvosd-mgr nvosd-mon >/dev/null 2>&1 || true; echo "stopped (data kept in $D)" ;;
+  down) "$RT" ps -aq --filter label=nvosd=1 | xargs -r "$RT" rm -f >/dev/null 2>&1 || true; "$RT" rm -f nvosd-mgr nvosd-mon >/dev/null 2>&1 || true; echo "stopped (data kept in $D)" ;;
   purge) "$RT" rm -f nvosd-mgr nvosd-mon >/dev/null 2>&1 || true; "$RT" unshare rm -rf "$D"; echo "removed $D" ;;
   status) status ;;
   ceph) shift; ceph_cmd "$@" ;;
   create-osd) create_osd ;;
+  nvosd-start) shift; nvosd_start "$@" ;;
+  nvosd-stop) nvosd_stop "$2" ;;
+  bluestore-create) shift; bluestore_create "$@" ;;
+  bluestore-start) shift; bluestore_start "$@" ;;
+  bluestore-stop) "$RT" stop -t 30 "nvosd-osd$2" >/dev/null; "$RT" rm -f "nvosd-osd$2" >/dev/null ;;
   env) echo "export CEPH_CONF=$D/etc/ceph.conf CEPH_KEYRING=$D/etc/ceph.client.admin.keyring" ;;
-  *) sed -n '2,12p' "$0"; exit 2 ;;
+  *) sed -n '2,20p' "$0"; exit 2 ;;
 esac

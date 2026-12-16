@@ -89,14 +89,41 @@ bool Reactor::AioOp::await_suspend(std::coroutine_handle<> handle) {
   h = handle;
   cb.data = this;
   io_set_eventfd(&cb, r.aio_efd_);
-  iocb* p = &cb;
-  int n = io_submit(r.aio_, 1, &p);
-  if (n != 1) {
-    res = n < 0 ? n : -EAGAIN;
-    return false;  // resume at once with the error
+  if (r.aio_inflight_ >= r.opts_.aio_depth || !r.aio_pending_.empty()) {
+    r.aio_pending_.push_back(this);  // FIFO behind earlier waiters
+    return true;
   }
-  ++r.aio_inflight_;
-  return true;
+  if (r.submit_aio(this)) return true;
+  return false;  // resume at once with the error in res
+}
+
+// Returns true if the op was submitted or queued; false with op->res set
+// on a hard error.
+bool Reactor::submit_aio(AioOp* op) {
+  iocb* p = &op->cb;
+  int n = io_submit(aio_, 1, &p);
+  if (n == 1) {
+    ++aio_inflight_;
+    return true;
+  }
+  if (n == -EAGAIN || n == 0) {  // kernel queue full: retry on completion
+    aio_pending_.push_front(op);
+    return true;
+  }
+  op->res = n;
+  return false;
+}
+
+void Reactor::submit_pending_aio() {
+  while (!aio_pending_.empty() && aio_inflight_ < opts_.aio_depth) {
+    AioOp* op = aio_pending_.front();
+    aio_pending_.pop_front();
+    if (!submit_aio(op)) {
+      ready_.push_back(op->h);  // hard error: resume with op->res
+      continue;
+    }
+    if (!aio_pending_.empty() && aio_pending_.front() == op) break;  // EAGAIN
+  }
 }
 
 Reactor::AioOp Reactor::pwrite(int fd, const void* buf, size_t len, uint64_t off) {
@@ -202,7 +229,8 @@ void Reactor::poll_events(bool block) {
 }
 
 void Reactor::run() {
-  stopping_ = false;
+  // A stop() requested before run() (e.g. by a coroutine that failed
+  // before its first suspension) makes run() return at once.
   for (;;) {
     ++loops_;
     while (!ready_.empty()) {
@@ -211,19 +239,23 @@ void Reactor::run() {
       h.resume();
     }
     if (stopping_) break;
+    // (idle check below: nothing can ever wake us)
     if (!keep_alive_ && timers_.empty() && fds_.empty() && !aio_inflight_ &&
-        !have_posted_.load(std::memory_order_acquire))
-      break;  // nothing can ever wake us
+        aio_pending_.empty() && !have_posted_.load(std::memory_order_acquire))
+      break;
     if (opts_.poll) {
       reap_aio();  // check disk completions without waiting for the eventfd
       poll_events(false);
     } else {
-      poll_events(true);
+      // Do not sleep with queued aio and nothing in flight to wake us.
+      poll_events(aio_pending_.empty() || aio_inflight_ > 0);
     }
     reap_aio();
+    submit_pending_aio();
     run_timers();
     run_posted();
   }
+  stopping_ = false;  // the reactor may run again
 }
 
 }  // namespace nvosd::rt
