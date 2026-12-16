@@ -45,4 +45,16 @@ target_link_options(ceph_deps INTERFACE
 
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-unknown-pragmas)
 
+# Runtime: coroutine tasks and the per-core reactor (no Ceph dependency).
+add_library(nvosd_rt STATIC src/rt/reactor.cc)
+target_include_directories(nvosd_rt PUBLIC ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(nvosd_rt PUBLIC aio)
+
 add_subdirectory(tools/probe)
+add_subdirectory(tools/diskbench)
+
+enable_testing()
+find_package(GTest REQUIRED)
+add_executable(rt_test tests/rt_test.cc)
+target_link_libraries(rt_test PRIVATE nvosd_rt GTest::gtest_main)
+add_test(NAME rt_test COMMAND rt_test)

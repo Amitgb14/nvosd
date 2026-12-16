@@ -1,0 +1,153 @@
+// The per-core event loop. One Reactor per thread, never shared.
+//
+// Backend today: epoll (sockets, eventfd, timers via epoll_pwait2) and libaio
+// (O_DIRECT disk I/O, completions signalled on an eventfd). io_uring is the
+// planned production backend behind the same interface; it is disabled on
+// the development host (kernel.io_uring_disabled=2).
+#pragma once
+
+#include <libaio.h>
+
+#include <chrono>
+#include <coroutine>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <queue>
+#include <sys/uio.h>
+#include <unordered_map>
+#include <vector>
+
+#include "rt/task.h"
+
+namespace nvosd::rt {
+
+using Clock = std::chrono::steady_clock;
+
+class Reactor;
+
+// Readiness state of one non-blocking fd (edge-triggered).
+class FdWatch {
+ public:
+  int fd() const { return fd_; }
+
+  struct Awaiter {
+    FdWatch& w;
+    bool write;
+    bool await_ready() const noexcept { return write ? w.wready_ : w.rready_; }
+    void await_suspend(std::coroutine_handle<> h) noexcept {
+      (write ? w.writer_ : w.reader_) = h;
+    }
+    void await_resume() const noexcept {}
+  };
+  // After a read/write returned EAGAIN: clear readiness, then await.
+  Awaiter readable() { rready_ = false; return {*this, false}; }
+  Awaiter writable() { wready_ = false; return {*this, true}; }
+
+ private:
+  friend class Reactor;
+  explicit FdWatch(int fd) : fd_(fd) {}
+  int fd_;
+  bool rready_ = true, wready_ = true;
+  std::coroutine_handle<> reader_, writer_;
+};
+
+struct ReactorOptions {
+  // Spin instead of sleeping in epoll: lowest latency, burns the core.
+  bool poll = false;
+  unsigned aio_depth = 256;
+};
+
+class Reactor {
+ public:
+  explicit Reactor(ReactorOptions opts = {});
+  ~Reactor();
+  Reactor(const Reactor&) = delete;
+  Reactor& operator=(const Reactor&) = delete;
+
+  // The reactor of the calling thread (must exist).
+  static Reactor& current();
+
+  // Run until stop() is called and no work is ready.
+  void run();
+  void stop() { stopping_ = true; }
+
+  // Resume h on a later loop iteration.
+  void schedule(std::coroutine_handle<> h) { ready_.push_back(h); }
+
+  // Yield to other ready tasks.
+  auto yield() {
+    struct A {
+      Reactor& r;
+      bool await_ready() noexcept { return false; }
+      void await_suspend(std::coroutine_handle<> h) { r.schedule(h); }
+      void await_resume() noexcept {}
+    };
+    return A{*this};
+  }
+
+  // Timers.
+  auto sleep_until(Clock::time_point t) {
+    struct A {
+      Reactor& r;
+      Clock::time_point t;
+      bool await_ready() noexcept { return t <= Clock::now(); }
+      void await_suspend(std::coroutine_handle<> h) { r.add_timer(t, h); }
+      void await_resume() noexcept {}
+    };
+    return A{*this, t};
+  }
+  auto sleep_for(Clock::duration d) { return sleep_until(Clock::now() + d); }
+
+  // Watch a non-blocking fd. The watch lives until unwatch(fd).
+  FdWatch& watch(int fd);
+  void unwatch(int fd);
+
+  // Disk I/O (fd opened with O_DIRECT; buffers and offsets aligned).
+  // Result: bytes transferred, or -errno.
+  struct AioOp {
+    Reactor& r;
+    iocb cb{};
+    long res = 0;
+    std::coroutine_handle<> h;
+    bool await_ready() noexcept { return false; }
+    bool await_suspend(std::coroutine_handle<> handle);
+    long await_resume() noexcept { return res; }
+  };
+  AioOp pwrite(int fd, const void* buf, size_t len, uint64_t off);
+  AioOp pread(int fd, void* buf, size_t len, uint64_t off);
+  AioOp pwritev(int fd, const iovec* iov, int iovcnt, uint64_t off);
+  AioOp fdatasync(int fd);
+
+  // Counters for tests and metrics.
+  uint64_t loops() const { return loops_; }
+
+ private:
+  void add_timer(Clock::time_point t, std::coroutine_handle<> h);
+  void run_timers();
+  void reap_aio();
+  void poll_events(bool block);
+
+  ReactorOptions opts_;
+  int epfd_ = -1;
+  int aio_efd_ = -1;
+  io_context_t aio_ = nullptr;
+  unsigned aio_inflight_ = 0;
+  bool stopping_ = false;
+  uint64_t loops_ = 0;
+
+  std::deque<std::coroutine_handle<>> ready_;
+  struct Timer {
+    Clock::time_point t;
+    uint64_t seq;
+    std::coroutine_handle<> h;
+    bool operator>(const Timer& o) const {
+      return t != o.t ? t > o.t : seq > o.seq;
+    }
+  };
+  std::priority_queue<Timer, std::vector<Timer>, std::greater<>> timers_;
+  uint64_t timer_seq_ = 0;
+  std::unordered_map<int, std::unique_ptr<FdWatch>> fds_;
+};
+
+}  // namespace nvosd::rt

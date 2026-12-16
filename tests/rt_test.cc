@@ -1,0 +1,176 @@
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <gtest/gtest.h>
+
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "rt/aligned.h"
+#include "rt/reactor.h"
+#include "rt/task.h"
+
+using namespace nvosd::rt;
+using namespace std::chrono_literals;
+
+namespace {
+
+Task<int> add(int a, int b) { co_return a + b; }
+Task<int> chain(int n) {
+  int sum = 0;
+  for (int i = 0; i < n; ++i) sum += co_await add(i, 1);
+  co_return sum;
+}
+Task<int> throws() {
+  throw std::runtime_error("boom");
+  co_return 0;
+}
+
+TEST(Task, ChainsValuesWithoutTheReactor) {
+  Reactor r;
+  int got = 0;
+  spawn([&]() -> Task<void> { got = co_await chain(1000); }());
+  r.run();
+  EXPECT_EQ(got, 1000 * 999 / 2 + 1000);
+}
+
+TEST(Task, PropagatesExceptions) {
+  Reactor r;
+  std::string msg;
+  spawn([&]() -> Task<void> {
+    try {
+      co_await throws();
+    } catch (const std::exception& e) {
+      msg = e.what();
+    }
+  }());
+  r.run();
+  EXPECT_EQ(msg, "boom");
+}
+
+TEST(Reactor, TimersFireInOrder) {
+  Reactor r;
+  std::vector<int> order;
+  auto sleeper = [&](int id, auto d) -> Task<void> {
+    co_await Reactor::current().sleep_for(d);
+    order.push_back(id);
+  };
+  spawn(sleeper(3, 30ms));
+  spawn(sleeper(1, 10ms));
+  spawn(sleeper(2, 20ms));
+  r.run();
+  EXPECT_EQ(order, (std::vector<int>{1, 2, 3}));
+}
+
+TEST(Reactor, YieldInterleaves) {
+  Reactor r;
+  std::string s;
+  auto w = [&](char c) -> Task<void> {
+    for (int i = 0; i < 3; ++i) {
+      s += c;
+      co_await Reactor::current().yield();
+    }
+  };
+  spawn(w('a'));
+  spawn(w('b'));
+  r.run();
+  EXPECT_EQ(s, "ababab");
+}
+
+// Reads exactly n bytes from a non-blocking fd.
+Task<std::string> read_n(FdWatch& w, size_t n) {
+  std::string out;
+  char buf[4096];
+  while (out.size() < n) {
+    ssize_t k = ::read(w.fd(), buf, std::min(sizeof buf, n - out.size()));
+    if (k > 0) {
+      out.append(buf, k);
+    } else if (k < 0 && errno == EAGAIN) {
+      co_await w.readable();
+    } else {
+      break;
+    }
+  }
+  co_return out;
+}
+
+Task<void> write_all(FdWatch& w, std::string data) {
+  size_t off = 0;
+  while (off < data.size()) {
+    ssize_t k = ::write(w.fd(), data.data() + off, data.size() - off);
+    if (k > 0) {
+      off += k;
+    } else if (k < 0 && errno == EAGAIN) {
+      co_await w.writable();
+    } else {
+      co_return;
+    }
+  }
+}
+
+TEST(Reactor, SocketPairMovesBigPayload) {
+  Reactor r;
+  int sv[2];
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv), 0);
+  auto& a = r.watch(sv[0]);
+  auto& b = r.watch(sv[1]);
+  std::string payload(4 << 20, 'x');  // larger than socket buffers
+  for (size_t i = 0; i < payload.size(); i += 4093) payload[i] = char('a' + i % 26);
+  std::string got;
+  spawn(write_all(a, payload));
+  spawn([&]() -> Task<void> {
+    got = co_await read_n(b, payload.size());
+    Reactor::current().unwatch(sv[0]);
+    Reactor::current().unwatch(sv[1]);
+  }());
+  r.run();
+  EXPECT_EQ(got.size(), payload.size());
+  EXPECT_TRUE(got == payload);
+  close(sv[0]);
+  close(sv[1]);
+}
+
+TEST(Reactor, DirectIoWriteThenRead) {
+  char path[] = "/var/tmp/nvosd-rt-XXXXXX";
+  int fd = mkstemp(path);
+  ASSERT_GE(fd, 0);
+  close(fd);
+  fd = open(path, O_RDWR | O_DIRECT);
+  ASSERT_GE(fd, 0) << "O_DIRECT not supported on /var/tmp";
+  ASSERT_EQ(ftruncate(fd, 1 << 20), 0);
+  Reactor r;
+  AlignedBuf w(8192), rd(8192);
+  for (size_t i = 0; i < w.size(); ++i) w.data()[i] = char(i * 7);
+  long wres = 0, rres = 0, sres = -1;
+  spawn([&]() -> Task<void> {
+    auto& re = Reactor::current();
+    wres = co_await re.pwrite(fd, w.data(), w.size(), 65536);
+    sres = co_await re.fdatasync(fd);
+    rres = co_await re.pread(fd, rd.data(), rd.size(), 65536);
+  }());
+  r.run();
+  EXPECT_EQ(wres, 8192);
+  EXPECT_EQ(sres, 0);
+  EXPECT_EQ(rres, 8192);
+  EXPECT_EQ(std::memcmp(w.data(), rd.data(), 8192), 0);
+  close(fd);
+  unlink(path);
+}
+
+TEST(Reactor, PollModeRunsTheSameCode) {
+  Reactor r(ReactorOptions{.poll = true});
+  int n = 0;
+  spawn([&]() -> Task<void> {
+    for (int i = 0; i < 3; ++i) {
+      co_await Reactor::current().sleep_for(1ms);
+      ++n;
+    }
+  }());
+  r.run();
+  EXPECT_EQ(n, 3);
+}
+
+}  // namespace

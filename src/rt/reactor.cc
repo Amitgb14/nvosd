@@ -1,0 +1,195 @@
+#include "rt/reactor.h"
+
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+namespace nvosd::rt {
+
+namespace {
+thread_local Reactor* tls_reactor = nullptr;
+// epoll user data for the aio eventfd; fd watches use the FdWatch pointer.
+constexpr uint64_t kAioTag = 1;
+
+[[noreturn]] void fail(const char* what, int err) {
+  throw std::runtime_error(std::string(what) + ": " + std::strerror(err));
+}
+}  // namespace
+
+Reactor::Reactor(ReactorOptions opts) : opts_(opts) {
+  if (tls_reactor) throw std::logic_error("one Reactor per thread");
+  epfd_ = epoll_create1(EPOLL_CLOEXEC);
+  if (epfd_ < 0) fail("epoll_create1", errno);
+  aio_efd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (aio_efd_ < 0) fail("eventfd", errno);
+  if (int r = io_setup(opts_.aio_depth, &aio_); r < 0) fail("io_setup", -r);
+  epoll_event ev{};
+  ev.events = EPOLLIN;
+  ev.data.u64 = kAioTag;
+  if (epoll_ctl(epfd_, EPOLL_CTL_ADD, aio_efd_, &ev) < 0) fail("epoll_ctl", errno);
+  tls_reactor = this;
+}
+
+Reactor::~Reactor() {
+  if (aio_) io_destroy(aio_);
+  if (aio_efd_ >= 0) close(aio_efd_);
+  if (epfd_ >= 0) close(epfd_);
+  tls_reactor = nullptr;
+}
+
+Reactor& Reactor::current() {
+  if (!tls_reactor) throw std::logic_error("no Reactor on this thread");
+  return *tls_reactor;
+}
+
+void Reactor::add_timer(Clock::time_point t, std::coroutine_handle<> h) {
+  timers_.push(Timer{t, timer_seq_++, h});
+}
+
+void Reactor::run_timers() {
+  auto now = Clock::now();
+  while (!timers_.empty() && timers_.top().t <= now) {
+    ready_.push_back(timers_.top().h);
+    timers_.pop();
+  }
+}
+
+FdWatch& Reactor::watch(int fd) {
+  auto [it, inserted] = fds_.try_emplace(fd, nullptr);
+  if (!inserted) throw std::logic_error("fd already watched");
+  it->second.reset(new FdWatch(fd));
+  epoll_event ev{};
+  ev.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
+  ev.data.ptr = it->second.get();
+  if (epoll_ctl(epfd_, EPOLL_CTL_ADD, fd, &ev) < 0) {
+    int e = errno;
+    fds_.erase(it);
+    fail("epoll_ctl add", e);
+  }
+  return *it->second;
+}
+
+void Reactor::unwatch(int fd) {
+  epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr);
+  fds_.erase(fd);
+}
+
+bool Reactor::AioOp::await_suspend(std::coroutine_handle<> handle) {
+  h = handle;
+  cb.data = this;
+  io_set_eventfd(&cb, r.aio_efd_);
+  iocb* p = &cb;
+  int n = io_submit(r.aio_, 1, &p);
+  if (n != 1) {
+    res = n < 0 ? n : -EAGAIN;
+    return false;  // resume at once with the error
+  }
+  ++r.aio_inflight_;
+  return true;
+}
+
+Reactor::AioOp Reactor::pwrite(int fd, const void* buf, size_t len, uint64_t off) {
+  AioOp op{*this, {}, 0, {}};
+  io_prep_pwrite(&op.cb, fd, const_cast<void*>(buf), len, off);
+  return op;
+}
+Reactor::AioOp Reactor::pread(int fd, void* buf, size_t len, uint64_t off) {
+  AioOp op{*this, {}, 0, {}};
+  io_prep_pread(&op.cb, fd, buf, len, off);
+  return op;
+}
+Reactor::AioOp Reactor::pwritev(int fd, const iovec* iov, int iovcnt, uint64_t off) {
+  AioOp op{*this, {}, 0, {}};
+  io_prep_pwritev(&op.cb, fd, iov, iovcnt, off);
+  return op;
+}
+Reactor::AioOp Reactor::fdatasync(int fd) {
+  AioOp op{*this, {}, 0, {}};
+  io_prep_fdsync(&op.cb, fd);
+  return op;
+}
+
+void Reactor::reap_aio() {
+  if (!aio_inflight_) return;
+  io_event evs[64];
+  timespec zero{0, 0};
+  for (;;) {
+    int n = io_getevents(aio_, 0, 64, evs, &zero);
+    if (n <= 0) break;
+    for (int i = 0; i < n; ++i) {
+      auto* op = static_cast<AioOp*>(evs[i].data);
+      op->res = static_cast<long>(evs[i].res);
+      --aio_inflight_;
+      ready_.push_back(op->h);
+    }
+    if (n < 64) break;
+  }
+}
+
+void Reactor::poll_events(bool block) {
+  epoll_event evs[64];
+  timespec ts{0, 0};
+  timespec* tp = &ts;
+  if (block) {
+    if (timers_.empty()) {
+      tp = nullptr;
+    } else {
+      auto d = timers_.top().t - Clock::now();
+      auto ns = std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+      ts.tv_sec = ns / 1'000'000'000;
+      ts.tv_nsec = ns % 1'000'000'000;
+    }
+  }
+  int n = epoll_pwait2(epfd_, evs, 64, tp, nullptr);
+  if (n < 0) {
+    if (errno == EINTR) return;
+    fail("epoll_pwait2", errno);
+  }
+  for (int i = 0; i < n; ++i) {
+    if (evs[i].data.u64 == kAioTag) {
+      uint64_t cnt;
+      [[maybe_unused]] auto r = ::read(aio_efd_, &cnt, sizeof cnt);
+      continue;  // completions are reaped below
+    }
+    auto* w = static_cast<FdWatch*>(evs[i].data.ptr);
+    uint32_t e = evs[i].events;
+    if (e & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) {
+      w->rready_ = true;
+      if (w->reader_) ready_.push_back(std::exchange(w->reader_, {}));
+    }
+    if (e & (EPOLLOUT | EPOLLHUP | EPOLLERR)) {
+      w->wready_ = true;
+      if (w->writer_) ready_.push_back(std::exchange(w->writer_, {}));
+    }
+  }
+}
+
+void Reactor::run() {
+  stopping_ = false;
+  for (;;) {
+    ++loops_;
+    while (!ready_.empty()) {
+      auto h = ready_.front();
+      ready_.pop_front();
+      h.resume();
+    }
+    if (stopping_) break;
+    if (timers_.empty() && fds_.empty() && !aio_inflight_)
+      break;  // nothing can ever wake us
+    if (opts_.poll) {
+      reap_aio();  // check disk completions without waiting for the eventfd
+      poll_events(false);
+    } else {
+      poll_events(true);
+    }
+    reap_aio();
+    run_timers();
+  }
+}
+
+}  // namespace nvosd::rt
