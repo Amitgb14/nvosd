@@ -157,6 +157,7 @@ struct Store::Impl {
   uint64_t ckpt_seq = 0;
   int ckpt_slot = 0;  // slot holding the newest valid checkpoint
   rt::Mutex ckpt_lock;
+  rt::Mutex space_lock;  // commits waiting for log space, in order
   bool ckpt_wanted = false;
   uint64_t checkpoints = 0, replayed = 0;
   bool failed = false;
@@ -756,15 +757,28 @@ struct Store::Impl {
     uint64_t rec_len = rt::align_up(sizeof(RecHdr) + payload.length());
     if (rec_len + kBlock > sb.log_size / 4) co_return -E2BIG;
 
-    // Reserve log space (a wrap record may be needed first).
-    for (;;) {
+    // Reserve log space (a wrap record may be needed first). Commits that
+    // wait for space keep their order (space_lock is FIFO), and none passes
+    // a waiting one: callers (PG logs) rely on commits applying in order.
+    auto have_space = [&] {
       uint64_t lap_end = (head_v / sb.log_size + 1) * sb.log_size;
       uint64_t need = head_v + rec_len > lap_end ? (lap_end - head_v) + rec_len : rec_len;
-      if (head_v + need - tail_v <= sb.log_size) break;
-      if (failed) co_return -EIO;
-      if (!ckpt_lock.locked()) rt::spawn(checkpoint());
-      co_await tail_moved.wait_for(tail_v + 1);
-      if (failed) co_return -EIO;
+      return head_v + need - tail_v <= sb.log_size;
+    };
+    bool space_locked = false;
+    if (!space_lock.idle() || !have_space()) {
+      co_await space_lock.lock();
+      space_locked = true;
+      while (!have_space()) {
+        if (!failed) {
+          if (!ckpt_lock.locked()) rt::spawn(checkpoint());
+          co_await tail_moved.wait_for(tail_v + 1);
+        }
+        if (failed) {
+          space_lock.unlock();
+          co_return -EIO;
+        }
+      }
     }
 
     std::vector<std::pair<rt::AlignedBuf, uint64_t>> recs;  // buffer, vpos
@@ -799,6 +813,7 @@ struct Store::Impl {
     make_hdr(rb, lsn, head_v, rec_len, 0, &payload);
     recs.emplace_back(std::move(rb), head_v);
     head_v += rec_len;
+    if (space_locked) space_lock.unlock();
     uint64_t first_lsn = lsn - (recs.size() - 1);
 
     // Apply to the index now: later transactions build on this one.

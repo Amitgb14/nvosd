@@ -6,6 +6,7 @@
 #include "include/Context.h"
 #include "messages/MOSDPGCreated.h"
 #include "osd/osd.h"
+#include "store/ceph_txn.h"
 #include "store/store.h"
 
 #define dout_subsys ceph_subsys_osd
@@ -367,7 +368,12 @@ void PG::publish_stats_to_osd() {
     pg_stats_ = std::move(s);
 }
 
-void PG::on_change(ObjectStore::Transaction&) { osd_.pg_interval_change(pgid_); }
+void PG::on_change(ObjectStore::Transaction&) {
+  // Writes in flight are dropped; clients resend them after the interval
+  // change, and peering settles which shards have them.
+  cancel_repops();
+  osd_.pg_interval_change(pgid_);
+}
 
 void PG::on_activate_complete() {
   epoch_t e = get_osdmap_epoch();
@@ -469,5 +475,218 @@ void PG::log_state_enter(const char* state) {
 OstreamTemp PG::get_clog_info() { return OstreamTemp(CLOG_INFO, &clog_sink); }
 OstreamTemp PG::get_clog_error() { return OstreamTemp(CLOG_ERROR, &clog_sink); }
 OstreamTemp PG::get_clog_debug() { return OstreamTemp(CLOG_DEBUG, &clog_sink); }
+
+// ------------------------------------------------------------ replication
+//
+// As Ceph's ReplicatedBackend: the primary ships the object transaction and
+// the PG log entry to every acting (and recovery/backfill) shard, replicas
+// first, then commits its own copy; the client gets its reply when every
+// shard has the write on disk. Each shard writes its own PG log (in the
+// same store transaction as the data).
+
+ceph::ref_t<MOSDRepOp> PG::make_repop(const Repop& r, pg_shard_t to) {
+  auto wr = ceph::make_message<MOSDRepOp>(r.reqid, whoami_, spg_t(pgid_.pgid, to.shard), r.oid,
+                                          CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, r.epoch,
+                                          r.lpr, r.tid, r.v);
+  if (r.txn_d.length()) {
+    wr->set_txn_payload(r.txn_p);
+    wr->set_data(r.txn_d);
+  } else {
+    wr->set_data(r.txn_p);
+  }
+  wr->logbl = r.logbl;
+  wr->pg_stats = ps_.get_info().stats;
+  wr->pg_trim_to = r.trim_to;
+  wr->pg_committed_to = r.committed_to;
+  wr->set_priority(CEPH_MSG_PRIO_HIGH);
+  return wr;
+}
+
+rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, utime_t mtime,
+                               ObjectStore::Transaction t, const WriteInfo& w, eversion_t* v,
+                               version_t* uv) {
+  if (deleted_ || !ps_.is_primary() || !ps_.is_active()) co_return kCancelled;
+  const pg_info_t& info = ps_.get_info();
+  coll_t coll(pgid_);
+  ghobject_t goid(oid, ghobject_t::NO_GEN, pgid_.shard);
+
+  auto r = std::make_shared<Repop>();
+  r->tid = ++last_tid_;
+  r->oid = oid;
+  r->reqid = reqid;
+  r->v = eversion_t(get_osdmap_epoch(), info.last_update.version + 1);
+  r->lc = info.last_complete;
+  r->epoch = get_osdmap_epoch();
+  r->lpr = ps_.get_last_peering_reset();
+  *v = r->v;
+  *uv = std::max<version_t>(info.last_user_version, w.old_user_version) + 1;
+
+  if (w.exists) {
+    ceph::bufferlist mt, ver;
+    ceph::encode(mtime, mt);
+    ceph::encode(uint64_t(*uv), ver);
+    t.setattr(coll, goid, kMtimeAttr, mt);
+    t.setattr(coll, goid, store::kVersionAttr, ver);
+  }
+
+  std::vector<pg_log_entry_t> log;
+  log.emplace_back(w.exists ? pg_log_entry_t::MODIFY : pg_log_entry_t::DELETE, oid, r->v,
+                   info.last_update, *uv, reqid, mtime, 0);
+
+  object_stat_sum_t d;
+  d.num_objects = int(w.exists) - int(w.existed);
+  d.num_bytes = int64_t(w.new_size) - int64_t(w.old_size);
+  d.num_wr = 1;
+  d.num_wr_kb = (w.bytes_written + 1023) >> 10;
+  ps_.apply_op_stats(oid, d);
+
+  ps_.update_trim_to();
+  r->trim_to = ps_.get_pg_trim_to();
+  r->committed_to = ps_.get_pg_committed_to();
+  ps_.pre_submit_op(oid, log, r->v);
+
+  // Replicas first: their copies travel while we commit ours.
+  t.encode(r->txn_p, r->txn_d, ps_.get_min_peer_features());
+  ceph::encode(log, r->logbl);
+  for (auto& s : ps_.get_acting_recovery_backfill()) {
+    r->waiting.insert(s);
+    if (s != whoami_) osd_.send_to_osd(s.osd, make_repop(*r, s));
+  }
+
+  ps_.append_log(std::move(log), r->trim_to, r->v, r->committed_to, t, true, false);
+  Osd* osd = &osd_;
+  spg_t pgid = pgid_;
+  pg_shard_t me = whoami_;
+  ceph_tid_t tid = r->tid;
+  t.register_on_commit(new LambdaContext([osd, pgid, me, tid](int) {
+    if (PG* pg = osd->find_pg(pgid)) pg->repop_ack(tid, me, eversion_t());
+  }));
+  repops_[r->tid] = r;
+  osd_.queue_transaction(*this, std::move(t));
+
+  co_await r->done.wait();
+  co_return r->result;
+}
+
+void PG::repop_ack(ceph_tid_t tid, pg_shard_t from, eversion_t lcod) {
+  auto it = repops_.find(tid);
+  if (it == repops_.end()) return;  // cancelled, or a duplicate reply
+  Repop& r = *it->second;
+  if (!r.waiting.erase(from)) return;
+  if (from != whoami_) ps_.update_peer_last_complete_ondisk(from, lcod);
+  if (!r.waiting.empty()) return;
+  ps_.complete_write(r.v, r.lc);
+  r.result = 0;
+  r.done.set();
+  repops_.erase(it);
+}
+
+void PG::handle_repop_reply(ceph::ref_t<MOSDRepOpReply> m) {
+  m->finish_decode();
+  if (!(m->ack_type & CEPH_OSD_FLAG_ONDISK)) return;
+  repop_ack(m->get_tid(), m->from, m->get_last_complete_ondisk());
+}
+
+void PG::resend_repops(int osd) {
+  for (auto& [tid, r] : repops_)
+    for (auto& s : r->waiting)
+      if (s.osd == osd && s != whoami_) osd_.send_to_osd(osd, make_repop(*r, s));
+}
+
+void PG::cancel_repops() {
+  for (auto& [tid, r] : repops_) {
+    r->result = kCancelled;
+    r->done.set();
+  }
+  repops_.clear();
+}
+
+rt::Task<int> PG::wait_for_write(eversion_t v) {
+  for (auto& [tid, r] : repops_) {
+    if (r->v != v) continue;
+    auto keep = r;
+    co_await keep->done.wait();
+    co_return keep->result;
+  }
+  // Not in flight: committed everywhere, or its interval ended and peering
+  // has since made every shard agree on the log that holds it (Ceph
+  // answers such resends from the log, too).
+  co_return 0;
+}
+
+void PG::report_slow_writes(ceph::timespan age) {
+  auto now = ceph::mono_clock::now();
+  for (auto& [tid, r] : repops_) {
+    if (r->reported || now - r->started < age) continue;
+    r->reported = true;
+    std::cerr << "pg " << pgid_ << " slow write " << r->oid << " v" << r->v << " tid " << tid
+              << ": waiting for " << r->waiting << " since "
+              << std::chrono::duration<double>(now - r->started).count() << " s ("
+              << pg_state_string(ps_.get_state()) << ")" << std::endl;
+  }
+}
+
+bool PG::is_missing_anywhere(const hobject_t& oid) const {
+  if (ps_.get_pg_log().get_missing().is_missing(oid)) return true;
+  for (auto& [s, m] : ps_.get_peer_missing())
+    if (m.is_missing(oid)) return true;
+  return false;
+}
+
+void PG::reply_repop(const ceph::ref_t<MOSDRepOp>& m, eversion_t lc) {
+  auto r = ceph::make_message<MOSDRepOpReply>(m.get(), whoami_, 0, get_osdmap_epoch(),
+                                              m->get_min_epoch(), CEPH_OSD_FLAG_ONDISK);
+  r->set_last_complete_ondisk(lc);
+  r->set_priority(CEPH_MSG_PRIO_HIGH);
+  osd_.send_to_osd(m->get_source().num(), std::move(r));
+}
+
+void PG::handle_repop(ceph::ref_t<MOSDRepOp> m) {
+  m->finish_decode();
+  if (deleted_ || m->map_epoch < ps_.get_info().history.same_interval_since) return;  // old interval
+  int primary = m->get_source().num();
+  if (ps_.get_primary().osd != primary) return;
+  // Resent after a connection reset: in flight here (its reply follows its
+  // commit) or done.
+  if (m->version <= ps_.get_info().last_update) {
+    if (!replica_inflight_.count(m->version)) reply_repop(m, ps_.get_info().last_complete);
+    return;
+  }
+
+  ObjectStore::Transaction opt, t;
+  std::vector<pg_log_entry_t> log;
+  try {
+    auto p = const_cast<ceph::bufferlist&>(m->get_middle()).cbegin();
+    auto d = const_cast<ceph::bufferlist&>(m->get_data()).cbegin();
+    opt.decode(m->get_middle().length() != 0 ? p : d, d);
+    auto l = m->logbl.cbegin();
+    ceph::decode(log, l);
+  } catch (const ceph::buffer::error& e) {
+    std::cerr << "pg " << pgid_ << ": bad repop from osd." << primary << ": " << e.what()
+              << std::endl;
+    return;
+  }
+  ps_.update_stats([&](pg_history_t&, pg_stat_t& stats) {
+    stats = m->pg_stats;
+    return false;
+  });
+  eversion_t lc = ps_.get_info().last_complete;
+  ps_.append_log(std::move(log), m->pg_trim_to, m->version, m->pg_committed_to, t, true, false);
+  t.append(opt);
+  replica_inflight_.insert(m->version);
+  Osd* osd = &osd_;
+  spg_t pgid = pgid_;
+  eversion_t v = m->version;
+  epoch_t interval = ps_.get_info().history.same_interval_since;
+  t.register_on_commit(new LambdaContext([osd, pgid, v, lc, interval, m](int) {
+    PG* pg = osd->find_pg(pgid);
+    if (!pg) return;
+    pg->replica_inflight_.erase(v);
+    if (pg->ps_.get_info().history.same_interval_since != interval) return;
+    pg->ps_.update_last_complete_ondisk(lc);
+    pg->reply_repop(m, lc);
+  }));
+  osd_.queue_transaction(*this, std::move(t));
+}
 
 }  // namespace nvosd::osd

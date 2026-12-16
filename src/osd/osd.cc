@@ -32,9 +32,16 @@
 namespace nvosd::osd {
 
 namespace {
+
+// NVOSD_TRACE_OPS=1: one stderr line per client op event (debugging).
+const bool trace_ops = getenv("NVOSD_TRACE_OPS") != nullptr;
+#define OPTRACE(op, what) \
+  do { if (trace_ops) std::cerr << "op " << (op)->get_reqid() << " " << (op)->get_spg() << " " \
+                                << (op)->get_hobj().oid << " e" << (op)->get_map_epoch() << ": " \
+                                << what << std::endl; } while (0)
+
 // User xattrs are stored with Ceph's "_" prefix; "_" alone is reserved for
 // Ceph's object info, which we keep as "@mtime" etc. in our own names.
-constexpr const char* kMtimeAttr = "@mtime";
 std::string user_attr(const std::string& name) { return "_" + name; }
 
 // Our recent OSDMaps, in the store: the omap of one meta object, one key
@@ -90,6 +97,12 @@ int Osd::start(std::string* err) {
       });
   server_->set_authorizer_fn([this](int peer_type) { return mon_->build_authorizer(peer_type); });
   peers_ = std::make_unique<Peers>(cct_, cfg_.whoami, *server_, reactor_, *mon_);
+  // Repops to that OSD may be lost with the connection: send them again
+  // (replicas recognise the ones they already have by version).
+  peers_->on_reset = [this](int osd) {
+    for (auto& [id, pg] : pgs_)
+      if (pg->ps().is_primary()) pg->resend_repops(osd);
+  };
   return 0;
 }
 
@@ -362,11 +375,18 @@ rt::Task<void> Osd::pg_summary_loop() {
     std::string line;
     for (auto& [st, n] : states) line += " " + std::to_string(n) + " " + st;
     line += "; " + std::to_string(replicas) + " replica";
+    size_t held = 0;
+    for (auto& [id, ops] : waiting_for_pg_) held += ops.size();
+    if (held || !waiting_for_map_.empty())
+      line += "; ops held: " + std::to_string(held) + " for PGs, " +
+              std::to_string(waiting_for_map_.size()) + " for maps";
     if (line != last) {
       std::cout << "osd." << cfg_.whoami << " e" << epoch() << " primary PGs:" << line
                 << std::endl;
       last = line;
     }
+    // Slow writes: which shards they wait for.
+    for (auto& [id, pg] : pgs_) pg->report_slow_writes(std::chrono::seconds(5));
   }
 }
 
@@ -394,6 +414,7 @@ rt::Task<void> Osd::beacon_loop() {
 // -------------------------------------------------------------------- PGs
 
 void Osd::load_pgs() {
+  std::set<int64_t> deleted_pools;
   std::vector<hobject_t> metas;
   hobject_t next;
   for (hobject_t from; !from.is_max(); from = next) {
@@ -416,6 +437,12 @@ void Osd::load_pgs() {
                 << maps_.begin()->first << std::endl;
       pmap = maps_.begin()->second;
     }
+    if (pmap && !pmap->have_pg_pool(pgid.pool()) && map_ && !map_->have_pg_pool(pgid.pool())) {
+      // Its pool was deleted while the PG was being removed: finish that
+      // without the PG (pool ids are never reused).
+      deleted_pools.insert(pgid.pool());
+      continue;
+    }
     if (!pmap || !pmap->have_pg_pool(pgid.pool())) {
       std::cerr << "pg " << pgid << ": no map for its epoch " << pe << ", skipped" << std::endl;
       continue;
@@ -436,6 +463,29 @@ void Osd::load_pgs() {
     raw->dispatch(ctx);
   }
   if (!pgs_.empty()) std::cout << "loaded " << pgs_.size() << " PGs" << std::endl;
+  for (int64_t pool : deleted_pools) rt::spawn(purge_pool(pool));
+}
+
+// Remove every object of a deleted pool, a batch per commit.
+rt::Task<void> Osd::purge_pool(int64_t pool) {
+  hobject_t begin(object_t(), "", 0, 0, pool, "");
+  hobject_t end(object_t(), "", 0, 0, pool + 1, "");
+  uint32_t batch = std::max<uint32_t>(cct_->_conf->osd_target_transaction_size, 256);
+  uint64_t removed = 0;
+  while (!stopping_) {
+    hobject_t next;
+    auto objs = store_->list_range(begin, end, batch, &next);
+    if (objs.empty()) break;
+    store::Txn t;
+    for (auto& o : objs) t.remove(o);
+    if (int r = co_await store_->commit(std::move(t)); r < 0) {
+      std::cerr << "purging pool " << pool << ": " << cpp_strerror(r) << std::endl;
+      co_return;
+    }
+    removed += objs.size();
+  }
+  if (removed && !stopping_) co_await store_->checkpoint();  // releases their blocks
+  std::cout << "purged deleted pool " << pool << ": " << removed << " objects" << std::endl;
 }
 
 void Osd::handle_pg_create(ceph::ref_t<MOSDPGCreate2> m) {
@@ -591,7 +641,17 @@ void Osd::remove_pg(spg_t pgid) {
 
 // A new interval: ops waiting on the PG are dropped; clients resend them
 // when they see the same interval change.
-void Osd::pg_interval_change(spg_t pgid) { waiting_for_pg_.erase(pgid); }
+// A new interval. Still primary: the ops waiting on the PG stay queued
+// until it is active again (clients resend only when the primary changes).
+// No longer primary: they are dropped, and their clients resend.
+void Osd::pg_interval_change(spg_t pgid) {
+  PG* pg = find_pg(pgid);
+  if (pg && pg->ps().is_primary()) return;
+  if (trace_ops)
+    if (auto it = waiting_for_pg_.find(pgid); it != waiting_for_pg_.end())
+      for (auto& [c, op] : it->second) OPTRACE(op, "dropped: no longer primary");
+  waiting_for_pg_.erase(pgid);
+}
 
 void Osd::pg_readable(spg_t pgid) {
   auto it = waiting_for_pg_.find(pgid);
@@ -632,6 +692,15 @@ void Osd::handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message>
     case MSG_OSD_RECOVERY_RESERVE:
       if (from_peer_osd(*c, *m)) handle_peering_op(std::move(c), std::move(m));
       return;
+    case MSG_OSD_REPOP:
+      if (from_peer_osd(*c, *m)) handle_repop(ceph::ref_cast<MOSDRepOp>(m));
+      return;
+    case MSG_OSD_REPOPREPLY:
+      if (from_peer_osd(*c, *m)) {
+        auto r = ceph::ref_cast<MOSDRepOpReply>(m);
+        if (PG* pg = find_pg(r->get_pg())) pg->handle_repop_reply(std::move(r));
+      }
+      return;
     case MSG_OSD_PG_REMOVE:
       if (from_peer_osd(*c, *m)) {
         auto r = ceph::ref_cast<MOSDPGRemove>(m);
@@ -645,6 +714,17 @@ void Osd::handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message>
   }
 }
 
+// In message order with the peering messages from the same primary (an
+// activation's log arrives before the writes that follow it).
+void Osd::handle_repop(ceph::ref_t<MOSDRepOp> m) {
+  if (stopping_) return;
+  if (!map_ || m->map_epoch > map_->get_epoch()) {
+    wait_for_map(m->map_epoch, [this, m] { handle_repop(m); });
+    return;
+  }
+  if (PG* pg = find_pg(m->pgid)) pg->handle_repop(std::move(m));
+}
+
 void Osd::handle_peering_op(std::shared_ptr<net::Msgr2Conn>, ceph::ref_t<Message> m) {
   auto* pm = static_cast<MOSDPeeringOp*>(m.get());
   PGPeeringEventRef evt(pm->get_event());
@@ -653,6 +733,7 @@ void Osd::handle_peering_op(std::shared_ptr<net::Msgr2Conn>, ceph::ref_t<Message
 
 void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op) {
   if (stopping_ || c->closed()) return;
+  OPTRACE(op, "dispatch (our e" << epoch() << ")");
   if (!map_ || op->get_map_epoch() > map_->get_epoch()) {
     ++stats_.waited_for_map;
     wait_for_map(op->get_map_epoch(), [this, c, op] { dispatch_op(c, op); });
@@ -665,13 +746,21 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op)
   if (!map_->have_pg_pool(pgid.pool()) || !map_->get_primary_shard(pgid, &spg) ||
       map_->get_pg_acting_primary(pgid) != cfg_.whoami) {
     ++stats_.misdirected;
+    OPTRACE(op, "misdirected");
     return;
   }
   auto it = pgs_.find(spg);
   PG* pg = it == pgs_.end() ? nullptr : it->second.get();
+  // Sent before the primary last changed: the client resends it.
+  if (pg && op->get_map_epoch() < pg->ps().get_info().history.same_primary_since) {
+    OPTRACE(op, "dropped: sent before same_primary_since "
+                    << pg->ps().get_info().history.same_primary_since);
+    return;
+  }
   if (!pg || !pg->ps().is_active() || pg->ps().state_test(PG_STATE_WAIT) ||
       pg->ps().state_test(PG_STATE_LAGGY)) {
     ++stats_.waited_for_pg;
+    OPTRACE(op, "held: pg " << (pg ? pg_state_string(pg->ps().get_state()) : "missing"));
     waiting_for_pg_[spg].emplace_back(std::move(c), std::move(op));
     return;
   }
@@ -681,28 +770,99 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op)
 rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op) {
   op->finish_decode();
   hobject_t oid = op->get_hobj();
+  spg_t spg = op->get_spg();
+  PG* pg = find_pg(spg);
+  if (!pg) {
+    OPTRACE(op, "no pg at execute");
+    co_return;
+  }
+  auto reply = [&](int r, eversion_t v, version_t uv) {
+    ++stats_.ops;
+    if (r < 0) ++stats_.errors;
+    auto m = ceph::make_message<MOSDOpReply>(op.get(), r, epoch(),
+                                            CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, r < 0);
+    m->set_reply_versions(v, uv);
+    c->send(std::move(m));
+  };
+
+  // A resent write we already have in the PG log: answer from the log
+  // (after it is on disk everywhere), never apply it twice.
+  if (op->get_flags() & CEPH_OSD_FLAG_WRITE) {
+    eversion_t v;
+    version_t uv;
+    int rc;
+    std::vector<pg_log_op_return_item_t> rets;
+    if (pg->ps().get_pg_log().get_log().get_request(op->get_reqid(), &v, &uv, &rc, &rets)) {
+      ++stats_.dup_ops;
+      int r = co_await pg->wait_for_write(v);
+      OPTRACE(op, "dup of " << v << ": " << r);
+      if (r == PG::kCancelled) {
+        dispatch_op(std::move(c), std::move(op));  // again, in the new interval
+        co_return;
+      }
+      reply(rc, v, uv);
+      co_return;
+    }
+  }
+  // Objects being recovered are M4: hold the op until the interval changes.
+  if (pg->is_missing_anywhere(oid)) {
+    ++stats_.waited_for_pg;
+    waiting_for_pg_[spg].emplace_back(std::move(c), std::move(op));
+    co_return;
+  }
+
   auto& lock = object_locks_[oid];
   if (!lock) lock = std::make_unique<rt::Mutex>();
   rt::Mutex* l = lock.get();
   co_await l->lock();
-  uint64_t uv = 0;
   client_addr_ = c->peer_addr();
-  int r = co_await do_ops(*op, &uv);
+  WriteOut w;
+  int r = co_await do_ops(*pg, *op, &w);
+  eversion_t v(epoch(), w.user_version);
+  version_t uv = w.user_version;
+  if (r >= 0 && w.writes) {
+    pg = find_pg(spg);  // do_ops may have waited on a read
+    int wr = pg ? co_await pg->submit_write(oid, op->get_reqid(), op->get_mtime(),
+                                            std::move(w.t), w.info, &v, &uv)
+                : PG::kCancelled;
+    OPTRACE(op, "write " << v << ": " << wr);
+    if (wr == PG::kCancelled) {
+      // The interval changed under the write: run the op again in the new
+      // one (it finds its log entry if the write survived peering).
+      l->unlock();
+      if (l->idle()) object_locks_.erase(oid);
+      dispatch_op(std::move(c), std::move(op));
+      co_return;
+    }
+    if (wr < 0) r = wr;
+  }
   l->unlock();
   if (l->idle()) object_locks_.erase(oid);
-
-  ++stats_.ops;
-  if (r < 0) ++stats_.errors;
-  auto reply = ceph::make_message<MOSDOpReply>(op.get(), r, epoch(),
-                                              CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK,
-                                              r < 0);
-  reply->set_reply_versions(eversion_t(epoch(), uv), uv);
-  c->send(std::move(reply));
+  reply(r, v, uv);
 }
 
-rt::Task<int> Osd::do_ops(MOSDOp& m, uint64_t* user_version) {
+namespace {
+// The store::Txn calls do_ops makes, recorded as a Ceph transaction on one
+// object of the PG (what the replicas get).
+struct ObjTxn {
+  ObjectStore::Transaction& t;
+  coll_t c;
+  ghobject_t g;
+  void touch(const hobject_t&) { t.touch(c, g); }
+  void write(const hobject_t&, uint64_t off, ceph::bufferlist d) {
+    t.write(c, g, off, d.length(), d);
+  }
+  void truncate(const hobject_t&, uint64_t off) { t.truncate(c, g, off); }
+  void remove(const hobject_t&) { t.remove(c, g); }
+  void setattr(const hobject_t&, const std::string& n, ceph::bufferlist v) { t.setattr(c, g, n, v); }
+  void rmattr(const hobject_t&, const std::string& n) { t.rmattr(c, g, n); }
+};
+}  // namespace
+
+rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, WriteOut* out) {
   const hobject_t& oid = m.get_hobj();
   const store::Onode* on = store_->lookup(oid);
+  uint64_t* user_version = &out->user_version;
 
   // The object as the ops of this message see it: reads see earlier writes
   // of the same message for metadata (existence, size, xattrs); data reads
@@ -732,8 +892,12 @@ rt::Task<int> Osd::do_ops(MOSDOp& m, uint64_t* user_version) {
     return out;
   };
 
-  bool writes = false;
-  store::Txn txn;
+  bool& writes = out->writes;
+  ObjTxn txn{out->t, coll_t(pg.pgid()), ghobject_t(oid, ghobject_t::NO_GEN, pg.pgid().shard)};
+  PG::WriteInfo& wi = out->info;
+  wi.existed = exists;
+  wi.old_size = size;
+  wi.old_user_version = *user_version;
   auto setattr = [&](const std::string& n, ceph::bufferlist v) {
     if (!exists) txn.touch(oid);
     exists = writes = true;
@@ -759,6 +923,7 @@ rt::Task<int> Osd::do_ops(MOSDOp& m, uint64_t* user_version) {
     else if (!exists) txn.touch(oid);
     size = std::max<uint64_t>(size, off + len);
     exists = writes = true;
+    wi.bytes_written += len;
     ++stats_.writes;
   };
 
@@ -925,6 +1090,7 @@ rt::Task<int> Osd::do_ops(MOSDOp& m, uint64_t* user_version) {
           if (x.offset >= size) break;
           ceph::bufferlist z;
           z.append_zero(std::min<uint64_t>(x.length, size - x.offset));
+          wi.bytes_written += z.length();
           txn.write(oid, x.offset, std::move(z));
           writes = true;
           break;
@@ -987,16 +1153,8 @@ rt::Task<int> Osd::do_ops(MOSDOp& m, uint64_t* user_version) {
     if (r >= 0) result = r;
   }
 
-  if (writes) {
-    if (exists) {
-      ceph::bufferlist mt;
-      ceph::encode(m.get_mtime(), mt);
-      txn.setattr(oid, kMtimeAttr, std::move(mt));
-      txn.set_version(oid, ++*user_version);
-    }
-    int r = co_await store_->commit(std::move(txn));
-    if (r < 0) co_return r;
-  }
+  wi.exists = exists;
+  wi.new_size = size;
   co_return result;
 }
 

@@ -33,6 +33,31 @@ class WaitGroup {
   std::coroutine_handle<> waiter_;
 };
 
+// A one-shot event: wait() resumes when set() has been called (any number
+// of waiters).
+class Event {
+ public:
+  void set() {
+    set_ = true;
+    for (auto h : waiters_) Reactor::current().schedule(h);
+    waiters_.clear();
+  }
+  bool is_set() const { return set_; }
+  auto wait() {
+    struct A {
+      Event& e;
+      bool await_ready() const noexcept { return e.set_; }
+      void await_suspend(std::coroutine_handle<> h) { e.waiters_.push_back(h); }
+      void await_resume() const noexcept {}
+    };
+    return A{*this};
+  }
+
+ private:
+  bool set_ = false;
+  std::vector<std::coroutine_handle<>> waiters_;
+};
+
 // FIFO mutex. lock() is awaitable; unlock() hands over to the next waiter.
 class Mutex {
  public:

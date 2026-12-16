@@ -16,12 +16,19 @@
 #include <string>
 
 #include "common/ostream_temp.h"
+#include "messages/MOSDRepOp.h"
+#include "messages/MOSDRepOpReply.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/PeeringState.h"
+#include "rt/sync.h"
+#include "rt/task.h"
 
 namespace nvosd::osd {
 
 class Osd;
+
+// Our object attr holding the mtime (an encoded utime_t).
+inline constexpr const char* kMtimeAttr = "@mtime";
 
 class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
  public:
@@ -53,6 +60,35 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   int inflight_commits() const { return inflight_; }
   void commit_started() { ++inflight_; }
   void commit_finished();
+
+  // ---- replication, primary side
+  // How a write changes the object, for the PG log and stats.
+  struct WriteInfo {
+    bool existed = false, exists = false;
+    uint64_t old_size = 0, new_size = 0;
+    uint64_t bytes_written = 0;
+    version_t old_user_version = 0;
+  };
+  // Returned when the write was dropped by an interval change: no reply,
+  // the client resends it.
+  static constexpr int kCancelled = -ERESTART;
+  // Give the write a version and PG log entry, send it to the replicas,
+  // then commit it here; complete when every shard has it on disk.
+  rt::Task<int> submit_write(const hobject_t& oid, const osd_reqid_t& reqid, utime_t mtime,
+                             ObjectStore::Transaction t, const WriteInfo& w, eversion_t* v,
+                             version_t* uv);
+  // A client op resent with a reqid in our log: wait until that write is
+  // on disk everywhere (0), or kCancelled.
+  rt::Task<int> wait_for_write(eversion_t v);
+  void handle_repop_reply(ceph::ref_t<MOSDRepOpReply> m);
+  // A cluster connection to osd was reset: our repops to it may be lost.
+  void resend_repops(int osd);
+  bool is_missing_anywhere(const hobject_t& oid) const;
+  // Print the writes in flight for longer than age (once each).
+  void report_slow_writes(ceph::timespan age);
+
+  // ---- replication, replica side
+  void handle_repop(ceph::ref_t<MOSDRepOp> m);
 
   // ---- PeeringListener
   void prepare_write(pg_info_t& info, pg_info_t& last_written_info,
@@ -141,6 +177,25 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // Run evt on this PG later (never inside a PeeringState call).
   void queue_event(PGPeeringEventRef evt, float delay = 0);
 
+  struct Repop {
+    ceph_tid_t tid = 0;
+    hobject_t oid;
+    osd_reqid_t reqid;
+    eversion_t v, lc;
+    epoch_t epoch = 0, lpr = 0;
+    eversion_t trim_to, committed_to;
+    ceph::bufferlist txn_p, txn_d, logbl;  // encoded for replicas
+    std::set<pg_shard_t> waiting;
+    int result = 0;
+    rt::Event done;
+    ceph::mono_time started = ceph::mono_clock::now();
+    bool reported = false;
+  };
+  ceph::ref_t<MOSDRepOp> make_repop(const Repop& r, pg_shard_t to);
+  void repop_ack(ceph_tid_t tid, pg_shard_t from, eversion_t lcod);
+  void reply_repop(const ceph::ref_t<MOSDRepOp>& m, eversion_t lc);
+  void cancel_repops();
+
   Osd& osd_;
   spg_t pgid_;
   pg_shard_t whoami_;
@@ -151,6 +206,9 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   uint64_t renew_gen_ = 0, readable_gen_ = 0;
   bool flush_waiting_ = false;
   bool deleted_ = false;
+  std::map<ceph_tid_t, std::shared_ptr<Repop>> repops_;
+  ceph_tid_t last_tid_ = 0;
+  std::set<eversion_t> replica_inflight_;  // repops being committed here
   std::string last_state_;
 };
 

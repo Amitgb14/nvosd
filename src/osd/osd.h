@@ -7,6 +7,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -18,6 +19,7 @@
 #include "osd/PGPeeringEvent.h"
 #include "osd/mon_session.h"
 #include "osd/peers.h"
+#include "osd/pg.h"
 #include "rt/reactor.h"
 #include "rt/sync.h"
 #include "store/store.h"
@@ -40,7 +42,7 @@ struct OsdConfig {
 
 struct OsdStats {
   uint64_t ops = 0, writes = 0, reads = 0, errors = 0, misdirected = 0, waited_for_map = 0;
-  uint64_t waited_for_pg = 0;
+  uint64_t waited_for_pg = 0, dup_ops = 0;
 };
 
 class Osd {
@@ -105,10 +107,12 @@ class Osd {
   rt::Task<void> beacon_loop();
   rt::Task<void> pg_summary_loop();
   rt::Task<void> stats_loop();
+  rt::Task<void> purge_pool(int64_t pool);
 
   // PGs.
   void load_pgs();
   void handle_pg_create(ceph::ref_t<MOSDPGCreate2> m);
+  void handle_repop(ceph::ref_t<MOSDRepOp> m);
   void handle_peering_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m);
   void run_pg_event(spg_t pgid, PGPeeringEventRef evt);
   PG* create_pg(const PGCreateInfo& ci);
@@ -121,7 +125,15 @@ class Osd {
   bool from_peer_osd(const net::Msgr2Conn& c, const Message& m) const;
   void dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op);
   rt::Task<void> execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op);
-  rt::Task<int> do_ops(MOSDOp& op, uint64_t* user_version);
+  // What do_ops leaves for submit_write: the object transaction, how it
+  // changes the object, and the object's user version (for reads).
+  struct WriteOut {
+    bool writes = false;
+    ObjectStore::Transaction t;
+    PG::WriteInfo info;
+    uint64_t user_version = 0;
+  };
+  rt::Task<int> do_ops(PG& pg, MOSDOp& op, WriteOut* out);
 
   CephContext* cct_;
   OsdConfig cfg_;
