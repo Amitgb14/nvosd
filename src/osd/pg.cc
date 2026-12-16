@@ -1,5 +1,7 @@
 #include "osd/pg.h"
 
+#include <algorithm>
+#include <cmath>
 #include <iostream>
 
 #include "common/dout.h"
@@ -49,6 +51,26 @@ const ceph::bufferlist* omap_get(const store::Onode& on, std::string_view k) {
 }
 
 }  // namespace
+
+bool g_lat_enabled = getenv("NVOSD_LAT") != nullptr;
+WriteLat g_write_lat;
+std::vector<SlowWrite> g_slowest;
+
+void LatHist::add(double us) {
+  int b = us <= 1 ? 0 : std::min<int>(kBuckets - 1, int(std::log2(us) * 4));
+  ++n[b];
+  ++count;
+  sum_us += us;
+}
+
+double LatHist::pct(double q) const {
+  uint64_t want = uint64_t(q * count), seen = 0;
+  for (int b = 0; b < kBuckets; ++b) {
+    seen += n[b];
+    if (seen > want) return std::exp2((b + 1) / 4.0);  // bucket's upper bound
+  }
+  return 0;
+}
 
 PG::PG(Osd& osd, spg_t pgid, OSDMapRef map)
     : osd_(osd),
@@ -242,15 +264,26 @@ void PG::prepare_write(pg_info_t& info, pg_info_t& last_written_info,
                        ObjectStore::Transaction& t) {
   std::map<std::string, ceph::bufferlist> km;
   std::string key_to_remove;
+  auto i0 = std::chrono::steady_clock::now();
   if (dirty_big_info || dirty_info) {
     int r = prepare_info_keymap(osd_.cct(), &km, &key_to_remove, get_osdmap_epoch(), info,
                                 last_written_info, past_intervals, dirty_big_info,
                                 need_write_epoch, true, nullptr, this);
     ceph_assert(r == 0);
   }
+  auto w0 = std::chrono::steady_clock::now();
   pglog.write_log_and_missing(t, &km, coll_t(pgid_), pgmeta_oid_,
                               ps_.get_pgpool().info.require_rollback());
+  auto w1 = std::chrono::steady_clock::now();
   if (!km.empty()) t.omap_setkeys(coll_t(pgid_), pgmeta_oid_, km);
+  auto w2 = std::chrono::steady_clock::now();
+  if (g_lat_enabled && w2 - i0 > std::chrono::microseconds(150))
+    std::cerr << "slow prepare_write: info " << std::chrono::duration_cast<std::chrono::microseconds>(w0 - i0).count()
+              << " us, write_log_and_missing "
+              << std::chrono::duration_cast<std::chrono::microseconds>(w1 - w0).count()
+              << " us, setkeys " << std::chrono::duration_cast<std::chrono::microseconds>(w2 - w1).count()
+              << " us, keys " << km.size() << " dirty_info " << dirty_info << " big " << dirty_big_info
+              << std::endl;
   if (!key_to_remove.empty()) t.omap_rmkey(coll_t(pgid_), pgmeta_oid_, key_to_remove);
 }
 
@@ -538,22 +571,39 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   d.num_bytes = int64_t(w.new_size) - int64_t(w.old_size);
   d.num_wr = 1;
   d.num_wr_kb = (w.bytes_written + 1023) >> 10;
+  using SC = std::chrono::steady_clock;
+  SC::time_point tp[8];
+  int ntp = 0;
+  auto mark = [&] { if (g_lat_enabled) tp[ntp++] = SC::now(); };
+  mark();
   ps_.apply_op_stats(oid, d);
+  mark();
 
-  ps_.update_trim_to();
-  r->trim_to = ps_.get_pg_trim_to();
+  r->trim_to = calc_trim_to();
   r->committed_to = ps_.get_pg_committed_to();
   ps_.pre_submit_op(oid, log, r->v);
+  mark();
 
   // Replicas first: their copies travel while we commit ours.
   t.encode(r->txn_p, r->txn_d, ps_.get_min_peer_features());
   ceph::encode(log, r->logbl);
+  mark();
   for (auto& s : ps_.get_acting_recovery_backfill()) {
     r->waiting.insert(s);
     if (s != whoami_) osd_.send_to_osd(s.osd, make_repop(*r, s));
   }
 
+  if (g_lat_enabled)
+    g_write_lat.sends.add(
+        std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - r->started).count());
+  mark();
+  auto al0 = ceph::mono_clock::now();
+  r->sent = al0;
   ps_.append_log(std::move(log), r->trim_to, r->v, r->committed_to, t, true, false);
+  if (g_lat_enabled)
+    g_write_lat.append_log.add(
+        std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - al0).count());
+  if (g_lat_enabled) r->logged = ceph::mono_clock::now();
   Osd* osd = &osd_;
   spg_t pgid = pgid_;
   pg_shard_t me = whoami_;
@@ -562,10 +612,46 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
     if (PG* pg = osd->find_pg(pgid)) pg->repop_ack(tid, me, eversion_t());
   }));
   repops_[r->tid] = r;
+  mark();
   osd_.queue_transaction(*this, std::move(t));
+  mark();
+  if (g_lat_enabled) {
+    auto us = [&](int i) {
+      return std::chrono::duration_cast<std::chrono::microseconds>(tp[i + 1] - tp[i]).count();
+    };
+    auto total = std::chrono::duration_cast<std::chrono::microseconds>(tp[ntp - 1] - tp[0]).count();
+    if (total > 200)
+      std::cerr << "slow submit " << total << " us: stats " << us(0) << " trim+presubmit " << us(1)
+                << " encode " << us(2) << " sends " << us(3) << " append_log " << us(4)
+                << " queue_txn " << us(5) << " (log " << ps_.get_pg_log().get_log().log.size()
+                << " dups " << ps_.get_pg_log().get_log().dups.size() << ")" << std::endl;
+  }
+  if (g_lat_enabled) r->queued = ceph::mono_clock::now();
 
   co_await r->done.wait();
   co_return r->result;
+}
+
+// PeeringState::calc_trim_to_aggressive's result (the OSD map has the
+// PGLOG_HARDLIMIT flag on every current cluster) without its walk over the
+// whole log from the newest entry: the entry that leaves exactly `target`
+// entries is found from the oldest end, walking only the entries trimmed.
+eversion_t PG::calc_trim_to() {
+  const auto& pglog = ps_.get_pg_log();
+  const auto& log = pglog.get_log().log;
+  size_t target = get_target_pg_log_entries();
+  auto* cct = osd_.cct();
+  eversion_t limit = std::min({pglog.get_head(), pglog.get_can_rollback_to(),
+                               ps_.get_pg_committed_to()});
+  if (limit == eversion_t() || log.size() <= target) return trim_to_;
+  uint64_t num = std::min<uint64_t>(log.size() - target, cct->_conf->osd_pg_log_trim_max);
+  if (num < cct->_conf->osd_pg_log_trim_min &&
+      cct->_conf->osd_pg_log_trim_max >= cct->_conf->osd_pg_log_trim_min)
+    return trim_to_;
+  auto it = log.begin();
+  std::advance(it, num - 1);
+  trim_to_ = std::max(trim_to_, std::min(it->version, limit));
+  return trim_to_;
 }
 
 void PG::repop_ack(ceph_tid_t tid, pg_shard_t from, eversion_t lcod) {
@@ -574,7 +660,26 @@ void PG::repop_ack(ceph_tid_t tid, pg_shard_t from, eversion_t lcod) {
   Repop& r = *it->second;
   if (!r.waiting.erase(from)) return;
   if (from != whoami_) ps_.update_peer_last_complete_ondisk(from, lcod);
+  if (g_lat_enabled) {
+    auto now = ceph::mono_clock::now();
+    if (from == whoami_) r.local_done = now;
+    else r.replicas_done = now;
+  }
   if (!r.waiting.empty()) return;
+  if (g_lat_enabled) {
+    auto us = [&](ceph::mono_time t) {
+      return t == ceph::mono_time() ? 0.0
+                                    : std::chrono::duration<double, std::micro>(t - r.started).count();
+    };
+    g_write_lat.local.add(us(r.local_done));
+    g_write_lat.replicas.add(us(r.replicas_done));
+    SlowWrite sw{us(ceph::mono_clock::now()), us(r.sent),        us(r.logged),
+                 us(r.queued),                us(r.local_done),  us(r.replicas_done)};
+    g_slowest.push_back(sw);
+    std::sort(g_slowest.begin(), g_slowest.end(),
+              [](auto& a, auto& b) { return a.total > b.total; });
+    if (g_slowest.size() > 5) g_slowest.resize(5);
+  }
   ps_.complete_write(r.v, r.lc);
   r.result = 0;
   r.done.set();
@@ -678,7 +783,11 @@ void PG::handle_repop(ceph::ref_t<MOSDRepOp> m) {
   spg_t pgid = pgid_;
   eversion_t v = m->version;
   epoch_t interval = ps_.get_info().history.same_interval_since;
-  t.register_on_commit(new LambdaContext([osd, pgid, v, lc, interval, m](int) {
+  auto received = ceph::mono_clock::now();
+  t.register_on_commit(new LambdaContext([osd, pgid, v, lc, interval, m, received](int) {
+    if (g_lat_enabled)
+      g_write_lat.replica.add(
+          std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - received).count());
     PG* pg = osd->find_pg(pgid);
     if (!pg) return;
     pg->replica_inflight_.erase(v);

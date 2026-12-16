@@ -1,0 +1,24 @@
+== m2-nosync-epoll nv3
+Total writes made:      61493
+Bandwidth (MB/sec):     24.0206
+Average IOPS:           6149
+Average Latency(s):     0.000161482
+Max latency(s):         0.00411287
+Min latency(s):         0.000127489
+QD16 Average IOPS:           13757
+QD16 Average Latency(s):     0.00116147
+nv3 write bs=4096 ops=60146 iops=6015 avg=165.6us p50=159.3us p99=238.2us p99.9=321.3us max=3168us
+nv3 overwrite bs=4096 ops=51851 iops=5185 avg=192.3us p50=164.2us p99=286.7us p99.9=955.1us max=240355us
+nv3 read bs=4096 ops=102690 iops=10269 avg=97.1us p50=95.6us p99=119.5us p99.9=164.7us max=5150us
+== m2-nosync-epoll bs3
+Total writes made:      26494
+Bandwidth (MB/sec):     10.3491
+Average IOPS:           2649
+Average Latency(s):     0.000376285
+Max latency(s):         0.0122526
+Min latency(s):         0.000221609
+QD16 Average IOPS:           11915
+QD16 Average Latency(s):     0.00134171
+bs3 write bs=4096 ops=32397 iops=3240 avg=308.0us p50=280.7us p99=921.4us p99.9=3010.1us max=33626us
+bs3 overwrite bs=4096 ops=34468 iops=3447 avg=289.5us p50=279.2us p99=862.8us p99.9=1602.6us max=3077us
+bs3 read bs=4096 ops=108699 iops=10870 avg=91.7us p50=104.3us p99=143.8us p99.9=167.5us max=2755us

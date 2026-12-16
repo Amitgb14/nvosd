@@ -27,6 +27,30 @@ namespace nvosd::osd {
 
 class Osd;
 
+// Latency histogram, 1 µs .. ~16 s in 1/4-octave buckets (debugging).
+struct LatHist {
+  static constexpr int kBuckets = 96;
+  uint64_t n[kBuckets] = {};
+  uint64_t count = 0;
+  double sum_us = 0;
+  void add(double us);
+  double pct(double q) const;
+  void reset() { *this = LatHist(); }
+};
+struct WriteLat {
+  LatHist queue, local, replicas, total;  // arrival->submit, submit->commits, arrival->reply
+  LatHist replica;                        // on replicas: repop received->committed
+  LatHist sends, store;                   // primary: sending repops; any PG store commit
+  LatHist append_log, translate;          // PeeringState::append_log; Ceph txn -> store txn
+};
+// The slowest writes' timelines (µs from submit), kept per report.
+struct SlowWrite {
+  double total = 0, sent = 0, logged = 0, queued = 0, local = 0, replicas = 0;
+};
+extern std::vector<SlowWrite> g_slowest;
+extern bool g_lat_enabled;
+extern WriteLat g_write_lat;
+
 // Our object attr holding the mtime (an encoded utime_t).
 inline constexpr const char* kMtimeAttr = "@mtime";
 
@@ -129,7 +153,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void clear_publish_stats() override { pg_stats_.reset(); }
   void check_recovery_sources(const OSDMapRef&) override {}
   void check_blocklisted_watchers() override {}
-  void clear_primary_state() override {}
+  void clear_primary_state() override { trim_to_ = eversion_t(); }
   void on_pool_change() override {}
   void on_role_change() override {}
   void on_change(ObjectStore::Transaction& t) override;
@@ -189,12 +213,15 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
     int result = 0;
     rt::Event done;
     ceph::mono_time started = ceph::mono_clock::now();
+    ceph::mono_time local_done, replicas_done;
+    ceph::mono_time sent, logged, queued;  // timeline (NVOSD_LAT)
     bool reported = false;
   };
   ceph::ref_t<MOSDRepOp> make_repop(const Repop& r, pg_shard_t to);
   void repop_ack(ceph_tid_t tid, pg_shard_t from, eversion_t lcod);
   void reply_repop(const ceph::ref_t<MOSDRepOp>& m, eversion_t lc);
   void cancel_repops();
+  eversion_t calc_trim_to();
 
   Osd& osd_;
   spg_t pgid_;
@@ -208,6 +235,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   bool deleted_ = false;
   std::map<ceph_tid_t, std::shared_ptr<Repop>> repops_;
   ceph_tid_t last_tid_ = 0;
+  eversion_t trim_to_;  // as PeeringState's pg_trim_to: never moves back
   std::set<eversion_t> replica_inflight_;  // repops being committed here
   std::string last_state_;
 };

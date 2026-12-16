@@ -9,6 +9,7 @@
 #include <libaio.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <coroutine>
 #include <cstdint>
 #include <atomic>
@@ -155,6 +156,8 @@ class Reactor {
   std::vector<std::function<void()>> posted_;
   std::atomic<bool> have_posted_{false};
   uint64_t loops_ = 0;
+  long long stall_us_ = getenv("NVOSD_STALL_US") ? atoll(getenv("NVOSD_STALL_US")) : 0;
+  void note_stall(Clock::time_point t0, void* fn, const char* what);
 
   std::deque<std::coroutine_handle<>> ready_;
   struct Timer {

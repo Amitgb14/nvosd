@@ -15,6 +15,7 @@
 #include <fstream>
 #include <iostream>
 #include <random>
+#include <map>
 #include <string>
 
 #include "common/ceph_argparse.h"
@@ -99,7 +100,13 @@ int main(int argc, const char** argv) {
   args.push_back(name.c_str());
   args.push_back("-k");
   args.push_back(keyring.c_str());
-  auto cct = global_init(nullptr, args, CEPH_ENTITY_TYPE_OSD, CODE_ENVIRONMENT_DAEMON,
+  // nvosd defaults (an explicit setting still wins):
+  // - PG logs trimmed 10 entries at a time, not 100: a trim is on the write
+  //   path, and 100 at once put ~200 us on 1% of writes (the p99).
+  std::map<std::string, std::string> defaults = {
+      {"osd_pg_log_trim_min", "10"},
+  };
+  auto cct = global_init(&defaults, args, CEPH_ENTITY_TYPE_OSD, CODE_ENVIRONMENT_DAEMON,
                          CINIT_FLAG_NO_DEFAULT_CONFIG_FILE | CINIT_FLAG_NO_DAEMON_ACTIONS);
   common_init_finish(cct.get());
 

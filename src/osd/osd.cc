@@ -341,9 +341,12 @@ rt::Task<void> Osd::stats_loop() {
     co_await reactor_.sleep_for(std::chrono::seconds(1));
     if (!up_ || stopping_) continue;
     auto m = ceph::make_message<MPGStats>(mon_->fsid(), map_->get_epoch());
+    // Publishing changes PG info outside its fast part: the next write of
+    // each PG then persists the whole info. Once per mgr report is enough.
+    bool publish = ++seq % std::max<int64_t>(1, cct_->_conf.get_val<int64_t>("mgr_stats_period")) == 1;
     for (auto& [id, pg] : pgs_) {
       if (!pg->ps().is_primary()) continue;
-      pg->publish_stats_to_osd();
+      if (publish || !pg->stats()) pg->publish_stats_to_osd();
       if (auto s = pg->stats()) m->pg_stat[id.pgid] = *s;
     }
     auto st = store_->stats();
@@ -354,7 +357,7 @@ rt::Task<void> Osd::stats_loop() {
     os.statfs.data_stored = st.data_bytes_used;
     os.num_pgs = pgs_.size();
     os.up_from = up_epoch_;
-    os.seq = (uint64_t(up_epoch_) << 32) | ++seq;
+    os.seq = (uint64_t(up_epoch_) << 32) | seq;
     os.num_osds = 1;
     mon_->set_stats(std::move(m));
   }
@@ -364,6 +367,7 @@ rt::Task<void> Osd::stats_loop() {
 // which state (and how many replica PGs we hold).
 rt::Task<void> Osd::pg_summary_loop() {
   std::string last;
+  uint64_t lat_ticks = 0;
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(3));
     std::map<std::string, int> states;
@@ -384,6 +388,30 @@ rt::Task<void> Osd::pg_summary_loop() {
       std::cout << "osd." << cfg_.whoami << " e" << epoch() << " primary PGs:" << line
                 << std::endl;
       last = line;
+    }
+    if (g_lat_enabled && (g_write_lat.total.count || g_write_lat.replica.count) &&
+        ++lat_ticks % 3 == 0) {
+      auto line = [](const char* name, const LatHist& h) {
+        std::cerr << "  " << name << ": n=" << h.count << " avg=" << int(h.sum_us / h.count)
+                  << " p50<" << int(h.pct(0.5)) << " p99<" << int(h.pct(0.99))
+                  << " p99.9<" << int(h.pct(0.999)) << " us\n";
+      };
+      std::cerr << "osd." << cfg_.whoami << " write latency (primary):\n";
+      line("arrival->submit", g_write_lat.queue);
+      line("submit->local commit", g_write_lat.local);
+      line("submit->last replica", g_write_lat.replicas);
+      line("arrival->reply", g_write_lat.total);
+      line("replica: received->committed", g_write_lat.replica);
+      line("primary: submit->repops sent", g_write_lat.sends);
+      line("store commit (all PG txns)", g_write_lat.store);
+      line("append_log", g_write_lat.append_log);
+      line("translate", g_write_lat.translate);
+      for (auto& w : g_slowest)
+        std::cerr << "  slow: total " << int(w.total) << " sent " << int(w.sent) << " logged "
+                  << int(w.logged) << " queued " << int(w.queued) << " local " << int(w.local)
+                  << " replicas " << int(w.replicas) << "\n";
+      g_slowest.clear();
+      g_write_lat = WriteLat();
     }
     // Slow writes: which shards they wait for.
     for (auto& [id, pg] : pgs_) pg->report_slow_writes(std::chrono::seconds(5));
@@ -594,7 +622,12 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t) {
   Context* on_commit = t.get_on_commit();
   store::Txn txn;
   std::string err;
-  if (int r = store::from_ceph(t, &txn, &err); r < 0) {
+  auto tr0 = ceph::mono_clock::now();
+  int tr = store::from_ceph(t, &txn, &err);
+  if (g_lat_enabled)
+    g_write_lat.translate.add(
+        std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - tr0).count());
+  if (int r = tr; r < 0) {
     std::cerr << "pg " << pg.pgid() << ": " << err << std::endl;
     ceph_abort_msg("PG transaction not supported by the store");
   }
@@ -602,7 +635,11 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t) {
   spg_t pgid = pg.pgid();
   rt::spawn_fn([this, pgid, txn = std::move(txn), on_applied_sync, on_applied,
                 on_commit]() mutable -> rt::Task<void> {
+    auto t0 = ceph::mono_clock::now();
     int r = co_await store_->commit(std::move(txn));
+    if (g_lat_enabled)
+      g_write_lat.store.add(
+          std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - t0).count());
     if (r < 0) {
       std::cerr << "pg " << pgid << ": store commit failed: " << cpp_strerror(r) << std::endl;
       ceph_abort_msg("store commit failed");
@@ -768,6 +805,7 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op)
 }
 
 rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op) {
+  auto arrived = ceph::mono_clock::now();
   op->finish_decode();
   hobject_t oid = op->get_hobj();
   spg_t spg = op->get_spg();
@@ -821,6 +859,9 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   eversion_t v(epoch(), w.user_version);
   version_t uv = w.user_version;
   if (r >= 0 && w.writes) {
+    if (g_lat_enabled)
+      g_write_lat.queue.add(std::chrono::duration<double, std::micro>(
+                                ceph::mono_clock::now() - arrived).count());
     pg = find_pg(spg);  // do_ops may have waited on a read
     int wr = pg ? co_await pg->submit_write(oid, op->get_reqid(), op->get_mtime(),
                                             std::move(w.t), w.info, &v, &uv)
@@ -839,6 +880,9 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   l->unlock();
   if (l->idle()) object_locks_.erase(oid);
   reply(r, v, uv);
+  if (g_lat_enabled && w.writes)
+    g_write_lat.total.add(
+        std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - arrived).count());
 }
 
 namespace {

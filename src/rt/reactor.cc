@@ -1,5 +1,7 @@
 #include "rt/reactor.h"
 
+#include <cstdio>
+
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
@@ -165,7 +167,19 @@ void Reactor::run_posted() {
     fns.swap(posted_);
     have_posted_.store(false, std::memory_order_relaxed);
   }
-  for (auto& fn : fns) fn();
+  for (auto& fn : fns) {
+    auto t0 = Clock::now();
+    fn();
+    if (stall_us_) note_stall(t0, nullptr, "posted");
+  }
+}
+
+// NVOSD_STALL_US=N: report every task that holds the reactor longer than N µs
+// (resume functions are code addresses: addr2line -Cf -e BINARY ADDR).
+void Reactor::note_stall(Clock::time_point t0, void* fn, const char* what) {
+  auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count();
+  if (us < stall_us_) return;
+  std::fprintf(stderr, "reactor stall %lld us in %s %p\n", (long long)us, what, fn);
 }
 
 void Reactor::reap_aio() {
@@ -236,7 +250,14 @@ void Reactor::run() {
     while (!ready_.empty()) {
       auto h = ready_.front();
       ready_.pop_front();
-      h.resume();
+      if (stall_us_) {
+        auto t0 = Clock::now();
+        void* fn = *static_cast<void**>(h.address());  // the frame's resume function
+        h.resume();
+        note_stall(t0, fn, "resume");
+      } else {
+        h.resume();
+      }
     }
     if (stopping_) break;
     // (idle check below: nothing can ever wake us)

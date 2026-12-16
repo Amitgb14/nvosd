@@ -437,6 +437,24 @@ rt::Task<void> Msgr2Conn::client_read() {
 }
 
 void Msgr2Conn::handle_message(segment_bls_t& segments) {
+  static const long long stall_us = getenv("NVOSD_STALL_US") ? atoll(getenv("NVOSD_STALL_US")) : 0;
+  auto t0 = std::chrono::steady_clock::now();
+  auto cpu_now = [] {
+    timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
+  };
+  long long c0 = stall_us ? cpu_now() : 0;
+  int type = -1;
+  auto note = [&](const char* stage) {
+    if (!stall_us) return;
+    auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                  std::chrono::steady_clock::now() - t0).count();
+    if (us >= stall_us)
+      fprintf(stderr, "message stall %lld us (cpu %lld us): %s type 0x%x from %s\n", (long long)us,
+              cpu_now() - c0, stage, type,
+              (std::string(ceph_entity_type_name(peer_name_.type())) + "." + std::to_string(peer_name_.num())).c_str());
+  };
   auto frame = MessageFrame::Decode(segments);
   ceph_msg_header2 h2 = frame.header();
   ceph_msg_header header{h2.seq, h2.tid, h2.type, h2.priority, h2.version,
@@ -447,8 +465,12 @@ void Msgr2Conn::handle_message(segment_bls_t& segments) {
                          ceph_le32(0)};
   ceph_msg_footer footer{ceph_le32(0), ceph_le32(0), ceph_le32(0),
                          ceph_le64(0), h2.flags};
+  type = h2.type;
   Message* raw = decode_message(srv_.cct_, 0, header, footer, frame.front(),
                                 frame.middle(), frame.data(), nullptr);
+  note("decode");
+  t0 = std::chrono::steady_clock::now();
+  if (stall_us) c0 = cpu_now();
   if (!raw) protocol_error("cannot decode message type " + std::to_string(h2.type));
   auto m = ceph::ref_t<Message>(raw, false);
   if (m->get_seq() <= in_seq_) return;  // old message, drop
@@ -463,6 +485,7 @@ void Msgr2Conn::handle_message(segment_bls_t& segments) {
   m->set_connection(ceph_con_);
   in_seq_ = m->get_seq();
   srv_.handler_(shared_from_this(), std::move(m));
+  note("handle");
 }
 
 rt::Task<void> Msgr2Conn::read_loop() {
