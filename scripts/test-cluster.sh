@@ -57,6 +57,8 @@ osd_crush_chooseleaf_type = 0
 mon_allow_pool_delete = true
 mon_data_avail_warn = 5
 mon_data_avail_crit = 2
+# Every OSD is on this host: count failure reporters per OSD, not per host.
+mon_osd_reporter_subtree_level = osd
 CONF
   ctool ceph-authtool --create-keyring /etc/ceph/ceph.mon.keyring --gen-key -n mon. --cap mon 'allow *' >/dev/null
   ctool ceph-authtool --create-keyring /etc/ceph/ceph.client.admin.keyring --gen-key -n client.admin \

@@ -1,6 +1,7 @@
 // Non-blocking TCP on the reactor. Errors and EOF throw NetError.
 #pragma once
 
+#include <sys/socket.h>
 #include <sys/uio.h>
 
 #include <cstddef>
@@ -46,6 +47,10 @@ class TcpStream {
   size_t rstart_ = 0, rend_ = 0;
   static constexpr size_t kRbufSize = 64 * 1024;
 };
+
+// Connect to addr (non-blocking, on the reactor); returns a non-blocking fd
+// with TCP_NODELAY set. Throws NetError.
+rt::Task<int> tcp_connect(rt::Reactor& r, const sockaddr* addr, socklen_t len);
 
 class TcpListener {
  public:

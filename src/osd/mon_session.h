@@ -41,6 +41,8 @@ class MonSession : public Dispatcher {
   void send(Message* m);  // takes the reference
 
   const KeyStore* service_keys() const;
+  // A cephx authorizer for connecting to a peer of this type (thread-safe).
+  AuthAuthorizer* build_authorizer(int peer_type) const { return monc_.build_authorizer(peer_type); }
   uuid_d fsid() const { return monc_.get_fsid(); }
   uint64_t global_id() const { return monc_.get_global_id(); }
 

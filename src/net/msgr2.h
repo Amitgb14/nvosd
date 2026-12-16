@@ -1,5 +1,8 @@
 // msgr2 (protocol revision 1, with fallback to 0) on the per-core reactor:
-// the server side, for client connections (lossy, no session reconnect).
+// the server side (client and peer-OSD connections), and the client side
+// for connections to peer OSDs. All sessions are lossy (no reconnect): when
+// a connection fails, what was queued on it is lost and the owner (the OSD)
+// resends what must be resent on a new connection.
 //
 // Reuses Ceph's frame assembler and frame types (msg/async/frames_v2), its
 // on-wire crypto and compression handlers, and cephx authorizer
@@ -30,11 +33,20 @@ class Msgr2Server;
 
 class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
  public:
-  Msgr2Conn(Msgr2Server& srv, int fd, const entity_addr_t& peer_socket_addr);
+  // client: we connected (to peer_type at peer_socket_addr); else accepted.
+  Msgr2Conn(Msgr2Server& srv, int fd, const entity_addr_t& peer_socket_addr,
+            bool client = false, int peer_type = -1);
   ~Msgr2Conn();
 
-  // Handshake, then read messages until the connection fails or closes.
+  // Server side: handshake, then read messages until the connection fails
+  // or closes.
   rt::Task<void> run();
+  // Client side: handshake (throws NetError); then start_reading().
+  rt::Task<void> client_handshake();
+  void start_reading();
+
+  // Called once, when the connection closes or fails.
+  void set_on_close(std::function<void()> f) { on_close_ = std::move(f); }
 
   // Queue a message; frames are written in order by one writer task.
   void send(ceph::ref_t<Message> m);
@@ -68,6 +80,7 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   rt::Task<bool> handle_auth(ceph::bufferlist& payload, bool more);
   rt::Task<void> send_bad_method(int r);
   rt::Task<void> read_loop();
+  rt::Task<void> client_read();
   void handle_message(ceph::msgr::v2::segment_bls_t& segments);
   rt::Task<void> flush();
 
@@ -98,6 +111,8 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   ceph::bufferlist outq_;
   bool writing_ = false;
   bool closed_ = false;
+  bool client_ = false;
+  std::function<void()> on_close_;
 };
 
 class Msgr2Server {
@@ -113,6 +128,14 @@ class Msgr2Server {
   // Accept and serve connections until the listener fails.
   rt::Task<void> serve(TcpListener& listener);
 
+  // Builds the cephx authorizer for connections we make (MonClient's).
+  using AuthorizerFn = std::function<AuthAuthorizer*(int peer_type)>;
+  void set_authorizer_fn(AuthorizerFn f) { authorizer_fn_ = std::move(f); }
+
+  // Connect to a peer (an OSD) and finish the handshake. Throws NetError.
+  // Messages it receives go to the handler, like accepted connections'.
+  rt::Task<std::shared_ptr<Msgr2Conn>> connect(const entity_addr_t& addr, int peer_type);
+
   CephContext* cct() const { return cct_; }
   const entity_name_t& myname() const { return myname_; }
   const entity_addrvec_t& myaddrs() const { return myaddrs_; }
@@ -125,6 +148,7 @@ class Msgr2Server {
   entity_name_t myname_;
   entity_addrvec_t myaddrs_;
   Handler handler_;
+  AuthorizerFn authorizer_fn_;
   AuthRegistry auth_registry_;
   uint64_t global_seq_ = 0;
   uint64_t features_supported_;

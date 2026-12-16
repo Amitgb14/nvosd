@@ -43,7 +43,8 @@ target_link_libraries(ceph_deps INTERFACE
 target_link_options(ceph_deps INTERFACE
   -Wl,-rpath,${CEPH_BUILD}/lib)
 
-add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-unknown-pragmas)
+add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-unknown-pragmas
+  -Wno-ignored-qualifiers -Wno-calloc-transposed-args -Wno-array-bounds)  # last three: Ceph headers
 
 # Runtime: coroutine tasks and the per-core reactor (no Ceph dependency).
 add_library(nvosd_rt STATIC src/rt/reactor.cc)
@@ -55,7 +56,8 @@ add_library(nvosd_net STATIC src/net/tcp.cc src/net/msgr2.cc)
 target_link_libraries(nvosd_net PUBLIC nvosd_rt ceph_deps)
 
 # The OSD: monitor session, OSDMap, boot, client op handling.
-add_library(nvosd_osd STATIC src/osd/mon_session.cc src/osd/osd.cc src/osd/cls_lock.cc)
+add_library(nvosd_osd STATIC src/osd/mon_session.cc src/osd/osd.cc src/osd/cls_lock.cc
+  src/osd/peers.cc)
 target_link_libraries(nvosd_osd PUBLIC nvosd_net nvosd_store)
 
 # Ceph's OSD-side code we reuse unchanged (not in libceph-common): the

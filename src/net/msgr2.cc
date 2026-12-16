@@ -57,12 +57,29 @@ rt::Task<void> Msgr2Server::serve(TcpListener& listener) {
 
 // ------------------------------------------------------------ connection
 
-Msgr2Conn::Msgr2Conn(Msgr2Server& srv, int fd, const entity_addr_t& peer)
+rt::Task<std::shared_ptr<Msgr2Conn>> Msgr2Server::connect(const entity_addr_t& addr,
+                                                         int peer_type) {
+  int fd = co_await tcp_connect(rt::Reactor::current(), addr.get_sockaddr(),
+                                addr.get_sockaddr_len());
+  auto conn = std::make_shared<Msgr2Conn>(*this, fd, addr, true, peer_type);
+  try {
+    co_await conn->client_handshake();
+  } catch (...) {
+    conn->close();
+    throw;
+  }
+  co_return conn;
+}
+
+Msgr2Conn::Msgr2Conn(Msgr2Server& srv, int fd, const entity_addr_t& peer, bool client,
+                     int peer_type)
     : srv_(srv),
       stream_(rt::Reactor::current(), fd),
       peer_socket_addr_(peer),
       tx_asm_(&crypto_, false, srv.cct_->_conf->ms_crc_data, &compression_),
-      rx_asm_(&crypto_, false, srv.cct_->_conf->ms_crc_data, &compression_) {}
+      rx_asm_(&crypto_, false, srv.cct_->_conf->ms_crc_data, &compression_),
+      peer_type_(peer_type),
+      client_(client) {}
 
 Msgr2Conn::~Msgr2Conn() = default;
 
@@ -70,6 +87,7 @@ void Msgr2Conn::close() {
   if (closed_) return;
   closed_ = true;
   stream_.close();
+  if (auto f = std::move(on_close_)) f();
 }
 
 rt::Task<ceph::bufferptr> Msgr2Conn::read_bytes(size_t n, unsigned align) {
@@ -297,6 +315,107 @@ rt::Task<void> Msgr2Conn::handshake() {
                        std::to_string(static_cast<int>(f.tag)));
     }
   }
+}
+
+rt::Task<void> Msgr2Conn::client_handshake() {
+  auto* cct = srv_.cct_;
+  co_await banner_exchange();
+  RxFrame f = co_await read_frame();
+  if (f.tag != Tag::HELLO) protocol_error("expected HELLO");
+  {
+    auto hello = HelloFrame::Decode(f.segments.back());
+    if (hello.entity_type() != peer_type_) protocol_error("peer is not the expected type");
+  }
+
+  // Authenticate with a cephx authorizer for the peer's service.
+  if (!srv_.authorizer_fn_) throw NetError("no authorizer source");
+  auth_meta_.authorizer.reset(srv_.authorizer_fn_(peer_type_));
+  if (!auth_meta_.authorizer) throw NetError("cannot build an authorizer");
+  auth_meta_.auth_method = auth_meta_.authorizer->protocol;
+  std::vector<uint32_t> modes;
+  srv_.auth_registry_.get_supported_modes(peer_type_, auth_meta_.auth_method, &modes);
+  {
+    auto req = AuthRequestFrame::Encode(auth_meta_.auth_method, modes,
+                                        auth_meta_.authorizer->bl);
+    co_await write_frame(req);
+  }
+  for (;;) {
+    f = co_await read_frame();
+    auto& payload = f.segments.back();
+    if (f.tag == Tag::AUTH_REPLY_MORE) {
+      auto more = AuthReplyMoreFrame::Decode(payload);
+      auth_meta_.authorizer->add_challenge(cct, more.auth_payload());
+      auto req = AuthRequestMoreFrame::Encode(auth_meta_.authorizer->bl);
+      co_await write_frame(req);
+    } else if (f.tag == Tag::AUTH_DONE) {
+      auto done = AuthDoneFrame::Decode(payload);
+      auth_meta_.con_mode = done.con_mode();
+      auto p = done.auth_payload().cbegin();
+      if (!auth_meta_.authorizer->verify_reply(p, &auth_meta_.connection_secret))
+        protocol_error("authorizer reply does not verify");
+      auth_meta_.session_key = auth_meta_.authorizer->session_key;
+      break;
+    } else if (f.tag == Tag::AUTH_BAD_METHOD) {
+      throw NetError("peer refused our authorizer");
+    } else {
+      protocol_error("unexpected frame during auth");
+    }
+  }
+  bool rev1 = HAVE_MSGR2_FEATURE(peer_supported_features_, REVISION_1);
+  crypto_ = ceph::crypto::onwire::rxtx_t::create_handler_pair(
+      cct, auth_meta_, /*new_nonce_format=*/rev1, /*crossed=*/false);
+  {
+    auto sig = auth_meta_.session_key.empty()
+                   ? sha256_digest_t()
+                   : auth_meta_.session_key.hmac_sha256(cct, pre_auth_rx_);
+    pre_auth_ = false;
+    pre_auth_rx_.clear();
+    auto sig_frame = AuthSignatureFrame::Encode(sig);
+    co_await write_frame(sig_frame);
+  }
+  f = co_await read_frame();
+  if (f.tag != Tag::AUTH_SIGNATURE) protocol_error("expected AUTH_SIGNATURE");
+  {
+    auto sig = AuthSignatureFrame::Decode(f.segments.back());
+    auto expect = auth_meta_.session_key.empty()
+                      ? sha256_digest_t()
+                      : auth_meta_.session_key.hmac_sha256(cct, pre_auth_tx_);
+    if (sig.signature() != expect) protocol_error("pre-auth signature mismatch");
+    pre_auth_tx_.clear();
+  }
+  if (HAVE_MSGR2_FEATURE(peer_supported_features_, COMPRESSION)) {
+    auto req = CompressionRequestFrame::Encode(false, std::vector<uint32_t>());
+    co_await write_frame(req);
+    f = co_await read_frame();
+    if (f.tag != Tag::COMPRESSION_DONE) protocol_error("expected COMPRESSION_DONE");
+  }
+  {
+    auto ident = ClientIdentFrame::Encode(
+        srv_.myaddrs_, peer_socket_addr_, srv_.myname_.num(), ++srv_.global_seq_,
+        srv_.features_supported_, msgr2_required, (uint64_t)CEPH_MSG_CONNECT_LOSSY,
+        (uint64_t)0);
+    co_await write_frame(ident);
+  }
+  f = co_await read_frame();
+  if (f.tag == Tag::IDENT_MISSING_FEATURES) protocol_error("peer misses required features");
+  if (f.tag != Tag::SERVER_IDENT) protocol_error("expected SERVER_IDENT");
+  auto sident = ServerIdentFrame::Decode(f.segments.back());
+  peer_name_ = entity_name_t(peer_type_, sident.gid());
+  features_ = sident.supported_features() & srv_.features_supported_;
+  ldout(cct, 5) << "connected to " << peer_name_ << " mode "
+                << ceph_con_mode_name(auth_meta_.con_mode) << dendl;
+}
+
+void Msgr2Conn::start_reading() { rt::spawn(client_read()); }
+
+rt::Task<void> Msgr2Conn::client_read() {
+  auto self = shared_from_this();
+  try {
+    co_await read_loop();
+  } catch (const std::exception& e) {
+    ldout(srv_.cct_, 1) << "closing: " << e.what() << dendl;
+  }
+  close();
 }
 
 void Msgr2Conn::handle_message(segment_bls_t& segments) {

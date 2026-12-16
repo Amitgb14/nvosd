@@ -12,6 +12,7 @@
 #include "net/msgr2.h"
 #include "osd/OSDMap.h"
 #include "osd/mon_session.h"
+#include "osd/peers.h"
 #include "rt/reactor.h"
 #include "rt/sync.h"
 #include "store/store.h"
@@ -49,6 +50,7 @@ class Osd {
   rt::Task<void> stop();
 
   bool is_up() const { return up_; }
+  const Peers* peers() const { return peers_.get(); }
   epoch_t epoch() const { return map_ ? map_->get_epoch() : 0; }
   const OsdStats& stats() const { return stats_; }
 
@@ -57,6 +59,7 @@ class Osd {
   void send_boot();
   rt::Task<void> beacon_loop();
   void handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m);
+  bool from_peer_osd(const net::Msgr2Conn& c, const Message& m) const;
   void dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op);
   rt::Task<void> execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op);
   rt::Task<int> do_ops(MOSDOp& op, uint64_t* user_version);
@@ -67,7 +70,8 @@ class Osd {
   std::unique_ptr<MonSession> mon_;
   std::unique_ptr<net::Msgr2Server> server_;
   std::unique_ptr<store::Store> store_;
-  std::unique_ptr<OSDMap> map_;
+  std::shared_ptr<const OSDMap> map_;
+  std::unique_ptr<Peers> peers_;
   bool boot_sent_ = false;
   bool up_ = false;
   bool stopping_ = false;

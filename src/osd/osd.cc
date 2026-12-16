@@ -9,6 +9,7 @@
 #include "messages/MOSDBoot.h"
 #include "messages/MOSDMarkMeDown.h"
 #include "messages/MOSDOpReply.h"
+#include "messages/MOSDPing.h"
 #include "osd/cls_lock.h"
 #include "include/rados/rados_types.h"
 
@@ -57,6 +58,8 @@ int Osd::start(std::string* err) {
       [this](std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
         handle_message(std::move(c), std::move(m));
       });
+  server_->set_authorizer_fn([this](int peer_type) { return mon_->build_authorizer(peer_type); });
+  peers_ = std::make_unique<Peers>(cct_, cfg_.whoami, *server_, reactor_, *mon_);
   return 0;
 }
 
@@ -72,6 +75,7 @@ rt::Task<int> Osd::mount(std::string* err) {
 rt::Task<void> Osd::run(net::TcpListener& listener) {
   mon_->subscribe_osdmap(0);  // boot follows the first map
   rt::spawn(beacon_loop());
+  rt::spawn(peers_->heartbeat_loop());
   co_await server_->serve(listener);
 }
 
@@ -83,6 +87,7 @@ rt::Task<void> Osd::stop() {
                                   map_->get_epoch(), false));
     co_await reactor_.sleep_for(std::chrono::milliseconds(500));
   }
+  if (peers_) peers_->shutdown();
   if (store_) co_await store_->close();
   if (mon_) mon_->shutdown();
 }
@@ -97,20 +102,24 @@ void Osd::handle_osdmap(ceph::ref_t<MOSDMap> m) {
       mon_->subscribe_osdmap(0);
       return;
     }
-    map_ = std::make_unique<OSDMap>();
-    map_->decode(m->maps.rbegin()->second);
+    auto first_map = std::make_shared<OSDMap>();
+    first_map->decode(m->maps.rbegin()->second);
+    map_ = std::move(first_map);
   }
   for (epoch_t e = map_->get_epoch() + 1; e <= last && e >= first; ++e) {
+    auto next = std::make_shared<OSDMap>();
     if (auto inc = m->incremental_maps.find(e); inc != m->incremental_maps.end()) {
       OSDMap::Incremental i;
       auto p = inc->second.cbegin();
       i.decode(p);
-      map_->apply_incremental(i);
+      next->deepish_copy_from(*map_);
+      next->apply_incremental(i);
     } else if (auto full = m->maps.find(e); full != m->maps.end()) {
-      map_->decode(full->second);
+      next->decode(full->second);
     } else {
       break;
     }
+    map_ = std::move(next);
   }
   epoch_t e = map_->get_epoch();
   mon_->got_osdmap(e);
@@ -132,6 +141,7 @@ void Osd::handle_osdmap(ceph::ref_t<MOSDMap> m) {
               << ", booting again" << std::endl;
   }
   if (!up_ && !boot_sent_) send_boot();
+  peers_->on_map(map_, up_ ? up_epoch_ : 0);
 
   // Ops that waited for this map.
   auto waiting = std::move(waiting_for_map_);
@@ -178,8 +188,25 @@ rt::Task<void> Osd::beacon_loop() {
 
 // -------------------------------------------------------------------- ops
 
+// The peer's authenticated name must be the OSD it says it is.
+bool Osd::from_peer_osd(const net::Msgr2Conn& c, const Message& m) const {
+  if (m.get_source().type() != CEPH_ENTITY_TYPE_OSD) return false;
+  if (c.peer_entity().get_type() == 0) return true;  // a connection we made
+  return c.peer_entity().get_type() == CEPH_ENTITY_TYPE_OSD &&
+         c.peer_entity().get_id() == std::to_string(m.get_source().num());
+}
+
 void Osd::handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
-  if (m->get_type() == CEPH_MSG_OSD_OP) dispatch_op(std::move(c), ceph::ref_cast<MOSDOp>(m));
+  switch (m->get_type()) {
+    case CEPH_MSG_OSD_OP:
+      dispatch_op(std::move(c), ceph::ref_cast<MOSDOp>(m));
+      return;
+    case MSG_OSD_PING:
+      if (from_peer_osd(*c, *m)) peers_->handle_ping(std::move(c), ceph::ref_cast<MOSDPing>(m));
+      return;
+    default:
+      ldout(cct_, 1) << "unhandled message " << *m << " from " << m->get_source() << dendl;
+  }
 }
 
 void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op) {

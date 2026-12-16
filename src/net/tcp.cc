@@ -123,6 +123,31 @@ rt::Task<void> TcpStream::write_all(const ceph::bufferlist& bl) {
   }
 }
 
+rt::Task<int> tcp_connect(rt::Reactor& r, const sockaddr* addr, socklen_t len) {
+  int fd = ::socket(addr->sa_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0) fail("socket", errno);
+  int one = 1;
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  if (::connect(fd, addr, len) < 0) {
+    if (errno != EINPROGRESS) {
+      int e = errno;
+      ::close(fd);
+      fail("connect", e);
+    }
+    auto& w = r.watch(fd);
+    co_await w.writable();
+    r.unwatch(fd);
+    int err = 0;
+    socklen_t elen = sizeof err;
+    getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen);
+    if (err) {
+      ::close(fd);
+      fail("connect", err);
+    }
+  }
+  co_return fd;
+}
+
 TcpListener::TcpListener(rt::Reactor& r, const std::string& host, int port) : r_(r) {
   sockaddr_storage ss{};
   socklen_t len;
