@@ -1,0 +1,104 @@
+#include "store/ceph_txn.h"
+
+namespace nvosd::store {
+
+int from_ceph(ceph::os::Transaction& t, Txn* out, std::string* err) {
+  using T = ceph::os::Transaction;
+  auto i = t.begin();
+  while (i.have_op()) {
+    T::Op* op = i.decode_op();
+    switch (op->op) {
+      case T::OP_NOP:
+      case T::OP_MKCOLL:
+      case T::OP_RMCOLL:
+      case T::OP_COLL_HINT:
+      case T::OP_COLL_SET_BITS:
+        break;
+      case T::OP_SETALLOCHINT:
+        break;
+      case T::OP_CREATE:
+      case T::OP_TOUCH:
+        out->touch(i.get_oid(op->oid).hobj);
+        break;
+      case T::OP_WRITE: {
+        ceph::bufferlist bl;
+        i.decode_bl(bl);
+        out->write(i.get_oid(op->oid).hobj, op->off, std::move(bl));
+        break;
+      }
+      case T::OP_ZERO: {
+        ceph::bufferlist z;
+        z.append_zero(op->len);
+        out->write(i.get_oid(op->oid).hobj, op->off, std::move(z));
+        break;
+      }
+      case T::OP_TRUNCATE:
+        out->truncate(i.get_oid(op->oid).hobj, op->off);
+        break;
+      case T::OP_REMOVE:
+        out->remove(i.get_oid(op->oid).hobj);
+        break;
+      case T::OP_SETATTR: {
+        std::string name = i.decode_string();
+        ceph::bufferlist bl;
+        i.decode_bl(bl);
+        const hobject_t& o = i.get_oid(op->oid).hobj;
+        if (name == kVersionAttr) {
+          uint64_t v;
+          auto p = bl.cbegin();
+          ceph::decode(v, p);
+          out->set_version(o, v);
+        } else {
+          out->setattr(o, std::move(name), std::move(bl));
+        }
+        break;
+      }
+      case T::OP_SETATTRS: {
+        std::map<std::string, ceph::bufferlist> aset;
+        i.decode_attrset(aset);
+        const hobject_t& o = i.get_oid(op->oid).hobj;
+        for (auto& [k, v] : aset) out->setattr(o, k, std::move(v));
+        break;
+      }
+      case T::OP_RMATTR:
+        out->rmattr(i.get_oid(op->oid).hobj, i.decode_string());
+        break;
+      case T::OP_RMATTRS:
+        out->rmattrs(i.get_oid(op->oid).hobj);
+        break;
+      case T::OP_OMAP_CLEAR:
+        out->omap_clear(i.get_oid(op->oid).hobj);
+        break;
+      case T::OP_OMAP_SETKEYS: {
+        std::map<std::string, ceph::bufferlist> kv;
+        i.decode_attrset(kv);
+        out->omap_setkeys(i.get_oid(op->oid).hobj, std::move(kv));
+        break;
+      }
+      case T::OP_OMAP_RMKEYS: {
+        std::set<std::string> keys;
+        i.decode_keyset(keys);
+        out->omap_rmkeys(i.get_oid(op->oid).hobj, {keys.begin(), keys.end()});
+        break;
+      }
+      case T::OP_OMAP_RMKEYRANGE: {
+        std::string first = i.decode_string();
+        std::string last = i.decode_string();
+        out->omap_rmkeyrange(i.get_oid(op->oid).hobj, std::move(first), std::move(last));
+        break;
+      }
+      case T::OP_OMAP_SETHEADER: {
+        ceph::bufferlist bl;
+        i.decode_bl(bl);
+        out->omap_setheader(i.get_oid(op->oid).hobj, std::move(bl));
+        break;
+      }
+      default:
+        if (err) *err = "unsupported transaction op " + std::to_string(op->op);
+        return -EOPNOTSUPP;
+    }
+  }
+  return 0;
+}
+
+}  // namespace nvosd::store

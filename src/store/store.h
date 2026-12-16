@@ -61,6 +61,8 @@ struct Onode {
   uint64_t version = 0;
   std::map<uint64_t, Extent> extents;  // logical offset -> piece
   std::map<std::string, ceph::bufferlist, std::less<>> xattrs;
+  std::map<std::string, ceph::bufferlist, std::less<>> omap;
+  ceph::bufferlist omap_header;
 };
 
 // One atomic change. The OSD builds one per client MOSDOp.
@@ -90,23 +92,52 @@ class Txn {
     op.name = std::move(name);
     ops_.push_back(std::move(op));
   }
+  void rmattrs(const hobject_t& o) { ops_.emplace_back(kRmAttrs, o); }
   void set_version(const hobject_t& o, uint64_t v) {
     Op op(kVersion, o);
     op.off = v;
     ops_.push_back(std::move(op));
   }
+  void omap_setkeys(const hobject_t& o, std::map<std::string, ceph::bufferlist> kv) {
+    Op op(kOmapSet, o);
+    op.kv = std::move(kv);
+    ops_.push_back(std::move(op));
+  }
+  void omap_rmkeys(const hobject_t& o, std::vector<std::string> keys) {
+    Op op(kOmapRm, o);
+    for (auto& k : keys) op.kv.emplace(std::move(k), ceph::bufferlist());
+    ops_.push_back(std::move(op));
+  }
+  // Removes keys in [first, last).
+  void omap_rmkeyrange(const hobject_t& o, std::string first, std::string last) {
+    Op op(kOmapRmRange, o);
+    op.name = std::move(first);
+    op.name2 = std::move(last);
+    ops_.push_back(std::move(op));
+  }
+  void omap_clear(const hobject_t& o) { ops_.emplace_back(kOmapClear, o); }
+  void omap_setheader(const hobject_t& o, ceph::bufferlist h) {
+    Op op(kOmapHeader, o);
+    op.data = std::move(h);
+    ops_.push_back(std::move(op));
+  }
   bool empty() const { return ops_.empty(); }
+  size_t size() const { return ops_.size(); }
 
  private:
   friend class Store;
-  enum Kind : uint8_t { kTouch = 1, kWrite, kTruncate, kRemove, kSetAttr, kRmAttr, kVersion };
+  enum Kind : uint8_t {
+    kTouch = 1, kWrite, kTruncate, kRemove, kSetAttr, kRmAttr, kVersion,
+    kRmAttrs, kOmapSet, kOmapRm, kOmapRmRange, kOmapClear, kOmapHeader,
+  };
   struct Op {
     Op(Kind k, const hobject_t& o) : kind(k), oid(o) {}
     Kind kind;
     hobject_t oid;
     uint64_t off = 0;
     ceph::bufferlist data;
-    std::string name;
+    std::string name, name2;
+    std::map<std::string, ceph::bufferlist> kv;  // omap keys (values unused for kOmapRm)
   };
   std::vector<Op> ops_;
 };

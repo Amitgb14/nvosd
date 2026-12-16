@@ -58,9 +58,22 @@ target_link_libraries(nvosd_net PUBLIC nvosd_rt ceph_deps)
 add_library(nvosd_osd STATIC src/osd/mon_session.cc src/osd/osd.cc src/osd/cls_lock.cc)
 target_link_libraries(nvosd_osd PUBLIC nvosd_net nvosd_store)
 
-# The store (M1 v0).
-add_library(nvosd_store STATIC src/store/store.cc)
-target_link_libraries(nvosd_store PUBLIC nvosd_rt ceph_deps)
+# Ceph's OSD-side code we reuse unchanged (not in libceph-common): the
+# transaction encoding, PG log, and the peering state machine.
+set(_cs ${CEPH_SRC}/src)
+add_library(ceph_osd_reuse STATIC
+  ${_cs}/os/Transaction.cc ${_cs}/osd/PGLog.cc ${_cs}/osd/PeeringState.cc
+  ${_cs}/osd/MissingLoc.cc ${_cs}/osd/PGStateUtils.cc)
+target_link_libraries(ceph_osd_reuse PUBLIC ceph_deps)
+# PeeringState's reaction lists exceed Boost.MPL's default size (Ceph does
+# the same).
+target_compile_definitions(ceph_osd_reuse PUBLIC
+  BOOST_MPL_CFG_NO_PREPROCESSED_HEADERS BOOST_MPL_LIMIT_LIST_SIZE=30)
+target_compile_options(ceph_osd_reuse PRIVATE -w)
+
+# The store, and the translation from Ceph transactions.
+add_library(nvosd_store STATIC src/store/store.cc src/store/ceph_txn.cc)
+target_link_libraries(nvosd_store PUBLIC nvosd_rt ceph_deps ceph_osd_reuse)
 
 add_subdirectory(tools/probe)
 add_subdirectory(tools/osd)

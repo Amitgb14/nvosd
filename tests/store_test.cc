@@ -327,4 +327,156 @@ TEST_F(StoreTest, MatchesModelAcrossReopens) {
   }
 }
 
+// Omap and xattr ops against a model, across crashes, clean closes and
+// checkpoints (the small log forces many).
+TEST_F(StoreTest, OmapAndAttrsMatchModelAcrossReopens) {
+  struct M {
+    std::map<std::string, std::string> omap, attrs;
+    std::string header;
+  };
+  std::map<std::string, M> model;
+  std::mt19937 rng(99);
+  auto key = [&] { return "k" + std::to_string(rng() % 40); };
+  run([&]() -> rt::Task<void> { EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0); });
+  for (int round = 0; round < 6; ++round) {
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      auto check = [&] {
+        for (auto& [name, m] : model) {
+          auto* on = s->lookup(obj(name));
+          ASSERT_NE(on, nullptr) << name;
+          std::map<std::string, std::string> om, at;
+          for (auto& [k, v] : on->omap) om[k] = str(v);
+          for (auto& [k, v] : on->xattrs) at[k] = str(v);
+          EXPECT_EQ(om, m.omap) << name;
+          EXPECT_EQ(at, m.attrs) << name;
+          EXPECT_EQ(str(on->omap_header), m.header) << name;
+        }
+      };
+      check();
+      for (int i = 0; i < 3000; ++i) {
+        std::string name = "p" + std::to_string(rng() % 4);
+        auto& m = model[name];
+        Txn t;
+        t.touch(obj(name));
+        switch (rng() % 7) {
+          case 0:
+          case 1: {
+            std::map<std::string, ceph::bufferlist> kv;
+            for (int n = 1 + rng() % 4; n; --n) {
+              auto k = key();
+              auto v = std::string(1 + rng() % 300, char('a' + rng() % 26));
+              kv[k] = bl(v);
+              m.omap[k] = v;
+            }
+            t.omap_setkeys(obj(name), std::move(kv));
+            break;
+          }
+          case 2: {
+            auto k = key();
+            t.omap_rmkeys(obj(name), {k});
+            m.omap.erase(k);
+            break;
+          }
+          case 3: {
+            auto a = key(), b = key();
+            if (b < a) std::swap(a, b);
+            t.omap_rmkeyrange(obj(name), a, b);
+            m.omap.erase(m.omap.lower_bound(a), m.omap.lower_bound(b));
+            break;
+          }
+          case 4:
+            if (rng() % 8 == 0) {
+              t.omap_clear(obj(name));
+              m.omap.clear();
+              m.header.clear();
+            } else {
+              m.header = "h" + std::to_string(i);
+              t.omap_setheader(obj(name), bl(m.header));
+            }
+            break;
+          case 5: {
+            auto k = "a" + std::to_string(rng() % 5);
+            m.attrs[k] = std::to_string(i);
+            t.setattr(obj(name), k, bl(m.attrs[k]));
+            break;
+          }
+          case 6:
+            if (rng() % 4 == 0) {
+              t.rmattrs(obj(name));
+              m.attrs.clear();
+            } else {
+              auto k = "a" + std::to_string(rng() % 5);
+              t.rmattr(obj(name), k);
+              m.attrs.erase(k);
+            }
+            break;
+        }
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+      check();
+      EXPECT_GT(s->stats().checkpoints, 0u);
+      if (round % 2) co_await s->close();  // else: "crash"
+    });
+  }
+}
+
+}  // namespace
+
+#include "store/ceph_txn.h"
+
+namespace {
+
+// A Ceph transaction, as PeeringState / PGLog / MOSDRepOp produce it,
+// applied through the translation.
+TEST_F(StoreTest, CephTransactionTranslates) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    coll_t cid(spg_t(pg_t(3, 1)));
+    ghobject_t o(obj("x")), meta(obj("meta"));
+    ceph::os::Transaction t;
+    t.create_collection(cid, 4);
+    t.touch(cid, meta);
+    auto hello = bl("hello");
+    t.write(cid, o, 0, 5, hello);
+    t.zero(cid, o, 8, 4);
+    auto attr = bl("attr");
+    t.setattr(cid, o, "_u", attr);
+    ceph::bufferlist v;
+    ceph::encode(uint64_t(42), v);
+    t.setattr(cid, o, store::kVersionAttr, v);
+    std::map<std::string, ceph::bufferlist> kv{{"a", bl("1")}, {"b", bl("2")}, {"c", bl("3")}};
+    t.omap_setkeys(cid, meta, kv);
+    t.omap_rmkey(cid, meta, "a");
+    auto hdr = bl("hdr");
+    t.omap_setheader(cid, meta, hdr);
+    // Round trip through the wire encoding, as a replica receives it.
+    ceph::bufferlist wire;
+    encode(t, wire);
+    ceph::os::Transaction t2;
+    auto p = wire.cbegin();
+    decode(t2, p);
+    Txn txn;
+    std::string err;
+    EXPECT_EQ(store::from_ceph(t2, &txn, &err), 0) << err;
+    EXPECT_EQ(co_await s->commit(std::move(txn)), 0);
+    EXPECT_EQ(co_await read_all(*s, obj("x")), std::string("hello\0\0\0\0\0\0\0", 12));
+    auto* on = s->lookup(obj("x"));
+    EXPECT_EQ(on->version, 42u);
+    EXPECT_EQ(str(on->xattrs.at("_u")), "attr");
+    EXPECT_EQ(on->xattrs.count(store::kVersionAttr), 0u);
+    auto* m = s->lookup(obj("meta"));
+    EXPECT_EQ(m->omap.size(), 2u);
+    EXPECT_EQ(str(m->omap.at("c")), "3");
+    EXPECT_EQ(str(m->omap_header), "hdr");
+
+    ceph::os::Transaction bad;
+    bad.clone(cid, o, ghobject_t(obj("y")));
+    Txn txn2;
+    EXPECT_EQ(store::from_ceph(bad, &txn2, &err), -EOPNOTSUPP);
+    co_await s->close();
+  });
+}
+
 }  // namespace

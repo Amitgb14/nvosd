@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <cstring>
 #include <random>
+#include <set>
 
 #include "include/crc32c.h"
 #include "include/encoding.h"
@@ -20,7 +21,8 @@ namespace {
 
 constexpr uint64_t kBlock = 4096;
 constexpr uint64_t kSbMagic = 0x3142535344564f4eull;    // "NVODSSB1"
-constexpr uint64_t kCkptMagic = 0x3154504b43564f4eull;  // "NVOCKPT1"
+constexpr uint64_t kCkptMagic1 = 0x3154504b43564f4eull;  // "NVOCKPT1" (no omap)
+constexpr uint64_t kCkptMagic = 0x3254504b43564f4eull;   // "NVOCKPT2"
 constexpr uint64_t kRecMagic = 0x3143455244564f4eull;   // "NVODREC1"
 constexpr uint32_t kRecWrap = 1;
 
@@ -82,7 +84,21 @@ struct RecHdr {
 } __attribute__((packed));
 
 // Ops as recorded in the log (resolved: allocations chosen).
-enum RecKind : uint8_t { rTouch = 1, rWrite, rTruncate, rRemove, rSetAttr, rRmAttr, rVersion };
+enum RecKind : uint8_t {
+  rTouch = 1, rWrite, rTruncate, rRemove, rSetAttr, rRmAttr, rVersion,
+  rRmAttrs, rOmapSet, rOmapRm, rOmapRmRange, rOmapClear, rOmapHeader,
+};
+
+// One recorded op, decoded.
+struct RecOp {
+  uint8_t kind = 0;
+  hobject_t oid;
+  uint64_t off = 0;  // write offset, truncate size, version
+  Extent e;          // rWrite
+  std::string name, name2;
+  ceph::bufferlist data;
+  std::map<std::string, ceph::bufferlist> kv;
+};
 
 void encode_extent(const Extent& e, ceph::bufferlist& bl) {
   using ceph::encode;
@@ -251,35 +267,69 @@ struct Store::Impl {
     for (auto& [o, x] : keep) on.extents.emplace(o, x);
   }
 
+  static void decode_op(ceph::bufferlist::const_iterator& p, RecOp& op) {
+    using ceph::decode;
+    decode(op.kind, p);
+    op.oid.decode(p);
+    switch (op.kind) {
+      case rTouch: case rRemove: case rRmAttrs: case rOmapClear:
+        break;
+      case rWrite:
+        decode(op.off, p);
+        decode_extent(op.e, p);
+        break;
+      case rTruncate: case rVersion:
+        decode(op.off, p);
+        break;
+      case rSetAttr:
+        decode(op.name, p);
+        decode(op.data, p);
+        break;
+      case rRmAttr:
+        decode(op.name, p);
+        break;
+      case rOmapSet:
+        decode(op.kv, p);
+        break;
+      case rOmapRm: {
+        std::set<std::string> keys;
+        decode(keys, p);
+        for (auto& k : keys) op.kv.emplace(k, ceph::bufferlist());
+        break;
+      }
+      case rOmapRmRange:
+        decode(op.name, p);
+        decode(op.name2, p);
+        break;
+      case rOmapHeader:
+        decode(op.data, p);
+        break;
+      default:
+        throw ceph::buffer::malformed_input("unknown record op");
+    }
+  }
+
   // Apply one recorded op to the index (live and replay share this).
   void apply(ceph::bufferlist::const_iterator& p, uint64_t lsn) {
-    using ceph::decode;
-    uint8_t kind;
-    decode(kind, p);
-    hobject_t oid;
-    oid.decode(p);
-    switch (kind) {
+    RecOp op;
+    decode_op(p, op);
+    auto& oid = op.oid;
+    switch (op.kind) {
       case rTouch:
         objects.try_emplace(oid);
         break;
       case rWrite: {
-        uint64_t off;
-        decode(off, p);
-        Extent e;
-        decode_extent(e, p);
         auto& on = objects[oid];
-        punch(on, off, off + e.len, lsn);
-        mark_used(e);
-        on.extents.emplace(off, e);
-        on.size = std::max(on.size, off + e.len);
+        punch(on, op.off, op.off + op.e.len, lsn);
+        mark_used(op.e);
+        on.extents.emplace(op.off, op.e);
+        on.size = std::max(on.size, op.off + op.e.len);
         break;
       }
       case rTruncate: {
-        uint64_t size;
-        decode(size, p);
         auto& on = objects[oid];
-        if (size < on.size) punch(on, size, on.size, lsn);
-        on.size = size;
+        if (op.off < on.size) punch(on, op.off, on.size, lsn);
+        on.size = op.off;
         break;
       }
       case rRemove: {
@@ -290,28 +340,42 @@ struct Store::Impl {
         }
         break;
       }
-      case rSetAttr: {
-        std::string name;
-        ceph::bufferlist v;
-        decode(name, p);
-        decode(v, p);
-        objects[oid].xattrs[name] = std::move(v);
+      case rSetAttr:
+        objects[oid].xattrs[op.name] = std::move(op.data);
+        break;
+      case rRmAttr:
+        if (auto it = objects.find(oid); it != objects.end()) it->second.xattrs.erase(op.name);
+        break;
+      case rRmAttrs:
+        if (auto it = objects.find(oid); it != objects.end()) it->second.xattrs.clear();
+        break;
+      case rVersion:
+        objects[oid].version = op.off;
+        break;
+      case rOmapSet: {
+        auto& om = objects[oid].omap;
+        for (auto& [k, v] : op.kv) om[k] = std::move(v);
         break;
       }
-      case rRmAttr: {
-        std::string name;
-        decode(name, p);
-        if (auto it = objects.find(oid); it != objects.end()) it->second.xattrs.erase(name);
+      case rOmapRm:
+        if (auto it = objects.find(oid); it != objects.end())
+          for (auto& [k, v] : op.kv) it->second.omap.erase(k);
         break;
-      }
-      case rVersion: {
-        uint64_t v;
-        decode(v, p);
-        objects[oid].version = v;
+      case rOmapRmRange:
+        if (auto it = objects.find(oid); it != objects.end()) {
+          auto& om = it->second.omap;
+          om.erase(om.lower_bound(op.name), om.lower_bound(op.name2));
+        }
         break;
-      }
-      default:
-        throw ceph::buffer::malformed_input("unknown record op");
+      case rOmapClear:
+        if (auto it = objects.find(oid); it != objects.end()) {
+          it->second.omap.clear();
+          it->second.omap_header.clear();
+        }
+        break;
+      case rOmapHeader:
+        objects[oid].omap_header = std::move(op.data);
+        break;
     }
   }
 
@@ -372,10 +436,16 @@ struct Store::Impl {
         encode(k, bl);
         encode(v, bl);
       }
+      encode((uint32_t)on.omap.size(), bl);
+      for (auto& [k, v] : on.omap) {
+        encode(k, bl);
+        encode(v, bl);
+      }
+      encode(on.omap_header, bl);
     }
     return bl;
   }
-  void decode_index(ceph::bufferlist::const_iterator& p) {
+  void decode_index(ceph::bufferlist::const_iterator& p, bool with_omap) {
     using ceph::decode;
     uint64_t n;
     decode(n, p);
@@ -402,6 +472,18 @@ struct Store::Impl {
         decode(k, p);
         decode(v, p);
         on.xattrs[k] = std::move(v);
+      }
+      if (with_omap) {
+        uint32_t no;
+        decode(no, p);
+        for (uint32_t j = 0; j < no; ++j) {
+          std::string k;
+          ceph::bufferlist v;
+          decode(k, p);
+          decode(v, p);
+          on.omap.emplace_hint(on.omap.end(), std::move(k), std::move(v));
+        }
+        decode(on.omap_header, p);
       }
       objects.emplace(std::move(oid), std::move(on));
     }
@@ -432,6 +514,7 @@ struct Store::Impl {
 
   struct CkptHead {
     bool valid = false;
+    bool with_omap = true;
     uint64_t seq = 0, gen = 0, lsn = 0, tail = 0;
     ceph::bufferlist index;
   };
@@ -454,7 +537,8 @@ struct Store::Impl {
       uint64_t magic, id;
       decode(magic, p);
       decode(id, p);
-      if (magic != kCkptMagic || id != sb.store_id) co_return h;
+      if ((magic != kCkptMagic && magic != kCkptMagic1) || id != sb.store_id) co_return h;
+      h.with_omap = magic == kCkptMagic;
       decode(h.seq, p);
       decode(h.gen, p);
       decode(h.lsn, p);
@@ -537,29 +621,12 @@ struct Store::Impl {
       uint32_t nops;
       decode(nops, p);
       for (uint32_t i = 0; i < nops; ++i) {
-        uint8_t kind;
-        decode(kind, p);
-        hobject_t oid;
-        oid.decode(p);
-        if (kind == rWrite) {
-          uint64_t off;
-          decode(off, p);
-          Extent e;
-          decode_extent(e, p);
-          rt::AlignedBuf d(uint64_t(e.alloc_blocks) * kBlock);
-          if (co_await pread_all(d.data(), d.size(), e.alloc) < 0 || crc(d.data(), d.size()) != e.crc)
+        RecOp op;
+        decode_op(p, op);
+        if (op.kind == rWrite) {
+          rt::AlignedBuf d(uint64_t(op.e.alloc_blocks) * kBlock);
+          if (co_await pread_all(d.data(), d.size(), op.e.alloc) < 0 || crc(d.data(), d.size()) != op.e.crc)
             co_return false;
-        } else if (kind == rTruncate || kind == rVersion) {
-          uint64_t x;
-          decode(x, p);
-        } else if (kind == rSetAttr) {
-          std::string n;
-          ceph::bufferlist v;
-          decode(n, p);
-          decode(v, p);
-        } else if (kind == rRmAttr) {
-          std::string n;
-          decode(n, p);
         }
       }
       p = bl.cbegin();
@@ -646,6 +713,38 @@ struct Store::Impl {
           encode((uint8_t)rVersion, ops);
           op.oid.encode(ops);
           encode(op.off, ops);
+          break;
+        case Txn::kRmAttrs:
+          encode((uint8_t)rRmAttrs, ops);
+          op.oid.encode(ops);
+          break;
+        case Txn::kOmapSet:
+          encode((uint8_t)rOmapSet, ops);
+          op.oid.encode(ops);
+          encode(op.kv, ops);
+          break;
+        case Txn::kOmapRm: {
+          encode((uint8_t)rOmapRm, ops);
+          op.oid.encode(ops);
+          std::set<std::string> keys;
+          for (auto& [k, v] : op.kv) keys.insert(k);
+          encode(keys, ops);
+          break;
+        }
+        case Txn::kOmapRmRange:
+          encode((uint8_t)rOmapRmRange, ops);
+          op.oid.encode(ops);
+          encode(op.name, ops);
+          encode(op.name2, ops);
+          break;
+        case Txn::kOmapClear:
+          encode((uint8_t)rOmapClear, ops);
+          op.oid.encode(ops);
+          break;
+        case Txn::kOmapHeader:
+          encode((uint8_t)rOmapHeader, ops);
+          op.oid.encode(ops);
+          encode(op.data, ops);
           break;
       }
     }
@@ -916,7 +1015,7 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
   m.bitmap.assign((m.nblocks + 63) / 64, 0);
   try {
     auto ip = ck.index.cbegin();
-    m.decode_index(ip);
+    m.decode_index(ip, ck.with_omap);
   } catch (const ceph::buffer::error& e) {
     *err = std::string("corrupt checkpoint: ") + e.what();
     co_return nullptr;
