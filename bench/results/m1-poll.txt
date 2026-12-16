@@ -1,0 +1,18 @@
+== poll run1: nvosd=lab --poll nvbench
+Average IOPS:           15378
+Average Latency(s):     6.46521e-05
+Max latency(s):         0.103543
+QD16 Average IOPS:           36234
+QD16 Average Latency(s):     0.000441272
+nvbench write bs=4096 ops=160134 iops=16013 avg=62.2us p50=59.5us p99=74.4us p99.9=93.9us max=103171us
+nvbench overwrite bs=4096 ops=161523 iops=16152 avg=61.6us p50=60.0us p99=73.1us p99.9=94.7us max=16850us
+nvbench read bs=4096 ops=90626 iops=9063 avg=110.1us p50=106.2us p99=124.0us p99.9=173.8us max=4249us
+== poll run2: nvosd=lab --poll nvbench
+Average IOPS:           15482
+Average Latency(s):     6.42178e-05
+Max latency(s):         0.0381273
+QD16 Average IOPS:           37342
+QD16 Average Latency(s):     0.000428159
+nvbench write bs=4096 ops=163023 iops=16302 avg=61.1us p50=59.0us p99=72.0us p99.9=92.3us max=34244us
+nvbench overwrite bs=4096 ops=160280 iops=16028 avg=62.2us p50=60.3us p99=74.2us p99.9=96.5us max=27249us
+nvbench read bs=4096 ops=90843 iops=9084 avg=109.9us p50=105.6us p99=124.0us p99.9=164.8us max=4177us

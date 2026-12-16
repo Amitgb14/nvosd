@@ -1,0 +1,36 @@
+== flush run1: nvosd=flush(group fdatasync, epoll) | bluestore=stock nvbench
+Average IOPS:           318
+Average Latency(s):     0.00313824
+Max latency(s):         0.0122011
+QD16 Average IOPS:           3356
+QD16 Average Latency(s):     0.00476698
+nvbench write bs=4096 ops=3540 iops=354 avg=2824.6us p50=2776.2us p99=6166.4us p99.9=9807.7us max=13566us
+nvbench overwrite bs=4096 ops=2910 iops=291 avg=3435.9us p50=3221.3us p99=7349.3us p99.9=10966.7us max=11905us
+nvbench read bs=4096 ops=85109 iops=8511 avg=117.2us p50=114.9us p99=142.7us p99.9=187.1us max=13541us
+== flush run1: nvosd=flush(group fdatasync, epoll) | bluestore=stock bsbench
+Average IOPS:           338
+Average Latency(s):     0.00295298
+Max latency(s):         0.00983899
+QD16 Average IOPS:           2616
+QD16 Average Latency(s):     0.00611282
+bsbench write bs=4096 ops=3857 iops=386 avg=2592.4us p50=2250.5us p99=5197.2us p99.9=8313.9us max=12434us
+bsbench overwrite bs=4096 ops=3187 iops=319 avg=3137.8us p50=3121.4us p99=6968.6us p99.9=9834.4us max=10519us
+bsbench read bs=4096 ops=101277 iops=10128 avg=98.5us p50=121.2us p99=160.9us p99.9=202.9us max=4829us
+== flush run2: nvosd=flush(group fdatasync, epoll) | bluestore=stock nvbench
+Average IOPS:           354
+Average Latency(s):     0.00282265
+Max latency(s):         0.0106207
+QD16 Average IOPS:           6947
+QD16 Average Latency(s):     0.00230264
+nvbench write bs=4096 ops=4921 iops=492 avg=2031.4us p50=1991.9us p99=3711.2us p99.9=7378.5us max=12212us
+nvbench overwrite bs=4096 ops=4039 iops=404 avg=2475.9us p50=2031.4us p99=6423.6us p99.9=19386.5us max=22471us
+nvbench read bs=4096 ops=87349 iops=8735 avg=114.3us p50=111.0us p99=140.4us p99.9=179.0us max=3328us
+== flush run2: nvosd=flush(group fdatasync, epoll) | bluestore=stock bsbench
+Average IOPS:           321
+Average Latency(s):     0.00310477
+Max latency(s):         0.0127416
+QD16 Average IOPS:           2421
+QD16 Average Latency(s):     0.00660671
+bsbench write bs=4096 ops=3056 iops=306 avg=3271.7us p50=3211.1us p99=7967.5us p99.9=10524.0us max=10992us
+bsbench overwrite bs=4096 ops=3675 iops=368 avg=2720.7us p50=2301.4us p99=6149.1us p99.9=9551.4us max=12513us
+bsbench read bs=4096 ops=136686 iops=13669 avg=72.9us p50=52.6us p99=155.7us p99.9=174.9us max=3899us
