@@ -91,7 +91,6 @@ ceph::bufferlist fetch_osdmap(CephContext* cct) {
       Messenger::create_client_messenger(cct, "nvosd-probe"));
   msgr->set_default_policy(Messenger::Policy::lossy_client(0));
   monc.set_messenger(msgr.get());
-  msgr->add_dispatcher_head(&monc);
   msgr->start();
 
   monc.set_want_keys(CEPH_ENTITY_TYPE_MON | CEPH_ENTITY_TYPE_OSD);

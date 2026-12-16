@@ -1,0 +1,66 @@
+// Non-blocking TCP on the reactor. Errors and EOF throw NetError.
+#pragma once
+
+#include <sys/uio.h>
+
+#include <cstddef>
+#include <memory>
+#include <stdexcept>
+#include <string>
+
+#include "include/buffer.h"
+#include "rt/reactor.h"
+#include "rt/task.h"
+
+namespace nvosd::net {
+
+struct NetError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+class TcpStream {
+ public:
+  TcpStream(rt::Reactor& r, int fd);
+  ~TcpStream();
+  TcpStream(const TcpStream&) = delete;
+  TcpStream& operator=(const TcpStream&) = delete;
+
+  int fd() const { return fd_; }
+
+  // Read exactly n bytes into p. Small reads are served from a receive
+  // buffer, so one frame usually costs one recv() call.
+  rt::Task<void> read_exact(char* p, size_t n);
+  // Read exactly n bytes into a new aligned buffer.
+  rt::Task<ceph::bufferptr> read_ptr(size_t n, unsigned align = 8);
+  // Write every byte of bl (writev, no copy).
+  rt::Task<void> write_all(const ceph::bufferlist& bl);
+  void close();
+
+ private:
+  rt::Task<void> fill();  // at least one more byte into the receive buffer
+
+  rt::Reactor& r_;
+  int fd_;
+  rt::FdWatch* w_;
+  std::unique_ptr<char[]> rbuf_;
+  size_t rstart_ = 0, rend_ = 0;
+  static constexpr size_t kRbufSize = 64 * 1024;
+};
+
+class TcpListener {
+ public:
+  // Listen on host:port (IPv4 or IPv6 literal); port 0 picks a free port.
+  TcpListener(rt::Reactor& r, const std::string& host, int port);
+  ~TcpListener();
+  int port() const { return port_; }
+  // Accept one connection; returns a non-blocking fd with TCP_NODELAY set.
+  rt::Task<int> accept();
+
+ private:
+  rt::Reactor& r_;
+  int fd_;
+  int port_;
+  rt::FdWatch* w_;
+};
+
+}  // namespace nvosd::net
