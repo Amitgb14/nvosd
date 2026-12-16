@@ -54,7 +54,12 @@ target_link_libraries(nvosd_rt PUBLIC aio)
 add_library(nvosd_net STATIC src/net/tcp.cc src/net/msgr2.cc)
 target_link_libraries(nvosd_net PUBLIC nvosd_rt ceph_deps)
 
+# The OSD: monitor session, OSDMap, boot, client op handling.
+add_library(nvosd_osd STATIC src/osd/mon_session.cc src/osd/osd.cc)
+target_link_libraries(nvosd_osd PUBLIC nvosd_net)
+
 add_subdirectory(tools/probe)
+add_subdirectory(tools/osd)
 add_subdirectory(tools/msgrtest)
 add_subdirectory(tools/diskbench)
 

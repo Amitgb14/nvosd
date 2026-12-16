@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "rt/aligned.h"
@@ -171,6 +172,19 @@ TEST(Reactor, PollModeRunsTheSameCode) {
   }());
   r.run();
   EXPECT_EQ(n, 3);
+}
+
+TEST(Reactor, PostFromAnotherThread) {
+  Reactor r;
+  r.keep_alive(true);
+  int got = 0;
+  std::thread t([&] {
+    for (int i = 1; i <= 100; ++i) r.post([&got, i] { got += i; });
+    r.post([&r] { r.stop(); });
+  });
+  r.run();
+  t.join();
+  EXPECT_EQ(got, 5050);
 }
 
 }  // namespace

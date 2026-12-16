@@ -15,6 +15,7 @@ namespace {
 thread_local Reactor* tls_reactor = nullptr;
 // epoll user data for the aio eventfd; fd watches use the FdWatch pointer.
 constexpr uint64_t kAioTag = 1;
+constexpr uint64_t kPostTag = 2;
 
 [[noreturn]] void fail(const char* what, int err) {
   throw std::runtime_error(std::string(what) + ": " + std::strerror(err));
@@ -32,12 +33,17 @@ Reactor::Reactor(ReactorOptions opts) : opts_(opts) {
   ev.events = EPOLLIN;
   ev.data.u64 = kAioTag;
   if (epoll_ctl(epfd_, EPOLL_CTL_ADD, aio_efd_, &ev) < 0) fail("epoll_ctl", errno);
+  post_efd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  if (post_efd_ < 0) fail("eventfd", errno);
+  ev.data.u64 = kPostTag;
+  if (epoll_ctl(epfd_, EPOLL_CTL_ADD, post_efd_, &ev) < 0) fail("epoll_ctl", errno);
   tls_reactor = this;
 }
 
 Reactor::~Reactor() {
   if (aio_) io_destroy(aio_);
   if (aio_efd_ >= 0) close(aio_efd_);
+  if (post_efd_ >= 0) close(post_efd_);
   if (epfd_ >= 0) close(epfd_);
   tls_reactor = nullptr;
 }
@@ -114,6 +120,27 @@ Reactor::AioOp Reactor::fdatasync(int fd) {
   return op;
 }
 
+void Reactor::post(std::function<void()> fn) {
+  {
+    std::lock_guard l(post_lock_);
+    posted_.push_back(std::move(fn));
+  }
+  have_posted_.store(true, std::memory_order_release);
+  uint64_t one = 1;
+  [[maybe_unused]] auto r = ::write(post_efd_, &one, sizeof one);
+}
+
+void Reactor::run_posted() {
+  if (!have_posted_.load(std::memory_order_acquire)) return;
+  std::vector<std::function<void()>> fns;
+  {
+    std::lock_guard l(post_lock_);
+    fns.swap(posted_);
+    have_posted_.store(false, std::memory_order_relaxed);
+  }
+  for (auto& fn : fns) fn();
+}
+
 void Reactor::reap_aio() {
   if (!aio_inflight_) return;
   io_event evs[64];
@@ -151,6 +178,11 @@ void Reactor::poll_events(bool block) {
     fail("epoll_pwait2", errno);
   }
   for (int i = 0; i < n; ++i) {
+    if (evs[i].data.u64 == kPostTag) {
+      uint64_t cnt;
+      [[maybe_unused]] auto r = ::read(post_efd_, &cnt, sizeof cnt);
+      continue;  // run in run_posted()
+    }
     if (evs[i].data.u64 == kAioTag) {
       uint64_t cnt;
       [[maybe_unused]] auto r = ::read(aio_efd_, &cnt, sizeof cnt);
@@ -179,7 +211,8 @@ void Reactor::run() {
       h.resume();
     }
     if (stopping_) break;
-    if (timers_.empty() && fds_.empty() && !aio_inflight_)
+    if (!keep_alive_ && timers_.empty() && fds_.empty() && !aio_inflight_ &&
+        !have_posted_.load(std::memory_order_acquire))
       break;  // nothing can ever wake us
     if (opts_.poll) {
       reap_aio();  // check disk completions without waiting for the eventfd
@@ -189,6 +222,7 @@ void Reactor::run() {
     }
     reap_aio();
     run_timers();
+    run_posted();
   }
 }
 

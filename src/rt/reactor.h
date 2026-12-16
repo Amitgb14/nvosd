@@ -11,8 +11,11 @@
 #include <chrono>
 #include <coroutine>
 #include <cstdint>
+#include <atomic>
 #include <deque>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <queue>
 #include <sys/uio.h>
 #include <unordered_map>
@@ -75,6 +78,13 @@ class Reactor {
   // Resume h on a later loop iteration.
   void schedule(std::coroutine_handle<> h) { ready_.push_back(h); }
 
+  // Thread-safe: run fn on this reactor's thread (the only way other
+  // threads, such as Ceph's MonClient, hand work to the reactor).
+  void post(std::function<void()> fn);
+
+  // Keep run() alive with no other work (a daemon's main reactor).
+  void keep_alive(bool on) { keep_alive_ = on; }
+
   // Yield to other ready tasks.
   auto yield() {
     struct A {
@@ -127,6 +137,7 @@ class Reactor {
   void run_timers();
   void reap_aio();
   void poll_events(bool block);
+  void run_posted();
 
   ReactorOptions opts_;
   int epfd_ = -1;
@@ -134,6 +145,11 @@ class Reactor {
   io_context_t aio_ = nullptr;
   unsigned aio_inflight_ = 0;
   bool stopping_ = false;
+  bool keep_alive_ = false;
+  int post_efd_ = -1;
+  std::mutex post_lock_;
+  std::vector<std::function<void()>> posted_;
+  std::atomic<bool> have_posted_{false};
   uint64_t loops_ = 0;
 
   std::deque<std::coroutine_handle<>> ready_;
