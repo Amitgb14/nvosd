@@ -151,6 +151,7 @@ struct Store::Impl {
   std::map<uint64_t, uint32_t> alloc_refs;  // alloc disk offset -> pieces
   // Inline writes' data, still in the log: log offset -> pieces.
   std::map<uint64_t, uint32_t> log_refs;
+  uint64_t split_writes = 0;  // writes put in pieces (fragmented free space)
   // Where the record being applied keeps its inline data (rWriteInline).
   uint64_t inline_base = 0;
   // Freed allocations, usable after a checkpoint passes their lsn.
@@ -237,6 +238,27 @@ struct Store::Impl {
     return 0;
   }
   bool in_log(uint64_t alloc) const { return alloc >= sb.log_off && alloc < sb.log_off + sb.log_size; }
+  // The next free run from next_fit (wrapping), up to n blocks: its disk
+  // offset, and *got blocks; 0 if the store has no free block. For writes
+  // no single run fits (free space fragmented by small overwrites).
+  uint64_t allocate_some(uint64_t n, uint64_t* got) {
+    *got = 0;
+    if (n == 0 || used_blocks >= nblocks) return 0;
+    for (int pass = 0; pass < 2; ++pass) {
+      uint64_t b = pass == 0 ? next_fit : 0, end = pass == 0 ? nblocks : next_fit;
+      for (; b < end; ++b) {
+        if (bit(b)) continue;
+        uint64_t len = 1;
+        while (len < n && b + len < nblocks && !bit(b + len)) ++len;
+        set_bits(b, len, true);
+        next_fit = b + len == nblocks ? 0 : b + len;
+        *got = len;
+        return sb.data_off + b * kBlock;
+      }
+    }
+    return 0;
+  }
+
   void mark_used(const Extent& e) {
     if (in_log(e.alloc)) {
       ++log_refs[e.alloc];
@@ -1043,8 +1065,46 @@ struct Store::Impl {
           }
           uint64_t at = allocate(nb);
           if (!at) {
-            for (auto& d : data) set_bits((d.off - sb.data_off) / kBlock, d.buf.size() / kBlock, false);
-            co_return -ENOSPC;
+            // No run that long: the write goes in pieces, one record each,
+            // into whatever runs are free.
+            if (used_blocks + nb > nblocks) {
+              for (auto& d : data) set_bits((d.off - sb.data_off) / kBlock, d.buf.size() / kBlock, false);
+              co_return -ENOSPC;
+            }
+            uint64_t done = 0, len = op.data.length();
+            --nops;  // counted per piece below
+            while (done < len) {
+              uint64_t got = 0;
+              uint64_t pat = allocate_some(blocks_for(len - done), &got);
+              if (!pat) {  // cannot happen after the check above; be safe
+                for (auto& d : data) set_bits((d.off - sb.data_off) / kBlock, d.buf.size() / kBlock, false);
+                co_return -ENOSPC;
+              }
+              uint64_t plen = std::min(len - done, got * kBlock);
+              rt::AlignedBuf pb(got * kBlock, rt::AlignedBuf::Uninit{});
+              op.data.begin(done).copy(plen, pb.data());
+              std::memset(pb.data() + plen, 0, pb.size() - plen);
+              Extent e;
+              e.alloc = pat;
+              e.alloc_blocks = got;
+              e.skip = 0;
+              e.len = plen;
+              e.crc = crc(pb.data(), pb.size());
+              encode((uint8_t)rWrite, ops);
+              op.oid.encode(ops);
+              encode(op.off + done, ops);
+              encode_extent(e, ops);
+              ++nops;
+              data.push_back({std::move(pb), pat});
+              auto& r = recops.emplace_back();
+              r.kind = rWrite;
+              r.oid = op.oid;
+              r.off = op.off + done;
+              r.e = e;
+              done += plen;
+            }
+            ++split_writes;
+            break;
           }
           rt::AlignedBuf b(nb * kBlock, rt::AlignedBuf::Uninit{});
           op.data.begin().copy(op.data.length(), b.data());
@@ -1667,6 +1727,7 @@ StoreStats Store::stats() const {
   s.last_ckpt_us = m.last_ckpt_us;
   s.replayed_records = m.replayed;
   s.flushes = m.flushes;
+  s.split_writes = m.split_writes;
   return s;
 }
 

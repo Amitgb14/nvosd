@@ -180,6 +180,7 @@ struct StoreStats {
   uint64_t last_ckpt_bytes = 0, last_ckpt_us = 0;  // size, start to done
   uint64_t replayed_records = 0;
   uint64_t flushes = 0;
+  uint64_t split_writes = 0;  // writes put in pieces: no free run was long enough
 };
 
 class Store {

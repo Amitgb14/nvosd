@@ -158,6 +158,45 @@ TEST_F(StoreTest, InlineWritesMoveAtCheckpoint) {
   });
 }
 
+// Free space in 1-block holes (4K objects, every other one removed): a
+// 1 MiB write fits no single run, so it goes in pieces. It used to fail
+// with ENOSPC, which aborts the OSD.
+TEST_F(StoreTest, LargeWriteIntoFragmentedSpace) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    std::string big(1 << 20, '\0');
+    for (size_t i = 0; i < big.size(); ++i) big[i] = char('a' + (i * 7919) % 26);
+    {
+      auto s = co_await open();
+      const uint64_t blocks = s->stats().data_bytes_total / 4096;
+      for (uint64_t i = 0; i < blocks;) {  // fill the data region
+        Txn t;
+        for (int k = 0; k < 256 && i < blocks; ++k, ++i)
+          t.write(obj("f" + std::to_string(i)), 0, bl(std::string(4096, 'x')));
+        if (co_await s->commit(std::move(t)) < 0) break;  // full
+      }
+      for (uint64_t i = 0; i < blocks; i += 512) {  // every other one goes
+        Txn t;
+        for (uint64_t k = i; k < std::min(blocks, i + 512); k += 2) t.remove(obj("f" + std::to_string(k)));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+      co_await s->checkpoint();  // the frees take effect
+      Txn w;
+      w.write(obj("big"), 0, bl(big));
+      EXPECT_EQ(co_await s->commit(std::move(w)), 0);
+      EXPECT_GE(s->stats().split_writes, 1u);
+      EXPECT_EQ(co_await read_all(*s, obj("big")), big);
+      // crash: no close
+    }
+    {
+      auto s = co_await open();  // replays the pieces
+      EXPECT_EQ(co_await read_all(*s, obj("big")), big);
+      EXPECT_EQ(co_await read_all(*s, obj("f1")), std::string(4096, 'x'));
+      co_await s->close();
+    }
+  });
+}
+
 TEST_F(StoreTest, ReplayAfterReopen) {
   run([&]() -> rt::Task<void> {
     EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
