@@ -203,6 +203,38 @@ control for, so take differences under about 10% as unproven. The shard
 thread of the one-PG pool was still 93% busy, now mostly in the kernel (disk
 I/O and socket writes: 54-57% system, 16-19% user, before 44-46% and 29-35%).
 
+**Where the rest goes, and reused read buffers** (1862e76). An offline
+benchmark that serves reads as a shard does (store read, the frame's crc32c,
+sendmsg over loopback TCP to 8 receiving threads) splits the thread's
+0.30 ms per 2 MiB read into io_submit 0.075, crc 0.053 and sendmsg 0.17 ms;
+store bookkeeping is negligible. Three quarters of io_submit was page
+faults: each read got a new buffer whose memory tcmalloc had returned to the
+system, so pinning it for O_DIRECT faulted in and zeroed a fresh huge page.
+The store now reuses buffers of 128 KiB to 16 MiB (at most 64 MiB kept per
+shard): io_submit 0.021 ms, 0.25 ms per read, 5.2 to 6.05 GB/s offline.
+sendmsg cannot be made cheaper here: each reply already takes one call and
+never waits, sending in chunks with the crc per chunk was not faster, and
+MSG_ZEROCOPY copies anyway when the receiver is on the same host. It would
+matter with clients across a network.
+
+On the cluster (88164a6 + 51da06d + 1862e76), same read benchmark, median
+GB/s of 5 rounds, raw data in `bench/kvcache/results/reads-1862e76.jsonl.xz`:
+
+| Reads, 256 KiB / 1 MiB / 2 MiB | Without copies | Reused buffers | BlueStore |
+|---|---|---|---|
+| First, 1 client | 0.93 / 1.62 / 1.77 | 0.93 / 1.61 / 1.87 | 0.63 / 0.97 / 1.09 |
+| First, 8 clients | 4.76 / 5.01 / 4.72 | 4.88 / 5.20 / 4.92 | 3.84 / 4.81 / 4.63 |
+| Repeat, 8 clients | 5.54 / 5.70 / 5.29 | 5.25 / 5.97 / 5.58 | 10.61 / 12.22 / 8.07 |
+
+The gains (up to 6%) are within run-to-run noise. The OSDs took about 1,200
+page faults in the whole single-shard test (they had taken some 100,000 per
+shard thread before). The cluster's data is fragmented: disk reads averaged
+53-108 KiB, so most pieces are below the pool's 128 KiB and were never
+faulting, and the many I/Os per object cost more than the faults did. This
+run's one-PG pool landed in fragmented space (53 KiB per disk read, 3.0 GB/s
+at 2 MiB) where the last one was contiguous (1 MiB, 5.2 GB/s), which shows
+that layout, not buffers, now sets the single-shard limit.
+
 So the put and large-read results below are for an aged, fragmented nvosd. A
 store that only ever held large chunks should fragment far less and do better,
 but that was not measured on a cluster. BlueStore's disk writes were small too
