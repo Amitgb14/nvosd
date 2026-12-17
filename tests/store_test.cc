@@ -161,6 +161,45 @@ TEST_F(StoreTest, InlineWritesMoveAtCheckpoint) {
 // Free space in 1-block holes (4K objects, every other one removed): a
 // 1 MiB write fits no single run, so it goes in pieces. It used to fail
 // with ENOSPC, which aborts the OSD.
+// Small and large writes interleaved, then the large objects removed: with
+// one allocation area, the freed space is 1 MiB runs between small blocks
+// and 2 MiB writes must be split. With separate areas the large objects'
+// space is contiguous again.
+TEST_F(StoreTest, SmallWritesDoNotFragmentLargeSpace) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    const std::string mib(1 << 20, 'L'), two(2 << 20, 'T');
+    const int rounds = int(s->stats().data_bytes_total * 7 / 10 / (1280 << 10));
+    for (int i = 0; i < rounds; ++i) {
+      Txn t;
+      for (int k = 0; k < 64; ++k) t.write(obj("s" + std::to_string(i * 64 + k)), 0, bl(std::string(4096, 's')));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      Txn l;
+      l.write(obj("l" + std::to_string(i)), 0, bl(mib));
+      EXPECT_EQ(co_await s->commit(std::move(l)), 0);
+    }
+    {
+      Txn t;
+      for (int i = 0; i < rounds; ++i) t.remove(obj("l" + std::to_string(i)));
+      for (int i = 0; i < rounds * 64; i += 2) t.remove(obj("s" + std::to_string(i)));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    co_await s->checkpoint();  // the frees take effect
+    const uint64_t split0 = s->stats().split_writes;
+    for (int i = 0; i < rounds / 2; ++i) {
+      Txn t;
+      t.write(obj("t" + std::to_string(i)), 0, bl(two));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    EXPECT_EQ(s->stats().split_writes, split0);
+    EXPECT_LE(s->stats().small_chunks, 3u);
+    EXPECT_EQ(co_await read_all(*s, obj("t0")), two);
+    EXPECT_EQ(co_await read_all(*s, obj("s1")), std::string(4096, 's'));
+    co_await s->close();
+  });
+}
+
 TEST_F(StoreTest, LargeWriteIntoFragmentedSpace) {
   run([&]() -> rt::Task<void> {
     EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);

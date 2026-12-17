@@ -148,11 +148,25 @@ struct Store::Impl {
   // Allocation: one bit per data block, and reference counts per allocation.
   std::vector<uint64_t> bitmap;
   uint64_t nblocks = 0, used_blocks = 0, next_fit = 0;
+  // Separate areas for small and large allocations: the data region is in
+  // chunks of kChunk blocks, each free, small or large by what it holds.
+  // Small writes (kSmallMax blocks or less) go into small chunks (taking a
+  // free one, the lowest, when those are full), large ones anywhere but
+  // small chunks. So small overwrites, freed and reallocated, do not chop
+  // up the space large objects need. A chunk is free again when empty.
+  static constexpr uint64_t kChunk = 1024;   // 4 MiB
+  static constexpr uint64_t kSmallMax = 16;  // 64 KiB
+  enum : uint8_t { kFreeChunk = 0, kSmallChunk = 1, kLargeChunk = 2 };
+  std::vector<uint32_t> chunk_used;  // blocks in use per chunk
+  std::vector<uint8_t> chunk_cls;
+  uint8_t alloc_cls = kLargeChunk;   // class a chunk takes when set_bits fills its first block
+  uint64_t small_fit = 0;
   uint64_t alloc_full_scans = 0;  // allocate() calls that searched everything in vain
   // No free run is this long (or longer): the shortest length allocate() did
   // not find since blocks were last freed. Without it, every large write on a
   // store with fragmented free space scans the whole bitmap.
   uint64_t no_run_of = UINT64_MAX;
+  uint64_t no_large_run_of = UINT64_MAX;  // the same, outside small chunks
   std::map<uint64_t, uint32_t> alloc_refs;  // alloc disk offset -> pieces
   // Inline writes' data, still in the log: log offset -> pieces.
   std::map<uint64_t, uint32_t> log_refs;
@@ -231,36 +245,108 @@ struct Store::Impl {
   bool bit(uint64_t b) const { return bitmap[b / 64] >> (b % 64) & 1; }
   // Idempotent: used_blocks counts only bits that change.
   void set_bits(uint64_t b, uint64_t n, bool v) {
-    if (!v) no_run_of = UINT64_MAX;  // the freed blocks may make a longer run
+    if (!v) no_run_of = no_large_run_of = UINT64_MAX;  // the freed blocks may make a longer run
     for (uint64_t i = b; i < b + n; ++i) {
       uint64_t& w = bitmap[i / 64];
       uint64_t m = 1ull << (i % 64);
-      if (v && !(w & m)) { w |= m; ++used_blocks; }
-      else if (!v && (w & m)) { w &= ~m; --used_blocks; }
+      uint64_t c = i / kChunk;
+      if (v && !(w & m)) {
+        w |= m;
+        ++used_blocks;
+        if (chunk_used[c]++ == 0) chunk_cls[c] = alloc_cls;
+      } else if (!v && (w & m)) {
+        w &= ~m;
+        --used_blocks;
+        if (--chunk_used[c] == 0) chunk_cls[c] = kFreeChunk;
+      }
     }
+  }
+  void reset_chunks() {
+    chunk_used.assign((nblocks + kChunk - 1) / kChunk, 0);
+    chunk_cls.assign(chunk_used.size(), kFreeChunk);
+  }
+  enum class Area { kAny, kSmall, kNotSmall };
+  bool area_ok(uint64_t c, Area a) const {
+    switch (a) {
+      case Area::kSmall: return chunk_cls[c] == kSmallChunk && chunk_used[c] < kChunk;
+      case Area::kNotSmall: return chunk_cls[c] != kSmallChunk;
+      default: return true;
+    }
+  }
+  // First run of n free blocks in [from, to) within the area: its first
+  // block, or UINT64_MAX. Skips chunks outside the area and full words.
+  // Small runs stay within one chunk.
+  uint64_t find_run(uint64_t from, uint64_t to, uint64_t n, Area a) const {
+    to = std::min(to, nblocks);
+    uint64_t run = 0;
+    for (uint64_t b = from; b < to;) {
+      uint64_t c = b / kChunk;
+      if (!area_ok(c, a)) {
+        run = 0;
+        b = (c + 1) * kChunk;
+        continue;
+      }
+      if (a == Area::kSmall && b % kChunk == 0) run = 0;
+      if (b % 64 == 0 && bitmap[b / 64] == ~0ull) {
+        run = 0;
+        b += 64;
+        continue;
+      }
+      if (bit(b)) {
+        run = 0;
+        ++b;
+        continue;
+      }
+      if (++run == n) return b + 1 - n;
+      ++b;
+    }
+    return UINT64_MAX;
   }
   // Next-fit allocation of n contiguous blocks; returns disk offset or 0.
   uint64_t allocate(uint64_t n) {
-    if (n == 0 || n > nblocks || n >= no_run_of) return 0;
-    for (int pass = 0; pass < 2; ++pass) {
-      uint64_t start = pass == 0 ? next_fit : 0;
-      uint64_t end = pass == 0 ? nblocks : next_fit + n;
-      uint64_t run = 0;
-      for (uint64_t b = start; b < std::min(end, nblocks); ++b) {
-        if (bit(b)) {
-          run = 0;
-          continue;
-        }
-        if (++run == n) {
-          uint64_t first = b + 1 - n;
-          set_bits(first, n, true);
-          next_fit = b + 1 == nblocks ? 0 : b + 1;
-          return sb.data_off + first * kBlock;
+    if (n == 0 || n > nblocks) return 0;
+    if (n <= kSmallMax) {
+      if (uint64_t at = allocate_small(n)) return at;
+      // No small chunk has room and none is free: anywhere.
+      if (uint64_t b = find_run(0, nblocks, n, Area::kAny); b != UINT64_MAX) return take(b, n, kSmallChunk);
+      return 0;
+    }
+    // Outside small chunks; failing that, a long enough run anywhere.
+    for (Area a : {Area::kNotSmall, Area::kAny}) {
+      uint64_t& none = a == Area::kAny ? no_run_of : no_large_run_of;
+      if (n >= none) continue;
+      for (int pass = 0; pass < 2; ++pass) {
+        uint64_t b = pass == 0 ? find_run(next_fit, nblocks, n, a) : find_run(0, next_fit + n, n, a);
+        if (b != UINT64_MAX) {
+          next_fit = b + n == nblocks ? 0 : b + n;
+          return take(b, n, kLargeChunk);
         }
       }
+      none = n;
+      if (a == Area::kAny) ++alloc_full_scans;
     }
-    ++alloc_full_scans;
-    no_run_of = n;
+    return 0;
+  }
+  uint64_t take(uint64_t b, uint64_t n, uint8_t cls) {
+    alloc_cls = cls;
+    set_bits(b, n, true);
+    alloc_cls = kLargeChunk;
+    return sb.data_off + b * kBlock;
+  }
+  uint64_t allocate_small(uint64_t n) {
+    for (int pass = 0; pass < 2; ++pass) {
+      uint64_t b = pass == 0 ? find_run(small_fit, nblocks, n, Area::kSmall)
+                             : find_run(0, small_fit + n, n, Area::kSmall);
+      if (b != UINT64_MAX) {
+        small_fit = b + n == nblocks ? 0 : b + n;
+        return take(b, n, kSmallChunk);
+      }
+    }
+    for (uint64_t c = 0; c < chunk_cls.size(); ++c)  // the lowest free chunk
+      if (chunk_cls[c] == kFreeChunk && std::min(kChunk, nblocks - c * kChunk) >= n) {
+        small_fit = c * kChunk + n;
+        return take(c * kChunk, n, kSmallChunk);
+      }
     return 0;
   }
   bool in_log(uint64_t alloc) const { return alloc >= sb.log_off && alloc < sb.log_off + sb.log_size; }
@@ -270,18 +356,17 @@ struct Store::Impl {
   uint64_t allocate_some(uint64_t n, uint64_t* got) {
     *got = 0;
     if (n == 0 || used_blocks >= nblocks) return 0;
-    for (int pass = 0; pass < 2; ++pass) {
-      uint64_t b = pass == 0 ? next_fit : 0, end = pass == 0 ? nblocks : next_fit;
-      for (; b < end; ++b) {
-        if (bit(b)) continue;
+    // Outside small chunks first; then anywhere.
+    for (Area a : {Area::kNotSmall, Area::kAny})
+      for (int pass = 0; pass < 2; ++pass) {
+        uint64_t b = pass == 0 ? find_run(next_fit, nblocks, 1, a) : find_run(0, next_fit, 1, a);
+        if (b == UINT64_MAX) continue;
         uint64_t len = 1;
-        while (len < n && b + len < nblocks && !bit(b + len)) ++len;
-        set_bits(b, len, true);
+        while (len < n && b + len < nblocks && !bit(b + len) && area_ok((b + len) / kChunk, a)) ++len;
         next_fit = b + len == nblocks ? 0 : b + len;
         *got = len;
-        return sb.data_off + b * kBlock;
+        return take(b, len, kLargeChunk);
       }
-    }
     return 0;
   }
 
@@ -291,7 +376,11 @@ struct Store::Impl {
       return;
     }
     auto [it, inserted] = alloc_refs.try_emplace(e.alloc, 0);
-    if (inserted) set_bits((e.alloc - sb.data_off) / kBlock, e.alloc_blocks, true);
+    if (inserted) {
+      alloc_cls = e.alloc_blocks <= kSmallMax ? kSmallChunk : kLargeChunk;
+      set_bits((e.alloc - sb.data_off) / kBlock, e.alloc_blocks, true);
+      alloc_cls = kLargeChunk;
+    }
     ++it->second;
   }
   void unref(const Extent& e, uint64_t lsn) {
@@ -310,7 +399,8 @@ struct Store::Impl {
   }
   void rebuild_alloc() {
     std::fill(bitmap.begin(), bitmap.end(), 0);
-    no_run_of = UINT64_MAX;
+    reset_chunks();
+    no_run_of = no_large_run_of = UINT64_MAX;
     used_blocks = 0;
     alloc_refs.clear();
     log_refs.clear();
@@ -1662,6 +1752,7 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
   m.head_v = m.tail_v = ck.tail;
   m.nblocks = m.sb.data_size / kBlock;
   m.bitmap.assign((m.nblocks + 63) / 64, 0);
+  m.reset_chunks();
   try {
     auto ip = ck.index.cbegin();
     if (ck.format == 3)
@@ -1761,6 +1852,7 @@ StoreStats Store::stats() const {
   s.data_bytes_total = m.sb.data_size;
   s.data_bytes_used = m.used_blocks * kBlock;
   s.alloc_full_scans = m.alloc_full_scans;
+  for (auto c : m.chunk_cls) (c == Impl::kSmallChunk ? s.small_chunks : c == Impl::kLargeChunk ? s.large_chunks : s.free_chunks)++;
   s.log_used = m.head_v - m.tail_v;
   s.log_size = m.sb.log_size;
   s.next_lsn = m.next_lsn;
