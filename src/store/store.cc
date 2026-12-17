@@ -93,7 +93,14 @@ enum RecKind : uint8_t {
   // The destination's whole new state (not "copy of src"), so replay after
   // a fuzzy checkpoint, whose src may be newer, gives the same object.
   rClone,
+  // A small write whose data is in the record itself, after the payload:
+  // e.alloc is the data's offset from the end of the payload (rounded up
+  // to a block). In the index the extent then points into the log, until
+  // a checkpoint moves it to the data region.
+  rWriteInline,
 };
+constexpr uint64_t kInlineMax = 16 << 10;        // largest inline write
+constexpr uint64_t kInlinePerRecord = 64 << 10;  // inline data in one record
 
 // One recorded op, decoded.
 struct RecOp {
@@ -143,6 +150,10 @@ struct Store::Impl {
   std::vector<uint64_t> bitmap;
   uint64_t nblocks = 0, used_blocks = 0, next_fit = 0;
   std::map<uint64_t, uint32_t> alloc_refs;  // alloc disk offset -> pieces
+  // Inline writes' data, still in the log: log offset -> pieces.
+  std::map<uint64_t, uint32_t> log_refs;
+  // Where the record being applied keeps its inline data (rWriteInline).
+  uint64_t inline_base = 0;
   // Freed allocations, usable after a checkpoint passes their lsn.
   std::multimap<uint64_t, std::pair<uint64_t, uint32_t>> pending_free;
   int active_reads = 0;
@@ -226,12 +237,22 @@ struct Store::Impl {
     }
     return 0;
   }
+  bool in_log(uint64_t alloc) const { return alloc >= sb.log_off && alloc < sb.log_off + sb.log_size; }
   void mark_used(const Extent& e) {
+    if (in_log(e.alloc)) {
+      ++log_refs[e.alloc];
+      return;
+    }
     auto [it, inserted] = alloc_refs.try_emplace(e.alloc, 0);
     if (inserted) set_bits((e.alloc - sb.data_off) / kBlock, e.alloc_blocks, true);
     ++it->second;
   }
   void unref(const Extent& e, uint64_t lsn) {
+    if (in_log(e.alloc)) {  // the log space is freed by checkpoints
+      auto it = log_refs.find(e.alloc);
+      if (it != log_refs.end() && --it->second == 0) log_refs.erase(it);
+      return;
+    }
     auto it = alloc_refs.find(e.alloc);
     if (it == alloc_refs.end()) return;
     if (--it->second == 0) {
@@ -243,6 +264,7 @@ struct Store::Impl {
     std::fill(bitmap.begin(), bitmap.end(), 0);
     used_blocks = 0;
     alloc_refs.clear();
+    log_refs.clear();
     pending_free.clear();
     for (auto& [oid, on] : objects)
       for (auto& [off, e] : on.extents) mark_used(e);
@@ -294,7 +316,7 @@ struct Store::Impl {
     switch (op.kind) {
       case rTouch: case rRemove: case rRmAttrs: case rOmapClear:
         break;
-      case rWrite:
+      case rWrite: case rWriteInline:
         decode(op.off, p);
         decode_extent(op.e, p);
         break;
@@ -384,6 +406,9 @@ struct Store::Impl {
       case rTouch:
         get_onode(oid);
         break;
+      case rWriteInline:
+        op.e.alloc += inline_base;
+        [[fallthrough]];
       case rWrite: {
         auto& on = get_onode(oid);
         punch(on, op.off, op.off + op.e.len, lsn);
@@ -781,11 +806,82 @@ struct Store::Impl {
     co_return h;
   }
 
+  // Before a checkpoint frees log space: the inline data still in it moves
+  // to the data region (read it back, write it to new blocks, point the
+  // index there). Data written over since needs no move: only what the
+  // index still references is in log_refs.
+  // What to move: the inline data the index references now (taken with
+  // the checkpoint's log position, so all of it is in records before the
+  // new tail). Later records' data stays in the log until the next one.
+  std::vector<std::pair<uint64_t, uint32_t>> inline_to_move() const {
+    if (log_refs.empty()) return {};
+    std::map<uint64_t, uint32_t> blocks;  // log offset -> blocks
+    for (auto& [oid, on] : objects)
+      for (auto& [off, e] : on.extents)
+        if (in_log(e.alloc)) blocks.emplace(e.alloc, e.alloc_blocks);
+    return {blocks.begin(), blocks.end()};
+  }
+  rt::Task<int> relocate_inline(std::vector<std::pair<uint64_t, uint32_t>> todo) {
+    if (todo.empty()) co_return 0;
+    std::map<uint64_t, std::pair<uint64_t, uint32_t>> moved;  // log offset -> data offset, blocks
+    int err = 0;
+    for (size_t i = 0; i < todo.size() && !err;) {
+      size_t n = std::min<size_t>(64, todo.size() - i);
+      rt::WaitGroup wg;
+      wg.add(int(n));
+      for (size_t j = 0; j < n; ++j) {
+        auto [from, nb] = todo[i + j];
+        uint64_t to = allocate(nb);
+        if (!to) {
+          err = -ENOSPC;
+          wg.done();
+          continue;
+        }
+        moved[from] = {to, nb};
+        rt::spawn([](Impl* s, uint64_t from, uint64_t to, uint32_t nb, rt::WaitGroup* g,
+                     int* e) -> rt::Task<void> {
+          rt::AlignedBuf b(uint64_t(nb) * kBlock, rt::AlignedBuf::Uninit{});
+          int rc = co_await s->pread_all(b.data(), b.size(), from);
+          if (rc == 0) rc = co_await s->pwrite_all(b.data(), b.size(), to);
+          if (rc < 0) *e = rc;
+          g->done();
+        }(this, from, to, nb, &wg, &err));
+      }
+      co_await wg.wait();
+      i += n;
+    }
+    // Point every piece (including pieces split or cloned meanwhile) at
+    // its new place, in one go.
+    for (auto& [oid, on] : objects)
+      for (auto& [off, e] : on.extents) {
+        if (!in_log(e.alloc)) continue;
+        auto it = moved.find(e.alloc);
+        if (it == moved.end()) continue;
+        if (err) continue;
+        unref(e, 0);
+        e.alloc = it->second.first;
+        mark_used(e);
+      }
+    // Blocks nobody points at any more (written over while moving), or
+    // all of them after a failure.
+    for (auto& [from, to] : moved)
+      if (!alloc_refs.count(to.first)) set_bits((to.first - sb.data_off) / kBlock, to.second, false);
+    if (err == 0 && opts.durability == Durability::kFlush) err = co_await device_flush();
+    co_return err;
+  }
+
   rt::Task<void> checkpoint() {
     co_await ckpt_lock.lock();
     ckpt_wanted = false;
     uint64_t lsn = next_lsn, tail = head_v;
     auto t0 = std::chrono::steady_clock::now();
+    auto todo = inline_to_move();
+    co_await durable.wait_for(lsn);  // the inline data to move is on disk
+    if (int r = co_await relocate_inline(std::move(todo)); r < 0 || failed) {
+      if (r < 0) fail_store();  // cannot free log space; commits will fail
+      ckpt_lock.unlock();
+      co_return;
+    }
     ceph::bufferlist index = co_await encode_index();
     uint64_t bytes = index.length();
     co_await durable.wait_for(next_lsn);  // every record the snapshot may hold
@@ -863,10 +959,15 @@ struct Store::Impl {
           rt::AlignedBuf d(uint64_t(op.e.alloc_blocks) * kBlock);
           if (co_await pread_all(d.data(), d.size(), op.e.alloc) < 0 || crc(d.data(), d.size()) != op.e.crc)
             co_return false;
+        } else if (op.kind == rWriteInline) {
+          uint64_t at = rt::align_up(sizeof(RecHdr) + h.payload_len) + op.e.alloc;
+          uint64_t n = uint64_t(op.e.alloc_blocks) * kBlock;
+          if (at + n > h.total_len || crc(rec.data() + at, n) != op.e.crc) co_return false;
         }
       }
       p = bl.cbegin();
       decode(nops, p);
+      inline_base = phys(head_v) + rt::align_up(sizeof(RecHdr) + h.payload_len);
       for (uint32_t i = 0; i < nops; ++i) apply(p, next_lsn);
     } catch (const ceph::buffer::error&) {
       co_return false;
@@ -889,6 +990,8 @@ struct Store::Impl {
       uint64_t off;
     };
     std::vector<DataIo> data;
+    std::vector<rt::AlignedBuf> inline_data;  // after the payload, in order
+    uint64_t inline_bytes = 0;
     ceph::bufferlist payload;
     uint32_t nops = 0;
     ceph::bufferlist ops;
@@ -918,6 +1021,27 @@ struct Store::Impl {
             break;
           }
           uint64_t nb = blocks_for(op.data.length());
+          if (op.data.length() <= kInlineMax && inline_bytes + nb * kBlock <= kInlinePerRecord) {
+            // In the record: one I/O for the whole commit.
+            rt::AlignedBuf b(nb * kBlock, rt::AlignedBuf::Uninit{});
+            op.data.begin().copy(op.data.length(), b.data());
+            std::memset(b.data() + op.data.length(), 0, b.size() - op.data.length());
+            Extent e;
+            e.alloc = inline_bytes;  // from the end of the payload, for now
+            e.alloc_blocks = nb;
+            e.len = op.data.length();
+            e.crc = crc(b.data(), b.size());
+            encode((uint8_t)rWriteInline, ops);
+            op.oid.encode(ops);
+            encode(op.off, ops);
+            encode_extent(e, ops);
+            inline_bytes += b.size();
+            inline_data.push_back(std::move(b));
+            auto& r = rec(rWriteInline, op);
+            r.off = op.off;
+            r.e = e;
+            break;
+          }
           uint64_t at = allocate(nb);
           if (!at) {
             for (auto& d : data) set_bits((d.off - sb.data_off) / kBlock, d.buf.size() / kBlock, false);
@@ -1049,7 +1173,8 @@ struct Store::Impl {
     // allocate() set the blocks' bits, so they stay reserved while we wait
     // for log space; apply() adds the references (set_bits is idempotent).
 
-    uint64_t rec_len = rt::align_up(sizeof(RecHdr) + payload.length());
+    const uint64_t data_at = rt::align_up(sizeof(RecHdr) + payload.length());
+    uint64_t rec_len = data_at + inline_bytes;
     if (rec_len + kBlock > sb.log_size / 4) co_return -E2BIG;
 
     // Reserve log space (a wrap record may be needed first). Commits that
@@ -1108,6 +1233,11 @@ struct Store::Impl {
     std::memset(rb.data() + sizeof(RecHdr) + payload.length(), 0,
                 rec_len - sizeof(RecHdr) - payload.length());
     make_hdr(rb, lsn, head_v, rec_len, 0, &payload);
+    for (uint64_t at = data_at; auto& b : inline_data) {
+      std::memcpy(rb.data() + at, b.data(), b.size());
+      at += b.size();
+    }
+    inline_base = phys(head_v) + data_at;
     recs.emplace_back(std::move(rb), head_v);
     head_v += rec_len;
     if (space_locked) space_lock.unlock();
