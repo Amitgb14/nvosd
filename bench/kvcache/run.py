@@ -23,6 +23,7 @@ and at 1 MiB a 512-chunk prefix, once (prefix512).
 import argparse
 import collections
 import json
+import lzma
 import os
 import statistics
 import subprocess
@@ -112,6 +113,19 @@ def osd_state():
     return [(o["osd"], o["up"], o["up_from"]) for o in d["osds"]]
 
 
+def drop_page_cache():
+    """Drops MinIO's chunks from the page cache, so that first reads come from
+    disk. (BlueStore and nvosd write with O_DIRECT and do not keep what they
+    write: their first reads do so anyway.)"""
+    for d, _, files in os.walk(KV_DIR):
+        for f in files:
+            if f.startswith("part."):
+                fd = os.open(os.path.join(d, f), os.O_RDONLY)
+                os.fsync(fd)
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                os.close(fd)
+
+
 class Round:
     def __init__(self, name, rnd, out):
         self.name, self.rnd, self.out = name, rnd, out
@@ -156,10 +170,11 @@ class Round:
             avail = osd_avail(self.kind)
             if avail - need >= floor:
                 return
-            if self.kind == "nvosd" and i % 4 == 0:
-                # Deleted chunks become free space at a store checkpoint, and
-                # checkpoints come with log use, which data this large barely
-                # causes: fill the log with small metadata writes.
+            if self.kind == "nvosd" and i % 6 == 5:
+                # Deleted chunks become free space at a store checkpoint.
+                # Before nvosd 27030b6 only log use started one, and data this
+                # large uses little log. If waiting does not help, fill the
+                # log with small metadata writes.
                 t0 = time.time()
                 self.client("churn", count=450000)
                 print(f"{self.name}: {avail >> 20} MiB free; log filled in {time.time() - t0:.0f} s", flush=True)
@@ -167,18 +182,8 @@ class Round:
         raise SystemExit(f"{self.name}: only {avail >> 20} MiB free on an OSD; stopping")
 
     def drop_cache(self):
-        """Drops MinIO's chunks from the page cache, so that first reads come
-        from disk. (BlueStore and nvosd write with O_DIRECT and do not keep
-        what they write: their first reads do so anyway.)"""
-        if self.is_rados:
-            return
-        for d, _, files in os.walk(KV_DIR):
-            for f in files:
-                if f.startswith("part."):
-                    fd = os.open(os.path.join(d, f), os.O_RDONLY)
-                    os.fsync(fd)
-                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                    os.close(fd)
+        if not self.is_rados:
+            drop_page_cache()
 
     def run_puts(self, sizes):
         for size in sizes:
@@ -206,11 +211,11 @@ class Round:
             self.phase("get8", "get", **b, count=n // 2, clients=8)
             self.phase("prefix64", "prefix", **b, start=n // 2, count=n // 4, chunks=64)
             self.phase("prefix16", "prefix", **b, start=n * 3 // 4, count=n // 4, chunks=16)
-            self.phase("loop8", "getloop", **b, count=n, clients=8, secs=4)
+            self.phase("loop8", "getloop", **b, count=n, clients=8, secs=3)
             self.phase("loop1", "getloop", **b, count=n, clients=1, secs=2)
-            self.phase("loop16", "getloop", **b, count=n, clients=16, secs=3)
-            self.phase("ploop64", "prefixloop", **b, count=n, chunks=64, secs=2)
-            self.phase("ploop16", "prefixloop", **b, count=n, chunks=16, secs=2)
+            self.phase("loop16", "getloop", **b, count=n, clients=16, secs=2)
+            self.phase("ploop64", "prefixloop", **b, count=n, chunks=64, secs=1.5)
+            self.phase("ploop16", "prefixloop", **b, count=n, chunks=16, secs=1.5)
             self.client("del", **b, count=n, clients=8)
             if size == MIB:
                 self.space(DATASET)
@@ -231,9 +236,12 @@ def do_round(rnd, names, sizes, path):
     before = osd_state()
     with open(path, "a") as out:
         for name in names:
-            other = busy_cpus()
-            if other > 1.5:
-                raise SystemExit(f"the host is busy ({other:.1f} CPUs); not measuring")
+            for _ in range(60):  # let the last backend's work die down
+                other = busy_cpus()
+                if other < 0.8:
+                    break
+            else:
+                raise SystemExit(f"the host stays busy ({other:.1f} CPUs); not measuring")
             r = Round(name, rnd, out)
             try:
                 (r.run_puts if name.endswith("-sync") else r.run)(sizes)
@@ -252,7 +260,7 @@ def pct(v, p):
 
 def report(path):
     runs = collections.defaultdict(list)
-    for line in open(path):
+    for line in (lzma.open if path.endswith(".xz") else open)(path, "rt"):
         r = json.loads(line)
         runs[r["size"], r["label"], r["name"]].append(r)
 
@@ -309,7 +317,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["pools", "rmpools", "round", "report"])
     ap.add_argument("args", nargs="*")
-    ap.add_argument("--out", default=f"{HERE}/results/storage.jsonl")
+    ap.add_argument("--out", default=f"{HERE}/results/storage.jsonl",
+                    help="results file (report also reads .xz)")
     ap.add_argument("--sizes", type=lambda s: [int(x) * KIB for x in s.split(",")], default=SIZES)
     a = ap.parse_args()
     if a.cmd == "pools":
