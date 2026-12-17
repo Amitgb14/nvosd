@@ -67,6 +67,10 @@ class FdWatch {
 struct ReactorOptions {
   // Spin instead of sleeping in epoll: lowest latency, burns the core.
   bool poll = false;
+  // With poll: sleep in epoll after this long without work (0: never).
+  // An idle polling thread slows its hyperthread sibling; a sleeping one
+  // costs a wakeup (an eventfd write by the poster) when work arrives.
+  unsigned poll_idle_us = 0;
   unsigned aio_depth = 256;
 };
 
@@ -179,6 +183,7 @@ class Reactor {
   std::mutex post_lock_;
   std::vector<std::function<void()>> posted_;
   std::atomic<bool> have_posted_{false};
+  std::atomic<bool> sleeping_{false};  // poll mode, in a blocking epoll wait
   uint64_t loops_ = 0;
   long long stall_us_ = getenv("NVOSD_STALL_US") ? atoll(getenv("NVOSD_STALL_US")) : 0;
   void note_stall(Clock::time_point t0, void* fn, const char* what);

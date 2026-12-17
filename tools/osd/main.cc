@@ -1,6 +1,6 @@
 // nvosd-osd: the OSD daemon.
 //
-// Usage: nvosd-osd --osd-data DIR -c ceph.conf [--addr IP] [--port N] [--poll]
+// Usage: nvosd-osd --osd-data DIR -c ceph.conf [--addr IP] [--port N] [--poll] [--poll-idle-us N]
 //                  [--cpus LIST] [--durability lab|plp|flush]
 //        nvosd-osd --osd-data DIR --mkfs [--size GiB] [--cores N]
 //   DIR holds 'fsid' (the OSD's uuid, from 'ceph osd new') and 'keyring';
@@ -8,7 +8,11 @@
 //   The store is DIR/block (an image file, or a symlink to a block device).
 //   --mkfs formats it for N cores (one store region per core) and exits.
 //   The OSD then runs one reactor thread per core; --cpus (e.g. 2,3 or
-//   2-5) pins core i's thread to the i-th CPU listed.
+//   2-5) pins core i's thread to the i-th CPU listed. Give each polling
+//   core a physical core of its own: a busy-polling thread on the other
+//   hyperthread slows it ~30% (QD1 write 131 -> 162 us in a test). Across
+//   OSDs on one host that is the deployer's job; within one OSD it warns.
+//   --poll-idle-us N: poll, but sleep after N us without work.
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -39,6 +43,7 @@ int main(int argc, const char** argv) {
   std::string data, addr = "127.0.0.1";
   int port = 0;
   bool poll = false, mkfs = false;
+  unsigned poll_idle_us = 0;
   std::string durability = "lab", cpus_arg;
   uint64_t size_gib = 4;
   unsigned mkfs_cores = 1;
@@ -48,6 +53,10 @@ int main(int argc, const char** argv) {
     else if (ceph_argparse_witharg(args, i, &val, "--addr", (char*)nullptr)) addr = val;
     else if (ceph_argparse_witharg(args, i, &val, "--port", (char*)nullptr)) port = std::stoi(val);
     else if (ceph_argparse_flag(args, i, "--poll", (char*)nullptr)) poll = true;
+    else if (ceph_argparse_witharg(args, i, &val, "--poll-idle-us", (char*)nullptr)) {
+      poll = true;  // poll, but sleep after N µs without work
+      poll_idle_us = std::stoul(val);
+    }
     else if (ceph_argparse_flag(args, i, "--mkfs", (char*)nullptr)) mkfs = true;
     else if (ceph_argparse_witharg(args, i, &val, "--size", (char*)nullptr)) size_gib = std::stoull(val);
     else if (ceph_argparse_witharg(args, i, &val, "--durability", (char*)nullptr)) durability = val;
@@ -56,7 +65,7 @@ int main(int argc, const char** argv) {
     else ++i;  // ceph options, handled by global_init
   }
   if (data.empty()) {
-    std::cerr << "usage: nvosd-osd --osd-data DIR -c ceph.conf [--addr IP] [--port N] [--poll]\n";
+    std::cerr << "usage: nvosd-osd --osd-data DIR -c ceph.conf [--addr IP] [--port N] [--poll] [--poll-idle-us N]\n";
     return 2;
   }
   int id;
@@ -122,6 +131,20 @@ int main(int argc, const char** argv) {
                 << " cores (the store was formatted for " << ncores << ")\n";
       return 2;
     }
+    // Hyperthread siblings among this OSD's own CPUs.
+    std::map<int, int> phys;  // core id -> first CPU on it
+    for (size_t i = 0; i < ncores; ++i) {
+      std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(cpus[i]) + "/topology/core_id");
+      std::ifstream pk("/sys/devices/system/cpu/cpu" + std::to_string(cpus[i]) +
+                       "/topology/physical_package_id");
+      int core = -1, pkg = 0;
+      if (!(f >> core)) continue;
+      pk >> pkg;
+      auto [it, fresh] = phys.try_emplace(pkg * 1'000'000 + core, cpus[i]);
+      if (!fresh)
+        std::cerr << "nvosd-osd: warning: CPUs " << it->second << " and " << cpus[i]
+                  << " are hyperthreads of one core; two polling reactors there slow each other\n";
+    }
   }
 
   // SIGINT/SIGTERM: blocked in every thread (the cores' threads inherit
@@ -169,7 +192,7 @@ int main(int argc, const char** argv) {
         }
         std::string tname = "nvosd-core" + std::to_string(i);
         pthread_setname_np(pthread_self(), tname.c_str());
-        auto r = std::make_unique<nvosd::rt::Reactor>(nvosd::rt::ReactorOptions{.poll = poll});
+        auto r = std::make_unique<nvosd::rt::Reactor>(nvosd::rt::ReactorOptions{.poll = poll, .poll_idle_us = poll_idle_us});
         r->keep_alive(true);
         auto* raw = r.get();
         {

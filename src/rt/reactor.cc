@@ -161,10 +161,12 @@ void Reactor::post(std::function<void()> fn) {
     std::lock_guard l(post_lock_);
     posted_.push_back(std::move(fn));
   }
-  have_posted_.store(true, std::memory_order_release);
+  // seq_cst: pairs with run()'s sleeping_ store then have_posted_ load.
+  have_posted_.store(true, std::memory_order_seq_cst);
   // A polling reactor checks have_posted_ on every loop: no wakeup needed
-  // (the write is a syscall on another core's hot path).
-  if (opts_.poll) return;
+  // (the write is a syscall on another core's hot path), unless it went
+  // to sleep after being idle.
+  if (opts_.poll && !sleeping_.load(std::memory_order_seq_cst)) return;
   uint64_t one = 1;
   [[maybe_unused]] auto r = ::write(post_efd_, &one, sizeof one);
 }
@@ -255,8 +257,10 @@ void Reactor::poll_events(bool block) {
 void Reactor::run() {
   // A stop() requested before run() (e.g. by a coroutine that failed
   // before its first suspension) makes run() return at once.
+  auto last_work = Clock::now();
   for (;;) {
     ++loops_;
+    bool worked = !ready_.empty();
     while (!ready_.empty()) {
       auto h = ready_.front();
       ready_.pop_front();
@@ -277,7 +281,23 @@ void Reactor::run() {
       break;
     if (opts_.poll) {
       reap_aio();  // check disk completions without waiting for the eventfd
-      poll_events(false);
+      bool sleep = false;
+      if (opts_.poll_idle_us) {
+        if (worked) {
+          last_work = Clock::now();
+        } else if (ready_.empty() && idle_.empty() && (aio_pending_.empty() || aio_inflight_ > 0) &&
+                   Clock::now() - last_work >= std::chrono::microseconds(opts_.poll_idle_us)) {
+          sleep = true;
+        }
+      }
+      if (sleep) {
+        sleeping_.store(true, std::memory_order_seq_cst);
+        if (!have_posted_.load(std::memory_order_seq_cst)) poll_events(true);
+        sleeping_.store(false, std::memory_order_relaxed);
+        last_work = Clock::now();  // poll again for a while after waking
+      } else {
+        poll_events(false);
+      }
     } else {
       // Do not sleep with queued aio and nothing in flight to wake us.
       poll_events(ready_.empty() && idle_.empty() && (aio_pending_.empty() || aio_inflight_ > 0));

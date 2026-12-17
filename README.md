@@ -50,7 +50,17 @@ OSD peers connect from core i using a port that names core i, so
 replication between OSDs with the same N never crosses cores. A client
 op that arrives on another core is passed to its PG's core and the reply
 passed back (a post to the other reactor: no syscall when polling).
-`--cpus 2-5` pins core i's thread to the i-th CPU listed.
+`--cpus 2-5` pins core i's thread to the i-th CPU listed. With `--poll`,
+give each core a physical core of its own: a polling thread on the other
+hyperthread slows it by ~30% (the OSD warns about siblings in its own
+list). `--poll-idle-us N` polls but sleeps after N µs without work.
+
+Measured (3 OSDs on one 8-core Ryzen, 4K random, size-1 pool, 4 clients
+at QD32): writes 62k / 90k / 111k IOPS and reads 134k / 163k / 227k
+with 1 / 2 / 4 cores per OSD. QD1 replicated write latency, pinned and
+polling: 131 µs with 1 core, 136 µs with 2 (each on its own physical
+core: the cross-core hop costs ~5–9 µs), 162 µs with 4 (12 polling
+threads on 8 physical cores).
 
 `scripts/test-cluster.sh` runs the test cluster (a monitor and a mgr in
 containers, BlueStore and nvosd OSDs as processes); the checks run against
