@@ -1,0 +1,377 @@
+# nvosd as a store for an LLM KV cache
+
+Measured on 2026-12-17, on one host, against BlueStore OSDs and MinIO.
+
+## Conclusion
+
+**nvosd works as a KV-cache store, and loading from it is far faster than
+recomputing, but it is not the fastest choice here.** With vLLM and a 3B
+model, a 16k-token prompt takes 1.57 s to the first token without a cache and
+0.18-0.29 s with its KV loaded from nvosd. BlueStore does the same in
+0.15-0.21 s and MinIO in 0.17-0.21 s.
+
+| What a KV cache needs | nvosd against BlueStore (same replica count) |
+|---|---|
+| First read of a chunk (from disk), 1 client | Faster: p50 0.26 vs 0.33 ms (256 KiB), 0.63 vs 0.97 ms (1 MiB), 1.03 vs 1.71 ms (2 MiB), size 3 |
+| First reads, 8 clients | Faster at 256 KiB (4.2 vs 3.3 GB/s), equal at 1 MiB, slower at 2 MiB (3.5 vs 4.3) |
+| Repeated reads of hot chunks | About half the throughput: nvosd has no data cache and reads the disk every time |
+| Puts, size 3, 8 clients | About half to two thirds: 0.74 vs 1.50, 0.92 vs 1.68, 1.12 vs 1.67 GB/s |
+| Puts, size 3, 1 client | Faster at 256 KiB (p50 0.37 vs 0.54 ms), slower at 1 MiB (1.78 vs 1.22), about equal at 2 MiB |
+| Tail latency under load | Worse: p99 of puts at 256 KiB, 8 clients, 11.5 vs 3.5 ms; of repeated reads of 1 MiB, 16 clients, 15 vs 5 ms |
+| Server CPU per GB | Lower for puts and for first reads |
+
+What nvosd is built for (low latency of a single small request) shows at one
+client. A KV cache mostly moves large chunks in parallel, where that counts for
+little. For this use, nvosd needs (in order of what the numbers suggest):
+
+1. better replicated throughput for large writes. The OSDs used only 2-3 of
+   their 6 cores during these puts, so total CPU is not the limit; what is was
+   not investigated;
+2. better throughput for large reads in parallel (objects of 2 MiB and more);
+3. perhaps a data cache, though a real KV cache usually has one in front of it
+   (LMCache's RAM tier).
+
+Until then, keep objects small: splitting LMCache's 9 MiB chunks into 1 MiB
+objects cut the 16k-token hit on nvosd from 279 to 188 ms.
+
+### Two nvosd problems this workload found
+
+Both were fixed on main during this work, by the session that develops nvosd.
+
+- **A crash.** On 70d1691 the first 1 MiB puts aborted osd.0 with `store commit
+  failed: (28) No space left on device` while it had about 2.9 GiB free.
+  `Store::allocate` wanted one contiguous run of free blocks per write, and
+  4K random writes had fragmented the free space. Fixed in 7be6bc9 (a write
+  may use several runs).
+- **Space of deleted chunks came back late.** Freed blocks are reusable only
+  after a checkpoint, and only log use started one; large objects use hardly
+  any log. This was found by reading the code, not measured. 27030b6 also
+  checkpoints when frees pile up: on it, about 12 GiB was written to each OSD
+  in rounds of create and delete, with about 3 GiB free, without trouble.
+
+All nvosd numbers below are from **27030b6**.
+
+## Method
+
+Host: Ryzen 7 7700X (8 cores, 16 threads), 61 GiB RAM, one Samsung 990 PRO
+2 TB, RTX 5070 Ti 16 GB. Servers and clients share the host, the disk and the
+loopback network.
+
+| Backend | What it is | Copies |
+|---|---|---|
+| nvosd-3, nvosd-1 | 3 OSDs, 2 cores each, pinned to CPUs 2-7, epoll; no flushes ("lab") | pool size 3, 1 |
+| bluestore-3, bluestore-1 | 3 OSDs of Ceph v21.2.0 in containers, not pinned; fsync disabled | pool size 3, 1 |
+| minio-ec | 1 server, 4 drive directories on the same disk, EC 2+2, flushes removed | 2x space, survives 2 drives |
+| minio-1 | 1 server, 1 drive directory, flushes removed | none |
+| minio-ec-sync, minio-1-sync | the same with MinIO as released (puts only) | as above |
+
+### Workload
+
+`bench/kvcache/kvbench.py`. A chunk's key is a hash of its prompt up to and
+including that chunk. Each chunk is written once and read many times. Chunks
+are 256 KiB, 1 MiB and 2 MiB; the dataset is 512 MiB for each size, deleted
+before the next.
+
+- *put*: all chunks, 8 clients (1 client: 64-128 chunks).
+- *first get*: each chunk read once after it was written. The servers' I/O
+  counters confirm that these come from disk on every backend.
+- *repeat get*: random chunks, popularity 1/rank. BlueStore serves about 70-80%
+  of these from its cache and MinIO all of them from the page cache; nvosd
+  none.
+- *prefix load*: all chunks of a prompt, one client, 16 requests in flight.
+
+Four rounds, in a different backend order each time. Percentiles are over all
+requests of all rounds; throughput is the median round. No OSD restarted in
+between (checked), and the cluster's other user kept off it meanwhile.
+
+### How chunk sizes relate to tokens
+
+One token of KV is `2 x layers x KV heads x head size x 2` bytes (fp16):
+128 KiB for Llama-3.1-8B, 36 KiB for Qwen2.5-3B. So 256 tokens of an 8B model
+are 32 MiB, and **1 MiB is one layer of them**. Chunks of 256 KiB to 2 MiB
+therefore mean storage per layer (or a much smaller or compressed KV), not
+whole chunks. Both readings are covered:
+
+- 16 and 64 chunks: a 4k and a 16k prompt with one object per 256 tokens.
+- 512 chunks of 1 MiB: the full KV (512 MiB) of a 4k prompt of Llama-3.1-8B.
+  The 16k prompt (2 GiB) does not fit on the test OSDs.
+
+### What makes the comparison fair, and what does not
+
+- **Flushes.** The BlueStore OSDs run with fsync disabled and nvosd issues no
+  flushes, so MinIO's were removed too (`build-minio.sh` drops its fdatasync
+  and O_DSYNC; checked with strace). This stands for a drive with power-loss
+  protection. The 990 PRO has none, and there the released MinIO has 5 to 40
+  times the median put latency; the OSDs would pay for flushes as well.
+- **Redundancy.** minio-1 has none, so it belongs with the size-1 pools.
+  minio-ec belongs with the size-3 pools, but it writes 2 bytes per byte where
+  they write 3.
+- **Client.** The same Python client, in the same container, for every backend.
+  RADOS goes through librados (C++, checksums its messages, returns a new buffer),
+  S3 through a small HTTP client (signed requests, unsigned payload, reused
+  buffer). The client's CPU time is in the last table.
+- **CPU.** nvosd is limited to 6 pinned threads. BlueStore and MinIO may use
+  the whole host.
+
+## Results: storage
+
+Prefix loads, first read, median ms (all samples in the full tables):
+
+| Prefix | nvosd-3 | bluestore-3 | minio-ec | nvosd-1 | bluestore-1 | minio-1 |
+|---|---|---|---|---|---|---|
+| 16 x 256 KiB | 1.1 | 1.3 | 2.7 | 1.0 | 1.3 | 2.4 |
+| 64 x 256 KiB | 3.3 | 3.8 | 11.0 | 3.5 | 3.8 | 9.3 |
+| 16 x 1 MiB | 4.7 | 4.1 | 4.2 | 4.2 | 4.0 | 4.0 |
+| 64 x 1 MiB | 16.7 | 13.2 | 16.8 | 16.6 | 12.6 | 15.6 |
+| 512 x 1 MiB | 117.3 | 101.0 | 124.2 | 110.4 | 98.8 | 116.7 |
+| 16 x 2 MiB | 10.1 | 7.8 | 6.4 | 10.0 | 8.3 | 6.6 |
+| 64 x 2 MiB | 44.0 | 30.7 | 33.1 | 40.4 | 30.6 | 32.1 |
+
+Loading the whole 512 MiB takes 99-124 ms on every backend, 4.3-5.4 GB/s.
+By extrapolation the 2 GiB of a 16k prompt would take about 0.4 s on BlueStore
+and 0.44-0.50 s on nvosd and MinIO. At 1 MiB the backends are close (within
+about a third); at 2 MiB nvosd is up to 60% slower than the best.
+
+MinIO is the slowest at 256 KiB, where it also uses by far the most CPU, and
+the fastest reader at 2 MiB. With 8 clients its erasure-coded puts are about
+twice as fast as nvosd's replicated ones at 1 and 2 MiB (and level at 256 KiB),
+with a third fewer bytes written; with 1 client nvosd is faster.
+
+### All tables
+
+**Latency, ms, p50 / p99**
+
+| Chunk | Backend | put, 1 client | put, 8 | first get, 1 | first get, 8 | repeat get, 1 | repeat get, 8 | repeat get, 16 |
+|---|---|---|---|---|---|---|---|---|
+| 256 KiB | nvosd-3 | 0.37 / 1.34 | 1.09 / 11.54 | 0.26 / 0.80 | 0.41 / 2.09 | 0.26 / 0.83 | 0.39 / 1.23 | 0.61 / 2.49 |
+| 256 KiB | bluestore-3 | 0.54 / 1.25 | 1.28 / 3.45 | 0.33 / 0.89 | 0.54 / 2.05 | 0.12 / 0.46 | 0.17 / 0.67 | 0.31 / 1.04 |
+| 256 KiB | minio-ec | 1.13 / 3.08 | 2.13 / 5.92 | 0.56 / 1.10 | 0.83 / 2.50 | 0.37 / 0.78 | 0.64 / 2.05 | 1.19 / 4.62 |
+| 256 KiB | nvosd-1 | 0.22 / 1.58 | 0.34 / 7.20 | 0.27 / 1.26 | 0.40 / 1.75 | 0.26 / 0.85 | 0.38 / 1.23 | 0.56 / 2.69 |
+| 256 KiB | bluestore-1 | 0.33 / 1.22 | 0.49 / 1.89 | 0.31 / 1.02 | 0.52 / 1.40 | 0.12 / 0.46 | 0.17 / 0.67 | 0.31 / 1.09 |
+| 256 KiB | minio-1 | 0.83 / 1.06 | 0.96 / 2.39 | 0.54 / 0.71 | 0.63 / 1.67 | 0.33 / 0.48 | 0.44 / 1.10 | 0.70 / 2.72 |
+| 256 KiB | minio-ec-sync | 13.91 / 22.32 | 39.21 / 78.75 |  |  |  |  |  |
+| 256 KiB | minio-1-sync | 11.06 / 17.18 | 39.41 / 60.38 |  |  |  |  |  |
+| 1 MiB | nvosd-3 | 1.78 / 4.53 | 8.44 / 18.04 | 0.63 / 2.36 | 1.60 / 5.04 | 0.60 / 1.74 | 1.46 / 4.19 | 2.83 / 15.23 |
+| 1 MiB | bluestore-3 | 1.22 / 3.47 | 4.43 / 13.62 | 0.97 / 1.87 | 1.63 / 3.92 | 0.27 / 1.08 | 0.62 / 2.17 | 1.91 / 5.01 |
+| 1 MiB | minio-ec | 2.32 / 4.51 | 4.12 / 8.69 | 0.92 / 2.74 | 1.67 / 3.75 | 0.61 / 1.08 | 1.15 / 2.88 | 2.25 / 6.36 |
+| 1 MiB | nvosd-1 | 0.55 / 2.92 | 1.43 / 10.96 | 0.61 / 2.43 | 1.52 / 4.40 | 0.58 / 1.61 | 1.41 / 3.50 | 2.58 / 10.92 |
+| 1 MiB | bluestore-1 | 0.73 / 2.24 | 2.00 / 3.94 | 0.88 / 1.82 | 1.52 / 4.19 | 0.27 / 1.07 | 0.62 / 2.15 | 1.94 / 5.02 |
+| 1 MiB | minio-1 | 1.81 / 2.44 | 2.49 / 3.96 | 0.94 / 1.89 | 1.57 / 4.00 | 0.61 / 1.07 | 1.06 / 2.79 | 2.13 / 5.76 |
+| 1 MiB | minio-ec-sync | 24.99 / 36.13 | 69.66 / 129.28 |  |  |  |  |  |
+| 1 MiB | minio-1-sync | 14.28 / 21.14 | 35.34 / 60.20 |  |  |  |  |  |
+| 2 MiB | nvosd-3 | 2.42 / 4.68 | 13.54 / 28.76 | 1.03 / 3.04 | 3.74 / 10.49 | 1.04 / 2.40 | 3.83 / 9.21 | 7.50 / 35.76 |
+| 2 MiB | bluestore-3 | 2.26 / 5.92 | 8.74 / 20.32 | 1.71 / 3.54 | 3.38 / 7.15 | 0.52 / 2.00 | 1.93 / 5.03 | 5.21 / 12.59 |
+| 2 MiB | minio-ec | 4.09 / 6.73 | 6.83 / 15.26 | 1.34 / 2.74 | 2.52 / 5.87 | 0.92 / 1.49 | 1.71 / 3.83 | 3.66 / 8.52 |
+| 2 MiB | nvosd-1 | 0.96 / 2.71 | 3.81 / 15.97 | 1.04 / 2.80 | 3.94 / 9.82 | 1.07 / 2.44 | 4.26 / 9.40 | 7.45 / 32.95 |
+| 2 MiB | bluestore-1 | 1.31 / 5.23 | 4.21 / 9.50 | 1.58 / 2.96 | 3.29 / 6.81 | 0.51 / 2.00 | 1.96 / 4.95 | 5.24 / 12.42 |
+| 2 MiB | minio-1 | 2.96 / 3.72 | 4.74 / 7.55 | 1.37 / 2.65 | 2.53 / 5.58 | 0.93 / 1.46 | 1.64 / 3.78 | 3.52 / 7.84 |
+| 2 MiB | minio-ec-sync | 26.26 / 38.11 | 86.23 / 137.05 |  |  |  |  |  |
+| 2 MiB | minio-1-sync | 14.97 / 21.57 | 45.89 / 64.11 |  |  |  |  |  |
+
+**Throughput, GB/s median (min-max of rounds), ops/s**
+
+| Chunk | Backend | put, 1 client | put, 8 | first get, 1 | first get, 8 | repeat get, 8 | repeat get, 16 |
+|---|---|---|---|---|---|---|---|
+| 256 KiB | nvosd-3 | 0.65 (0.63-0.67), 2463 | 0.74 (0.64-1.04), 2816 | 0.94 (0.93-0.96), 3572 | 4.23 (3.42-4.67), 16145 | 4.87 (4.83-5.04), 18568 | 5.74 (5.69-6.00), 21904 |
+| 256 KiB | bluestore-3 | 0.45 (0.43-0.47), 1710 | 1.50 (1.48-1.52), 5732 | 0.76 (0.63-0.76), 2891 | 3.34 (2.98-3.53), 12733 | 8.79 (8.50-8.92), 33525 | 10.92 (10.73-11.03), 41639 |
+| 256 KiB | minio-ec | 0.21 (0.21-0.21), 805 | 0.83 (0.79-0.85), 3153 | 0.46 (0.43-0.48), 1763 | 2.19 (2.13-2.28), 8372 | 2.86 (2.84-2.86), 10903 | 2.83 (2.81-2.85), 10802 |
+| 256 KiB | nvosd-1 | 0.98 (0.71-1.05), 3744 | 4.99 (2.33-5.50), 19052 | 0.85 (0.73-0.95), 3242 | 4.27 (4.21-4.91), 16270 | 4.97 (4.86-5.15), 18960 | 5.84 (5.62-6.00), 22264 |
+| 256 KiB | bluestore-1 | 0.70 (0.63-0.77), 2684 | 3.67 (3.51-3.82), 13994 | 0.75 (0.64-0.82), 2851 | 3.60 (3.40-3.78), 13751 | 8.78 (8.66-8.95), 33499 | 10.82 (10.69-10.92), 41281 |
+| 256 KiB | minio-1 | 0.31 (0.31-0.31), 1184 | 1.94 (1.87-2.04), 7412 | 0.47 (0.47-0.49), 1791 | 3.12 (3.01-3.19), 11905 | 4.38 (4.33-4.44), 16704 | 4.83 (4.72-4.88), 18429 |
+| 256 KiB | minio-ec-sync | 0.02 (0.02-0.02), 69 | 0.05 (0.04-0.06), 191 |  |  |  |  |
+| 256 KiB | minio-1-sync | 0.02 (0.02-0.02), 84 | 0.05 (0.04-0.06), 195 |  |  |  |  |
+| 1 MiB | nvosd-3 | 0.57 (0.52-0.63), 540 | 0.92 (0.86-1.01), 881 | 1.42 (1.32-1.60), 1356 | 4.40 (3.11-4.85), 4199 | 5.14 (4.63-5.52), 4900 | 4.80 (4.45-4.89), 4577 |
+| 1 MiB | bluestore-3 | 0.75 (0.70-0.81), 720 | 1.68 (1.67-1.70), 1602 | 0.99 (0.95-1.05), 943 | 4.42 (4.30-4.51), 4213 | 10.21 (10.12-10.32), 9737 | 7.86 (7.69-7.98), 7492 |
+| 1 MiB | minio-ec | 0.43 (0.42-0.44), 414 | 1.82 (1.78-1.88), 1740 | 1.09 (1.04-1.10), 1035 | 4.58 (4.38-4.71), 4368 | 6.66 (6.53-6.81), 6354 | 6.53 (6.43-6.61), 6224 |
+| 1 MiB | nvosd-1 | 1.15 (1.00-1.38), 1095 | 2.41 (2.22-2.65), 2301 | 1.40 (1.33-1.79), 1338 | 4.76 (4.10-4.97), 4542 | 5.57 (5.15-5.63), 5315 | 5.10 (4.81-5.30), 4862 |
+| 1 MiB | bluestore-1 | 1.21 (1.13-1.30), 1150 | 3.57 (3.33-4.00), 3404 | 1.10 (1.04-1.25), 1048 | 4.85 (4.07-5.09), 4628 | 10.19 (9.98-10.58), 9717 | 7.84 (7.60-7.93), 7473 |
+| 1 MiB | minio-1 | 0.56 (0.55-0.57), 534 | 3.01 (2.85-3.07), 2868 | 1.04 (1.04-1.06), 994 | 4.81 (4.39-4.92), 4590 | 7.15 (7.12-7.30), 6814 | 6.87 (6.86-6.96), 6549 |
+| 1 MiB | minio-ec-sync | 0.04 (0.04-0.04), 39 | 0.10 (0.09-0.12), 100 |  |  |  |  |
+| 1 MiB | minio-1-sync | 0.07 (0.07-0.07), 70 | 0.21 (0.18-0.24), 200 |  |  |  |  |
+| 2 MiB | nvosd-3 | 0.79 (0.73-0.90), 376 | 1.12 (1.10-1.17), 536 | 1.88 (1.61-1.96), 894 | 3.45 (3.18-3.68), 1643 | 4.05 (3.99-4.26), 1933 | 3.98 (3.94-4.02), 1896 |
+| 2 MiB | bluestore-3 | 0.81 (0.72-0.87), 387 | 1.67 (1.59-1.72), 795 | 1.16 (1.02-1.20), 553 | 4.34 (4.15-4.45), 2069 | 7.57 (7.41-7.68), 3611 | 5.92 (5.78-5.97), 2823 |
+| 2 MiB | minio-ec | 0.49 (0.47-0.51), 233 | 2.15 (2.02-2.24), 1025 | 1.47 (1.44-1.62), 703 | 5.86 (5.69-5.91), 2794 | 9.09 (8.99-9.14), 4335 | 8.38 (8.35-8.52), 3998 |
+| 2 MiB | nvosd-1 | 1.58 (1.20-1.81), 751 | 2.52 (2.44-2.96), 1204 | 1.86 (1.41-1.91), 888 | 3.62 (3.52-3.86), 1724 | 3.78 (3.68-4.35), 1804 | 3.75 (3.71-4.10), 1788 |
+| 2 MiB | bluestore-1 | 1.24 (1.05-1.43), 592 | 3.20 (3.09-3.29), 1528 | 1.25 (1.15-1.38), 598 | 4.45 (4.29-4.65), 2122 | 7.55 (7.49-7.63), 3598 | 5.93 (5.79-5.98), 2825 |
+| 2 MiB | minio-1 | 0.69 (0.68-0.70), 328 | 2.99 (2.97-3.02), 1428 | 1.49 (1.44-1.56), 709 | 5.88 (5.33-5.98), 2806 | 9.53 (9.46-9.57), 4543 | 8.77 (8.69-8.83), 4181 |
+| 2 MiB | minio-ec-sync | 0.07 (0.07-0.08), 36 | 0.19 (0.14-0.23), 89 |  |  |  |  |
+| 2 MiB | minio-1-sync | 0.14 (0.13-0.14), 66 | 0.35 (0.31-0.39), 168 |  |  |  |  |
+
+**Prefix load, ms, median / worst (samples)**
+
+| Chunk | Backend | 16 chunks, first | 64 chunks, first | 512 chunks, first | 16, repeat | 64, repeat |
+|---|---|---|---|---|---|---|
+| 256 KiB | nvosd-3 | 1.1 / 2.9 (128) | 3.3 / 6.6 (32) |  | 1.0 / 7.1 (5403) | 3.1 / 12.4 (1800) |
+| 256 KiB | bluestore-3 | 1.3 / 2.7 (128) | 3.8 / 8.9 (32) |  | 1.1 / 6.6 (5169) | 3.3 / 7.3 (1771) |
+| 256 KiB | minio-ec | 2.7 / 5.8 (128) | 11.0 / 15.3 (32) |  | 2.6 / 6.2 (2165) | 10.5 / 16.8 (559) |
+| 256 KiB | nvosd-1 | 1.0 / 6.0 (128) | 3.5 / 7.0 (32) |  | 1.0 / 6.4 (5585) | 3.0 / 10.4 (1879) |
+| 256 KiB | bluestore-1 | 1.3 / 2.9 (128) | 3.8 / 6.7 (32) |  | 1.1 / 4.7 (5138) | 3.3 / 7.4 (1780) |
+| 256 KiB | minio-1 | 2.4 / 4.9 (128) | 9.3 / 12.3 (32) |  | 2.4 / 5.6 (2461) | 9.3 / 15.2 (632) |
+| 1 MiB | nvosd-3 | 4.7 / 8.6 (32) | 16.7 / 22.2 (8) | 117.3 / 123.9 (4) | 4.5 / 8.8 (1258) | 15.7 / 22.4 (378) |
+| 1 MiB | bluestore-3 | 4.1 / 7.0 (32) | 13.2 / 19.6 (8) | 101.0 / 103.3 (4) | 3.4 / 7.8 (1753) | 10.5 / 15.0 (561) |
+| 1 MiB | minio-ec | 4.2 / 10.7 (32) | 16.8 / 21.1 (8) | 124.2 / 130.6 (4) | 3.3 / 9.0 (1724) | 13.2 / 20.5 (438) |
+| 1 MiB | nvosd-1 | 4.2 / 7.2 (32) | 16.6 / 17.6 (8) | 110.4 / 120.5 (4) | 4.2 / 7.9 (1403) | 13.9 / 20.7 (429) |
+| 1 MiB | bluestore-1 | 4.0 / 9.8 (32) | 12.6 / 16.3 (8) | 98.8 / 106.5 (4) | 3.2 / 7.1 (1820) | 10.5 / 15.3 (574) |
+| 1 MiB | minio-1 | 4.0 / 10.7 (32) | 15.6 / 22.3 (8) | 116.7 / 127.3 (4) | 3.1 / 9.0 (1792) | 12.6 / 20.5 (462) |
+| 2 MiB | nvosd-3 | 10.1 / 17.3 (16) | 44.0 / 50.3 (4) |  | 10.1 / 17.3 (578) | 38.2 / 46.2 (158) |
+| 2 MiB | bluestore-3 | 7.8 / 15.9 (16) | 30.7 / 33.4 (4) |  | 6.4 / 11.3 (932) | 22.3 / 30.1 (268) |
+| 2 MiB | minio-ec | 6.4 / 18.5 (16) | 33.1 / 33.7 (4) |  | 4.5 / 15.1 (1247) | 18.6 / 30.8 (314) |
+| 2 MiB | nvosd-1 | 10.0 / 18.0 (16) | 40.4 / 43.9 (4) |  | 9.6 / 18.0 (607) | 35.7 / 44.9 (169) |
+| 2 MiB | bluestore-1 | 8.3 / 13.9 (16) | 30.6 / 32.6 (4) |  | 6.4 / 12.1 (936) | 21.8 / 27.7 (274) |
+| 2 MiB | minio-1 | 6.6 / 17.6 (16) | 32.1 / 33.2 (4) |  | 4.4 / 14.9 (1286) | 18.0 / 30.1 (326) |
+
+**Bytes from disk per byte served (gets) or written per byte put**
+
+| Chunk | Backend | put, 8 | first get, 8 | 64-chunk prefix, first | repeat get, 8 |
+|---|---|---|---|---|---|
+| 256 KiB | nvosd-3 | 3.05 | 1.00 | 1.00 | 1.00 |
+| 256 KiB | bluestore-3 | 3.05 | 1.00 | 1.00 | 0.19 |
+| 256 KiB | minio-ec | 2.06 | 2.00 | 2.00 | 0.00 |
+| 256 KiB | nvosd-1 | 1.02 | 1.00 | 1.00 | 1.00 |
+| 256 KiB | bluestore-1 | 1.02 | 1.00 | 1.00 | 0.19 |
+| 256 KiB | minio-1 | 1.03 | 1.02 | 1.02 | 0.00 |
+| 256 KiB | minio-ec-sync | 2.06 |  |  |  |
+| 256 KiB | minio-1-sync | 1.03 |  |  |  |
+| 1 MiB | nvosd-3 | 3.02 | 1.00 | 1.00 | 1.00 |
+| 1 MiB | bluestore-3 | 3.02 | 1.00 | 1.00 | 0.23 |
+| 1 MiB | minio-ec | 2.03 | 1.01 | 1.01 | 0.00 |
+| 1 MiB | nvosd-1 | 1.00 | 1.00 | 1.00 | 1.00 |
+| 1 MiB | bluestore-1 | 1.01 | 1.00 | 1.00 | 0.24 |
+| 1 MiB | minio-1 | 1.01 | 1.00 | 1.00 | 0.00 |
+| 1 MiB | minio-ec-sync | 2.03 |  |  |  |
+| 1 MiB | minio-1-sync | 1.01 |  |  |  |
+| 2 MiB | nvosd-3 | 3.01 | 1.00 | 1.00 | 1.00 |
+| 2 MiB | bluestore-3 | 3.01 | 1.00 | 1.00 | 0.29 |
+| 2 MiB | minio-ec | 2.02 | 1.00 | 1.00 | 0.00 |
+| 2 MiB | nvosd-1 | 1.00 | 1.00 | 1.00 | 1.00 |
+| 2 MiB | bluestore-1 | 1.00 | 1.00 | 1.00 | 0.27 |
+| 2 MiB | minio-1 | 1.00 | 1.00 | 1.00 | 0.00 |
+| 2 MiB | minio-ec-sync | 2.02 |  |  |  |
+| 2 MiB | minio-1-sync | 1.00 |  |  |  |
+
+**CPU seconds per GB, servers + client**
+
+| Chunk | Backend | put, 8 | first get, 8 | repeat get, 8 |
+|---|---|---|---|---|
+| 256 KiB | nvosd-3 | 2.66 + 0.76 | 0.37 + 0.79 | 0.33 + 0.29 |
+| 256 KiB | bluestore-3 | 3.99 + 0.86 | 0.93 + 0.88 | 0.46 + 0.34 |
+| 256 KiB | minio-ec | 11.43 + 1.59 | 3.22 + 0.90 | 2.95 + 0.79 |
+| 256 KiB | nvosd-1 | 0.47 + 0.60 | 0.34 + 0.81 | 0.32 + 0.29 |
+| 256 KiB | bluestore-1 | 1.17 + 0.64 | 0.88 + 0.84 | 0.46 + 0.34 |
+| 256 KiB | minio-1 | 3.82 + 0.86 | 1.39 + 0.66 | 1.47 + 0.62 |
+| 256 KiB | minio-ec-sync | 12.22 + 1.74 |  |  |
+| 256 KiB | minio-1-sync | 5.51 + 1.77 |  |  |
+| 1 MiB | nvosd-3 | 2.61 + 0.86 | 0.46 + 0.83 | 0.40 + 0.32 |
+| 1 MiB | bluestore-3 | 3.57 + 1.06 | 0.79 + 0.84 | 0.39 + 0.34 |
+| 1 MiB | minio-ec | 4.51 + 0.78 | 1.45 + 0.52 | 1.14 + 0.43 |
+| 1 MiB | nvosd-1 | 0.66 + 0.69 | 0.48 + 0.86 | 0.39 + 0.34 |
+| 1 MiB | bluestore-1 | 0.95 + 0.97 | 0.76 + 0.83 | 0.39 + 0.35 |
+| 1 MiB | minio-1 | 2.22 + 0.64 | 1.03 + 0.48 | 0.91 + 0.42 |
+| 1 MiB | minio-ec-sync | 4.32 + 0.64 |  |  |
+| 1 MiB | minio-1-sync | 2.09 + 0.58 |  |  |
+| 2 MiB | nvosd-3 | 2.40 + 0.87 | 0.58 + 0.91 | 0.55 + 0.40 |
+| 2 MiB | bluestore-3 | 3.81 + 1.15 | 0.90 + 0.91 | 0.52 + 0.53 |
+| 2 MiB | minio-ec | 3.52 + 0.75 | 0.90 + 0.43 | 0.81 + 0.35 |
+| 2 MiB | nvosd-1 | 0.71 + 0.85 | 0.56 + 0.95 | 0.54 + 0.40 |
+| 2 MiB | bluestore-1 | 1.09 + 1.13 | 0.85 + 0.92 | 0.51 + 0.55 |
+| 2 MiB | minio-1 | 2.14 + 0.85 | 0.77 + 0.41 | 0.66 + 0.35 |
+| 2 MiB | minio-ec-sync | 2.94 + 0.46 |  |  |
+| 2 MiB | minio-1-sync | 1.79 + 0.44 |  |  |
+
+## Results: end to end
+
+vLLM 0.35.0 with LMCache 0.5.9, Qwen2.5-3B-Instruct (bfloat16, 36 KiB of KV per
+token, so a 256-token chunk is 9 MiB). Prompts of random tokens, one at a time.
+vLLM's prefix cache is off and LMCache's RAM is bypassed, so each hit loads the
+whole prefix from the backend: 144 MiB for 4k tokens, 576 MiB for 16k. Median
+time to first token in ms; samples are misses / first hits / repeat hits.
+
+| Prompt | Backend | Miss (prefill) | First hit | Repeat hits | Samples |
+|---|---|---|---|---|---|
+| 4096 | none | 296 |  |  | 3 / 0 / 0 |
+| 4096 | ram | 299 | 22 | 19 | 3 / 3 / 12 |
+| 4096 | nvosd-3 | 302 | 87 | 83 | 3 / 3 / 12 |
+| 4096 | minio-ec | 306 | 77 | 60 | 3 / 3 / 12 |
+| 4096 | bluestore-3 | 301 | 74 | 66 | 3 / 3 / 12 |
+| 4096 | nvosd-1 | 301 | 87 | 82 | 3 / 3 / 12 |
+| 4096 | bluestore-1 | 302 | 76 | 64 | 3 / 3 / 12 |
+| 4096 | minio-1 | 303 | 72 | 60 | 3 / 3 / 12 |
+| 4096 | nvosd-3+split | 301 | 62 | 59 | 3 / 3 / 12 |
+| 4096 | bluestore-3+split | 302 | 58 | 42 | 3 / 3 / 12 |
+| 4096 | nvosd-1+split | 301 | 62 | 58 | 3 / 3 / 12 |
+| 16384 | none | 1565 |  |  | 2 / 0 / 0 |
+| 16384 | ram | 1572 | 34 | 32 | 2 / 2 / 8 |
+| 16384 | nvosd-3 | 1578 | 279 | 283 | 2 / 2 / 8 |
+| 16384 | minio-ec | 1577 | 206 | 174 | 2 / 2 / 8 |
+| 16384 | bluestore-3 | 1574 | 206 | 195 | 2 / 2 / 8 |
+| 16384 | nvosd-1 | 1573 | 284 | 287 | 2 / 2 / 8 |
+| 16384 | bluestore-1 | 1630 | 204 | 197 | 2 / 2 / 8 |
+| 16384 | minio-1 | 1632 | 203 | 169 | 2 / 2 / 8 |
+| 16384 | nvosd-3+split | 1574 | 188 | 182 | 2 / 2 / 8 |
+| 16384 | bluestore-3+split | 1575 | 152 | 146 | 2 / 2 / 8 |
+| 16384 | nvosd-1+split | 1574 | 185 | 180 | 2 / 2 / 8 |
+
+- `none` is vLLM alone; `ram` is LMCache serving from its own memory, the
+  best a backend could reach.
+- `+split` stores each 9 MiB chunk as 1 MiB objects. The others keep one
+  object per chunk.
+- Storing costs no visible time on a miss: it happens after the answer.
+- Every hit covered the whole prompt and gave the same first token as the full
+  prefill.
+
+LMCache has an S3 backend, used here for MinIO, but none for RADOS.
+`bench/kvcache/rados_l2.py` is a plugin for it (about 200 lines, librados
+through ctypes). It is good enough for this test, not for production.
+
+## Caveats
+
+- One host and one consumer SSD: three "replicas" share a disk, and there is
+  no real network. Absolute numbers say little about a real cluster, and size 3
+  is at its worst here.
+- The datasets are small (512 MiB) because the OSDs are nearly full: BlueStore
+  70-75%, nvosd 55-70%, with nvosd's free space fragmented. How much that costs
+  nvosd was not measured. Repeated reads would hit BlueStore's and MinIO's
+  memory less often with a cache larger than RAM; the first reads are the
+  better guide for that case.
+- Few samples for the largest loads: 4 per backend for 512 chunks and for 64
+  chunks of 2 MiB; 2 prompts of 16k tokens end to end. Differences under about
+  10% there mean nothing.
+- End to end was one request at a time, with one model. `+split` was run only
+  on three of the four RADOS pools.
+- nvosd's client fan-out was not used: it exists only in nvosd's own C++
+  client, and these tests use librados.
+- The nvosd OSDs were in epoll mode; polling would lower single-client
+  latency.
+
+## Reproducing, and what was installed
+
+```
+bench/kvcache/build-minio.sh WORKDIR        # MinIO, stock and without flushes
+bench/kvcache/run.py pools                  # kvnv3, kvbs3, kvnv1, kvbs1
+bench/kvcache/run.py round 1                # ... round 4; appends to results/
+bench/kvcache/ttft.py none ram nvosd-3 nvosd-3+split --out bench/kvcache/results/ttft.jsonl
+bench/kvcache/run.py rmpools
+bench/kvcache/run.py report --out bench/kvcache/results/storage.jsonl.xz
+bench/kvcache/ttft.py report
+python3 bench/kvcache/test_kvbench.py       # tests; test_rados_l2.py needs lmcache
+```
+
+`run.py` finds the test cluster through `$NVOSD_ROOT`. Everything listens on
+loopback, on `$CONCH_PORT` (default 41000) and the ports after it.
+
+| What | Where |
+|---|---|
+| MinIO RELEASE.2025-10-15 (`minio`, `minio-nosync`) | `~/.local/bin` |
+| vLLM 0.35.0, LMCache 0.5.9, torch 2.14.0 (CUDA 13.0), 9.7 GB | `~/.cache/nvosd-kvbench/venv` |
+| librados from the Ceph v21.2.0 image | `~/.cache/nvosd-kvbench/cephlib` |
+| MinIO's data and generated keys, logs | `~/.cache/nvosd-kvbench` |
+| Qwen2.5-3B-Instruct, 5.8 GB | `~/.cache/huggingface` |
+
+- MinIO no longer offers its server: the download site answers "410 Gone" (the
+  project is archived) and the images on quay.io and Docker Hub cannot be
+  pulled. It was built from the official source instead, as a Go module
+  verified against the public checksum database.
+- vLLM and LMCache pin conflicting versions of telemetry packages (and numpy,
+  protobuf). LMCache was installed with `--no-deps` and its dependencies by
+  name.
+- Usage reporting of LMCache and vLLM was switched off.
