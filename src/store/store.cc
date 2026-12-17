@@ -148,6 +148,11 @@ struct Store::Impl {
   // Allocation: one bit per data block, and reference counts per allocation.
   std::vector<uint64_t> bitmap;
   uint64_t nblocks = 0, used_blocks = 0, next_fit = 0;
+  uint64_t alloc_full_scans = 0;  // allocate() calls that searched everything in vain
+  // No free run is this long (or longer): the shortest length allocate() did
+  // not find since blocks were last freed. Without it, every large write on a
+  // store with fragmented free space scans the whole bitmap.
+  uint64_t no_run_of = UINT64_MAX;
   std::map<uint64_t, uint32_t> alloc_refs;  // alloc disk offset -> pieces
   // Inline writes' data, still in the log: log offset -> pieces.
   std::map<uint64_t, uint32_t> log_refs;
@@ -226,6 +231,7 @@ struct Store::Impl {
   bool bit(uint64_t b) const { return bitmap[b / 64] >> (b % 64) & 1; }
   // Idempotent: used_blocks counts only bits that change.
   void set_bits(uint64_t b, uint64_t n, bool v) {
+    if (!v) no_run_of = UINT64_MAX;  // the freed blocks may make a longer run
     for (uint64_t i = b; i < b + n; ++i) {
       uint64_t& w = bitmap[i / 64];
       uint64_t m = 1ull << (i % 64);
@@ -235,7 +241,7 @@ struct Store::Impl {
   }
   // Next-fit allocation of n contiguous blocks; returns disk offset or 0.
   uint64_t allocate(uint64_t n) {
-    if (n == 0 || n > nblocks) return 0;
+    if (n == 0 || n > nblocks || n >= no_run_of) return 0;
     for (int pass = 0; pass < 2; ++pass) {
       uint64_t start = pass == 0 ? next_fit : 0;
       uint64_t end = pass == 0 ? nblocks : next_fit + n;
@@ -253,6 +259,8 @@ struct Store::Impl {
         }
       }
     }
+    ++alloc_full_scans;
+    no_run_of = n;
     return 0;
   }
   bool in_log(uint64_t alloc) const { return alloc >= sb.log_off && alloc < sb.log_off + sb.log_size; }
@@ -302,6 +310,7 @@ struct Store::Impl {
   }
   void rebuild_alloc() {
     std::fill(bitmap.begin(), bitmap.end(), 0);
+    no_run_of = UINT64_MAX;
     used_blocks = 0;
     alloc_refs.clear();
     log_refs.clear();
@@ -1751,6 +1760,7 @@ StoreStats Store::stats() const {
   s.objects = m.objects.size();
   s.data_bytes_total = m.sb.data_size;
   s.data_bytes_used = m.used_blocks * kBlock;
+  s.alloc_full_scans = m.alloc_full_scans;
   s.log_used = m.head_v - m.tail_v;
   s.log_size = m.sb.log_size;
   s.next_lsn = m.next_lsn;

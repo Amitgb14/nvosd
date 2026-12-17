@@ -352,6 +352,55 @@ TEST_F(StoreTest, ManyConcurrentCommitsOnASmallAioQueue) {
   });
 }
 
+// Free space in 1-block holes: no run fits a 1 MiB write. Finding that out
+// takes a search of the whole bitmap, on the core's only thread, so it must
+// happen once and not for every such write, until blocks are freed.
+TEST_F(StoreTest, FailedRunSearchIsNotRepeated) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    const std::string big(1 << 20, 'b');
+    const uint64_t blocks = s->stats().data_bytes_total / 4096;
+    for (uint64_t i = 0; i < blocks;) {  // fill the data region
+      Txn t;
+      for (int k = 0; k < 256 && i < blocks; ++k, ++i)
+        t.write(obj("f" + std::to_string(i)), 0, bl(std::string(4096, 'x')));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    for (uint64_t i = 0; i < blocks; i += 512) {  // every other one goes
+      Txn t;
+      for (uint64_t k = i; k < std::min(blocks, i + 512); k += 2) t.remove(obj("f" + std::to_string(k)));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    co_await s->checkpoint();  // the frees take effect
+
+    const uint64_t scans = s->stats().alloc_full_scans;
+    for (int i = 0; i < 8; ++i) {
+      Txn w;
+      w.write(obj("big" + std::to_string(i)), 0, bl(big));
+      co_await s->commit(std::move(w));  // in pieces, or ENOSPC: not the point here
+    }
+    EXPECT_EQ(s->stats().alloc_full_scans - scans, 1u);
+
+    // A long run is freed: the next write must find it.
+    Txn t;
+    for (int i = 0; i < 8; ++i) t.remove(obj("big" + std::to_string(i)));
+    for (uint64_t k = blocks / 2; k < blocks / 2 + 1024; ++k) t.remove(obj("f" + std::to_string(k)));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    co_await s->checkpoint();
+    Txn w;
+    w.write(obj("after"), 0, bl(big));
+    EXPECT_EQ(co_await s->commit(std::move(w)), 0);
+    const auto* on = s->lookup(obj("after"));
+    EXPECT_NE(on, nullptr);
+    if (on) {
+      EXPECT_EQ(on->extents.size(), 1u);
+    }
+    EXPECT_EQ(co_await read_all(*s, obj("after")), big);
+    co_await s->close();
+  });
+}
+
 TEST_F(StoreTest, SecondOpenIsRefused) {
   run([&]() -> rt::Task<void> {
     EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
