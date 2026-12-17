@@ -36,7 +36,7 @@ case ${1:-} in
     bin=minio-nosync
     [[ ${3:-} == sync ]] && bin=minio
     mkdir -p "${dirs[@]}"
-    MINIO_ROOT_USER=$KV_ACCESS MINIO_ROOT_PASSWORD=$KV_SECRET MINIO_UPDATE=off \
+    MINIO_ROOT_USER=$KV_ACCESS MINIO_ROOT_PASSWORD=$KV_SECRET MINIO_UPDATE=off MINIO_DOMAIN=localhost \
       nohup "$HOME/.local/bin/$bin" server --address "127.0.0.1:$PORT" \
       --console-address "127.0.0.1:$((PORT + 1))" "${dirs[@]}" \
       >"$KV_DIR/minio.log" 2>&1 </dev/null &
