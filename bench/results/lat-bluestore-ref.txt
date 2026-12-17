@@ -1,0 +1,12 @@
+== lat-poll-pinned bs3
+Total writes made:      46702
+Bandwidth (MB/sec):     12.1619
+Average IOPS:           3113
+Average Latency(s):     0.000319972
+Max latency(s):         0.00560512
+Min latency(s):         0.000240869
+QD16 Average IOPS:           15820
+QD16 Average Latency(s):     0.00101047
+bs3 write bs=4096 ops=48747 iops=3250 avg=307.0us p50=291.5us p99=911.7us p99.9=2696.3us max=35961us
+bs3 overwrite bs=4096 ops=51307 iops=3420 avg=291.6us p50=276.5us p99=883.5us p99.9=2610.6us max=39194us
+bs3 read bs=4096 ops=140660 iops=9377 avg=106.4us p50=118.2us p99=171.3us p99.9=196.5us max=3412us

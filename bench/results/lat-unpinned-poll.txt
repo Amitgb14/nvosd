@@ -1,0 +1,12 @@
+== lat-unpinned-poll nv3
+Total writes made:      121708
+Bandwidth (MB/sec):     31.6945
+Average IOPS:           8113
+Average Latency(s):     0.000122786
+Max latency(s):         0.00343152
+Min latency(s):         0.00010144
+QD16 Average IOPS:           22888
+QD16 Average Latency(s):     0.000698727
+nv3 write bs=4096 ops=122025 iops=8135 avg=122.6us p50=115.4us p99=167.7us p99.9=1579.4us max=6671us
+nv3 overwrite bs=4096 ops=122499 iops=8167 avg=122.2us p50=116.0us p99=156.5us p99.9=1057.3us max=10767us
+nv3 read bs=4096 ops=170555 iops=11370 avg=87.7us p50=85.7us p99=107.2us p99.9=131.8us max=3791us
