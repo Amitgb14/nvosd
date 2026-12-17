@@ -15,7 +15,7 @@ model, a 16k-token prompt takes 1.57 s to the first token without a cache and
 | First read of a chunk (from disk), 1 client | Faster: p50 0.26 vs 0.33 ms (256 KiB), 0.63 vs 0.97 ms (1 MiB), 1.03 vs 1.71 ms (2 MiB), size 3 |
 | First reads, 8 clients | Faster at 256 KiB (4.2 vs 3.3 GB/s), equal at 1 MiB, slower at 2 MiB (3.5 vs 4.3) |
 | Repeated reads of hot chunks | About half the throughput: nvosd has no data cache and reads the disk every time |
-| Puts, size 3, 8 clients | About half to two thirds: 0.74 vs 1.50, 0.92 vs 1.68, 1.12 vs 1.67 GB/s |
+| Puts, size 3, 8 clients | About half to two thirds: 0.74 vs 1.50, 0.92 vs 1.68, 1.12 vs 1.67 GB/s. With this branch's allocator fix: level at 256 KiB, about 80% at 1 and 2 MiB |
 | Puts, size 3, 1 client | Faster at 256 KiB (p50 0.37 vs 0.54 ms), slower at 1 MiB (1.78 vs 1.22), about equal at 2 MiB |
 | Tail latency under load | Worse: p99 of puts at 256 KiB, 8 clients, 11.5 vs 3.5 ms; of repeated reads of 1 MiB, 16 clients, 15 vs 5 ms |
 | Server CPU per GB | Lower for puts and for first reads |
@@ -24,7 +24,8 @@ What nvosd is built for (low latency of a single small request) shows at one
 client. A KV cache mostly moves large chunks in parallel, where that counts for
 little. For this use, nvosd needs (in order of what the numbers suggest):
 
-1. a faster way to find free space, and less fragmentation of it: see "Why the
+1. less fragmentation of its free space (the slow search for it is fixed on this
+   branch): see "Why the
    large puts are slow" below;
 2. better throughput for large reads in parallel (objects of 2 MiB and more),
    where fragmentation costs too;
@@ -74,12 +75,31 @@ pieces per MiB):
   testing one 4 KiB block at a time, and scans the entire bitmap before the
   write is split. That is about 0.8 of the 1.13 ms. The fix, on this
   branch, remembers the shortest length that was not found, until blocks are
-  freed. The cluster has not been measured with it; every cluster number in
-  this file is from before it.
+  freed. Every other cluster number in this file is from before it.
 - The rest is mostly the cost of submitting about 126 small I/Os. Only less
   fragmentation helps there, and with reads.
 
-So the put and large-read results here are for an aged, fragmented nvosd. A
+**On the cluster with the fix**: the same three OSDs and data, e484287 without
+and with the fix, 8 clients, median (range) of 8-20 runs, GB/s:
+
+| Puts | Before | With the fix | BlueStore |
+|---|---|---|---|
+| Size 3, 256 KiB | 0.34 (0.32-0.35) | 1.48 (1.32-1.66) | 1.50 (earlier rounds) |
+| Size 3, 1 MiB | 0.82 (0.74-0.90) | 1.34 (1.24-1.52) | 1.71 (1.59-1.88, same session) |
+| Size 3, 2 MiB | 1.02 (0.88-1.17) | 1.30 (1.11-1.39) | 1.67 (earlier rounds) |
+| Size 1, 256 KiB | 0.74 (0.68-0.87) | 4.02 (3.67-4.51) | |
+| Size 1, 1 MiB | 1.81 (1.65-2.07) | 3.17 (2.59-3.62) | |
+| Size 1, 2 MiB | 2.33 (2.01-2.45) | 2.97 (2.79-3.20) | |
+
+Left out: the last runs of the session, when the SSD's write speed fell to about
+1.5 GB/s in all (0.48 GB/s at size 3). BlueStore fell to 0.5 GB/s at the same
+time, and both were back to normal after 4.5 minutes of rest, so that was the
+drive. "Before" at 256 KiB is also lower than the 0.74 GB/s in the tables below
+(27030b6, the same day); more fragmentation is the likely reason, not checked.
+Reads and time to first token were not measured again; the fix does not touch
+reads.
+
+So the put and large-read results below are for an aged, fragmented nvosd. A
 store that only ever held large chunks should fragment far less and do better,
 but that was not measured on a cluster. BlueStore's disk writes were small too
 (about 12 KiB on average), yet it was twice as fast; it spreads the work over
