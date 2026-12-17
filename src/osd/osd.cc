@@ -66,7 +66,7 @@ bool is_pgmeta(const hobject_t& o) { return o.pool >= 0 && o.oid.name.empty(); }
 OsdStats& OsdStats::operator+=(const OsdStats& o) {
   ops += o.ops; writes += o.writes; reads += o.reads; errors += o.errors;
   misdirected += o.misdirected; waited_for_map += o.waited_for_map;
-  waited_for_pg += o.waited_for_pg; dup_ops += o.dup_ops; fanout_replies += o.fanout_replies; fanout_acks += o.fanout_acks; snaps_trimmed += o.snaps_trimmed;
+  waited_for_pg += o.waited_for_pg; dup_ops += o.dup_ops; fanout_replies += o.fanout_replies; fanout_acks += o.fanout_acks; pipelined += o.pipelined; unpipelined_writes += o.unpipelined_writes; last_unpipelined_flags |= o.last_unpipelined_flags; snaps_trimmed += o.snaps_trimmed;
   recovery_waits += o.recovery_waits; forwarded += o.forwarded;
   return *this;
 }
@@ -550,15 +550,11 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
     }
   }
   for (auto& head : heads) {
-    auto& lock = object_locks_[head];
-    if (!lock) lock = std::make_unique<rt::Mutex>();
-    rt::Mutex* l = lock.get();
-    co_await l->lock();
+    ObjLock* l = co_await lock_obj(head, true);
     int r = 0;
     pg = find_pg(pgid);
     if (pg && pg->scrub_blocks(head)) {  // try again on the next pass
-      l->unlock();
-      if (l->idle()) object_locks_.erase(head);
+      unlock_obj(head, l);
       co_return false;
     }
     if (pg) pg->write_started(head);
@@ -622,8 +618,7 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
       }
     }
     if (PG* p = find_pg(pgid)) p->write_finished(head);
-    l->unlock();
-    if (l->idle()) object_locks_.erase(head);
+    unlock_obj(head, l);
     if (r < 0 || !find_pg(pgid)) co_return false;
   }
   co_return true;
@@ -940,18 +935,40 @@ void Osd::handle_pg_create(ceph::ref_t<MOSDPGCreate2> m) {
   }
 }
 
-rt::Task<void> Osd::lock_object(const hobject_t& oid) {
+rt::Task<Osd::ObjLock*> Osd::lock_obj(const hobject_t& oid, bool drain) {
   auto& lock = object_locks_[oid];
-  if (!lock) lock = std::make_unique<rt::Mutex>();
-  rt::Mutex* l = lock.get();
-  co_await l->lock();
+  if (!lock) lock = std::make_unique<ObjLock>();
+  ObjLock* l = lock.get();  // stays: not idle while we wait or hold it
+  co_await l->m.lock();
+  // A reader waits for every write in flight; a pipelined write for room
+  // (at most kPipelineDepth committing per object: a flood of writes to
+  // one object does not all go to the store at once).
+  const int limit = drain ? 0 : kPipelineDepth - 1;
+  while (l->committing > limit) {
+    rt::Event ev;
+    l->drained = &ev;
+    l->wait_limit = limit;
+    co_await ev.wait();
+  }
+  co_return l;
 }
+
+void Osd::unlock_obj(const hobject_t& oid, ObjLock* l) {
+  l->m.unlock();
+  if (l->idle()) object_locks_.erase(oid);
+}
+
+void Osd::commit_done(const hobject_t& oid, ObjLock* l) {
+  if (--l->committing <= l->wait_limit && l->drained) std::exchange(l->drained, nullptr)->set();
+  if (l->idle()) object_locks_.erase(oid);
+}
+
+rt::Task<void> Osd::lock_object(const hobject_t& oid) { co_await lock_obj(oid, true); }
 
 void Osd::unlock_object(const hobject_t& oid) {
   auto it = object_locks_.find(oid);
   if (it == object_locks_.end()) return;
-  it->second->unlock();
-  if (it->second->idle()) object_locks_.erase(it);
+  unlock_obj(oid, it->second.get());
 }
 
 void Osd::after(float delay, std::function<void()> fn) {
@@ -1060,6 +1077,10 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t) {
   pg.commit_started();
   spg_t pgid = pg.pgid();
   auto ss0 = ceph::mono_clock::now();
+  // Ceph's on_applied_sync: when readers see it (the store's index), which
+  // lets a caller order the next transaction on the object after it.
+  if (on_applied_sync)
+    txn.on_applied = [c = std::exchange(on_applied_sync, nullptr)] { c->complete(0); };
   rt::spawn_fn([this, pgid, txn = std::move(txn), on_applied_sync, on_applied,
                 on_commit]() mutable -> rt::Task<void> {
     auto t0 = ceph::mono_clock::now();
@@ -1421,25 +1442,23 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     }
   }
 
-  auto& lock = object_locks_[oid];
-  if (!lock) lock = std::make_unique<rt::Mutex>();
-  rt::Mutex* l = lock.get();
-  co_await l->lock();
-  // A write to the chunk being scrubbed waits for it (lock released).
   const bool is_write = op->get_flags() & CEPH_OSD_FLAG_WRITE;
+  // A pure write pipelines behind the writes still committing on the
+  // object; anything that reads its data waits for them (see ObjLock).
+  const bool pipelined = is_write && snap == CEPH_NOSNAP &&
+                         !(op->get_flags() & (CEPH_OSD_FLAG_READ | CEPH_OSD_FLAG_EXEC));
+  if (pipelined) ++stats_.pipelined;
+  else if (is_write) { ++stats_.unpipelined_writes; stats_.last_unpipelined_flags = op->get_flags(); }
+  ObjLock* l = co_await lock_obj(oid, !pipelined);
+  // A write to the chunk being scrubbed waits for it (lock released).
   while (is_write && (pg = find_pg(spg)) && pg->scrub_blocks(oid)) {
-    l->unlock();
-    if (l->idle()) object_locks_.erase(oid);
+    unlock_obj(oid, l);
     co_await pg->wait_scrub_range();
-    auto& lk = object_locks_[oid];  // the old one may be gone
-    if (!lk) lk = std::make_unique<rt::Mutex>();
-    l = lk.get();
-    co_await l->lock();
+    l = co_await lock_obj(oid, !pipelined);  // the old one may be gone
   }
   pg = find_pg(spg);
   if (!pg) {
-    l->unlock();
-    if (l->idle()) object_locks_.erase(oid);
+    unlock_obj(oid, l);
     co_return;
   }
   // Scrub waits for the writes in flight in its chunk.
@@ -1464,8 +1483,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
       sr = resolve_snap(load_snapset(head), head && !is_whiteout(head), snap, &target);
     }
     if (sr < 0) {
-      l->unlock();
-      if (l->idle()) object_locks_.erase(oid);
+      unlock_obj(oid, l);
       reply(sr, eversion_t(), 0);
       co_return;
     }
@@ -1496,10 +1514,25 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
         early = true;
       };
     }
+    // Pipelined: the next op on the object may start once this write is in
+    // the store's index (released by the transaction's on_applied_sync, or
+    // here if it never got that far); it stays counted until it commits.
+    auto locked = std::make_shared<bool>(true);
+    auto release = [this, oid, l, locked] {
+      if (!std::exchange(*locked, false)) return;
+      ++l->committing;
+      unlock_obj(oid, l);
+    };
+    if (pipelined) w.t.register_on_applied_sync(new LambdaContext([release](int) { release(); }));
     int wr = pg ? co_await pg->submit_write(oid, op->get_reqid(), op->get_mtime(),
                                             std::move(w.t), w.info, &v, &uv,
                                             fo.on_local ? &fo : nullptr)
                 : PG::kCancelled;
+    if (pipelined) {
+      release();  // no-op if the store already applied it
+      commit_done(oid, l);
+      l = nullptr;
+    }
     // The client has (or will have) every replica's ack: the early reply
     // was all it needed from us.
     fanout = early && wr >= 0 && fo.replicas_acked;
@@ -1507,15 +1540,13 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     if (wr == PG::kCancelled) {
       // The interval changed under the write: run the op again in the new
       // one (it finds its log entry if the write survived peering).
-      l->unlock();
-      if (l->idle()) object_locks_.erase(oid);
+      if (l) unlock_obj(oid, l);
       dispatch_op(std::move(c), std::move(op));
       co_return;
     }
     if (wr < 0) r = wr;
   }
-  l->unlock();
-  if (l->idle()) object_locks_.erase(oid);
+  if (l) unlock_obj(oid, l);
   if (!fanout) reply(r, v, uv);
   else ++stats_.ops;
   if (r >= 0 && w.ctx) {  // watch effects, after the reply (as Ceph orders them)

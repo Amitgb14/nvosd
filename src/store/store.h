@@ -22,6 +22,7 @@
 // core, small writes inside the log record, per-4K checksums on reads.
 #pragma once
 
+#include <functional>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -82,6 +83,10 @@ struct Onode {
 // One atomic change. The OSD builds one per client MOSDOp.
 class Txn {
  public:
+  // Called once the transaction is in the index (what lookups and the
+  // next transactions see), before it is on disk: commit() returns later.
+  std::function<void()> on_applied;
+
   void touch(const hobject_t& o) { ops_.emplace_back(kTouch, o); }
   void write(const hobject_t& o, uint64_t off, ceph::bufferlist data) {
     Op op(kWrite, o);

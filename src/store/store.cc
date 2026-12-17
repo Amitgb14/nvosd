@@ -1337,6 +1337,7 @@ struct Store::Impl {
     auto pt2 = std::chrono::steady_clock::now();
     // Apply to the index now: later transactions build on this one.
     for (auto& op : recops) apply(op, lsn);
+    if (auto f = std::move(txn.on_applied)) f();
 
     auto pt3 = std::chrono::steady_clock::now();
     g_commit_prof.n++;

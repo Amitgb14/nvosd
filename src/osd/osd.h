@@ -61,7 +61,7 @@ struct OsdConfig {
 
 struct OsdStats {
   uint64_t ops = 0, writes = 0, reads = 0, errors = 0, misdirected = 0, waited_for_map = 0;
-  uint64_t waited_for_pg = 0, dup_ops = 0, fanout_replies = 0, fanout_acks = 0, snaps_trimmed = 0, recovery_waits = 0;
+  uint64_t waited_for_pg = 0, dup_ops = 0, fanout_replies = 0, fanout_acks = 0, pipelined = 0, unpipelined_writes = 0, last_unpipelined_flags = 0, snaps_trimmed = 0, recovery_waits = 0;
   uint64_t forwarded = 0;  // messages posted to another core
   OsdStats& operator+=(const OsdStats& o);
 };
@@ -177,7 +177,25 @@ class Osd {
     return it == pgs_.end() ? nullptr : it->second.get();
   }
   // The per-object op lock (client ops, recovery, backfill, snap trim).
-  rt::Task<void> lock_object(const hobject_t& oid);
+  // Per-object ordering. One op at a time builds its transaction on an
+  // object (lock). A pure write lets the next op in once its transaction is
+  // in the store's index, and commits (on disk here and on the replicas)
+  // in the background, counted in `committing`: writes to one object
+  // pipeline. Anything that reads the object's data (reads, writes that
+  // read or call a class, recovery, backfill, snap trim) also waits until
+  // no write is committing (drained): what it reads is on disk everywhere.
+  static constexpr int kPipelineDepth = 4;  // pipelined writes committing per object
+  struct ObjLock {
+    rt::Mutex m;
+    int committing = 0;
+    int wait_limit = 0;            // ...for committing <= wait_limit
+    rt::Event* drained = nullptr;  // the lock holder waiting for room
+    bool idle() const { return m.idle() && committing == 0; }
+  };
+  rt::Task<ObjLock*> lock_obj(const hobject_t& oid, bool drain);
+  void unlock_obj(const hobject_t& oid, ObjLock* l);
+  void commit_done(const hobject_t& oid, ObjLock* l);  // a pipelined write finished
+  rt::Task<void> lock_object(const hobject_t& oid);  // lock_obj(oid, true)
   void unlock_object(const hobject_t& oid);
   // Run fn on the reactor after delay seconds (unless we stop).
   void after(float delay, std::function<void()> fn);
@@ -287,7 +305,7 @@ class Osd {
   std::map<spg_t, std::vector<std::pair<std::shared_ptr<net::Msgr2Conn>, ceph::ref_t<MOSDOp>>>>
       waiting_for_pg_;
   // One op at a time per object, in arrival order.
-  std::map<hobject_t, std::unique_ptr<rt::Mutex>> object_locks_;
+  std::map<hobject_t, std::unique_ptr<ObjLock>> object_locks_;
 };
 
 }  // namespace nvosd::osd
