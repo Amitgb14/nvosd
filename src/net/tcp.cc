@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <climits>
 #include <cstring>
+#include <random>
 #include <vector>
 
 namespace nvosd::net {
@@ -147,11 +148,47 @@ bool TcpStream::try_write(ceph::bufferlist& bl) {
   return true;
 }
 
-rt::Task<int> tcp_connect(rt::Reactor& r, const sockaddr* addr, socklen_t len) {
+namespace {
+// Bind fd to a free local port p with p % port_mod == port_rem (an
+// ephemeral port, picked at random). False if none was found quickly.
+bool bind_port_class(int fd, int family, unsigned port_mod, unsigned port_rem) {
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+  static thread_local std::minstd_rand rng(std::random_device{}());
+  constexpr unsigned lo = 32768, hi = 60999;
+  for (int attempt = 0; attempt < 64; ++attempt) {
+    unsigned p = lo + rng() % (hi - lo);
+    p += (port_rem + port_mod - p % port_mod) % port_mod;
+    if (p > hi) continue;
+    sockaddr_storage ss{};
+    socklen_t len;
+    if (family == AF_INET6) {
+      auto* s6 = reinterpret_cast<sockaddr_in6*>(&ss);
+      s6->sin6_family = AF_INET6;
+      s6->sin6_addr = in6addr_any;
+      s6->sin6_port = htons(p);
+      len = sizeof *s6;
+    } else {
+      auto* s4 = reinterpret_cast<sockaddr_in*>(&ss);
+      s4->sin_family = AF_INET;
+      s4->sin_addr.s_addr = htonl(INADDR_ANY);
+      s4->sin_port = htons(p);
+      len = sizeof *s4;
+    }
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&ss), len) == 0) return true;
+    if (errno != EADDRINUSE) return false;
+  }
+  return false;
+}
+}  // namespace
+
+rt::Task<int> tcp_connect(rt::Reactor& r, const sockaddr* addr, socklen_t len,
+                          unsigned port_mod, unsigned port_rem) {
   int fd = ::socket(addr->sa_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (fd < 0) fail("socket", errno);
   int one = 1;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  if (port_mod > 1) bind_port_class(fd, addr->sa_family, port_mod, port_rem);  // else any port
   if (::connect(fd, addr, len) < 0) {
     if (errno != EINPROGRESS) {
       int e = errno;

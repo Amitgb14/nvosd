@@ -53,7 +53,10 @@ class TcpStream {
 
 // Connect to addr (non-blocking, on the reactor); returns a non-blocking fd
 // with TCP_NODELAY set. Throws NetError.
-rt::Task<int> tcp_connect(rt::Reactor& r, const sockaddr* addr, socklen_t len);
+// port_mod > 1: connect from a local port p with p % port_mod == port_rem
+// (the accepting OSD serves the connection on core p % its cores).
+rt::Task<int> tcp_connect(rt::Reactor& r, const sockaddr* addr, socklen_t len,
+                          unsigned port_mod = 0, unsigned port_rem = 0);
 
 class TcpListener {
  public:

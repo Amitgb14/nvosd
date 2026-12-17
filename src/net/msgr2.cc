@@ -19,7 +19,7 @@ namespace nvosd::net {
 
 using namespace ceph::msgr::v2;
 
-SendStats g_send_stats;
+thread_local SendStats g_send_stats;
 bool g_send_stats_on = getenv("NVOSD_LAT") != nullptr;
 
 namespace {
@@ -64,7 +64,7 @@ Msgr2Server::Msgr2Server(CephContext* cct, const KeyStore* keys,
   auth_registry_.refresh_config();
 }
 
-rt::Task<void> Msgr2Server::serve(TcpListener& listener) {
+rt::Task<void> Msgr2Server::serve(TcpListener& listener, PlaceFn place) {
   for (;;) {
     int fd = co_await listener.accept();
     sockaddr_storage ss{};
@@ -73,19 +73,25 @@ rt::Task<void> Msgr2Server::serve(TcpListener& listener) {
     entity_addr_t peer;
     peer.set_sockaddr(reinterpret_cast<sockaddr*>(&ss));
     peer.set_type(entity_addr_t::TYPE_MSGR2);
-    auto conn = std::make_shared<Msgr2Conn>(*this, fd, peer);
-    rt::spawn([](std::shared_ptr<Msgr2Conn> c) -> rt::Task<void> {
-      co_await c->run();
-    }(conn));
+    if (place) place(fd, peer);
+    else adopt(fd, peer);
   }
+}
+
+void Msgr2Server::adopt(int fd, const entity_addr_t& peer) {
+  auto conn = std::make_shared<Msgr2Conn>(*this, fd, peer);
+  rt::spawn([](std::shared_ptr<Msgr2Conn> c) -> rt::Task<void> {
+    co_await c->run();
+  }(conn));
 }
 
 // ------------------------------------------------------------ connection
 
 rt::Task<std::shared_ptr<Msgr2Conn>> Msgr2Server::connect(const entity_addr_t& addr,
-                                                         int peer_type) {
+                                                         int peer_type, unsigned port_mod,
+                                                         unsigned port_rem) {
   int fd = co_await tcp_connect(rt::Reactor::current(), addr.get_sockaddr(),
-                                addr.get_sockaddr_len());
+                                addr.get_sockaddr_len(), port_mod, port_rem);
   auto conn = std::make_shared<Msgr2Conn>(*this, fd, addr, true, peer_type);
   try {
     co_await conn->client_handshake();
@@ -104,11 +110,17 @@ Msgr2Conn::Msgr2Conn(Msgr2Server& srv, int fd, const entity_addr_t& peer, bool c
       tx_asm_(&crypto_, false, srv.cct_->_conf->ms_crc_data, &compression_),
       rx_asm_(&crypto_, false, srv.cct_->_conf->ms_crc_data, &compression_),
       peer_type_(peer_type),
+      r_(&rt::Reactor::current()),
       client_(client) {}
 
 Msgr2Conn::~Msgr2Conn() = default;
 
 void Msgr2Conn::close() {
+  // (No reactor on this thread: the reactors are stopped, at exit.)
+  if (auto* cur = rt::Reactor::current_or_null(); cur && cur != r_) {
+    r_->post([self = shared_from_this()] { self->close(); });
+    return;
+  }
   if (closed_) return;
   closed_ = true;
   stream_.close();
@@ -539,6 +551,10 @@ rt::Task<void> Msgr2Conn::run() {
 
 void Msgr2Conn::send(ceph::ref_t<Message> m) {
   if (closed_) return;
+  if (auto* cur = rt::Reactor::current_or_null(); cur && cur != r_) {
+    r_->post([self = shared_from_this(), m = std::move(m)]() mutable { self->send(std::move(m)); });
+    return;
+  }
   auto t0 = std::chrono::steady_clock::now();
   m->set_seq(++out_seq_);
   m->encode(features_, 0);

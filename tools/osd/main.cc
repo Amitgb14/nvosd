@@ -1,20 +1,29 @@
 // nvosd-osd: the OSD daemon.
 //
 // Usage: nvosd-osd --osd-data DIR -c ceph.conf [--addr IP] [--port N] [--poll]
-//                  [--durability lab|plp|flush] [--mkfs [--size GiB]]
+//                  [--cpus LIST] [--durability lab|plp|flush]
+//        nvosd-osd --osd-data DIR --mkfs [--size GiB] [--cores N]
 //   DIR holds 'fsid' (the OSD's uuid, from 'ceph osd new') and 'keyring';
 //   the OSD id is the directory's name (scripts/test-cluster.sh create-osd).
 //   The store is DIR/block (an image file, or a symlink to a block device).
-//   --mkfs formats it and exits.
+//   --mkfs formats it for N cores (one store region per core) and exits.
+//   The OSD then runs one reactor thread per core; --cpus (e.g. 2,3 or
+//   2-5) pins core i's thread to the i-th CPU listed.
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <unistd.h>
 
+#include <condition_variable>
+#include <future>
+#include <mutex>
 #include <thread>
 
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <random>
+#include <sstream>
 #include <map>
 #include <string>
 
@@ -30,8 +39,9 @@ int main(int argc, const char** argv) {
   std::string data, addr = "127.0.0.1";
   int port = 0;
   bool poll = false, mkfs = false;
-  std::string durability = "lab";
+  std::string durability = "lab", cpus_arg;
   uint64_t size_gib = 4;
+  unsigned mkfs_cores = 1;
   for (auto i = args.begin(); i != args.end();) {
     std::string val;
     if (ceph_argparse_witharg(args, i, &val, "--osd-data", (char*)nullptr)) data = val;
@@ -41,6 +51,8 @@ int main(int argc, const char** argv) {
     else if (ceph_argparse_flag(args, i, "--mkfs", (char*)nullptr)) mkfs = true;
     else if (ceph_argparse_witharg(args, i, &val, "--size", (char*)nullptr)) size_gib = std::stoull(val);
     else if (ceph_argparse_witharg(args, i, &val, "--durability", (char*)nullptr)) durability = val;
+    else if (ceph_argparse_witharg(args, i, &val, "--cores", (char*)nullptr)) mkfs_cores = std::stoul(val);
+    else if (ceph_argparse_witharg(args, i, &val, "--cpus", (char*)nullptr)) cpus_arg = val;
     else ++i;  // ceph options, handled by global_init
   }
   if (data.empty()) {
@@ -75,19 +87,45 @@ int main(int argc, const char** argv) {
     nvosd::rt::Reactor reactor;
     int r = -1;
     nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
-      r = co_await nvosd::store::Store::mkfs(cfg.store_path, size_gib << 30, cfg.store_opts);
+      r = co_await nvosd::store::Store::mkfs(cfg.store_path, size_gib << 30, cfg.store_opts,
+                                             mkfs_cores);
     });
     reactor.run();
     if (r < 0) {
       std::cerr << "mkfs " << cfg.store_path << ": " << strerror(-r) << "\n";
       return 1;
     }
-    std::cout << "formatted " << cfg.store_path << " (" << size_gib << " GiB)\n";
+    std::cout << "formatted " << cfg.store_path << " (" << size_gib << " GiB, " << mkfs_cores
+              << (mkfs_cores == 1 ? " core" : " cores") << ")\n";
     return 0;
   }
+  unsigned ncores = 1;
+  {
+    std::string err;
+    if (nvosd::store::Store::shards(cfg.store_path, &ncores, &err) < 0) {
+      std::cerr << "nvosd-osd: " << err << "\n";
+      return 1;
+    }
+  }
+  std::vector<int> cpus;
+  if (!cpus_arg.empty()) {
+    // "2,3,6-9"
+    std::stringstream ss(cpus_arg);
+    for (std::string part; std::getline(ss, part, ',');) {
+      auto dash = part.find('-');
+      int a = std::stoi(part.substr(0, dash));
+      int b = dash == std::string::npos ? a : std::stoi(part.substr(dash + 1));
+      for (int c = a; c <= b; ++c) cpus.push_back(c);
+    }
+    if (cpus.size() < ncores) {
+      std::cerr << "nvosd-osd: --cpus lists " << cpus.size() << " CPUs for " << ncores
+                << " cores (the store was formatted for " << ncores << ")\n";
+      return 2;
+    }
+  }
 
-  // SIGINT/SIGTERM: blocked in every thread, taken by a waiter thread that
-  // asks the reactor for a clean stop (mark down, checkpoint).
+  // SIGINT/SIGTERM: blocked in every thread (the cores' threads inherit
+  // the mask), taken by the main thread with sigwait.
   sigset_t sigs;
   sigemptyset(&sigs);
   sigaddset(&sigs, SIGINT);
@@ -110,51 +148,145 @@ int main(int argc, const char** argv) {
                          CINIT_FLAG_NO_DEFAULT_CONFIG_FILE | CINIT_FLAG_NO_DAEMON_ACTIONS);
   common_init_finish(cct.get());
 
-  nvosd::rt::Reactor reactor(nvosd::rt::ReactorOptions{.poll = poll});
-  reactor.keep_alive(true);
-  nvosd::net::TcpListener listener(reactor, addr, port);
+  // One reactor thread per core. Work is handed to a core with on_core
+  // (which waits for it); after startup the cores run on their own.
+  struct Core {
+    std::thread thread;
+    std::unique_ptr<nvosd::rt::Reactor> reactor;  // made on its thread
+  };
+  std::vector<Core> cores(ncores);
+  {
+    std::mutex m;
+    std::condition_variable cv;
+    unsigned ready = 0;
+    for (unsigned i = 0; i < ncores; ++i) {
+      cores[i].thread = std::thread([&, i] {
+        if (!cpus.empty()) {
+          cpu_set_t set;
+          CPU_ZERO(&set);
+          CPU_SET(cpus[i], &set);
+          pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+        }
+        std::string tname = "nvosd-core" + std::to_string(i);
+        pthread_setname_np(pthread_self(), tname.c_str());
+        auto r = std::make_unique<nvosd::rt::Reactor>(nvosd::rt::ReactorOptions{.poll = poll});
+        r->keep_alive(true);
+        auto* raw = r.get();
+        {
+          std::lock_guard l(m);
+          cores[i].reactor = std::move(r);
+          ++ready;
+        }
+        cv.notify_all();
+        raw->run();
+      });
+    }
+    std::unique_lock l(m);
+    cv.wait(l, [&] { return ready == ncores; });
+  }
+  // Run fn (a coroutine) on core i; returns when it finished.
+  auto on_core = [&](unsigned i, std::function<nvosd::rt::Task<void>()> fn) {
+    std::promise<void> done;
+    cores[i].reactor->post([&] {
+      nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
+        co_await fn();
+        done.set_value();
+      });
+    });
+    done.get_future().wait();
+  };
+  // ... on every core at once.
+  auto on_all = [&](std::function<nvosd::rt::Task<void>(unsigned)> fn) {
+    std::vector<std::promise<void>> done(ncores);
+    for (unsigned i = 0; i < ncores; ++i)
+      cores[i].reactor->post([&, i] {
+        nvosd::rt::spawn_fn([&, i]() -> nvosd::rt::Task<void> {
+          co_await fn(i);
+          done[i].set_value();
+        });
+      });
+    for (auto& d : done) d.get_future().wait();
+  };
+
+  std::unique_ptr<nvosd::net::TcpListener> listener;
+  on_core(0, [&]() -> nvosd::rt::Task<void> {
+    listener = std::make_unique<nvosd::net::TcpListener>(*cores[0].reactor, addr, port);
+    co_return;
+  });
   entity_addr_t a;
-  a.parse(("v2:" + addr + ":" + std::to_string(listener.port())).c_str());
+  a.parse(("v2:" + addr + ":" + std::to_string(listener->port())).c_str());
   a.set_nonce(std::random_device{}() & 0x7fffffff);
   cfg.public_addrs = entity_addrvec_t(a);
   char host[256] = "localhost";
   gethostname(host, sizeof host);
   cfg.hostname = host;
 
-  nvosd::osd::Osd osd(cct.get(), cfg, reactor);
-  std::string err;
-  int mrc = 0;
-  nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
-    mrc = co_await osd.mount(&err);
-    reactor.stop();
+  nvosd::osd::OsdShared shared(cct.get(), cfg, ncores);
+  std::vector<std::unique_ptr<nvosd::osd::Osd>> osds(ncores);
+  std::vector<int> mrc(ncores, 0);
+  std::vector<std::string> merr(ncores);
+  on_all([&](unsigned i) -> nvosd::rt::Task<void> {
+    osds[i] = std::make_unique<nvosd::osd::Osd>(shared, i, *cores[i].reactor);
+    shared.shards[i] = osds[i].get();
+    mrc[i] = co_await osds[i]->mount(&merr[i]);
   });
-  reactor.run();
-  if (mrc < 0) {
-    std::cerr << "nvosd-osd: cannot mount the store: " << err << "\n";
-    return 1;
+  auto shutdown_cores = [&] {
+    for (auto& c : cores) {
+      auto* r = c.reactor.get();
+      r->post([r] { r->stop(); });
+      c.thread.join();
+    }
+  };
+  for (unsigned i = 0; i < ncores; ++i) {
+    if (mrc[i] < 0) {
+      std::cerr << "nvosd-osd: cannot mount the store"
+                << (ncores > 1 ? " (core " + std::to_string(i) + ")" : std::string()) << ": "
+                << merr[i] << "\n";
+      shutdown_cores();
+      _exit(1);  // the other cores' stores: the OS releases them
+    }
   }
-  if (int r = osd.start(&err); r < 0) {
+  // Every core starts from core 0's stored maps.
+  on_all([&](unsigned i) -> nvosd::rt::Task<void> {
+    if (i) osds[i]->set_maps(osds[0]->maps());
+    co_return;
+  });
+  std::string err;
+  if (int r = shared.start_mon(*cores[0].reactor, &err); r < 0) {
     std::cerr << "nvosd-osd: " << err << "\n";
-    return 1;
+    shutdown_cores();
+    _exit(1);
   }
-  std::cout << name << " listening on " << cfg.public_addrs << ", store "
-            << cfg.store_path << " (" << durability << ")" << std::endl;
-  int rc = 0;
-  nvosd::rt::spawn(osd.run(listener));
-  std::thread([&] {
-    int sig;
-    sigwait(&sigs, &sig);
-    reactor.post([&] {
-      nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
-        std::cout << "stopping" << std::endl;
-        co_await osd.stop();
-        reactor.stop();
-      });
-    });
-  }).detach();
-  reactor.run();
-  auto& st = osd.stats();
+  on_all([&](unsigned i) -> nvosd::rt::Task<void> {
+    osds[i]->start();
+    co_return;
+  });
+  std::cout << name << " listening on " << cfg.public_addrs << ", store " << cfg.store_path
+            << " (" << durability << "), " << ncores << (ncores == 1 ? " core" : " cores")
+            << std::endl;
+  on_all([&](unsigned i) -> nvosd::rt::Task<void> {
+    osds[i]->run(i == 0 ? listener.get() : nullptr);
+    co_return;
+  });
+
+  // SIGINT/SIGTERM (blocked in every thread): a clean stop (mark down,
+  // checkpoint every store).
+  int sig;
+  sigwait(&sigs, &sig);
+  std::cout << "stopping" << std::endl;
+  on_core(0, [&]() -> nvosd::rt::Task<void> { co_await osds[0]->mark_down(); });
+  on_all([&](unsigned i) -> nvosd::rt::Task<void> { co_await osds[i]->stop(); });
+  shared.mon->shutdown();
+  shutdown_cores();
+  nvosd::osd::OsdStats st;
+  for (auto& o : osds) st += o->stats();
   std::cout << "ops " << st.ops << " (writes " << st.writes << ", reads " << st.reads
-            << ", errors " << st.errors << ", misdirected " << st.misdirected << ")" << std::endl;
-  return rc < 0 ? 1 : 0;
+            << ", errors " << st.errors << ", misdirected " << st.misdirected << ")";
+  if (ncores > 1) std::cout << "; " << st.forwarded << " messages passed between cores";
+  std::cout << std::endl;
+  // The reactors are stopped: what remains is freed without running.
+  osds.clear();
+  listener.reset();
+  cores.clear();
+  return 0;
 }

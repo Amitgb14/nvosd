@@ -126,7 +126,7 @@ void decode_extent(Extent& e, ceph::bufferlist::const_iterator& p) {
 
 }  // namespace
 
-CommitProf g_commit_prof;
+thread_local CommitProf g_commit_prof;
 
 struct Store::Impl {
   std::string path;

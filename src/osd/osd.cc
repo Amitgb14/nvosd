@@ -2,6 +2,7 @@
 
 #include <charconv>
 #include <iostream>
+#include <sstream>
 
 #include "common/dout.h"
 #include "common/errno.h"
@@ -61,115 +62,173 @@ constexpr size_t kMapsKept = 200;
 bool is_pgmeta(const hobject_t& o) { return o.pool >= 0 && o.oid.name.empty(); }
 }  // namespace
 
-Osd::Osd(CephContext* cct, OsdConfig cfg, rt::Reactor& reactor)
-    : cct_(cct), cfg_(std::move(cfg)), reactor_(reactor) {
-  perf_osd_ = build_osd_logger(cct);
-  perf_rs_ = build_recoverystate_perf(cct);
+OsdStats& OsdStats::operator+=(const OsdStats& o) {
+  ops += o.ops; writes += o.writes; reads += o.reads; errors += o.errors;
+  misdirected += o.misdirected; waited_for_map += o.waited_for_map;
+  waited_for_pg += o.waited_for_pg; dup_ops += o.dup_ops; snaps_trimmed += o.snaps_trimmed;
+  recovery_waits += o.recovery_waits; forwarded += o.forwarded;
+  return *this;
+}
+
+OsdShared::OsdShared(CephContext* cct, OsdConfig c, unsigned n)
+    : cct(cct), cfg(std::move(c)), nshards(n), shards(n, nullptr), reports(n) {
+  perf_osd = build_osd_logger(cct);
+  perf_rs = build_recoverystate_perf(cct);
   // Ceph's class plugins: osd_class_dir, else the Ceph build tree we
   // were built against.
   std::string dir = cct->_conf->osd_class_dir;
   if (::access((dir + "/libcls_rbd.so").c_str(), R_OK) != 0) dir = NVOSD_CLASS_DIR;
   ClsEnv env;
-  env.list_watchers = [this](const OpCtx& c, obj_list_watch_response_t* out) {
-    watches_->list(c.oid, out);
+  env.list_watchers = [](const OpCtx& c, obj_list_watch_response_t* out) {
+    Osd::current().watches().list(c.oid, out);  // the object's PG is on the calling core
   };
-  classes_ = std::make_unique<ClassHost>(cct, dir, std::move(env));
+  classes = std::make_unique<ClassHost>(cct, dir, std::move(env));
+}
+
+OsdShared::~OsdShared() {
+  if (mon) mon->shutdown();
+  delete perf_osd;
+  delete perf_rs;
+}
+
+int OsdShared::start_mon(rt::Reactor& core0, std::string* err) {
+  mon = std::make_unique<MonSession>(cct, cfg.whoami, cfg.public_addrs, core0,
+                                     [this](ceph::ref_t<Message> m) {
+                                       shards[0]->handle_mon_message(std::move(m));
+                                     });
+  if (int r = mon->start(30, err); r < 0) return r;
+
+  // Same as classic OSDs with osd_crush_update_on_start.
+  std::string json = R"({"prefix": "osd crush create-or-move", "id": )" +
+                     std::to_string(cfg.whoami) + R"(, "weight": )" +
+                     std::to_string(cfg.crush_weight) + R"(, "args": ["host=)" +
+                     cfg.hostname + R"(", "root=default"]})";
+  ceph::bufferlist out;
+  std::string outs;
+  if (int r = mon->command(json, &out, &outs); r < 0) {
+    *err = "osd crush create-or-move: " + cpp_strerror(r) + " " + outs;
+    return r;
+  }
+  return 0;
+}
+
+Osd::Osd(OsdShared& sh, unsigned shard, rt::Reactor& reactor)
+    : sh_(sh), shard_(shard), cct_(sh.cct), cfg_(sh.cfg), reactor_(reactor) {
   watches_ = std::make_unique<WatchRegistry>(
       [this](double delay, std::function<void()> fn) { after(delay, std::move(fn)); });
 }
 
 Osd::~Osd() {
+  sh_.total_pgs -= pgs_.size();
   pgs_.clear();
   peers_.reset();
-  if (mon_) mon_->shutdown();
-  delete perf_osd_;
-  delete perf_rs_;
 }
 
-int Osd::start(std::string* err) {
-  mon_ = std::make_unique<MonSession>(
-      cct_, cfg_.whoami, cfg_.public_addrs, reactor_,
-      [this](ceph::ref_t<Message> m) { handle_mon_message(std::move(m)); });
-  if (int r = mon_->start(30, err); r < 0) return r;
-
-  // Same as classic OSDs with osd_crush_update_on_start.
-  std::string json = R"({"prefix": "osd crush create-or-move", "id": )" +
-                     std::to_string(cfg_.whoami) + R"(, "weight": )" +
-                     std::to_string(cfg_.crush_weight) + R"(, "args": ["host=)" +
-                     cfg_.hostname + R"(", "root=default"]})";
-  ceph::bufferlist out;
-  std::string outs;
-  if (int r = mon_->command(json, &out, &outs); r < 0) {
-    *err = "osd crush create-or-move: " + cpp_strerror(r) + " " + outs;
-    return r;
+rt::Task<int> Osd::mount(std::string* err) {
+  store_ = co_await store::Store::open(cfg_.store_path, cfg_.store_opts, err, shard_);
+  if (!store_) co_return -EIO;
+  if (shard_ == 0) {
+    if (auto* on = store_->lookup(maps_oid())) {
+      try {
+        for (auto& [k, v] : on->omap) {
+          auto m = std::make_shared<OSDMap>();
+          ceph::bufferlist bl = v;
+          m->decode(bl);
+          maps_[m->get_epoch()] = m;
+        }
+      } catch (const ceph::buffer::error& e) {
+        *err = std::string("corrupt stored osdmap: ") + e.what();
+        co_return -EIO;
+      }
+      if (!maps_.empty()) map_ = maps_.rbegin()->second;
+    }
   }
+  auto st = store_->stats();
+  std::ostringstream line;  // one write: the cores mount at once
+  line << "store" << (sh_.nshards > 1 ? " shard " + std::to_string(shard_) : std::string())
+       << " mounted: " << st.objects << " objects, replayed " << st.replayed_records
+       << " log records";
+  if (!maps_.empty()) line << ", maps " << maps_.begin()->first << ".." << maps_.rbegin()->first;
+  line << "\n";
+  std::cout << line.str() << std::flush;
+  co_return 0;
+}
+
+void Osd::set_maps(const std::map<epoch_t, OSDMapRef>& maps) {
+  maps_ = maps;
+  map_ = maps_.empty() ? nullptr : maps_.rbegin()->second;
+}
+
+namespace {
+thread_local Osd* t_core = nullptr;
+}
+Osd& Osd::current() { return *t_core; }
+
+void Osd::start() {
+  t_core = this;
+  mon_ = sh_.mon.get();
   server_ = std::make_unique<net::Msgr2Server>(
       cct_, mon_->service_keys(), entity_name_t::OSD(cfg_.whoami), cfg_.public_addrs,
       [this](std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
         handle_message(std::move(c), std::move(m));
       });
   server_->set_authorizer_fn([this](int peer_type) { return mon_->build_authorizer(peer_type); });
-  peers_ = std::make_unique<Peers>(cct_, cfg_.whoami, *server_, reactor_, *mon_);
+  peers_ = std::make_unique<Peers>(cct_, cfg_.whoami, *server_, reactor_, *mon_, sh_.hb);
+  peers_->set_core(shard_, sh_.nshards);
   // Repops to that OSD may be lost with the connection: send them again
   // (replicas recognise the ones they already have by version).
   peers_->on_reset = [this](int osd) {
     for (auto& [id, pg] : pgs_)
       if (pg->ps().is_primary()) pg->resend_repops(osd);
   };
-  return 0;
 }
 
-rt::Task<int> Osd::mount(std::string* err) {
-  store_ = co_await store::Store::open(cfg_.store_path, cfg_.store_opts, err);
-  if (!store_) co_return -EIO;
-  if (auto* on = store_->lookup(maps_oid())) {
-    try {
-      for (auto& [k, v] : on->omap) {
-        auto m = std::make_shared<OSDMap>();
-        ceph::bufferlist bl = v;
-        m->decode(bl);
-        maps_[m->get_epoch()] = m;
-      }
-    } catch (const ceph::buffer::error& e) {
-      *err = std::string("corrupt stored osdmap: ") + e.what();
-      co_return -EIO;
-    }
-    if (!maps_.empty()) map_ = maps_.rbegin()->second;
-  }
-  auto st = store_->stats();
-  std::cout << "store mounted: " << st.objects << " objects, replayed " << st.replayed_records
-            << " log records";
-  if (!maps_.empty())
-    std::cout << ", maps " << maps_.begin()->first << ".." << maps_.rbegin()->first;
-  std::cout << std::endl;
-  co_return 0;
-}
-
-rt::Task<void> Osd::run(net::TcpListener& listener) {
+void Osd::run(net::TcpListener* listener) {
   load_pgs();
-  mon_->subscribe_osdmap(map_ ? map_->get_epoch() + 1 : 0);  // boot follows
-  rt::spawn(beacon_loop());
+  if (shard_ == 0) {
+    mon_->subscribe_osdmap(map_ ? map_->get_epoch() + 1 : 0);  // boot follows
+    rt::spawn(beacon_loop());
+    rt::spawn(stats_loop());
+    rt::spawn(peers_->heartbeat_loop());
+  }
+  rt::spawn(report_loop());
   rt::spawn(pg_summary_loop());
-  rt::spawn(stats_loop());
   rt::spawn(watch_sweep_loop());
   rt::spawn(snap_trim_loop());
   rt::spawn(scrub_sched_loop());
-  rt::spawn(peers_->heartbeat_loop());
-  co_await server_->serve(listener);
+  if (listener)
+    rt::spawn(server_->serve(*listener, [this](int fd, const entity_addr_t& peer) {
+      place_conn(fd, peer);
+    }));
 }
 
-rt::Task<void> Osd::stop() {
-  if (stopping_) co_return;
-  stopping_ = true;
+// A socket is served by the core its peer's port names: our peers' cores
+// connect from a port that names the same core here (Peers::set_core);
+// for clients, the port is as good a spread as any.
+void Osd::place_conn(int fd, const entity_addr_t& peer) {
+  unsigned c = peer.get_port() % sh_.nshards;
+  if (c == shard_) {
+    server_->adopt(fd, peer);
+    return;
+  }
+  Osd* o = &core(c);
+  o->post([o, fd, peer] { o->server_->adopt(fd, peer); });
+}
+
+rt::Task<void> Osd::mark_down() {
   if (up_ && map_ && mon_) {
     mon_->send(new MOSDMarkMeDown(mon_->fsid(), cfg_.whoami, cfg_.public_addrs,
                                   map_->get_epoch(), false));
     co_await reactor_.sleep_for(std::chrono::milliseconds(500));
   }
+}
+
+rt::Task<void> Osd::stop() {
+  if (stopping_) co_return;
+  stopping_ = true;
   if (peers_) peers_->shutdown();
   for (auto& [id, pg] : pgs_) pg->ps().shutdown();
   if (store_) co_await store_->close();
-  if (mon_) mon_->shutdown();
 }
 
 void Osd::send_to_osd(int osd, ceph::ref_t<Message> m) {
@@ -178,10 +237,21 @@ void Osd::send_to_osd(int osd, ceph::ref_t<Message> m) {
 
 void Osd::send_to_mon(Message* m) { mon_->send(m); }
 
+void Osd::set_hb_peers(uint64_t owner, std::set<int> peers) {
+  Osd* c0 = &core0();
+  if (c0 == this) {
+    if (peers_) peers_->set_hb_peers(owner, std::move(peers));
+    return;
+  }
+  c0->post([c0, owner, peers = std::move(peers)]() mutable {
+    if (c0->peers_) c0->peers_->set_hb_peers(owner, std::move(peers));
+  });
+}
+
 // ------------------------------------------------------------------- maps
 
 void Osd::handle_mon_message(ceph::ref_t<Message> m) {
-  if (stopping_) return;
+  if (stopping_ || !mon_) return;
   switch (m->get_type()) {
     case CEPH_MSG_OSD_MAP:
       map_queue_.push_back(ceph::ref_cast<MOSDMap>(m));
@@ -195,8 +265,12 @@ void Osd::handle_mon_message(ceph::ref_t<Message> m) {
       break;
     case MSG_OSD_SCRUB2: {  // ceph pg scrub / deep-scrub / repair, from the mgr
       auto s = ceph::ref_cast<MOSDScrub2>(m);
-      for (auto& pgid : s->scrub_pgs)
-        if (PG* pg = find_pg(pgid)) pg->request_scrub(s->deep, s->repair);
+      for (auto& pgid : s->scrub_pgs) {
+        Osd* o = &core(sh_.shard_of(pgid));
+        o->post([o, pgid, deep = s->deep, repair = s->repair] {
+          if (PG* pg = o->find_pg(pgid)) pg->request_scrub(deep, repair);
+        });
+      }
       break;
     }
   }
@@ -218,8 +292,10 @@ rt::Task<int> Osd::store_map(const OSDMap& m) {
   co_return co_await store_->commit(std::move(t));
 }
 
-// Maps are applied one epoch at a time, each persisted before any PG sees
-// it (a PG's epoch on disk must never be newer than our stored maps).
+// Core 0. Maps are applied one epoch at a time, each persisted (in core
+// 0's store) before any PG sees it: a PG's epoch on disk must never be
+// newer than our stored maps. Then every core gets the new maps, in
+// order (posts from one thread keep their order).
 rt::Task<void> Osd::process_maps() {
   while (!map_queue_.empty() && !stopping_) {
     auto m = std::move(map_queue_.front());
@@ -230,15 +306,15 @@ rt::Task<void> Osd::process_maps() {
       mon_->subscribe_osdmap(0);
       continue;
     }
-    std::map<spg_t, PeeringCtx> ctxs;
-    bool advanced = false;
-    for (epoch_t e = map_ ? map_->get_epoch() + 1 : m->maps.rbegin()->first; e <= last;) {
+    std::vector<OSDMapRef> fresh;
+    OSDMapRef prev = map_;
+    for (epoch_t e = prev ? prev->get_epoch() + 1 : m->maps.rbegin()->first; e <= last;) {
       auto next = std::make_shared<OSDMap>();
-      if (auto inc = m->incremental_maps.find(e); inc != m->incremental_maps.end() && map_) {
+      if (auto inc = m->incremental_maps.find(e); inc != m->incremental_maps.end() && prev) {
         OSDMap::Incremental i;
         auto p = inc->second.cbegin();
         i.decode(p);
-        next->deepish_copy_from(*map_);
+        next->deepish_copy_from(*prev);
         next->apply_incremental(i);
       } else if (auto full = m->maps.find(e); full != m->maps.end()) {
         next->decode(full->second);
@@ -257,47 +333,66 @@ rt::Task<void> Osd::process_maps() {
         co_return;
       }
       if (stopping_) co_return;
-      map_ = next;
-      maps_[e] = next;
-      while (maps_.size() > kMapsKept) maps_.erase(maps_.begin());
-      for (auto& [id, pg] : pgs_) pg->advance_map(next, ctxs[id]);
-      advanced = true;
+      fresh.push_back(next);
+      prev = next;
       ++e;
     }
-    if (!advanced) {
+    if (fresh.empty()) {
       if (map_ && map_->get_epoch() < last) mon_->subscribe_osdmap(map_->get_epoch() + 1);
       continue;
     }
-    after_map();
-    for (auto& [id, pg] : pgs_) {
-      auto& ctx = ctxs[id];
-      pg->activate_map(ctx);
-      pg->dispatch(ctx);
+    update_up(*fresh.back());
+    UpState st{up_, up_epoch_, trim_lower_bound_};
+    for (unsigned c = 1; c < sh_.nshards; ++c) {
+      Osd* o = &core(c);
+      o->post([o, fresh, st] { o->apply_maps(fresh, st); });
     }
+    apply_maps(fresh, st);
+    after_map_core0();
     mon_->got_osdmap(map_->get_epoch());
     if (map_->get_epoch() < last) mon_->subscribe_osdmap(map_->get_epoch() + 1);
-
-    // Whatever waited for these maps.
-    epoch_t now = map_->get_epoch();
-    std::vector<std::function<void()>> ready;
-    for (auto it = waiting_for_map_.begin(); it != waiting_for_map_.end() && it->first <= now;) {
-      ready.push_back(std::move(it->second));
-      it = waiting_for_map_.erase(it);
-    }
-    for (auto& fn : ready) fn();
   }
   map_busy_ = false;
 }
 
-void Osd::after_map() {
-  epoch_t e = map_->get_epoch();
-  bool now_up = map_->is_up(cfg_.whoami) &&
-                map_->get_addrs(cfg_.whoami).legacy_equals(cfg_.public_addrs);
+// Every core: new maps, oldest first; st is our state in the newest.
+void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
+  if (stopping_) return;
+  up_ = st.up;
+  up_epoch_ = st.up_epoch;
+  trim_lower_bound_ = st.trim_lower_bound;
+  std::map<spg_t, PeeringCtx> ctxs;
+  for (auto& next : maps) {
+    map_ = next;
+    maps_[next->get_epoch()] = next;
+    while (maps_.size() > kMapsKept) maps_.erase(maps_.begin());
+    for (auto& [id, pg] : pgs_) pg->advance_map(next, ctxs[id]);
+  }
+  peers_->on_map(map_, up_ ? up_epoch_ : 0);
+  for (auto& [id, pg] : pgs_) {
+    auto& ctx = ctxs[id];
+    pg->activate_map(ctx);
+    pg->dispatch(ctx);
+  }
+  // Whatever waited for these maps.
+  epoch_t now = map_->get_epoch();
+  std::vector<std::function<void()>> ready;
+  for (auto it = waiting_for_map_.begin(); it != waiting_for_map_.end() && it->first <= now;) {
+    ready.push_back(std::move(it->second));
+    it = waiting_for_map_.erase(it);
+  }
+  for (auto& fn : ready) fn();
+}
+
+// Core 0: are we up in this map?
+void Osd::update_up(const OSDMap& m) {
+  epoch_t e = m.get_epoch();
+  bool now_up = m.is_up(cfg_.whoami) && m.get_addrs(cfg_.whoami).legacy_equals(cfg_.public_addrs);
   if (now_up && !up_) {
     up_ = true;
     up_epoch_ = e;
     std::cout << "osd." << cfg_.whoami << " is up in epoch " << e << " at "
-              << map_->get_addrs(cfg_.whoami) << std::endl;
+              << m.get_addrs(cfg_.whoami) << std::endl;
     mon_->subscribe_pg_creates(last_pg_create_epoch_);
   } else if (!now_up && up_) {
     up_ = false;
@@ -305,8 +400,12 @@ void Osd::after_map() {
     std::cout << "osd." << cfg_.whoami << " marked down in epoch " << e << ", booting again"
               << std::endl;
   }
+}
+
+// Core 0, after its PGs saw the new maps.
+void Osd::after_map_core0() {
+  epoch_t e = map_->get_epoch();
   if (!up_ && !boot_sent_) send_boot();
-  peers_->on_map(map_, up_ ? up_epoch_ : 0);
   if (pg_temp_dirty_) send_pg_temp();
   // Not recorded yet: ask again (the monitors may have dropped it).
   if (up_ && map_->get_up_thru(cfg_.whoami) < up_thru_wanted_)
@@ -314,6 +413,11 @@ void Osd::after_map() {
 }
 
 void Osd::send_alive(epoch_t want) {
+  if (shard_ != 0) {
+    Osd* c0 = &core0();
+    c0->post([c0, want] { c0->send_alive(want); });
+    return;
+  }
   if (want > up_thru_wanted_) up_thru_wanted_ = want;
   else return;
   if (up_ && map_->get_up_thru(cfg_.whoami) < up_thru_wanted_)
@@ -322,7 +426,15 @@ void Osd::send_alive(epoch_t want) {
 
 void Osd::wait_for_map(epoch_t e, std::function<void()> fn) {
   waiting_for_map_.emplace(e, std::move(fn));
-  if (map_ && !map_busy_) mon_->subscribe_osdmap(map_->get_epoch() + 1);
+  // Core 0 asks the monitors, unless it has the map (on its way to us) or
+  // is busy with maps.
+  Osd* c0 = &core0();
+  auto ask = [c0, e] {
+    if (c0->map_ && c0->map_->get_epoch() < e && !c0->map_busy_)
+      c0->mon_->subscribe_osdmap(c0->map_->get_epoch() + 1);
+  };
+  if (c0 == this) ask();
+  else c0->post(ask);
 }
 
 void Osd::send_boot() {
@@ -475,7 +587,7 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
           auto p = it->second.cbegin();
           mtime.decode(p);
         }
-        osd_reqid_t reqid(entity_name_t::OSD(cfg_.whoami), 0, ++trim_tid_);
+        osd_reqid_t reqid(entity_name_t::OSD(cfg_.whoami), 0, ++trim_tid_ * sh_.nshards + shard_);
         eversion_t v;
         version_t uv;
         r = co_await pg->submit_write(head, reqid, mtime, std::move(t), w, &v, &uv);
@@ -511,28 +623,62 @@ rt::Task<void> Osd::watch_sweep_loop() {
   }
 }
 
-// Every second: our primary PGs' stats and our OSD stats, for the mgr.
+// Every core, every second: its primary PGs' stats, last_epoch_clean and
+// store space, for core 0 to send.
+rt::Task<void> Osd::report_loop() {
+  uint64_t seq = 0;
+  while (!stopping_) {
+    co_await reactor_.sleep_for(std::chrono::seconds(1));
+    if (!up_ || stopping_) continue;
+    // Publishing changes PG info outside its fast part: the next write of
+    // each PG then persists the whole info. Once per mgr report is enough.
+    bool publish = ++seq % std::max<int64_t>(1, cct_->_conf.get_val<int64_t>("mgr_stats_period")) == 1;
+    OsdShared::CoreReport r;
+    for (auto& [id, pg] : pgs_) {
+      if (!pg->ps().is_primary()) continue;
+      if (publish || !pg->stats()) pg->publish_stats_to_osd();
+      if (auto s = pg->stats()) r.pg_stat[id.pgid] = *s;
+      r.primary_pgs.push_back(id.pgid);
+      epoch_t lec = pg->ps().get_info().history.last_epoch_clean;
+      r.min_lec = r.primary_pgs.size() == 1 ? lec : std::min(r.min_lec, lec);
+    }
+    r.store = store_->stats();
+    r.pgs = pgs_.size();
+    r.valid = true;
+    std::lock_guard l(sh_.report_lock);
+    sh_.reports[shard_] = std::move(r);
+  }
+}
+
+// Core 0, every second: the OSD's PG and OSD stats, for the mgr.
 rt::Task<void> Osd::stats_loop() {
   uint64_t seq = 0;
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(1));
     if (!up_ || stopping_) continue;
+    ++seq;
     auto m = ceph::make_message<MPGStats>(mon_->fsid(), map_->get_epoch());
-    // Publishing changes PG info outside its fast part: the next write of
-    // each PG then persists the whole info. Once per mgr report is enough.
-    bool publish = ++seq % std::max<int64_t>(1, cct_->_conf.get_val<int64_t>("mgr_stats_period")) == 1;
-    for (auto& [id, pg] : pgs_) {
-      if (!pg->ps().is_primary()) continue;
-      if (publish || !pg->stats()) pg->publish_stats_to_osd();
-      if (auto s = pg->stats()) m->pg_stat[id.pgid] = *s;
-    }
-    auto st = store_->stats();
     auto& os = m->osd_stat;
-    os.statfs.total = st.data_bytes_total;
-    os.statfs.available = st.data_bytes_total - st.data_bytes_used;
-    os.statfs.allocated = st.data_bytes_used;
-    os.statfs.data_stored = st.data_bytes_used;
-    os.num_pgs = pgs_.size();
+    {
+      // Each core's PGs live in its own region of the device: the OSD is
+      // as full as its fullest core. Report the space that way, so the
+      // cluster's full ratios (nearfull, backfillfull, full) stop writes
+      // before any core's region fills, not only the device as a whole.
+      std::lock_guard l(sh_.report_lock);
+      double free_frac = 1;
+      for (auto& r : sh_.reports) {
+        if (!r.valid) continue;
+        for (auto& [pgid, st] : r.pg_stat) m->pg_stat[pgid] = st;
+        os.statfs.total += r.store.data_bytes_total;
+        os.statfs.data_stored += r.store.data_bytes_used;
+        os.num_pgs += r.pgs;
+        if (r.store.data_bytes_total)
+          free_frac = std::min(free_frac, double(r.store.data_bytes_total - r.store.data_bytes_used) /
+                                              r.store.data_bytes_total);
+      }
+      os.statfs.available = uint64_t(free_frac * os.statfs.total);
+      os.statfs.allocated = os.statfs.total - os.statfs.available;
+    }
     os.up_from = up_epoch_;
     os.seq = (uint64_t(up_epoch_) << 32) | seq;
     os.num_osds = 1;
@@ -562,8 +708,9 @@ rt::Task<void> Osd::pg_summary_loop() {
       line += "; ops held: " + std::to_string(held) + " for PGs, " +
               std::to_string(waiting_for_map_.size()) + " for maps";
     if (line != last) {
-      std::cout << "osd." << cfg_.whoami << " e" << epoch() << " primary PGs:" << line
-                << std::endl;
+      std::cout << "osd." << cfg_.whoami
+                << (sh_.nshards > 1 ? "/" + std::to_string(shard_) : std::string()) << " e"
+                << epoch() << " primary PGs:" << line << std::endl;
       last = line;
     }
     if (g_lat_enabled && (g_write_lat.total.count || g_write_lat.replica.count) &&
@@ -631,19 +778,22 @@ rt::Task<void> Osd::pg_summary_loop() {
   }
 }
 
+// Core 0: beacons, with the oldest last_epoch_clean of our primary PGs
+// (so the monitors can trim maps).
 rt::Task<void> Osd::beacon_loop() {
   auto interval = cct_->_conf.get_val<int64_t>("osd_beacon_report_interval");
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(interval));
     if (up_ && map_ && !stopping_) {
-      // min_last_epoch_clean: the oldest last_epoch_clean among our PGs,
-      // so the monitors can trim maps.
       epoch_t min_lec = map_->get_epoch();
       std::vector<pg_t> pgs;
-      for (auto& [id, pg] : pgs_) {
-        if (!pg->ps().is_primary()) continue;
-        min_lec = std::min(min_lec, pg->ps().get_info().history.last_epoch_clean);
-        pgs.push_back(id.pgid);
+      {
+        std::lock_guard l(sh_.report_lock);
+        for (auto& r : sh_.reports) {
+          if (!r.valid) continue;
+          if (!r.primary_pgs.empty()) min_lec = std::min(min_lec, r.min_lec);
+          pgs.insert(pgs.end(), r.primary_pgs.begin(), r.primary_pgs.end());
+        }
       }
       auto* b = new MOSDBeacon(map_->get_epoch(), min_lec, ceph_clock_now(), interval);
       b->pgs = std::move(pgs);
@@ -673,6 +823,11 @@ void Osd::load_pgs() {
   }
   for (auto& o : metas) {
     spg_t pgid(pg_t(o.get_hash(), o.pool));
+    if (sh_.shard_of(pgid) != shard_) {
+      std::cerr << "pg " << pgid << " found in the store of core " << shard_ << ", not "
+                << sh_.shard_of(pgid) << ": skipped" << std::endl;
+      continue;
+    }
     const store::Onode* on = store_->lookup(o);
     epoch_t pe = 0;
     if (auto it = on->omap.find(std::string_view(epoch_key)); it != on->omap.end()) {
@@ -708,9 +863,13 @@ void Osd::load_pgs() {
     pg->activate_map(ctx);
     auto* raw = pg.get();
     pgs_[pgid] = std::move(pg);
+    ++sh_.total_pgs;
     raw->dispatch(ctx);
   }
-  if (!pgs_.empty()) std::cout << "loaded " << pgs_.size() << " PGs" << std::endl;
+  if (!pgs_.empty())
+    std::cout << "loaded " << pgs_.size() << " PGs"
+              << (sh_.nshards > 1 ? " on core " + std::to_string(shard_) : std::string())
+              << std::endl;
   // A loaded PG of a deleted pool deletes itself (PeeringState): leave
   // its pool to it; what it leaves, the next start sweeps.
   for (auto& [pgid, pg] : pgs_) deleted_pools.erase(pgid.pool());
@@ -746,7 +905,7 @@ void Osd::handle_pg_create(ceph::ref_t<MOSDPGCreate2> m) {
     auto& [history, pi] = q->second;
     if (!pi.empty() && m->epoch < pi.get_bounds().second) continue;
     last_pg_create_epoch_ = std::max(last_pg_create_epoch_, m->epoch);
-    queue_pg_event(pgid, std::make_shared<PGPeeringEvent>(
+    core(sh_.shard_of(pgid)).queue_pg_event(pgid, std::make_shared<PGPeeringEvent>(
                              m->epoch, m->epoch, NullEvt(), true,
                              new PGCreateInfo(pgid, m->epoch, history, pi, true)));
   }
@@ -848,6 +1007,7 @@ PG* Osd::create_pg(const PGCreateInfo& ci) {
   pg->activate_map(ctx);
   auto* raw = pg.get();
   pgs_[pgid] = std::move(pg);
+  ++sh_.total_pgs;
   raw->dispatch(ctx);
   ldout(cct_, 5) << "created pg " << pgid << dendl;
   return raw;
@@ -892,12 +1052,24 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t) {
 }
 
 void Osd::want_pg_temp(pg_t pgid, const std::vector<int>& acting) {
+  if (shard_ != 0) {
+    Osd* c0 = &core0();
+    c0->post([c0, pgid, acting] { c0->want_pg_temp(pgid, acting); });
+    return;
+  }
   pg_temp_wanted_[pgid] = acting;
   pg_temp_dirty_ = true;
   reactor_.post([this] { send_pg_temp(); });
 }
 
-void Osd::clear_want_pg_temp(pg_t pgid) { pg_temp_wanted_.erase(pgid); }
+void Osd::clear_want_pg_temp(pg_t pgid) {
+  if (shard_ != 0) {
+    Osd* c0 = &core0();
+    c0->post([c0, pgid] { c0->clear_want_pg_temp(pgid); });
+    return;
+  }
+  pg_temp_wanted_.erase(pgid);
+}
 
 void Osd::send_pg_temp() {
   if (!pg_temp_dirty_ || !up_ || pg_temp_wanted_.empty()) return;
@@ -910,8 +1082,8 @@ void Osd::send_pg_temp() {
 
 void Osd::remove_pg(spg_t pgid) {
   reactor_.post([this, pgid] {
-    peers_->set_hb_peers((uint64_t(pgid.pool()) << 32) | pgid.ps(), {});
-    pgs_.erase(pgid);
+    set_hb_peers((uint64_t(pgid.pool()) << 32) | pgid.ps(), {});
+    if (pgs_.erase(pgid)) --sh_.total_pgs;
     waiting_for_pg_.erase(pgid);
     ldout(cct_, 5) << "removed pg " << pgid << dendl;
   });
@@ -951,7 +1123,72 @@ bool Osd::from_peer_osd(const net::Msgr2Conn& c, const Message& m) const {
          c.peer_entity().get_id() == std::to_string(m.get_source().num());
 }
 
+int Osd::target_core(Message& m) const {
+  if (sh_.nshards == 1) return 0;
+  switch (m.get_type()) {
+    case CEPH_MSG_OSD_OP:
+      return sh_.shard_of(static_cast<MOSDOp&>(m).get_spg());
+    case MSG_OSD_PING:
+      return 0;
+    case MSG_OSD_PG_NOTIFY2:
+    case MSG_OSD_PG_QUERY2:
+    case MSG_OSD_PG_INFO2:
+    case MSG_OSD_PG_LOG:
+    case MSG_OSD_PG_LEASE:
+    case MSG_OSD_PG_LEASE_ACK:
+    case MSG_OSD_PG_TRIM:
+    case MSG_OSD_BACKFILL_RESERVE:
+    case MSG_OSD_RECOVERY_RESERVE:
+      return sh_.shard_of(static_cast<MOSDPeeringOp&>(m).get_spg());
+    case MSG_OSD_REPOP:
+      return sh_.shard_of(static_cast<MOSDRepOp&>(m).pgid);
+    case MSG_OSD_REPOPREPLY:
+      return sh_.shard_of(static_cast<MOSDRepOpReply&>(m).get_pg());
+    case MSG_OSD_PG_PUSH:
+    case MSG_OSD_PG_PULL:
+    case MSG_OSD_PG_PUSH_REPLY:
+    case MSG_OSD_PG_RECOVERY_DELETE:
+    case MSG_OSD_PG_RECOVERY_DELETE_REPLY:
+    case MSG_OSD_PG_SCAN:
+    case MSG_OSD_PG_BACKFILL:
+    case MSG_OSD_PG_BACKFILL_REMOVE:
+    case MSG_OSD_REP_SCRUB:
+    case MSG_OSD_REP_SCRUBMAP:
+      return sh_.shard_of(static_cast<MOSDFastDispatchOp&>(m).get_spg());
+    case MSG_OSD_PG_REMOVE:
+      return -1;
+    default:
+      return shard_;
+  }
+}
+
+// On the connection's core: run m on its PG's core. Messages for one PG
+// from one connection keep their order (they all take the same path).
 void Osd::handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
+  int t = target_core(*m);
+  if (t == int(shard_)) {
+    handle_local(std::move(c), std::move(m));
+    return;
+  }
+  if (t < 0) {  // MOSDPGRemove: each PG on its core
+    if (!from_peer_osd(*c, *m)) return;
+    auto r = ceph::ref_cast<MOSDPGRemove>(m);
+    for (auto& pgid : r->pg_list) {
+      Osd* o = &core(sh_.shard_of(pgid));
+      o->post([o, pgid, e = r->get_epoch()] {
+        o->run_pg_event(pgid, std::make_shared<PGPeeringEvent>(e, e, PeeringState::DeleteStart()));
+      });
+    }
+    return;
+  }
+  ++stats_.forwarded;
+  Osd* o = &core(t);
+  o->post([o, c = std::move(c), m = std::move(m)]() mutable {
+    o->handle_local(std::move(c), std::move(m));
+  });
+}
+
+void Osd::handle_local(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
   switch (m->get_type()) {
     case CEPH_MSG_OSD_OP:
       dispatch_op(std::move(c), ceph::ref_cast<MOSDOp>(m));
@@ -1503,7 +1740,9 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           }
           if (!n.timeout) n.timeout = cct_->_conf->osd_default_notify_timeout;
           n.cookie = o.op.notify.cookie;
-          n.notify_id = (uint64_t(epoch()) << 32) | (watches_->next_notify_id() & 0xffffffff);
+          // Unique in the OSD: each core numbers its own.
+          n.notify_id = (uint64_t(epoch()) << 32) |
+                        ((watches_->next_notify_id() * sh_.nshards + shard_) & 0xffffffff);
           ceph::encode(n.notify_id, o.outdata);
           ctx.notifies.push_back(std::move(n));
           break;
@@ -1668,8 +1907,8 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           ceph::bufferlist cin;
           in.copy(o.op.cls.indata_len, cin);
           bool is_write = false;
-          r = classes_->call(ctx, cls, method, cin, &o.outdata, &is_write);
-          if (r == -EOPNOTSUPP && cls == "lock" && !classes_->loaded(cls)) {
+          r = sh_.classes->call(ctx, cls, method, cin, &o.outdata, &is_write);
+          if (r == -EOPNOTSUPP && cls == "lock" && !sh_.classes->loaded(cls)) {
             // libcls_lock.so not found: the built-in lock class.
             ClsObject co;
             co.exists = exists;

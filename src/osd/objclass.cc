@@ -68,7 +68,11 @@ ClassHost::Class* ClassHost::load(const std::string& name) {
 
 int ClassHost::call(OpCtx& ctx, const std::string& cls, const std::string& method,
                     ceph::bufferlist& in, ceph::bufferlist* out, bool* is_write) {
-  Class* c = load(cls);
+  Class* c;
+  {
+    std::lock_guard l(lock_);
+    c = load(cls);
+  }
   if (!c) return -EOPNOTSUPP;
   auto it = c->methods.find(method);
   if (it == c->methods.end() || !it->second.cxx) return -EOPNOTSUPP;

@@ -53,8 +53,8 @@ const ceph::bufferlist* omap_get(const store::Onode& on, std::string_view k) {
 }  // namespace
 
 bool g_lat_enabled = getenv("NVOSD_LAT") != nullptr;
-WriteLat g_write_lat;
-std::vector<SlowWrite> g_slowest;
+thread_local WriteLat g_write_lat;
+thread_local std::vector<SlowWrite> g_slowest;
 
 void LatHist::add(double us) {
   int b = us <= 1 ? 0 : std::min<int>(kBuckets - 1, int(std::log2(us) * 4));
@@ -309,9 +309,9 @@ void PG::send_cluster_message(int osd, MessageRef m, epoch_t, bool) {
 
 void PG::send_pg_created(pg_t pgid) { osd_.send_to_mon(new MOSDPGCreated(pgid)); }
 
-ceph::signedspan PG::get_mnow() const { return osd_.peers().mnow(); }
+ceph::signedspan PG::get_mnow() const { return osd_.hb().mnow(); }
 
-HeartbeatStampsRef PG::get_hb_stamps(int peer) { return osd_.peers().stamps(peer); }
+HeartbeatStampsRef PG::get_hb_stamps(int peer) { return osd_.hb().get(peer); }
 
 // One pending timer each: a newer schedule replaces the older (crimson
 // cancels its timer the same way).
@@ -403,7 +403,7 @@ void PG::schedule_event_on_commit(ObjectStore::Transaction& t, PGPeeringEventRef
 }
 
 void PG::update_heartbeat_peers(std::set<int> peers) {
-  osd_.peers().set_hb_peers((uint64_t(pgid_.pool()) << 32) | pgid_.ps(), std::move(peers));
+  osd_.set_hb_peers((uint64_t(pgid_.pool()) << 32) | pgid_.ps(), std::move(peers));
 }
 
 void PG::queue_want_pg_temp(const std::vector<int>& wanted) {

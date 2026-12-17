@@ -1,8 +1,23 @@
 // The OSD: keeps the OSDMap (and recent maps, on disk), boots into the
 // cluster, sends beacons, runs its PGs (Ceph's PeeringState), and executes
 // client ops against the store.
+//
+// One OSD process runs one Osd per core ("shard"), each on its own
+// reactor thread with its own PGs, store (a region of the device),
+// connections to peers, op locks and watches: nothing on the I/O path is
+// shared between cores. A PG belongs to one core (shard_of). A message
+// that arrives on a connection served by another core is posted to the
+// PG's core; replies are posted back to the connection's core.
+//
+// Core 0 also does what the OSD does once: the monitor session, receiving
+// and storing maps (then handing each new map to every core), boot,
+// up_thru, pg_temp, beacons, heartbeats, PG stats for the mgr, and
+// accepting connections (each socket is served by one core, chosen by
+// the peer's port; our OSD peers pick their port so that a connection
+// from core i lands on core i).
 #pragma once
 
+#include <atomic>
 #include <deque>
 #include <functional>
 #include <map>
@@ -23,6 +38,7 @@
 #include "rt/reactor.h"
 #include "rt/sync.h"
 #include "store/store.h"
+#include "osd/objclass.h"
 
 class MOSDPGCreate2;
 
@@ -46,23 +62,79 @@ struct OsdConfig {
 struct OsdStats {
   uint64_t ops = 0, writes = 0, reads = 0, errors = 0, misdirected = 0, waited_for_map = 0;
   uint64_t waited_for_pg = 0, dup_ops = 0, snaps_trimmed = 0, recovery_waits = 0;
+  uint64_t forwarded = 0;  // messages posted to another core
+  OsdStats& operator+=(const OsdStats& o);
+};
+
+class Osd;
+
+// What the cores of one OSD share. Set up before the cores run; after
+// that, only the thread-safe parts are used from more than one core.
+struct OsdShared {
+  OsdShared(CephContext* cct, OsdConfig cfg, unsigned nshards);
+  ~OsdShared();
+
+  // Blocking, before the cores serve: monitor session (posting to core
+  // 0's reactor), CRUSH location. Returns 0 or -errno; *err explains.
+  int start_mon(rt::Reactor& core0, std::string* err);
+
+  // The core that owns a PG (the same on every OSD with as many cores).
+  unsigned shard_of(spg_t pgid) const { return shard_of(pgid.pgid); }
+  unsigned shard_of(pg_t pgid) const {
+    return nshards == 1 ? 0 : (pgid.ps() ^ uint32_t(pgid.pool() * 0x9e3779b1u)) % nshards;
+  }
+
+  CephContext* const cct;
+  const OsdConfig cfg;
+  const unsigned nshards;
+  std::vector<Osd*> shards;              // core i's Osd
+  std::unique_ptr<MonSession> mon;       // thread-safe
+  std::unique_ptr<ClassHost> classes;    // thread-safe
+  HbStamps hb;                           // thread-safe
+  PerfCounters* perf_osd = nullptr;      // thread-safe (atomic counters)
+  PerfCounters* perf_rs = nullptr;
+  std::atomic<int> total_pgs{0};
+
+  // Every second each core reports here what core 0 sends for the OSD:
+  // its primary PGs' stats (for the mgr), last_epoch_clean (beacons) and
+  // its store's space.
+  struct CoreReport {
+    std::map<pg_t, pg_stat_t> pg_stat;
+    std::vector<pg_t> primary_pgs;
+    epoch_t min_lec = 0;  // 0: no primary PGs
+    store::StoreStats store;
+    unsigned pgs = 0;
+    bool valid = false;
+  };
+  std::mutex report_lock;
+  std::vector<CoreReport> reports;
 };
 
 class Osd {
  public:
-  Osd(CephContext* cct, OsdConfig cfg, rt::Reactor& reactor);
+  Osd(OsdShared& sh, unsigned shard, rt::Reactor& reactor);
   ~Osd();
 
-  // On the reactor, first: mount the store (fails if another process has
-  // it) and load our stored maps, before we say anything to the cluster.
+  // On the core's reactor, first: mount the core's store (fails if
+  // another process has it); core 0 also loads our stored maps. Before we
+  // say anything to the cluster.
   rt::Task<int> mount(std::string* err);
-  // Blocking, before the reactor serves: monitor session, CRUSH location.
-  // Returns 0 or -errno; *err explains.
-  int start(std::string* err);
-  // On the reactor: load PGs, boot, serve until stop().
-  rt::Task<void> run(net::TcpListener& listener);
-  // On the reactor: tell the monitor we go down, close the store.
+  // On the core's reactor, after every core mounted: core 0's stored maps.
+  void set_maps(const std::map<epoch_t, OSDMapRef>& maps);
+  const std::map<epoch_t, OSDMapRef>& maps() const { return maps_; }
+  // On the core's reactor, after OsdShared::start_mon: our server and
+  // peer connections.
+  void start();
+  // On the core's reactor: load PGs, (core 0: boot, and accept on
+  // listener), run until stop().
+  void run(net::TcpListener* listener);
+  // Core 0, on its reactor: tell the monitor we go down.
+  rt::Task<void> mark_down();
+  // On the core's reactor: stop the PGs, close the store.
   rt::Task<void> stop();
+  // Run fn on this core's reactor (any thread).
+  void post(std::function<void()> fn) { reactor_.post(std::move(fn)); }
+  unsigned shard() const { return shard_; }
 
   bool is_up() const { return up_; }
   epoch_t epoch() const { return map_ ? map_->get_epoch() : 0; }
@@ -74,6 +146,12 @@ class Osd {
   rt::Reactor& reactor() { return reactor_; }
   int whoami() const { return cfg_.whoami; }
   Peers& peers() { return *peers_; }
+  HbStamps& hb() { return sh_.hb; }
+  WatchRegistry& watches() { return *watches_; }
+  // The core running on this thread.
+  static Osd& current();
+  // Heartbeat peers for owner (a PG): kept by core 0.
+  void set_hb_peers(uint64_t owner, std::set<int> peers);
   store::Store& store() { return *store_; }
   void send_to_osd(int osd, ceph::ref_t<Message> m);
   void send_to_mon(Message* m);  // takes the reference
@@ -99,21 +177,33 @@ class Osd {
   // Ask the monitors to raise our up_thru to want (MOSDAlive).
   void send_alive(epoch_t want);
   epoch_t trim_lower_bound() const { return trim_lower_bound_; }
-  unsigned num_pgs() const { return pgs_.size(); }
-  PerfCounters& perf_osd() { return *perf_osd_; }
-  PerfCounters& perf_rs() { return *perf_rs_; }
+  unsigned num_pgs() const { return std::max(1, sh_.total_pgs.load(std::memory_order_relaxed)); }
+  PerfCounters& perf_osd() { return *sh_.perf_osd; }
+  PerfCounters& perf_rs() { return *sh_.perf_rs; }
 
  private:
-  // Maps.
+  friend struct OsdShared;
+  Osd& core(unsigned i) { return *sh_.shards[i]; }
+  Osd& core0() { return core(0); }
+  // Maps. Core 0 receives, stores and hands out every map; each core
+  // applies them to its PGs (apply_maps) in order.
   void handle_mon_message(ceph::ref_t<Message> m);
   rt::Task<void> process_maps();
   rt::Task<int> store_map(const OSDMap& m);
-  void after_map();
+  struct UpState {
+    bool up = false;
+    epoch_t up_epoch = 0;
+    epoch_t trim_lower_bound = 1;
+  };
+  void apply_maps(std::vector<OSDMapRef> maps, UpState st);
+  void update_up(const OSDMap& m);
+  void after_map_core0();
   OSDMapRef get_map(epoch_t e) const;
   void send_boot();
   rt::Task<void> beacon_loop();
   rt::Task<void> pg_summary_loop();
-  rt::Task<void> stats_loop();
+  rt::Task<void> stats_loop();      // core 0: the OSD's
+  rt::Task<void> report_loop();     // every core: its CoreReport
   rt::Task<void> purge_pool(int64_t pool);
 
   // PGs.
@@ -128,8 +218,14 @@ class Osd {
   // Run fn once our map reaches epoch e.
   void wait_for_map(epoch_t e, std::function<void()> fn);
 
-  // Client ops.
+  // Messages. handle_message runs on the connection's core and passes
+  // the message to the core of its PG (or core 0), where
+  // handle_local runs it.
   void handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m);
+  void handle_local(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m);
+  // Which core runs m: -1 for every core's part of it (MOSDPGRemove).
+  int target_core(Message& m) const;
+  void place_conn(int fd, const entity_addr_t& peer);
   bool from_peer_osd(const net::Msgr2Conn& c, const Message& m) const;
   void dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op);
   rt::Task<void> execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op);
@@ -145,10 +241,12 @@ class Osd {
   };
   rt::Task<int> do_ops(PG& pg, MOSDOp& op, std::shared_ptr<net::Msgr2Conn> conn, WriteOut* out);
 
+  OsdShared& sh_;
+  const unsigned shard_;
   CephContext* cct_;
-  OsdConfig cfg_;
+  const OsdConfig& cfg_;
   rt::Reactor& reactor_;
-  std::unique_ptr<MonSession> mon_;
+  MonSession* mon_ = nullptr;  // sh_.mon
   std::unique_ptr<net::Msgr2Server> server_;
   std::unique_ptr<store::Store> store_;
   std::unique_ptr<Peers> peers_;
@@ -164,7 +262,6 @@ class Osd {
   epoch_t last_pg_create_epoch_ = 0;
   epoch_t up_thru_wanted_ = 0;
   OsdStats stats_;
-  std::unique_ptr<ClassHost> classes_;
   std::unique_ptr<WatchRegistry> watches_;
   rt::Task<void> watch_sweep_loop();
   rt::Task<void> snap_trim_loop();
@@ -176,8 +273,6 @@ class Osd {
   std::multimap<epoch_t, std::function<void()>> waiting_for_map_;
   std::map<pg_t, std::vector<int>> pg_temp_wanted_;
   bool pg_temp_dirty_ = false;
-  PerfCounters* perf_osd_ = nullptr;
-  PerfCounters* perf_rs_ = nullptr;
 
   // Client ops waiting for their PG to become active.
   std::map<spg_t, std::vector<std::pair<std::shared_ptr<net::Msgr2Conn>, ceph::ref_t<MOSDOp>>>>

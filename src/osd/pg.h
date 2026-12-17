@@ -72,9 +72,9 @@ struct WriteLat {
 struct SlowWrite {
   double total = 0, sent = 0, logged = 0, queued = 0, local = 0, replicas = 0;
 };
-extern std::vector<SlowWrite> g_slowest;
+extern thread_local std::vector<SlowWrite> g_slowest;
 extern bool g_lat_enabled;
-extern WriteLat g_write_lat;
+extern thread_local WriteLat g_write_lat;  // per core
 
 // Our object attr holding the mtime (an encoded utime_t).
 inline constexpr const char* kMtimeAttr = "@mtime";

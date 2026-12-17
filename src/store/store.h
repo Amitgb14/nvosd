@@ -162,7 +162,7 @@ class Txn {
 struct CommitProf {
   uint64_t n = 0, ops_ns = 0, rec_ns = 0, apply_ns = 0;
 };
-extern CommitProf g_commit_prof;
+extern thread_local CommitProf g_commit_prof;
 
 struct StoreStats {
   uint64_t objects = 0;

@@ -13,9 +13,8 @@
 namespace nvosd::osd {
 
 Peers::Peers(CephContext* cct, int whoami, net::Msgr2Server& srv, rt::Reactor& r,
-             MonSession& mon)
-    : cct_(cct), whoami_(whoami), srv_(srv), r_(r), mon_(mon),
-      startup_(ceph::mono_clock::now()) {}
+             MonSession& mon, HbStamps& hb)
+    : cct_(cct), whoami_(whoami), srv_(srv), r_(r), mon_(mon), hb_(hb) {}
 
 Peers::~Peers() { shutdown(); }
 
@@ -27,11 +26,9 @@ void Peers::shutdown() {
 
 Peers::Peer& Peers::peer(int osd) {
   auto& p = peers_[osd];
-  if (!p.hb_stamps) p.hb_stamps = ceph::make_ref<HeartbeatStamps>(osd);
+  if (!p.hb_stamps) p.hb_stamps = hb_.get(osd);
   return p;
 }
-
-HeartbeatStampsRef Peers::stamps(int osd) { return peer(osd).hb_stamps; }
 
 void Peers::drop(Chan& c) {
   ++c.gen;
@@ -68,7 +65,7 @@ rt::Task<void> Peers::connect(int osd, Channel chn, uint64_t gen) {
   std::shared_ptr<net::Msgr2Conn> c;
   std::string error;
   try {
-    c = co_await srv_.connect(addr, CEPH_ENTITY_TYPE_OSD);
+    c = co_await srv_.connect(addr, CEPH_ENTITY_TYPE_OSD, cores_, core_);
   } catch (const std::exception& e) {
     error = e.what();
   }

@@ -7,6 +7,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "include/buffer.h"
@@ -32,6 +33,7 @@ class ClassHost {
   // load); -EOPNOTSUPP also for no such method, as Ceph answers.
   // *is_write is set from the method's flags.
   bool loaded(const std::string& cls) const {
+    std::lock_guard l(lock_);
     auto it = classes_.find(cls);
     return it != classes_.end() && it->second;
   }
@@ -56,6 +58,9 @@ class ClassHost {
  private:
   Class* load(const std::string& name);
   std::string dir_;
+  // Every core calls methods: loading (and the map) under a lock; a
+  // loaded class never changes.
+  mutable std::mutex lock_;
   std::map<std::string, std::unique_ptr<Class>> classes_;  // null: failed to load
 };
 

@@ -10,6 +10,8 @@
 // handshake order follows Ceph's ProtocolV2 exactly.
 #pragma once
 
+#include <atomic>
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -38,7 +40,7 @@ struct SendStats {
   uint64_t n = 0, writes = 0, rx = 0;
   double encode_us = 0, frame_us = 0, write_us = 0, decode_us = 0, handle_us = 0;
 };
-extern SendStats g_send_stats;
+extern thread_local SendStats g_send_stats;
 extern bool g_send_stats_on;
 
 // Ceph code reads things from m->get_connection() (peer features, type,
@@ -79,10 +81,13 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   void set_on_close(std::function<void()> f) { on_close_ = std::move(f); }
 
   // Queue a message; frames are written in order by one writer task.
+  // Any thread: from another reactor's thread, the message is posted to
+  // ours (messages from one thread keep their order).
   void send(ceph::ref_t<Message> m);
-  void close();
+  void close();  // any thread, like send
 
-  bool closed() const { return closed_; }
+  bool closed() const { return closed_.load(std::memory_order_relaxed); }
+  rt::Reactor& reactor() const { return *r_; }
   const entity_name_t& peer_name() const { return peer_name_; }
   const EntityName& peer_entity() const { return peer_entity_; }
   uint64_t peer_global_id() const { return peer_global_id_; }
@@ -141,7 +146,8 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   ceph::bufferlist outq_;
   bool writing_ = false;
   void kick();
-  bool closed_ = false;
+  rt::Reactor* r_;  // the reactor this connection runs on
+  std::atomic<bool> closed_{false};
   bool client_ = false;
   ceph::ref_t<CephConnection> ceph_con_;  // made after the handshake
   std::function<void()> on_close_;
@@ -157,8 +163,13 @@ class Msgr2Server {
   Msgr2Server(CephContext* cct, const KeyStore* keys, entity_name_t myname,
               entity_addrvec_t myaddrs, Handler handler);
 
-  // Accept and serve connections until the listener fails.
-  rt::Task<void> serve(TcpListener& listener);
+  // Accept and serve connections until the listener fails. place, if
+  // set, takes each accepted socket instead (to serve it on another
+  // reactor, with that reactor's server's adopt()).
+  using PlaceFn = std::function<void(int fd, const entity_addr_t& peer)>;
+  rt::Task<void> serve(TcpListener& listener, PlaceFn place = nullptr);
+  // Serve an accepted socket on the calling thread's reactor.
+  void adopt(int fd, const entity_addr_t& peer);
 
   // Builds the cephx authorizer for connections we make (MonClient's).
   using AuthorizerFn = std::function<AuthAuthorizer*(int peer_type)>;
@@ -166,7 +177,9 @@ class Msgr2Server {
 
   // Connect to a peer (an OSD) and finish the handshake. Throws NetError.
   // Messages it receives go to the handler, like accepted connections'.
-  rt::Task<std::shared_ptr<Msgr2Conn>> connect(const entity_addr_t& addr, int peer_type);
+  // port_mod/port_rem: see tcp_connect.
+  rt::Task<std::shared_ptr<Msgr2Conn>> connect(const entity_addr_t& addr, int peer_type,
+                                               unsigned port_mod = 0, unsigned port_rem = 0);
 
   CephContext* cct() const { return cct_; }
   const entity_name_t& myname() const { return myname_; }

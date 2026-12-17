@@ -31,7 +31,7 @@ struct AioStats {
   uint64_t n = 0, calls = 0, submit_ns = 0;  // I/Os, io_submit calls, ns in them
   uint64_t slow = 0, slow_ns = 0;            // calls over 20 us
 };
-extern AioStats g_aio_stats;
+extern thread_local AioStats g_aio_stats;
 
 
 using Clock = std::chrono::steady_clock;
@@ -79,6 +79,7 @@ class Reactor {
 
   // The reactor of the calling thread (must exist).
   static Reactor& current();
+  static Reactor* current_or_null();  // null outside reactor threads
 
   // Run until stop() is called and no work is ready.
   void run();

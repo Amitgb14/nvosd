@@ -52,6 +52,8 @@ Reactor::~Reactor() {
   tls_reactor = nullptr;
 }
 
+Reactor* Reactor::current_or_null() { return tls_reactor; }
+
 Reactor& Reactor::current() {
   if (!tls_reactor) throw std::logic_error("no Reactor on this thread");
   return *tls_reactor;
@@ -99,7 +101,7 @@ bool Reactor::AioOp::await_suspend(std::coroutine_handle<> handle) {
   return true;
 }
 
-AioStats g_aio_stats;
+thread_local AioStats g_aio_stats;
 
 // Submit queued ops, FIFO, as many as the context has room for, in as few
 // io_submit calls as possible. An op the kernel rejects resumes with the
@@ -160,6 +162,9 @@ void Reactor::post(std::function<void()> fn) {
     posted_.push_back(std::move(fn));
   }
   have_posted_.store(true, std::memory_order_release);
+  // A polling reactor checks have_posted_ on every loop: no wakeup needed
+  // (the write is a syscall on another core's hot path).
+  if (opts_.poll) return;
   uint64_t one = 1;
   [[maybe_unused]] auto r = ::write(post_efd_, &one, sizeof one);
 }

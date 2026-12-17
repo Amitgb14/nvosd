@@ -16,6 +16,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 
 #include "common/ceph_time.h"
@@ -29,9 +30,31 @@ namespace nvosd::osd {
 
 class MonSession;
 
+// Heartbeat stamps per peer OSD (PeeringState's read leases), shared by
+// the cores of one OSD: core 0's heartbeats write them, the PGs of every
+// core read them. Thread-safe.
+class HbStamps {
+ public:
+  HeartbeatStampsRef get(int osd) {
+    std::lock_guard l(lock_);
+    auto& s = stamps_[osd];
+    if (!s) s = ceph::make_ref<HeartbeatStamps>(osd);
+    return s;
+  }
+  ceph::signedspan mnow() const { return ceph::mono_clock::now() - startup_; }
+
+ private:
+  std::mutex lock_;
+  std::map<int, HeartbeatStampsRef> stamps_;
+  const ceph::mono_time startup_ = ceph::mono_clock::now();
+};
+
+// One per OSD core: each core has its own connections to the peers. Only
+// core 0's heartbeats.
 class Peers {
  public:
-  Peers(CephContext* cct, int whoami, net::Msgr2Server& srv, rt::Reactor& r, MonSession& mon);
+  Peers(CephContext* cct, int whoami, net::Msgr2Server& srv, rt::Reactor& r, MonSession& mon,
+        HbStamps& hb);
   ~Peers();
 
   // Each peer has two channels, as in Ceph: cluster (peering, replica ops)
@@ -43,6 +66,9 @@ class Peers {
   // message waits in a queue meanwhile). Dropped if the peer is down in
   // our map.
   void send(int osd, ceph::ref_t<Message> m, Channel ch = kCluster);
+  // We are core `core` of `cores`: connect from ports that make the peer
+  // serve our connections on its core of the same number.
+  void set_core(unsigned core, unsigned cores) { core_ = core; cores_ = cores; }
 
   // A new map: drop connections to peers that went down or moved.
   void on_map(std::shared_ptr<const OSDMap> map, epoch_t up_epoch);
@@ -53,8 +79,7 @@ class Peers {
   rt::Task<void> heartbeat_loop();
   void shutdown();
 
-  HeartbeatStampsRef stamps(int osd);
-  ceph::signedspan mnow() const { return ceph::mono_clock::now() - startup_; }
+  ceph::signedspan mnow() const { return hb_.mnow(); }
 
   // A connection to osd closed; messages queued on it may be lost.
   std::function<void(int osd)> on_reset;
@@ -91,12 +116,13 @@ class Peers {
   net::Msgr2Server& srv_;
   rt::Reactor& r_;
   MonSession& mon_;
-  ceph::mono_time startup_;
+  HbStamps& hb_;
   std::shared_ptr<const OSDMap> map_;
   epoch_t up_epoch_ = 0;
   std::map<int, Peer> peers_;
   std::map<uint64_t, std::set<int>> hb_by_owner_;  // owner (a PG) -> peers
   bool stopping_ = false;
+  unsigned core_ = 0, cores_ = 1;
   Stats stats_;
 };
 
