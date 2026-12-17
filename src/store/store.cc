@@ -1314,6 +1314,34 @@ rt::Task<int> Store::read(const hobject_t& o, uint64_t off, uint64_t len, ceph::
   co_return co_await impl_->read(o, off, len, out);
 }
 
+int Store::read_now(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
+  auto it = impl_->objects.find(o);
+  if (it == impl_->objects.end()) return -ENOENT;
+  const Onode& on = it->second;
+  if (off >= on.size) return 0;
+  len = std::min(len, on.size - off);
+  ceph::bufferptr result = ceph::buffer::create(len);
+  std::memset(result.c_str(), 0, len);
+  auto e = on.extents.lower_bound(off);
+  if (e != on.extents.begin()) {
+    auto prev = std::prev(e);
+    if (prev->first + prev->second.len > off) e = prev;
+  }
+  for (; e != on.extents.end() && e->first < off + len; ++e) {
+    uint64_t lo = std::max(off, e->first);
+    uint64_t hi = std::min(off + len, e->first + e->second.len);
+    uint64_t disk = e->second.alloc + e->second.skip + (lo - e->first);
+    uint64_t a = disk / kBlock * kBlock;
+    uint64_t b = rt::align_up(disk + (hi - lo));
+    rt::AlignedBuf buf(b - a);
+    ssize_t k = ::pread(impl_->fd, buf.data(), b - a, a);
+    if (k != ssize_t(b - a)) return k < 0 ? -errno : -EIO;
+    std::memcpy(result.c_str() + (lo - off), buf.data() + (disk - a), hi - lo);
+  }
+  out->append(std::move(result));
+  return 0;
+}
+
 const Onode* Store::lookup(const hobject_t& o) const {
   auto it = impl_->objects.find(o);
   return it == impl_->objects.end() ? nullptr : &it->second;

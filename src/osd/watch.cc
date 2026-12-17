@@ -1,0 +1,169 @@
+#include "osd/watch.h"
+
+#include "messages/MWatchNotify.h"
+
+namespace nvosd::osd {
+
+int WatchRegistry::check(const hobject_t& oid, const entity_name_t& who,
+                         const ceph_osd_op& op) const {
+  auto ow = watches_.find(oid);
+  const Watcher* w = nullptr;
+  if (ow != watches_.end())
+    if (auto it = ow->second.find({op.watch.cookie, who}); it != ow->second.end()) w = &it->second;
+  switch (op.watch.op) {
+    case CEPH_OSD_WATCH_OP_RECONNECT:
+      return w ? 0 : -ENOTCONN;
+    case CEPH_OSD_WATCH_OP_PING:
+      if (!w) return -ENOTCONN;
+      if (!w->connected()) return -ETIMEDOUT;  // client must reconnect
+      return 0;
+    default:
+      return 0;
+  }
+}
+
+void WatchRegistry::apply(const OpCtx& ctx, const entity_name_t& who,
+                          std::shared_ptr<net::Msgr2Conn> conn) {
+  auto now = Clock::now();
+  for (auto cookie : ctx.unwatches) {
+    if (auto ow = watches_.find(ctx.oid); ow != watches_.end()) {
+      ow->second.erase({cookie, who});
+      watcher_gone(ctx.oid, {cookie, who});
+      if (ow->second.empty()) watches_.erase(ow);
+    }
+  }
+  for (auto& wc : ctx.watch_connects) {
+    Watcher& w = watches_[ctx.oid][{wc.cookie, who}];
+    w.conn = conn;
+    w.timeout = wc.timeout;
+    w.addr = conn ? conn->peer_addr() : entity_addr_t();
+    w.last_seen = now;
+    w.will_ping = wc.will_ping;
+  }
+  // A ping (or any watch op) refreshes the watch.
+  for (auto& o : ctx.m.ops) {
+    if (o.op.op != CEPH_OSD_OP_WATCH) continue;
+    if (auto ow = watches_.find(ctx.oid); ow != watches_.end())
+      if (auto it = ow->second.find({o.op.watch.cookie, who}); it != ow->second.end())
+        it->second.last_seen = now;
+  }
+
+  for (auto& nr : ctx.notifies) {
+    auto n = std::make_shared<Notify>();
+    n->notifier = conn;
+    n->cookie = nr.cookie;
+    n->notify_id = nr.notify_id;
+    n->version = ctx.user_version;
+    n->notifier_gid = who.num();
+    n->oid = ctx.oid;
+    notifies_[n->notify_id] = n;
+    if (auto ow = watches_.find(ctx.oid); ow != watches_.end()) {
+      for (auto& [k, w] : ow->second) {
+        auto wc = w.conn.lock();
+        if (!wc || wc->closed()) continue;  // reported as missed
+        n->pending.insert(k);
+        wc->send(ceph::make_message<MWatchNotify>(k.first, n->version, n->notify_id,
+                                                  CEPH_WATCH_EVENT_NOTIFY, nr.payload,
+                                                  n->notifier_gid));
+      }
+    }
+    if (n->pending.empty()) {
+      complete(*n, false);
+      continue;
+    }
+    std::weak_ptr<Notify> wn = n;
+    after_(nr.timeout, [this, wn] {
+      if (auto n = wn.lock(); n && !n->done) complete(*n, true);
+    });
+  }
+
+  for (auto& a : ctx.notify_acks) {
+    auto it = notifies_.find(a.notify_id);
+    if (it == notifies_.end()) continue;
+    auto keep = it->second;  // complete() erases it from notifies_
+    Notify& n = *keep;
+    for (auto p = n.pending.begin(); p != n.pending.end();) {
+      if (p->second != who || (a.watch_cookie && *a.watch_cookie != p->first)) {
+        ++p;
+        continue;
+      }
+      n.replies[{who.num(), p->first}] = a.reply;
+      p = n.pending.erase(p);
+    }
+    if (n.pending.empty()) complete(n, false);
+  }
+}
+
+void WatchRegistry::complete(Notify& n, bool timed_out) {
+  if (n.done) return;
+  n.done = true;
+  ceph::bufferlist bl;
+  ceph::encode(n.replies, bl);
+  std::vector<std::pair<uint64_t, uint64_t>> missed;
+  for (auto& k : n.pending) missed.emplace_back(k.second.num(), k.first);
+  if (auto ow = watches_.find(n.oid); ow != watches_.end())
+    for (auto& [k, w] : ow->second)
+      if (!w.connected()) missed.emplace_back(k.second.num(), k.first);
+  ceph::encode(missed, bl);
+  if (auto c = n.notifier.lock(); c && !c->closed()) {
+    auto reply = ceph::make_message<MWatchNotify>(n.cookie, n.version, n.notify_id,
+                                                  CEPH_WATCH_EVENT_NOTIFY_COMPLETE,
+                                                  ceph::bufferlist(), n.notifier_gid);
+    reply->set_data(bl);
+    if (timed_out) reply->return_code = -ETIMEDOUT;
+    c->send(std::move(reply));
+  }
+  uint64_t id = n.notify_id;
+  notifies_.erase(id);  // may free n
+}
+
+void WatchRegistry::watcher_gone(const hobject_t& oid, const Key& k) {
+  std::vector<std::shared_ptr<Notify>> done;
+  for (auto& [id, n] : notifies_)
+    if (n->oid == oid && n->pending.erase(k) && n->pending.empty()) done.push_back(n);
+  for (auto& n : done) complete(*n, false);
+}
+
+void WatchRegistry::list(const hobject_t& oid, obj_list_watch_response_t* out) const {
+  auto ow = watches_.find(oid);
+  if (ow == watches_.end()) return;
+  for (auto& [k, w] : ow->second) {
+    watch_item_t wi(k.second, k.first, w.timeout, w.addr);
+    out->entries.push_back(wi);
+  }
+}
+
+void WatchRegistry::sweep() {
+  auto now = Clock::now();
+  std::vector<std::pair<hobject_t, Key>> gone;
+  for (auto& [oid, ws] : watches_)
+    for (auto& [k, w] : ws) {
+      bool stale = now - w.last_seen > std::chrono::seconds(w.timeout);
+      if (stale && (!w.connected() || w.will_ping)) gone.emplace_back(oid, k);
+    }
+  for (auto& [oid, k] : gone) {
+    auto ow = watches_.find(oid);
+    ow->second.erase(k);
+    if (ow->second.empty()) watches_.erase(ow);
+    watcher_gone(oid, k);
+  }
+}
+
+void WatchRegistry::object_removed(const hobject_t& oid) {
+  auto ow = watches_.find(oid);
+  if (ow == watches_.end()) return;
+  std::vector<Key> keys;
+  for (auto& [k, w] : ow->second) {
+    keys.push_back(k);
+    if (auto c = w.conn.lock(); c && !c->closed()) {
+      auto m = ceph::make_message<MWatchNotify>(k.first, 0, 0, CEPH_WATCH_EVENT_DISCONNECT,
+                                                ceph::bufferlist());
+      m->return_code = -ENOENT;
+      c->send(std::move(m));
+    }
+  }
+  watches_.erase(ow);
+  for (auto& k : keys) watcher_gone(oid, k);
+}
+
+}  // namespace nvosd::osd

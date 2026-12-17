@@ -1,5 +1,6 @@
 add_executable(nvosd-osd main.cc)
-target_link_libraries(nvosd-osd PRIVATE nvosd_osd)
+target_link_libraries(nvosd-osd PRIVATE nvosd_osd nvosd_objclass)
+set_target_properties(nvosd-osd PROPERTIES ENABLE_EXPORTS ON)  # for class plugins
 
 # tcmalloc, as ceph-osd uses: with glibc malloc the reactor's allocations
 # scatter as the daemon runs, and every CPU-bound step of a write gets

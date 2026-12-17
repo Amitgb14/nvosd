@@ -29,6 +29,9 @@ class MOSDPGCreate2;
 namespace nvosd::osd {
 
 class PG;
+class OpCtx;
+class ClassHost;
+class WatchRegistry;
 
 struct OsdConfig {
   int whoami = -1;
@@ -132,8 +135,10 @@ class Osd {
     ObjectStore::Transaction t;
     PG::WriteInfo info;
     uint64_t user_version = 0;
+    OSDMapRef map;              // the map ctx was made with
+    std::unique_ptr<OpCtx> ctx; // the object view, and the message's watch effects
   };
-  rt::Task<int> do_ops(PG& pg, MOSDOp& op, WriteOut* out);
+  rt::Task<int> do_ops(PG& pg, MOSDOp& op, std::shared_ptr<net::Msgr2Conn> conn, WriteOut* out);
 
   CephContext* cct_;
   OsdConfig cfg_;
@@ -154,7 +159,9 @@ class Osd {
   epoch_t last_pg_create_epoch_ = 0;
   epoch_t up_thru_wanted_ = 0;
   OsdStats stats_;
-  entity_addr_t client_addr_;  // of the op being executed (for cls_lock)
+  std::unique_ptr<ClassHost> classes_;
+  std::unique_ptr<WatchRegistry> watches_;
+  rt::Task<void> watch_sweep_loop();
 
   std::map<spg_t, std::unique_ptr<PG>> pgs_;
   std::multimap<epoch_t, std::function<void()>> waiting_for_map_;

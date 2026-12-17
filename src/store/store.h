@@ -182,6 +182,9 @@ class Store {
 
   // Reads see every committed transaction.
   rt::Task<int> read(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out);
+  // The same, blocking the calling thread (object-class methods, which are
+  // synchronous). Only for objects with no write in flight.
+  int read_now(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out);
   const Onode* lookup(const hobject_t& o) const;
   // Objects in [begin, end) in hobject_t sort order, at most max. *next is
   // the first object not returned, or end when the range is exhausted.

@@ -57,7 +57,13 @@ target_link_libraries(nvosd_net PUBLIC nvosd_rt ceph_deps)
 
 # The OSD: monitor session, OSDMap, boot, client op handling.
 add_library(nvosd_osd STATIC src/osd/mon_session.cc src/osd/osd.cc src/osd/cls_lock.cc
-  src/osd/peers.cc src/osd/pg.cc)
+  src/osd/peers.cc src/osd/pg.cc src/osd/watch.cc)
+# The cls_* API that Ceph's class plugins call: an object library, so every
+# function is in the binary (plugins reach them through dlopen, not links).
+add_library(nvosd_objclass OBJECT src/osd/objclass.cc)
+target_link_libraries(nvosd_objclass PUBLIC nvosd_net nvosd_store ceph_osd_reuse)
+target_link_libraries(nvosd_osd PUBLIC nvosd_objclass)
+target_compile_definitions(nvosd_osd PRIVATE NVOSD_CLASS_DIR="${CEPH_BUILD}/lib")
 target_link_libraries(nvosd_osd PUBLIC nvosd_net nvosd_store ceph_osd_reuse)
 
 # Ceph's OSD-side code we reuse unchanged (not in libceph-common): the

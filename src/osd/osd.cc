@@ -20,7 +20,11 @@
 #include "messages/MOSDPGTemp.h"
 #include "messages/MOSDPeeringOp.h"
 #include "messages/MOSDPing.h"
+#include "messages/MWatchNotify.h"
 #include "osd/cls_lock.h"
+#include "osd/objclass.h"
+#include "osd/op_ctx.h"
+#include "osd/watch.h"
 #include "osd/osd_perf_counters.h"
 #include "osd/pg.h"
 #include "store/ceph_txn.h"
@@ -40,9 +44,6 @@ const bool trace_ops = getenv("NVOSD_TRACE_OPS") != nullptr;
                                 << (op)->get_hobj().oid << " e" << (op)->get_map_epoch() << ": " \
                                 << what << std::endl; } while (0)
 
-// User xattrs are stored with Ceph's "_" prefix; "_" alone is reserved for
-// Ceph's object info, which we keep as "@mtime" etc. in our own names.
-std::string user_attr(const std::string& name) { return "_" + name; }
 
 // Our recent OSDMaps, in the store: the omap of one meta object, one key
 // per epoch. PGs advance from their epoch on disk through these at startup.
@@ -63,6 +64,17 @@ Osd::Osd(CephContext* cct, OsdConfig cfg, rt::Reactor& reactor)
     : cct_(cct), cfg_(std::move(cfg)), reactor_(reactor) {
   perf_osd_ = build_osd_logger(cct);
   perf_rs_ = build_recoverystate_perf(cct);
+  // Ceph's class plugins: osd_class_dir, else the Ceph build tree we
+  // were built against.
+  std::string dir = cct->_conf->osd_class_dir;
+  if (::access((dir + "/libcls_rbd.so").c_str(), R_OK) != 0) dir = NVOSD_CLASS_DIR;
+  ClsEnv env;
+  env.list_watchers = [this](const OpCtx& c, obj_list_watch_response_t* out) {
+    watches_->list(c.oid, out);
+  };
+  classes_ = std::make_unique<ClassHost>(cct, dir, std::move(env));
+  watches_ = std::make_unique<WatchRegistry>(
+      [this](double delay, std::function<void()> fn) { after(delay, std::move(fn)); });
 }
 
 Osd::~Osd() {
@@ -138,6 +150,7 @@ rt::Task<void> Osd::run(net::TcpListener& listener) {
   rt::spawn(beacon_loop());
   rt::spawn(pg_summary_loop());
   rt::spawn(stats_loop());
+  rt::spawn(watch_sweep_loop());
   rt::spawn(peers_->heartbeat_loop());
   co_await server_->serve(listener);
 }
@@ -332,6 +345,13 @@ void Osd::send_boot() {
   };
   mon_->send(boot);
   boot_sent_ = true;
+}
+
+rt::Task<void> Osd::watch_sweep_loop() {
+  while (!stopping_) {
+    co_await reactor_.sleep_for(std::chrono::seconds(5));
+    watches_->sweep();
+  }
 }
 
 // Every second: our primary PGs' stats and our OSD stats, for the mgr.
@@ -847,6 +867,9 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op)
 rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op) {
   auto arrived = ceph::mono_clock::now();
   op->finish_decode();
+  // No snapshots (clones) yet: a read at a snapshot, or of the snapdir
+  // (list-snaps), sees the head.
+  if (op->get_snapid() != CEPH_NOSNAP) op->set_snapid(CEPH_NOSNAP);
   hobject_t oid = op->get_hobj();
   spg_t spg = op->get_spg();
   PG* pg = find_pg(spg);
@@ -893,9 +916,8 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   if (!lock) lock = std::make_unique<rt::Mutex>();
   rt::Mutex* l = lock.get();
   co_await l->lock();
-  client_addr_ = c->peer_addr();
   WriteOut w;
-  int r = co_await do_ops(*pg, *op, &w);
+  int r = co_await do_ops(*pg, *op, c, &w);
   eversion_t v(epoch(), w.user_version);
   version_t uv = w.user_version;
   if (r >= 0 && w.writes) {
@@ -920,96 +942,32 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   l->unlock();
   if (l->idle()) object_locks_.erase(oid);
   reply(r, v, uv);
+  if (r >= 0 && w.ctx) {  // watch effects, after the reply (as Ceph orders them)
+    if (w.info.existed && !w.ctx->exists) watches_->object_removed(oid);
+    watches_->apply(*w.ctx, op->get_source(), c);
+  }
   if (g_lat_enabled && w.writes)
     g_write_lat.total.add(
         std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - arrived).count());
 }
 
-namespace {
-// The store::Txn calls do_ops makes, recorded as a Ceph transaction on one
-// object of the PG (what the replicas get).
-struct ObjTxn {
-  ObjectStore::Transaction& t;
-  coll_t c;
-  ghobject_t g;
-  void touch(const hobject_t&) { t.touch(c, g); }
-  void write(const hobject_t&, uint64_t off, ceph::bufferlist d) {
-    t.write(c, g, off, d.length(), d);
-  }
-  void truncate(const hobject_t&, uint64_t off) { t.truncate(c, g, off); }
-  void remove(const hobject_t&) { t.remove(c, g); }
-  void setattr(const hobject_t&, const std::string& n, ceph::bufferlist v) { t.setattr(c, g, n, v); }
-  void rmattr(const hobject_t&, const std::string& n) { t.rmattr(c, g, n); }
-};
-}  // namespace
+rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> conn,
+                          WriteOut* out) {
+  out->map = map_;
+  out->ctx = std::make_unique<OpCtx>(*store_, cct_, *out->map, pg, m, conn, out->t, out->info);
+  OpCtx& ctx = *out->ctx;
+  const hobject_t& oid = ctx.oid;
+  const store::Onode* on = ctx.on;
+  bool& exists = ctx.exists;
+  uint64_t& size = ctx.size;
+  out->user_version = ctx.user_version;
 
-rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, WriteOut* out) {
-  const hobject_t& oid = m.get_hobj();
-  const store::Onode* on = store_->lookup(oid);
-  uint64_t* user_version = &out->user_version;
+  // Snapshot writes (clones) are not supported yet: refuse a write that
+  // carries a snap context, so no snapshot is silently wrong. Reads at a
+  // snapshot then see the head, which no write has changed since.
+  if ((m.get_flags() & CEPH_OSD_FLAG_WRITE) && !m.get_snaps().empty()) co_return -EOPNOTSUPP;
 
-  // The object as the ops of this message see it: reads see earlier writes
-  // of the same message for metadata (existence, size, xattrs); data reads
-  // see the state before the message.
-  bool exists = on != nullptr;
-  uint64_t size = on ? on->size : 0;
-  *user_version = on ? on->version : 0;
-  bool attrs_cleared = false;  // deleted in this message
-  std::map<std::string, std::optional<ceph::bufferlist>> attr_changes;  // store names
-  auto getattr = [&](const std::string& n) -> std::optional<ceph::bufferlist> {
-    if (auto it = attr_changes.find(n); it != attr_changes.end()) return it->second;
-    if (attrs_cleared || !on) return std::nullopt;
-    auto it = on->xattrs.find(n);
-    if (it == on->xattrs.end()) return std::nullopt;
-    return it->second;
-  };
-  auto user_attrs = [&]() {
-    std::map<std::string, ceph::bufferlist> out;
-    if (on && !attrs_cleared)
-      for (auto& [k, v] : on->xattrs)
-        if (k.size() > 1 && k[0] == '_') out[k.substr(1)] = v;
-    for (auto& [k, v] : attr_changes) {
-      if (k.size() < 2 || k[0] != '_') continue;
-      if (v) out[k.substr(1)] = *v;
-      else out.erase(k.substr(1));
-    }
-    return out;
-  };
-
-  bool& writes = out->writes;
-  ObjTxn txn{out->t, coll_t(pg.pgid()), ghobject_t(oid, ghobject_t::NO_GEN, pg.pgid().shard)};
-  PG::WriteInfo& wi = out->info;
-  wi.existed = exists;
-  wi.old_size = size;
-  wi.old_user_version = *user_version;
-  auto setattr = [&](const std::string& n, ceph::bufferlist v) {
-    if (!exists) txn.touch(oid);
-    exists = writes = true;
-    txn.setattr(oid, n, v);
-    attr_changes[n] = std::move(v);
-  };
-  auto rmattr = [&](const std::string& n) {
-    txn.rmattr(oid, n);
-    attr_changes[n] = std::nullopt;
-    writes = true;
-  };
-  auto remove = [&] {
-    txn.remove(oid);
-    exists = false;
-    size = 0;
-    attrs_cleared = true;
-    attr_changes.clear();
-    writes = true;
-  };
-  auto write = [&](uint64_t off, ceph::bufferlist d) {
-    uint64_t len = d.length();
-    if (len) txn.write(oid, off, std::move(d));
-    else if (!exists) txn.touch(oid);
-    size = std::max<uint64_t>(size, off + len);
-    exists = writes = true;
-    wi.bytes_written += len;
-    ++stats_.writes;
-  };
+  const uint64_t max_omap = cct_->_conf.get_val<uint64_t>("osd_max_omap_entries_per_request");
 
   int result = 0;
   for (auto& o : m.ops) {
@@ -1020,31 +978,58 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, WriteOut* out) {
       switch (o.op.op) {
         // ---- reads
         case CEPH_OSD_OP_READ:
-        case CEPH_OSD_OP_SYNC_READ: {
+        case CEPH_OSD_OP_SYNC_READ:
+        case CEPH_OSD_OP_SPARSE_READ: {
           ++stats_.reads;
           if (!exists) { r = -ENOENT; break; }
-          if (!on) break;  // created in this message: empty
-          uint64_t len = x.length ? x.length : UINT64_MAX;
-          r = co_await store_->read(oid, x.offset, len, &o.outdata);
-          if (r == 0) x.length = o.outdata.length();
+          ceph::bufferlist d;
+          if (on) {
+            uint64_t len = x.length ? x.length : UINT64_MAX;
+            r = co_await store_->read(oid, x.offset, len, &d);
+            if (r < 0) break;
+          }
+          x.length = d.length();
+          if (o.op.op == CEPH_OSD_OP_SPARSE_READ) {
+            std::map<uint64_t, uint64_t> extents;
+            if (d.length()) extents[x.offset] = d.length();
+            ceph::encode(extents, o.outdata);
+            ceph::encode(d, o.outdata);
+          } else {
+            o.outdata = std::move(d);
+          }
+          break;
+        }
+        case CEPH_OSD_OP_CMPEXT: {
+          if (!exists) { r = -ENOENT; break; }
+          ceph::bufferlist d;
+          if (on && o.indata.length()) {
+            r = co_await store_->read(oid, x.offset, o.indata.length(), &d);
+            if (r < 0) break;
+          }
+          std::string want = o.indata.to_str(), have = d.to_str();
+          have.resize(want.size(), '\0');
+          for (size_t i = 0; i < want.size(); ++i)
+            if (want[i] != have[i]) { r = -MAX_ERRNO - int(i); break; }
           break;
         }
         case CEPH_OSD_OP_STAT: {
           if (!exists) { r = -ENOENT; break; }
-          utime_t mtime;
-          if (auto v = getattr(kMtimeAttr)) {
-            auto p = v->cbegin();
-            mtime.decode(p);
-          }
           ceph::encode(size, o.outdata);
-          ceph::encode(mtime, o.outdata);
+          ceph::encode(ctx.mtime(), o.outdata);
+          break;
+        }
+        case CEPH_OSD_OP_ASSERT_VER: {
+          uint64_t ver = o.op.assert_ver.ver;
+          if (!ver) r = -EINVAL;
+          else if (ver < ctx.user_version) r = -ERANGE;
+          else if (ver > ctx.user_version) r = -EOVERFLOW;
           break;
         }
         case CEPH_OSD_OP_GETXATTR: {
           std::string name;
           in.copy(o.op.xattr.name_len, name);
           if (!exists) { r = -ENOENT; break; }
-          auto v = getattr(user_attr(name));
+          auto v = ctx.getattr(user_attr(name));
           if (!v) { r = -ENODATA; break; }
           o.outdata = std::move(*v);
           r = o.outdata.length();
@@ -1052,14 +1037,14 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, WriteOut* out) {
         }
         case CEPH_OSD_OP_GETXATTRS: {
           if (!exists) { r = -ENOENT; break; }
-          ceph::encode(user_attrs(), o.outdata);
+          ceph::encode(ctx.user_attrs(), o.outdata);
           break;
         }
         case CEPH_OSD_OP_CMPXATTR: {
           std::string name;
           in.copy(o.op.xattr.name_len, name);
           if (!exists) { r = -ENOENT; break; }
-          ceph::bufferlist cur = getattr(user_attr(name)).value_or(ceph::bufferlist());
+          ceph::bufferlist cur = ctx.getattr(user_attr(name)).value_or(ceph::bufferlist());
           auto cmp = [&](const auto& a, const auto& b) -> int {
             switch (o.op.xattr.cmp_op) {
               case CEPH_OSD_CMPXATTR_OP_EQ: return a == b;
@@ -1092,16 +1077,157 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, WriteOut* out) {
           if (r == 0) r = -ECANCELED;  // comparison false
           break;
         }
+
+        // ---- omap reads (the object as before the message)
+        case CEPH_OSD_OP_OMAPGETKEYS: {
+          std::string start_after;
+          uint64_t max;
+          ceph::decode(start_after, in);
+          ceph::decode(max, in);
+          if (!exists) { r = -ENOENT; break; }
+          std::set<std::string> keys;
+          bool more;
+          ctx.omap_range(start_after, "", std::min(max, max_omap), nullptr, &keys, &more);
+          ceph::encode(keys, o.outdata);
+          ceph::encode(more, o.outdata);
+          break;
+        }
+        case CEPH_OSD_OP_OMAPGETVALS: {
+          std::string start_after, prefix;
+          uint64_t max;
+          ceph::decode(start_after, in);
+          ceph::decode(max, in);
+          ceph::decode(prefix, in);
+          if (!exists) { r = -ENOENT; break; }
+          std::map<std::string, ceph::bufferlist> vals;
+          bool more;
+          ctx.omap_range(start_after, prefix, std::min(max, max_omap), &vals, nullptr, &more);
+          ceph::encode(vals, o.outdata);
+          ceph::encode(more, o.outdata);
+          break;
+        }
+        case CEPH_OSD_OP_OMAPGETHEADER:
+          if (!exists) { r = -ENOENT; break; }
+          o.outdata = ctx.omap_header();
+          break;
+        case CEPH_OSD_OP_OMAPGETVALSBYKEYS: {
+          std::set<std::string> keys;
+          ceph::decode(keys, in);
+          if (!exists) { r = -ENOENT; break; }
+          std::map<std::string, ceph::bufferlist> vals;
+          const auto& om = *ctx.omap();
+          for (auto& k : keys)
+            if (auto it = om.find(k); it != om.end()) vals[k] = it->second;
+          ceph::encode(vals, o.outdata);
+          break;
+        }
+        case CEPH_OSD_OP_OMAP_CMP: {
+          std::map<std::string, std::pair<ceph::bufferlist, int>> asserts;
+          ceph::decode(asserts, in);
+          if (!exists) { r = -ENOENT; break; }
+          const auto& om = *ctx.omap();
+          for (auto& [k, want] : asserts) {
+            auto it = om.find(k);
+            ceph::bufferlist have = it == om.end() ? ceph::bufferlist() : it->second;
+            int c = have.contents_equal(want.first) ? 0 : (have < want.first ? -1 : 1);
+            bool ok;
+            switch (want.second) {
+              case CEPH_OSD_CMPXATTR_OP_EQ: ok = c == 0; break;
+              case CEPH_OSD_CMPXATTR_OP_LT: ok = c < 0; break;
+              case CEPH_OSD_CMPXATTR_OP_GT: ok = c > 0; break;
+              default: r = -EINVAL; ok = true;
+            }
+            if (r < 0) break;
+            if (!ok) { r = -ECANCELED; break; }
+          }
+          break;
+        }
+
+        // ---- watch/notify (effects after the message succeeds)
+        case CEPH_OSD_OP_LIST_WATCHERS: {
+          if (!exists) { r = -ENOENT; break; }
+          obj_list_watch_response_t resp;
+          watches_->list(oid, &resp);
+          resp.encode(o.outdata, m.get_connection()->get_features());
+          break;
+        }
+        case CEPH_OSD_OP_LIST_SNAPS: {
+          if (!exists) { r = -ENOENT; break; }
+          obj_list_snap_response_t resp;
+          clone_info ci;
+          ci.cloneid = CEPH_NOSNAP;
+          ci.size = size;
+          resp.clones.push_back(ci);
+          resp.seq = 0;
+          resp.encode(o.outdata);
+          break;
+        }
+        case CEPH_OSD_OP_WATCH: {
+          if (!exists) { r = -ENOENT; break; }
+          r = watches_->check(oid, m.get_source(), o.op);
+          if (r < 0) break;
+          uint32_t timeout = o.op.watch.timeout ? o.op.watch.timeout
+                                                : cct_->_conf->osd_client_watch_timeout;
+          switch (o.op.watch.op) {
+            case CEPH_OSD_WATCH_OP_WATCH:
+            case CEPH_OSD_WATCH_OP_LEGACY_WATCH:
+              ctx.watch_connects.push_back({o.op.watch.cookie, timeout,
+                                            o.op.watch.op == CEPH_OSD_WATCH_OP_WATCH});
+              break;
+            case CEPH_OSD_WATCH_OP_RECONNECT:
+              ctx.watch_connects.push_back({o.op.watch.cookie, timeout, true});
+              break;
+            case CEPH_OSD_WATCH_OP_UNWATCH:
+              ctx.unwatches.push_back(o.op.watch.cookie);
+              break;
+            default:  // PING: checked above, refreshed by apply
+              break;
+          }
+          break;
+        }
+        case CEPH_OSD_OP_NOTIFY: {
+          NotifyReq n;
+          try {
+            uint32_t ver;
+            ceph::decode(ver, in);
+            ceph::decode(n.timeout, in);
+            ceph::decode(n.payload, in);
+          } catch (const ceph::buffer::error&) {
+            n.timeout = 0;
+          }
+          if (!n.timeout) n.timeout = cct_->_conf->osd_default_notify_timeout;
+          n.cookie = o.op.notify.cookie;
+          n.notify_id = (uint64_t(epoch()) << 32) | (watches_->next_notify_id() & 0xffffffff);
+          ceph::encode(n.notify_id, o.outdata);
+          ctx.notifies.push_back(std::move(n));
+          break;
+        }
+        case CEPH_OSD_OP_NOTIFY_ACK: {
+          NotifyAck a;
+          try {
+            uint64_t cookie;
+            ceph::decode(a.notify_id, in);
+            ceph::decode(cookie, in);
+            a.watch_cookie = cookie;
+            if (!in.end()) ceph::decode(a.reply, in);
+          } catch (const ceph::buffer::error&) {
+            a.notify_id = o.op.watch.cookie;  // old clients
+            a.watch_cookie.reset();
+          }
+          ctx.notify_acks.push_back(std::move(a));
+          break;
+        }
+
         case CEPH_OSD_OP_PGNLS: {
           if (m.get_snapid() != CEPH_NOSNAP) { r = -EINVAL; break; }
           pg_t raw = m.get_pg();
-          pg_t pg = map_->raw_pg_to_pg(raw);
-          const pg_pool_t* pool = map_->get_pg_pool(pg.pool());
+          pg_t pgt = map_->raw_pg_to_pg(raw);
+          const pg_pool_t* pool = map_->get_pg_pool(pgt.pool());
           if (!pool) { r = -ENOENT; break; }
           pg_nls_response_t resp;
           resp.handle.decode(in);
-          hobject_t pg_start = pg.get_hobj_start();
-          hobject_t pg_end = pg.get_hobj_end(pool->get_pg_num());
+          hobject_t pg_start = pgt.get_hobj_start();
+          hobject_t pg_end = pgt.get_hobj_end(pool->get_pg_num());
           hobject_t lower = resp.handle;
           if ((!lower.is_max() && lower >= pg_end) || (lower != hobject_t() && lower < pg_start)) {
             r = -EINVAL;
@@ -1115,7 +1241,7 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, WriteOut* out) {
           while (resp.entries.size() < max && next < pg_end) {
             auto batch = store_->list_range(next, pg_end, max - resp.entries.size(), &next);
             for (auto& c : batch) {
-              if (c.pool != int64_t(pg.pool())) {  // a pool's last PG ends at max
+              if (c.pool != int64_t(pgt.pool())) {  // a pool's last PG ends at max
                 next = pg_end;
                 break;
               }
@@ -1140,87 +1266,122 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, WriteOut* out) {
 
         // ---- writes (one transaction for the whole message)
         case CEPH_OSD_OP_CREATE:
-          if (exists && (o.op.flags & CEPH_OSD_OP_FLAG_EXCL)) { r = -EEXIST; break; }
-          if (!exists) txn.touch(oid);
-          exists = writes = true;
+          r = ctx.create(o.op.flags & CEPH_OSD_OP_FLAG_EXCL);
           break;
         case CEPH_OSD_OP_WRITE: {
           if (o.indata.length() < x.length) { r = -EINVAL; break; }
           ceph::bufferlist d;
           in.copy(x.length, d);
-          write(x.offset, std::move(d));
+          ctx.write(x.offset, std::move(d));
+          break;
+        }
+        case CEPH_OSD_OP_WRITESAME: {
+          auto& ws = o.op.writesame;
+          if (!ws.data_length || ws.length % ws.data_length || o.indata.length() != ws.data_length) {
+            r = -EINVAL;
+            break;
+          }
+          ceph::bufferlist d;
+          for (uint64_t k = 0; k < ws.length / ws.data_length; ++k) d.append(o.indata);
+          ctx.write(ws.offset, std::move(d));
           break;
         }
         case CEPH_OSD_OP_APPEND: {
           if (o.indata.length() < x.length) { r = -EINVAL; break; }
           ceph::bufferlist d;
           in.copy(x.length, d);
-          write(size, std::move(d));
+          ctx.write(size, std::move(d));
           break;
         }
         case CEPH_OSD_OP_WRITEFULL:
-          if (exists) txn.truncate(oid, 0);
-          size = 0;
-          write(0, o.indata);
+          ctx.write_full(o.indata);
           break;
         case CEPH_OSD_OP_TRUNCATE:
           if (!exists) { r = -ENOENT; break; }
-          txn.truncate(oid, x.offset);
-          size = x.offset;
-          writes = true;
+          ctx.truncate(x.offset);
           break;
-        case CEPH_OSD_OP_ZERO: {
+        case CEPH_OSD_OP_ZERO:
           if (!exists) { r = -ENOENT; break; }
-          if (x.offset >= size) break;
-          ceph::bufferlist z;
-          z.append_zero(std::min<uint64_t>(x.length, size - x.offset));
-          wi.bytes_written += z.length();
-          txn.write(oid, x.offset, std::move(z));
-          writes = true;
+          ctx.zero(x.offset, x.length);
           break;
-        }
         case CEPH_OSD_OP_DELETE:
           if (!exists) { r = -ENOENT; break; }
-          remove();
+          ctx.remove();
           break;
         case CEPH_OSD_OP_SETXATTR: {
           std::string name;
           in.copy(o.op.xattr.name_len, name);
           ceph::bufferlist v;
           in.copy(o.op.xattr.value_len, v);
-          setattr(user_attr(name), std::move(v));
+          ctx.setattr(user_attr(name), std::move(v));
           break;
         }
         case CEPH_OSD_OP_RMXATTR: {
           std::string name;
           in.copy(o.op.xattr.name_len, name);
           if (!exists) { r = -ENOENT; break; }
-          rmattr(user_attr(name));
+          ctx.rmattr(user_attr(name));
           break;
         }
         case CEPH_OSD_OP_SETALLOCHINT:
           break;  // no effect on this store
+        case CEPH_OSD_OP_OMAPSETVALS: {
+          std::map<std::string, ceph::bufferlist> kv;
+          ceph::decode(kv, in);
+          ctx.omap_set(kv);
+          break;
+        }
+        case CEPH_OSD_OP_OMAPSETHEADER:
+          ctx.omap_set_header(o.indata);
+          break;
+        case CEPH_OSD_OP_OMAPCLEAR:
+          if (!exists) { r = -ENOENT; break; }
+          ctx.omap_clear();
+          break;
+        case CEPH_OSD_OP_OMAPRMKEYS: {
+          std::set<std::string> keys;
+          ceph::decode(keys, in);
+          if (!exists) { r = -ENOENT; break; }
+          ctx.omap_rm(keys);
+          break;
+        }
+        case CEPH_OSD_OP_OMAPRMKEYRANGE: {
+          std::string first, last;
+          ceph::decode(first, in);
+          ceph::decode(last, in);
+          if (!exists) { r = -ENOENT; break; }
+          ctx.omap_rm_range(first, last);
+          break;
+        }
+
         case CEPH_OSD_OP_CALL: {
           std::string cls, method;
           in.copy(o.op.cls.class_len, cls);
           in.copy(o.op.cls.method_len, method);
           ceph::bufferlist cin;
           in.copy(o.op.cls.indata_len, cin);
-          if (cls != "lock") { r = -EOPNOTSUPP; break; }
-          ClsObject co;
-          co.exists = exists;
-          co.client = m.get_source();
-          co.client_addr = client_addr_;
-          co.getxattr = [&](const std::string& n) { return getattr(user_attr(n)); };
-          co.setxattr = [&](const std::string& n, ceph::bufferlist v) { setattr(user_attr(n), std::move(v)); };
-          co.rmxattr = [&](const std::string& n) { rmattr(user_attr(n)); };
-          co.xattr_names = [&] {
-            std::vector<std::string> names;
-            for (auto& [k, v] : user_attrs()) names.push_back(k);
-            return names;
-          };
-          co.remove = [&] { if (exists) remove(); };
-          r = cls_lock_call(method, cin, &o.outdata, co);
+          bool is_write = false;
+          r = classes_->call(ctx, cls, method, cin, &o.outdata, &is_write);
+          if (r == -EOPNOTSUPP && cls == "lock" && !classes_->loaded(cls)) {
+            // libcls_lock.so not found: the built-in lock class.
+            ClsObject co;
+            co.exists = exists;
+            co.client = m.get_source();
+            co.client_addr = conn ? conn->peer_addr() : entity_addr_t();
+            co.getxattr = [&](const std::string& n) { return ctx.getattr(user_attr(n)); };
+            co.setxattr = [&](const std::string& n, ceph::bufferlist v) {
+              ctx.setattr(user_attr(n), std::move(v));
+            };
+            co.rmxattr = [&](const std::string& n) { ctx.rmattr(user_attr(n)); };
+            co.xattr_names = [&] {
+              std::vector<std::string> names;
+              for (auto& [k, v] : ctx.user_attrs()) names.push_back(k);
+              return names;
+            };
+            co.remove = [&] { if (exists) ctx.remove(); };
+            r = cls_lock_call(method, cin, &o.outdata, co);
+          }
+          if (r > 0) r = 0;  // a method's positive result is not an op result
           break;
         }
         default:
@@ -1237,8 +1398,10 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, WriteOut* out) {
     if (r >= 0) result = r;
   }
 
-  wi.exists = exists;
-  wi.new_size = size;
+  out->writes = ctx.writes;
+  stats_.writes += ctx.data_writes;
+  out->info.exists = exists;
+  out->info.new_size = size;
   co_return result;
 }
 
