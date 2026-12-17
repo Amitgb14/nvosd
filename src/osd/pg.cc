@@ -84,7 +84,11 @@ PG::PG(Osd& osd, spg_t pgid, OSDMapRef map)
   ps_.set_backend_predicates(new ReadablePred(whoami_), new RecoverablePred());
 }
 
-PG::~PG() = default;
+PG::~PG() {
+  *alive_ = false;
+  cancel_recovery();
+  for (auto& [oid, ev] : recovering_) ev->set();
+}
 
 std::ostream& PG::gen_prefix(std::ostream& out) const {
   return out << "nvosd osd." << whoami_.osd << " pg " << pgid_ << " ";
@@ -417,6 +421,7 @@ void PG::on_change(ObjectStore::Transaction&) {
   // Writes in flight are dropped; clients resend them after the interval
   // change, and peering settles which shards have them.
   cancel_repops();
+  cancel_recovery();
   osd_.pg_interval_change(pgid_);
 }
 
@@ -475,15 +480,6 @@ std::pair<ghobject_t, bool> PG::do_delete_work(ObjectStore::Transaction& t, ghob
 
 epoch_t PG::cluster_osdmap_trim_lower_bound() { return osd_.trim_lower_bound(); }
 
-void PG::on_backfill_reserved() {
-  std::cerr << "pg " << pgid_ << " needs backfill: not implemented yet (M4); ops on it wait"
-            << std::endl;
-}
-
-void PG::on_recovery_reserved() {
-  std::cerr << "pg " << pgid_ << " needs recovery: not implemented yet (M4); ops on it wait"
-            << std::endl;
-}
 
 namespace {
 struct LogHandler : PGLog::LogEntryHandler {
@@ -533,7 +529,17 @@ ceph::ref_t<MOSDRepOp> PG::make_repop(const Repop& r, pg_shard_t to) {
   auto wr = ceph::make_message<MOSDRepOp>(r.reqid, whoami_, spg_t(pgid_.pgid, to.shard), r.oid,
                                           CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, r.epoch,
                                           r.lpr, r.tid, r.v);
-  if (r.txn_d.length()) {
+  if (!should_send_op(to, r.oid)) {
+    // Backfill has not reached the object there: the log entry only.
+    ceph::bufferlist p, d;
+    ObjectStore::Transaction().encode(p, d, ps_.get_min_peer_features());
+    if (d.length()) {
+      wr->set_txn_payload(p);
+      wr->set_data(d);
+    } else {
+      wr->set_data(p);
+    }
+  } else if (r.txn_d.length()) {
     wr->set_txn_payload(r.txn_p);
     wr->set_data(r.txn_d);
   } else {
@@ -566,7 +572,8 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   *v = r->v;
   *uv = std::max<version_t>(info.last_user_version, w.old_user_version) + 1;
 
-  if (w.exists) {
+  bool modify = w.exists || w.stored;
+  if (modify) {
     ceph::bufferlist mt, ver;
     ceph::encode(mtime, mt);
     ceph::encode(uint64_t(*uv), ver);
@@ -575,7 +582,7 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   }
 
   std::vector<pg_log_entry_t> log;
-  log.emplace_back(w.exists ? pg_log_entry_t::MODIFY : pg_log_entry_t::DELETE, oid, r->v,
+  log.emplace_back(modify ? pg_log_entry_t::MODIFY : pg_log_entry_t::DELETE, oid, r->v,
                    info.last_update, *uv, reqid, mtime, 0);
 
   object_stat_sum_t d;
@@ -608,8 +615,12 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   for (auto& s : ps_.get_acting_recovery_backfill()) {
     r->waiting.insert(s);
     if (s != whoami_) {
-      if (!rep || rep->pgid.shard != s.shard) rep = make_repop(*r, s);
-      osd_.send_to_osd(s.osd, rep);
+      if (!should_send_op(s, oid)) {
+        osd_.send_to_osd(s.osd, make_repop(*r, s));
+      } else {
+        if (!rep || rep->pgid.shard != s.shard) rep = make_repop(*r, s);
+        osd_.send_to_osd(s.osd, rep);
+      }
       if (g_lat_enabled) r->sent_at.emplace_back(s, ceph_clock_now());
     }
   }
@@ -761,8 +772,11 @@ void PG::report_slow_writes(ceph::timespan age) {
 
 bool PG::is_missing_anywhere(const hobject_t& oid) const {
   if (ps_.get_pg_log().get_missing().is_missing(oid)) return true;
-  for (auto& [s, m] : ps_.get_peer_missing())
-    if (m.is_missing(oid)) return true;
+  for (auto& s : ps_.get_acting_recovery_backfill()) {
+    if (s == whoami_) continue;
+    auto it = ps_.get_peer_missing().find(s);
+    if (it != ps_.get_peer_missing().end() && it->second.is_missing(oid)) return true;
+  }
   return false;
 }
 

@@ -1,0 +1,120 @@
+// nvosd-store: look at and change an nvosd store offline (the OSD stopped),
+// as ceph-objectstore-tool does for BlueStore. For tests: corrupt a copy so
+// scrub has something to find.
+//   nvosd-store PATH list [POOL]                 objects (pool, name, snap, size, version)
+//   nvosd-store PATH corrupt POOL NAME [SNAP]    overwrite the first 16 bytes
+//   nvosd-store PATH rm POOL NAME [SNAP]         remove the object (this copy)
+//   nvosd-store PATH setattr POOL NAME KEY VAL   set a user xattr (this copy)
+//   nvosd-store PATH setomap POOL NAME KEY VAL   set an omap value (this copy)
+// SNAP: a clone id (default: the head).
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include "rt/reactor.h"
+#include "rt/task.h"
+#include "store/store.h"
+
+using namespace nvosd;
+
+namespace {
+
+int usage() {
+  std::cerr << "usage: nvosd-store PATH list [POOL]\n"
+               "       nvosd-store PATH corrupt|rm POOL NAME [SNAP]\n"
+               "       nvosd-store PATH setattr|setomap POOL NAME KEY VAL\n";
+  return 2;
+}
+
+std::vector<hobject_t> all_objects(store::Store& s) {
+  std::vector<hobject_t> out;
+  hobject_t next = hobject_t();
+  const hobject_t end = hobject_t::get_max();
+  while (next < end) {
+    auto v = s.list_range(next, end, 4096, &next);
+    out.insert(out.end(), v.begin(), v.end());
+  }
+  return out;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc < 3) return usage();
+  std::vector<std::string> a(argv + 1, argv + argc);
+  const std::string path = a[0], cmd = a[1];
+  int rc = 0;
+  rt::Reactor reactor;
+  rt::spawn_fn([&]() -> rt::Task<void> {
+    std::string err;
+    store::StoreOptions opts;
+    opts.durability = store::Durability::kFlush;
+    auto s = co_await store::Store::open(path, opts, &err);
+    if (!s) {
+      std::cerr << "open " << path << ": " << err << "\n";
+      rc = 1;
+      co_return;
+    }
+    auto objs = all_objects(*s);
+    if (cmd == "list") {
+      for (auto& o : objs) {
+        if (a.size() > 2 && o.pool != std::stoll(a[2])) continue;
+        const store::Onode* on = s->lookup(o);
+        std::cout << o.pool << " " << (o.oid.name.empty() ? "<pgmeta>" : o.oid.name) << " "
+                  << (o.snap == CEPH_NOSNAP ? std::string("head") : std::to_string(uint64_t(o.snap)))
+                  << " size " << on->size << " v " << on->version << "\n";
+      }
+      co_await s->close();
+      co_return;
+    }
+    if (a.size() < 4) {
+      rc = usage();
+      co_await s->close();
+      co_return;
+    }
+    int64_t pool = std::stoll(a[2]);
+    const std::string& name = a[3];
+    snapid_t snap = CEPH_NOSNAP;
+    if ((cmd == "corrupt" || cmd == "rm") && a.size() > 4) snap = std::stoull(a[4]);
+    const hobject_t* target = nullptr;
+    for (auto& o : objs)
+      if (o.pool == pool && o.oid.name == name && o.snap == snap) target = &o;
+    if (!target) {
+      std::cerr << "no object " << pool << "/" << name << "\n";
+      rc = 1;
+      co_await s->close();
+      co_return;
+    }
+    store::Txn t;
+    if (cmd == "corrupt") {
+      ceph::bufferlist bl;
+      bl.append("nvosd-corrupted!", 16);
+      t.write(*target, 0, std::move(bl));
+    } else if (cmd == "rm") {
+      t.remove(*target);
+    } else if (cmd == "setattr" && a.size() == 6) {
+      ceph::bufferlist bl;
+      bl.append(a[5]);
+      t.setattr(*target, "_" + a[4], std::move(bl));
+    } else if (cmd == "setomap" && a.size() == 6) {
+      ceph::bufferlist bl;
+      bl.append(a[5]);
+      t.omap_setkeys(*target, {{a[4], std::move(bl)}});
+    } else {
+      rc = usage();
+      co_await s->close();
+      co_return;
+    }
+    int r = co_await s->commit(std::move(t));
+    if (r < 0) {
+      std::cerr << cmd << ": " << strerror(-r) << "\n";
+      rc = 1;
+    } else {
+      std::cout << cmd << " " << pool << "/" << name << ": done\n";
+    }
+    co_await s->close();
+  });
+  reactor.run();
+  return rc;
+}

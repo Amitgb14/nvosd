@@ -11,6 +11,7 @@
 #include "messages/MOSDAlive.h"
 #include "messages/MOSDBeacon.h"
 #include "messages/MOSDBoot.h"
+#include "messages/MOSDScrub2.h"
 #include "messages/MOSDMarkMeDown.h"
 #include "messages/MOSDOpReply.h"
 #include "messages/MOSDPGCreate2.h"
@@ -152,6 +153,7 @@ rt::Task<void> Osd::run(net::TcpListener& listener) {
   rt::spawn(stats_loop());
   rt::spawn(watch_sweep_loop());
   rt::spawn(snap_trim_loop());
+  rt::spawn(scrub_sched_loop());
   rt::spawn(peers_->heartbeat_loop());
   co_await server_->serve(listener);
 }
@@ -191,6 +193,12 @@ void Osd::handle_mon_message(ceph::ref_t<Message> m) {
     case MSG_OSD_PG_CREATE2:
       handle_pg_create(ceph::ref_cast<MOSDPGCreate2>(m));
       break;
+    case MSG_OSD_SCRUB2: {  // ceph pg scrub / deep-scrub / repair, from the mgr
+      auto s = ceph::ref_cast<MOSDScrub2>(m);
+      for (auto& pgid : s->scrub_pgs)
+        if (PG* pg = find_pg(pgid)) pg->request_scrub(s->deep, s->repair);
+      break;
+    }
   }
 }
 
@@ -364,7 +372,9 @@ rt::Task<void> Osd::snap_trim_loop() {
     for (auto& [pgid, pg] : pgs_) pgids.push_back(pgid);
     for (auto pgid : pgids) {
       PG* pg = find_pg(pgid);
-      if (!pg || !pg->ps().is_primary() || !pg->ps().is_active() || !pg->ps().is_clean()) continue;
+      if (!pg || !pg->ps().is_primary() || !pg->ps().is_active() || !pg->ps().is_clean() ||
+          pg->scrubbing())
+        continue;
       auto q = queue.find(pgid.pool());
       if (q == queue.end()) continue;
       interval_set<snapid_t> to_trim;
@@ -406,6 +416,12 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
     co_await l->lock();
     int r = 0;
     pg = find_pg(pgid);
+    if (pg && pg->scrub_blocks(head)) {  // try again on the next pass
+      l->unlock();
+      if (l->idle()) object_locks_.erase(head);
+      co_return false;
+    }
+    if (pg) pg->write_started(head);
     const store::Onode* on = store_->lookup(head);
     if (pg && on) {
       SnapSet ss = load_snapset(on);
@@ -444,6 +460,7 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
       if (changed) {
         PG::WriteInfo w;
         w.existed = w.exists = !whiteout;
+        w.stored = whiteout && !ss.clones.empty();
         w.old_size = w.new_size = whiteout ? 0 : on->size;
         w.old_user_version = on->version;
         if (whiteout && ss.clones.empty()) {
@@ -464,11 +481,27 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
         r = co_await pg->submit_write(head, reqid, mtime, std::move(t), w, &v, &uv);
       }
     }
+    if (PG* p = find_pg(pgid)) p->write_finished(head);
     l->unlock();
     if (l->idle()) object_locks_.erase(head);
     if (r < 0 || !find_pg(pgid)) co_return false;
   }
   co_return true;
+}
+
+// Scrubs: one at a time on this OSD; queued requests first, then PGs whose
+// scrub is due.
+rt::Task<void> Osd::scrub_sched_loop() {
+  while (!stopping_) {
+    co_await reactor_.sleep_for(std::chrono::seconds(1));
+    if (!up_ || stopping_) continue;
+    bool busy = false;
+    for (auto& [id, pg] : pgs_) busy = busy || pg->scrubbing();
+    if (busy) continue;
+    utime_t now = ceph_clock_now();
+    for (auto& [id, pg] : pgs_)
+      if (pg->maybe_start_scrub(now)) break;
+  }
 }
 
 rt::Task<void> Osd::watch_sweep_loop() {
@@ -709,6 +742,20 @@ void Osd::handle_pg_create(ceph::ref_t<MOSDPGCreate2> m) {
   }
 }
 
+rt::Task<void> Osd::lock_object(const hobject_t& oid) {
+  auto& lock = object_locks_[oid];
+  if (!lock) lock = std::make_unique<rt::Mutex>();
+  rt::Mutex* l = lock.get();
+  co_await l->lock();
+}
+
+void Osd::unlock_object(const hobject_t& oid) {
+  auto it = object_locks_.find(oid);
+  if (it == object_locks_.end()) return;
+  it->second->unlock();
+  if (it->second->idle()) object_locks_.erase(it);
+}
+
 void Osd::after(float delay, std::function<void()> fn) {
   rt::spawn_fn([this, delay, fn = std::move(fn)]() -> rt::Task<void> {
     co_await reactor_.sleep_for(std::chrono::microseconds(int64_t(delay * 1e6)));
@@ -922,6 +969,18 @@ void Osd::handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message>
         if (PG* pg = find_pg(r->get_pg())) pg->handle_repop_reply(std::move(r));
       }
       return;
+    case MSG_OSD_PG_PUSH:
+    case MSG_OSD_PG_PULL:
+    case MSG_OSD_PG_PUSH_REPLY:
+    case MSG_OSD_PG_RECOVERY_DELETE:
+    case MSG_OSD_PG_RECOVERY_DELETE_REPLY:
+    case MSG_OSD_PG_SCAN:
+    case MSG_OSD_PG_BACKFILL:
+    case MSG_OSD_PG_BACKFILL_REMOVE:
+    case MSG_OSD_REP_SCRUB:
+    case MSG_OSD_REP_SCRUBMAP:
+      if (from_peer_osd(*c, *m)) handle_recovery_msg(std::move(m));
+      return;
     case MSG_OSD_PG_REMOVE:
       if (from_peer_osd(*c, *m)) {
         auto r = ceph::ref_cast<MOSDPGRemove>(m);
@@ -944,6 +1003,37 @@ void Osd::handle_repop(ceph::ref_t<MOSDRepOp> m) {
     return;
   }
   if (PG* pg = find_pg(m->pgid)) pg->handle_repop(std::move(m));
+}
+
+void Osd::handle_recovery_msg(ceph::ref_t<Message> m) {
+  if (stopping_) return;
+  auto* fm = static_cast<MOSDFastDispatchOp*>(m.get());
+  if (!map_ || fm->get_map_epoch() > map_->get_epoch()) {
+    wait_for_map(fm->get_map_epoch(), [this, m] { handle_recovery_msg(m); });
+    return;
+  }
+  PG* pg = find_pg(fm->get_spg());
+  if (!pg) return;
+  switch (m->get_type()) {
+    case MSG_OSD_PG_PUSH: pg->handle_push(ceph::ref_cast<MOSDPGPush>(m)); break;
+    case MSG_OSD_PG_PULL: pg->handle_pull(ceph::ref_cast<MOSDPGPull>(m)); break;
+    case MSG_OSD_PG_PUSH_REPLY: pg->handle_push_reply(ceph::ref_cast<MOSDPGPushReply>(m)); break;
+    case MSG_OSD_PG_RECOVERY_DELETE:
+      pg->handle_recovery_delete(ceph::ref_cast<MOSDPGRecoveryDelete>(m));
+      break;
+    case MSG_OSD_PG_RECOVERY_DELETE_REPLY:
+      pg->handle_recovery_delete_reply(ceph::ref_cast<MOSDPGRecoveryDeleteReply>(m));
+      break;
+    case MSG_OSD_PG_SCAN: pg->handle_scan(ceph::ref_cast<MOSDPGScan>(m)); break;
+    case MSG_OSD_PG_BACKFILL: pg->handle_backfill(ceph::ref_cast<MOSDPGBackfill>(m)); break;
+    case MSG_OSD_PG_BACKFILL_REMOVE:
+      pg->handle_backfill_remove(ceph::ref_cast<MOSDPGBackfillRemove>(m));
+      break;
+    case MSG_OSD_REP_SCRUB: pg->handle_rep_scrub(ceph::ref_cast<MOSDRepScrub>(m)); break;
+    case MSG_OSD_REP_SCRUBMAP:
+      pg->handle_rep_scrub_map(ceph::ref_cast<MOSDRepScrubMap>(m));
+      break;
+  }
 }
 
 void Osd::handle_peering_op(std::shared_ptr<net::Msgr2Conn>, ceph::ref_t<Message> m) {
@@ -1032,17 +1122,54 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
       co_return;
     }
   }
-  // Objects being recovered are M4: hold the op until the interval changes.
+  // An object some shard misses: recover it first (as Ceph does for a
+  // degraded object). If that cannot finish now (interval change, object
+  // unfound), hold the op until the interval changes.
   if (pg->is_missing_anywhere(oid)) {
-    ++stats_.waited_for_pg;
-    waiting_for_pg_[spg].emplace_back(std::move(c), std::move(op));
-    co_return;
+    ++stats_.recovery_waits;
+    int rr = co_await pg->recover_object(oid);
+    pg = find_pg(spg);
+    if (!pg) co_return;
+    if (rr < 0) {
+      ++stats_.waited_for_pg;
+      waiting_for_pg_[spg].emplace_back(std::move(c), std::move(op));
+      co_return;
+    }
   }
 
   auto& lock = object_locks_[oid];
   if (!lock) lock = std::make_unique<rt::Mutex>();
   rt::Mutex* l = lock.get();
   co_await l->lock();
+  // A write to the chunk being scrubbed waits for it (lock released).
+  const bool is_write = op->get_flags() & CEPH_OSD_FLAG_WRITE;
+  while (is_write && (pg = find_pg(spg)) && pg->scrub_blocks(oid)) {
+    l->unlock();
+    if (l->idle()) object_locks_.erase(oid);
+    co_await pg->wait_scrub_range();
+    auto& lk = object_locks_[oid];  // the old one may be gone
+    if (!lk) lk = std::make_unique<rt::Mutex>();
+    l = lk.get();
+    co_await l->lock();
+  }
+  pg = find_pg(spg);
+  if (!pg) {
+    l->unlock();
+    if (l->idle()) object_locks_.erase(oid);
+    co_return;
+  }
+  // Scrub waits for the writes in flight in its chunk.
+  struct Inflight {
+    Osd* osd;
+    spg_t spg;
+    hobject_t oid;
+    bool on;
+    ~Inflight() {
+      if (on)
+        if (PG* p = osd->find_pg(spg)) p->write_finished(oid);
+    }
+  } inflight{this, spg, oid, is_write};
+  if (is_write) pg->write_started(oid);
   if (snap != CEPH_NOSNAP) {
     int sr = 0;
     snapid_t target = CEPH_NOSNAP;
@@ -1572,6 +1699,7 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
   out->writes = ctx.writes;
   stats_.writes += ctx.data_writes;
   out->info.exists = exists;
+  out->info.stored = !exists && !ctx.snapset.clones.empty();
   out->info.new_size = size;
   co_return result;
 }

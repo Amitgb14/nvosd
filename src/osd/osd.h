@@ -45,7 +45,7 @@ struct OsdConfig {
 
 struct OsdStats {
   uint64_t ops = 0, writes = 0, reads = 0, errors = 0, misdirected = 0, waited_for_map = 0;
-  uint64_t waited_for_pg = 0, dup_ops = 0, snaps_trimmed = 0;
+  uint64_t waited_for_pg = 0, dup_ops = 0, snaps_trimmed = 0, recovery_waits = 0;
 };
 
 class Osd {
@@ -71,6 +71,7 @@ class Osd {
 
   // ---- services for PGs (on the reactor)
   CephContext* cct() const { return cct_; }
+  rt::Reactor& reactor() { return reactor_; }
   int whoami() const { return cfg_.whoami; }
   Peers& peers() { return *peers_; }
   store::Store& store() { return *store_; }
@@ -88,6 +89,9 @@ class Osd {
     auto it = pgs_.find(pgid);
     return it == pgs_.end() ? nullptr : it->second.get();
   }
+  // The per-object op lock (client ops, recovery, backfill, snap trim).
+  rt::Task<void> lock_object(const hobject_t& oid);
+  void unlock_object(const hobject_t& oid);
   // Run fn on the reactor after delay seconds (unless we stop).
   void after(float delay, std::function<void()> fn);
   void pg_interval_change(spg_t pgid);
@@ -116,6 +120,7 @@ class Osd {
   void load_pgs();
   void handle_pg_create(ceph::ref_t<MOSDPGCreate2> m);
   void handle_repop(ceph::ref_t<MOSDRepOp> m);
+  void handle_recovery_msg(ceph::ref_t<Message> m);
   void handle_peering_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m);
   void run_pg_event(spg_t pgid, PGPeeringEventRef evt);
   PG* create_pg(const PGCreateInfo& ci);
@@ -163,6 +168,7 @@ class Osd {
   std::unique_ptr<WatchRegistry> watches_;
   rt::Task<void> watch_sweep_loop();
   rt::Task<void> snap_trim_loop();
+  rt::Task<void> scrub_sched_loop();
   rt::Task<bool> trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim);
   uint64_t trim_tid_ = 0;
 

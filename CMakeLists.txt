@@ -57,7 +57,9 @@ target_link_libraries(nvosd_net PUBLIC nvosd_rt ceph_deps)
 
 # The OSD: monitor session, OSDMap, boot, client op handling.
 add_library(nvosd_osd STATIC src/osd/mon_session.cc src/osd/osd.cc src/osd/cls_lock.cc
-  src/osd/peers.cc src/osd/pg.cc src/osd/watch.cc)
+  src/osd/peers.cc src/osd/pg.cc src/osd/watch.cc
+  src/osd/recovery.cc
+  src/osd/scrub.cc)
 # The cls_* API that Ceph's class plugins call: an object library, so every
 # function is in the binary (plugins reach them through dlopen, not links).
 add_library(nvosd_objclass OBJECT src/osd/objclass.cc)
@@ -87,6 +89,7 @@ add_subdirectory(tools/probe)
 add_subdirectory(tools/osd)
 add_subdirectory(tools/msgrtest)
 add_subdirectory(tools/diskbench)
+add_subdirectory(tools/store)
 
 enable_testing()
 find_package(GTest REQUIRED)

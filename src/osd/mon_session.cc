@@ -113,6 +113,7 @@ bool MonSession::ms_dispatch(Message* m) {
   switch (m->get_type()) {
     case CEPH_MSG_OSD_MAP:
     case MSG_OSD_PG_CREATE2:
+    case MSG_OSD_SCRUB2:
       break;
     default:
       return false;

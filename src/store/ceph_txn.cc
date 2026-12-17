@@ -64,7 +64,16 @@ int from_ceph(ceph::os::Transaction& t, Txn* out, std::string* err) {
         std::map<std::string, ceph::bufferlist> aset;
         i.decode_attrset(aset);
         const hobject_t& o = i.get_oid(op->oid).hobj;
-        for (auto& [k, v] : aset) out->setattr(o, k, std::move(v));
+        for (auto& [k, v] : aset) {
+          if (k == kVersionAttr) {
+            uint64_t ver;
+            auto p = v.cbegin();
+            ceph::decode(ver, p);
+            out->set_version(o, ver);
+          } else {
+            out->setattr(o, k, std::move(v));
+          }
+        }
         break;
       }
       case T::OP_RMATTR:

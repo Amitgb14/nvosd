@@ -16,7 +16,17 @@
 #include <string>
 
 #include "common/ostream_temp.h"
+#include "messages/MOSDPGBackfill.h"
+#include "messages/MOSDPGBackfillRemove.h"
+#include "messages/MOSDPGPull.h"
+#include "messages/MOSDPGPush.h"
+#include "messages/MOSDPGPushReply.h"
+#include "messages/MOSDPGRecoveryDelete.h"
+#include "messages/MOSDPGRecoveryDeleteReply.h"
+#include "messages/MOSDPGScan.h"
 #include "messages/MOSDRepOp.h"
+#include "messages/MOSDRepScrub.h"
+#include "messages/MOSDRepScrubMap.h"
 #include "messages/MOSDRepOpReply.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/PeeringState.h"
@@ -94,6 +104,9 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // How a write changes the object, for the PG log and stats.
   struct WriteInfo {
     bool existed = false, exists = false;
+    // The object stays in the store though not visible (a whiteout head
+    // keeping its clones): logged as MODIFY, so recovery copies it.
+    bool stored = false;
     uint64_t old_size = 0, new_size = 0;
     uint64_t bytes_written = 0;
     version_t old_user_version = 0;
@@ -119,12 +132,45 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // ---- replication, replica side
   void handle_repop(ceph::ref_t<MOSDRepOp> m);
 
+  // ---- recovery and backfill (recovery.cc)
+  // Bring oid up to date on every shard now (a client op waits for it):
+  // 0, or kCancelled (interval change, PG gone, or the object unfound).
+  rt::Task<int> recover_object(const hobject_t& oid);
+  // Messages from peers (the map epoch already reached).
+  void handle_push(ceph::ref_t<MOSDPGPush> m);
+  void handle_push_reply(ceph::ref_t<MOSDPGPushReply> m);
+  void handle_pull(ceph::ref_t<MOSDPGPull> m);
+  void handle_recovery_delete(ceph::ref_t<MOSDPGRecoveryDelete> m);
+  void handle_recovery_delete_reply(ceph::ref_t<MOSDPGRecoveryDeleteReply> m);
+  void handle_scan(ceph::ref_t<MOSDPGScan> m);
+  void handle_backfill(ceph::ref_t<MOSDPGBackfill> m);
+  void handle_backfill_remove(ceph::ref_t<MOSDPGBackfillRemove> m);
+
+  // ---- scrub (scrub.cc)
+  // Queue a scrub (ceph pg scrub/deep-scrub/repair); it starts when the
+  // PG is active+clean.
+  void request_scrub(bool deep, bool repair);
+  // Start a queued or due scrub (osd_scrub_min_interval,
+  // osd_deep_scrub_interval); true if one started.
+  bool maybe_start_scrub(utime_t now);
+  bool scrubbing() const { return scrub_active_; }
+  // A write to oid must wait for the chunk being scrubbed.
+  bool scrub_blocks(const hobject_t& oid) const;
+  rt::Task<void> wait_scrub_range();
+  // Client writes in flight (scrub waits for those in its chunk).
+  void write_started(const hobject_t& oid);
+  void write_finished(const hobject_t& oid);
+  void handle_rep_scrub(ceph::ref_t<MOSDRepScrub> m);
+  void handle_rep_scrub_map(ceph::ref_t<MOSDRepScrubMap> m);
+
   // ---- PeeringListener
   void prepare_write(pg_info_t& info, pg_info_t& last_written_info,
                      PastIntervals& past_intervals, PGLog& pglog, bool dirty_info,
                      bool dirty_big_info, bool need_write_epoch,
                      ObjectStore::Transaction& t) override;
-  void scrub_requested(scrub_level_t, scrub_type_t) override {}
+  void scrub_requested(scrub_level_t level, scrub_type_t type) override {
+    request_scrub(level == scrub_level_t::deep, type == scrub_type_t::do_repair);
+  }
   uint64_t get_snap_trimq_size() const override { return 0; }
   void send_cluster_message(int osd, MessageRef m, epoch_t epoch,
                             bool share_map_update = false) override;
@@ -224,6 +270,55 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
     bool reported = false;
   };
   ceph::ref_t<MOSDRepOp> make_repop(const Repop& r, pg_shard_t to);
+  // A backfill target gets a write's transaction only for objects backfill
+  // has reached (else only its log entry): as Ceph's should_send_op.
+  bool should_send_op(pg_shard_t peer, const hobject_t& oid) const;
+
+  // ---- recovery (recovery.cc)
+  // Replies we wait for, by (kind, osd, object).
+  enum WaitKind { kPull, kPush, kDelete, kScan, kBackfillAck, kScrubMap };
+  using WaitKey = std::tuple<int, int, hobject_t>;
+  struct Wait {
+    rt::Event done;
+    ceph::ref_t<Message> reply;  // null: cancelled
+  };
+  rt::Task<ceph::ref_t<Message>> await_reply(WaitKey k);
+  bool deliver(const WaitKey& k, ceph::ref_t<Message> m);
+  void cancel_recovery();
+  rt::Task<void> commit(ObjectStore::Transaction t);
+  rt::Task<void> recovery_loop();
+  rt::Task<void> backfill_loop();
+  rt::Task<int> do_recover_object(const hobject_t& oid);
+  // The object as pushes: its clones (when a head and with_clones), then
+  // itself; one push with "@absent" if we do not have it.
+  rt::Task<std::vector<PushOp>> build_pushes(const hobject_t& oid, eversion_t v,
+                                             bool with_clones);
+  rt::Task<PushOp> build_push(const hobject_t& oid, eversion_t v);
+  // Write pushed objects (replacing ours) into t; *absent if the source
+  // did not have the object.
+  void apply_pushes(const std::vector<PushOp>& pushes, ObjectStore::Transaction& t,
+                    bool* absent = nullptr);
+  void remove_with_clones(const hobject_t& head, ObjectStore::Transaction& t);
+  void send_push_reply(ceph::ref_t<MOSDPGPush> m);
+  // Recovery and backfill coroutines stop at an interval change (gen) or
+  // when the PG goes (alive).
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
+  uint64_t rec_gen_ = 0;
+  bool recovery_running_ = false, backfill_running_ = false;
+  std::map<WaitKey, std::shared_ptr<Wait>> waits_;
+  std::map<WaitKey, ceph::ref_t<Message>> early_replies_;
+  std::map<hobject_t, std::shared_ptr<rt::Event>> recovering_;
+  std::map<pg_shard_t, hobject_t> backfill_started_;  // per target: pushed up to
+
+  // ---- scrub (scrub.cc)
+  rt::Task<void> scrub_loop(bool deep, bool repair);
+  rt::Task<ScrubMap> build_scrub_map(hobject_t start, hobject_t end, bool deep);
+  rt::Task<int> repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t bad);
+  bool scrub_active_ = false;
+  bool scrub_queued_ = false, scrub_deep_queued_ = false, scrub_repair_queued_ = false;
+  hobject_t scrub_begin_, scrub_end_;               // the chunk writes wait for
+  std::shared_ptr<rt::Event> scrub_range_done_;     // set: the chunk is done
+  std::multiset<hobject_t> writes_inflight_;
   void repop_ack(ceph_tid_t tid, pg_shard_t from, eversion_t lcod);
   void reply_repop(const ceph::ref_t<MOSDRepOp>& m, eversion_t lc);
   void cancel_repops();
