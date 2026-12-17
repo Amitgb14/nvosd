@@ -24,10 +24,10 @@ What nvosd is built for (low latency of a single small request) shows at one
 client. A KV cache mostly moves large chunks in parallel, where that counts for
 little. For this use, nvosd needs (in order of what the numbers suggest):
 
-1. better replicated throughput for large writes. The OSDs used only 2-3 of
-   their 6 cores during these puts, so total CPU is not the limit; what is was
-   not investigated;
-2. better throughput for large reads in parallel (objects of 2 MiB and more);
+1. a faster way to find free space, and less fragmentation of it: see "Why the
+   large puts are slow" below;
+2. better throughput for large reads in parallel (objects of 2 MiB and more),
+   where fragmentation costs too;
 3. perhaps a data cache, though a real KV cache usually has one in front of it
    (LMCache's RAM tier).
 
@@ -50,6 +50,40 @@ Both were fixed on main during this work, by the session that develops nvosd.
   in rounds of create and delete, with about 3 GiB free, without trouble.
 
 All nvosd numbers below are from **27030b6**.
+
+### Why the large puts are slow: fragmented free space
+
+Profiled after the benchmark, on e484287 (27030b6 plus write pipelining),
+where size-3 puts of 1 MiB with 8 clients ran at 0.79-0.86 GB/s.
+
+The test cluster's OSDs had been through many 4K random-write tests, and their
+free space was in pieces: osd.0 issued about 150 disk writes per 1 MiB put.
+Such a put holds its core's only thread for about 1 ms before any I/O starts.
+
+The same store code on a private file (one shard, 3.5 GiB, one thread, 4
+writes or reads in flight, two runs each; "fragmented" = 4K holes, about 126
+pieces per MiB):
+
+| 1 MiB | Clean space | Fragmented | Fragmented, trial patch |
+|---|---|---|---|
+| Write, GB/s | 6.3-7.0 | 0.80 | 1.9-2.0 |
+| CPU per write, ms | 0.07-0.08 | 1.13 | 0.36 |
+| Read, GB/s | 6.1-7.4 | 2.1-2.2 | 2.1-2.2 |
+
+- `Store::allocate` looks for one free run long enough for the whole write,
+  testing one 4 KiB block at a time, and scans the entire bitmap before the
+  write is split. That is about 0.8 of the 1.13 ms. The trial patch remembers
+  the shortest length that was not found, until blocks are freed. It is not in
+  nvosd: this branch does not change nvosd's code.
+- The rest is mostly the cost of submitting about 126 small I/Os. Only less
+  fragmentation helps there, and with reads.
+
+So the put and large-read results here are for an aged, fragmented nvosd. A
+store that only ever held large chunks should fragment far less and do better,
+but that was not measured on a cluster. BlueStore's disk writes were small too
+(about 12 KiB on average), yet it was twice as fast; it spreads the work over
+more threads. The profiling scripts and the store benchmark are not in this
+repository.
 
 ## Method
 
@@ -329,8 +363,8 @@ through ctypes). It is good enough for this test, not for production.
   no real network. Absolute numbers say little about a real cluster, and size 3
   is at its worst here.
 - The datasets are small (512 MiB) because the OSDs are nearly full: BlueStore
-  70-75%, nvosd 55-70%, with nvosd's free space fragmented. How much that costs
-  nvosd was not measured. Repeated reads would hit BlueStore's and MinIO's
+  70-75%, nvosd 55-70%, with nvosd's free space fragmented, which costs
+  nvosd a lot (see "Why the large puts are slow"). Repeated reads would hit BlueStore's and MinIO's
   memory less often with a cache larger than RAM; the first reads are the
   better guide for that case.
 - Few samples for the largest loads: 4 per backend for 512 chunks and for 64
