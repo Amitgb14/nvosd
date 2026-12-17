@@ -99,6 +99,30 @@ drive. "Before" at 256 KiB is also lower than the 0.74 GB/s in the tables below
 Reads and time to first token were not measured again; the fix does not touch
 reads.
 
+**Separate areas for small and large writes** (24a0489 on the local branch
+store-frag, on top of the fix; not in this branch) were measured next. The same
+puts, 12 runs each, were slower than with the fix alone, while BlueStore did not
+change (1.72 GB/s at 1 MiB):
+
+| Puts, GB/s | With the fix | Fix + separate areas |
+|---|---|---|
+| Size 3, 256 KiB | 1.48 | 1.12 (0.99-1.22) |
+| Size 3, 1 MiB | 1.34 | 1.08 (0.97-1.16) |
+| Size 3, 2 MiB | 1.30 | 1.08 (1.01-1.22) |
+| Size 1, 256 KiB | 4.02 | 3.16 (2.37-4.56) |
+| Size 1, 1 MiB | 3.17 | 2.67 (2.17-3.22) |
+| Size 1, 2 MiB | 2.97 | 2.58 (2.08-3.03) |
+
+The OSDs held less data in the second run (54% full, not about 63%), so both
+versions were also run on identical copies of osd.0's store: every 1 MiB write
+was still split, and preparing one took 0.19-0.69 ms instead of 0.06 ms, with
+76 pieces instead of 37 on one shard and 41 instead of 40 on the other. The
+likely reason: old 4K data is spread over nearly every 4 MiB area, so on mount
+they count as small, and a split write searches the few others again for each
+piece. After 150,000 4K overwrites and deletes, 1 and 2 MiB puts ran at the same
+0.9-1.2 GB/s. A freshly formatted store, which the change is meant for, was not
+measured.
+
 So the put and large-read results below are for an aged, fragmented nvosd. A
 store that only ever held large chunks should fragment far less and do better,
 but that was not measured on a cluster. BlueStore's disk writes were small too
