@@ -252,6 +252,7 @@ struct Store::Impl {
       uint64_t& w = bitmap[i / 64];
       uint64_t m = 1ull << (i % 64);
       uint64_t c = i / kChunk;
+      chunk_dirty[c] = 1;
       if (v && !(w & m)) {
         w |= m;
         ++used_blocks;
@@ -266,6 +267,8 @@ struct Store::Impl {
   void reset_chunks() {
     chunk_used.assign((nblocks + kChunk - 1) / kChunk, 0);
     chunk_cls.assign(chunk_used.size(), kFreeChunk);
+    chunk_free_.assign(chunk_used.size(), ChunkFree());
+    chunk_dirty.assign(chunk_used.size(), 1);
   }
   enum class Area { kAny, kSmall, kNotSmall };
   bool area_ok(uint64_t c, Area a) const {
@@ -275,32 +278,87 @@ struct Store::Impl {
       default: return true;
     }
   }
-  // First run of n free blocks in [from, to) within the area: its first
-  // block, or UINT64_MAX. Skips chunks outside the area and full words.
-  // Small runs stay within one chunk.
-  uint64_t find_run(uint64_t from, uint64_t to, uint64_t n, Area a) const {
+  // Free space per chunk: the longest free run in it, and the free runs at
+  // its start and end; recomputed when the chunk changed (chunk_dirty).
+  // Searches skip chunks that cannot hold a run instead of walking bits.
+  struct ChunkFree {
+    uint32_t longest = 0, prefix = 0, suffix = 0;
+  };
+  std::vector<ChunkFree> chunk_free_;
+  std::vector<uint8_t> chunk_dirty;
+  uint64_t chunk_size(uint64_t c) const { return std::min(kChunk, nblocks - c * kChunk); }
+  const ChunkFree& chunk_free(uint64_t c) {
+    ChunkFree& f = chunk_free_[c];
+    if (!chunk_dirty[c]) return f;
+    chunk_dirty[c] = 0;
+    const uint64_t base = c * kChunk, sz = chunk_size(c);
+    f = ChunkFree();
+    if (chunk_used[c] == 0) {
+      f.longest = f.prefix = f.suffix = uint32_t(sz);
+      return f;
+    }
+    uint32_t run = 0;
+    bool in_prefix = true;
+    for (uint64_t i = 0; i < sz;) {
+      uint64_t w = bitmap[(base + i) / 64];
+      if (i % 64 == 0 && i + 64 <= sz && (w == 0 || w == ~0ull)) {  // whole word
+        if (w == 0) {
+          run += 64;
+        } else {
+          if (in_prefix) f.prefix = run;
+          in_prefix = false;
+          f.longest = std::max(f.longest, run);
+          run = 0;
+        }
+        i += 64;
+        continue;
+      }
+      if (bit(base + i)) {
+        if (in_prefix) f.prefix = run;
+        in_prefix = false;
+        f.longest = std::max(f.longest, run);
+        run = 0;
+      } else {
+        ++run;
+      }
+      ++i;
+    }
+    if (in_prefix) f.prefix = run;
+    f.longest = std::max(f.longest, run);
+    f.suffix = run;
+    return f;
+  }
+  // First run of n free blocks within the area, in chunks from from's up
+  // to to's: its first block, or UINT64_MAX. Runs may span chunks (not in
+  // the small area: small runs stay within one chunk).
+  uint64_t find_run(uint64_t from, uint64_t to, uint64_t n, Area a) {
     to = std::min(to, nblocks);
-    uint64_t run = 0;
-    for (uint64_t b = from; b < to;) {
-      uint64_t c = b / kChunk;
+    if (from >= to) return UINT64_MAX;
+    const uint64_t c1 = (to + kChunk - 1) / kChunk;
+    uint64_t carry = 0;  // free blocks just before this chunk, in the area
+    for (uint64_t c = from / kChunk; c < c1; ++c) {
       if (!area_ok(c, a)) {
-        run = 0;
-        b = (c + 1) * kChunk;
+        carry = 0;
         continue;
       }
-      if (a == Area::kSmall && b % kChunk == 0) run = 0;
-      if (b % 64 == 0 && bitmap[b / 64] == ~0ull) {
-        run = 0;
-        b += 64;
-        continue;
+      const ChunkFree& f = chunk_free(c);
+      const uint64_t base = c * kChunk, sz = chunk_size(c);
+      if (a != Area::kSmall && carry > 0 && carry + f.prefix >= n) return base - carry;
+      if (f.longest >= n) {  // in this chunk
+        uint64_t run = 0;
+        for (uint64_t b = base; b < base + sz;) {
+          if (b % 64 == 0 && bitmap[b / 64] == ~0ull) {
+            run = 0;
+            b += 64;
+            continue;
+          }
+          if (bit(b)) run = 0;
+          else if (++run == n) return b + 1 - n;
+          ++b;
+        }
       }
-      if (bit(b)) {
-        run = 0;
-        ++b;
-        continue;
-      }
-      if (++run == n) return b + 1 - n;
-      ++b;
+      if (a == Area::kSmall) continue;
+      carry = f.longest == sz ? carry + sz : f.suffix;
     }
     return UINT64_MAX;
   }
