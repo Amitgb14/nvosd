@@ -474,6 +474,51 @@ TEST_F(StoreTest, ReadsReturnTheIoBuffers) {
   });
 }
 
+// Large read buffers go back to the store when the last reference drops and
+// are used again: a new one costs the kernel page faults and zeroing (most
+// of io_submit's time for a 2 MiB read when the allocator has returned the
+// memory to the system).
+TEST_F(StoreTest, LargeReadBuffersAreReused) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    std::string da(1 << 20, '\0'), db(1 << 20, '\0');
+    for (size_t i = 0; i < da.size(); ++i) {
+      da[i] = char('a' + i % 23);
+      db[i] = char('A' + i % 19);
+    }
+    auto a = obj("a"), b = obj("b");
+    Txn t;
+    t.write(a, 0, bl(da));
+    t.write(b, 0, bl(db));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+
+    auto rd = [&](const hobject_t& o) -> rt::Task<ceph::bufferlist> {
+      ceph::bufferlist r;
+      EXPECT_EQ(co_await s->read(o, 0, 1 << 20, &r), 0);
+      co_return r;
+    };
+    EXPECT_EQ(str(co_await rd(a)), da);  // dropped at once
+    EXPECT_EQ(s->stats().read_buf_allocs, 1u);
+    ceph::bufferlist ra = co_await rd(a);  // the same buffer again
+    EXPECT_EQ(str(ra), da);
+    EXPECT_EQ(s->stats().read_buf_allocs, 1u);
+    ceph::bufferlist rb = co_await rd(b);  // ra still holds the first one
+    EXPECT_EQ(str(rb), db);
+    EXPECT_EQ(s->stats().read_buf_allocs, 2u);
+    ra.clear();
+    rb.clear();
+    EXPECT_EQ(str(co_await rd(b)), db);
+    EXPECT_EQ(str(co_await rd(a)), da);
+    EXPECT_EQ(s->stats().read_buf_allocs, 2u);
+
+    ceph::bufferlist kept = co_await rd(a);  // outlives the store
+    co_await s->close();
+    s.reset();
+    EXPECT_EQ(str(kept), da);
+  });
+}
+
 TEST_F(StoreTest, SecondOpenIsRefused) {
   run([&]() -> rt::Task<void> {
     EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);

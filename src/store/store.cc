@@ -6,14 +6,19 @@
 
 #include <algorithm>
 #include <unordered_set>
+#include <atomic>
 #include <chrono>
 #include <optional>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <random>
 #include <set>
 #include <utility>
 
+#include "common/deleter.h"
 #include "include/crc32c.h"
 #include "include/encoding.h"
 #include "rt/aligned.h"
@@ -131,6 +136,66 @@ void decode_extent(Extent& e, ceph::bufferlist::const_iterator& p) {
   decode(e.crc, p);
 }
 
+// Large read buffers, kept for reuse. A new one costs the kernel page
+// faults and zeroing when io_submit pins its pages; with tcmalloc returning
+// freed memory to the system that was three quarters of io_submit's time
+// for 2 MiB reads. A buffer comes back when the last bufferlist holding it
+// lets go, maybe on another thread (a messenger's), and the pool lives on
+// while any buffer is still out after the store has closed.
+class ReadBufPool {
+ public:
+  static constexpr uint64_t kMin = 128 << 10;  // smaller: the allocator's own
+  static constexpr unsigned kClasses = 8;      // 128 KiB to 16 MiB, powers of two
+  static constexpr uint64_t kKeep = 64 << 20;  // most bytes kept free
+
+  ~ReadBufPool() {
+    for (auto& f : free_)
+      for (char* p : f) std::free(p);
+  }
+
+  // An uninitialised buffer of n bytes (a multiple of kBlock), kBlock-aligned.
+  static ceph::bufferptr get(const std::shared_ptr<ReadBufPool>& self, uint64_t n) {
+    if (n < kMin || n > kMin << (kClasses - 1)) return ceph::buffer::create_aligned(n, kBlock);
+    unsigned c = 0;
+    while (kMin << c < n) ++c;
+    char* p = nullptr;
+    {
+      std::lock_guard l(self->m_);
+      if (auto& f = self->free_[c]; !f.empty()) {
+        p = f.back();
+        f.pop_back();
+        self->held_ -= kMin << c;
+      }
+    }
+    if (!p) {
+      p = static_cast<char*>(std::aligned_alloc(kBlock, kMin << c));
+      if (!p) throw std::bad_alloc();
+      self->allocs_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return ceph::buffer::claim_buffer(unsigned(n), p,
+                                      make_deleter([pool = self, p, c] { pool->put(p, c); }));
+  }
+  uint64_t allocs() const { return allocs_.load(std::memory_order_relaxed); }
+
+ private:
+  void put(char* p, unsigned c) {
+    {
+      std::lock_guard l(m_);
+      if (held_ + (kMin << c) <= kKeep) {
+        free_[c].push_back(p);
+        held_ += kMin << c;
+        return;
+      }
+    }
+    std::free(p);
+  }
+
+  std::mutex m_;
+  std::vector<char*> free_[kClasses];
+  uint64_t held_ = 0;
+  std::atomic<uint64_t> allocs_{0};
+};
+
 }  // namespace
 
 thread_local CommitProf g_commit_prof;
@@ -179,6 +244,7 @@ struct Store::Impl {
   // Freed allocations, usable after a checkpoint passes their lsn.
   std::multimap<uint64_t, std::pair<uint64_t, uint32_t>> pending_free;
   int active_reads = 0;
+  std::shared_ptr<ReadBufPool> read_bufs = std::make_shared<ReadBufPool>();
   uint64_t released_upto = 0;  // pending frees with lsn < this may be released
 
   // Log.
@@ -1583,7 +1649,7 @@ struct Store::Impl {
     int err = 0;
     std::vector<ceph::bufferptr> bufs;  // O_DIRECT needs aligned buffers
     bufs.reserve(pieces.size());
-    for (auto& pc : pieces) bufs.push_back(ceph::buffer::create_aligned(pc.span, kBlock));
+    for (auto& pc : pieces) bufs.push_back(ReadBufPool::get(read_bufs, pc.span));
     auto io = [](Impl* s, char* buf, size_t n, uint64_t at, rt::WaitGroup* g, int* er) -> rt::Task<void> {
       int rc = co_await s->pread_all(buf, n, at);
       if (rc < 0) *er = rc;
@@ -1946,6 +2012,7 @@ StoreStats Store::stats() const {
   s.data_bytes_used = m.used_blocks * kBlock;
   s.alloc_full_scans = m.alloc_full_scans;
   for (auto c : m.chunk_cls) (c == Impl::kSmallChunk ? s.small_chunks : c == Impl::kLargeChunk ? s.large_chunks : s.free_chunks)++;
+  s.read_buf_allocs = m.read_bufs->allocs();
   s.log_used = m.head_v - m.tail_v;
   s.log_size = m.sb.log_size;
   s.next_lsn = m.next_lsn;

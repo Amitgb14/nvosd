@@ -181,6 +181,7 @@ struct StoreStats {
   uint64_t data_bytes_used = 0;
   uint64_t small_chunks = 0, large_chunks = 0, free_chunks = 0;  // 4 MiB allocation areas
   uint64_t alloc_full_scans = 0;  // searches of all free space that found no run long enough
+  uint64_t read_buf_allocs = 0;   // large read buffers allocated (not reused)
   uint64_t log_used = 0, log_size = 0;
   uint64_t next_lsn = 0, durable_lsn = 0;
   uint64_t checkpoints = 0;
