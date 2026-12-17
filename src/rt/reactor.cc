@@ -307,7 +307,7 @@ void Reactor::run() {
     run_timers();
     run_posted();
     // Background work: when nothing else is ready, or when it waited too long.
-    if (!idle_.empty() && (ready_.empty() || Clock::now() - idle_.front().since >= kIdleMaxWait)) {
+    if (!idle_.empty() && (ready_.empty() || Clock::now() >= idle_.front().due)) {
       ready_.push_back(idle_.front().h);
       idle_.pop_front();
     }

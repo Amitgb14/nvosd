@@ -181,6 +181,7 @@ struct StoreStats {
   uint64_t replayed_records = 0;
   uint64_t flushes = 0;
   uint64_t split_writes = 0;  // writes put in pieces: no free run was long enough
+  uint64_t log_waits = 0, log_wait_us = 0;  // commits that waited for log space, and how long
 };
 
 class Store {

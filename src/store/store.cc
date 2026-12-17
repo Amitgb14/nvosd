@@ -152,6 +152,7 @@ struct Store::Impl {
   // Inline writes' data, still in the log: log offset -> pieces.
   std::map<uint64_t, uint32_t> log_refs;
   uint64_t split_writes = 0;  // writes put in pieces (fragmented free space)
+  uint64_t pending_free_blocks = 0;  // in pending_free: freed by the next checkpoint
   // Where the record being applied keeps its inline data (rWriteInline).
   uint64_t inline_base = 0;
   // Freed allocations, usable after a checkpoint passes their lsn.
@@ -181,6 +182,23 @@ struct Store::Impl {
   rt::Mutex space_lock;  // commits waiting for log space, in order
   bool ckpt_wanted = false;
   uint64_t checkpoints = 0, replayed = 0;
+  uint64_t log_waits = 0, log_wait_us = 0;  // commits that waited for log space
+
+  // How far the log is past the checkpoint trigger, 0..1 (1 at 90% full).
+  // The checkpoint runs in background slices; the fuller the log, the more
+  // of the reactor it takes, so that under full load it frees log space
+  // before commits must wait for it.
+  double ckpt_urgency() const {
+    double fill = double(head_v - tail_v) / double(sb.log_size);
+    double span = std::max(0.9 - opts.ckpt_at, 0.05);
+    return std::clamp((fill - opts.ckpt_at) / span, 0.0, 1.0);
+  }
+  auto ckpt_yield() {
+    double u = ckpt_urgency();
+    return r.yield_idle(std::chrono::duration_cast<rt::Clock::duration>(rt::Reactor::kIdleMaxWait * (1.0 - u)));
+  }
+  uint64_t ckpt_slice_bytes() const { return uint64_t(opts.ckpt_slice * (1 + 7 * ckpt_urgency())); }
+  uint64_t ckpt_slice_us_now() const { return uint64_t(opts.ckpt_slice_us * (1 + 7 * ckpt_urgency())); }
   uint64_t last_ckpt_bytes = 0, last_ckpt_us = 0;
   bool failed = false;
 
@@ -279,6 +297,7 @@ struct Store::Impl {
     if (--it->second == 0) {
       alloc_refs.erase(it);
       pending_free.emplace(lsn, std::make_pair(e.alloc, e.alloc_blocks));
+      pending_free_blocks += e.alloc_blocks;
     }
   }
   void rebuild_alloc() {
@@ -287,6 +306,7 @@ struct Store::Impl {
     alloc_refs.clear();
     log_refs.clear();
     pending_free.clear();
+    pending_free_blocks = 0;
     for (auto& [oid, on] : objects)
       for (auto& [off, e] : on.extents) mark_used(e);
   }
@@ -295,6 +315,7 @@ struct Store::Impl {
     while (!pending_free.empty() && pending_free.begin()->first < released_upto) {
       auto [off, n] = pending_free.begin()->second;
       set_bits((off - sb.data_off) / kBlock, n, false);
+      pending_free_blocks -= n;
       pending_free.erase(pending_free.begin());
     }
   }
@@ -565,8 +586,8 @@ struct Store::Impl {
     size_t mark = 0;
     auto t0 = std::chrono::steady_clock::now();
     auto pause = [&]() -> bool {
-      bool due = bl.length() - mark >= opts.ckpt_slice ||
-                 std::chrono::steady_clock::now() - t0 >= std::chrono::microseconds(opts.ckpt_slice_us);
+      bool due = bl.length() - mark >= ckpt_slice_bytes() ||
+                 std::chrono::steady_clock::now() - t0 >= std::chrono::microseconds(ckpt_slice_us_now());
       if (!due) return false;
       mark = bl.length();
       return true;
@@ -608,7 +629,7 @@ struct Store::Impl {
         if (k != om->end() && pause()) {
           hobject_t oid = it->first;
           std::string key = std::prev(k)->first;
-          co_await r.yield_idle();
+          co_await ckpt_yield();
           t0 = std::chrono::steady_clock::now();
           it = objects.find(oid);
           if (it == objects.end()) {  // removed meanwhile: go on after it
@@ -623,7 +644,7 @@ struct Store::Impl {
       if (gone) continue;
       if (pause()) {
         hobject_t oid = it->first;
-        co_await r.yield_idle();
+        co_await ckpt_yield();
         t0 = std::chrono::steady_clock::now();
         it = objects.upper_bound(oid);
         continue;
@@ -750,8 +771,11 @@ struct Store::Impl {
     auto put = [this, base, piece_size](const char* buf, size_t n, uint64_t piece) -> rt::Task<int> {
       auto t0 = rt::Clock::now();
       int rc = co_await pwrite_all(buf, n, base + piece * piece_size);
-      if (rc == 0 && opts.ckpt_write_mbps)
-        co_await r.sleep_until(t0 + std::chrono::nanoseconds(n * 1000 / opts.ckpt_write_mbps));
+      // Paced, less so the fuller the log (up to 4x the rate).
+      if (rc == 0 && opts.ckpt_write_mbps) {
+        double mbps = opts.ckpt_write_mbps * (1 + 3 * ckpt_urgency());
+        co_await r.sleep_until(t0 + std::chrono::nanoseconds(uint64_t(n * 1000 / mbps)));
+      }
       co_return rc;
     };
     uint32_t c = -1;
@@ -772,9 +796,9 @@ struct Store::Impl {
         if (piece > 0 && pos % piece_size == 0) {  // a full piece after the first
           if (int rc = co_await put(cur.data(), piece_size, piece); rc < 0) co_return rc;
           since = 0;
-        } else if ((since += k) >= opts.ckpt_slice) {
+        } else if ((since += k) >= ckpt_slice_bytes()) {
           since = 0;
-          co_await r.yield_idle();
+          co_await ckpt_yield();
         }
       }
     }
@@ -933,7 +957,12 @@ struct Store::Impl {
 
   void maybe_checkpoint() {
     if (ckpt_wanted || ckpt_lock.locked()) return;
-    if (double(head_v - tail_v) < opts.ckpt_at * double(sb.log_size)) return;
+    // When the log fills, or when much freed space waits for a checkpoint
+    // (large objects deleted or overwritten take little log space).
+    bool log_full = double(head_v - tail_v) >= opts.ckpt_at * double(sb.log_size);
+    bool frees = pending_free_blocks >= nblocks / 8 ||
+                 (pending_free_blocks > 0 && pending_free_blocks >= nblocks - used_blocks);
+    if (!log_full && !frees) return;
     ckpt_wanted = true;
     rt::spawn(checkpoint());
   }
@@ -1246,6 +1275,8 @@ struct Store::Impl {
     };
     bool space_locked = false;
     if (!space_lock.idle() || !have_space()) {
+      auto w0 = rt::Clock::now();
+      ++log_waits;
       co_await space_lock.lock();
       space_locked = true;
       while (!have_space()) {
@@ -1258,6 +1289,7 @@ struct Store::Impl {
           co_return -EIO;
         }
       }
+      log_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(rt::Clock::now() - w0).count();
     }
 
     std::vector<std::pair<rt::AlignedBuf, uint64_t>> recs;  // buffer, vpos
@@ -1728,6 +1760,8 @@ StoreStats Store::stats() const {
   s.replayed_records = m.replayed;
   s.flushes = m.flushes;
   s.split_writes = m.split_writes;
+  s.log_waits = m.log_waits;
+  s.log_wait_us = m.log_wait_us;
   return s;
 }
 

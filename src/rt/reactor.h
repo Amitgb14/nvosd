@@ -111,18 +111,20 @@ class Reactor {
   }
 
   // Background work: resume when the reactor has nothing else to do (a
-  // pass that found no ready task), or after kIdleMaxWait at the latest so
-  // that it finishes under full load. Each slice between yields should be
+  // pass that found no ready task), or after max_wait at the latest so
+  // that it finishes under full load (shorter for urgent background work:
+  // 0 resumes it on the next pass). Each slice between yields should be
   // short: whatever arrives meanwhile waits for it.
   static constexpr auto kIdleMaxWait = std::chrono::milliseconds(1);
-  auto yield_idle() {
+  auto yield_idle(Clock::duration max_wait = kIdleMaxWait) {
     struct A {
       Reactor& r;
+      Clock::duration w;
       bool await_ready() noexcept { return false; }
-      void await_suspend(std::coroutine_handle<> h) { r.idle_.push_back({Clock::now(), h}); }
+      void await_suspend(std::coroutine_handle<> h) { r.idle_.push_back({Clock::now() + w, h}); }
       void await_resume() noexcept {}
     };
-    return A{*this};
+    return A{*this, max_wait};
   }
 
   // Timers.
@@ -190,7 +192,7 @@ class Reactor {
 
   std::deque<std::coroutine_handle<>> ready_;
   struct IdleWaiter {
-    Clock::time_point since;
+    Clock::time_point due;  // resume by then even under load
     std::coroutine_handle<> h;
   };
   std::deque<IdleWaiter> idle_;  // yield_idle()

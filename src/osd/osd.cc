@@ -792,7 +792,8 @@ rt::Task<void> Osd::pg_summary_loop() {
         auto st = store_->stats();
         std::cerr << "  store: " << st.checkpoints << " checkpoints, last " << st.last_ckpt_bytes / 1024
                   << " KiB in " << st.last_ckpt_us / 1000 << " ms; log " << st.log_used / 1048576
-                  << " of " << st.log_size / 1048576 << " MiB\n";
+                  << " of " << st.log_size / 1048576 << " MiB; " << st.log_waits
+                  << " commits waited for log space, " << st.log_wait_us / 1000 << " ms in all\n";
       }
       for (auto& w : g_slowest)
         std::cerr << "  slow: total " << int(w.total) << " sent " << int(w.sent) << " logged "
