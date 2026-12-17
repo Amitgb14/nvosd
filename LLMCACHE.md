@@ -150,6 +150,29 @@ The copies are the cleaner comparison: on the cluster, "with the fix" ran on
 fuller OSDs (about 63%) than the three later versions (54%). Left out: the 8 runs
 of size 1 at 1 and 2 MiB in the first pass, when the SSD had slowed down.
 
+**Reads on the third version** (88164a6), measured together with BlueStore: size
+3, chunks written just before, 256 MiB per dataset (the BlueStore OSDs had no
+room for 512), 4-5 rounds, median (range), GB/s. Raw data:
+`bench/kvcache/results/reads-88164a6.jsonl.xz`.
+
+| Reads | nvosd | BlueStore |
+|---|---|---|
+| First, 1 client, 256 KiB | 0.86 (0.80-0.92) | 0.63 (0.62-0.68) |
+| First, 1 client, 1 MiB | 1.50 (1.20-1.53) | 0.97 (0.85-1.07) |
+| First, 1 client, 2 MiB | 1.69 (1.56-1.76) | 1.09 (1.00-1.13) |
+| First, 8 clients, 256 KiB | 4.45 (3.50-4.77) | 3.84 (3.57-3.92) |
+| First, 8 clients, 1 MiB | 4.63 (4.43-4.75) | 4.81 (4.24-5.08) |
+| First, 8 clients, 2 MiB | 3.75 (3.56-4.08) | 4.63 (4.19-4.66) |
+| Repeat, 8 clients, 256 KiB | 4.89 (4.78-5.06) | 10.61 (10.43-11.09) |
+| Repeat, 8 clients, 1 MiB | 5.10 (4.87-5.52) | 12.22 (11.96-12.47) |
+| Repeat, 8 clients, 2 MiB | 4.19 (3.96-4.29) | 8.07 (7.92-8.17) |
+
+With 8 clients, first reads are 5-9% above the tables below, but BlueStore's rose
+by 7-15% too, so this shows no gain from the new allocation. And nvosd still
+trails at 2 MiB although its disk reads were larger than BlueStore's (44-91 KiB
+on average against 11-15): with chunks written by this version, fragmentation is
+not what holds back large parallel reads. What does was not investigated.
+
 So the put and large-read results below are for an aged, fragmented nvosd. A
 store that only ever held large chunks should fragment far less and do better,
 but that was not measured on a cluster. BlueStore's disk writes were small too
