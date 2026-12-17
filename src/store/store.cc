@@ -1,7 +1,6 @@
 #include "store/store.h"
 
 #include <fcntl.h>
-#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -133,6 +132,7 @@ struct Store::Impl {
   std::string path;
   StoreOptions opts;
   int fd = -1;
+  uint64_t base = 0;  // where this store starts on the device (its shard's region)
   Superblock sb;
   rt::Reactor& r = rt::Reactor::current();
 
@@ -186,11 +186,11 @@ struct Store::Impl {
   }
 
   rt::Task<int> pwrite_all(const char* buf, size_t len, uint64_t off) {
-    long res = co_await r.pwrite(fd, buf, len, off);
+    long res = co_await r.pwrite(fd, buf, len, base + off);
     co_return res == long(len) ? 0 : (res < 0 ? int(res) : -EIO);
   }
   rt::Task<int> pread_all(char* buf, size_t len, uint64_t off) {
-    long res = co_await r.pread(fd, buf, len, off);
+    long res = co_await r.pread(fd, buf, len, base + off);
     co_return res == long(len) ? 0 : (res < 0 ? int(res) : -EIO);
   }
 
@@ -1207,24 +1207,84 @@ Store::~Store() {
 }
 
 namespace {
-// Opens the device and takes an exclusive lock on it, so that two
-// processes never write one store. -errno on failure (-EBUSY if locked).
-int open_device(const std::string& path, Durability d, bool create) {
+// The shard table: a device split into regions, one store each (one per
+// OSD core). At offset 0, in place of a store's superblock; a device
+// without it holds one store at offset 0 (the format before shards).
+constexpr uint64_t kShardMagic = 0x3144524148535644ull;  // "DVSHARD1"
+constexpr uint64_t kShardTable = 1 << 20;               // regions start here
+
+struct ShardTable {
+  uint32_t shards = 1;
+  uint64_t region = 0;  // bytes per region (0: one store, the whole device)
+  uint64_t base(unsigned i) const { return region ? kShardTable + i * region : 0; }
+};
+
+// Opens the device. Each store takes a write lock on its first byte (an
+// open-file-description lock: one per open, so the cores of one OSD each
+// lock their own region, and a second process finds them taken); mkfs
+// locks the whole device. -errno on failure (-EBUSY if locked).
+int open_device(const std::string& path, bool create) {
   int flags = O_RDWR | O_DIRECT | O_CLOEXEC | (create ? O_CREAT : 0);
   int fd = ::open(path.c_str(), flags, 0600);
-  if (fd < 0) return -errno;
-  if (::flock(fd, LOCK_EX | LOCK_NB) < 0) {
-    int e = errno == EWOULDBLOCK ? EBUSY : errno;
-    ::close(fd);
-    return -e;
+  return fd < 0 ? -errno : fd;
+}
+int lock_range(int fd, uint64_t off, uint64_t len) {
+  struct flock fl{};
+  fl.l_type = F_WRLCK;
+  fl.l_whence = SEEK_SET;
+  fl.l_start = off;
+  fl.l_len = len;
+  if (::fcntl(fd, F_OFD_SETLK, &fl) < 0) return errno == EAGAIN || errno == EACCES ? -EBUSY : -errno;
+  return 0;
+}
+
+// Reads the shard table (synchronously). No table: one store.
+int read_table(int fd, ShardTable* t) {
+  rt::AlignedBuf b(kBlock);
+  if (::pread(fd, b.data(), kBlock, 0) != ssize_t(kBlock)) return -EIO;
+  uint64_t magic;
+  std::memcpy(&magic, b.data(), 8);
+  if (magic != kShardMagic) {
+    *t = ShardTable{};
+    return 0;
   }
-  return fd;
+  uint32_t c;
+  std::memcpy(&t->shards, b.data() + 8, 4);
+  std::memcpy(&t->region, b.data() + 12, 8);
+  std::memcpy(&c, b.data() + 20, 4);
+  if (crc(b.data(), 20) != c || t->shards == 0 || t->region == 0) return -EINVAL;
+  return 0;
 }
 }  // namespace
 
-rt::Task<int> Store::mkfs(const std::string& path, uint64_t size, StoreOptions opts) {
-  int fd = open_device(path, opts.durability, true);
+int Store::shards(const std::string& path, unsigned* n, std::string* err) {
+  int fd = open_device(path, false);
+  if (fd < 0) {
+    *err = path + ": " + std::strerror(-fd);
+    return fd;
+  }
+  ShardTable t;
+  int r = read_table(fd, &t);
+  ::close(fd);
+  if (r < 0) {
+    *err = path + ": bad shard table";
+    return r;
+  }
+  *n = t.shards;
+  return 0;
+}
+
+// One store in [base, base + size) of fd.
+static rt::Task<int> mkfs_region(int fd, uint64_t base, uint64_t size, StoreOptions opts);
+
+rt::Task<int> Store::mkfs(const std::string& path, uint64_t size, StoreOptions opts,
+                          unsigned shards) {
+  int fd = open_device(path, true);
   if (fd < 0) co_return fd;
+  if (int r = lock_range(fd, 0, 0); r < 0) {
+    ::close(fd);
+    co_return r;
+  }
   struct stat st;
   fstat(fd, &st);
   if (S_ISREG(st.st_mode)) {
@@ -1236,8 +1296,40 @@ rt::Task<int> Store::mkfs(const std::string& path, uint64_t size, StoreOptions o
     size = lseek(fd, 0, SEEK_END);
   }
   size = size / kBlock * kBlock;
-  auto impl = std::make_unique<Impl>();
+  int rc = 0;
+  if (shards <= 1) {
+    rc = co_await mkfs_region(fd, 0, size, opts);
+  } else {
+    // Regions of 1 MiB multiples. Each shard holds about 1/shards of the
+    // objects: its log and checkpoint slots shrink with it.
+    uint64_t region = (size - kShardTable) / shards / kShardTable * kShardTable;
+    StoreOptions o = opts;
+    uint64_t log = opts.log_size ? opts.log_size : size / 8;
+    o.log_size = std::min(std::max<uint64_t>(log / shards, 64 << 20), region / 4);
+    o.ckpt_slot_size = std::min(std::max<uint64_t>(opts.ckpt_slot_size / shards, 32 << 20), region / 8);
+    for (unsigned i = 0; i < shards && rc == 0; ++i)
+      rc = co_await mkfs_region(fd, kShardTable + i * region, region, o);
+    if (rc == 0) {
+      rt::AlignedBuf b(kBlock);
+      std::memset(b.data(), 0, kBlock);
+      uint32_t n = shards;
+      std::memcpy(b.data(), &kShardMagic, 8);
+      std::memcpy(b.data() + 8, &n, 4);
+      std::memcpy(b.data() + 12, &region, 8);
+      uint32_t c = crc(b.data(), 20);
+      std::memcpy(b.data() + 20, &c, 4);
+      if (::pwrite(fd, b.data(), kBlock, 0) != ssize_t(kBlock)) rc = errno ? -errno : -EIO;
+    }
+  }
+  if (rc == 0) rc = ::fsync(fd) < 0 ? -errno : 0;
+  ::close(fd);
+  co_return rc;
+}
+
+static rt::Task<int> mkfs_region(int fd, uint64_t base, uint64_t size, StoreOptions opts) {
+  auto impl = std::make_unique<Store::Impl>();
   impl->fd = fd;
+  impl->base = base;
   impl->opts = opts;
   auto& sb = impl->sb;
   sb.store_id = std::random_device{}() | uint64_t(std::random_device{}()) << 32;
@@ -1248,10 +1340,7 @@ rt::Task<int> Store::mkfs(const std::string& path, uint64_t size, StoreOptions o
   sb.log_off = kBlock + 2 * sb.ckpt_size;
   sb.log_size = rt::align_up(opts.log_size ? opts.log_size : size / 8);
   sb.data_off = sb.log_off + sb.log_size;
-  if (sb.data_off + 16 * kBlock > size) {
-    ::close(fd);
-    co_return -ENOSPC;
-  }
+  if (sb.data_off + 16 * kBlock > size) co_return -ENOSPC;
   sb.data_size = size - sb.data_off;
 
   ceph::bufferlist bl;
@@ -1270,21 +1359,37 @@ rt::Task<int> Store::mkfs(const std::string& path, uint64_t size, StoreOptions o
     rc = co_await impl->pwrite_all(zero.data(), kBlock, sb.ckpt_off[1]);
   }
   if (rc == 0) rc = co_await impl->pwrite_all(b.data(), kBlock, 0);
-  if (rc == 0) rc = ::fsync(fd) < 0 ? -errno : 0;
-  ::close(fd);
-  impl->fd = -1;
+  impl->fd = -1;  // the caller's
   co_return rc;
 }
 
 rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptions opts,
-                                             std::string* err) {
+                                             std::string* err, unsigned shard) {
   auto impl = std::make_unique<Impl>();
   impl->path = path;
   impl->opts = opts;
-  impl->fd = open_device(path, opts.durability, false);
+  impl->fd = open_device(path, false);
   if (impl->fd < 0) {
-    *err = path + ": " + (impl->fd == -EBUSY ? std::string("in use by another process")
-                                            : std::string(std::strerror(-impl->fd)));
+    *err = path + ": " + std::strerror(-impl->fd);
+    co_return nullptr;
+  }
+  ShardTable table;
+  if (read_table(impl->fd, &table) < 0) {
+    *err = path + ": bad shard table";
+    ::close(impl->fd);
+    co_return nullptr;
+  }
+  if (shard >= table.shards) {
+    *err = path + ": no shard " + std::to_string(shard) + " (the store has " +
+           std::to_string(table.shards) + ")";
+    ::close(impl->fd);
+    co_return nullptr;
+  }
+  impl->base = table.base(shard);
+  if (int r = lock_range(impl->fd, impl->base, 1); r < 0) {
+    *err = path + (table.shards > 1 ? " shard " + std::to_string(shard) : std::string()) + ": " +
+           (r == -EBUSY ? std::string("in use by another process") : std::string(std::strerror(-r)));
+    ::close(impl->fd);
     co_return nullptr;
   }
   Store* s = new Store(std::move(impl));
@@ -1387,7 +1492,7 @@ int Store::read_now(const hobject_t& o, uint64_t off, uint64_t len, ceph::buffer
     uint64_t a = disk / kBlock * kBlock;
     uint64_t b = rt::align_up(disk + (hi - lo));
     rt::AlignedBuf buf(b - a);
-    ssize_t k = ::pread(impl_->fd, buf.data(), b - a, a);
+    ssize_t k = ::pread(impl_->fd, buf.data(), b - a, impl_->base + a);
     if (k != ssize_t(b - a)) return k < 0 ? -errno : -EIO;
     std::memcpy(result.c_str() + (lo - off), buf.data() + (disk - a), hi - lo);
   }

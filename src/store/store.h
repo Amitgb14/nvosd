@@ -178,11 +178,16 @@ struct StoreStats {
 
 class Store {
  public:
-  // Format a device or image file (created/extended to size bytes if a file).
-  static rt::Task<int> mkfs(const std::string& path, uint64_t size, StoreOptions opts);
-  // Mount: load the checkpoint, replay the log. *err explains failures.
+  // Format a device or image file (created/extended to size bytes if a
+  // file) as `shards` stores, one per OSD core, each in its own region.
+  static rt::Task<int> mkfs(const std::string& path, uint64_t size, StoreOptions opts,
+                            unsigned shards = 1);
+  // How many shards the device was formatted with. Blocking.
+  static int shards(const std::string& path, unsigned* n, std::string* err);
+  // Mount one shard: load its checkpoint, replay its log. Shards are
+  // independent stores; each is used from one thread. *err explains failures.
   static rt::Task<std::unique_ptr<Store>> open(const std::string& path, StoreOptions opts,
-                                               std::string* err);
+                                               std::string* err, unsigned shard = 0);
   ~Store();
 
   // Apply and make durable. Returns 0 or -errno (-ENOSPC, -EIO).
@@ -203,8 +208,9 @@ class Store {
   rt::Task<void> close();  // checkpoint, wait for I/O, close the device
   StoreStats stats() const;
 
- private:
   struct Impl;
+
+ private:
   explicit Store(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
 };

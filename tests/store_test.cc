@@ -753,3 +753,63 @@ TEST_F(StoreTest, CloneSharesDataAndSurvivesReplay) {
     }
   });
 }
+
+// A device formatted for 4 OSD cores: 4 independent stores, each in its
+// own region, locked on its own, replayed on its own.
+TEST_F(StoreTest, ShardsAreSeparateStores) {
+  run([&]() -> rt::Task<void> {
+    constexpr unsigned kShards = 4;
+    EXPECT_EQ(co_await Store::mkfs(path, 256 << 20, opts, kShards), 0);
+    unsigned n = 0;
+    std::string err;
+    EXPECT_EQ(Store::shards(path, &n, &err), 0) << err;
+    EXPECT_EQ(n, kShards);
+    std::vector<std::unique_ptr<Store>> s;
+    for (unsigned i = 0; i < kShards; ++i) {
+      s.push_back(co_await Store::open(path, opts, &err, i));
+      EXPECT_TRUE(s.back()) << err;
+    }
+    // Same names in every shard, different data (small and in extents).
+    auto data = [](unsigned shard, int k) {
+      return std::string(k % 2 ? 100 : 70000, char('a' + shard)) + std::to_string(k);
+    };
+    for (int k = 0; k < 40; ++k)
+      for (unsigned i = 0; i < kShards; ++i) {
+        Txn t;
+        t.write(obj("o" + std::to_string(k)), 0, bl(data(i, k)));
+        EXPECT_EQ(co_await s[i]->commit(std::move(t)), 0);
+      }
+    auto again = co_await Store::open(path, opts, &err, 1);
+    EXPECT_FALSE(again);
+    EXPECT_NE(err.find("in use"), std::string::npos) << err;
+    EXPECT_FALSE(co_await Store::open(path, opts, &err, kShards));
+    EXPECT_LT(co_await Store::mkfs(path, 256 << 20, opts, kShards), 0);
+    // Shard 2 "crashes" (no close: its log is replayed); the others close.
+    for (unsigned i = 0; i < kShards; ++i)
+      if (i != 2) co_await s[i]->close();
+    s.clear();
+    for (unsigned i = 0; i < kShards; ++i) {
+      auto st = co_await Store::open(path, opts, &err, i);
+      EXPECT_TRUE(st) << err;
+      if (!st) co_return;
+      EXPECT_EQ(st->stats().objects, 40u);
+      if (i == 2) EXPECT_EQ(st->stats().replayed_records, 40u);
+      for (int k = 0; k < 40; ++k)
+        EXPECT_EQ(co_await read_all(*st, obj("o" + std::to_string(k))), data(i, k));
+      co_await st->close();
+    }
+  });
+}
+
+TEST_F(StoreTest, UnshardedStoreIsShardZero) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    unsigned n = 0;
+    std::string err;
+    EXPECT_EQ(Store::shards(path, &n, &err), 0);
+    EXPECT_EQ(n, 1u);
+    EXPECT_FALSE(co_await Store::open(path, opts, &err, 1));
+    auto s = co_await open();
+    co_await s->close();
+  });
+}

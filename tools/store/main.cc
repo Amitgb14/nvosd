@@ -6,9 +6,13 @@
 //   nvosd-store PATH rm POOL NAME [SNAP]         remove the object (this copy)
 //   nvosd-store PATH setattr POOL NAME KEY VAL   set a user xattr (this copy)
 //   nvosd-store PATH setomap POOL NAME KEY VAL   set an omap value (this copy)
-// SNAP: a clone id (default: the head).
+// SNAP: a clone id (default: the head). A store formatted for several OSD
+// cores has one store per core: list shows them all, the others change the
+// core's store that holds the object.
 #include <cstring>
 #include <iostream>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -50,40 +54,60 @@ int main(int argc, char** argv) {
     std::string err;
     store::StoreOptions opts;
     opts.durability = store::Durability::kFlush;
-    auto s = co_await store::Store::open(path, opts, &err);
-    if (!s) {
-      std::cerr << "open " << path << ": " << err << "\n";
+    unsigned n = 1;
+    if (store::Store::shards(path, &n, &err) < 0) {
+      std::cerr << err << "\n";
       rc = 1;
       co_return;
     }
-    auto objs = all_objects(*s);
-    if (cmd == "list") {
-      for (auto& o : objs) {
-        if (a.size() > 2 && o.pool != std::stoll(a[2])) continue;
-        const store::Onode* on = s->lookup(o);
-        std::cout << o.pool << " " << (o.oid.name.empty() ? "<pgmeta>" : o.oid.name) << " "
-                  << (o.snap == CEPH_NOSNAP ? std::string("head") : std::to_string(uint64_t(o.snap)))
-                  << " size " << on->size << " v " << on->version << "\n";
+    std::vector<std::unique_ptr<store::Store>> stores;
+    for (unsigned i = 0; i < n; ++i) {
+      auto s = co_await store::Store::open(path, opts, &err, i);
+      if (!s) {
+        std::cerr << "open " << path << ": " << err << "\n";
+        rc = 1;
+        for (auto& o : stores) co_await o->close();
+        co_return;
       }
-      co_await s->close();
+      stores.push_back(std::move(s));
+    }
+    auto close_all = [&]() -> rt::Task<void> {
+      for (auto& o : stores) co_await o->close();
+    };
+    if (cmd == "list") {
+      for (auto& s : stores) {
+        for (auto& o : all_objects(*s)) {
+          if (a.size() > 2 && o.pool != std::stoll(a[2])) continue;
+          const store::Onode* on = s->lookup(o);
+          std::cout << o.pool << " " << (o.oid.name.empty() ? "<pgmeta>" : o.oid.name) << " "
+                    << (o.snap == CEPH_NOSNAP ? std::string("head") : std::to_string(uint64_t(o.snap)))
+                    << " size " << on->size << " v " << on->version << "\n";
+        }
+      }
+      co_await close_all();
       co_return;
     }
     if (a.size() < 4) {
       rc = usage();
-      co_await s->close();
+      co_await close_all();
       co_return;
     }
     int64_t pool = std::stoll(a[2]);
     const std::string& name = a[3];
     snapid_t snap = CEPH_NOSNAP;
     if ((cmd == "corrupt" || cmd == "rm") && a.size() > 4) snap = std::stoull(a[4]);
-    const hobject_t* target = nullptr;
-    for (auto& o : objs)
-      if (o.pool == pool && o.oid.name == name && o.snap == snap) target = &o;
+    std::optional<hobject_t> target;
+    store::Store* s = nullptr;
+    for (auto& st : stores)
+      for (auto& o : all_objects(*st))
+        if (o.pool == pool && o.oid.name == name && o.snap == snap) {
+          target = o;
+          s = st.get();
+        }
     if (!target) {
       std::cerr << "no object " << pool << "/" << name << "\n";
       rc = 1;
-      co_await s->close();
+      co_await close_all();
       co_return;
     }
     store::Txn t;
@@ -103,7 +127,7 @@ int main(int argc, char** argv) {
       t.omap_setkeys(*target, {{a[4], std::move(bl)}});
     } else {
       rc = usage();
-      co_await s->close();
+      co_await close_all();
       co_return;
     }
     int r = co_await s->commit(std::move(t));
@@ -113,7 +137,7 @@ int main(int argc, char** argv) {
     } else {
       std::cout << cmd << " " << pool << "/" << name << ": done\n";
     }
-    co_await s->close();
+    co_await close_all();
   });
   reactor.run();
   return rc;
