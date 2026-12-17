@@ -35,6 +35,16 @@
 
 namespace nvosd::osd {
 
+// Where a PG's objects end in the store's (hobject_t) order: as
+// pg_t::get_hobj_end, except for a pool's last PG, for which that is the
+// maximum object, past the pool and into every later pool's objects. Here
+// it ends where the next pool begins.
+inline hobject_t pg_objects_end(const pg_t& pgid, unsigned pg_num) {
+  hobject_t e = pgid.get_hobj_end(pg_num);
+  if (e.is_max()) return hobject_t(object_t(), "", 0, 0, int64_t(pgid.pool()) + 1, "");
+  return e;
+}
+
 class Osd;
 
 // Latency histogram, 1 µs .. ~16 s in 1/4-octave buckets (debugging).
@@ -296,6 +306,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   rt::Task<PushOp> build_push(const hobject_t& oid, eversion_t v);
   // Write pushed objects (replacing ours) into t; *absent if the source
   // did not have the object.
+  bool owns(const hobject_t& o) const;
   void apply_pushes(const std::vector<PushOp>& pushes, ObjectStore::Transaction& t,
                     bool* absent = nullptr);
   void remove_with_clones(const hobject_t& head, ObjectStore::Transaction& t);

@@ -200,7 +200,7 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
 
   const pg_pool_t& pool = ps_.get_pgpool().info;
   const hobject_t pg_begin = pgid_.pgid.get_hobj_start();
-  const hobject_t pg_end = pgid_.pgid.get_hobj_end(pool.get_pg_num());
+  const hobject_t pg_end = pg_objects_end(pgid_.pgid, pool.get_pg_num());
   std::vector<pg_shard_t> shards(ps_.get_acting_recovery_backfill().begin(),
                                  ps_.get_acting_recovery_backfill().end());
   uint64_t shallow_errors = 0, deep_errors = 0, fixed = 0, objects = 0;

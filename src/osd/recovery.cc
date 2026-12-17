@@ -160,11 +160,23 @@ void PG::remove_with_clones(const hobject_t& head, ObjectStore::Transaction& t) 
   t.remove(c, ghobject_t(head, ghobject_t::NO_GEN, pgid_.shard));
 }
 
+// Recovery and backfill only ever change objects of this PG: anything else
+// sent to us is a bug on the sender's side (it would change another PG's,
+// or another pool's, objects), refused here.
+bool PG::owns(const hobject_t& o) const {
+  unsigned pg_num = ps_.get_pgpool().info.get_pg_num();
+  if (pgid_.pgid.contains(pgid_.get_split_bits(pg_num), o)) return true;
+  lderr(osd_.cct()) << "pg " << pgid_ << ": refusing a recovery change to " << o
+                    << ", not in this PG" << dendl;
+  return false;
+}
+
 void PG::apply_pushes(const std::vector<PushOp>& pushes, ObjectStore::Transaction& t,
                       bool* absent) {
   coll_t c(pgid_);
   auto g = [&](const hobject_t& o) { return ghobject_t(o, ghobject_t::NO_GEN, pgid_.shard); };
   for (auto& p : pushes) {
+    if (!owns(p.soid)) continue;
     if (p.attrset.count(kAbsentAttr)) {
       if (absent) *absent = true;
       continue;
@@ -450,6 +462,7 @@ void PG::handle_recovery_delete(ceph::ref_t<MOSDPGRecoveryDelete> m) {
   if (ps_.get_primary().osd != m->from.osd) return;
   ObjectStore::Transaction t;
   for (auto& [oid, v] : m->objects) {
+    if (!owns(oid)) continue;
     remove_with_clones(oid, t);
     if (ps_.get_pg_log().get_missing().is_missing(oid)) ps_.recover_got(oid, v, true, t);
   }
@@ -495,7 +508,7 @@ rt::Task<void> PG::backfill_loop() {
   store::Store& store = osd->store();
   const pg_pool_t& pool = ps_.get_pgpool().info;
   const hobject_t pg_begin = pgid_.pgid.get_hobj_start();
-  const hobject_t pg_end = pgid_.pgid.get_hobj_end(pool.get_pg_num());
+  const hobject_t pg_end = pg_objects_end(pgid_.pgid, pool.get_pg_num());
   std::vector<pg_shard_t> targets(ps_.get_backfill_targets().begin(),
                                   ps_.get_backfill_targets().end());
   uint64_t pushed = 0, removed = 0;
@@ -515,7 +528,9 @@ rt::Task<void> PG::backfill_loop() {
       // From here, writes to the batch's objects reach the target in full;
       // the pushes below (each under the object's lock) then carry the
       // object as it is after any such write.
-      backfill_started_[peer] = last || raw.empty() ? hobject_t::get_max() : raw.back();
+      // (Through the head of the batch's last object: its head is pushed
+      // with it, even when the listing stopped among its clones.)
+      backfill_started_[peer] = last || raw.empty() ? hobject_t::get_max() : head_of(raw.back());
       // Theirs in the same range: remove what we do not have.
       osd->send_to_osd(peer.osd, ceph::make_message<MOSDPGScan>(
                                      MOSDPGScan::OP_SCAN_GET_DIGEST, whoami_, get_osdmap_epoch(),
@@ -534,33 +549,45 @@ rt::Task<void> PG::backfill_loop() {
         if (!is_pgmeta(o) && !store.lookup(o)) rm->ls.emplace_back(o, v);
       removed += rm->ls.size();
       if (!rm->ls.empty()) osd->send_to_osd(peer.osd, rm);
-      // Ours, one at a time (a few in flight).
-      for (size_t i = 0; i < ours.size();) {
-        size_t n = std::min(kRecoveryParallel, ours.size() - i);
+      // Ours, by head: each head with its clones as they are when pushed
+      // (under the head's lock). A write since we listed the batch may
+      // have made a clone the listing does not have; it travels too. (A
+      // write between setting backfill_started_ and the push reaches the
+      // target before the object does; the push then replaces it all.)
+      std::vector<hobject_t> heads;
+      for (auto& o : ours) {
+        hobject_t h = head_of(o);
+        if (heads.empty() || heads.back() != h) heads.push_back(h);
+      }
+      for (size_t i = 0; i < heads.size();) {
+        size_t n = std::min(kRecoveryParallel, heads.size() - i);
         rt::WaitGroup wg;
         wg.add(n);
         for (size_t j = 0; j < n; ++j)
-          rt::spawn_fn([this, alive, gen, osd, peer, tpg, &wg, &pushed,
-                        o = ours[i + j]]() -> rt::Task<void> {
-            hobject_t h = head_of(o);
+          rt::spawn_fn([this, alive, gen, osd, peer, tpg, &wg, &pushed, &theirs,
+                        h = heads[i + j]]() -> rt::Task<void> {
             co_await osd->lock_object(h);
             if (*alive && gen == rec_gen_) {
-              PushOp p = co_await build_push(o, eversion_t());
+              auto pushes = co_await build_pushes(h, eversion_t(), true);
               if (*alive && gen == rec_gen_) {
-                if (p.attrset.count(kAbsentAttr)) {  // deleted since we listed it
+                if (pushes.back().attrset.count(kAbsentAttr)) {
+                  // Deleted since we listed it: theirs goes, clones too.
                   auto rm = ceph::make_message<MOSDPGBackfillRemove>(tpg, get_osdmap_epoch());
-                  rm->ls.emplace_back(o, eversion_t());
+                  for (auto& [o, v] : theirs)
+                    if (head_of(o) == h) rm->ls.emplace_back(o, v);
+                  if (rm->ls.empty() || rm->ls.back().first != h) rm->ls.emplace_back(h, eversion_t());
                   osd->send_to_osd(peer.osd, rm);
                 } else {
+                  size_t count = pushes.size();
                   auto m = ceph::make_message<MOSDPGPush>();
                   m->from = whoami_;
                   m->pgid = tpg;
                   m->map_epoch = get_osdmap_epoch();
                   m->min_epoch = ps_.get_last_peering_reset();
-                  m->pushes.push_back(std::move(p));
+                  m->pushes = std::move(pushes);
                   m->compute_cost(osd->cct());
                   osd->send_to_osd(peer.osd, m);
-                  if (co_await await_reply({kPush, peer.osd, o})) ++pushed;
+                  if (co_await await_reply({kPush, peer.osd, h})) pushed += count;
                 }
               }
             }
@@ -572,8 +599,8 @@ rt::Task<void> PG::backfill_loop() {
         i += n;
       }
       if (last) break;
-      // The batch is on the target now.
-      done = raw.back();
+      // The batch is on the target now (through its last object's head).
+      done = head_of(raw.back());
       from = next;
       ps_.update_peer_last_backfill(peer, done);
       auto pm = ceph::make_message<MOSDPGBackfill>(MOSDPGBackfill::OP_BACKFILL_PROGRESS,
@@ -607,7 +634,7 @@ void PG::handle_scan(ceph::ref_t<MOSDPGScan> m) {
   std::map<hobject_t, eversion_t> objs;
   store::Store& store = osd_.store();
   const pg_pool_t& pool = ps_.get_pgpool().info;
-  hobject_t end = std::min(m->end, pgid_.pgid.get_hobj_end(pool.get_pg_num()));
+  hobject_t end = std::min(m->end, pg_objects_end(pgid_.pgid, pool.get_pg_num()));
   for (hobject_t next = m->begin; next < end;) {
     for (auto& o : store.list_range(next, end, 1024, &next)) {
       if (is_pgmeta(o)) continue;
@@ -654,7 +681,8 @@ void PG::handle_backfill_remove(ceph::ref_t<MOSDPGBackfillRemove> m) {
   if (deleted_ || m->map_epoch < ps_.get_info().history.same_interval_since) return;
   ObjectStore::Transaction t;
   coll_t c(pgid_);
-  for (auto& [o, v] : m->ls) t.remove(c, ghobject_t(o, ghobject_t::NO_GEN, pgid_.shard));
+  for (auto& [o, v] : m->ls)
+    if (owns(o)) t.remove(c, ghobject_t(o, ghobject_t::NO_GEN, pgid_.shard));
   osd_.queue_transaction(*this, std::move(t));
 }
 

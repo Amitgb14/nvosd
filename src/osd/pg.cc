@@ -450,7 +450,7 @@ void PG::on_removal(ObjectStore::Transaction& t) {
 std::pair<ghobject_t, bool> PG::do_delete_work(ObjectStore::Transaction& t, ghobject_t next) {
   const auto& pool = ps_.get_pgpool().info;
   hobject_t start = next.hobj.is_min() ? pgid_.pgid.get_hobj_start() : next.hobj;
-  hobject_t end = pgid_.pgid.get_hobj_end(pool.get_pg_num());
+  hobject_t end = pg_objects_end(pgid_.pgid, pool.get_pg_num());
   uint32_t batch = osd_.cct()->_conf->osd_target_transaction_size;
   hobject_t after;
   auto objs = osd_.store().list_range(start, end, batch + 1, &after);

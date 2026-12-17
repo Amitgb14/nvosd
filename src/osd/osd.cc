@@ -398,7 +398,7 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
   PG* pg = find_pg(pgid);
   const pg_pool_t* pool = map_->get_pg_pool(pgid.pool());
   if (!pg || !pool) co_return false;
-  hobject_t begin = pgid.pgid.get_hobj_start(), end = pgid.pgid.get_hobj_end(pool->get_pg_num());
+  hobject_t begin = pgid.pgid.get_hobj_start(), end = pg_objects_end(pgid.pgid, pool->get_pg_num());
   // Heads with clones.
   std::vector<hobject_t> heads;
   for (hobject_t next = begin; next < end;) {
@@ -660,8 +660,15 @@ void Osd::load_pgs() {
   hobject_t next;
   for (hobject_t from; !from.is_max(); from = next) {
     auto batch = store_->list_range(from, hobject_t::get_max(), 10000, &next);
-    for (auto& o : batch)
+    for (auto& o : batch) {
       if (is_pgmeta(o)) metas.push_back(o);
+      // Objects of a pool our map says was deleted (pool ids are never
+      // reused), with or without their PG: left by a removal that did not
+      // see them (a PG removed with a pg_num it never split to).
+      if (o.pool >= 0 && map_ && !map_->have_pg_pool(o.pool) &&
+          o.pool <= int64_t(map_->get_pool_max()))
+        deleted_pools.insert(o.pool);
+    }
     if (batch.empty()) break;
   }
   for (auto& o : metas) {
@@ -704,6 +711,9 @@ void Osd::load_pgs() {
     raw->dispatch(ctx);
   }
   if (!pgs_.empty()) std::cout << "loaded " << pgs_.size() << " PGs" << std::endl;
+  // A loaded PG of a deleted pool deletes itself (PeeringState): leave
+  // its pool to it; what it leaves, the next start sweeps.
+  for (auto& [pgid, pg] : pgs_) deleted_pools.erase(pgid.pool());
   for (int64_t pool : deleted_pools) rt::spawn(purge_pool(pool));
 }
 
