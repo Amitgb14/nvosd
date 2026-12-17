@@ -104,14 +104,14 @@ store-frag, on top of the fix; not in this branch) were measured next. The same
 puts, 12 runs each, were slower than with the fix alone, while BlueStore did not
 change (1.72 GB/s at 1 MiB):
 
-| Puts, GB/s | With the fix | Fix + separate areas |
-|---|---|---|
-| Size 3, 256 KiB | 1.48 | 1.12 (0.99-1.22) |
-| Size 3, 1 MiB | 1.34 | 1.08 (0.97-1.16) |
-| Size 3, 2 MiB | 1.30 | 1.08 (1.01-1.22) |
-| Size 1, 256 KiB | 4.02 | 3.16 (2.37-4.56) |
-| Size 1, 1 MiB | 3.17 | 2.67 (2.17-3.22) |
-| Size 1, 2 MiB | 2.97 | 2.58 (2.08-3.03) |
+| Puts, GB/s | With the fix | Separate areas (24a0489) | Second version (ab40da5) |
+|---|---|---|---|
+| Size 3, 256 KiB | 1.48 | 1.12 (0.99-1.22) | 0.59 (0.45-1.39) |
+| Size 3, 1 MiB | 1.34 | 1.08 (0.97-1.16) | 1.17 (1.05-1.29) |
+| Size 3, 2 MiB | 1.30 | 1.08 (1.01-1.22) | 1.29 (1.23-1.35) |
+| Size 1, 256 KiB | 4.02 | 3.16 (2.37-4.56) | 1.44 (1.07-3.44) |
+| Size 1, 1 MiB | 3.17 | 2.67 (2.17-3.22) | 3.17 (2.69-4.03) |
+| Size 1, 2 MiB | 2.97 | 2.58 (2.08-3.03) | 3.14 (2.96-3.34) |
 
 The OSDs held less data in the second run (54% full, not about 63%), so both
 versions were also run on identical copies of osd.0's store: every 1 MiB write
@@ -122,6 +122,16 @@ they count as small, and a split write searches the few others again for each
 piece. After 150,000 4K overwrites and deletes, 1 and 2 MiB puts ran at the same
 0.9-1.2 GB/s. A freshly formatted store, which the change is meant for, was not
 measured.
+
+A second version (ab40da5) looks for runs of 256 KiB or more when it splits a
+write. It is level with the fix alone at 2 MiB, below it at size 3 and 1 MiB,
+and much slower at 256 KiB. On identical copies of osd.0's store it halves the
+pieces per 1 MiB write (18 and 23 on the two shards, against 37 and 40 with the
+fix alone), but preparing a write takes about 0.6 ms instead of 0.06. Counted on
+those copies: at 256 KiB a successful search passes 250-460 MiB of the map on
+average, because runs that long are rare, and every piece searches again. Left
+out of the table: three runs of size 1, 2 MiB, when the SSD had slowed down
+(BlueStore also had three such runs; its other nine had a median of 1.74 GB/s).
 
 So the put and large-read results below are for an aged, fragmented nvosd. A
 store that only ever held large chunks should fragment far less and do better,
