@@ -43,6 +43,14 @@ struct StoreOptions {
   uint64_t log_size = 1ull << 30;        // bytes; 0 = 1/8 of the device
   uint64_t ckpt_slot_size = 256ull << 20;
   double ckpt_at = 0.5;                  // checkpoint when the log is this full
+  // A checkpoint encodes, checksums and writes the index in slices of about
+  // this many bytes, with commits running in between.
+  uint64_t ckpt_slice = 64 << 10;
+  uint64_t ckpt_slice_us = 15;  // ...or after about this much work
+  // Checkpoint writes go in pieces of this size at no more than this rate,
+  // so client I/O does not queue behind them on the device (0: no limit).
+  uint64_t ckpt_piece = 128 << 10;
+  uint64_t ckpt_write_mbps = 400;
 };
 
 // A piece of an object's data: len bytes at byte skip of an allocation
@@ -149,6 +157,7 @@ struct StoreStats {
   uint64_t log_used = 0, log_size = 0;
   uint64_t next_lsn = 0, durable_lsn = 0;
   uint64_t checkpoints = 0;
+  uint64_t last_ckpt_bytes = 0, last_ckpt_us = 0;  // size, start to done
   uint64_t replayed_records = 0;
   uint64_t flushes = 0;
 };

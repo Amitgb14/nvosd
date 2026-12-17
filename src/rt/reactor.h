@@ -26,6 +26,13 @@
 
 namespace nvosd::rt {
 
+// io_submit cost (debugging): calls and total ns.
+struct AioStats {
+  uint64_t n = 0, calls = 0, submit_ns = 0;  // I/Os, io_submit calls, ns in them
+};
+extern AioStats g_aio_stats;
+
+
 using Clock = std::chrono::steady_clock;
 
 class Reactor;
@@ -97,6 +104,21 @@ class Reactor {
     return A{*this};
   }
 
+  // Background work: resume when the reactor has nothing else to do (a
+  // pass that found no ready task), or after kIdleMaxWait at the latest so
+  // that it finishes under full load. Each slice between yields should be
+  // short: whatever arrives meanwhile waits for it.
+  static constexpr auto kIdleMaxWait = std::chrono::milliseconds(1);
+  auto yield_idle() {
+    struct A {
+      Reactor& r;
+      bool await_ready() noexcept { return false; }
+      void await_suspend(std::coroutine_handle<> h) { r.idle_.push_back({Clock::now(), h}); }
+      void await_resume() noexcept {}
+    };
+    return A{*this};
+  }
+
   // Timers.
   auto sleep_until(Clock::time_point t) {
     struct A {
@@ -137,8 +159,8 @@ class Reactor {
   void add_timer(Clock::time_point t, std::coroutine_handle<> h);
   void run_timers();
   void reap_aio();
-  // Ops wait here while the aio context is full (aio_depth in flight).
-  bool submit_aio(AioOp* op);
+  // Ops started since the last batch, and ops waiting while the context is
+  // full (aio_depth in flight).
   void submit_pending_aio();
   void poll_events(bool block);
   void run_posted();
@@ -160,6 +182,11 @@ class Reactor {
   void note_stall(Clock::time_point t0, void* fn, const char* what);
 
   std::deque<std::coroutine_handle<>> ready_;
+  struct IdleWaiter {
+    Clock::time_point since;
+    std::coroutine_handle<> h;
+  };
+  std::deque<IdleWaiter> idle_;  // yield_idle()
   struct Timer {
     Clock::time_point t;
     uint64_t seq;

@@ -6,6 +6,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
+#include <optional>
 #include <cerrno>
 #include <cstring>
 #include <random>
@@ -22,7 +24,8 @@ namespace {
 constexpr uint64_t kBlock = 4096;
 constexpr uint64_t kSbMagic = 0x3142535344564f4eull;    // "NVODSSB1"
 constexpr uint64_t kCkptMagic1 = 0x3154504b43564f4eull;  // "NVOCKPT1" (no omap)
-constexpr uint64_t kCkptMagic = 0x3254504b43564f4eull;   // "NVOCKPT2"
+constexpr uint64_t kCkptMagic2 = 0x3254504b43564f4eull;  // "NVOCKPT2"
+constexpr uint64_t kCkptMagic = 0x3354504b43564f4eull;   // "NVOCKPT3" (fuzzy, streamed)
 constexpr uint64_t kRecMagic = 0x3143455244564f4eull;   // "NVODREC1"
 constexpr uint32_t kRecWrap = 1;
 
@@ -160,6 +163,7 @@ struct Store::Impl {
   rt::Mutex space_lock;  // commits waiting for log space, in order
   bool ckpt_wanted = false;
   uint64_t checkpoints = 0, replayed = 0;
+  uint64_t last_ckpt_bytes = 0, last_ckpt_us = 0;
   bool failed = false;
 
   // ------------------------------------------------------------ helpers
@@ -227,6 +231,14 @@ struct Store::Impl {
       alloc_refs.erase(it);
       pending_free.emplace(lsn, std::make_pair(e.alloc, e.alloc_blocks));
     }
+  }
+  void rebuild_alloc() {
+    std::fill(bitmap.begin(), bitmap.end(), 0);
+    used_blocks = 0;
+    alloc_refs.clear();
+    pending_free.clear();
+    for (auto& [oid, on] : objects)
+      for (auto& [off, e] : on.extents) mark_used(e);
   }
   void release_frees() {
     if (active_reads > 0) return;  // a read may still use a freed block
@@ -419,12 +431,43 @@ struct Store::Impl {
 
   // ---------------------------------------------------------- checkpoint
 
-  ceph::bufferlist encode_index() const {
+  // Fuzzy checkpoint index (format 3). The index is encoded in slices with
+  // the reactor running in between, so commits go on and change it: each
+  // object (and each omap chunk) is captured at some moment after the
+  // checkpoint started. Replay re-applies every record from that start, and
+  // every record sets state (a range's extents, a size, an attr, omap keys)
+  // rather than changing it relatively, so re-applying records whose
+  // effect, or a later state, the snapshot already holds ends in the same
+  // index. checkpoint() writes the snapshot only once every record it can
+  // hold is durable.
+  // Stream: [u8 tag]... 1 = object (oid, size, version, extents, xattrs,
+  // omap header), 2 = omap chunk of the last object (u32 n, pairs), 0 = end.
+  // A bufferlist value, encoded as encode(bufferlist) does (u32 length,
+  // bytes) but copied: the index then holds a few large buffers rather than
+  // a reference to every value, and frees in microseconds.
+  static void encode_copy(const ceph::bufferlist& v, ceph::bufferlist& out) {
+    ceph::encode((uint32_t)v.length(), out);
+    for (const auto& b : v.buffers()) out.append(b.c_str(), b.length());
+  }
+  rt::Task<ceph::bufferlist> encode_index() {
     using ceph::encode;
     ceph::bufferlist bl;
-    encode((uint64_t)objects.size(), bl);
-    for (auto& [oid, on] : objects) {
-      oid.encode(bl);
+    size_t mark = 0;
+    auto t0 = std::chrono::steady_clock::now();
+    auto pause = [&]() -> bool {
+      bool due = bl.length() - mark >= opts.ckpt_slice ||
+                 std::chrono::steady_clock::now() - t0 >= std::chrono::microseconds(opts.ckpt_slice_us);
+      if (!due) return false;
+      mark = bl.length();
+      return true;
+    };
+    // Iterators stay valid while we do not yield; after a yield they are
+    // found again by key (the object, or omap key, may have gone).
+    auto it = objects.begin();
+    while (it != objects.end()) {
+      const Onode& on = it->second;
+      encode(uint8_t(1), bl);
+      it->first.encode(bl);
       encode(on.size, bl);
       encode(on.version, bl);
       encode((uint32_t)on.extents.size(), bl);
@@ -435,16 +478,98 @@ struct Store::Impl {
       encode((uint32_t)on.xattrs.size(), bl);
       for (auto& [k, v] : on.xattrs) {
         encode(k, bl);
-        encode(v, bl);
+        encode_copy(v, bl);
       }
-      encode((uint32_t)on.omap.size(), bl);
-      for (auto& [k, v] : on.omap) {
-        encode(k, bl);
-        encode(v, bl);
+      encode_copy(on.omap_header, bl);
+      // The omap in chunks.
+      const auto* om = &it->second.omap;
+      auto k = om->begin();
+      bool gone = false;
+      while (k != om->end()) {
+        ceph::bufferlist chunk;
+        uint32_t n = 0;
+        for (; k != om->end() && (n == 0 || chunk.length() < opts.ckpt_slice); ++k, ++n) {
+          encode(k->first, chunk);
+          encode_copy(k->second, chunk);
+        }
+        encode(uint8_t(2), bl);
+        encode(n, bl);
+        bl.claim_append(chunk);
+        if (k != om->end() && pause()) {
+          hobject_t oid = it->first;
+          std::string key = std::prev(k)->first;
+          co_await r.yield_idle();
+          t0 = std::chrono::steady_clock::now();
+          it = objects.find(oid);
+          if (it == objects.end()) {  // removed meanwhile: go on after it
+            it = objects.upper_bound(oid);
+            gone = true;
+            break;
+          }
+          om = &it->second.omap;
+          k = om->upper_bound(key);
+        }
       }
-      encode(on.omap_header, bl);
+      if (gone) continue;
+      if (pause()) {
+        hobject_t oid = it->first;
+        co_await r.yield_idle();
+        t0 = std::chrono::steady_clock::now();
+        it = objects.upper_bound(oid);
+        continue;
+      }
+      ++it;
     }
-    return bl;
+    encode(uint8_t(0), bl);
+    co_return bl;
+  }
+  void decode_index_stream(ceph::bufferlist::const_iterator& p) {
+    using ceph::decode;
+    Onode* cur = nullptr;
+    for (;;) {
+      uint8_t tag;
+      decode(tag, p);
+      if (tag == 0) break;
+      if (tag == 1) {
+        hobject_t oid;
+        oid.decode(p);
+        Onode on;
+        decode(on.size, p);
+        decode(on.version, p);
+        uint32_t ne;
+        decode(ne, p);
+        for (uint32_t j = 0; j < ne; ++j) {
+          uint64_t off;
+          decode(off, p);
+          Extent e;
+          decode_extent(e, p);
+          on.extents.emplace(off, e);
+        }
+        uint32_t nx;
+        decode(nx, p);
+        for (uint32_t j = 0; j < nx; ++j) {
+          std::string k;
+          ceph::bufferlist v;
+          decode(k, p);
+          decode(v, p);
+          on.xattrs[k] = std::move(v);
+        }
+        decode(on.omap_header, p);
+        cur = &objects.insert_or_assign(std::move(oid), std::move(on)).first->second;
+      } else if (tag == 2 && cur) {
+        uint32_t n;
+        decode(n, p);
+        for (uint32_t j = 0; j < n; ++j) {
+          std::string k;
+          ceph::bufferlist v;
+          decode(k, p);
+          decode(v, p);
+          cur->omap.emplace_hint(cur->omap.end(), std::move(k), std::move(v));
+        }
+      } else {
+        throw ceph::buffer::malformed_input("bad checkpoint stream tag");
+      }
+    }
   }
   void decode_index(ceph::bufferlist::const_iterator& p, bool with_omap) {
     using ceph::decode;
@@ -491,6 +616,11 @@ struct Store::Impl {
   }
 
   // Slot content: [u32 len][u32 crc][body], body = header fields + index.
+  // Checksummed, copied and written a piece at a time (opts.ckpt_piece,
+  // paced to opts.ckpt_write_mbps) with the reactor running in between: no
+  // buffer the size of the checkpoint, and client I/O does not queue
+  // behind a long write. The first piece, holding len and crc, is written
+  // last: until it is, the slot does not verify and mount uses the other.
   rt::Task<int> write_checkpoint(int slot, uint64_t seq, uint64_t lsn, uint64_t tail,
                                  ceph::bufferlist index) {
     using ceph::encode;
@@ -504,18 +634,52 @@ struct Store::Impl {
     body.claim_append(index);
     uint64_t total = 8 + body.length();
     if (total > sb.ckpt_size) co_return -ENOSPC;
-    rt::AlignedBuf buf(rt::align_up(total));
+    const size_t piece_size = std::max<size_t>(kBlock, rt::align_up(opts.ckpt_piece));
+    rt::AlignedBuf first(piece_size), cur(piece_size);
+    uint64_t base = sb.ckpt_off[slot];
+    auto put = [this, base, piece_size](const char* buf, size_t n, uint64_t piece) -> rt::Task<int> {
+      auto t0 = rt::Clock::now();
+      int rc = co_await pwrite_all(buf, n, base + piece * piece_size);
+      if (rc == 0 && opts.ckpt_write_mbps)
+        co_await r.sleep_until(t0 + std::chrono::nanoseconds(n * 1000 / opts.ckpt_write_mbps));
+      co_return rc;
+    };
+    uint32_t c = -1;
+    uint64_t pos = 8;  // next byte of the slot
+    size_t since = 0;
+    for (const auto& bp : body.buffers()) {
+      const char* d = bp.c_str();
+      size_t n = bp.length();
+      while (n > 0) {
+        uint64_t piece = pos / piece_size;
+        size_t in = pos % piece_size;
+        size_t k = std::min<size_t>({n, piece_size - in, opts.ckpt_slice});
+        c = ceph_crc32c(c, reinterpret_cast<const unsigned char*>(d), k);
+        std::memcpy((piece == 0 ? first : cur).data() + in, d, k);
+        pos += k;
+        d += k;
+        n -= k;
+        if (piece > 0 && pos % piece_size == 0) {  // a full piece after the first
+          if (int rc = co_await put(cur.data(), piece_size, piece); rc < 0) co_return rc;
+          since = 0;
+        } else if ((since += k) >= opts.ckpt_slice) {
+          since = 0;
+          co_await r.yield_idle();
+        }
+      }
+    }
+    if (uint64_t piece = pos / piece_size; piece > 0 && pos % piece_size != 0)
+      if (int rc = co_await put(cur.data(), rt::align_up(pos % piece_size), piece); rc < 0)
+        co_return rc;
     uint32_t len = body.length();
-    uint32_t c = body.crc32c(-1);
-    std::memcpy(buf.data(), &len, 4);
-    std::memcpy(buf.data() + 4, &c, 4);
-    body.begin().copy(body.length(), buf.data() + 8);
-    co_return co_await pwrite_all(buf.data(), buf.size(), sb.ckpt_off[slot]);
+    std::memcpy(first.data(), &len, 4);
+    std::memcpy(first.data() + 4, &c, 4);
+    co_return co_await put(first.data(), pos < piece_size ? rt::align_up(pos) : piece_size, 0);
   }
 
   struct CkptHead {
     bool valid = false;
-    bool with_omap = true;
+    int format = 3;  // 1: no omap, 2: whole index at once, 3: stream
     uint64_t seq = 0, gen = 0, lsn = 0, tail = 0;
     ceph::bufferlist index;
   };
@@ -538,8 +702,10 @@ struct Store::Impl {
       uint64_t magic, id;
       decode(magic, p);
       decode(id, p);
-      if ((magic != kCkptMagic && magic != kCkptMagic1) || id != sb.store_id) co_return h;
-      h.with_omap = magic == kCkptMagic;
+      if ((magic != kCkptMagic && magic != kCkptMagic2 && magic != kCkptMagic1) ||
+          id != sb.store_id)
+        co_return h;
+      h.format = magic == kCkptMagic ? 3 : magic == kCkptMagic2 ? 2 : 1;
       decode(h.seq, p);
       decode(h.gen, p);
       decode(h.lsn, p);
@@ -555,8 +721,10 @@ struct Store::Impl {
     co_await ckpt_lock.lock();
     ckpt_wanted = false;
     uint64_t lsn = next_lsn, tail = head_v;
-    ceph::bufferlist index = encode_index();
-    co_await durable.wait_for(lsn);  // every record before it is durable
+    auto t0 = std::chrono::steady_clock::now();
+    ceph::bufferlist index = co_await encode_index();
+    uint64_t bytes = index.length();
+    co_await durable.wait_for(next_lsn);  // every record the snapshot may hold
     if (failed) {
       ckpt_lock.unlock();
       co_return;
@@ -573,6 +741,9 @@ struct Store::Impl {
     ckpt_slot = slot;
     tail_v = tail;
     ++checkpoints;
+    last_ckpt_bytes = bytes;
+    last_ckpt_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now() - t0).count();
     released_upto = lsn;
     release_frees();
     tail_moved.advance(tail_v);
@@ -965,7 +1136,7 @@ rt::Task<int> Store::mkfs(const std::string& path, uint64_t size, StoreOptions o
   bl.begin().copy(len, b.data() + 8);
   // Empty checkpoint in slot A: generation 1, log starts at lsn 1, pos 0.
   impl->gen = 1;
-  int rc = co_await impl->write_checkpoint(0, 1, 1, 0, impl->encode_index());
+  int rc = co_await impl->write_checkpoint(0, 1, 1, 0, co_await impl->encode_index());
   if (rc == 0) {
     // Invalidate slot B (an old checkpoint of a previous store).
     rt::AlignedBuf zero(kBlock);
@@ -1030,7 +1201,10 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
   m.bitmap.assign((m.nblocks + 63) / 64, 0);
   try {
     auto ip = ck.index.cbegin();
-    m.decode_index(ip, ck.with_omap);
+    if (ck.format == 3)
+      m.decode_index_stream(ip);
+    else
+      m.decode_index(ip, ck.format == 2);
   } catch (const ceph::buffer::error& e) {
     *err = std::string("corrupt checkpoint: ") + e.what();
     co_return nullptr;
@@ -1040,6 +1214,11 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
 
   while (co_await m.replay_one()) {
   }
+  // Replaying onto a fuzzy checkpoint can drop and re-take an allocation's
+  // last reference (queueing it to be freed while in use): rebuild the
+  // allocation state from the final index. Nothing references the blocks
+  // left free, and the checkpoint below is written before any new commit.
+  m.rebuild_alloc();
   m.written.advance(m.next_lsn);
   m.durable.advance(m.next_lsn);
   m.tail_moved.advance(m.tail_v);
@@ -1095,6 +1274,8 @@ StoreStats Store::stats() const {
   s.next_lsn = m.next_lsn;
   s.durable_lsn = m.durable.value();
   s.checkpoints = m.checkpoints;
+  s.last_ckpt_bytes = m.last_ckpt_bytes;
+  s.last_ckpt_us = m.last_ckpt_us;
   s.replayed_records = m.replayed;
   s.flushes = m.flushes;
   return s;

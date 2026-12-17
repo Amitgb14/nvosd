@@ -1,5 +1,6 @@
 #include "net/msgr2.h"
 
+#include <chrono>
 #include <cstring>
 
 #include "auth/AuthAuthorizeHandler.h"
@@ -18,7 +19,13 @@ namespace nvosd::net {
 
 using namespace ceph::msgr::v2;
 
+SendStats g_send_stats;
+bool g_send_stats_on = getenv("NVOSD_LAT") != nullptr;
+
 namespace {
+inline double us_since(std::chrono::steady_clock::time_point t) {
+  return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t).count();
+}
 [[noreturn]] void protocol_error(const std::string& what) {
   throw NetError("protocol error: " + what);
 }
@@ -439,6 +446,7 @@ rt::Task<void> Msgr2Conn::client_read() {
 void Msgr2Conn::handle_message(segment_bls_t& segments) {
   static const long long stall_us = getenv("NVOSD_STALL_US") ? atoll(getenv("NVOSD_STALL_US")) : 0;
   auto t0 = std::chrono::steady_clock::now();
+  utime_t recv_stamp = ceph_clock_now();
   auto cpu_now = [] {
     timespec ts;
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
@@ -469,6 +477,10 @@ void Msgr2Conn::handle_message(segment_bls_t& segments) {
   Message* raw = decode_message(srv_.cct_, 0, header, footer, frame.front(),
                                 frame.middle(), frame.data(), nullptr);
   note("decode");
+  if (g_send_stats_on) {
+    g_send_stats.rx++;
+    g_send_stats.decode_us += us_since(t0);
+  }
   t0 = std::chrono::steady_clock::now();
   if (stall_us) c0 = cpu_now();
   if (!raw) protocol_error("cannot decode message type " + std::to_string(h2.type));
@@ -483,8 +495,11 @@ void Msgr2Conn::handle_message(segment_bls_t& segments) {
     ceph_con_->set_peer_addr(peer_socket_addr_);
   }
   m->set_connection(ceph_con_);
+  m->set_recv_stamp(recv_stamp);
   in_seq_ = m->get_seq();
+  auto th = std::chrono::steady_clock::now();
   srv_.handler_(shared_from_this(), std::move(m));
+  if (g_send_stats_on) g_send_stats.handle_us += us_since(th);
   note("handle");
 }
 
@@ -524,8 +539,14 @@ rt::Task<void> Msgr2Conn::run() {
 
 void Msgr2Conn::send(ceph::ref_t<Message> m) {
   if (closed_) return;
+  auto t0 = std::chrono::steady_clock::now();
   m->set_seq(++out_seq_);
   m->encode(features_, 0);
+  if (g_send_stats_on) {
+    g_send_stats.n++;
+    g_send_stats.encode_us += us_since(t0);
+    t0 = std::chrono::steady_clock::now();
+  }
   auto& h = m->get_header();
   auto& ft = m->get_footer();
   ceph_msg_header2 h2{h.seq, h.tid, h.type, h.priority, h.version,
@@ -534,7 +555,12 @@ void Msgr2Conn::send(ceph::ref_t<Message> m) {
   auto frame = MessageFrame::Encode(h2, m->get_payload(), m->get_middle(),
                                     m->get_data());
   outq_.claim_append(frame.get_buffer(tx_asm_));
+  if (g_send_stats_on) {
+    g_send_stats.frame_us += us_since(t0);
+    t0 = std::chrono::steady_clock::now();
+  }
   if (!writing_) rt::spawn(flush());
+  if (g_send_stats_on) g_send_stats.write_us += us_since(t0);
 }
 
 rt::Task<void> Msgr2Conn::flush() {
@@ -544,6 +570,7 @@ rt::Task<void> Msgr2Conn::flush() {
     while (outq_.length() && !closed_) {
       ceph::bufferlist bl;
       bl.swap(outq_);
+      if (g_send_stats_on) g_send_stats.writes++;
       co_await stream_.write_all(bl);
     }
   } catch (const std::exception& e) {

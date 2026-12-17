@@ -406,6 +406,34 @@ rt::Task<void> Osd::pg_summary_loop() {
       line("store commit (all PG txns)", g_write_lat.store);
       line("append_log", g_write_lat.append_log);
       line("translate", g_write_lat.translate);
+      line("primary: repop sent->reply received", g_write_lat.rep_rtt);
+      line("primary: reply received->handled", g_write_lat.rep_ack);
+      line("replica: received->queued", g_write_lat.rep_pre);
+      line("replica: committed->reply sent", g_write_lat.rep_post);
+      line("replica: received->reply sent", g_write_lat.rep_total);
+      line("replica: decode", g_write_lat.rep_decode);
+      line("replica: update_stats", g_write_lat.rep_stats);
+      line("replica: append_log", g_write_lat.rep_append);
+      line("replica: queue_transaction", g_write_lat.rep_queue);
+      line("store commit, sync part", g_write_lat.store_submit);
+      {
+        auto& ss = net::g_send_stats;
+        auto avg = [](double s, uint64_t n) { return n ? s / n : 0.0; };
+        std::cerr << "  msgr: sent " << ss.n << " encode " << avg(ss.encode_us, ss.n) << " frame "
+                  << avg(ss.frame_us, ss.n) << " write " << avg(ss.write_us, ss.n) << " us/msg ("
+                  << ss.writes << " writes); received " << ss.rx << " decode "
+                  << avg(ss.decode_us, ss.rx) << " handle " << avg(ss.handle_us, ss.rx)
+                  << " us/msg\n";
+        ss = net::SendStats();
+        auto& as = rt::g_aio_stats;
+        std::cerr << "  aio: " << as.n << " I/Os in " << as.calls << " io_submit, "
+                  << (as.calls ? as.submit_ns / 1000.0 / as.calls : 0) << " us per call\n";
+        as = rt::AioStats();
+        auto st = store_->stats();
+        std::cerr << "  store: " << st.checkpoints << " checkpoints, last " << st.last_ckpt_bytes / 1024
+                  << " KiB in " << st.last_ckpt_us / 1000 << " ms; log " << st.log_used / 1048576
+                  << " of " << st.log_size / 1048576 << " MiB\n";
+      }
       for (auto& w : g_slowest)
         std::cerr << "  slow: total " << int(w.total) << " sent " << int(w.sent) << " logged "
                   << int(w.logged) << " queued " << int(w.queued) << " local " << int(w.local)
@@ -633,6 +661,7 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t) {
   }
   pg.commit_started();
   spg_t pgid = pg.pgid();
+  auto ss0 = ceph::mono_clock::now();
   rt::spawn_fn([this, pgid, txn = std::move(txn), on_applied_sync, on_applied,
                 on_commit]() mutable -> rt::Task<void> {
     auto t0 = ceph::mono_clock::now();
@@ -648,6 +677,9 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t) {
       if (c) c->complete(0);
     if (auto it = pgs_.find(pgid); it != pgs_.end()) it->second->commit_finished();
   });
+  if (g_lat_enabled)
+    g_write_lat.store_submit.add(
+        std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - ss0).count());
 }
 
 void Osd::want_pg_temp(pg_t pgid, const std::vector<int>& acting) {

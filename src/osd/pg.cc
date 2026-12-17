@@ -590,7 +590,10 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   mark();
   for (auto& s : ps_.get_acting_recovery_backfill()) {
     r->waiting.insert(s);
-    if (s != whoami_) osd_.send_to_osd(s.osd, make_repop(*r, s));
+    if (s != whoami_) {
+      osd_.send_to_osd(s.osd, make_repop(*r, s));
+      if (g_lat_enabled) r->sent_at.emplace_back(s, ceph_clock_now());
+    }
   }
 
   if (g_lat_enabled)
@@ -689,7 +692,14 @@ void PG::repop_ack(ceph_tid_t tid, pg_shard_t from, eversion_t lcod) {
 void PG::handle_repop_reply(ceph::ref_t<MOSDRepOpReply> m) {
   m->finish_decode();
   if (!(m->ack_type & CEPH_OSD_FLAG_ONDISK)) return;
+  if (g_lat_enabled) {
+    if (auto it = repops_.find(m->get_tid()); it != repops_.end())
+      for (auto& [s, t] : it->second->sent_at)
+        if (s == m->from) g_write_lat.rep_rtt.add((double(m->get_recv_stamp()) - double(t)) * 1e6);
+  }
   repop_ack(m->get_tid(), m->from, m->get_last_complete_ondisk());
+  if (g_lat_enabled)
+    g_write_lat.rep_ack.add((double(ceph_clock_now()) - double(m->get_recv_stamp())) * 1e6);
 }
 
 void PG::resend_repops(int osd) {
@@ -758,6 +768,13 @@ void PG::handle_repop(ceph::ref_t<MOSDRepOp> m) {
     return;
   }
 
+  auto ts0 = ceph::mono_clock::now();
+  auto step = [&](LatHist& h) {
+    if (!g_lat_enabled) return;
+    auto now = ceph::mono_clock::now();
+    h.add(std::chrono::duration<double, std::micro>(now - ts0).count());
+    ts0 = now;
+  };
   ObjectStore::Transaction opt, t;
   std::vector<pg_log_entry_t> log;
   try {
@@ -771,13 +788,16 @@ void PG::handle_repop(ceph::ref_t<MOSDRepOp> m) {
               << std::endl;
     return;
   }
+  step(g_write_lat.rep_decode);
   ps_.update_stats([&](pg_history_t&, pg_stat_t& stats) {
     stats = m->pg_stats;
     return false;
   });
+  step(g_write_lat.rep_stats);
   eversion_t lc = ps_.get_info().last_complete;
   ps_.append_log(std::move(log), m->pg_trim_to, m->version, m->pg_committed_to, t, true, false);
   t.append(opt);
+  step(g_write_lat.rep_append);
   replica_inflight_.insert(m->version);
   Osd* osd = &osd_;
   spg_t pgid = pgid_;
@@ -793,9 +813,18 @@ void PG::handle_repop(ceph::ref_t<MOSDRepOp> m) {
     pg->replica_inflight_.erase(v);
     if (pg->ps_.get_info().history.same_interval_since != interval) return;
     pg->ps_.update_last_complete_ondisk(lc);
+    auto c0 = ceph_clock_now();
     pg->reply_repop(m, lc);
+    if (g_lat_enabled) {
+      auto now = ceph_clock_now();
+      g_write_lat.rep_post.add((double(now) - double(c0)) * 1e6);
+      g_write_lat.rep_total.add((double(now) - double(m->get_recv_stamp())) * 1e6);
+    }
   }));
   osd_.queue_transaction(*this, std::move(t));
+  step(g_write_lat.rep_queue);
+  if (g_lat_enabled)
+    g_write_lat.rep_pre.add((double(ceph_clock_now()) - double(m->get_recv_stamp())) * 1e6);
 }
 
 }  // namespace nvosd::osd

@@ -483,3 +483,187 @@ TEST_F(StoreTest, CephTransactionTranslates) {
 }
 
 }  // namespace
+
+namespace {
+
+// Fuzzy checkpoints: with a 1-byte slice, a checkpoint yields after every
+// object and omap chunk, so the concurrent committers below change the
+// index while it is encoded. Data, omap and attrs must match the model
+// across crashes and clean closes, and the allocation must hold exactly
+// the blocks the objects reference.
+TEST_F(StoreTest, FuzzyCheckpointsUnderConcurrentCommits) {
+  opts.ckpt_slice = 1;
+  struct M {
+    std::string data;
+    std::map<std::string, std::string> omap;
+    std::string attr;
+  };
+  std::map<std::string, M> model;
+  std::mt19937 rng(4242);
+  run([&]() -> rt::Task<void> { EXPECT_EQ(co_await Store::mkfs(path, 128 << 20, opts), 0); });
+  for (int round = 0; round < 8; ++round) {
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      auto check = [&]() -> rt::Task<void> {
+        for (auto& [name, m] : model) {
+          EXPECT_EQ(co_await read_all(*s, obj(name)), m.data) << name;
+          auto* on = s->lookup(obj(name));
+          if (!on) {
+            ADD_FAILURE() << "missing " << name;
+            continue;
+          }
+          std::map<std::string, std::string> om;
+          for (auto& [k, v] : on->omap) om[k] = str(v);
+          EXPECT_EQ(om, m.omap) << name;
+          auto a = on->xattrs.find("a");
+          EXPECT_EQ(a == on->xattrs.end() ? "" : str(a->second), m.attr) << name;
+        }
+        EXPECT_EQ(s->stats().objects, model.size());
+      };
+      co_await check();
+      // Allocation: exactly the blocks the objects reference are in use
+      // (replay over a fuzzy checkpoint must not leave one queued to free).
+      co_await s->checkpoint();
+      {
+        std::set<std::pair<uint64_t, uint32_t>> allocs;
+        for (auto& [name, m] : model)
+          if (auto* on = s->lookup(obj(name)))
+            for (auto& [off, e] : on->extents) allocs.emplace(e.alloc, e.alloc_blocks);
+        uint64_t blocks = 0;
+        for (auto& [a, n] : allocs) blocks += n;
+        EXPECT_EQ(s->stats().data_bytes_used, blocks * 4096) << "round " << round;
+      }
+      // Four committers on disjoint objects, plus checkpoints, in parallel.
+      rt::WaitGroup wg;
+      wg.add(5);
+      bool stop = false;
+      int left = 4, commits = 0;
+      for (int w = 0; w < 4; ++w) {
+        rt::spawn_fn([&, w]() -> rt::Task<void> {
+          for (int i = 0; i < 300; ++i) {
+            std::string name = "f" + std::to_string(w) + "_" + std::to_string(rng() % 100);
+            Txn t;
+            switch (rng() % 6) {
+              case 0:
+              case 1: {
+                auto& m = model[name];
+                uint64_t off = rng() % 12000, len = 1 + rng() % 9000;
+                std::string d(len, char('a' + rng() % 26));
+                t.write(obj(name), off, bl(d));
+                if (m.data.size() < off + len) m.data.resize(off + len, '\0');
+                m.data.replace(off, len, d);
+                break;
+              }
+              case 2: {
+                auto& m = model[name];
+                std::map<std::string, ceph::bufferlist> kv;
+                for (int n = 1 + rng() % 5; n; --n) {
+                  auto k = "k" + std::to_string(rng() % 30);
+                  auto v = std::string(1 + rng() % 200, char('A' + rng() % 26));
+                  kv[k] = bl(v);
+                  m.omap[k] = v;
+                }
+                t.touch(obj(name));
+                t.omap_setkeys(obj(name), std::move(kv));
+                break;
+              }
+              case 3: {
+                auto& m = model[name];
+                auto k = "k" + std::to_string(rng() % 30);
+                t.touch(obj(name));
+                t.omap_rmkeys(obj(name), {k});
+                m.omap.erase(k);
+                break;
+              }
+              case 4: {
+                auto& m = model[name];
+                m.attr = std::to_string(i);
+                t.touch(obj(name));
+                t.setattr(obj(name), "a", bl(m.attr));
+                if (rng() % 2) {
+                  uint64_t size = rng() % 10000;
+                  t.truncate(obj(name), size);
+                  m.data.resize(size, '\0');
+                }
+                break;
+              }
+              case 5:
+                t.remove(obj(name));
+                model.erase(name);
+                break;
+            }
+            EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+            // Stop checkpointing with a quarter of the commits to go: the
+            // last checkpoint is fuzzy and a crash replays records over it.
+            if (++commits == 900) stop = true;
+          }
+          --left;
+          wg.done();
+        });
+      }
+      rt::spawn_fn([&]() -> rt::Task<void> {
+        while (!stop) co_await s->checkpoint();
+        wg.done();
+      });
+      co_await wg.wait();
+      co_await check();
+      EXPECT_GT(s->stats().checkpoints, 2u);
+      if (round % 2) co_await s->close();  // else: "crash"
+    });
+  }
+}
+
+}  // namespace
+
+namespace {
+
+// A checkpoint over 1 MiB is written in pieces, the first (with the length
+// and checksum) last; it must read back whole after a clean close and
+// after a crash with records to replay on top.
+TEST_F(StoreTest, LargeCheckpointSpansPieces) {
+  opts.ckpt_slot_size = 16 << 20;
+  std::map<std::string, std::string> model;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 128 << 20, opts), 0);
+    auto s = co_await open();
+    for (int b = 0; b < 50; ++b) {  // ~3.5 MB of omap: a 4-piece checkpoint
+      std::map<std::string, ceph::bufferlist> kv;
+      for (int i = 0; i < 100; ++i) {
+        auto k = "key" + std::to_string(b * 100 + i);
+        auto v = std::string(700, char('a' + (b + i) % 26));
+        kv[k] = bl(v);
+        model[k] = v;
+      }
+      Txn t;
+      t.touch(obj("big"));
+      t.omap_setkeys(obj("big"), std::move(kv));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    co_await s->close();
+  });
+  auto check = [&](Store& s) {
+    auto* on = s.lookup(obj("big"));
+    ASSERT_NE(on, nullptr);
+    std::map<std::string, std::string> om;
+    for (auto& [k, v] : on->omap) om[k] = str(v);
+    EXPECT_EQ(om, model);
+  };
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    check(*s);
+    EXPECT_EQ(s->stats().replayed_records, 0u);
+    co_await s->checkpoint();
+    Txn t;  // after the checkpoint: replayed after the "crash"
+    t.omap_rmkeys(obj("big"), {"key7"});
+    model.erase("key7");
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    check(*s);
+    EXPECT_GT(s->stats().replayed_records, 0u);
+    co_await s->close();
+  });
+}
+
+}  // namespace

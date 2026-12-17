@@ -33,6 +33,14 @@ namespace nvosd::net {
 class Msgr2Server;
 class Msgr2Conn;
 
+// Send-path cost (debugging, NVOSD_LAT): µs sums over `n` messages.
+struct SendStats {
+  uint64_t n = 0, writes = 0, rx = 0;
+  double encode_us = 0, frame_us = 0, write_us = 0, decode_us = 0, handle_us = 0;
+};
+extern SendStats g_send_stats;
+extern bool g_send_stats_on;
+
 // Ceph code reads things from m->get_connection() (peer features, type,
 // address; some replies go through it), so every message we decode gets
 // one of these, standing for our connection.

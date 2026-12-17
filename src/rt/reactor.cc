@@ -1,5 +1,7 @@
 #include "rt/reactor.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 
 #include <sys/epoll.h>
@@ -91,40 +93,38 @@ bool Reactor::AioOp::await_suspend(std::coroutine_handle<> handle) {
   h = handle;
   cb.data = this;
   io_set_eventfd(&cb, r.aio_efd_);
-  if (r.aio_inflight_ >= r.opts_.aio_depth || !r.aio_pending_.empty()) {
-    r.aio_pending_.push_back(this);  // FIFO behind earlier waiters
-    return true;
-  }
-  if (r.submit_aio(this)) return true;
-  return false;  // resume at once with the error in res
+  // Submitted in a batch once the ready tasks have run (one io_submit for
+  // every I/O started in this pass, e.g. a commit's log record and data).
+  r.aio_pending_.push_back(this);
+  return true;
 }
 
-// Returns true if the op was submitted or queued; false with op->res set
-// on a hard error.
-bool Reactor::submit_aio(AioOp* op) {
-  iocb* p = &op->cb;
-  int n = io_submit(aio_, 1, &p);
-  if (n == 1) {
-    ++aio_inflight_;
-    return true;
-  }
-  if (n == -EAGAIN || n == 0) {  // kernel queue full: retry on completion
-    aio_pending_.push_front(op);
-    return true;
-  }
-  op->res = n;
-  return false;
-}
+AioStats g_aio_stats;
 
+// Submit queued ops, FIFO, as many as the context has room for, in as few
+// io_submit calls as possible. An op the kernel rejects resumes with the
+// error; on EAGAIN the rest wait for completions.
 void Reactor::submit_pending_aio() {
   while (!aio_pending_.empty() && aio_inflight_ < opts_.aio_depth) {
-    AioOp* op = aio_pending_.front();
-    aio_pending_.pop_front();
-    if (!submit_aio(op)) {
-      ready_.push_back(op->h);  // hard error: resume with op->res
+    iocb* cbs[64];
+    size_t k = std::min<size_t>({aio_pending_.size(), opts_.aio_depth - aio_inflight_, 64});
+    for (size_t i = 0; i < k; ++i) cbs[i] = &aio_pending_[i]->cb;
+    auto t0 = std::chrono::steady_clock::now();
+    int n = io_submit(aio_, long(k), cbs);
+    g_aio_stats.calls++;
+    g_aio_stats.submit_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - t0).count();
+    if (n > 0) {
+      g_aio_stats.n += n;
+      aio_inflight_ += n;
+      aio_pending_.erase(aio_pending_.begin(), aio_pending_.begin() + n);
       continue;
     }
-    if (!aio_pending_.empty() && aio_pending_.front() == op) break;  // EAGAIN
+    if (n == -EAGAIN || n == 0) break;  // kernel queue full: retry on completion
+    AioOp* op = aio_pending_.front();  // the first op failed
+    aio_pending_.pop_front();
+    op->res = n;
+    ready_.push_back(op->h);
   }
 }
 
@@ -259,22 +259,28 @@ void Reactor::run() {
         h.resume();
       }
     }
+    submit_pending_aio();  // the I/O those tasks started, in one batch
     if (stopping_) break;
     // (idle check below: nothing can ever wake us)
     if (!keep_alive_ && timers_.empty() && fds_.empty() && !aio_inflight_ &&
-        aio_pending_.empty() && !have_posted_.load(std::memory_order_acquire))
+        aio_pending_.empty() && idle_.empty() && !have_posted_.load(std::memory_order_acquire))
       break;
     if (opts_.poll) {
       reap_aio();  // check disk completions without waiting for the eventfd
       poll_events(false);
     } else {
       // Do not sleep with queued aio and nothing in flight to wake us.
-      poll_events(aio_pending_.empty() || aio_inflight_ > 0);
+      poll_events(ready_.empty() && idle_.empty() && (aio_pending_.empty() || aio_inflight_ > 0));
     }
     reap_aio();
     submit_pending_aio();
     run_timers();
     run_posted();
+    // Background work: when nothing else is ready, or when it waited too long.
+    if (!idle_.empty() && (ready_.empty() || Clock::now() - idle_.front().since >= kIdleMaxWait)) {
+      ready_.push_back(idle_.front().h);
+      idle_.pop_front();
+    }
   }
   stopping_ = false;  // the reactor may run again
 }

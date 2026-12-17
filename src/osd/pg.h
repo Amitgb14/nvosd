@@ -42,6 +42,11 @@ struct WriteLat {
   LatHist replica;                        // on replicas: repop received->committed
   LatHist sends, store;                   // primary: sending repops; any PG store commit
   LatHist append_log, translate;          // PeeringState::append_log; Ceph txn -> store txn
+  // Replication hops (µs): primary, repop sent -> its reply received, and
+  // reply received -> handled; replica, repop received -> queued to the
+  // store, commit -> reply sent, received -> reply sent.
+  LatHist rep_rtt, rep_ack, rep_pre, rep_post, rep_total;
+  LatHist rep_decode, rep_stats, rep_append, rep_queue, store_submit;  // replica steps; store's sync part
 };
 // The slowest writes' timelines (µs from submit), kept per report.
 struct SlowWrite {
@@ -215,6 +220,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
     ceph::mono_time started = ceph::mono_clock::now();
     ceph::mono_time local_done, replicas_done;
     ceph::mono_time sent, logged, queued;  // timeline (NVOSD_LAT)
+    std::vector<std::pair<pg_shard_t, utime_t>> sent_at;  // per replica (NVOSD_LAT)
     bool reported = false;
   };
   ceph::ref_t<MOSDRepOp> make_repop(const Repop& r, pg_shard_t to);
