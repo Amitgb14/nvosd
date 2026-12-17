@@ -12,6 +12,7 @@
 #include <cstring>
 #include <random>
 #include <set>
+#include <utility>
 
 #include "include/crc32c.h"
 #include "include/encoding.h"
@@ -121,6 +122,8 @@ void decode_extent(Extent& e, ceph::bufferlist::const_iterator& p) {
 }
 
 }  // namespace
+
+CommitProf g_commit_prof;
 
 struct Store::Impl {
   std::string path;
@@ -323,16 +326,45 @@ struct Store::Impl {
   }
 
   // Apply one recorded op to the index (live and replay share this).
+  // apply()'s last object: a transaction's ops mostly hit one object in a
+  // row (data, attrs, version; then the PG meta object's omap), and an
+  // index lookup compares hobject_ts all the way down the tree. Only
+  // apply() erases objects, and it drops the cache first.
+  std::map<hobject_t, Onode>::iterator apply_last = objects.end();
+  Onode& get_onode(const hobject_t& oid) {
+    if (apply_last == objects.end() || !(apply_last->first == oid))
+      apply_last = objects.try_emplace(oid).first;
+    return apply_last->second;
+  }
+  Onode* find_onode(const hobject_t& oid) {
+    if (apply_last != objects.end() && apply_last->first == oid) return &apply_last->second;
+    auto it = objects.find(oid);
+    if (it == objects.end()) return nullptr;
+    apply_last = it;
+    return &it->second;
+  }
+
   void apply(ceph::bufferlist::const_iterator& p, uint64_t lsn) {
     RecOp op;
     decode_op(p, op);
+    apply(op, lsn);
+  }
+  // A value kept in the index: its own exact-size buffer when it shares a
+  // much larger one (a received message, a whole record), so it does not
+  // pin that buffer for as long as the key lives.
+  static void own(ceph::bufferlist& v) {
+    if (v.length() == 0) return;
+    if (v.get_num_buffers() == 1 && v.front().raw_length() <= v.length() + 64) return;
+    v.rebuild();
+  }
+  void apply(RecOp& op, uint64_t lsn) {
     auto& oid = op.oid;
     switch (op.kind) {
       case rTouch:
-        objects.try_emplace(oid);
+        get_onode(oid);
         break;
       case rWrite: {
-        auto& on = objects[oid];
+        auto& on = get_onode(oid);
         punch(on, op.off, op.off + op.e.len, lsn);
         mark_used(op.e);
         on.extents.emplace(op.off, op.e);
@@ -340,54 +372,58 @@ struct Store::Impl {
         break;
       }
       case rTruncate: {
-        auto& on = objects[oid];
+        auto& on = get_onode(oid);
         if (op.off < on.size) punch(on, op.off, on.size, lsn);
         on.size = op.off;
         break;
       }
       case rRemove: {
-        auto it = objects.find(oid);
-        if (it != objects.end()) {
-          punch(it->second, 0, UINT64_MAX, lsn);
-          objects.erase(it);
+        if (Onode* on = find_onode(oid)) {
+          punch(*on, 0, UINT64_MAX, lsn);
+          objects.erase(std::exchange(apply_last, objects.end()));
         }
         break;
       }
       case rSetAttr:
-        objects[oid].xattrs[op.name] = std::move(op.data);
+        own(op.data);
+        get_onode(oid).xattrs[op.name] = std::move(op.data);
         break;
       case rRmAttr:
-        if (auto it = objects.find(oid); it != objects.end()) it->second.xattrs.erase(op.name);
+        if (Onode* on = find_onode(oid)) on->xattrs.erase(op.name);
         break;
       case rRmAttrs:
-        if (auto it = objects.find(oid); it != objects.end()) it->second.xattrs.clear();
+        if (Onode* on = find_onode(oid)) on->xattrs.clear();
         break;
       case rVersion:
-        objects[oid].version = op.off;
+        get_onode(oid).version = op.off;
         break;
       case rOmapSet: {
-        auto& om = objects[oid].omap;
-        for (auto& [k, v] : op.kv) om[k] = std::move(v);
+        auto& om = get_onode(oid).omap;
+        for (auto& [k, v] : op.kv) {
+          own(v);
+          om[k] = std::move(v);
+        }
         break;
       }
       case rOmapRm:
-        if (auto it = objects.find(oid); it != objects.end())
-          for (auto& [k, v] : op.kv) it->second.omap.erase(k);
+        if (Onode* on = find_onode(oid))
+          for (auto& [k, v] : op.kv) on->omap.erase(k);
         break;
       case rOmapRmRange:
-        if (auto it = objects.find(oid); it != objects.end()) {
-          auto& om = it->second.omap;
+        if (Onode* on = find_onode(oid)) {
+          auto& om = on->omap;
           om.erase(om.lower_bound(op.name), om.lower_bound(op.name2));
         }
         break;
       case rOmapClear:
-        if (auto it = objects.find(oid); it != objects.end()) {
-          it->second.omap.clear();
-          it->second.omap_header.clear();
+        if (Onode* on = find_onode(oid)) {
+          on->omap.clear();
+          on->omap_header.clear();
         }
         break;
       case rOmapHeader:
-        objects[oid].omap_header = std::move(op.data);
+        own(op.data);
+        get_onode(oid).omap_header = std::move(op.data);
         break;
     }
   }
@@ -817,6 +853,7 @@ struct Store::Impl {
 
   rt::Task<int> commit(Txn txn) {
     if (failed) co_return -EIO;
+    auto pt0 = std::chrono::steady_clock::now();
     using ceph::encode;
     // Resolve writes: allocate, copy into aligned buffers, checksum.
     struct DataIo {
@@ -827,17 +864,29 @@ struct Store::Impl {
     ceph::bufferlist payload;
     uint32_t nops = 0;
     ceph::bufferlist ops;
+    // The ops as records (encoded into the log record) and as RecOps to apply
+    // to the index, moved out of the transaction: no decode on this path.
+    std::vector<RecOp> recops;
+    recops.reserve(txn.ops_.size());
+    auto rec = [&](uint8_t kind, Txn::Op& op) -> RecOp& {
+      auto& r = recops.emplace_back();
+      r.kind = kind;
+      r.oid = std::move(op.oid);
+      return r;
+    };
     for (auto& op : txn.ops_) {
       ++nops;
       switch (op.kind) {
         case Txn::kTouch:
           encode((uint8_t)rTouch, ops);
           op.oid.encode(ops);
+          rec(rTouch, op);
           break;
         case Txn::kWrite: {
           if (op.data.length() == 0) {
             encode((uint8_t)rTouch, ops);
             op.oid.encode(ops);
+            rec(rTouch, op);
             break;
           }
           uint64_t nb = blocks_for(op.data.length());
@@ -846,8 +895,9 @@ struct Store::Impl {
             for (auto& d : data) set_bits((d.off - sb.data_off) / kBlock, d.buf.size() / kBlock, false);
             co_return -ENOSPC;
           }
-          rt::AlignedBuf b(nb * kBlock);
+          rt::AlignedBuf b(nb * kBlock, rt::AlignedBuf::Uninit{});
           op.data.begin().copy(op.data.length(), b.data());
+          std::memset(b.data() + op.data.length(), 0, b.size() - op.data.length());
           Extent e;
           e.alloc = at;
           e.alloc_blocks = nb;
@@ -859,41 +909,54 @@ struct Store::Impl {
           encode(op.off, ops);
           encode_extent(e, ops);
           data.push_back({std::move(b), at});
+          auto& r = rec(rWrite, op);
+          r.off = op.off;
+          r.e = e;
           break;
         }
         case Txn::kTruncate:
           encode((uint8_t)rTruncate, ops);
           op.oid.encode(ops);
           encode(op.off, ops);
+          rec(rTruncate, op).off = op.off;
           break;
         case Txn::kRemove:
           encode((uint8_t)rRemove, ops);
           op.oid.encode(ops);
+          rec(rRemove, op);
           break;
-        case Txn::kSetAttr:
+        case Txn::kSetAttr: {
           encode((uint8_t)rSetAttr, ops);
           op.oid.encode(ops);
           encode(op.name, ops);
           encode(op.data, ops);
+          auto& r = rec(rSetAttr, op);
+          r.name = std::move(op.name);
+          r.data = std::move(op.data);
           break;
+        }
         case Txn::kRmAttr:
           encode((uint8_t)rRmAttr, ops);
           op.oid.encode(ops);
           encode(op.name, ops);
+          rec(rRmAttr, op).name = std::move(op.name);
           break;
         case Txn::kVersion:
           encode((uint8_t)rVersion, ops);
           op.oid.encode(ops);
           encode(op.off, ops);
+          rec(rVersion, op).off = op.off;
           break;
         case Txn::kRmAttrs:
           encode((uint8_t)rRmAttrs, ops);
           op.oid.encode(ops);
+          rec(rRmAttrs, op);
           break;
         case Txn::kOmapSet:
           encode((uint8_t)rOmapSet, ops);
           op.oid.encode(ops);
           encode(op.kv, ops);
+          rec(rOmapSet, op).kv = std::move(op.kv);
           break;
         case Txn::kOmapRm: {
           encode((uint8_t)rOmapRm, ops);
@@ -901,25 +964,33 @@ struct Store::Impl {
           std::set<std::string> keys;
           for (auto& [k, v] : op.kv) keys.insert(k);
           encode(keys, ops);
+          rec(rOmapRm, op).kv = std::move(op.kv);
           break;
         }
-        case Txn::kOmapRmRange:
+        case Txn::kOmapRmRange: {
           encode((uint8_t)rOmapRmRange, ops);
           op.oid.encode(ops);
           encode(op.name, ops);
           encode(op.name2, ops);
+          auto& r = rec(rOmapRmRange, op);
+          r.name = std::move(op.name);
+          r.name2 = std::move(op.name2);
           break;
+        }
         case Txn::kOmapClear:
           encode((uint8_t)rOmapClear, ops);
           op.oid.encode(ops);
+          rec(rOmapClear, op);
           break;
         case Txn::kOmapHeader:
           encode((uint8_t)rOmapHeader, ops);
           op.oid.encode(ops);
           encode(op.data, ops);
+          rec(rOmapHeader, op).data = std::move(op.data);
           break;
       }
     }
+    auto pt1 = std::chrono::steady_clock::now();
     encode(nops, payload);
     payload.claim_append(ops);
     // allocate() set the blocks' bits, so they stay reserved while we wait
@@ -980,21 +1051,24 @@ struct Store::Impl {
       head_v = lap_end;
     }
     uint64_t lsn = next_lsn++;
-    rt::AlignedBuf rb(rec_len);
+    rt::AlignedBuf rb(rec_len, rt::AlignedBuf::Uninit{});
+    std::memset(rb.data() + sizeof(RecHdr) + payload.length(), 0,
+                rec_len - sizeof(RecHdr) - payload.length());
     make_hdr(rb, lsn, head_v, rec_len, 0, &payload);
     recs.emplace_back(std::move(rb), head_v);
     head_v += rec_len;
     if (space_locked) space_lock.unlock();
     uint64_t first_lsn = lsn - (recs.size() - 1);
 
+    auto pt2 = std::chrono::steady_clock::now();
     // Apply to the index now: later transactions build on this one.
-    {
-      auto p = payload.cbegin();
-      uint32_t n;
-      ceph::decode(n, p);
-      for (uint32_t i = 0; i < n; ++i) apply(p, lsn);
-    }
+    for (auto& op : recops) apply(op, lsn);
 
+    auto pt3 = std::chrono::steady_clock::now();
+    g_commit_prof.n++;
+    g_commit_prof.ops_ns += (pt1 - pt0).count();
+    g_commit_prof.rec_ns += (pt2 - pt1).count();
+    g_commit_prof.apply_ns += (pt3 - pt2).count();
     // Record(s) and data in parallel.
     rt::WaitGroup wg;
     int err = 0;

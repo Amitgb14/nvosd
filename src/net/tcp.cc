@@ -123,6 +123,30 @@ rt::Task<void> TcpStream::write_all(const ceph::bufferlist& bl) {
   }
 }
 
+bool TcpStream::try_write(ceph::bufferlist& bl) {
+  while (bl.length()) {
+    if (fd_ < 0) throw NetError("connection closed");
+    iovec iov[64];
+    int n = 0;
+    for (const auto& b : bl.buffers()) {
+      if (!b.length()) continue;
+      iov[n++] = {const_cast<char*>(b.c_str()), b.length()};
+      if (n == 64) break;
+    }
+    msghdr mh{};
+    mh.msg_iov = iov;
+    mh.msg_iovlen = n;
+    ssize_t k = ::sendmsg(fd_, &mh, MSG_NOSIGNAL);
+    if (k < 0) {
+      if (errno == EAGAIN) return false;
+      if (errno == EINTR) continue;
+      fail("sendmsg", errno);
+    }
+    bl.splice(0, k);
+  }
+  return true;
+}
+
 rt::Task<int> tcp_connect(rt::Reactor& r, const sockaddr* addr, socklen_t len) {
   int fd = ::socket(addr->sa_family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (fd < 0) fail("socket", errno);

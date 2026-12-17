@@ -150,6 +150,12 @@ class Txn {
   std::vector<Op> ops_;
 };
 
+// Commit CPU before the I/O (debugging): ns sums over n commits.
+struct CommitProf {
+  uint64_t n = 0, ops_ns = 0, rec_ns = 0, apply_ns = 0;
+};
+extern CommitProf g_commit_prof;
+
 struct StoreStats {
   uint64_t objects = 0;
   uint64_t data_bytes_total = 0;

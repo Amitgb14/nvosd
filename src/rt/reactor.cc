@@ -112,8 +112,13 @@ void Reactor::submit_pending_aio() {
     auto t0 = std::chrono::steady_clock::now();
     int n = io_submit(aio_, long(k), cbs);
     g_aio_stats.calls++;
-    g_aio_stats.submit_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                 std::chrono::steady_clock::now() - t0).count();
+    uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now() - t0).count();
+    g_aio_stats.submit_ns += ns;
+    if (ns > 20000) {
+      g_aio_stats.slow++;
+      g_aio_stats.slow_ns += ns;
+    }
     if (n > 0) {
       g_aio_stats.n += n;
       aio_inflight_ += n;

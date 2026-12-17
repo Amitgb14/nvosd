@@ -140,6 +140,7 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   uint64_t in_seq_ = 0, out_seq_ = 0;
   ceph::bufferlist outq_;
   bool writing_ = false;
+  void kick();
   bool closed_ = false;
   bool client_ = false;
   ceph::ref_t<CephConnection> ceph_con_;  // made after the handshake

@@ -588,10 +588,16 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   t.encode(r->txn_p, r->txn_d, ps_.get_min_peer_features());
   ceph::encode(log, r->logbl);
   mark();
+  // One message for every replica with the same shard (all of them in a
+  // replicated pool): its payload is encoded once, by the first send (the
+  // MOSDRepOp payload does not depend on the connection's features beyond
+  // Octopus); each send frames it with that connection's sequence number.
+  ceph::ref_t<MOSDRepOp> rep;
   for (auto& s : ps_.get_acting_recovery_backfill()) {
     r->waiting.insert(s);
     if (s != whoami_) {
-      osd_.send_to_osd(s.osd, make_repop(*r, s));
+      if (!rep || rep->pgid.shard != s.shard) rep = make_repop(*r, s);
+      osd_.send_to_osd(s.osd, rep);
       if (g_lat_enabled) r->sent_at.emplace_back(s, ceph_clock_now());
     }
   }

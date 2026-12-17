@@ -427,8 +427,16 @@ rt::Task<void> Osd::pg_summary_loop() {
         ss = net::SendStats();
         auto& as = rt::g_aio_stats;
         std::cerr << "  aio: " << as.n << " I/Os in " << as.calls << " io_submit, "
-                  << (as.calls ? as.submit_ns / 1000.0 / as.calls : 0) << " us per call\n";
+                  << (as.calls ? as.submit_ns / 1000.0 / as.calls : 0) << " us per call; "
+                  << as.slow << " over 20 us, " << (as.slow ? as.slow_ns / 1000.0 / as.slow : 0)
+                  << " us each\n";
         as = rt::AioStats();
+        auto& cp = store::g_commit_prof;
+        if (cp.n)
+          std::cerr << "  commit cpu: ops " << cp.ops_ns / cp.n / 1000.0 << " record "
+                    << cp.rec_ns / cp.n / 1000.0 << " apply " << cp.apply_ns / cp.n / 1000.0
+                    << " us\n";
+        cp = store::CommitProf();
         auto st = store_->stats();
         std::cerr << "  store: " << st.checkpoints << " checkpoints, last " << st.last_ckpt_bytes / 1024
                   << " KiB in " << st.last_ckpt_us / 1000 << " ms; log " << st.log_used / 1048576

@@ -35,6 +35,9 @@ class TcpStream {
   rt::Task<ceph::bufferptr> read_ptr(size_t n, unsigned align = 8);
   // Write every byte of bl (writev, no copy).
   rt::Task<void> write_all(const ceph::bufferlist& bl);
+  // Write what the socket takes now (no waiting); the written bytes leave
+  // bl. Returns true when bl is empty. Throws NetError on a broken socket.
+  bool try_write(ceph::bufferlist& bl);
   void close();
 
  private:

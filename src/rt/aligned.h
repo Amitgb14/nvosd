@@ -12,9 +12,11 @@ class AlignedBuf {
  public:
   static constexpr size_t kAlign = 4096;
   AlignedBuf() = default;
-  explicit AlignedBuf(size_t size) : size_(size) {
+  explicit AlignedBuf(size_t size) : AlignedBuf(size, Uninit{}) { std::memset(p_, 0, size_); }
+  // Not zeroed: for a buffer the caller fills (and pads) itself.
+  struct Uninit {};
+  AlignedBuf(size_t size, Uninit) : size_(size) {
     if (posix_memalign(&p_, kAlign, size ? size : kAlign) != 0) throw std::bad_alloc();
-    std::memset(p_, 0, size_);
   }
   AlignedBuf(AlignedBuf&& o) noexcept : p_(o.p_), size_(o.size_) { o.p_ = nullptr; o.size_ = 0; }
   AlignedBuf& operator=(AlignedBuf&& o) noexcept {

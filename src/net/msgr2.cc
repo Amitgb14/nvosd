@@ -514,7 +514,7 @@ rt::Task<void> Msgr2Conn::read_loop() {
         auto ka = KeepAliveFrame::Decode(f.segments.back());
         auto ack = KeepAliveFrameAck::Encode(ka.timestamp());
         outq_.claim_append(ack.get_buffer(tx_asm_));
-        if (!writing_) rt::spawn(flush());
+        kick();
         break;
       }
       case Tag::ACK:
@@ -559,8 +559,23 @@ void Msgr2Conn::send(ceph::ref_t<Message> m) {
     g_send_stats.frame_us += us_since(t0);
     t0 = std::chrono::steady_clock::now();
   }
-  if (!writing_) rt::spawn(flush());
+  kick();
   if (g_send_stats_on) g_send_stats.write_us += us_since(t0);
+}
+
+// Send queued frames: straight from the caller while the socket takes them
+// (the usual case), else by the flush task once it is writable again.
+void Msgr2Conn::kick() {
+  if (writing_ || closed_) return;
+  try {
+    if (g_send_stats_on) g_send_stats.writes++;
+    if (stream_.try_write(outq_)) return;
+  } catch (const std::exception& e) {
+    ldout(srv_.cct_, 1) << "write failed: " << e.what() << dendl;
+    close();
+    return;
+  }
+  rt::spawn(flush());
 }
 
 rt::Task<void> Msgr2Conn::flush() {

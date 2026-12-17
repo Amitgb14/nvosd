@@ -29,6 +29,7 @@ namespace nvosd::rt {
 // io_submit cost (debugging): calls and total ns.
 struct AioStats {
   uint64_t n = 0, calls = 0, submit_ns = 0;  // I/Os, io_submit calls, ns in them
+  uint64_t slow = 0, slow_ns = 0;            // calls over 20 us
 };
 extern AioStats g_aio_stats;
 
