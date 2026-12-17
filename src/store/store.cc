@@ -1547,19 +1547,21 @@ struct Store::Impl {
     co_return 0;
   }
 
+  // The data comes back in the buffers the disk read into (pieces of the
+  // result, no copy and no zero fill); only holes are zeroed. For large
+  // objects those extra passes over the data cost the shard's thread more
+  // than the I/O itself.
   rt::Task<int> read(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
     auto it = objects.find(o);
     if (it == objects.end()) co_return -ENOENT;
     const Onode& on = it->second;
     if (off >= on.size) co_return 0;
     len = std::min(len, on.size - off);
-    ceph::bufferptr result = ceph::buffer::create(len);
-    std::memset(result.c_str(), 0, len);
     struct Piece {
       uint64_t disk;  // aligned start
       uint64_t span;  // aligned length
       uint64_t from;  // offset into the aligned buffer
-      uint64_t to;    // offset into result
+      uint64_t to;    // offset into the result
       uint64_t n;
     };
     std::vector<Piece> pieces;
@@ -1579,9 +1581,9 @@ struct Store::Impl {
     ++active_reads;
     rt::WaitGroup wg;
     int err = 0;
-    std::vector<rt::AlignedBuf> bufs;
+    std::vector<ceph::bufferptr> bufs;  // O_DIRECT needs aligned buffers
     bufs.reserve(pieces.size());
-    for (auto& pc : pieces) bufs.emplace_back(pc.span);
+    for (auto& pc : pieces) bufs.push_back(ceph::buffer::create_aligned(pc.span, kBlock));
     auto io = [](Impl* s, char* buf, size_t n, uint64_t at, rt::WaitGroup* g, int* er) -> rt::Task<void> {
       int rc = co_await s->pread_all(buf, n, at);
       if (rc < 0) *er = rc;
@@ -1589,16 +1591,27 @@ struct Store::Impl {
     };
     wg.add(int(pieces.size()));
     for (size_t i = 0; i < pieces.size(); ++i)
-      rt::spawn(io(this, bufs[i].data(), pieces[i].span, pieces[i].disk, &wg, &err));
+      rt::spawn(io(this, bufs[i].c_str(), pieces[i].span, pieces[i].disk, &wg, &err));
     co_await wg.wait();
     --active_reads;
     release_frees();
     if (err < 0) co_return err;
-    for (size_t i = 0; i < pieces.size(); ++i)
-      std::memcpy(result.c_str() + pieces[i].to, bufs[i].data() + pieces[i].from, pieces[i].n);
-    out->append(std::move(result));
+    auto zeros = [out](uint64_t n) {
+      if (n == 0) return;
+      ceph::bufferptr z = ceph::buffer::create(n);
+      z.zero();
+      out->append(std::move(z));
+    };
+    uint64_t at = 0;  // in the result
+    for (size_t i = 0; i < pieces.size(); ++i) {
+      zeros(pieces[i].to - at);  // a hole
+      out->append(ceph::bufferptr(std::move(bufs[i]), pieces[i].from, pieces[i].n));
+      at = pieces[i].to + pieces[i].n;
+    }
+    zeros(len - at);
     co_return 0;
   }
+
 };
 
 Store::Store(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}

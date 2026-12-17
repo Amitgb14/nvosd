@@ -440,6 +440,40 @@ TEST_F(StoreTest, FailedRunSearchIsNotRepeated) {
   });
 }
 
+// A read hands out the buffers the disk read into (no zero fill, no copy into
+// a result buffer: for large objects those passes cost the shard's thread more
+// than the I/O), and zeros only holes.
+TEST_F(StoreTest, ReadsReturnTheIoBuffers) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    std::string data(3 * 4096, '\0');
+    for (size_t i = 0; i < data.size(); ++i) data[i] = char('a' + i % 23);
+    auto a = obj("a");
+    Txn t;
+    t.write(a, 0, bl(data));
+    t.write(a, 5 * 4096 + 7, bl("tail"));  // a hole before it
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+
+    ceph::bufferlist part;
+    EXPECT_EQ(co_await s->read(a, 100, 5000, &part), 0);
+    EXPECT_EQ(str(part), data.substr(100, 5000));
+    EXPECT_EQ(part.get_num_buffers(), 1u);
+    if (part.get_num_buffers() == 1) {
+      // The 4 KiB-aligned buffer the disk read into, not a 5000-byte copy.
+      EXPECT_EQ(part.front().raw_length(), 2u * 4096);
+      EXPECT_EQ(reinterpret_cast<uintptr_t>(part.front().c_str() - 100) % 4096, 0u);
+    }
+
+    std::string want = data + std::string(2 * 4096 + 7, '\0') + "tail";
+    EXPECT_EQ(co_await read_all(*s, a), want);
+    ceph::bufferlist mid;  // starts in data, ends in the hole
+    EXPECT_EQ(co_await s->read(a, 3 * 4096 - 10, 30, &mid), 0);
+    EXPECT_EQ(str(mid), want.substr(3 * 4096 - 10, 30));
+    co_await s->close();
+  });
+}
+
 TEST_F(StoreTest, SecondOpenIsRefused) {
   run([&]() -> rt::Task<void> {
     EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
