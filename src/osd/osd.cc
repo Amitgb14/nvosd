@@ -15,6 +15,7 @@
 #include "messages/MOSDScrub2.h"
 #include "messages/MOSDMarkMeDown.h"
 #include "messages/MOSDOpReply.h"
+#include "net/fanout.h"
 #include "messages/MOSDPGCreate2.h"
 #include "messages/MOSDPGLog.h"
 #include "messages/MOSDPGNotify2.h"
@@ -65,7 +66,7 @@ bool is_pgmeta(const hobject_t& o) { return o.pool >= 0 && o.oid.name.empty(); }
 OsdStats& OsdStats::operator+=(const OsdStats& o) {
   ops += o.ops; writes += o.writes; reads += o.reads; errors += o.errors;
   misdirected += o.misdirected; waited_for_map += o.waited_for_map;
-  waited_for_pg += o.waited_for_pg; dup_ops += o.dup_ops; snaps_trimmed += o.snaps_trimmed;
+  waited_for_pg += o.waited_for_pg; dup_ops += o.dup_ops; fanout_replies += o.fanout_replies; fanout_acks += o.fanout_acks; snaps_trimmed += o.snaps_trimmed;
   recovery_waits += o.recovery_waits; forwarded += o.forwarded;
   return *this;
 }
@@ -229,6 +230,33 @@ rt::Task<void> Osd::stop() {
   if (peers_) peers_->shutdown();
   for (auto& [id, pg] : pgs_) pg->ps().shutdown();
   if (store_) co_await store_->close();
+}
+
+void OsdShared::register_client(const std::shared_ptr<net::Msgr2Conn>& c) {
+  std::lock_guard l(clients_lock);
+  if (clients.size() > 1024)  // drop the closed ones now and then
+    std::erase_if(clients, [](auto& kv) { return kv.second.expired(); });
+  clients[c->peer_name().num()] = c;
+}
+
+std::shared_ptr<net::Msgr2Conn> OsdShared::client_conn(uint64_t global_id) {
+  std::lock_guard l(clients_lock);
+  auto it = clients.find(global_id);
+  return it == clients.end() ? nullptr : it->second.lock();
+}
+
+bool Osd::ack_client(const osd_reqid_t& reqid, eversion_t v) {
+  auto c = sh_.client_conn(reqid.name.num());
+  if (!c || c->closed()) return false;
+  // MOSDOpReply copies tid and flags from a request: a stand-in for the
+  // client's (the replica has only its reqid).
+  spg_t none;
+  auto req = ceph::make_message<MOSDOp>(0, reqid.tid, hobject_t(), none, epoch(), net::kOpFanout, 0);
+  auto m = ceph::make_message<MOSDOpReply>(req.get(), 0, epoch(), CEPH_OSD_FLAG_ONDISK, true);
+  m->set_reply_versions(v, 0);
+  ++stats_.fanout_acks;
+  c->send(std::move(m));
+  return true;
 }
 
 void Osd::send_to_osd(int osd, ceph::ref_t<Message> m) {
@@ -1165,6 +1193,11 @@ int Osd::target_core(Message& m) const {
 // On the connection's core: run m on its PG's core. Messages for one PG
 // from one connection keep their order (they all take the same path).
 void Osd::handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
+  // A client's connection, once: findable for fan-out acks.
+  if (!c->fanout_registered && m->get_source().is_client()) {
+    c->fanout_registered = true;
+    sh_.register_client(c);
+  }
   int t = target_core(*m);
   if (t == int(shard_)) {
     handle_local(std::move(c), std::move(m));
@@ -1341,6 +1374,9 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     OPTRACE(op, "no pg at execute");
     co_return;
   }
+  // Answered the fan-out way (net/fanout.h): no usual reply. (A usual
+  // reply, ACK | ONDISK, completes a fan-out request too.)
+  bool fanout = false;
   auto reply = [&](int r, eversion_t v, version_t uv) {
     ++stats_.ops;
     if (r < 0) ++stats_.errors;
@@ -1443,9 +1479,29 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
       g_write_lat.queue.add(std::chrono::duration<double, std::micro>(
                                 ceph::mono_clock::now() - arrived).count());
     pg = find_pg(spg);  // do_ops may have waited on a read
+    // Fan-out: the client's map gives the acting set it expects acks from:
+    // only in the current interval, and with no backfill or recovery
+    // targets beyond it.
+    PG::FanOut fo;
+    bool early = false;
+    if (pg && (op->get_flags() & net::kOpFanout) && pg->ps().is_clean() &&
+        op->get_map_epoch() >= pg->ps().get_info().history.same_interval_since) {
+      fo.on_local = [&] {
+        fanout = true;
+        auto m = ceph::make_message<MOSDOpReply>(op.get(), 0, epoch(), CEPH_OSD_FLAG_ACK, true);
+        m->set_reply_versions(v, uv);
+        ++stats_.fanout_replies;
+        c->send(std::move(m));
+        early = true;
+      };
+    }
     int wr = pg ? co_await pg->submit_write(oid, op->get_reqid(), op->get_mtime(),
-                                            std::move(w.t), w.info, &v, &uv)
+                                            std::move(w.t), w.info, &v, &uv,
+                                            fo.on_local ? &fo : nullptr)
                 : PG::kCancelled;
+    // The client has (or will have) every replica's ack: the early reply
+    // was all it needed from us.
+    fanout = early && wr >= 0 && fo.replicas_acked;
     OPTRACE(op, "write " << v << ": " << wr);
     if (wr == PG::kCancelled) {
       // The interval changed under the write: run the op again in the new
@@ -1459,7 +1515,8 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   }
   l->unlock();
   if (l->idle()) object_locks_.erase(oid);
-  reply(r, v, uv);
+  if (!fanout) reply(r, v, uv);
+  else ++stats_.ops;
   if (r >= 0 && w.ctx) {  // watch effects, after the reply (as Ceph orders them)
     if (w.info.existed && !w.ctx->exists) watches_->object_removed(oid);
     watches_->apply(*w.ctx, op->get_source(), c);

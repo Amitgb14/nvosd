@@ -306,6 +306,9 @@ int main(int argc, const char** argv) {
   std::cout << "ops " << st.ops << " (writes " << st.writes << ", reads " << st.reads
             << ", errors " << st.errors << ", misdirected " << st.misdirected << ")";
   if (ncores > 1) std::cout << "; " << st.forwarded << " messages passed between cores";
+  if (st.fanout_replies || st.fanout_acks)
+    std::cout << "; fan-out: " << st.fanout_replies << " early replies, " << st.fanout_acks
+              << " replica acks";
   std::cout << std::endl;
   // The reactors are stopped: what remains is freed without running.
   osds.clear();

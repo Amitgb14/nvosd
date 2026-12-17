@@ -33,6 +33,7 @@ scripts/m0-check.sh                       # compare with osdmaptool and `ceph os
 | M3 | RBD (stock cls_rbd/cls_lock), omap, watch/notify, snapshots | `scripts/m3-check.sh` |
 | M4 | recovery (log-based), backfill, scrub and repair, crash and thrash tests | `scripts/m4-check.sh` |
 | Cores | one reactor thread per core, PGs split between cores, one store region per core | `tests/store_test`, `m4-check.sh` on multi-core OSDs |
+| M5 | client fan-out: replicas ack our client directly (no RDMA: not on this host) | `nvosd-bench` |
 
 ### Cores
 
@@ -61,6 +62,24 @@ with 1 / 2 / 4 cores per OSD. QD1 replicated write latency, pinned and
 polling: 131 µs with 1 core, 136 µs with 2 (each on its own physical
 core: the cross-core hop costs ~5–9 µs), 162 µs with 4 (12 polling
 threads on 8 physical cores).
+
+### Client fan-out (M5)
+
+Our client (`src/client`) can ask for a write's replicas to ack it
+directly (`src/net/fanout.h`): the primary replies as soon as its own copy
+is on disk, each replica acks the client when its copy is, and the client
+completes the write when it has all of them. That takes the replica ->
+primary -> client hop off the write path. Stock clients see no change.
+The primary still holds the object until every replica committed, so what
+anyone reads is on every replica; a replica that cannot reach the client
+makes the primary send the usual reply.
+
+`nvosd-bench --pool nv3 --qd 1 --mode both` alternates usual and fan-out
+runs. On 3 OSDs (2 cores each, pinned, polling), size 3, 4K random
+writes at QD1: average 113 -> 99 µs, p50 104 -> 90 µs (p99 about the
+same). At QD16 fan-out costs ~4% throughput (three replies per write
+instead of one). An OSD restart under fan-out load: every write
+completed (8 resends), deep scrub clean.
 
 `scripts/test-cluster.sh` runs the test cluster (a monitor and a mgr in
 containers, BlueStore and nvosd OSDs as processes); the checks run against

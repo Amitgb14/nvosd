@@ -126,9 +126,16 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   static constexpr int kCancelled = -ERESTART;
   // Give the write a version and PG log entry, send it to the replicas,
   // then commit it here; complete when every shard has it on disk.
+  // Fan-out (net/fanout.h): the replicas ack the client; on_local runs at
+  // our own commit (the primary's early reply). replicas_acked: whether
+  // every replica acked the client (else the usual reply follows).
+  struct FanOut {
+    std::function<void()> on_local;
+    bool replicas_acked = true;
+  };
   rt::Task<int> submit_write(const hobject_t& oid, const osd_reqid_t& reqid, utime_t mtime,
                              ObjectStore::Transaction t, const WriteInfo& w, eversion_t* v,
-                             version_t* uv);
+                             version_t* uv, FanOut* fo = nullptr);
   // A client op resent with a reqid in our log: wait until that write is
   // on disk everywhere (0), or kCancelled.
   rt::Task<int> wait_for_write(eversion_t v);
@@ -278,6 +285,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
     ceph::mono_time sent, logged, queued;  // timeline (NVOSD_LAT)
     std::vector<std::pair<pg_shard_t, utime_t>> sent_at;  // per replica (NVOSD_LAT)
     bool reported = false;
+    FanOut* fo = nullptr;  // the waiting execute()'s, while repops_ has us
   };
   ceph::ref_t<MOSDRepOp> make_repop(const Repop& r, pg_shard_t to);
   // A backfill target gets a write's transaction only for objects backfill
@@ -330,8 +338,8 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   hobject_t scrub_begin_, scrub_end_;               // the chunk writes wait for
   std::shared_ptr<rt::Event> scrub_range_done_;     // set: the chunk is done
   std::multiset<hobject_t> writes_inflight_;
-  void repop_ack(ceph_tid_t tid, pg_shard_t from, eversion_t lcod);
-  void reply_repop(const ceph::ref_t<MOSDRepOp>& m, eversion_t lc);
+  void repop_ack(ceph_tid_t tid, pg_shard_t from, eversion_t lcod, bool client_acked = true);
+  void reply_repop(const ceph::ref_t<MOSDRepOp>& m, eversion_t lc, bool client_acked = false);
   void cancel_repops();
   eversion_t calc_trim_to();
 

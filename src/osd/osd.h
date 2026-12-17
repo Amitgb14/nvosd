@@ -61,7 +61,7 @@ struct OsdConfig {
 
 struct OsdStats {
   uint64_t ops = 0, writes = 0, reads = 0, errors = 0, misdirected = 0, waited_for_map = 0;
-  uint64_t waited_for_pg = 0, dup_ops = 0, snaps_trimmed = 0, recovery_waits = 0;
+  uint64_t waited_for_pg = 0, dup_ops = 0, fanout_replies = 0, fanout_acks = 0, snaps_trimmed = 0, recovery_waits = 0;
   uint64_t forwarded = 0;  // messages posted to another core
   OsdStats& operator+=(const OsdStats& o);
 };
@@ -108,6 +108,12 @@ struct OsdShared {
   };
   std::mutex report_lock;
   std::vector<CoreReport> reports;
+
+  // Client connections by global id, for fan-out acks (net/fanout.h).
+  void register_client(const std::shared_ptr<net::Msgr2Conn>& c);
+  std::shared_ptr<net::Msgr2Conn> client_conn(uint64_t global_id);
+  std::mutex clients_lock;
+  std::unordered_map<uint64_t, std::weak_ptr<net::Msgr2Conn>> clients;
 };
 
 class Osd {
@@ -154,6 +160,9 @@ class Osd {
   void set_hb_peers(uint64_t owner, std::set<int> peers);
   store::Store& store() { return *store_; }
   void send_to_osd(int osd, ceph::ref_t<Message> m);
+  // A replica's fan-out ack of a write to its client (any core). False if
+  // the client has no connection to us.
+  bool ack_client(const osd_reqid_t& reqid, eversion_t v);
   void send_to_mon(Message* m);  // takes the reference
   // Run evt on the PG later (after delay seconds); creates the PG if evt
   // carries create info. Waits for our map to reach the event's epoch.

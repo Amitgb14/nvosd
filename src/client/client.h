@@ -1,0 +1,104 @@
+// A small RADOS client on our reactor: monitor session (Ceph's MonClient,
+// in its own threads), the OSD map, and msgr2 connections to the OSDs.
+// It writes objects, with client fan-out (net/fanout.h) when asked: our
+// OSDs' replicas then ack the client directly. For benchmarks and tests:
+// writes only, one reactor.
+#pragma once
+
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+
+#include "common/async/context_pool.h"
+#include "messages/MOSDMap.h"
+#include "mon/MonClient.h"
+#include "msg/Dispatcher.h"
+#include "msg/Messenger.h"
+#include "net/msgr2.h"
+#include "osd/OSDMap.h"
+#include "rt/reactor.h"
+#include "rt/sync.h"
+#include "rt/task.h"
+
+namespace nvosd::client {
+
+struct ClientStats {
+  uint64_t writes = 0, fanout = 0, usual = 0, resends = 0, errors = 0;
+};
+
+class Client : public Dispatcher {
+ public:
+  Client(CephContext* cct, rt::Reactor& reactor);
+  ~Client() override;
+
+  // Blocking, before the reactor runs: authenticate, subscribe to maps.
+  int start(double timeout, std::string* err);
+  void shutdown();  // after the reactor stopped
+
+  // On the reactor.
+  rt::Task<void> wait_for_map();
+  int64_t pool_id(const std::string& name) const;
+  // Connect to every up OSD (fan-out acks come on these connections).
+  rt::Task<void> connect_all();
+  // Write bl at off in the object; 0 or -errno.
+  rt::Task<int> write(int64_t pool, const std::string& oid, uint64_t off, ceph::bufferlist bl,
+                      bool fanout);
+  void stop();  // ends the resend loop
+  const ClientStats& stats() const { return stats_; }
+
+  // Dispatcher (Ceph's threads): maps.
+  bool ms_dispatch(Message* m) override;
+  bool ms_handle_reset(Connection*) override { return false; }
+  void ms_handle_remote_reset(Connection*) override {}
+  bool ms_handle_refused(Connection*) override { return false; }
+
+ private:
+  struct Pending {
+    int64_t pool;
+    std::string oid;
+    uint64_t off;
+    ceph::bufferlist bl;
+    bool fanout;
+    epoch_t epoch = 0;   // sent at
+    int primary = -1;
+    std::set<int> replicas;  // fan-out acks expected (acting set at epoch)
+    std::set<int> acked;
+    bool early = false;  // the primary's fan-out reply
+    int result = 0;
+    int attempts = 0;
+    ceph::mono_time sent;
+    rt::Event done;
+  };
+  struct OsdConn {
+    std::shared_ptr<net::Msgr2Conn> conn;
+    std::shared_ptr<rt::Event> connecting;  // set when the attempt ends
+  };
+
+  void handle_map(ceph::ref_t<MOSDMap> m);
+  int refresh_map(std::string* err);
+  void handle_reply(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m);
+  void send_op(ceph_tid_t tid, Pending& p);
+  rt::Task<std::shared_ptr<net::Msgr2Conn>> conn(int osd);
+  rt::Task<void> connect(int osd);
+  rt::Task<void> resend_loop();
+  void finish(ceph_tid_t tid, int r);
+
+  CephContext* cct_;
+  rt::Reactor& reactor_;
+  ceph::async::io_context_pool poolctx_;
+  std::unique_ptr<Messenger> msgr_;
+  MonClient monc_;
+  bool started_ = false;
+  std::unique_ptr<net::Msgr2Server> srv_;
+  std::shared_ptr<const OSDMap> map_;
+  rt::Event have_map_;
+  std::map<int, OsdConn> osds_;
+  std::map<ceph_tid_t, std::shared_ptr<Pending>> pending_;
+  ceph_tid_t last_tid_ = 0;
+  bool stopping_ = false;
+  bool resend_running_ = false;
+  ClientStats stats_;
+};
+
+}  // namespace nvosd::client

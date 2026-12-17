@@ -87,6 +87,9 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   void close();  // any thread, like send
 
   bool closed() const { return closed_.load(std::memory_order_relaxed); }
+  // The OSD's: this client connection is in its fan-out table (only the
+  // connection's own reactor touches it).
+  bool fanout_registered = false;
   rt::Reactor& reactor() const { return *r_; }
   const entity_name_t& peer_name() const { return peer_name_; }
   const EntityName& peer_entity() const { return peer_entity_; }

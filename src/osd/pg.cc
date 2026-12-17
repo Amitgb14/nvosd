@@ -1,5 +1,7 @@
 #include "osd/pg.h"
 
+#include "net/fanout.h"
+
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -529,6 +531,7 @@ ceph::ref_t<MOSDRepOp> PG::make_repop(const Repop& r, pg_shard_t to) {
   auto wr = ceph::make_message<MOSDRepOp>(r.reqid, whoami_, spg_t(pgid_.pgid, to.shard), r.oid,
                                           CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, r.epoch,
                                           r.lpr, r.tid, r.v);
+  if (r.fo) wr->acks_wanted |= net::kRepAckClient;
   if (!should_send_op(to, r.oid)) {
     // Backfill has not reached the object there: the log entry only.
     ceph::bufferlist p, d;
@@ -555,7 +558,7 @@ ceph::ref_t<MOSDRepOp> PG::make_repop(const Repop& r, pg_shard_t to) {
 
 rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, utime_t mtime,
                                ObjectStore::Transaction t, const WriteInfo& w, eversion_t* v,
-                               version_t* uv) {
+                               version_t* uv, FanOut* fo) {
   if (deleted_ || !ps_.is_primary() || !ps_.is_active()) co_return kCancelled;
   const pg_info_t& info = ps_.get_info();
   coll_t coll(pgid_);
@@ -565,6 +568,7 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   r->tid = ++last_tid_;
   r->oid = oid;
   r->reqid = reqid;
+  r->fo = fo;
   r->v = eversion_t(get_osdmap_epoch(), info.last_update.version + 1);
   r->lc = info.last_complete;
   r->epoch = get_osdmap_epoch();
@@ -686,11 +690,18 @@ eversion_t PG::calc_trim_to() {
   return trim_to_;
 }
 
-void PG::repop_ack(ceph_tid_t tid, pg_shard_t from, eversion_t lcod) {
+void PG::repop_ack(ceph_tid_t tid, pg_shard_t from, eversion_t lcod, bool client_acked) {
   auto it = repops_.find(tid);
   if (it == repops_.end()) return;  // cancelled, or a duplicate reply
   Repop& r = *it->second;
   if (!r.waiting.erase(from)) return;
+  if (r.fo) {
+    if (from == whoami_) {
+      if (auto f = std::move(r.fo->on_local)) f();
+    } else if (!client_acked) {
+      r.fo->replicas_acked = false;
+    }
+  }
   if (from != whoami_) ps_.update_peer_last_complete_ondisk(from, lcod);
   if (g_lat_enabled) {
     auto now = ceph::mono_clock::now();
@@ -726,7 +737,8 @@ void PG::handle_repop_reply(ceph::ref_t<MOSDRepOpReply> m) {
       for (auto& [s, t] : it->second->sent_at)
         if (s == m->from) g_write_lat.rep_rtt.add((double(m->get_recv_stamp()) - double(t)) * 1e6);
   }
-  repop_ack(m->get_tid(), m->from, m->get_last_complete_ondisk());
+  repop_ack(m->get_tid(), m->from, m->get_last_complete_ondisk(),
+            m->ack_type & net::kRepAckClient);
   if (g_lat_enabled)
     g_write_lat.rep_ack.add((double(ceph_clock_now()) - double(m->get_recv_stamp())) * 1e6);
 }
@@ -780,9 +792,10 @@ bool PG::is_missing_anywhere(const hobject_t& oid) const {
   return false;
 }
 
-void PG::reply_repop(const ceph::ref_t<MOSDRepOp>& m, eversion_t lc) {
-  auto r = ceph::make_message<MOSDRepOpReply>(m.get(), whoami_, 0, get_osdmap_epoch(),
-                                              m->get_min_epoch(), CEPH_OSD_FLAG_ONDISK);
+void PG::reply_repop(const ceph::ref_t<MOSDRepOp>& m, eversion_t lc, bool client_acked) {
+  auto r = ceph::make_message<MOSDRepOpReply>(
+      m.get(), whoami_, 0, get_osdmap_epoch(), m->get_min_epoch(),
+      CEPH_OSD_FLAG_ONDISK | (client_acked ? net::kRepAckClient : 0));
   r->set_last_complete_ondisk(lc);
   r->set_priority(CEPH_MSG_PRIO_HIGH);
   osd_.send_to_osd(m->get_source().num(), std::move(r));
@@ -846,7 +859,9 @@ void PG::handle_repop(ceph::ref_t<MOSDRepOp> m) {
     if (pg->ps_.get_info().history.same_interval_since != interval) return;
     pg->ps_.update_last_complete_ondisk(lc);
     auto c0 = ceph_clock_now();
-    pg->reply_repop(m, lc);
+    // Fan-out: the client first (it waits for us), then the primary.
+    bool acked = (m->acks_wanted & net::kRepAckClient) && osd->ack_client(m->reqid, v);
+    pg->reply_repop(m, lc, acked);
     if (g_lat_enabled) {
       auto now = ceph_clock_now();
       g_write_lat.rep_post.add((double(now) - double(c0)) * 1e6);

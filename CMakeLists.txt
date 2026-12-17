@@ -60,6 +60,10 @@ add_library(nvosd_osd STATIC src/osd/mon_session.cc src/osd/osd.cc src/osd/cls_l
   src/osd/peers.cc src/osd/pg.cc src/osd/watch.cc
   src/osd/recovery.cc
   src/osd/scrub.cc)
+# Our client (benchmarks, tests): fan-out writes.
+add_library(nvosd_client STATIC src/client/client.cc)
+target_link_libraries(nvosd_client PUBLIC nvosd_net ceph_osd_reuse)
+
 # The cls_* API that Ceph's class plugins call: an object library, so every
 # function is in the binary (plugins reach them through dlopen, not links).
 add_library(nvosd_objclass OBJECT src/osd/objclass.cc)
@@ -87,6 +91,7 @@ target_link_libraries(nvosd_store PUBLIC nvosd_rt ceph_deps ceph_osd_reuse)
 
 add_subdirectory(tools/probe)
 add_subdirectory(tools/osd)
+add_subdirectory(tools/bench)
 add_subdirectory(tools/msgrtest)
 add_subdirectory(tools/diskbench)
 add_subdirectory(tools/store)
