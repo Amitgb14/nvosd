@@ -43,6 +43,12 @@ struct StoreOptions {
   uint64_t log_size = 1ull << 30;        // bytes; 0 = 1/8 of the device
   uint64_t ckpt_slot_size = 256ull << 20;
   double ckpt_at = 0.5;                  // checkpoint when the log is this full
+  // Writes up to this size go in their log record (one I/O per commit)
+  // and move to the data region at the next checkpoint. Off by default:
+  // under load (3 OSDs, size 3, 4K random writes at QD128) it cost ~10%
+  // (31.5k vs 35.0k IOPS): a 4K write takes 8K of log instead of 4K, so
+  // checkpoints come twice as often, and each copies the data again.
+  uint64_t inline_max = 0;
   // A checkpoint encodes, checksums and writes the index in slices of about
   // this many bytes, with commits running in between.
   uint64_t ckpt_slice = 64 << 10;

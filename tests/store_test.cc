@@ -103,18 +103,8 @@ TEST_F(StoreTest, WriteReadOverwriteTruncateRemove) {
     EXPECT_EQ(s->lookup(a)->version, 7u);
     EXPECT_EQ(str(s->lookup(a)->xattrs.at("_")), "attr");
 
-    // Small writes stay in the log until a checkpoint; a large one goes
-    // to the data region.
-    EXPECT_EQ(s->stats().data_bytes_used, 0u);
-    auto big = obj("big");
-    Txn tb;
-    tb.write(big, 0, bl(std::string(64 << 10, 'b')));
-    EXPECT_EQ(co_await s->commit(std::move(tb)), 0);
-    EXPECT_EQ(s->stats().data_bytes_used, 64u << 10);
-
     Txn t5;
     t5.remove(a);
-    t5.remove(big);
     EXPECT_EQ(co_await s->commit(std::move(t5)), 0);
     EXPECT_EQ(s->lookup(a), nullptr);
     EXPECT_EQ(co_await read_all(*s, a), "<-2>");
@@ -123,6 +113,48 @@ TEST_F(StoreTest, WriteReadOverwriteTruncateRemove) {
     co_await s->checkpoint();
     EXPECT_EQ(s->stats().data_bytes_used, 0u);
     co_await s->close();
+  });
+}
+
+// Inline small writes: in the log until a checkpoint moves them (shared by
+// a clone), after replay too.
+TEST_F(StoreTest, InlineWritesMoveAtCheckpoint) {
+  opts.inline_max = 16 << 10;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto head = obj("h");
+    hobject_t snap = head;
+    snap.snap = 5;
+    {
+      auto s = co_await open();
+      Txn t1;
+      t1.write(head, 0, bl(std::string(8192, 'a')));
+      EXPECT_EQ(co_await s->commit(std::move(t1)), 0);
+      EXPECT_EQ(s->stats().data_bytes_used, 0u);  // in the log
+      Txn t2;
+      t2.clone(head, snap);
+      t2.write(head, 4096, bl(std::string(4096, 'b')));
+      EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+      Txn big;  // larger than inline_max: to the data region
+      big.write(obj("big"), 0, bl(std::string(32 << 10, 'c')));
+      EXPECT_EQ(co_await s->commit(std::move(big)), 0);
+      EXPECT_EQ(s->stats().data_bytes_used, 32u << 10);
+      co_await s->checkpoint();
+      // Moved, still shared: the clone's 8K and the head's new 4K block.
+      EXPECT_EQ(s->stats().data_bytes_used, (32u << 10) + 12288u);
+      Txn t3;
+      t3.write(head, 0, bl(std::string(4096, 'd')));
+      EXPECT_EQ(co_await s->commit(std::move(t3)), 0);
+      // crash: no close; t3 replays from the log
+    }
+    {
+      auto s = co_await open();
+      EXPECT_EQ(co_await read_all(*s, snap), std::string(8192, 'a'));
+      EXPECT_EQ(co_await read_all(*s, head), std::string(4096, 'd') + std::string(4096, 'b'));
+      co_await s->checkpoint();
+      EXPECT_EQ(co_await read_all(*s, head), std::string(4096, 'd') + std::string(4096, 'b'));
+      co_await s->close();
+    }
   });
 }
 
@@ -705,8 +737,8 @@ TEST_F(StoreTest, CloneSharesDataAndSurvivesReplay) {
       t2.write(head, 4096, bl(std::string(4096, 'b')));
       t2.setattr(head, "_x", bl("v2"));
       EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
-      // Small writes: still in the log.
-      EXPECT_EQ(s->stats().data_bytes_used, used);
+      // Only the overwritten block is new: the clone shares the rest.
+      EXPECT_EQ(s->stats().data_bytes_used, used + 4096);
       EXPECT_EQ(co_await read_all(*s, snap), std::string(8192, 'a'));
       EXPECT_EQ(co_await read_all(*s, head), std::string(4096, 'a') + std::string(4096, 'b'));
       EXPECT_EQ(str(s->lookup(snap)->xattrs.at("_x")), "v1");
@@ -714,10 +746,6 @@ TEST_F(StoreTest, CloneSharesDataAndSurvivesReplay) {
       EXPECT_EQ(s->lookup(snap)->version, 3u);
 
       co_await s->checkpoint();  // checkpoint after the clone, then more writes
-      // The checkpoint moved the data out of the log, still shared: the
-      // clone's 8K and the head's new 4K block.
-      EXPECT_EQ(s->stats().data_bytes_used, 12288u);
-      EXPECT_EQ(co_await read_all(*s, snap), std::string(8192, 'a'));
       Txn t3;
       t3.write(head, 0, bl(std::string(4096, 'c')));
       EXPECT_EQ(co_await s->commit(std::move(t3)), 0);

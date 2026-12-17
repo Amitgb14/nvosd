@@ -99,7 +99,6 @@ enum RecKind : uint8_t {
   // a checkpoint moves it to the data region.
   rWriteInline,
 };
-constexpr uint64_t kInlineMax = 16 << 10;        // largest inline write
 constexpr uint64_t kInlinePerRecord = 64 << 10;  // inline data in one record
 
 // One recorded op, decoded.
@@ -1021,7 +1020,7 @@ struct Store::Impl {
             break;
           }
           uint64_t nb = blocks_for(op.data.length());
-          if (op.data.length() <= kInlineMax && inline_bytes + nb * kBlock <= kInlinePerRecord) {
+          if (op.data.length() <= opts.inline_max && inline_bytes + nb * kBlock <= kInlinePerRecord) {
             // In the record: one I/O for the whole commit.
             rt::AlignedBuf b(nb * kBlock, rt::AlignedBuf::Uninit{});
             op.data.begin().copy(op.data.length(), b.data());
