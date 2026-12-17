@@ -182,6 +182,27 @@ normal pool, 8 clients of 2 MiB loaded the six threads 16-78% (objects do not
 spread evenly), so throughput stopped at about 4.3 GB/s from 4 clients on.
 BlueStore spreads a read over several threads per OSD.
 
+**Reads without copies** (51da06d on this branch, measured on 88164a6 plus it):
+Store::read used to zero a result buffer, zero a buffer per piece, read into
+those and copy each piece into the result. Now the result is made of the
+buffers the disk read into. Offline, on a clean store, that halves the store's
+CPU per read (2 MiB: 0.19 to 0.09 ms; 1 MiB: 0.10 to 0.04). On the cluster, the
+same read benchmark as above (nvosd only: the BlueStore OSDs were too full;
+BlueStore from the table above), median GB/s of 5 rounds, raw data in
+`bench/kvcache/results/reads-51da06d.jsonl.xz`:
+
+| Reads | Before | Without copies | BlueStore |
+|---|---|---|---|
+| First, 1 client, 256 KiB / 1 MiB / 2 MiB | 0.86 / 1.50 / 1.69 | 0.93 / 1.62 / 1.77 | 0.63 / 0.97 / 1.09 |
+| First, 8 clients, 256 KiB / 1 MiB / 2 MiB | 4.45 / 4.63 / 3.75 | 4.76 / 5.01 / 4.72 | 3.84 / 4.81 / 4.63 |
+| Repeat, 8 clients, 256 KiB / 1 MiB / 2 MiB | 4.89 / 5.10 / 4.19 | 5.54 / 5.70 / 5.29 | 10.61 / 12.22 / 8.07 |
+
+First reads by 8 clients are now level with BlueStore at 1 and 2 MiB. The
+layout of free space on disk changes between runs, which these numbers do not
+control for, so take differences under about 10% as unproven. The shard
+thread of the one-PG pool was still 93% busy, now mostly in the kernel (disk
+I/O and socket writes: 54-57% system, 16-19% user, before 44-46% and 29-35%).
+
 So the put and large-read results below are for an aged, fragmented nvosd. A
 store that only ever held large chunks should fragment far less and do better,
 but that was not measured on a cluster. BlueStore's disk writes were small too
