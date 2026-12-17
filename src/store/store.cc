@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <unordered_set>
 #include <chrono>
 #include <optional>
 #include <cerrno>
@@ -156,6 +157,7 @@ struct Store::Impl {
   // up the space large objects need. A chunk is free again when empty.
   static constexpr uint64_t kChunk = 1024;   // 4 MiB
   static constexpr uint64_t kSmallMax = 16;  // 64 KiB
+  static constexpr uint64_t kPiece = 64;     // 256 KiB: pieces of a split write prefer runs this long
   enum : uint8_t { kFreeChunk = 0, kSmallChunk = 1, kLargeChunk = 2 };
   std::vector<uint32_t> chunk_used;  // blocks in use per chunk
   std::vector<uint8_t> chunk_cls;
@@ -356,17 +358,26 @@ struct Store::Impl {
   uint64_t allocate_some(uint64_t n, uint64_t* got) {
     *got = 0;
     if (n == 0 || used_blocks >= nblocks) return 0;
-    // Outside small chunks first; then anywhere.
-    for (Area a : {Area::kNotSmall, Area::kAny})
+    // Long pieces (kPiece blocks, or all that is left) outside small
+    // chunks, then anywhere; only then crumbs, outside small chunks first.
+    // Each failed search is remembered until blocks are freed (no_*_of),
+    // so a write in many pieces does not walk the bitmap for each.
+    const uint64_t want = std::min(n, kPiece);
+    struct Try { uint64_t len; Area a; uint64_t* none; };
+    for (Try t : {Try{want, Area::kNotSmall, &no_large_run_of}, Try{want, Area::kAny, &no_run_of},
+                  Try{1, Area::kNotSmall, &no_large_run_of}, Try{1, Area::kAny, &no_run_of}}) {
+      if (t.len >= *t.none) continue;
       for (int pass = 0; pass < 2; ++pass) {
-        uint64_t b = pass == 0 ? find_run(next_fit, nblocks, 1, a) : find_run(0, next_fit, 1, a);
+        uint64_t b = pass == 0 ? find_run(next_fit, nblocks, t.len, t.a) : find_run(0, next_fit + t.len, t.len, t.a);
         if (b == UINT64_MAX) continue;
-        uint64_t len = 1;
-        while (len < n && b + len < nblocks && !bit(b + len) && area_ok((b + len) / kChunk, a)) ++len;
+        uint64_t len = t.len;
+        while (len < n && b + len < nblocks && !bit(b + len) && area_ok((b + len) / kChunk, t.a)) ++len;
         next_fit = b + len == nblocks ? 0 : b + len;
         *got = len;
         return take(b, len, kLargeChunk);
       }
+      *t.none = t.len;
+    }
     return 0;
   }
 
@@ -408,6 +419,17 @@ struct Store::Impl {
     pending_free_blocks = 0;
     for (auto& [oid, on] : objects)
       for (auto& [off, e] : on.extents) mark_used(e);
+    // A chunk's class is what most of its blocks hold (small writes
+    // scattered over a store, from before areas, do not make every chunk
+    // small).
+    std::vector<uint32_t> small(chunk_cls.size(), 0);
+    std::unordered_set<uint64_t> seen;  // an allocation counts once (clones share them)
+    for (auto& [oid, on] : objects)
+      for (auto& [off, e] : on.extents)
+        if (!in_log(e.alloc) && e.alloc_blocks <= kSmallMax && seen.insert(e.alloc).second)
+          small[(e.alloc - sb.data_off) / kBlock / kChunk] += e.alloc_blocks;
+    for (size_t c = 0; c < chunk_cls.size(); ++c)
+      if (chunk_used[c]) chunk_cls[c] = small[c] * 2 > chunk_used[c] ? kSmallChunk : kLargeChunk;
   }
   void release_frees() {
     if (active_reads > 0) return;  // a read may still use a freed block
