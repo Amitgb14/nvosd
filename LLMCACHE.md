@@ -171,7 +171,16 @@ With 8 clients, first reads are 5-9% above the tables below, but BlueStore's ros
 by 7-15% too, so this shows no gain from the new allocation. And nvosd still
 trails at 2 MiB although its disk reads were larger than BlueStore's (44-91 KiB
 on average against 11-15): with chunks written by this version, fragmentation is
-not what holds back large parallel reads. What does was not investigated.
+not what holds back large parallel reads.
+
+What does: **one thread per shard**. Each nvosd OSD here has 2 cores, so the
+cluster has 6 threads, and one thread does all the work of a read in its shard:
+the disk I/Os, copying into the reply, checksums and the socket write. In a pool
+with one PG (one shard), 2 MiB reads reached 2.67 GB/s with 2 clients and fell
+to 2.0 with 8, with that thread 94% busy; 1 MiB reads peaked at 3.16 GB/s. In a
+normal pool, 8 clients of 2 MiB loaded the six threads 16-78% (objects do not
+spread evenly), so throughput stopped at about 4.3 GB/s from 4 clients on.
+BlueStore spreads a read over several threads per OSD.
 
 So the put and large-read results below are for an aged, fragmented nvosd. A
 store that only ever held large chunks should fragment far less and do better,
