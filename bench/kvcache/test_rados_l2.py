@@ -35,7 +35,8 @@ class FakeRados:
         return len(self.objs[name]) if name in self.objs else None
 
     def remove(self, name):
-        del self.objs[name]
+        if self.objs.pop(name, None) is None:
+            raise OSError(2, name)  # as librados: ENOENT
 
     def close(self):
         pass
