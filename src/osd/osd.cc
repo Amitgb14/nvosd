@@ -151,6 +151,7 @@ rt::Task<void> Osd::run(net::TcpListener& listener) {
   rt::spawn(pg_summary_loop());
   rt::spawn(stats_loop());
   rt::spawn(watch_sweep_loop());
+  rt::spawn(snap_trim_loop());
   rt::spawn(peers_->heartbeat_loop());
   co_await server_->serve(listener);
 }
@@ -345,6 +346,129 @@ void Osd::send_boot() {
   };
   mon_->send(boot);
   boot_sent_ = true;
+}
+
+// Snapshot trimming: once a snapshot is in the pool's removed-snaps queue,
+// each primary removes the clones that no remaining snapshot needs (a
+// write to their head, replicated like a client write), then marks the
+// snapshots purged in its PG info, which reaches the monitor through the
+// PG stats and the replicas through pg info. As Ceph's snap trimmer,
+// without its SnapMapper: we find clones by scanning the PG's objects.
+rt::Task<void> Osd::snap_trim_loop() {
+  while (!stopping_) {
+    co_await reactor_.sleep_for(std::chrono::seconds(2));
+    if (!up_ || stopping_ || !map_) continue;
+    const auto& queue = map_->get_removed_snaps_queue();
+    if (queue.empty()) continue;
+    std::vector<spg_t> pgids;
+    for (auto& [pgid, pg] : pgs_) pgids.push_back(pgid);
+    for (auto pgid : pgids) {
+      PG* pg = find_pg(pgid);
+      if (!pg || !pg->ps().is_primary() || !pg->ps().is_active() || !pg->ps().is_clean()) continue;
+      auto q = queue.find(pgid.pool());
+      if (q == queue.end()) continue;
+      interval_set<snapid_t> to_trim;
+      for (auto i = q->second.begin(); i != q->second.end(); ++i)
+        to_trim.insert(i.get_start(), i.get_len());
+      interval_set<snapid_t> done;
+      done.intersection_of(to_trim, pg->ps().get_info().purged_snaps);
+      to_trim.subtract(done);
+      if (to_trim.empty()) continue;
+      bool ok = co_await trim_pg(pgid, to_trim);
+      pg = find_pg(pgid);
+      if (!ok || !pg) continue;
+      pg->ps().adjust_purged_snaps([&](interval_set<snapid_t>& p) { p.union_of(to_trim); });
+      pg->publish_stats_to_osd();
+      ++stats_.snaps_trimmed;
+    }
+  }
+}
+
+rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
+  PG* pg = find_pg(pgid);
+  const pg_pool_t* pool = map_->get_pg_pool(pgid.pool());
+  if (!pg || !pool) co_return false;
+  hobject_t begin = pgid.pgid.get_hobj_start(), end = pgid.pgid.get_hobj_end(pool->get_pg_num());
+  // Heads with clones.
+  std::vector<hobject_t> heads;
+  for (hobject_t next = begin; next < end;) {
+    for (auto& o : store_->list_range(next, end, 1024, &next)) {
+      if (o.pool != int64_t(pgid.pool())) { next = end; break; }
+      if (o.snap != CEPH_NOSNAP || is_pgmeta(o)) continue;
+      const store::Onode* on = store_->lookup(o);
+      if (on && on->xattrs.count(kSnapsetAttr)) heads.push_back(o);
+    }
+  }
+  for (auto& head : heads) {
+    auto& lock = object_locks_[head];
+    if (!lock) lock = std::make_unique<rt::Mutex>();
+    rt::Mutex* l = lock.get();
+    co_await l->lock();
+    int r = 0;
+    pg = find_pg(pgid);
+    const store::Onode* on = store_->lookup(head);
+    if (pg && on) {
+      SnapSet ss = load_snapset(on);
+      bool whiteout = is_whiteout(on);
+      coll_t c(pgid);
+      auto g = [&](snapid_t s) {
+        hobject_t o = head;
+        o.snap = s;
+        return ghobject_t(o, ghobject_t::NO_GEN, pgid.shard);
+      };
+      ObjectStore::Transaction t;
+      bool changed = false;
+      for (size_t i = 0; i < ss.clones.size();) {
+        snapid_t cid = ss.clones[i];
+        auto& snaps = ss.clone_snaps[cid];
+        std::vector<snapid_t> keep;
+        for (auto s : snaps)
+          if (!to_trim.contains(s)) keep.push_back(s);
+        if (keep.size() == snaps.size()) { ++i; continue; }
+        changed = true;
+        if (!keep.empty()) { snaps = std::move(keep); ++i; continue; }
+        // No snapshot needs this clone: remove it. The next older clone's
+        // overlap with its newer neighbour shrinks to what both shared.
+        t.remove(c, g(cid));
+        if (i > 0) {
+          auto& prev = ss.clone_overlap[ss.clones[i - 1]];
+          interval_set<uint64_t> both;
+          both.intersection_of(prev, ss.clone_overlap[cid]);
+          prev = std::move(both);
+        }
+        ss.clone_overlap.erase(cid);
+        ss.clone_size.erase(cid);
+        ss.clone_snaps.erase(cid);
+        ss.clones.erase(ss.clones.begin() + i);
+      }
+      if (changed) {
+        PG::WriteInfo w;
+        w.existed = w.exists = !whiteout;
+        w.old_size = w.new_size = whiteout ? 0 : on->size;
+        w.old_user_version = on->version;
+        if (whiteout && ss.clones.empty()) {
+          t.remove(c, g(CEPH_NOSNAP));  // nothing left to keep
+        } else {
+          ceph::bufferlist bl;
+          ss.encode(bl);
+          t.setattr(c, g(CEPH_NOSNAP), kSnapsetAttr, bl);
+        }
+        utime_t mtime = ceph_clock_now();
+        if (auto it = on->xattrs.find(kMtimeAttr); it != on->xattrs.end()) {
+          auto p = it->second.cbegin();
+          mtime.decode(p);
+        }
+        osd_reqid_t reqid(entity_name_t::OSD(cfg_.whoami), 0, ++trim_tid_);
+        eversion_t v;
+        version_t uv;
+        r = co_await pg->submit_write(head, reqid, mtime, std::move(t), w, &v, &uv);
+      }
+    }
+    l->unlock();
+    if (l->idle()) object_locks_.erase(head);
+    if (r < 0 || !find_pg(pgid)) co_return false;
+  }
+  co_return true;
 }
 
 rt::Task<void> Osd::watch_sweep_loop() {
@@ -867,9 +991,12 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op)
 rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op) {
   auto arrived = ceph::mono_clock::now();
   op->finish_decode();
-  // No snapshots (clones) yet: a read at a snapshot, or of the snapdir
-  // (list-snaps), sees the head.
-  if (op->get_snapid() != CEPH_NOSNAP) op->set_snapid(CEPH_NOSNAP);
+  // Ops address the head; a read at a snapshot is pointed at its clone
+  // (or the head) once the object is locked. The snapdir (list-snaps) is
+  // the head.
+  snapid_t snap = op->get_snapid();
+  if (snap != CEPH_NOSNAP) op->set_snapid(CEPH_NOSNAP);
+  if (snap == CEPH_SNAPDIR) snap = CEPH_NOSNAP;
   hobject_t oid = op->get_hobj();
   spg_t spg = op->get_spg();
   PG* pg = find_pg(spg);
@@ -916,6 +1043,23 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   if (!lock) lock = std::make_unique<rt::Mutex>();
   rt::Mutex* l = lock.get();
   co_await l->lock();
+  if (snap != CEPH_NOSNAP) {
+    int sr = 0;
+    snapid_t target = CEPH_NOSNAP;
+    if (op->get_flags() & CEPH_OSD_FLAG_WRITE) {
+      sr = -EINVAL;  // writes go to the head
+    } else {
+      const store::Onode* head = store_->lookup(oid);
+      sr = resolve_snap(load_snapset(head), head && !is_whiteout(head), snap, &target);
+    }
+    if (sr < 0) {
+      l->unlock();
+      if (l->idle()) object_locks_.erase(oid);
+      reply(sr, eversion_t(), 0);
+      co_return;
+    }
+    op->set_snapid(target);
+  }
   WriteOut w;
   int r = co_await do_ops(*pg, *op, c, &w);
   eversion_t v(epoch(), w.user_version);
@@ -962,10 +1106,11 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
   uint64_t& size = ctx.size;
   out->user_version = ctx.user_version;
 
-  // Snapshot writes (clones) are not supported yet: refuse a write that
-  // carries a snap context, so no snapshot is silently wrong. Reads at a
-  // snapshot then see the head, which no write has changed since.
-  if ((m.get_flags() & CEPH_OSD_FLAG_WRITE) && !m.get_snaps().empty()) co_return -EOPNOTSUPP;
+  // Pool snapshots: the pool's snap context, not the client's (as Ceph).
+  SnapContext snapc(m.get_snap_seq(), m.get_snaps());
+  if (const pg_pool_t* pool = out->map->get_pg_pool(m.get_pg().pool()); pool && pool->is_pool_snaps_mode())
+    snapc = pool->get_snap_context();
+  if ((m.get_flags() & CEPH_OSD_FLAG_WRITE) && !snapc.is_valid()) co_return -EINVAL;
 
   const uint64_t max_omap = cct_->_conf.get_val<uint64_t>("osd_max_omap_entries_per_request");
 
@@ -1152,16 +1297,40 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           break;
         }
         case CEPH_OSD_OP_LIST_SNAPS: {
-          if (!exists) { r = -ENOENT; break; }
+          if (!on) { r = -ENOENT; break; }  // a whiteout head still lists its clones
+          const SnapSet& ss = ctx.snapset;
           obj_list_snap_response_t resp;
-          clone_info ci;
-          ci.cloneid = CEPH_NOSNAP;
-          ci.size = size;
-          resp.clones.push_back(ci);
-          resp.seq = 0;
+          for (auto cid : ss.clones) {
+            clone_info ci;
+            ci.cloneid = cid;
+            auto cs = ss.clone_snaps.find(cid);
+            auto co = ss.clone_overlap.find(cid);
+            auto csz = ss.clone_size.find(cid);
+            if (cs == ss.clone_snaps.end() || co == ss.clone_overlap.end() ||
+                csz == ss.clone_size.end()) {
+              r = -EINVAL;
+              break;
+            }
+            ci.snaps.assign(cs->second.rbegin(), cs->second.rend());  // ascending
+            for (auto i = co->second.begin(); i != co->second.end(); ++i)
+              ci.overlap.emplace_back(i.get_start(), i.get_len());
+            ci.size = csz->second;
+            resp.clones.push_back(std::move(ci));
+          }
+          if (r < 0) break;
+          if (exists) {
+            clone_info ci;
+            ci.cloneid = CEPH_NOSNAP;
+            ci.size = size;
+            resp.clones.push_back(ci);
+          }
+          resp.seq = ss.seq;
           resp.encode(o.outdata);
           break;
         }
+        case CEPH_OSD_OP_ROLLBACK:
+          r = ctx.rollback(snapid_t(uint64_t(o.op.snap.snapid)));
+          break;
         case CEPH_OSD_OP_WATCH: {
           if (!exists) { r = -ENOENT; break; }
           r = watches_->check(oid, m.get_source(), o.op);
@@ -1246,6 +1415,7 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
                 break;
               }
               if (c.snap != CEPH_NOSNAP || is_pgmeta(c)) continue;
+              if (is_whiteout(store_->lookup(c))) continue;
               if (ns != LIBRADOS_ALL_NSPACES && c.get_namespace() != ns) continue;
               librados::ListObjectImpl item;
               item.nspace = c.get_namespace();
@@ -1398,6 +1568,7 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
     if (r >= 0) result = r;
   }
 
+  ctx.finish_snaps(snapc);
   out->writes = ctx.writes;
   stats_.writes += ctx.data_writes;
   out->info.exists = exists;

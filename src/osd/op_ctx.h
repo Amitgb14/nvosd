@@ -7,6 +7,7 @@
 // get) and is applied to the local store from it.
 #pragma once
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <optional>
@@ -17,7 +18,9 @@
 #include "messages/MOSDOp.h"
 #include "net/msgr2.h"
 #include "os/Transaction.h"
+#include "include/interval_set.h"
 #include "osd/OSDMap.h"
+#include "osd/osd_types.h"
 #include "osd/pg.h"
 #include "store/store.h"
 
@@ -25,6 +28,43 @@ namespace nvosd::osd {
 
 // User xattrs are stored with Ceph's "_" prefix.
 inline std::string user_attr(const std::string& name) { return "_" + name; }
+
+// Snapshots: the head object holds the object's SnapSet (Ceph's type);
+// each clone is the object at hobject snap = clone id. A head deleted
+// while clones remain stays as a whiteout (no data, not visible) that
+// keeps the SnapSet.
+inline constexpr const char* kSnapsetAttr = "@snapset";
+inline constexpr const char* kWhiteoutAttr = "@whiteout";
+
+inline SnapSet load_snapset(const store::Onode* on) {
+  SnapSet ss;
+  if (on)
+    if (auto it = on->xattrs.find(kSnapsetAttr); it != on->xattrs.end()) {
+      auto p = it->second.cbegin();
+      ss.decode(p);
+    }
+  return ss;
+}
+inline bool is_whiteout(const store::Onode* on) {
+  return on && on->xattrs.count(kWhiteoutAttr);
+}
+// The object at snapshot s: *out = CEPH_NOSNAP for the head, else the
+// clone id; -ENOENT if the object did not exist at s. As Ceph's
+// find_object_context.
+inline int resolve_snap(const SnapSet& ss, bool head_exists, snapid_t s, snapid_t* out) {
+  if (s == CEPH_NOSNAP || s > ss.seq) {
+    if (!head_exists) return -ENOENT;
+    *out = CEPH_NOSNAP;
+    return 0;
+  }
+  auto it = std::lower_bound(ss.clones.begin(), ss.clones.end(), s);
+  if (it == ss.clones.end()) return -ENOENT;
+  auto cs = ss.clone_snaps.find(*it);
+  if (cs == ss.clone_snaps.end() || std::find(cs->second.begin(), cs->second.end(), s) == cs->second.end())
+    return -ENOENT;
+  *out = *it;
+  return 0;
+}
 
 struct WatchConnect {
   uint64_t cookie = 0;
@@ -50,8 +90,10 @@ class OpCtx {
       : store(store), cct(cct), map(map), m(m), conn(std::move(conn)), oid(m.get_hobj()),
         on(store.lookup(oid)), t_(t), c_(pg.pgid()),
         g_(oid, ghobject_t::NO_GEN, pg.pgid().shard), wi(wi) {
-    exists = on != nullptr;
-    size = on ? on->size : 0;
+    snapset = load_snapset(on);
+    whiteout_ = is_whiteout(on);
+    exists = on != nullptr && !whiteout_;
+    size = exists ? on->size : 0;
     user_version = on ? on->version : 0;
     wi.existed = exists;
     wi.old_size = size;
@@ -68,6 +110,7 @@ class OpCtx {
 
   bool exists = false;
   uint64_t size = 0;
+  SnapSet snapset;  // the head's (changes go in at finish_snaps)
   uint64_t user_version = 0;
   bool writes = false;
   uint64_t data_writes = 0;  // write ops, for stats
@@ -110,6 +153,10 @@ class OpCtx {
   // ---- changes
   void touch() {
     if (!exists) t_.touch(c_, g_);
+    if (whiteout_) {
+      t_.rmattr(c_, g_, kWhiteoutAttr);
+      whiteout_ = false;
+    }
     exists = writes = true;
   }
   int create(bool excl) {
@@ -128,7 +175,9 @@ class OpCtx {
     writes = true;
   }
   void remove() {
+    modified(0, std::max(size, wi.old_size));
     t_.remove(c_, g_);
+    whiteout_ = false;
     exists = false;
     size = 0;
     attrs_cleared_ = omap_cleared_ = true;
@@ -137,11 +186,10 @@ class OpCtx {
   }
   void write(uint64_t off, ceph::bufferlist d) {
     uint64_t len = d.length();
+    touch();
     if (len) {
-      if (!exists) t_.touch(c_, g_);
       t_.write(c_, g_, off, len, d);
-    } else {
-      touch();
+      modified(off, len);
     }
     size = std::max<uint64_t>(size, off + len);
     exists = writes = true;
@@ -149,11 +197,15 @@ class OpCtx {
     ++data_writes;
   }
   void write_full(ceph::bufferlist d) {
-    if (exists) t_.truncate(c_, g_, 0);
+    if (exists) {
+      t_.truncate(c_, g_, 0);
+      modified(0, size);
+    }
     size = 0;
     write(0, std::move(d));
   }
   void truncate(uint64_t s) {
+    if (s < size) modified(s, size - s);
     t_.truncate(c_, g_, s);
     size = s;
     writes = true;
@@ -163,6 +215,7 @@ class OpCtx {
     ceph::bufferlist z;
     z.append_zero(std::min<uint64_t>(len, size - off));
     wi.bytes_written += z.length();
+    modified(off, z.length());
     t_.write(c_, g_, off, z.length(), z);
     writes = true;
   }
@@ -225,9 +278,95 @@ class OpCtx {
     t_.omap_setheader(c_, g_, h);
   }
 
+  // Rollback to snapshot s (CEPH_OSD_OP_ROLLBACK).
+  int rollback(snapid_t s) {
+    snapid_t target;
+    int r = resolve_snap(snapset, wi.existed && !is_whiteout(on), s, &target);
+    if (r == -ENOENT) {  // the object did not exist at s
+      if (exists) remove();
+      return 0;
+    }
+    if (target == CEPH_NOSNAP) return 0;  // the head has not changed since s
+    hobject_t coid = oid;
+    coid.snap = target;
+    touch();
+    t_.clone(c_, ghobject_t(coid, ghobject_t::NO_GEN, g_.shard_id), g_);
+    modified(0, std::max(size, snapset.clone_size[target]));
+    size = snapset.clone_size[target];
+    attrs_cleared_ = true;  // the clone's attrs now (not tracked here)
+    attr_changes_.clear();
+    snapset_dirty_ = true;  // the clone's copy of the SnapSet is stale
+    return 0;
+  }
+
+  // After the ops of a write message: clone the head first if a snapshot
+  // was taken since it was last written (the clone goes at the start of
+  // the transaction: it is the object before this message), and keep the
+  // head's SnapSet. As Ceph's make_writeable and finish_ctx.
+  void finish_snaps(const SnapContext& snapc) {
+    if (!writes) return;
+    bool head_existed = wi.existed && !is_whiteout(on);
+    if (head_existed && !snapc.snaps.empty() && snapc.snaps[0] > snapset.seq) {
+      std::vector<snapid_t> snaps;  // newest first, as in the snap context
+      for (auto s : snapc.snaps) {
+        if (s <= snapset.seq) break;
+        snaps.push_back(s);
+      }
+      snapid_t cid = snapc.seq;
+      hobject_t coid = oid;
+      coid.snap = cid;
+      ObjectStore::Transaction t;
+      t.clone(c_, g_, ghobject_t(coid, ghobject_t::NO_GEN, g_.shard_id));
+      t.append(t_);
+      t_ = std::move(t);
+      snapset.clones.push_back(cid);
+      snapset.clone_snaps[cid] = snaps;
+      snapset.clone_size[cid] = wi.old_size;
+      interval_set<uint64_t> ov;
+      if (wi.old_size) ov.insert(0, wi.old_size);
+      snapset.clone_overlap[cid] = ov;
+      snapset_dirty_ = true;
+    }
+    if (snapc.seq > snapset.seq) {
+      snapset.seq = snapc.seq;
+      snapset_dirty_ = true;
+    }
+    if (!snapset.clones.empty() && !modified_.empty()) {
+      auto& ov = snapset.clone_overlap[snapset.clones.back()];
+      interval_set<uint64_t> m;
+      m.intersection_of(modified_, ov);
+      if (!m.empty()) {
+        ov.subtract(m);
+        snapset_dirty_ = true;
+      }
+    }
+    if (!exists && !snapset.clones.empty()) {
+      // Deleted, but its clones remain: a whiteout head keeps the SnapSet.
+      t_.touch(c_, g_);
+      ceph::bufferlist one;
+      one.append("1");
+      t_.setattr(c_, g_, kWhiteoutAttr, one);
+      snapset_dirty_ = true;
+    }
+    if (snapset_dirty_ && (exists || !snapset.clones.empty())) {
+      ceph::bufferlist bl;
+      snapset.encode(bl);
+      t_.setattr(c_, g_, kSnapsetAttr, bl);
+    }
+  }
+
   PG::WriteInfo& wi;
 
  private:
+  void modified(uint64_t off, uint64_t len) {
+    if (!len) return;
+    interval_set<uint64_t> r;
+    r.insert(off, len);
+    modified_.union_of(r);
+  }
+  bool whiteout_ = false;
+  bool snapset_dirty_ = false;
+  interval_set<uint64_t> modified_;
   ObjectStore::Transaction& t_;
   coll_t c_;
   ghobject_t g_;

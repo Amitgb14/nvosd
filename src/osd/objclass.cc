@@ -374,8 +374,9 @@ ceph_release_t cls_get_min_compatible_client(cls_method_context_t h) {
 const ConfigProxy& cls_get_config(cls_method_context_t h) { return ctx_of(h).cct->_conf; }
 
 int cls_get_snapset_seq(cls_method_context_t h, uint64_t* snap_seq) {
-  if (!ctx_of(h).exists) return -ENOENT;
-  *snap_seq = 0;  // no snapshots yet
+  OpCtx& c = ctx_of(h);
+  if (!c.exists && c.snapset.clones.empty()) return -ENOENT;
+  *snap_seq = c.snapset.seq;
   return 0;
 }
 

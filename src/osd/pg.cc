@@ -216,6 +216,18 @@ void PG::advance_map(OSDMapRef next, PeeringCtx& ctx) {
   int up_primary, acting_primary;
   next->pg_to_up_acting_osds(pgid_.pgid, &up, &up_primary, &acting, &acting_primary);
   ps_.advance_map(next, ps_.get_osdmap(), up, up_primary, acting, acting_primary, ctx);
+  // Snapshots the monitor has pruned from the removed-snaps queue: stop
+  // reporting them as purged (the monitor takes a still-reported, already
+  // pruned snap as stale stats and stops pruning that pool). As Ceph's
+  // PG::on_new_interval / advance of new_purged_snaps.
+  const auto& np = next->get_new_purged_snaps();
+  if (auto j = np.find(pgid_.pool()); j != np.end()) {
+    interval_set<snapid_t> rm;
+    for (auto k = j->second.begin(); k != j->second.end(); ++k) rm.insert(k.get_start(), k.get_len());
+    interval_set<snapid_t> have;
+    have.intersection_of(ps_.get_info().purged_snaps, rm);
+    if (!have.empty()) ps_.adjust_purged_snaps([&](interval_set<snapid_t>& ps) { ps.subtract(have); });
+  }
 }
 
 void PG::activate_map(PeeringCtx& ctx) {

@@ -91,6 +91,9 @@ struct RecHdr {
 enum RecKind : uint8_t {
   rTouch = 1, rWrite, rTruncate, rRemove, rSetAttr, rRmAttr, rVersion,
   rRmAttrs, rOmapSet, rOmapRm, rOmapRmRange, rOmapClear, rOmapHeader,
+  // The destination's whole new state (not "copy of src"), so replay after
+  // a fuzzy checkpoint, whose src may be newer, gives the same object.
+  rClone,
 };
 
 // One recorded op, decoded.
@@ -102,6 +105,7 @@ struct RecOp {
   std::string name, name2;
   ceph::bufferlist data;
   std::map<std::string, ceph::bufferlist> kv;
+  std::shared_ptr<Onode> state;  // rClone
 };
 
 void encode_extent(const Extent& e, ceph::bufferlist& bl) {
@@ -320,6 +324,23 @@ struct Store::Impl {
       case rOmapHeader:
         decode(op.data, p);
         break;
+      case rClone: {
+        auto st = std::make_shared<Onode>();
+        decode(st->size, p);
+        decode(st->version, p);
+        uint32_t n;
+        decode(n, p);
+        while (n--) {
+          uint64_t off;
+          decode(off, p);
+          decode_extent(st->extents[off], p);
+        }
+        decode(st->xattrs, p);
+        decode(st->omap, p);
+        decode(st->omap_header, p);
+        op.state = std::move(st);
+        break;
+      }
       default:
         throw ceph::buffer::malformed_input("unknown record op");
     }
@@ -425,6 +446,13 @@ struct Store::Impl {
         own(op.data);
         get_onode(oid).omap_header = std::move(op.data);
         break;
+      case rClone: {
+        auto& on = get_onode(oid);
+        punch(on, 0, UINT64_MAX, lsn);
+        on = *op.state;
+        for (auto& [off, e] : on.extents) mark_used(e);
+        break;
+      }
     }
   }
 
@@ -988,6 +1016,31 @@ struct Store::Impl {
           encode(op.data, ops);
           rec(rOmapHeader, op).data = std::move(op.data);
           break;
+        case Txn::kClone: {
+          auto src = objects.find(op.oid);
+          if (src == objects.end()) {
+            for (auto& d : data) set_bits((d.off - sb.data_off) / kBlock, d.buf.size() / kBlock, false);
+            co_return -ENOENT;
+          }
+          auto st = std::make_shared<Onode>(src->second);
+          encode((uint8_t)rClone, ops);
+          op.oid2.encode(ops);
+          encode(st->size, ops);
+          encode(st->version, ops);
+          encode(uint32_t(st->extents.size()), ops);
+          for (auto& [off, e] : st->extents) {
+            encode(off, ops);
+            encode_extent(e, ops);
+          }
+          encode(st->xattrs, ops);
+          encode(st->omap, ops);
+          encode(st->omap_header, ops);
+          auto& r = recops.emplace_back();
+          r.kind = rClone;
+          r.oid = std::move(op.oid2);
+          r.state = std::move(st);
+          break;
+        }
       }
     }
     auto pt1 = std::chrono::steady_clock::now();

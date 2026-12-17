@@ -474,10 +474,13 @@ TEST_F(StoreTest, CephTransactionTranslates) {
     EXPECT_EQ(str(m->omap.at("c")), "3");
     EXPECT_EQ(str(m->omap_header), "hdr");
 
-    ceph::os::Transaction bad;
-    bad.clone(cid, o, ghobject_t(obj("y")));
+    ceph::os::Transaction cl;  // clone translates (snapshots)
+    cl.clone(cid, o, ghobject_t(obj("y")));
     Txn txn2;
-    EXPECT_EQ(store::from_ceph(bad, &txn2, &err), -EOPNOTSUPP);
+    EXPECT_EQ(store::from_ceph(cl, &txn2, &err), 0) << err;
+    EXPECT_EQ(co_await s->commit(std::move(txn2)), 0);
+    EXPECT_EQ(co_await read_all(*s, obj("y")), std::string("hello\0\0\0\0\0\0\0", 12));
+    EXPECT_EQ(str(s->lookup(obj("y"))->xattrs.at("_u")), "attr");
     co_await s->close();
   });
 }
@@ -667,3 +670,86 @@ TEST_F(StoreTest, LargeCheckpointSpansPieces) {
 }
 
 }  // namespace
+
+// Clones share data with their source, stay unchanged when the source is
+// written, and survive replay (the record holds the clone's whole state,
+// so replay from a checkpoint whose source is newer gives the same clone).
+TEST_F(StoreTest, CloneSharesDataAndSurvivesReplay) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto head = obj("h");
+    hobject_t snap = head;
+    snap.snap = 5;
+    {
+      auto s = co_await open();
+      Txn t1;
+      t1.write(head, 0, bl(std::string(8192, 'a')));
+      t1.setattr(head, "_x", bl("v1"));
+      t1.omap_setkeys(head, {{"k", bl("1")}});
+      t1.set_version(head, 3);
+      EXPECT_EQ(co_await s->commit(std::move(t1)), 0);
+      uint64_t used = s->stats().data_bytes_used;
+
+      Txn t2;  // clone, then overwrite the head in the same transaction
+      t2.clone(head, snap);
+      t2.write(head, 4096, bl(std::string(4096, 'b')));
+      t2.setattr(head, "_x", bl("v2"));
+      EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+      // Only the overwritten block is new: the clone shares the rest.
+      EXPECT_EQ(s->stats().data_bytes_used, used + 4096);
+      EXPECT_EQ(co_await read_all(*s, snap), std::string(8192, 'a'));
+      EXPECT_EQ(co_await read_all(*s, head), std::string(4096, 'a') + std::string(4096, 'b'));
+      EXPECT_EQ(str(s->lookup(snap)->xattrs.at("_x")), "v1");
+      EXPECT_EQ(str(s->lookup(snap)->omap.at("k")), "1");
+      EXPECT_EQ(s->lookup(snap)->version, 3u);
+
+      co_await s->checkpoint();  // checkpoint after the clone, then more writes
+      Txn t3;
+      t3.write(head, 0, bl(std::string(4096, 'c')));
+      EXPECT_EQ(co_await s->commit(std::move(t3)), 0);
+      // crash: no close
+    }
+    {
+      auto s = co_await open();
+      EXPECT_EQ(co_await read_all(*s, snap), std::string(8192, 'a'));
+      EXPECT_EQ(co_await read_all(*s, head), std::string(4096, 'c') + std::string(4096, 'b'));
+      // Removing the head keeps the clone's data; removing both frees all.
+      Txn t4;
+      t4.remove(head);
+      EXPECT_EQ(co_await s->commit(std::move(t4)), 0);
+      co_await s->checkpoint();
+      EXPECT_EQ(co_await read_all(*s, snap), std::string(8192, 'a'));
+      EXPECT_EQ(s->stats().data_bytes_used, 8192u);
+      Txn t5;
+      t5.remove(snap);
+      EXPECT_EQ(co_await s->commit(std::move(t5)), 0);
+      co_await s->checkpoint();
+      EXPECT_EQ(s->stats().data_bytes_used, 0u);
+      Txn t6;  // the source must exist
+      t6.clone(head, snap);
+      EXPECT_EQ(co_await s->commit(std::move(t6)), -ENOENT);
+      co_await s->close();
+    }
+    {
+      // Replay of a clone record whose source changed after it, from the
+      // start of the log (no checkpoint since mkfs).
+      EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+      {
+        auto s = co_await open();
+        Txn a;
+        a.write(head, 0, bl("old"));
+        EXPECT_EQ(co_await s->commit(std::move(a)), 0);
+        Txn b;
+        b.clone(head, snap);
+        EXPECT_EQ(co_await s->commit(std::move(b)), 0);
+        Txn c;
+        c.write(head, 0, bl("new"));
+        EXPECT_EQ(co_await s->commit(std::move(c)), 0);
+      }
+      auto s = co_await open();
+      EXPECT_EQ(co_await read_all(*s, snap), "old");
+      EXPECT_EQ(co_await read_all(*s, head), "new");
+      co_await s->close();
+    }
+  });
+}

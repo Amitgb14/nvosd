@@ -124,6 +124,13 @@ class Txn {
     ops_.push_back(std::move(op));
   }
   void omap_clear(const hobject_t& o) { ops_.emplace_back(kOmapClear, o); }
+  // dst becomes a copy of src as it was before this transaction (data
+  // shared, not copied): size, version, data, xattrs, omap.
+  void clone(const hobject_t& src, const hobject_t& dst) {
+    Op op(kClone, src);
+    op.oid2 = dst;
+    ops_.push_back(std::move(op));
+  }
   void omap_setheader(const hobject_t& o, ceph::bufferlist h) {
     Op op(kOmapHeader, o);
     op.data = std::move(h);
@@ -136,12 +143,13 @@ class Txn {
   friend class Store;
   enum Kind : uint8_t {
     kTouch = 1, kWrite, kTruncate, kRemove, kSetAttr, kRmAttr, kVersion,
-    kRmAttrs, kOmapSet, kOmapRm, kOmapRmRange, kOmapClear, kOmapHeader,
+    kRmAttrs, kOmapSet, kOmapRm, kOmapRmRange, kOmapClear, kOmapHeader, kClone,
   };
   struct Op {
     Op(Kind k, const hobject_t& o) : kind(k), oid(o) {}
     Kind kind;
     hobject_t oid;
+    hobject_t oid2;  // kClone: the destination
     uint64_t off = 0;
     ceph::bufferlist data;
     std::string name, name2;

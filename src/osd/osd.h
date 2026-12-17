@@ -45,7 +45,7 @@ struct OsdConfig {
 
 struct OsdStats {
   uint64_t ops = 0, writes = 0, reads = 0, errors = 0, misdirected = 0, waited_for_map = 0;
-  uint64_t waited_for_pg = 0, dup_ops = 0;
+  uint64_t waited_for_pg = 0, dup_ops = 0, snaps_trimmed = 0;
 };
 
 class Osd {
@@ -162,6 +162,9 @@ class Osd {
   std::unique_ptr<ClassHost> classes_;
   std::unique_ptr<WatchRegistry> watches_;
   rt::Task<void> watch_sweep_loop();
+  rt::Task<void> snap_trim_loop();
+  rt::Task<bool> trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim);
+  uint64_t trim_tid_ = 0;
 
   std::map<spg_t, std::unique_ptr<PG>> pgs_;
   std::multimap<epoch_t, std::function<void()>> waiting_for_map_;

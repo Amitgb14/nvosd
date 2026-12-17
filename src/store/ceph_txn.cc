@@ -42,6 +42,9 @@ int from_ceph(ceph::os::Transaction& t, Txn* out, std::string* err) {
       case T::OP_REMOVE:
         out->remove(i.get_oid(op->oid).hobj);
         break;
+      case T::OP_CLONE:
+        out->clone(i.get_oid(op->oid).hobj, i.get_oid(op->dest_oid).hobj);
+        break;
       case T::OP_SETATTR: {
         std::string name = i.decode_string();
         ceph::bufferlist bl;
