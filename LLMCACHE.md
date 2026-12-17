@@ -64,7 +64,7 @@ The same store code on a private file (one shard, 3.5 GiB, one thread, 4
 writes or reads in flight, two runs each; "fragmented" = 4K holes, about 126
 pieces per MiB):
 
-| 1 MiB | Clean space | Fragmented | Fragmented, trial patch |
+| 1 MiB | Clean space | Fragmented | Fragmented, with the fix |
 |---|---|---|---|
 | Write, GB/s | 6.3-7.0 | 0.80 | 1.9-2.0 |
 | CPU per write, ms | 0.07-0.08 | 1.13 | 0.36 |
@@ -72,9 +72,10 @@ pieces per MiB):
 
 - `Store::allocate` looks for one free run long enough for the whole write,
   testing one 4 KiB block at a time, and scans the entire bitmap before the
-  write is split. That is about 0.8 of the 1.13 ms. The trial patch remembers
-  the shortest length that was not found, until blocks are freed. It is not in
-  nvosd: this branch does not change nvosd's code.
+  write is split. That is about 0.8 of the 1.13 ms. The fix, on this
+  branch, remembers the shortest length that was not found, until blocks are
+  freed. The cluster has not been measured with it; every cluster number in
+  this file is from before it.
 - The rest is mostly the cost of submitting about 126 small I/Os. Only less
   fragmentation helps there, and with reads.
 
