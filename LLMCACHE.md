@@ -344,6 +344,32 @@ follow the piece counts: a few pieces of hundreds of KiB cost the disk
 little, but each costs the shard's thread an I/O. The prototype is a patch,
 not committed.
 
+Ported to store-frag (read-trial 454f65b), the tree alone broke store-frag's
+separation of small and large writes: with small objects between large ones,
+freed large objects leave runs too short for new ones
+(`SmallWritesDoNotFragmentLargeSpace` failed). Combined with store-frag's
+areas, keeping small writes in small chunks and giving large writes best fit
+from the free extents outside them, it kept the areas but lost the gain on
+fragmented space, where every chunk is small. The version that keeps both
+has two sets of trees: free extents outside small chunks, tried first, and
+all free extents, used when none outside fits (best fit), and for split
+writes when the longest extent outside gives less than a 256 KiB piece.
+read-trial's 24 store tests pass, and a debug check rebuilt the trees from
+the bitmap after every change in them, and after every 512th change through
+an aging run at 95% full, without a difference. Offline, against read-trial
+as built:
+
+| Test | read-trial | with the two trees |
+|---|---|---|
+| Aging at 95% full, disk reads per new large object, quarters 1-4 | 1.0, 1.1, 1.2, 1.2 | 1.0 throughout |
+| Pre-fragmented: 1 MiB writes, pieces each, write / read GB/s | 117, 1.50 / 1.30 | 61, 1.98 / 1.85 |
+| Pre-fragmented: 2 MiB writes, same | 234, 1.51 / 1.28 | 120, 1.97 / 1.84 |
+| Pre-fragmented: CPU per 1 MiB / 2 MiB read | 0.69 / 1.39 ms | 0.49 / 0.99 ms |
+
+The memory cost doubles: two tree nodes per free extent in each set. Not
+measured on the cluster, whose fresh stores are mostly empty: every
+allocator gives one piece per object there.
+
 So the put and large-read results below are for an aged, fragmented nvosd. A
 store that only ever held large chunks should fragment far less and do better,
 but that was not measured on a cluster. BlueStore's disk writes were small too
