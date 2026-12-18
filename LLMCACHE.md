@@ -4,6 +4,13 @@ Measured on 2026-12-17, on one host, against BlueStore OSDs and MinIO.
 
 ## Conclusion
 
+**Update, 2026-12-18: on the current build nvosd is the fastest of the three
+end to end.** A 16k-token prompt loads in 177 ms from nvosd (BlueStore 208,
+MinIO 205), 138 ms with 1 MiB objects; with 4 or 8 prompts at once, 144-156
+ms a request against 173-211 for BlueStore and 214-223 for MinIO. See "End
+to end, on the current build". The rest of this section is about 27030b6,
+the build first measured.
+
 **nvosd works as a KV-cache store, and loading from it is far faster than
 recomputing, but it is not the fastest choice here.** With vLLM and a 3B
 model, a 16k-token prompt takes 1.57 s to the first token without a cache and
@@ -432,6 +439,93 @@ but that was not measured on a cluster. BlueStore's disk writes were small too
 more threads. The profiling scripts and the store benchmark are not in this
 repository.
 
+### End to end, on the current build
+
+The vLLM + LMCache test of "Results: end to end", rerun on 2026-12-18 on
+the nvosd branch crush-loc c0e5801 (main 7ea4cc1 with the idle checkpoint and
+the crush location fixes; it has everything 3e17a10 has). Same model, setup
+and prompts; one change to the driver: MinIO now starts on empty drives, as
+the RADOS pools are purged, because chunks left from an earlier run with the
+same seed turned its misses into hits. New: `--conc N` sends N different
+prompts at once, as misses and then as hits, and times each request. Raw
+data in `bench/kvcache/results/ttft-c0e5801.jsonl`. No OSD restarted. vLLM,
+LMCache and the driver ran on CPUs 0-1 and 8-15, away from the nvosd OSDs
+(2-7). localceph's four containers were up throughout, idle.
+
+Median time to first token in ms, per request:
+
+| Prompt | At once | Backend | Miss (prefill) | First hit | Repeat hits | Samples |
+|---|---|---|---|---|---|---|
+| 4096 | 1 | none | 296 |  |  | 3 / 0 / 0 |
+| 4096 | 1 | ram | 300 | 22 | 19 | 3 / 3 / 12 |
+| 4096 | 1 | nvosd-3 | 302 | **64** | **55** | 3 / 3 / 12 |
+| 4096 | 1 | bluestore-3 | 302 | 77 | 61 | 3 / 3 / 12 |
+| 4096 | 1 | minio-ec | 302 | 69 | 57 | 3 / 3 / 12 |
+| 4096 | 1 | nvosd-1 | 302 | **62** | **55** | 3 / 3 / 12 |
+| 4096 | 1 | bluestore-1 | 301 | 78 | 60 | 3 / 3 / 12 |
+| 4096 | 1 | minio-1 | 302 | 68 | 56 | 3 / 3 / 12 |
+| 4096 | 1 | nvosd-3+split | 302 | **49** | **39** | 3 / 3 / 12 |
+| 4096 | 1 | bluestore-3+split | 302 | 52 | 40 | 3 / 3 / 12 |
+| 4096 | 1 | nvosd-1+split | 301 | **49** | **40** | 3 / 3 / 12 |
+| 4096 | 1 | bluestore-1+split | 301 | 55 | 41 | 3 / 3 / 12 |
+| 16384 | 1 | none | 1565 |  |  | 2 / 0 / 0 |
+| 16384 | 1 | ram | 1572 | 34 | 32 | 2 / 2 / 8 |
+| 16384 | 1 | nvosd-3 | 1578 | **177** | **159** | 2 / 2 / 8 |
+| 16384 | 1 | bluestore-3 | 1578 | 208 | 194 | 2 / 2 / 8 |
+| 16384 | 1 | minio-ec | 1577 | 205 | 172 | 2 / 2 / 8 |
+| 16384 | 1 | nvosd-1 | 1574 | 224 (182, 265) | **159** | 2 / 2 / 8 |
+| 16384 | 1 | bluestore-1 | 1628 | 207 | 193 | 2 / 2 / 8 |
+| 16384 | 1 | minio-1 | 1581 | 205 | 172 | 2 / 2 / 8 |
+| 16384 | 1 | nvosd-3+split | 1578 | **138** | **92** | 2 / 2 / 8 |
+| 16384 | 1 | bluestore-3+split | 1574 | 147 | 142 | 2 / 2 / 8 |
+| 16384 | 1 | nvosd-1+split | 1574 | **133** | **95** | 2 / 2 / 8 |
+| 16384 | 1 | bluestore-1+split | 1574 | 148 | 142 | 2 / 2 / 8 |
+| 4096 | 4 | ram | 743 | 39 | 37 | 12 / 12 / 48 |
+| 4096 | 4 | nvosd-3 | 748 | **148** | **140** | 12 / 12 / 48 |
+| 4096 | 4 | bluestore-3 | 746 | 176 | 172 | 12 / 12 / 48 |
+| 4096 | 4 | minio-ec | 762 | 219 | 181 | 12 / 12 / 48 |
+| 4096 | 4 | nvosd-1 | 747 | **147** | **145** | 12 / 12 / 48 |
+| 4096 | 4 | bluestore-1 | 751 | 173 | 174 | 12 / 12 / 48 |
+| 4096 | 4 | minio-1 | 761 | 214 | 178 | 12 / 12 / 48 |
+| 2048 | 8 | ram | 635 | 47 | 46 | 24 / 24 / 96 |
+| 2048 | 8 | nvosd-3 | 639 | **156** | **142** | 24 / 24 / 96 |
+| 2048 | 8 | bluestore-3 | 636 | 203 | 169 | 24 / 24 / 96 |
+| 2048 | 8 | minio-ec | 653 | 223 | 194 | 24 / 24 / 96 |
+| 2048 | 8 | nvosd-1 | 638 | **144** | **143** | 24 / 24 / 96 |
+| 2048 | 8 | bluestore-1 | 636 | 211 | 173 | 24 / 24 / 96 |
+| 2048 | 8 | minio-1 | 647 | 220 | 193 | 24 / 24 / 96 |
+| 2048 | 8 | nvosd-3+split | 639 | **131** | **100** | 24 / 24 / 96 |
+| 2048 | 8 | bluestore-3+split | 637 | 145 | 117 | 24 / 24 / 96 |
+
+**nvosd is now the fastest store end to end.** It was the slowest on
+27030b6:
+
+- One prompt of 16k tokens, first hit, size 3: 279 -> 177 ms (BlueStore
+  208, MinIO 205). With 1 MiB objects: 188 -> 138 ms (BlueStore 147), and
+  repeat hits 92 ms, from nvosd's data cache, against 142 for BlueStore.
+- Several prompts at once, where a serving engine spends its time: with 4
+  prompts of 4k tokens, 148 ms a request against 173-176 for BlueStore and
+  214-219 for MinIO; with 8 of 2k tokens, 144-156 ms against 203-211 and
+  220-223. Every request of a batch loads 144 or 72 MiB, so 4 or 8 requests
+  load 576 MiB at once, as one 16k prompt does.
+- Hits stay 4-12 times faster than the prefill they replace (1.57 s at 16k;
+  0.64-0.75 s per request for a batch).
+- At 4k tokens, one at a time, the backends are close: 62-78 ms for a
+  first hit (49-55 with 1 MiB objects), as the load is small next to vLLM's
+  own work.
+
+Notes:
+- nvosd-1's 224 ms at 16k is the median of two first hits, 182 and 265 ms;
+  its repeats (159) match nvosd-3. Every 1 MiB-object backend had one
+  repeat of 134-154 ms at 4k, and several runs one batch of 250-320 ms; the
+  medians are not moved by them.
+- In 4 of the 48 batches (with `ram` as well as MinIO) a hit gave a first
+  token different from its miss: a batch is not computed exactly as the same
+  requests in another batch. One at a time, every hit gave the miss's token.
+  All hits covered the whole prompt.
+- `ram` (LMCache's own memory) stays 3-4 times faster than any store: a real
+  deployment keeps it in front, and the store serves what does not fit.
+
 ## Method
 
 Host: Ryzen 7 7700X (8 cores, 16 threads), 61 GiB RAM, one Samsung 990 PRO
@@ -733,8 +827,10 @@ bench/kvcache/run.py round 1                # ... round 4; appends to results/
 bench/kvcache/ttft.py none ram nvosd-3 nvosd-3+split --out bench/kvcache/results/ttft.jsonl
 bench/kvcache/run.py rmpools
 bench/kvcache/run.py report --out bench/kvcache/results/storage.jsonl.xz
+bench/kvcache/ttft.py nvosd-3 bluestore-3 --conc 4 --tokens 4096 --out bench/kvcache/results/ttft.jsonl
 bench/kvcache/ttft.py report
 python3 bench/kvcache/test_kvbench.py       # tests; test_rados_l2.py needs lmcache
+python3 bench/kvcache/test_ttft.py
 ```
 
 `run.py` finds the test cluster through `$NVOSD_ROOT`. Everything listens on
