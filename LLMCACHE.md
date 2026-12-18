@@ -245,6 +245,27 @@ per 2 MiB read, 6.0 to 6.6 GB/s; sendmsg costs a little more (0.175 to
 yet measured on the cluster. If the disk returns other data than was
 written, the client's frame check now fails instead of passing it on.
 
+**Fresh stores, a data cache and crc from the store.** On 2026-12-18 the
+nvosd OSDs were reformatted (fresh 8 GiB stores, so no fragmented old
+data) and run read-trial 454f65b: 88164a6 + 51da06d + 1862e76, a data
+cache of 512 MiB per core (290951b, by the nvosd session) and 67ad541.
+Same read benchmark, median GB/s of 5 rounds, BlueStore measured in the
+same runs; raw data in `bench/kvcache/results/reads-fresh-454f65b.jsonl.xz`:
+
+| Reads, 256 KiB / 1 MiB / 2 MiB | nvosd before (b33f60d) | nvosd now | BlueStore |
+|---|---|---|---|
+| First, 1 client | 0.93 / 1.61 / 1.87 | 1.00 / 1.84 / 2.17 | 0.66 / 0.98 / 1.10 |
+| First, 8 clients | 4.88 / 5.20 / 4.92 | 5.06 / 5.63 / 5.67 | 3.66 / 4.67 / 4.41 |
+| Repeat, 1 client | 1.04 / 1.67 / 1.98 | 2.72 / 4.44 / 4.80 | 2.07 / 3.46 / 3.60 |
+| Repeat, 8 clients | 5.25 / 5.97 / 5.58 | 10.52 / 10.62 / 8.19 | 10.98 / 12.00 / 8.02 |
+
+First reads are now faster than BlueStore at every size (1.1-2x). Repeat
+reads, served from the cache, went from about half of BlueStore to 1.3-1.4x
+it with one client, and to level (2 MiB) or 4-12% behind (256 KiB and
+1 MiB) with eight. A one-PG pool, read repeatedly (from the cache), gave
+5.1-7.6 GB/s where it gave 2-3 before; three PGs: 8.1 GB/s at 2 MiB and 9.8
+at 1 MiB with 8 clients (BlueStore 8.0 and 12.7).
+
 ### Small random reads (4 KiB)
 
 Not a KV-cache workload, but where an OSD built like nvosd (one thread per
