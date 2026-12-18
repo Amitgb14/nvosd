@@ -1,8 +1,8 @@
 # nvosd (working name)
 
 A Ceph OSD for NVMe, built for the lowest 4K replicated write latency.
-C++, reusing Ceph's own code (LGPL). Design:
-`~/workspace/ceph-forge/docs/osd/DESIGN.md`.
+C++, reusing Ceph's own code (LGPL). Design, what was built, and how to
+test it: `docs/DESIGN.md`.
 
 ## Build
 

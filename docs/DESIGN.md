@@ -52,6 +52,101 @@ Next: a free-extent tree allocator (best fit; under test), background
 defragmentation, checksums checked on reads, a B-tree in place of the
 in-memory index, RDMA.
 
+## Delivering it and testing it with others
+
+### How it is delivered today
+
+- **Source only**, in the private GitHub repository `Amitgb14/nvosd`. A
+  tester needs to be added as a collaborator. There are no packages,
+  container images or prebuilt binaries yet.
+- **License:** nvosd links Ceph's code, so it is LGPL like Ceph; anyone
+  given a binary must be able to get the source.
+- **Lab use only.** Do not put data you want to keep on it:
+  - the on-disk format still changes between commits (a new build may need
+    `--mkfs`), with no upgrade path;
+  - checksums are not checked on reads, and deterministic simulation,
+    sanitizers and fuzzing have not run;
+  - it has been tested on one host only (all OSDs on one NVMe drive,
+    loopback network), mostly in `lab` durability mode (no flushes).
+
+### What a tester needs
+
+- Linux on x86-64. Built on Rocky Linux 10 with GCC 14 (C++23), CMake 3.25
+  or later, Ninja, GoogleTest, libaio, and Ceph's own build dependencies
+  (`third_party/ceph/install-deps.sh`).
+- About 20 GB for the Ceph build tree, and an hour or more for the first
+  Ceph build.
+- podman, for the test cluster's monitor and manager
+  (image `quay.io/ceph/ceph:v21.2.0`).
+- An NVMe drive, or image files on one. Each nvosd OSD wants 2 or more
+  CPU cores of its own.
+
+### Build and unit tests
+
+```
+git clone --recurse-submodules https://github.com/Amitgb14/nvosd.git
+cd nvosd
+scripts/build-ceph.sh                     # Ceph v21.2.0 libraries, once
+cmake -S . -B build/nvosd -G Ninja
+ninja -C build/nvosd
+build/nvosd/rt_test && build/nvosd/store_test
+```
+
+### A test cluster on one machine
+
+`scripts/test-cluster.sh` runs a monitor and a manager in podman (data
+under `build/cluster`, monitor port 13300) and nvosd OSDs as processes.
+It shares the 6800-7300 port range with any other Ceph cluster on the
+machine, so run only one at a time.
+
+```
+scripts/test-cluster.sh up
+for i in 1 2 3; do                        # three nvosd OSDs
+  id=$(scripts/test-cluster.sh create-osd)
+  build/nvosd/tools/osd/nvosd-osd --osd-data build/cluster/osd/$id --mkfs --size 8 --cores 2
+  scripts/test-cluster.sh nvosd-start $id --cpus $((2*i))-$((2*i+1))
+  scripts/test-cluster.sh ceph osd crush add osd.$id 0.01 host=$(hostname -s) root=default
+  scripts/test-cluster.sh ceph osd crush rm-device-class $id
+  scripts/test-cluster.sh ceph osd crush set-device-class nvosd $id
+done
+scripts/test-cluster.sh ceph osd crush rule create-replicated nv default osd nvosd
+scripts/test-cluster.sh ceph osd pool create nv3 32 32 replicated nv
+```
+
+For a comparison on the same drive, `scripts/test-cluster.sh
+bluestore-create 4` adds a classic BlueStore OSD (and `bluestore-start ID
+nosync` runs it without flushes, matching nvosd's lab mode).
+
+These steps are the ones the scripts and the development cluster use, but
+nobody has yet run them from scratch on another machine.
+
+### What to run
+
+| Check | Command | Shows |
+| --- | --- | --- |
+| Unit tests | `rt_test`, `store_test` | runtime and store, including crash and replay |
+| Placement | `scripts/m0-check.sh` | CRUSH placement matches Ceph's |
+| RBD | `scripts/m3-check.sh` (pools `nvrbd`, `nvsnap`) | librbd, locks, watch/notify, snapshots |
+| Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9, scrub, thrash; every object checked against a model |
+| Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
+| Fan-out | `build/nvosd/tools/bench/nvosd-bench --pool nv3 --qd 1 --mode both` | with and without client fan-out |
+| Load | `rados bench`, `rbd bench` | throughput; deep-scrub the pool afterwards |
+
+To report a problem: the OSD's log (`build/osdN.log`), the commit, the
+command, and `ceph health detail`. `NVOSD_LAT=1` makes an OSD print
+per-stage latency every few seconds.
+
+### Before wider testing
+
+1. A script that sets up the test cluster from scratch (the steps above),
+   run on a second machine.
+2. A container image or packages, so testers need not build Ceph.
+3. CI: build, unit tests and the M3/M4 checks on every commit, with
+   sanitizer builds.
+4. Checksums checked on reads, and a versioned on-disk format.
+5. Tests on several hosts over a real network, and on power-loss-protected
+   NVMe in `plp` mode.
+
 ## Goal
 
 The lowest **4K write latency at queue depth 1** on a replicated (size 3)
