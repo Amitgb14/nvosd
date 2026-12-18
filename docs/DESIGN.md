@@ -3,6 +3,55 @@
 Status: draft for discussion, 2026-12-16. Working name: **the OSD** (name
 to be chosen).
 
+## What was built (as of 2026-12-18)
+
+Milestones M0 to M5 are done except RDMA, and each OSD runs on several
+cores. The rest of this doc is the plan as written on 2026-12-16; this
+section says where the code follows it and where it differs. Results are
+on the benchmark dashboard (https://claude.ai/artifact/2eQubdm2SHeWkEhJAPcCz8)
+and in `bench/results/`.
+
+| Area | Design | Built |
+| --- | --- | --- |
+| Disk I/O | io_uring with NVMe passthrough, polling | libaio with O_DIRECT, completions on an eventfd, one `io_submit` per reactor pass. io_uring is off on the development host (`kernel.io_uring_disabled = 2`). |
+| Threads | One thread per core, PGs hashed to cores | As designed: one reactor thread per core (`--cores`, `--cpus` to pin), PGs hashed to cores, messages passed between cores. Epoll or busy-poll, with adaptive polling. |
+| Store | Copy-on-write extents, redo log and a B-tree per core; small writes inline in the log | Copy-on-write data, one region of the device per core. One metadata-only log record per transaction, written in parallel with its data. The index is in memory, saved by background checkpoints written in small slices, and rebuilt from checkpoint plus log at mount. No B-tree yet. Inline small writes exist but are off: under load they cost about 10%. |
+| Allocation | Not specified | A bitmap in 4 MiB chunks, each free, small or large: writes of 64 KiB or less go to small chunks, larger ones outside them, so small overwrites do not fragment the space large objects need. Per-chunk summaries of free runs make searches skip full chunks. A write no single free run fits is split over several. Freed blocks are reused after the next checkpoint. |
+| Reads | Not specified | A data cache per core (512 MiB by default, `--cache-mb`), keyed by disk offset and dropped when blocks are freed: repeat reads need no I/O. Reads return the buffers the disk read into (no copy), from a pool of reused large buffers. |
+| Checksums | crc32c per 4K block, checked on every read | crc32c per data extent in the log record, checked at replay, and handed to the messenger with whole-extent reads so frames need no second pass. Not checked on reads yet; deep scrub compares replicas. |
+| Durability | PLP NVMe only, no flush | Three modes: PLP and lab (no flushes), flush (group `fdatasync`). |
+| Full device | Reserves for peering and deletes | The OSD reports its fullest core's region to the cluster, and drops client writes (not deletes) past `osd_failsafe_full_ratio`, as classic OSDs do. No reserve inside the store yet. |
+| Network | msgr2 on io_uring sockets | Own msgr2 server on the reactor using Ceph's frame code; monitor traffic on Ceph's `MonClient` and `AsyncMessenger`. |
+| Replication | Primary-copy, replicas sent first | As designed: one `MOSDRepOp`, built once, sent to both replicas before the local commit; ack after all copies are durable. Up to 4 writes to one object commit at once (pipelined); readers and other ops wait for them. |
+| Client fan-out (M5) | Replicas ack the client | Done: with our client, each replica acks the client directly, one network hop less per write. |
+| RDMA (M5) | Replica traffic over RDMA | Not started. |
+| Peering, recovery | Ceph's `PeeringState` unchanged | As designed: peering, recovery, backfill, scrub and repair (M4), snapshots and snap trim. |
+| Object classes | Stock `libcls_rbd` and `libcls_lock` | As designed (M3): the object-class host loads the stock libraries; omap, xattrs and watch/notify work, so librbd runs on nvosd. |
+| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (9) and store (24: crash and replay, torn writes, model checks across reopens, checkpoints under load, allocation, data cache). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash). Simulation, sanitizers and fuzzing not started. |
+| Memory allocator | Not specified | tcmalloc, as `ceph-osd` uses. |
+
+| Milestone | State |
+| --- | --- |
+| M0: build against Ceph, see the cluster | Done |
+| M1: one OSD, size 1, store v0 | Done |
+| M2: size 3, heartbeats, PeeringState, replicated writes | Done, with a latency round |
+| M3: omap, watch/notify, cls_rbd, librbd | Done, with RBD and pool snapshots; fio and a VM boot not run (not installed) |
+| M4: recovery, backfill, scrub, crash checks | Done; deterministic simulation not started |
+| M5: client fan-out, RDMA | Fan-out done; RDMA not started |
+| Multi-core OSD | Done |
+
+Where nvosd stands against BlueStore on one host (3 OSDs each, same NVMe
+drive, no flushes on either side): a 4K write with three copies at queue
+depth 1 takes about half the time, and under load nvosd does more I/O per
+second on about half the CPU per operation. Reads of 256 KiB to 2 MiB are
+1.2 to 2 times faster on first read; repeat reads are about even with
+BlueStore since the data cache (before it, BlueStore was about twice as
+fast).
+
+Next: a free-extent tree allocator (best fit; under test), background
+defragmentation, checksums checked on reads, a B-tree in place of the
+in-memory index, RDMA.
+
 ## Goal
 
 The lowest **4K write latency at queue depth 1** on a replicated (size 3)
