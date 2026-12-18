@@ -257,6 +257,80 @@ class DataCache {
   std::list<uint64_t> lru_;  // oldest first
 };
 
+// Free extents of a store's data region, in blocks: by start (to merge
+// neighbours when blocks are freed) and by (length, start) (best fit, and the
+// longest). Kept in step with the allocation bitmap, which stays the truth.
+class FreeExtents {
+ public:
+  void clear() {
+    by_off_.clear();
+    by_size_.clear();
+  }
+  bool empty() const { return by_off_.empty(); }
+  size_t size() const { return by_off_.size(); }
+  // The lowest of the smallest extents of at least n blocks, or UINT64_MAX.
+  uint64_t best_fit(uint64_t n) const {
+    auto it = by_size_.lower_bound({n, 0});
+    return it == by_size_.end() ? UINT64_MAX : it->second;
+  }
+  // The longest extent (the lowest of them): start and length; {0, 0} if none.
+  std::pair<uint64_t, uint64_t> longest() const {
+    if (by_size_.empty()) return {0, 0};
+    uint64_t len = std::prev(by_size_.end())->first;
+    return {by_size_.lower_bound({len, 0})->second, len};
+  }
+  // [b, b+n) leaves the free extents.
+  void use(uint64_t b, uint64_t n) {
+    uint64_t e = b + n;
+    auto it = by_off_.upper_bound(b);
+    if (it != by_off_.begin()) --it;
+    while (it != by_off_.end() && it->first < e) {
+      uint64_t s0 = it->first, e0 = s0 + it->second;
+      if (e0 <= b) {
+        ++it;
+        continue;
+      }
+      auto nx = std::next(it);
+      del(it);
+      if (s0 < b) add(s0, b - s0);
+      if (e0 > e) add(e, e0 - e);
+      it = nx;
+    }
+  }
+  // [b, b+n) joins them, merged with every extent it overlaps or touches.
+  void free(uint64_t b, uint64_t n) {
+    uint64_t s = b, e = b + n;
+    auto it = by_off_.upper_bound(b);
+    if (it != by_off_.begin()) --it;
+    while (it != by_off_.end() && it->first <= e) {
+      uint64_t s0 = it->first, e0 = s0 + it->second;
+      if (e0 < s) {
+        ++it;
+        continue;
+      }
+      s = std::min(s, s0);
+      e = std::max(e, e0);
+      auto nx = std::next(it);
+      del(it);
+      it = nx;
+    }
+    add(s, e - s);
+  }
+  bool operator==(const FreeExtents& o) const { return by_off_ == o.by_off_; }
+
+ private:
+  void add(uint64_t b, uint64_t n) {
+    by_off_[b] = n;
+    by_size_.insert({n, b});
+  }
+  void del(std::map<uint64_t, uint64_t>::iterator it) {
+    by_size_.erase({it->second, it->first});
+    by_off_.erase(it);
+  }
+  std::map<uint64_t, uint64_t> by_off_;
+  std::set<std::pair<uint64_t, uint64_t>> by_size_;
+};
+
 }  // namespace
 
 thread_local CommitProf g_commit_prof;
@@ -275,6 +349,9 @@ struct Store::Impl {
   // Allocation: one bit per data block, and reference counts per allocation.
   std::vector<uint64_t> bitmap;
   uint64_t nblocks = 0, used_blocks = 0, next_fit = 0;
+  // Free extents for large writes: outside small chunks (large_free), and
+  // all of them (all_free, for when no extent outside small chunks fits).
+  FreeExtents large_free, all_free;
   // Separate areas for small and large allocations: the data region is in
   // chunks of kChunk blocks, each free, small or large by what it holds.
   // Small writes (kSmallMax blocks or less) go into small chunks (taking a
@@ -376,6 +453,16 @@ struct Store::Impl {
   bool bit(uint64_t b) const { return bitmap[b / 64] >> (b % 64) & 1; }
   // Idempotent: used_blocks counts only bits that change.
   void set_bits(uint64_t b, uint64_t n, bool v) {
+    // Classes of the chunks [b, b+n) touches, before the change.
+    const uint64_t c0 = b / kChunk, c1 = n ? (b + n - 1) / kChunk + 1 : c0;
+    uint8_t before_few[8];
+    std::vector<uint8_t> before_many;
+    uint8_t* before = before_few;
+    if (c1 - c0 > 8) {
+      before_many.resize(c1 - c0);
+      before = before_many.data();
+    }
+    for (uint64_t c = c0; c < c1; ++c) before[c - c0] = chunk_cls[c];
     if (!v) {
       no_run_of = no_large_run_of = UINT64_MAX;  // the freed blocks may make a longer run
       cache.drop(sb.data_off + b * kBlock, sb.data_off + (b + n) * kBlock);  // may be rewritten
@@ -395,12 +482,64 @@ struct Store::Impl {
         if (--chunk_used[c] == 0) chunk_cls[c] = kFreeChunk;
       }
     }
+    if (v) all_free.use(b, n); else all_free.free(b, n);
+    for (uint64_t c = c0; c < c1; ++c) {
+      const uint64_t lo = std::max(b, c * kChunk), hi = std::min(b + n, (c + 1) * kChunk);
+      const uint8_t was = before[c - c0], is = chunk_cls[c];
+      if (was == kSmallChunk && is == kSmallChunk) continue;          // never in large_free
+      if (was == kSmallChunk) large_free.free(c * kChunk, chunk_size(c));  // emptied: all free
+      else if (is == kSmallChunk) large_free.use(c * kChunk, chunk_size(c));  // turned small
+      else if (v) large_free.use(lo, hi - lo);
+      else large_free.free(lo, hi - lo);
+    }
+#ifdef FX_CHECK
+    fx_check();
+#endif
   }
+  // From the bitmap and chunk classes (after rebuild_alloc reclassifies).
+  void fx_rebuild(FreeExtents* large, FreeExtents* all) const {
+    large->clear();
+    all->clear();
+    for (uint64_t b = 0; b < nblocks;) {
+      if (bit(b)) {
+        ++b;
+        continue;
+      }
+      uint64_t e = b + 1;
+      while (e < nblocks && !bit(e)) ++e;
+      all->free(b, e - b);
+      for (uint64_t x = b; x < e;) {  // the parts outside small chunks
+        uint64_t ce = std::min(e, (x / kChunk + 1) * kChunk);
+        if (chunk_cls[x / kChunk] != kSmallChunk) large->free(x, ce - x);
+        x = ce;
+      }
+      b = e;
+    }
+  }
+#ifdef FX_CHECK
+  // Debug: the extents equal those rebuilt from the bitmap (sampled).
+  void fx_check() {
+    static uint64_t calls = 0;
+    if (++calls % FX_CHECK) return;
+    FreeExtents l, a;
+    fx_rebuild(&l, &a);
+    if (!(l == large_free) || !(a == all_free)) {
+      std::fprintf(stderr, "fx_check: free extents differ from the bitmap\n");
+      std::abort();
+    }
+  }
+#endif
   void reset_chunks() {
     chunk_used.assign((nblocks + kChunk - 1) / kChunk, 0);
     chunk_cls.assign(chunk_used.size(), kFreeChunk);
     chunk_free_.assign(chunk_used.size(), ChunkFree());
     chunk_dirty.assign(chunk_used.size(), 1);
+    large_free.clear();
+    all_free.clear();
+    if (nblocks) {
+      large_free.free(0, nblocks);
+      all_free.free(0, nblocks);
+    }
   }
   enum class Area { kAny, kSmall, kNotSmall };
   bool area_ok(uint64_t c, Area a) const {
@@ -503,19 +642,14 @@ struct Store::Impl {
       if (uint64_t b = find_run(0, nblocks, n, Area::kAny); b != UINT64_MAX) return take(b, n, kSmallChunk);
       return 0;
     }
-    // Outside small chunks; failing that, a long enough run anywhere.
-    for (Area a : {Area::kNotSmall, Area::kAny}) {
-      uint64_t& none = a == Area::kAny ? no_run_of : no_large_run_of;
-      if (n >= none) continue;
-      for (int pass = 0; pass < 2; ++pass) {
-        uint64_t b = pass == 0 ? find_run(next_fit, nblocks, n, a) : find_run(0, next_fit + n, n, a);
-        if (b != UINT64_MAX) {
-          next_fit = b + n == nblocks ? 0 : b + n;
-          return take(b, n, kLargeChunk);
-        }
-      }
-      none = n;
-      if (a == Area::kAny) ++alloc_full_scans;
+    // Best fit outside small chunks (the smallest free extent that holds
+    // it, so long runs stay whole for the writes that need them); failing
+    // that, best fit anywhere.
+    if (uint64_t b = large_free.best_fit(n); b != UINT64_MAX) return take(b, n, kLargeChunk);
+    if (n < no_run_of) {
+      if (uint64_t b = all_free.best_fit(n); b != UINT64_MAX) return take(b, n, kLargeChunk);
+      no_run_of = n;  // until blocks are freed
+      ++alloc_full_scans;
     }
     return 0;
   }
@@ -542,33 +676,22 @@ struct Store::Impl {
     return 0;
   }
   bool in_log(uint64_t alloc) const { return alloc >= sb.log_off && alloc < sb.log_off + sb.log_size; }
-  // The next free run from next_fit (wrapping), up to n blocks: its disk
-  // offset, and *got blocks; 0 if the store has no free block. For writes
-  // no single run fits (free space fragmented by small overwrites).
+  // For a write no single free extent fits: a piece of it, up to n blocks.
+  // Its disk offset, and *got blocks; 0 if the store has no free block. The
+  // longest extent outside small chunks if it gives a long piece (kPiece
+  // blocks, or all of n), else the longest anywhere: the fewest pieces.
   uint64_t allocate_some(uint64_t n, uint64_t* got) {
     *got = 0;
     if (n == 0 || used_blocks >= nblocks) return 0;
-    // Long pieces (kPiece blocks, or all that is left) outside small
-    // chunks, then anywhere; only then crumbs, outside small chunks first.
-    // Each failed search is remembered until blocks are freed (no_*_of),
-    // so a write in many pieces does not walk the bitmap for each.
-    const uint64_t want = std::min(n, kPiece);
-    struct Try { uint64_t len; Area a; uint64_t* none; };
-    for (Try t : {Try{want, Area::kNotSmall, &no_large_run_of}, Try{want, Area::kAny, &no_run_of},
-                  Try{1, Area::kNotSmall, &no_large_run_of}, Try{1, Area::kAny, &no_run_of}}) {
-      if (t.len >= *t.none) continue;
-      for (int pass = 0; pass < 2; ++pass) {
-        uint64_t b = pass == 0 ? find_run(next_fit, nblocks, t.len, t.a) : find_run(0, next_fit + t.len, t.len, t.a);
-        if (b == UINT64_MAX) continue;
-        uint64_t len = t.len;
-        while (len < n && b + len < nblocks && !bit(b + len) && area_ok((b + len) / kChunk, t.a)) ++len;
-        next_fit = b + len == nblocks ? 0 : b + len;
-        *got = len;
-        return take(b, len, kLargeChunk);
-      }
-      *t.none = t.len;
+    auto [b, len] = large_free.longest();
+    if (len < std::min(n, kPiece)) {
+      auto [ab, alen] = all_free.longest();
+      if (alen > len) std::tie(b, len) = std::make_pair(ab, alen);
     }
-    return 0;
+    if (len == 0) return 0;
+    len = std::min(n, len);
+    *got = len;
+    return take(b, len, kLargeChunk);
   }
 
   void mark_used(const Extent& e) {
@@ -620,6 +743,7 @@ struct Store::Impl {
           small[(e.alloc - sb.data_off) / kBlock / kChunk] += e.alloc_blocks;
     for (size_t c = 0; c < chunk_cls.size(); ++c)
       if (chunk_used[c]) chunk_cls[c] = small[c] * 2 > chunk_used[c] ? kSmallChunk : kLargeChunk;
+    fx_rebuild(&large_free, &all_free);
   }
   void release_frees() {
     if (active_reads > 0) return;  // a read may still use a freed block
