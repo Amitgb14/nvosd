@@ -2088,6 +2088,10 @@ rt::Task<void> Store::close() {
   impl_->fd = -1;
 }
 
+double Store::used_ratio() const {
+  return impl_->nblocks ? double(impl_->used_blocks) / double(impl_->nblocks) : 0;
+}
+
 StoreStats Store::stats() const {
   const Impl& m = *impl_;
   StoreStats s;

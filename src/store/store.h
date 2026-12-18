@@ -228,6 +228,8 @@ class Store {
   rt::Task<void> checkpoint();
   rt::Task<void> close();  // checkpoint, wait for I/O, close the device
   StoreStats stats() const;
+  // Allocated share of the data region, 0..1 (cheap: for every write).
+  double used_ratio() const;
 
   struct Impl;
 

@@ -67,7 +67,7 @@ OsdStats& OsdStats::operator+=(const OsdStats& o) {
   ops += o.ops; writes += o.writes; reads += o.reads; errors += o.errors;
   misdirected += o.misdirected; waited_for_map += o.waited_for_map;
   waited_for_pg += o.waited_for_pg; dup_ops += o.dup_ops; fanout_replies += o.fanout_replies; fanout_acks += o.fanout_acks; pipelined += o.pipelined; unpipelined_writes += o.unpipelined_writes; last_unpipelined_flags |= o.last_unpipelined_flags; snaps_trimmed += o.snaps_trimmed;
-  recovery_waits += o.recovery_waits; forwarded += o.forwarded;
+  recovery_waits += o.recovery_waits; forwarded += o.forwarded; failsafe_drops += o.failsafe_drops;
   return *this;
 }
 
@@ -1396,6 +1396,20 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   PG* pg = find_pg(spg);
   if (!pg) {
     OPTRACE(op, "no pg at execute");
+    co_return;
+  }
+  // Failsafe full (as classic OSDs: osd_failsafe_full_ratio). The
+  // cluster's full flag takes seconds to reach clients, and a fast writer
+  // fills a core's region before that; a commit that finds no space would
+  // stop the OSD. Drop the write instead: the client resends it when the
+  // map changes (the pool marked full, or space freed). Deletes still go
+  // through, since they free space.
+  if ((op->get_flags() & CEPH_OSD_FLAG_WRITE) &&
+      store_->used_ratio() >= cct_->_conf->osd_failsafe_full_ratio &&
+      !std::any_of(op->ops.begin(), op->ops.end(),
+                   [](const OSDOp& o) { return o.op.op == CEPH_OSD_OP_DELETE; })) {
+    ++stats_.failsafe_drops;
+    OPTRACE(op, "dropped: store failsafe full");
     co_return;
   }
   // Answered the fan-out way (net/fanout.h): no usual reply. (A usual
