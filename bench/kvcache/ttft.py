@@ -23,6 +23,7 @@ import http.client
 import json
 import os
 import random
+import shutil
 import signal
 import statistics
 import subprocess
@@ -30,6 +31,7 @@ import sys
 import threading
 import time
 
+import kvbench  # the storage benchmark's client: S3
 import run  # the storage benchmark's driver: backends, pools, MinIO
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -150,12 +152,23 @@ def make_room(name):
     raise SystemExit(f"{name}: no space for the next prompt")
 
 
+def fresh_minio(kind):
+    """Starts MinIO on empty drives with an empty bucket: chunks of an earlier
+    run with the same seed would turn its misses into hits."""
+    for d in ("single", "ec1", "ec2", "ec3", "ec4"):
+        shutil.rmtree(f"{KV_DIR}/{d}", ignore_errors=True)
+    run.sh(f"{HERE}/minio.sh", "start", *kind.split())
+    keys = dict(kv.split("=", 1) for kv in open(f"{KV_DIR}/keys").read().split()[1:])
+    os.environ.update(KV_ACCESS=keys["KV_ACCESS"], KV_SECRET=keys["KV_SECRET"])
+    kvbench.S3(run.S3.removeprefix("s3:")).mkbucket()
+
+
 def measure(name, a, out):
     lmc = vllm = None
     minio = name in run.BACKENDS and run.BACKENDS[name][0].startswith("s3:")
     try:
         if minio:
-            run.sh(f"{HERE}/minio.sh", "start", *run.BACKENDS[name][1].split())
+            fresh_minio(run.BACKENDS[name][1])
         extra = []
         if name != "none":
             cmd = [f"{VENV}/bin/lmcache", "server", "--host", "127.0.0.1", "--port", str(P_LMC),
