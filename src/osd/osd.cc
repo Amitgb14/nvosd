@@ -25,6 +25,7 @@
 #include "messages/MOSDPing.h"
 #include "messages/MWatchNotify.h"
 #include "osd/cls_lock.h"
+#include "osd/crush_update.h"
 #include "osd/objclass.h"
 #include "osd/op_ctx.h"
 #include "osd/watch.h"
@@ -99,11 +100,10 @@ int OsdShared::start_mon(rt::Reactor& core0, std::string* err) {
                                      });
   if (int r = mon->start(30, err); r < 0) return r;
 
-  // Same as classic OSDs with osd_crush_update_on_start.
-  std::string json = R"({"prefix": "osd crush create-or-move", "id": )" +
-                     std::to_string(cfg.whoami) + R"(, "weight": )" +
-                     std::to_string(cfg.crush_weight) + R"(, "args": ["host=)" +
-                     cfg.hostname + R"(", "root=default"]})";
+  // As classic OSDs: to crush_location, unless osd_crush_update_on_start
+  // is off (an OSD placed in a root of its own stays there).
+  std::string json = crush_update_command(cct, cfg.whoami, cfg.crush_weight);
+  if (json.empty()) return 0;
   ceph::bufferlist out;
   std::string outs;
   if (int r = mon->command(json, &out, &outs); r < 0) {

@@ -57,6 +57,7 @@ target_link_libraries(nvosd_net PUBLIC nvosd_rt ceph_deps)
 
 # The OSD: monitor session, OSDMap, boot, client op handling.
 add_library(nvosd_osd STATIC src/osd/mon_session.cc src/osd/osd.cc src/osd/cls_lock.cc
+  src/osd/crush_update.cc
   src/osd/peers.cc src/osd/pg.cc src/osd/watch.cc
   src/osd/recovery.cc
   src/osd/scrub.cc)
@@ -104,3 +105,7 @@ add_test(NAME rt_test COMMAND rt_test)
 add_executable(store_test tests/store_test.cc)
 target_link_libraries(store_test PRIVATE nvosd_store GTest::gtest_main)
 add_test(NAME store_test COMMAND store_test)
+add_executable(osd_crush_test tests/osd_crush_test.cc src/osd/crush_update.cc)
+target_include_directories(osd_crush_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(osd_crush_test PRIVATE ceph_deps GTest::gtest_main)
+add_test(NAME osd_crush_test COMMAND osd_crush_test)
