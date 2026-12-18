@@ -148,9 +148,15 @@ Test cluster ready.
   pools: nv3$( (( bs > 0 )) && echo ", bs3")
 
 Next:
-  $tc ceph -s                          cluster status
+  # cluster status
+  $tc ceph -s
+  # 4K writes, 16 in flight, for 10 s
   podman exec nvosd-mon rados bench -p nv3 10 write -b 4096 -t 16
-  scripts/m4-check.sh                  recovery, backfill, crash and scrub checks
-  eval "\$($tc env)"                    CEPH_CONF and CEPH_KEYRING for your own clients
-Stop: $tc nvosd-stop ID (each nvosd OSD), then $tc down; $tc purge removes everything.
+  # recovery, backfill, crash and scrub checks (about 15 minutes)
+  scripts/m4-check.sh
+  # CEPH_CONF and CEPH_KEYRING for your own clients
+  eval "\$($tc env)"
+
+Stop each nvosd OSD with '$tc nvosd-stop ID', then '$tc down'.
+'$tc purge' then removes everything.
 EOF

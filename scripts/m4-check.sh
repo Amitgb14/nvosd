@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # M4 live check: recovery, backfill and crashes on the test cluster's nvosd
-# OSDs (osd.0, osd.2, osd.3), on pool nvrec (created here; 8 PGs, size 3,
+# OSDs (the three in CRUSH class nvosd, or M4_OSDS="0 2 3"), on pool nvrec (created here; 8 PGs, size 3,
 # min_size 1, so one OSD alone can serve it).
 #
 # Each round takes one OSD away, changes the data (writes, partial writes,
@@ -25,10 +25,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
 POOL=nvrec
-OSDS=(0 2 3)
 BASE=(--osd-heartbeat-interval 1 --osd-heartbeat-grace 6)
 SMALL=(--osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1)
 c() { timeout 120 podman exec nvosd-mon ceph "$@"; }
+# The nvosd OSDs: M4_OSDS, else the cluster's CRUSH class nvosd (needs 3).
+read -r -a OSDS <<<"${M4_OSDS:-$(c osd crush class ls-osd nvosd 2>/dev/null | tr '\n' ' ')}"
+[[ ${#OSDS[@]} == 3 ]] || { echo "need exactly 3 nvosd OSDs (found: ${OSDS[*]:-none}); set M4_OSDS"; exit 1; }
+A=${OSDS[0]} B=${OSDS[1]} C3=${OSDS[2]}
 D() { timeout 1800 podman exec nvosd-mon python3 /tmp/m4-data.py $POOL /tmp/m4.json "$@"; }
 ok() { echo "ok   $*"; }
 fail() { echo "FAIL $*"; exit 1; }
@@ -152,24 +155,24 @@ if [[ $WHAT == all || $WHAT == crash ]]; then
   D mutate 400 >/dev/null &
   w=$!
   sleep 3
-  kill9 2
-  wait $w || fail "writes across the SIGKILL of osd.2"
-  start_small 2
-  wait_clean || fail "osd.2 did not recover after SIGKILL"
-  verify_alone 2
-  ok "SIGKILL of osd.2 during writes"
-  # SIGKILL of a recovery source: osd.3 recovers, osd.0 dies on the way.
-  stop 3
-  D mutate 800 crash >/dev/null || fail "writes while osd.3 down"
-  start_small 3
+  kill9 "$B"
+  wait $w || fail "writes across the SIGKILL of osd.$B"
+  start_small "$B"
+  wait_clean || fail "osd.$B did not recover after SIGKILL"
+  verify_alone "$B"
+  ok "SIGKILL of osd.$B during writes"
+  # SIGKILL of a recovery source: osd.$C3 recovers, osd.$A dies on the way.
+  stop "$C3"
+  D mutate 800 crash >/dev/null || fail "writes while osd.$C3 down"
+  start_small "$C3"
   sleep 1
-  kill9 0
-  D mutate 100 >/dev/null || fail "writes after the SIGKILL of osd.0"
-  start_small 0
+  kill9 "$A"
+  D mutate 100 >/dev/null || fail "writes after the SIGKILL of osd.$A"
+  start_small "$A"
   wait_clean || fail "no recovery after SIGKILL of the source"
-  verify_alone 3
-  verify_alone 0
-  ok "SIGKILL of osd.0 while osd.3 recovers"
+  verify_alone "$C3"
+  verify_alone "$A"
+  ok "SIGKILL of osd.$A while osd.$C3 recovers"
 fi
 
 if [[ $WHAT == all || $WHAT == scrub ]]; then
