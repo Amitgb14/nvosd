@@ -370,6 +370,32 @@ The memory cost doubles: two tree nodes per free extent in each set. Not
 measured on the cluster, whose fresh stores are mostly empty: every
 allocator gives one piece per object there.
 
+On the cluster (2026-12-18), an aging run in a size-3 pool with
+`bench/kvcache/aging_client.py`: the same mix (4 KiB 50%, 64 KiB 20%, 1 MiB
+20%, 2 MiB 10%), random eviction at a fixed live size, 8 threads, until twice
+the live size was written; after each quarter, first reads of 96 large
+objects written in it. Pass 1 on read-trial 454f65b (store-frag), 2,250 MiB
+live, from 44% used; pass 2 on 6900e1a (the two trees), from 33% used after a
+restart, so 2,920 MiB live to reach the same fill (88% at the end). Raw data
+in `bench/kvcache/results/aging-cluster.jsonl.xz`.
+
+| Quarter | puts GB/s, store-frag / trees | first reads GB/s | disk reads per large object |
+|---|---|---|---|
+| 1 | 1.52 / 1.60 | 0.61 / 6.10 | 1.38 / 1.31 |
+| 2 | 1.59 / 1.65 | 6.26 / 5.22 | 1.28 / 1.48 |
+| 3 | 0.92 / 0.89 | 6.89 / 6.37 | 1.07 / 1.04 |
+| 4 | 0.73 / 0.72 | 6.97 / 6.87 | 1.12 / 1.07 |
+
+Every disk read was 1 MiB in both passes: no large object was split, so
+the allocators could not differ, and they did not (pass 1's first read in
+quarter 1 includes one 210 ms outlier). The trees ran in the OSDs
+under this load without an error. At this fill and churn store-frag does
+not fragment; the trees' gain shows only on space already fragmented
+(offline above). Two findings: deleted objects' space on an idle store
+stays used until a commit starts a checkpoint or the OSD restarts (75% after
+deleting the pool, 33% after a restart); and `ceph osd df` lags by seconds,
+so a client-side fill guard needs margin.
+
 So the put and large-read results below are for an aged, fragmented nvosd. A
 store that only ever held large chunks should fragment far less and do better,
 but that was not measured on a cluster. BlueStore's disk writes were small too
