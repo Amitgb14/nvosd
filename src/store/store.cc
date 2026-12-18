@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <list>
 #include <unordered_set>
 #include <atomic>
 #include <chrono>
@@ -196,6 +197,64 @@ class ReadBufPool {
   std::atomic<uint64_t> allocs_{0};
 };
 
+// Data cache. Data is never overwritten in place, so what was read from a
+// disk range stays right until those blocks are freed and can be written
+// again: entries are keyed by disk offset and dropped when their blocks
+// go back to the allocator. Hits return a piece of the cached buffer (no
+// copy). Least recently used entries go first once over the limit.
+class DataCache {
+ public:
+  void set_limit(uint64_t limit) { limit_ = limit; }
+
+  // The cached buffer holding [disk, disk + n), or false.
+  bool get(uint64_t disk, uint64_t n, ceph::bufferptr* bp, uint64_t* from) {
+    if (by_disk_.empty()) return false;
+    auto it = by_disk_.upper_bound(disk);
+    if (it == by_disk_.begin()) return false;
+    --it;
+    if (it->first + it->second.bp.length() < disk + n) return false;
+    lru_.splice(lru_.end(), lru_, it->second.lru);
+    *bp = it->second.bp;
+    *from = disk - it->first;
+    return true;
+  }
+  void put(uint64_t disk, const ceph::bufferptr& bp) {
+    uint64_t n = bp.length();
+    if (n == 0 || n > limit_ / 8) return;
+    drop(disk, disk + n);
+    lru_.push_back(disk);
+    by_disk_.emplace(disk, Entry{bp, std::prev(lru_.end())});
+    bytes_ += n;
+    while (bytes_ > limit_) erase(by_disk_.find(lru_.front()));
+  }
+  // Forget everything overlapping [lo, hi).
+  void drop(uint64_t lo, uint64_t hi) {
+    if (by_disk_.empty()) return;
+    auto it = by_disk_.lower_bound(lo);
+    if (it != by_disk_.begin()) {
+      auto p = std::prev(it);
+      if (p->first + p->second.bp.length() > lo) it = p;
+    }
+    while (it != by_disk_.end() && it->first < hi) it = erase(it);
+  }
+  uint64_t bytes() const { return bytes_; }
+
+ private:
+  struct Entry {
+    ceph::bufferptr bp;
+    std::list<uint64_t>::iterator lru;
+  };
+  std::map<uint64_t, Entry>::iterator erase(std::map<uint64_t, Entry>::iterator it) {
+    bytes_ -= it->second.bp.length();
+    lru_.erase(it->second.lru);
+    return by_disk_.erase(it);
+  }
+  uint64_t limit_ = 0;
+  uint64_t bytes_ = 0;
+  std::map<uint64_t, Entry> by_disk_;
+  std::list<uint64_t> lru_;  // oldest first
+};
+
 }  // namespace
 
 thread_local CommitProf g_commit_prof;
@@ -245,6 +304,8 @@ struct Store::Impl {
   std::multimap<uint64_t, std::pair<uint64_t, uint32_t>> pending_free;
   int active_reads = 0;
   std::shared_ptr<ReadBufPool> read_bufs = std::make_shared<ReadBufPool>();
+  DataCache cache;
+  uint64_t cache_hits = 0, cache_misses = 0;
   uint64_t released_upto = 0;  // pending frees with lsn < this may be released
 
   // Log.
@@ -313,7 +374,10 @@ struct Store::Impl {
   bool bit(uint64_t b) const { return bitmap[b / 64] >> (b % 64) & 1; }
   // Idempotent: used_blocks counts only bits that change.
   void set_bits(uint64_t b, uint64_t n, bool v) {
-    if (!v) no_run_of = no_large_run_of = UINT64_MAX;  // the freed blocks may make a longer run
+    if (!v) {
+      no_run_of = no_large_run_of = UINT64_MAX;  // the freed blocks may make a longer run
+      cache.drop(sb.data_off + b * kBlock, sb.data_off + (b + n) * kBlock);  // may be rewritten
+    }
     for (uint64_t i = b; i < b + n; ++i) {
       uint64_t& w = bitmap[i / 64];
       uint64_t m = 1ull << (i % 64);
@@ -1644,24 +1708,42 @@ struct Store::Impl {
       uint64_t b = rt::align_up(disk + (hi - lo));
       pieces.push_back({a, b - a, disk - a, lo - off, hi - lo});
     }
-    ++active_reads;
-    rt::WaitGroup wg;
-    int err = 0;
-    std::vector<ceph::bufferptr> bufs;  // O_DIRECT needs aligned buffers
-    bufs.reserve(pieces.size());
-    for (auto& pc : pieces) bufs.push_back(ReadBufPool::get(read_bufs, pc.span));
-    auto io = [](Impl* s, char* buf, size_t n, uint64_t at, rt::WaitGroup* g, int* er) -> rt::Task<void> {
-      int rc = co_await s->pread_all(buf, n, at);
-      if (rc < 0) *er = rc;
-      g->done();
-    };
-    wg.add(int(pieces.size()));
-    for (size_t i = 0; i < pieces.size(); ++i)
-      rt::spawn(io(this, bufs[i].c_str(), pieces[i].span, pieces[i].disk, &wg, &err));
-    co_await wg.wait();
-    --active_reads;
-    release_frees();
-    if (err < 0) co_return err;
+    // Pieces in the cache need no I/O (inline data in the log is not
+    // cached: log space is reused without going through the allocator).
+    std::vector<ceph::bufferptr> bufs(pieces.size());
+    std::vector<size_t> miss;
+    for (size_t i = 0; i < pieces.size(); ++i) {
+      uint64_t from;
+      if (!in_log(pieces[i].disk) && cache.get(pieces[i].disk, pieces[i].span, &bufs[i], &from)) {
+        pieces[i].from += from;
+        ++cache_hits;
+      } else {
+        miss.push_back(i);
+      }
+    }
+    cache_misses += miss.size();
+    if (!miss.empty()) {
+      ++active_reads;
+      rt::WaitGroup wg;
+      int err = 0;
+      // O_DIRECT needs aligned buffers.
+      for (size_t i : miss) bufs[i] = ReadBufPool::get(read_bufs, pieces[i].span);
+      auto io = [](Impl* s, char* buf, size_t n, uint64_t at, rt::WaitGroup* g, int* er) -> rt::Task<void> {
+        int rc = co_await s->pread_all(buf, n, at);
+        if (rc < 0) *er = rc;
+        g->done();
+      };
+      wg.add(int(miss.size()));
+      for (size_t i : miss) rt::spawn(io(this, bufs[i].c_str(), pieces[i].span, pieces[i].disk, &wg, &err));
+      co_await wg.wait();
+      // Before release_frees: a block freed meanwhile drops its entry there.
+      if (err == 0 && opts.cache_bytes)
+        for (size_t i : miss)
+          if (!in_log(pieces[i].disk)) cache.put(pieces[i].disk, bufs[i]);
+      --active_reads;
+      release_frees();
+      if (err < 0) co_return err;
+    }
     auto zeros = [out](uint64_t n) {
       if (n == 0) return;
       ceph::bufferptr z = ceph::buffer::create(n);
@@ -1811,6 +1893,7 @@ static rt::Task<int> mkfs_region(int fd, uint64_t base, uint64_t size, StoreOpti
   impl->fd = fd;
   impl->base = base;
   impl->opts = opts;
+  impl->cache.set_limit(opts.cache_bytes);
   auto& sb = impl->sb;
   sb.store_id = std::random_device{}() | uint64_t(std::random_device{}()) << 32;
   sb.dev_size = size;
@@ -1848,6 +1931,7 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
   auto impl = std::make_unique<Impl>();
   impl->path = path;
   impl->opts = opts;
+  impl->cache.set_limit(opts.cache_bytes);
   impl->fd = open_device(path, false);
   if (impl->fd < 0) {
     *err = path + ": " + std::strerror(-impl->fd);
@@ -2013,6 +2097,9 @@ StoreStats Store::stats() const {
   s.alloc_full_scans = m.alloc_full_scans;
   for (auto c : m.chunk_cls) (c == Impl::kSmallChunk ? s.small_chunks : c == Impl::kLargeChunk ? s.large_chunks : s.free_chunks)++;
   s.read_buf_allocs = m.read_bufs->allocs();
+  s.cache_hits = m.cache_hits;
+  s.cache_misses = m.cache_misses;
+  s.cache_bytes = m.cache.bytes();
   s.log_used = m.head_v - m.tail_v;
   s.log_size = m.sb.log_size;
   s.next_lsn = m.next_lsn;

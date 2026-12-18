@@ -46,6 +46,7 @@ int main(int argc, const char** argv) {
   unsigned poll_idle_us = 0;
   std::string durability = "lab", cpus_arg;
   uint64_t size_gib = 4;
+  long cache_mb = -1;  // per store (OSD core); -1: the store's default
   unsigned mkfs_cores = 1;
   for (auto i = args.begin(); i != args.end();) {
     std::string val;
@@ -62,6 +63,7 @@ int main(int argc, const char** argv) {
     else if (ceph_argparse_witharg(args, i, &val, "--durability", (char*)nullptr)) durability = val;
     else if (ceph_argparse_witharg(args, i, &val, "--cores", (char*)nullptr)) mkfs_cores = std::stoul(val);
     else if (ceph_argparse_witharg(args, i, &val, "--cpus", (char*)nullptr)) cpus_arg = val;
+    else if (ceph_argparse_witharg(args, i, &val, "--cache-mb", (char*)nullptr)) cache_mb = std::stol(val);
     else ++i;  // ceph options, handled by global_init
   }
   if (data.empty()) {
@@ -84,6 +86,7 @@ int main(int argc, const char** argv) {
     return 2;
   }
   cfg.store_path = (fs::path(data) / "block").string();
+  if (cache_mb >= 0) cfg.store_opts.cache_bytes = uint64_t(cache_mb) << 20;
   if (durability == "lab") cfg.store_opts.durability = nvosd::store::Durability::kLab;
   else if (durability == "plp") cfg.store_opts.durability = nvosd::store::Durability::kPlp;
   else if (durability == "flush") cfg.store_opts.durability = nvosd::store::Durability::kFlush;

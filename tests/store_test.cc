@@ -474,11 +474,70 @@ TEST_F(StoreTest, ReadsReturnTheIoBuffers) {
   });
 }
 
+// Repeat reads come from the data cache, without I/O; data written over,
+// or written to blocks that were freed and used again, is never served
+// stale.
+TEST_F(StoreTest, DataCacheServesRepeatReadsAndNeverStaleData) {
+  opts.cache_bytes = 8 << 20;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    auto fill = [](char c, size_t n) {
+      std::string d(n, '\0');
+      for (size_t i = 0; i < n; ++i) d[i] = char(c + i % 13);
+      return d;
+    };
+    auto a = obj("a");
+    std::string d1 = fill('a', 64 << 10);
+    Txn t;
+    t.write(a, 0, bl(d1));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+
+    EXPECT_EQ(co_await read_all(*s, a), d1);
+    auto st = s->stats();
+    EXPECT_EQ(st.cache_misses, 1u);
+    EXPECT_EQ(st.cache_hits, 0u);
+    EXPECT_EQ(st.cache_bytes, 64u << 10);
+    ceph::bufferlist part;  // inside the cached range
+    EXPECT_EQ(co_await s->read(a, 5000, 9000, &part), 0);
+    EXPECT_EQ(str(part), d1.substr(5000, 9000));
+    EXPECT_EQ(s->stats().cache_hits, 1u);
+    EXPECT_EQ(s->stats().cache_misses, 1u);
+
+    // Overwrite: new blocks, so a miss, and the new data.
+    std::string d2 = fill('A', 8 << 10);
+    Txn t2;
+    t2.write(a, 4096, bl(d2));
+    EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+    std::string want = d1;
+    want.replace(4096, d2.size(), d2);
+    EXPECT_EQ(co_await read_all(*s, a), want);
+
+    // Freed blocks used again: delete everything, checkpoint (frees go
+    // back to the allocator), write other data, which may land on the same
+    // blocks, and read it.
+    for (int round = 0; round < 3; ++round) {
+      Txn d;
+      d.remove(a);
+      EXPECT_EQ(co_await s->commit(std::move(d)), 0);
+      co_await s->checkpoint();
+      std::string d3 = fill(char('k' + round), 64 << 10);
+      Txn w;
+      w.write(a, 0, bl(d3));
+      EXPECT_EQ(co_await s->commit(std::move(w)), 0);
+      EXPECT_EQ(co_await read_all(*s, a), d3);
+      EXPECT_EQ(co_await read_all(*s, a), d3);
+    }
+    co_await s->close();
+  });
+}
+
 // Large read buffers go back to the store when the last reference drops and
 // are used again: a new one costs the kernel page faults and zeroing (most
 // of io_submit's time for a 2 MiB read when the allocator has returned the
 // memory to the system).
 TEST_F(StoreTest, LargeReadBuffersAreReused) {
+  opts.cache_bytes = 0;  // the cache would keep them
   run([&]() -> rt::Task<void> {
     EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
     auto s = co_await open();
