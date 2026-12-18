@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# Tests for nvosd-deploy.sh with stand-ins for ceph and podman: what it
+# asks of the cluster, what it refuses, and that a failed add leaves
+# nothing behind. No cluster, container or root needed.
+#
+#   deploy/test-deploy.sh
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+fails=0
+
+mkdir -p "$T/bin"
+# ceph: logs each call; answers what the script reads.
+cat >"$T/bin/ceph" <<'EOF'
+#!/bin/bash
+echo "ceph $*" >>"$T/calls"
+case "$*" in
+  "osd new "*) echo 42 ;;
+  "osd crush rule ls") echo replicated_rule; [[ -f $T/rule ]] && echo nvosd ;;
+  "osd crush rule create-replicated nvosd"*) touch "$T/rule" ;;
+  "osd crush ls nvosd") [[ -f $T/root ]] || exit 2 ;;
+  "osd crush add-bucket nvosd root") touch "$T/root" ;;
+  "auth get-or-create osd.42"*) printf '[osd.42]\n\tkey = x\n' ;;
+  "config generate-minimal-conf") printf '[global]\n\tfsid = f\n\tmon_host = v2:127.0.0.1:3300\n' ;;
+  "osd safe-to-destroy"*) exit 0 ;;
+esac
+exit 0
+EOF
+# podman: logs each call; the OSD comes up unless $T/down exists.
+cat >"$T/bin/podman" <<'EOF'
+#!/bin/bash
+echo "podman $*" >>"$T/calls"
+case "$1 $2" in
+  "image exists") exit 0 ;;
+  "logs "*) [[ -f $T/down ]] || echo "osd.42 is up in epoch 7" ;;
+  "container inspect") [[ -f $T/down ]] && echo false || echo true ;;
+esac
+exit 0
+EOF
+chmod +x "$T/bin/ceph" "$T/bin/podman"
+export PATH="$T/bin:$PATH" T DATA_ROOT=$T/data IMAGE=img
+
+run() { "$here/nvosd-deploy.sh" "$@" >"$T/out" 2>"$T/err"; }
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1"; sed 's/^/     /' "$T/err" | tail -5; fails=$((fails + 1)); }
+called() { grep -qsF -- "$1" "$T/calls"; }
+reset() { rm -f "$T/calls" "$T/down"; rm -rf "$T/data" "$T/img"; }
+
+# add before setup: refused, nothing created
+reset
+if ! run add --file "$T/img/b" --size 2 --addr 127.0.0.1 && ! called "osd new"; then
+  ok "add before setup is refused"; else bad "add before setup is refused"; fi
+
+# setup: its own root, and a rule on that root and the nvosd class
+reset
+run setup
+if called "osd crush add-bucket nvosd root" && called "osd crush rule create-replicated nvosd nvosd host nvosd"; then
+  ok "setup makes root nvosd and rule nvosd"; else bad "setup makes root nvosd and rule nvosd"; fi
+
+# add on an image file
+reset
+if run add --file "$T/img/b" --size 2 --addr 127.0.0.1 --host h1 --cpus 2-3 && [[ $(cat "$T/out") == 42 ]]; then
+  ok "add prints the new id"; else bad "add prints the new id"; fi
+called "osd crush add osd.42 0.002 root=nvosd host=h1-nvosd" && ok "OSD goes under root nvosd, host h1-nvosd" ||
+  bad "OSD goes under root nvosd, host h1-nvosd"
+called "osd crush set-device-class nvosd 42" && ok "device class nvosd" || bad "device class nvosd"
+called "--mkfs --size 2 --cores 2" && ok "formats with 2 cores" || bad "formats with 2 cores"
+grep "run -d" "$T/calls" | grep -qF -- "--durability flush" && ok "flush mode by default" || bad "flush mode by default"
+grep "run -d" "$T/calls" | grep -qF -- "--cpuset-cpus 2-3" && grep "run -d" "$T/calls" | grep -qF -- "--cpus 2-3" &&
+  ok "pinned to the CPUs given" || bad "pinned to the CPUs given"
+[[ $(readlink "$T/data/42/block") == "$T/img/b" && $(stat -c %a "$T/data/42/keyring") == 600 ]] &&
+  ok "block link and private keyring" || bad "block link and private keyring"
+
+# --lab, and bad modes
+reset
+run add --file "$T/img/b" --size 2 --addr 127.0.0.1 --lab
+grep "run -d" "$T/calls" | grep -qF -- "--durability lab" && ok "--lab runs without flushes" || bad "--lab runs without flushes"
+reset
+if ! run add --file "$T/img/b" --size 2 --addr 127.0.0.1 --durability lab && ! called "osd new"; then
+  ok "lab mode needs --lab"; else bad "lab mode needs --lab"; fi
+
+# a device needs --yes-destroy-data, before anything is created
+reset
+if ! run add --device /dev/null --addr 127.0.0.1 && grep -q "yes-destroy-data" "$T/err" && ! called "osd new"; then
+  ok "a device needs --yes-destroy-data"; else bad "a device needs --yes-destroy-data"; fi
+reset
+if ! run add --device /dev/null --yes-destroy-data --addr 127.0.0.1 && ! called "osd new"; then
+  ok "a non-block device is refused"; else bad "a non-block device is refused"; fi
+
+# an OSD that does not come up is removed again
+reset
+touch "$T/down"
+if ! run add --file "$T/img/b" --size 2 --addr 127.0.0.1 && called "osd purge 42" && [[ ! -e $T/data/42 ]]; then
+  ok "a failed add purges the OSD and its directory"; else bad "a failed add purges the OSD and its directory"; fi
+
+# remove needs --yes; with it, drains then purges
+reset
+if ! run remove 42 && ! called "osd out"; then ok "remove needs --yes"; else bad "remove needs --yes"; fi
+reset
+mkdir -p "$T/data/42"
+run remove 42 --yes
+if called "osd out 42" && called "osd purge 42" && [[ ! -e $T/data/42 ]]; then
+  ok "remove drains and purges"; else bad "remove drains and purges"; fi
+
+echo "$fails failed"
+exit $((fails > 0))
