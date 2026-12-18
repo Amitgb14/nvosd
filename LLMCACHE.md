@@ -396,6 +396,35 @@ stays used until a commit starts a checkpoint or the OSD restarts (75% after
 deleting the pool, 33% after a restart); and `ceph osd df` lags by seconds,
 so a client-side fill guard needs margin.
 
+### Single copy against MinIO, on the current build
+
+MinIO keeps one copy, so its fair match is a size-1 pool. Rerun on
+2026-12-18 on nvosd main 3e17a10 (allocator, read path, buffer pool, stored
+crc, data cache and free-extent trees), same driver, 4 rounds of nvosd-1,
+bluestore-1 and minio-1 (flushes removed). No OSD restarted. Raw data in
+`bench/kvcache/results/storage-single-3e17a10.jsonl.xz`.
+
+| Chunk | Backend | put, 1 client | put, 8 | first get, 1 | first get, 8 | repeat get, 8 | repeat get, 16 |
+|---|---|---|---|---|---|---|---|
+| 256 KiB | nvosd-1 | 1.12 (0.64-1.15), 4276 | 5.19 (4.28-5.39), 19809 | 0.99 (0.63-1.00), 3763 | 4.85 (3.99-5.28), 18495 | 10.97 (10.34-11.73), 41830 | 11.39 (10.67-11.61), 43431 |
+| 256 KiB | bluestore-1 | 0.73 (0.59-0.74), 2767 | 3.94 (3.50-4.02), 15030 | 0.71 (0.64-0.73), 2724 | 3.52 (3.34-3.54), 13428 | 9.24 (9.16-9.69), 35240 | 10.97 (10.57-11.30), 41831 |
+| 256 KiB | minio-1 | 0.31 (0.30-0.31), 1175 | 1.97 (1.90-2.01), 7526 | 0.47 (0.42-0.50), 1809 | 3.17 (3.08-3.20), 12087 | 4.46 (4.40-4.48), 17010 | 5.10 (5.03-5.14), 19447 |
+| 1 MiB | nvosd-1 | 1.65 (1.48-1.90), 1573 | 4.55 (4.42-4.63), 4344 | 1.59 (1.26-1.82), 1515 | 5.84 (4.70-6.03), 5568 | 10.52 (10.14-10.98), 10032 | 8.95 (8.71-9.24), 8532 |
+| 1 MiB | bluestore-1 | 1.27 (1.16-1.36), 1215 | 3.58 (3.24-3.95), 3418 | 1.12 (1.00-1.21), 1069 | 4.46 (4.39-4.49), 4253 | 11.00 (10.82-11.28), 10489 | 8.05 (7.94-8.09), 7677 |
+| 1 MiB | minio-1 | 0.56 (0.56-0.57), 535 | 3.04 (3.02-3.06), 2897 | 1.08 (1.01-1.14), 1033 | 4.65 (1.55-4.80), 4439 | 7.35 (7.30-7.37), 7008 | 7.04 (7.00-7.09), 6712 |
+| 2 MiB | nvosd-1 | 2.06 (1.99-2.11), 981 | 3.52 (3.35-3.61), 1680 | 2.06 (1.47-2.19), 982 | 5.41 (5.12-5.96), 2581 | 8.28 (7.89-8.46), 3949 | 7.96 (7.81-8.08), 3795 |
+| 2 MiB | bluestore-1 | 1.40 (1.35-1.44), 668 | 3.20 (3.12-3.40), 1527 | 1.20 (1.09-1.25), 571 | 4.20 (3.94-4.34), 2001 | 7.76 (7.59-7.91), 3699 | 5.99 (5.90-6.04), 2856 |
+| 2 MiB | minio-1 | 0.68 (0.68-0.69), 326 | 3.05 (3.01-3.09), 1452 | 1.42 (1.34-1.42), 676 | 6.06 (4.98-6.16), 2890 | 9.73 (9.66-9.89), 4640 | 8.90 (8.82-8.98), 4242 |
+
+nvosd-1 is now ahead of minio-1 on every put and every single-client read,
+and on 256 KiB and 1 MiB at 8 and 16 clients; minio-1 keeps first reads at
+2 MiB with 8 clients (6.06 vs 5.41 GB/s), and its repeat reads at 2 MiB
+(9.73 vs 8.28 GB/s, 8.90 vs 7.96 at 16). Repeat reads now come from
+memory on both (0 bytes from disk); BlueStore still reads 15-21% of them
+from disk. Against its own run on 27030b6, nvosd-1's repeat reads doubled
+to tripled (4.97/5.57/3.78 -> 10.97/10.52/8.28 GB/s at 8 clients) and first
+reads with 8 clients rose 14-49%.
+
 So the put and large-read results below are for an aged, fragmented nvosd. A
 store that only ever held large chunks should fragment far less and do better,
 but that was not measured on a cluster. BlueStore's disk writes were small too
