@@ -231,6 +231,7 @@ class Osd {
   rt::Task<void> beacon_loop();
   rt::Task<void> pg_summary_loop();
   rt::Task<void> stats_loop();      // core 0: the OSD's
+  void send_full_state(double used, unsigned* sent, rt::Clock::time_point* at);
   rt::Task<void> report_loop();     // every core: its CoreReport
   rt::Task<void> purge_pool(int64_t pool);
 

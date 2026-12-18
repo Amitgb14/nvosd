@@ -10,6 +10,7 @@
 #include "include/rados/rados_types.h"
 #include "include/stringify.h"
 #include "messages/MOSDAlive.h"
+#include "messages/MOSDFull.h"
 #include "messages/MOSDBeacon.h"
 #include "messages/MOSDBoot.h"
 #include "messages/MOSDScrub2.h"
@@ -26,6 +27,7 @@
 #include "messages/MWatchNotify.h"
 #include "osd/cls_lock.h"
 #include "osd/crush_update.h"
+#include "osd/full_state.h"
 #include "osd/objclass.h"
 #include "osd/op_ctx.h"
 #include "osd/watch.h"
@@ -676,6 +678,9 @@ rt::Task<void> Osd::report_loop() {
 // Core 0, every second: the OSD's PG and OSD stats, for the mgr.
 rt::Task<void> Osd::stats_loop() {
   uint64_t seq = 0;
+  double used = 0;
+  unsigned full_sent = 0;  // the state last sent, and when
+  rt::Clock::time_point full_sent_at{};
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(1));
     if (!up_ || stopping_) continue;
@@ -701,12 +706,43 @@ rt::Task<void> Osd::stats_loop() {
       }
       os.statfs.available = uint64_t(free_frac * os.statfs.total);
       os.statfs.allocated = os.statfs.total - os.statfs.available;
+      used = 1 - free_frac;
     }
+    send_full_state(used, &full_sent, &full_sent_at);
     os.up_from = up_epoch_;
     os.seq = (uint64_t(up_epoch_) << 32) | seq;
     os.num_osds = 1;
     mon_->set_stats(std::move(m));
   }
+}
+
+// As ceph-osd: tell the monitors when the OSD (its fullest core) passes the
+// map's nearfull / backfillfull / full ratios, or drops back below them. The
+// map then carries it: health warnings, and the pools' full flags that stop
+// clients' writes with an answer (without them, writes past the failsafe
+// ratio are dropped and the clients only wait). Sent while the map still
+// differs, at most every 2 s, in case a message is lost.
+void Osd::send_full_state(double used, unsigned* sent, rt::Clock::time_point* at) {
+  if (!map_ || !map_->exists(cfg_.whoami)) return;
+  unsigned want = nvosd::full_state(used, map_->get_nearfull_ratio(), map_->get_backfillfull_ratio(),
+                                    map_->get_full_ratio(),
+                                    cct_->_conf->osd_failsafe_full_ratio);
+  unsigned have = nvosd::full_bits(map_->get_state(cfg_.whoami));
+  auto now = rt::Clock::now();
+  if (want != *sent) {
+    std::set<std::string> ss;
+    OSDMap::calc_state_set(want, ss);
+    ldout(cct_, 0) << "full state " << (ss.empty() ? std::string("none") : *ss.begin()) << ", "
+            << int(used * 100 + 0.5) << "% used" << dendl;
+  }
+  if (want == have) {
+    *sent = want;
+    return;
+  }
+  if (want == *sent && now - *at < std::chrono::seconds(2)) return;
+  mon_->send(new MOSDFull(map_->get_epoch(), want));
+  *sent = want;
+  *at = now;
 }
 
 // Every few seconds, when it changed: how many of our primary PGs are in
