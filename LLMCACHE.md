@@ -235,6 +235,16 @@ run's one-PG pool landed in fragmented space (53 KiB per disk read, 3.0 GB/s
 at 2 MiB) where the last one was contiguous (1 MiB, 5.2 GB/s), which shows
 that layout, not buffers, now sets the single-shard limit.
 
+**Crc from the store** (67ad541). The frame's crc32c of a reply's data was a
+second pass over every byte. Each extent already stores crc32c(-1) of its
+allocation as written, so a read piece that is a whole allocation (a
+multiple of 4 KiB, read entirely) now hands it to the messenger through the
+buffer's crc cache. Offline serve benchmark: 0.25 to 0.22 ms of thread CPU
+per 2 MiB read, 6.0 to 6.6 GB/s; sendmsg costs a little more (0.175 to
+0.195 ms), as the data is no longer in the CPU cache from the crc pass. Not
+yet measured on the cluster. If the disk returns other data than was
+written, the client's frame check now fails instead of passing it on.
+
 ### Small random reads (4 KiB)
 
 Not a KV-cache workload, but where an OSD built like nvosd (one thread per
@@ -263,6 +273,23 @@ clients the Python client (on the same 16 CPUs) is close to its limit, so the
 ceiling of either store is not measured. Writing and deleting small objects
 also grew BlueStore's RocksDB by several hundred MiB per OSD until a manual
 compaction.
+
+**Writing and deleting many small objects in nvosd.** nvosd has no LSM tree:
+the index is in memory, and its metadata lives in space reserved at mkfs
+(a 1 GiB log, reused in a circle, and checkpoint slots of 256 MiB), so it
+cannot grow into the data area as BlueStore's RocksDB did. Each write and
+each delete is one log record of 4 KiB. A deleted object's blocks are
+reusable after the next checkpoint, which starts when the log is half full
+or when freed space waiting for one reaches 1/8 of the data area (or all of
+the free space). Offline, main's store (e484287, default options, a 4 GiB
+store with 2.5 GiB of data area) through 12 rounds of writing 16,384 4 KiB
+objects with a 250-byte xattr and deleting them all: space in use rose by
+64 MiB a round, to 256 MiB, and fell back to the live 64 MiB at every
+fourth round, when the log reached 512 MiB and a checkpoint ran. After
+reopening the store held nothing and replayed nothing. No manual step was
+needed. The costs: a 4 KiB write takes 4 KiB of log as well as its data,
+a delete 4 KiB of log, and up to 256 MiB here (at most 1/8 of the data
+area) is held by deleted objects until the next checkpoint.
 
 So the put and large-read results below are for an aged, fragmented nvosd. A
 store that only ever held large chunks should fragment far less and do better,
