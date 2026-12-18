@@ -16,18 +16,19 @@ and in `bench/results/`.
 | Disk I/O | io_uring with NVMe passthrough, polling | libaio with O_DIRECT, completions on an eventfd, one `io_submit` per reactor pass. io_uring is off on the development host (`kernel.io_uring_disabled = 2`). |
 | Threads | One thread per core, PGs hashed to cores | As designed: one reactor thread per core (`--cores`, `--cpus` to pin), PGs hashed to cores, messages passed between cores. Epoll or busy-poll, with adaptive polling. |
 | Store | Copy-on-write extents, redo log and a B-tree per core; small writes inline in the log | Copy-on-write data, one region of the device per core. One metadata-only log record per transaction, written in parallel with its data. The index is in memory, saved by background checkpoints written in small slices, and rebuilt from checkpoint plus log at mount. No B-tree yet. Inline small writes exist but are off: under load they cost about 10%. |
-| Allocation | Not specified | A bitmap in 4 MiB chunks, each free, small or large: writes of 64 KiB or less go to small chunks, larger ones outside them, so small overwrites do not fragment the space large objects need. Per-chunk summaries of free runs make searches skip full chunks. A write no single free run fits is split over several. Freed blocks are reused after the next checkpoint. |
+| Allocation | Not specified | A bitmap in 4 MiB chunks, each free, small or large: writes of 64 KiB or less go to small chunks, larger ones outside them, so small overwrites do not fragment the space large objects need. Large writes take the smallest free extent that holds them (best fit, from trees of free extents kept in step with the bitmap, which stays the truth), outside small chunks first; a write no single extent fits is split over the longest. Freed blocks are reused after the next checkpoint, and an idle store checkpoints within a second (`idle_ckpt_ms`) so freed space shows up in `ceph df` without new writes. |
 | Reads | Not specified | A data cache per core (512 MiB by default, `--cache-mb`), keyed by disk offset and dropped when blocks are freed: repeat reads need no I/O. Reads return the buffers the disk read into (no copy), from a pool of reused large buffers. |
 | Checksums | crc32c per 4K block, checked on every read | crc32c per data extent in the log record, checked at replay, and handed to the messenger with whole-extent reads so frames need no second pass. Not checked on reads yet; deep scrub compares replicas. |
 | Durability | PLP NVMe only, no flush | Three modes: PLP and lab (no flushes), flush (group `fdatasync`). |
-| Full device | Reserves for peering and deletes | The OSD reports its fullest core's region to the cluster, and drops client writes (not deletes) past `osd_failsafe_full_ratio`, as classic OSDs do. No reserve inside the store yet. |
+| Full device | Reserves for peering and deletes | The OSD reports its fullest core's region to the cluster, and drops client writes (not deletes) past `osd_failsafe_full_ratio`, as classic OSDs do. It reports nearfull, backfillfull and full to the monitors (`MOSDFull`), so `ceph health` shows OSD_NEARFULL/OSD_FULL and pools are flagged full as with classic OSDs. No reserve inside the store yet. |
 | Network | msgr2 on io_uring sockets | Own msgr2 server on the reactor using Ceph's frame code; monitor traffic on Ceph's `MonClient` and `AsyncMessenger`. |
-| Replication | Primary-copy, replicas sent first | As designed: one `MOSDRepOp`, built once, sent to both replicas before the local commit; ack after all copies are durable. Up to 4 writes to one object commit at once (pipelined); readers and other ops wait for them. |
+| Replication | Primary-copy, replicas sent first | As designed: one `MOSDRepOp`, built once, sent to both replicas before the local commit; ack after all copies are durable. Up to 4 plain writes to one object commit at once (pipelined); readers, class calls and other ops wait for them. (Class calls were pipelined until 7ea4cc1, which left rbd object maps invalid under load.) |
 | Client fan-out (M5) | Replicas ack the client | Done: with our client, each replica acks the client directly, one network hop less per write. |
 | RDMA (M5) | Replica traffic over RDMA | Not started. |
 | Peering, recovery | Ceph's `PeeringState` unchanged | As designed: peering, recovery, backfill, scrub and repair (M4), snapshots and snap trim. |
 | Object classes | Stock `libcls_rbd` and `libcls_lock` | As designed (M3): the object-class host loads the stock libraries; omap, xattrs and watch/notify work, so librbd runs on nvosd. |
-| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (9) and store (24: crash and replay, torn writes, model checks across reopens, checkpoints under load, allocation, data cache). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash). Simulation, sanitizers and fuzzing not started. |
+| Placement | CRUSH as classic OSDs | `crush_location` and `osd_crush_update_on_start` honoured at start, so a restarted OSD stays where it was put. |
+| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (9), OSD placement and full state (8) and store (26: crash and replay, torn writes, model checks across reopens, checkpoints under load, allocation, data cache). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). Simulation, sanitizers and fuzzing not started. |
 | Memory allocator | Not specified | tcmalloc, as `ceph-osd` uses. |
 
 | Milestone | State |
@@ -48,8 +49,43 @@ second on about half the CPU per operation. Reads of 256 KiB to 2 MiB are
 BlueStore since the data cache (before it, BlueStore was about twice as
 fast).
 
-Next: a free-extent tree allocator (best fit; under test), background
-defragmentation, checksums checked on reads, a B-tree in place of the
+### Results of 2026-12-18 (main at 42940e4)
+
+Same host and drive; nvosd OSDs pinned to 2 cores each; rbd images, 4K
+random. Latency is one request at a time; load is 4 clients with 32 in
+flight each.
+
+| 4K latency, p50 / p99 µs | nvosd 3 copies | BlueStore 3 copies | nvosd 1 copy | BlueStore 1 copy |
+| --- | --- | --- | --- | --- |
+| Write | 169 / 254 | 288 / 2305 | 102 / 144 | 183 / 1564 |
+| Read | 45 / 120 | 108 / 151 | 44 / 120 | 112 / 155 |
+
+| 4K under load | Write IOPS | CPU µs/write | Read IOPS | CPU µs/read |
+| --- | --- | --- | --- | --- |
+| nvosd, 3 copies | 33.3k | 134 | 166k | 17 |
+| BlueStore, 3 copies | 33.1k | 278 | 122k | 49 |
+| nvosd, 1 copy | 83.3k | 46 | 159k | 17 |
+| BlueStore, 1 copy | 94.6k | 78 | 123k | 47 |
+
+- nvosd writes take 40-45% less time at the median and 9-11 times less at
+  p99; reads take less than half the time.
+- Under load nvosd matches BlueStore's write IOPS with three copies (on
+  half the CPU) and reads 30-36% more; with one copy BlueStore writes
+  about 14% more, on 1.7 times the CPU per write.
+- End to end, vLLM time to first token with the KV cache on each store,
+  three copies (16k-token prompt): nvosd 177 ms, BlueStore 208 ms, MinIO 205 ms; with
+  4 x 4k prompts at once 148 / 176 / 219 ms, and 8 x 2k 156 / 203 /
+  223 ms. With the cache split into 1 MiB objects nvosd takes 138 ms
+  (92 ms on a repeat hit), BlueStore 147 ms.
+- Fixed today: rbd object maps went invalid under load (class calls were
+  pipelined with writes, 7ea4cc1); freed space was not returned on an
+  idle store (ced53de); a restart moved OSDs in CRUSH (c0e5801); full
+  states were not reported to the monitors (42940e4).
+- Checks: unit tests pass; `scripts/m4-check.sh` passes in full (recovery,
+  backfill, kill -9, scrub and repair, 12 thrash rounds); `ceph health`
+  shows nearfull and full on nvosd OSDs and clears when space returns.
+
+Next: background defragmentation, checksums checked on reads, a B-tree in place of the
 in-memory index, RDMA.
 
 ## Delivering it and testing it with others
@@ -138,8 +174,8 @@ per-stage latency every few seconds.
 
 ### Before wider testing
 
-1. A script that sets up the test cluster from scratch (the steps above),
-   run on a second machine.
+1. `scripts/quickstart.sh` sets up the test cluster from scratch (the
+   steps above); it still needs a run on a second machine.
 2. A container image or packages, so testers need not build Ceph.
 3. CI: build, unit tests and the M3/M4 checks on every commit, with
    sanitizer builds.
