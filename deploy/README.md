@@ -26,7 +26,12 @@ pools: rbd, cephfs_data, ...              pools: kvcache, fast-rbd, ...
 
 nvosd OSDs go under a CRUSH root of their own, so rules that take the
 `default` root (every rule a cluster has before this) never place data on
-them, and only pools with the `nvosd` rule use them. A pool cannot move
+them, and only pools with the `nvosd` rule use them. Each OSD's `ceph.conf`
+sets `crush_location = root=nvosd host=HOST-nvosd`, because an OSD moves
+itself to its `crush_location` on every start (as `ceph-osd` does with
+`osd_crush_update_on_start`). This needs an nvosd build that honours
+`crush_location`; earlier builds always moved to `root=default`, where
+other pools' rules would place data on them. A pool cannot move
 between the two kinds by changing its rule: backfill would mix them in
 its PGs. Copy the data instead: `rbd migration`, `rbd export | rbd import`,
 or, for a cache such as an LLM KV cache, a new pool that fills again.

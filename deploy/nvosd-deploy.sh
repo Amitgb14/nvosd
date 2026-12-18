@@ -150,6 +150,9 @@ add() {
   chmod 600 "$dir/keyring"
   echo "$uuid" >"$dir/fsid"
   ceph_ config generate-minimal-conf >"$dir/ceph.conf"
+  # On every start an OSD moves itself to its crush_location (by default
+  # host=<this host> root=default, where other pools' rules would find it).
+  printf '[osd]\n\tcrush_location = root=%s host=%s\n' "$ROOT_BUCKET" "$host-nvosd" >>"$dir/ceph.conf"
   local weight
   if [[ -n $dev ]]; then
     weight=$(python3 -c "print(round($(blockdev --getsize64 "$(readlink -f "$dev")") / 2**40, 4))")

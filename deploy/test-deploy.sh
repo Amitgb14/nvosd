@@ -69,6 +69,8 @@ called "--mkfs --size 2 --cores 2" && ok "formats with 2 cores" || bad "formats 
 grep "run -d" "$T/calls" | grep -qF -- "--durability flush" && ok "flush mode by default" || bad "flush mode by default"
 grep "run -d" "$T/calls" | grep -qF -- "--cpuset-cpus 2-3" && grep "run -d" "$T/calls" | grep -qF -- "--cpus 2-3" &&
   ok "pinned to the CPUs given" || bad "pinned to the CPUs given"
+grep -qF "crush_location = root=nvosd host=h1-nvosd" "$T/data/42/ceph.conf" &&
+  ok "its ceph.conf keeps it in root nvosd across restarts" || bad "its ceph.conf keeps it in root nvosd across restarts"
 [[ $(readlink "$T/data/42/block") == "$T/img/b" && $(stat -c %a "$T/data/42/keyring") == 600 ]] &&
   ok "block link and private keyring" || bad "block link and private keyring"
 
