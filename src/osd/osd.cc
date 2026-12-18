@@ -1460,8 +1460,13 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
 
   const bool is_write = op->get_flags() & CEPH_OSD_FLAG_WRITE;
   // A pure write pipelines behind the writes still committing on the
-  // object; anything that reads its data waits for them (see ObjLock).
-  const bool pipelined = is_write && snap == CEPH_NOSNAP &&
+  // object; anything that reads its data waits for them (see ObjLock), as
+  // their data may not be on disk yet. Judged by the ops, not the message's
+  // flags: librbd's object map updates (class calls that read, then write)
+  // come with neither READ nor EXEC set, and read blocks still being written.
+  const bool reads = std::any_of(op->ops.begin(), op->ops.end(),
+                                 [](const OSDOp& o) { return o.op.op & CEPH_OSD_OP_MODE_RD; });
+  const bool pipelined = is_write && snap == CEPH_NOSNAP && !reads &&
                          !(op->get_flags() & (CEPH_OSD_FLAG_READ | CEPH_OSD_FLAG_EXEC));
   if (pipelined) ++stats_.pipelined;
   else if (is_write) { ++stats_.unpipelined_writes; stats_.last_unpipelined_flags = op->get_flags(); }
