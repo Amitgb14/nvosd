@@ -235,6 +235,35 @@ run's one-PG pool landed in fragmented space (53 KiB per disk read, 3.0 GB/s
 at 2 MiB) where the last one was contiguous (1 MiB, 5.2 GB/s), which shows
 that layout, not buffers, now sets the single-shard limit.
 
+### Small random reads (4 KiB)
+
+Not a KV-cache workload, but where an OSD built like nvosd (one thread per
+core, its own metadata store, no RocksDB) is expected to gain most: croit's
+FlashStore, of the same design, doubled BlueStore's 4 KiB random-read IOPS in
+a large cluster ([Ceph blog](https://ceph.io/en/news/blog/2026/flashstore-see-you-space-cowboy/)),
+while large reads were slightly slower, as here.
+
+Size-3 pools of 16,384 4 KiB objects; each pass reads every object once in a
+random order (`get`), from disk on both: BlueStore's caches were dropped
+before every pass (`ceph tell osd.N cache drop`) and each read cost exactly
+one disk read on both. Build 88164a6 + 51da06d + 1862e76. Medians of 3 passes
+(1 client) or 12 (others), 3 rounds; OSD CPU is all threads of all three
+OSDs per read; raw data in `bench/kvcache/results/randread-4k.jsonl.xz`.
+
+| Clients | nvosd IOPS | p50 / p99 ms | OSD CPU per read | BlueStore IOPS | p50 / p99 ms | OSD CPU per read |
+|---|---|---|---|---|---|---|
+| 1 | 9,659 | 0.097 / 0.130 | 28.5 µs | 7,082 | 0.133 / 0.179 | 86.4 µs |
+| 4 | 36,584 | 0.103 / 0.139 | 25.5 µs | 25,212 | 0.150 / 0.237 | 90.7 µs |
+| 16 | 97,918 | 0.140 / 0.494 | 25.0 µs | 67,654 | 0.206 / 0.485 | 90.2 µs |
+| 32 | 118,066 | 0.213 / 0.869 | 24.4 µs | 75,890 | 0.357 / 1.070 | 84.4 µs |
+
+nvosd does 1.4-1.6 times BlueStore's IOPS at about a third of its CPU per
+read (3.5 times the reads per CPU second), with lower latency. Above 16
+clients the Python client (on the same 16 CPUs) is close to its limit, so the
+ceiling of either store is not measured. Writing and deleting small objects
+also grew BlueStore's RocksDB by several hundred MiB per OSD until a manual
+compaction.
+
 So the put and large-read results below are for an aged, fragmented nvosd. A
 store that only ever held large chunks should fragment far less and do better,
 but that was not measured on a cluster. BlueStore's disk writes were small too
