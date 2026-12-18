@@ -61,6 +61,11 @@ struct StoreOptions {
   // Data cache: recently read data, by where it is on the disk, so repeat
   // reads skip the disk (0: off). Per store, so per OSD core.
   uint64_t cache_bytes = 512ull << 20;
+  // Space freed by deletes and overwrites returns at the next checkpoint,
+  // and only commits start checkpoints: an idle store would hold it until
+  // it is written to again or restarted. After this long without a commit,
+  // a store with such space waiting checkpoints to return it (0: never).
+  uint32_t idle_ckpt_ms = 1000;
 };
 
 // A piece of an object's data: len bytes at byte skip of an allocation

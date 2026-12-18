@@ -578,6 +578,64 @@ TEST_F(StoreTest, LargeReadBuffersAreReused) {
   });
 }
 
+// Space freed by deletes comes back once the store has been idle a while,
+// without another commit to start a checkpoint (a deleted pool's space
+// stayed used on an idle OSD until it restarted). Only after a quiet
+// spell: commits that keep coming do not start extra checkpoints.
+TEST_F(StoreTest, FreedSpaceReturnsOnAnIdleStore) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    auto& r = rt::Reactor::current();
+    uint64_t empty = s->stats().data_bytes_used;
+    std::string d(1 << 20, 'x');
+    Txn t;
+    for (int i = 0; i < 4; ++i) t.write(obj("o" + std::to_string(i)), 0, bl(d));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    EXPECT_EQ(s->stats().data_bytes_used, empty + (4u << 20));
+    co_await s->checkpoint();
+    uint64_t ckpts = s->stats().checkpoints;
+
+    Txn rm;
+    for (int i = 0; i < 4; ++i) rm.remove(obj("o" + std::to_string(i)));
+    EXPECT_EQ(co_await s->commit(std::move(rm)), 0);
+    EXPECT_EQ(s->stats().data_bytes_used, empty + (4u << 20));  // held until a checkpoint
+
+    // Busy: a small write every 200 ms for 1.4 s; no checkpoint yet.
+    for (int i = 0; i < 7; ++i) {
+      co_await r.sleep_for(std::chrono::milliseconds(200));
+      Txn w;
+      w.write(obj("busy"), 0, bl("b"));
+      EXPECT_EQ(co_await s->commit(std::move(w)), 0);
+    }
+    EXPECT_EQ(s->stats().checkpoints, ckpts);
+    EXPECT_GE(s->stats().data_bytes_used, empty + (4u << 20));
+
+    // Idle: the space returns.
+    co_await r.sleep_for(std::chrono::milliseconds(1500));
+    EXPECT_EQ(s->stats().checkpoints, ckpts + 1);
+    EXPECT_EQ(s->stats().data_bytes_used, empty + 4096);  // "busy" is left
+    co_await s->close();
+  });
+}
+
+// A store dropped without close() while freed space waits for an idle
+// checkpoint: the waiting task must not touch it afterwards.
+TEST_F(StoreTest, IdleCheckpointWaitOutlivesTheStore) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    Txn t;
+    t.write(obj("a"), 0, bl(std::string(1 << 20, 'a')));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    Txn rm;
+    rm.remove(obj("a"));
+    EXPECT_EQ(co_await s->commit(std::move(rm)), 0);
+    s.reset();
+    co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1500));
+  });
+}
+
 // A read that returns whole extents carries their stored crc32c in the
 // buffers' crc cache, so the messenger's frame crc needs no pass over the
 // data. Partial extents and lengths that are not whole blocks (the stored

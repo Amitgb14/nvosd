@@ -408,6 +408,10 @@ struct Store::Impl {
   rt::Mutex ckpt_lock;
   rt::Mutex space_lock;  // commits waiting for log space, in order
   bool ckpt_wanted = false;
+  // Idle checkpoints (opts.idle_ckpt_ms): one waiting task at most; it
+  // holds `alive`, which the store clears when it closes or goes away.
+  bool idle_waiting = false;
+  std::shared_ptr<bool> alive = std::make_shared<bool>(true);
   uint64_t checkpoints = 0, replayed = 0;
   uint64_t log_waits = 0, log_wait_us = 0;  // commits that waited for log space
 
@@ -1397,9 +1401,54 @@ struct Store::Impl {
     bool log_full = double(head_v - tail_v) >= opts.ckpt_at * double(sb.log_size);
     bool frees = pending_free_blocks >= nblocks / 8 ||
                  (pending_free_blocks > 0 && pending_free_blocks >= nblocks - used_blocks);
-    if (!log_full && !frees) return;
+    if (!log_full && !frees) {
+      if (opts.idle_ckpt_ms && !idle_waiting && frees_await_checkpoint()) {
+        idle_waiting = true;
+        rt::spawn(idle_checkpoint(this, alive));
+      }
+      return;
+    }
     ckpt_wanted = true;
     rt::spawn(checkpoint());
+  }
+
+  // Freed space that only a checkpoint can release (not just a running read).
+  bool frees_await_checkpoint() const {
+    return !pending_free.empty() && std::prev(pending_free.end())->first >= released_upto;
+  }
+
+  // Waits for a spell of opts.idle_ckpt_ms with no commit, then checkpoints
+  // if freed space still waits for one. Wakes in short steps, so a store
+  // closed or dropped meanwhile is noticed (through `alive`, as the Impl
+  // may be gone) without holding up its close.
+  static rt::Task<void> idle_checkpoint(Impl* s, std::shared_ptr<bool> alive) {
+    using namespace std::chrono;
+    auto& r = rt::Reactor::current();
+    auto quiet = milliseconds(s->opts.idle_ckpt_ms);
+    auto step = std::min<rt::Clock::duration>(quiet, milliseconds(20));
+    uint64_t lsn = s->next_lsn;
+    auto since = rt::Clock::now();
+    for (;;) {
+      co_await r.sleep_for(step);
+      if (!*alive) co_return;
+      if (s->failed || !s->frees_await_checkpoint()) break;
+      if (s->next_lsn != lsn) {  // a commit: start the quiet spell again
+        lsn = s->next_lsn;
+        since = rt::Clock::now();
+        continue;
+      }
+      if (rt::Clock::now() - since < quiet) continue;
+      if (s->ckpt_wanted || s->ckpt_lock.locked()) {  // one is on its way
+        since = rt::Clock::now();
+        continue;
+      }
+      s->ckpt_wanted = true;
+      co_await s->checkpoint();
+      if (!*alive) co_return;
+      lsn = s->next_lsn;
+      since = rt::Clock::now();
+    }
+    s->idle_waiting = false;
   }
 
   // -------------------------------------------------------------- replay
@@ -1906,6 +1955,7 @@ struct Store::Impl {
 Store::Store(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 Store::~Store() {
+  if (impl_) *impl_->alive = false;
   if (impl_ && impl_->fd >= 0) ::close(impl_->fd);
 }
 
@@ -2225,6 +2275,7 @@ rt::Task<void> Store::checkpoint() { co_await impl_->checkpoint(); }
 
 rt::Task<void> Store::close() {
   co_await impl_->checkpoint();
+  *impl_->alive = false;
   ::close(impl_->fd);
   impl_->fd = -1;
 }
