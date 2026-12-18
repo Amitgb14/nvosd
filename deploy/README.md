@@ -92,9 +92,10 @@ Choices for `add`:
 - `--file PATH --size GiB` stores the OSD in an image file, for tests.
   Each store keeps about 1.5 GiB for its log and checkpoints (per OSD
   core), so a 4 GiB file holds about 2.5 GiB of data.
-- Full OSDs: nvosd drops writes past `osd_failsafe_full_ratio` (97%) but
-  does not yet report nearfull or full to the monitors, so the cluster
-  shows no warning and clients wait. Watch `ceph osd df`.
+- Full OSDs: nvosd reports nearfull, backfillfull and full to the monitors
+  as ceph-osd does (since 42940e4), so OSD_NEARFULL and OSD_FULL appear and
+  full pools are flagged. Older builds don't, and their clients hang when an
+  OSD fills: watch `ceph osd df` with them.
 - The device must be a whole, unused NVMe namespace: the script refuses
   partitions, mounted devices, LVM or other holders, and devices with a
   filesystem or other signature.
