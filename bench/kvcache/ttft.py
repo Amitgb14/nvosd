@@ -11,6 +11,8 @@ bypassed (skip_l1 policies), vLLM's prefix cache is off, so every hit loads
 its whole prefix from the backend:
   miss    first time a prompt is seen: full prefill (and the KV is stored)
   hit     the same prompt again, once it is stored; --repeat times
+With --conc N, N different prompts of --tokens each go out at once, as N
+misses and then N hits at a time (each request timed on its own).
 `ram` keeps the KV in LMCache's RAM instead (the best a backend could do);
 `none` is vLLM alone. NAME+split (RADOS only) stores LMCache's chunks (9 MiB
 for this model) as 1 MiB objects instead of one object each.
@@ -25,6 +27,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import threading
 import time
 
 import run  # the storage benchmark's driver: backends, pools, MinIO
@@ -111,6 +114,27 @@ def ask(tokens):
     return first, cached, text
 
 
+def ask_all(prompts, ask=ask):
+    """ask() for every prompt at once, on its own thread; results in order."""
+    res = [None] * len(prompts)
+
+    def one(i):
+        try:
+            res[i] = ask(prompts[i])
+        except BaseException as e:  # SystemExit too: report it in the caller
+            res[i] = e
+
+    ts = [threading.Thread(target=one, args=(i,)) for i in range(len(prompts))]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    for r in res:
+        if isinstance(r, BaseException):
+            raise r
+    return res
+
+
 def make_room(name):
     """Empties the kv pools (RADOS: space is tight) before a prompt."""
     spec, kind = run.BACKENDS.get(name.removesuffix("+split"), ("", ""))
@@ -155,6 +179,9 @@ def measure(name, a, out):
         rng = random.Random(a.seed)
         for n in (512, 512, 2048):  # warm up, not counted
             ask([rng.randrange(1000, 100000) for _ in range(n)])
+        if a.conc:
+            ask_all([[rng.randrange(1000, 100000) for _ in range(2048)] for _ in range(a.conc)])
+            return at_once(name, a, rng, minio, out)
         for n in LENGTHS:
             for p in range(a.prompts if n == LENGTHS[0] else max(1, a.prompts - 1)):
                 tokens = [rng.randrange(1000, 100000) for _ in range(n)]
@@ -183,26 +210,66 @@ def measure(name, a, out):
             run.sh(f"{HERE}/minio.sh", "stop")
 
 
+def at_once(name, a, rng, minio, out):
+    """--conc prompts of --tokens at a time: misses together, then hits together."""
+    n = a.tokens
+    for p in range(a.prompts):
+        prompts = [[rng.randrange(1000, 100000) for _ in range(n)] for _ in range(a.conc)]
+        make_room(name)
+        t0 = time.perf_counter()
+        miss = ask_all(prompts)
+        miss_wall = time.perf_counter() - t0
+        hits, walls = [], []
+        for _ in range(5 if name != "none" else 0):
+            time.sleep(3)  # the KV is stored after the answers
+            if minio:
+                run.drop_page_cache()
+            t0 = time.perf_counter()
+            h = ask_all(prompts)
+            if all(x[1] >= n - 512 for x in h):
+                hits, walls = [h], [time.perf_counter() - t0]
+                for _ in range(a.repeat - 1):
+                    t0 = time.perf_counter()
+                    hits.append(ask_all(prompts))
+                    walls.append(time.perf_counter() - t0)
+                break
+        flat = [x for b in hits for x in b]
+        r = dict(name=name, tokens=n, conc=a.conc, prompt=p, seed=a.seed,
+                 miss_ms=[round(x[0] * 1e3, 1) for x in miss], miss_cached=[x[1] for x in miss],
+                 miss_wall_ms=round(miss_wall * 1e3, 1),
+                 hit_ms=[round(x[0] * 1e3, 1) for x in flat], hit_cached=[x[1] for x in flat],
+                 hit_wall_ms=[round(w * 1e3, 1) for w in walls],
+                 same_token=all(b[i][2] == miss[i][2] for b in hits for i in range(a.conc)))
+        print(json.dumps(r), flush=True)
+        if out:
+            out.write(json.dumps(r) + "\n")
+            out.flush()
+
+
 def report(path):
     rows = collections.defaultdict(lambda: ([], [], []))
     for line in open(path):
         r = json.loads(line)
-        miss, first, rest = rows[r["tokens"], r["name"]]
-        miss.append(r["miss_ms"])
-        first += r["hit_ms"][:1]
-        rest += r["hit_ms"][1:]
-    print("| Prompt | Backend | Miss (prefill) | First hit | Repeat hits | Samples |\n|---|---|---|---|---|---|")
-    for (n, name), v in sorted(rows.items(), key=lambda x: x[0][0]):
+        c = r.get("conc", 1)  # rows from before --conc are one at a time
+        miss, first, rest = rows[r["tokens"], c, r["name"]]
+        miss += r["miss_ms"] if isinstance(r["miss_ms"], list) else [r["miss_ms"]]
+        first += r["hit_ms"][:c]
+        rest += r["hit_ms"][c:]
+    print("| Prompt | At once | Backend | Miss (prefill) | First hit | Repeat hits | Samples |\n"
+          "|---|---|---|---|---|---|---|")
+    for (n, c, name), v in sorted(rows.items(), key=lambda x: x[0][:2]):
         med = [f"{statistics.median(x):.0f}" if x else "" for x in v]
-        print(f"| {n} | {name} | {' | '.join(med)} | {' / '.join(str(len(x)) for x in v)} |")
+        print(f"| {n} | {c} | {name} | {' | '.join(med)} | {' / '.join(str(len(x)) for x in v)} |")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("names", nargs="+")
-    ap.add_argument("--prompts", type=int, default=3, help="4k prompts; one fewer 16k ones")
+    ap.add_argument("--prompts", type=int, default=3, help="4k prompts; one fewer 16k ones (with --conc: rounds)")
     ap.add_argument("--repeat", type=int, default=5)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--conc", type=int, default=0, help="prompts sent at once (0: the one-at-a-time run)")
+    ap.add_argument("--tokens", type=int, default=4096, help="prompt length with --conc")
     ap.add_argument("--out")
     a = ap.parse_args()
     if a.names == ["report"]:
