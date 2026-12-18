@@ -312,6 +312,38 @@ needed. The costs: a 4 KiB write takes 4 KiB of log as well as its data,
 a delete 4 KiB of log, and up to 256 MiB here (at most 1/8 of the data
 area) is held by deleted objects until the next checkpoint.
 
+**A free-extent tree allocator, offline prototype.** nvosd finds free space
+with a bitmap (one bit per 4 KiB block) and a next-fit scan; store-frag adds
+separate areas for small and large writes and per-chunk summaries. The
+prototype (on main e484287) keeps the bitmap and adds two trees of free
+extents, by offset (to merge neighbours) and by (length, offset): a write
+takes the smallest extent that fits (best fit); when none fits, the largest
+one, for the fewest pieces. Main's 18 store tests pass on it. Compared
+offline on the same operation sequences:
+
+| Test | main (bitmap, next fit) | store-frag 88164a6 | free-extent tree |
+|---|---|---|---|
+| Aging at 80% full, disk reads per new large object, quarters 1-4 | 1.0, 3.0, 2.6, 3.1 | 1.0 throughout | 1.0 throughout |
+| Aging at 95% full, same | 1.0, 5.0, 5.3, 6.0 | 1.0, 1.0, 1.2, 1.2 | 1.0 throughout |
+| Aging at 95% full, CPU per write or delete, quarters 2-4 | 30-36 µs | 27-28 µs | 26-27 µs |
+| Pre-fragmented: 1 MiB writes, pieces each, GB/s | 117, 1.02 | 116, 1.49 | 60, 1.83 |
+| Pre-fragmented: 2 MiB writes, pieces each, GB/s | 233, 1.20 | 233, 1.51 | 119, 2.05 |
+| Pre-fragmented: reading them, 1 MiB / 2 MiB, GB/s | 1.83 / 1.71 | 1.87 / 1.78 | 2.62 / 2.50 |
+
+Aging: 1 GiB stores kept 80% or 95% full by random eviction while writing 4
+times the data area, objects of 4 KiB (50% of them), 64 KiB (20%), 1 MiB
+(20%) and 2 MiB (10%); after each quarter a checkpoint, then 64 recent large
+objects read one at a time. Pre-fragmented: a store filled to 95% with 4 KiB
+objects, 38% of them deleted at random, then 256 MiB of large writes at QD4.
+Where free space is only small holes, taking the largest first halves the
+pieces. Costs of the tree: two tree nodes per free extent (when free space is
+in single blocks, about 100 bytes per free 4 KiB block, where the bitmap
+takes a bit), and writes no longer move round the device as next fit does.
+Final read throughput of the aged stores (3.8-5.3 GB/s at QD4) did not
+follow the piece counts: a few pieces of hundreds of KiB cost the disk
+little, but each costs the shard's thread an I/O. The prototype is a patch,
+not committed.
+
 So the put and large-read results below are for an aged, fragmented nvosd. A
 store that only ever held large chunks should fragment far less and do better,
 but that was not measured on a cluster. BlueStore's disk writes were small too
