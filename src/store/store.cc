@@ -20,6 +20,7 @@
 #include <utility>
 
 #include "common/deleter.h"
+#include "include/buffer_raw.h"
 #include "include/crc32c.h"
 #include "include/encoding.h"
 #include "rt/aligned.h"
@@ -155,7 +156,8 @@ class ReadBufPool {
   }
 
   // An uninitialised buffer of n bytes (a multiple of kBlock), kBlock-aligned.
-  static ceph::bufferptr get(const std::shared_ptr<ReadBufPool>& self, uint64_t n) {
+  static ceph::unique_leakable_ptr<ceph::buffer::raw> get(const std::shared_ptr<ReadBufPool>& self,
+                                                          uint64_t n) {
     if (n < kMin || n > kMin << (kClasses - 1)) return ceph::buffer::create_aligned(n, kBlock);
     unsigned c = 0;
     while (kMin << c < n) ++c;
@@ -1693,6 +1695,8 @@ struct Store::Impl {
       uint64_t from;  // offset into the aligned buffer
       uint64_t to;    // offset into the result
       uint64_t n;
+      bool whole;     // all of an extent's allocation: crc is its stored crc32c
+      uint32_t crc;
     };
     std::vector<Piece> pieces;
     auto e = on.extents.lower_bound(off);
@@ -1706,7 +1710,10 @@ struct Store::Impl {
       uint64_t disk = e->second.alloc + e->second.skip + (lo - e->first);
       uint64_t a = disk / kBlock * kBlock;
       uint64_t b = rt::align_up(disk + (hi - lo));
-      pieces.push_back({a, b - a, disk - a, lo - off, hi - lo});
+      const Extent& x = e->second;
+      bool whole = x.skip == 0 && x.len == uint64_t(x.alloc_blocks) * kBlock && lo == e->first &&
+                   hi == e->first + x.len;
+      pieces.push_back({a, b - a, disk - a, lo - off, hi - lo, whole, x.crc});
     }
     // Pieces in the cache need no I/O (inline data in the log is not
     // cached: log space is reused without going through the allocator).
@@ -1727,7 +1734,17 @@ struct Store::Impl {
       rt::WaitGroup wg;
       int err = 0;
       // O_DIRECT needs aligned buffers.
-      for (size_t i : miss) bufs[i] = ReadBufPool::get(read_bufs, pieces[i].span);
+      for (size_t i : miss) {
+        auto raw = ReadBufPool::get(read_bufs, pieces[i].span);
+        // The crc32c(-1) written with the extent, in the buffer's crc cache
+        // (kept while the buffer is in the data cache: data is never
+        // overwritten in place): the messenger's frame crc uses it and
+        // skips a pass over the data. Should the disk return other data,
+        // the client's frame check fails where an unchecked read would
+        // have passed it on.
+        if (pieces[i].whole) raw->set_crc({0, pieces[i].n}, {uint32_t(-1), pieces[i].crc});
+        bufs[i] = ceph::bufferptr(std::move(raw));
+      }
       auto io = [](Impl* s, char* buf, size_t n, uint64_t at, rt::WaitGroup* g, int* er) -> rt::Task<void> {
         int rc = co_await s->pread_all(buf, n, at);
         if (rc < 0) *er = rc;

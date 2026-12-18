@@ -578,6 +578,55 @@ TEST_F(StoreTest, LargeReadBuffersAreReused) {
   });
 }
 
+// A read that returns whole extents carries their stored crc32c in the
+// buffers' crc cache, so the messenger's frame crc needs no pass over the
+// data. Partial extents and lengths that are not whole blocks (the stored
+// crc covers the zero padding) are computed as before.
+TEST_F(StoreTest, WholeExtentReadsCarryTheirCrc) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    auto fill = [](size_t n, char base) {
+      std::string d(n, '\0');
+      for (size_t i = 0; i < n; ++i) d[i] = char(base + i % 29);
+      return d;
+    };
+    std::string one = fill(64 << 10, 'a');          // one extent
+    std::string two = fill(48 << 10, 'b') + fill(16 << 10, 'c');  // two extents
+    std::string odd = fill((8 << 10) + 100, 'd');   // not whole blocks
+    std::string over = fill(64 << 10, 'e');         // overwritten in the middle
+    Txn t;
+    t.write(obj("one"), 0, bl(one));
+    t.write(obj("two"), 0, bl(two.substr(0, 48 << 10)));
+    t.write(obj("odd"), 0, bl(odd));
+    t.write(obj("over"), 0, bl(over));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    Txn t2;
+    t2.write(obj("two"), 48 << 10, bl(two.substr(48 << 10)));
+    over.replace(4096, 10, "0123456789");
+    t2.write(obj("over"), 4096, bl("0123456789"));
+    EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+
+    ceph::buffer::track_cached_crc(true);
+    auto check = [&](const char* name, const std::string& want, int cached) -> rt::Task<void> {
+      ceph::bufferlist r;
+      EXPECT_EQ(co_await s->read(obj(name), 0, want.size(), &r), 0);
+      EXPECT_EQ(str(r), want) << name;
+      int h0 = ceph::buffer::get_cached_crc() + ceph::buffer::get_cached_crc_adjusted();
+      uint32_t direct = ceph_crc32c(-1, reinterpret_cast<const unsigned char*>(want.data()), want.size());
+      EXPECT_EQ(r.crc32c(-1), direct) << name;
+      EXPECT_EQ(ceph::buffer::get_cached_crc() + ceph::buffer::get_cached_crc_adjusted() - h0, cached)
+          << name;
+    };
+    co_await check("one", one, 1);
+    co_await check("two", two, 2);
+    co_await check("odd", odd, 0);
+    co_await check("over", over, 0);
+    ceph::buffer::track_cached_crc(false);
+    co_await s->close();
+  });
+}
+
 TEST_F(StoreTest, SecondOpenIsRefused) {
   run([&]() -> rt::Task<void> {
     EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
