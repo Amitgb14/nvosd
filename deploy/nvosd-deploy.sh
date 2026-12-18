@@ -54,7 +54,9 @@ setup() {
   done
   ceph_ osd crush ls "$ROOT_BUCKET" >/dev/null 2>&1 || ceph_ osd crush add-bucket "$ROOT_BUCKET" root >/dev/null
   if ! ceph_ osd crush rule ls | grep -qx "$RULE"; then
-    ceph_ osd crush rule create-replicated "$RULE" "$ROOT_BUCKET" "$fd" "$CLASS"
+    # No device class: the root holds only nvosd OSDs, and Ceph refuses a
+    # class rule on a root with no device of that class yet.
+    ceph_ osd crush rule create-replicated "$RULE" "$ROOT_BUCKET" "$fd"
   fi
   echo "root $ROOT_BUCKET and rule $RULE ready (failure domain $fd)."
   echo "Pools on nvosd: ceph osd pool create NAME PGS PGS replicated $RULE"

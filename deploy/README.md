@@ -20,7 +20,7 @@ root default   (unchanged)          root nvosd   (added by the script)
   host b: osd.2 osd.3 (ceph-osd)       host b-nvosd: osd.8 osd.9
   host c: osd.4 osd.5 (ceph-osd)       host c-nvosd: osd.10 osd.11
 
-rule replicated_rule -> root default      rule nvosd -> root nvosd, class nvosd
+rule replicated_rule -> root default      rule nvosd -> root nvosd
 pools: rbd, cephfs_data, ...              pools: kvcache, fast-rbd, ...
 ```
 
@@ -89,6 +89,12 @@ Choices for `add`:
 - `--addr IP`: the address it serves on (default: this host's address in
   the cluster's `public_network`). nvosd uses one address for clients and
   for other OSDs.
+- `--file PATH --size GiB` stores the OSD in an image file, for tests.
+  Each store keeps about 1.5 GiB for its log and checkpoints (per OSD
+  core), so a 4 GiB file holds about 2.5 GiB of data.
+- Full OSDs: nvosd drops writes past `osd_failsafe_full_ratio` (97%) but
+  does not yet report nearfull or full to the monitors, so the cluster
+  shows no warning and clients wait. Watch `ceph osd df`.
 - The device must be a whole, unused NVMe namespace: the script refuses
   partitions, mounted devices, LVM or other holders, and devices with a
   filesystem or other signature.

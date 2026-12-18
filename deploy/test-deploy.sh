@@ -55,7 +55,7 @@ if ! run add --file "$T/img/b" --size 2 --addr 127.0.0.1 && ! called "osd new"; 
 # setup: its own root, and a rule on that root and the nvosd class
 reset
 run setup
-if called "osd crush add-bucket nvosd root" && called "osd crush rule create-replicated nvosd nvosd host nvosd"; then
+if called "osd crush add-bucket nvosd root" && called "osd crush rule create-replicated nvosd nvosd host" && ! called "create-replicated nvosd nvosd host nvosd"; then
   ok "setup makes root nvosd and rule nvosd"; else bad "setup makes root nvosd and rule nvosd"; fi
 
 # add on an image file
