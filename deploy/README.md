@@ -7,6 +7,24 @@ example half and half. nvosd is lab software (see `docs/DESIGN.md`,
 "Delivering it and testing it with others"): do not keep data on it that
 you cannot lose.
 
+## What nvosd supports
+
+| Works on nvosd | Not supported (use ceph-osd pools) |
+|---|---|
+| Replicated RADOS pools (librados) | Erasure-coded pools |
+| RBD, with snapshots (stock `cls_rbd`, `cls_lock`) | CephFS pools |
+| omap, xattrs, watch/notify | RGW pools |
+| Peering, recovery, backfill, scrub and repair | Compression, cache tiering |
+| Pool snapshots and snap trim | HDDs (NVMe only) |
+| Nearfull/full reporting (since 42940e4) | msgr v1 (msgr2 only) |
+| | PGs shared with ceph-osd OSDs |
+
+Checked by the repository's cluster scripts: `scripts/m3-check.sh` (RBD)
+and `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash); see
+`docs/DESIGN.md` for the status of each part. fio on RBD and a VM booting
+from it have not been run. Deterministic simulation, sanitizers and fuzzing
+have not started.
+
 ## How the two kinds share a cluster
 
 nvosd is a whole OSD (its own daemon, `nvosd-osd`), not a BlueStore-like
@@ -89,6 +107,24 @@ Choices for `add`:
 - `--addr IP`: the address it serves on (default: this host's address in
   the cluster's `public_network`). nvosd uses one address for clients and
   for other OSDs.
+- `--cache-mb N`: memory for each store's data cache (one store per core;
+  default 512 MiB each, so 1 GiB for 2 cores). Repeated reads are served
+  from it; `0` turns it off.
+- `--poll`: each core busy-polls the drive and the network instead of
+  waiting for events. Lower latency for single requests, but each core
+  keeps a CPU at 100%, so pin them with `--cpus`, to physical cores (not
+  two hyperthreads of one core: they slow each other by about 30%). The
+  script warns when `--cpus` is missing. Default: event mode. The
+  benchmarks in `LLMCACHE.md` were all in event mode.
+- `--poll-idle-us N`: poll, but sleep after N microseconds without work: a
+  middle ground for OSDs that are often idle.
+- `--port N`: the OSD's port (default: any free one, as `ceph-osd` picks
+  from its range). A firewall that opens only fixed ports needs it; give
+  each OSD on a host its own port.
+- `--poll`, `--poll-idle-us`, `--port`, `--cpus` and `--cache-mb` are kept
+  in the OSD's `run.env` and used on every start. To change them, edit
+  `/var/lib/nvosd/ID/run.env` (`POLL=on` or microseconds, `PORT`, `CPUS`,
+  `CACHE`) and restart the OSD.
 - `--file PATH --size GiB` stores the OSD in an image file, for tests.
   Each store keeps about 1.5 GiB for its log and checkpoints (per OSD
   core), so a 4 GiB file holds about 2.5 GiB of data.
