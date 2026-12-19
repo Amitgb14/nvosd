@@ -74,6 +74,39 @@ grep -qF "crush_location = root=nvosd host=h1-nvosd" "$T/data/42/ceph.conf" &&
 [[ $(readlink "$T/data/42/block") == "$T/img/b" && $(stat -c %a "$T/data/42/keyring") == 600 ]] &&
   ok "block link and private keyring" || bad "block link and private keyring"
 
+grep "run -d" "$T/calls" | grep -qE -- "--poll|--port" && bad "event mode and a free port by default" ||
+  ok "event mode and a free port by default"
+
+# polling and a fixed port, kept for later starts
+reset
+if run add --file "$T/img/b" --size 2 --addr 127.0.0.1 --cpus 2,3 --poll --port 6900 &&
+  grep "run -d" "$T/calls" | grep -qE -- "--poll( |$)" && grep "run -d" "$T/calls" | grep -qF -- "--port 6900"; then
+  ok "--poll and --port reach the OSD"; else bad "--poll and --port reach the OSD"; fi
+rm -f "$T/calls"
+run start 42
+grep "run -d" "$T/calls" | grep -qF -- "--port 6900" && grep "run -d" "$T/calls" | grep -qE -- "--poll( |$)" &&
+  ok "a restart keeps --poll and --port" || bad "a restart keeps --poll and --port"
+reset
+run add --file "$T/img/b" --size 2 --addr 127.0.0.1 --cpus 2,3 --poll-idle-us 50
+grep "run -d" "$T/calls" | grep -qF -- "--poll-idle-us 50" && ok "--poll-idle-us reaches the OSD" ||
+  bad "--poll-idle-us reaches the OSD"
+reset
+if run add --file "$T/img/b" --size 2 --addr 127.0.0.1 --poll && grep -q "warning: --poll without --cpus" "$T/err"; then
+  ok "polling without pinned CPUs warns"; else bad "polling without pinned CPUs warns"; fi
+for o in "--port 70000" "--port x" "--poll-idle-us -1"; do
+  reset
+  # shellcheck disable=SC2086
+  if ! run add --file "$T/img/b" --size 2 --addr 127.0.0.1 $o && ! called "osd new"; then
+    ok "add refuses $o"; else bad "add refuses $o"; fi
+done
+
+# an OSD added before these options still starts
+reset
+mkdir -p "$T/data/42"
+printf 'DEV=\nFILE=%s\nCORES=2\nCPUS=\nDUR=flush\nADDR=127.0.0.1\nCACHE=\n' "$T/img/b" >"$T/data/42/run.env"
+if run start 42 && ! grep "run -d" "$T/calls" | grep -qE -- "--poll|--port"; then
+  ok "an older OSD directory still starts"; else bad "an older OSD directory still starts"; fi
+
 # --lab, and bad modes
 reset
 run add --file "$T/img/b" --size 2 --addr 127.0.0.1 --lab

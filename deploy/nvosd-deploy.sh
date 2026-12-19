@@ -7,8 +7,12 @@
 #   nvosd-deploy.sh add (--device DEV --yes-destroy-data | --file PATH --size GiB)
 #                       [--cores N] [--cpus LIST] [--durability flush|plp]
 #                       [--lab] [--addr IP] [--host NAME] [--cache-mb N]
+#                       [--poll | --poll-idle-us N] [--port N]
 #       Create an OSD, format DEV (or an image file, for tests), put it in
-#       the nvosd root and start it. Prints its id.
+#       the nvosd root and start it. Prints its id. --poll busy-polls (lower
+#       latency, one CPU busy per core: pin with --cpus); --poll-idle-us N
+#       polls but sleeps after N us idle; --port fixes its port (default:
+#       any free one). Later starts keep these choices.
 #   nvosd-deploy.sh start ID | stop ID | status
 #   nvosd-deploy.sh unit ID          print a systemd unit that runs it
 #   nvosd-deploy.sh remove ID --yes  drain it, stop it, purge it
@@ -98,7 +102,7 @@ PY
 }
 
 add() {
-  local dev="" file="" size="" cores=2 cpus="" dur=flush lab=0 addr="" host="" cache="" yes=0
+  local dev="" file="" size="" cores=2 cpus="" dur=flush lab=0 addr="" host="" cache="" yes=0 poll="" port=""
   while [[ $# -gt 0 ]]; do
     case $1 in
       --device) dev=$2; shift 2 ;;
@@ -111,11 +115,18 @@ add() {
       --addr) addr=$2; shift 2 ;;
       --host) host=$2; shift 2 ;;
       --cache-mb) cache=$2; shift 2 ;;
+      --poll) poll=${poll:-on}; shift ;;
+      --poll-idle-us) poll=$2; shift 2 ;;
+      --port) port=$2; shift 2 ;;
       --yes-destroy-data) yes=1; shift ;;
       *) die "add: unknown option $1" ;;
     esac
   done
   [[ -n $dev || -n $file ]] || die "add: give --device DEV or --file PATH --size GiB"
+  [[ -z $poll || $poll == on || $poll =~ ^[0-9]+$ ]] || die "add: --poll-idle-us takes microseconds"
+  [[ -z $port || ($port =~ ^[0-9]+$ && $port -ge 1 && $port -le 65535) ]] || die "add: --port takes 1-65535"
+  [[ -n $poll && -z $cpus ]] &&
+    echo "warning: --poll without --cpus: each core busy-polls an unpinned CPU; pin them to physical cores" >&2
   [[ -n $dev && -n $file ]] && die "add: --device or --file, not both"
   if [[ $lab == 1 ]]; then
     dur=lab
@@ -170,6 +181,8 @@ add() {
     echo "DUR=$dur"
     echo "ADDR=$addr"
     echo "CACHE=$cache"
+    echo "POLL=$poll"
+    echo "PORT=$port"
   } >"$dir/run.env"
   # Format: the store is DIR/block, a link to the device or the file.
   if [[ -n $dev ]]; then
@@ -192,7 +205,7 @@ add() {
 start() {
   local id=$1 dir=$DATA_ROOT/$1 args=() opts=()
   [[ -f $dir/run.env ]] || die "no OSD $id under $DATA_ROOT"
-  local DEV FILE CORES CPUS DUR ADDR CACHE
+  local DEV FILE CORES CPUS DUR ADDR CACHE POLL="" PORT=""  # older run.env files lack the last two
   # shellcheck disable=SC1091
   . "$dir/run.env"
   if [[ -n $DEV ]]; then  # device names can change across reboots
@@ -203,6 +216,9 @@ start() {
   fi
   [[ -n $CPUS ]] && { opts+=(--cpuset-cpus "$CPUS"); args+=(--cpus "$CPUS"); }
   [[ -n $CACHE ]] && args+=(--cache-mb "$CACHE")
+  [[ $POLL == on ]] && args+=(--poll)
+  [[ $POLL =~ ^[0-9]+$ ]] && args+=(--poll-idle-us "$POLL")
+  [[ -n $PORT ]] && args+=(--port "$PORT")
   "$RT" rm -f "$(name "$id")" >/dev/null 2>&1 || true
   "$RT" run -d --name "$(name "$id")" --label nvosd-osd="$id" --net=host \
     --stop-timeout 60 "${opts[@]}" -v "$dir:$dir:z" "$IMAGE" \
