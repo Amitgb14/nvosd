@@ -1,5 +1,13 @@
 cmake_minimum_required(VERSION 3.25)
-project(nvosd VERSION 0.1.0 LANGUAGES CXX C)  # the release; see CHANGELOG.md
+project(nvosd VERSION 0.0.1 LANGUAGES CXX C)  # the release; see CHANGELOG.md
+# Pre-release label, shown after the number ("0.0.1-beta"); empty for a
+# final release.
+set(NVOSD_PRERELEASE beta)
+if(NVOSD_PRERELEASE)
+  set(NVOSD_VERSION_STRING ${PROJECT_VERSION}-${NVOSD_PRERELEASE})
+else()
+  set(NVOSD_VERSION_STRING ${PROJECT_VERSION})
+endif()
 
 # Ceph is built separately with its own CMake (scripts/build-ceph.sh) into
 # CEPH_BUILD; we compile against its headers and link its libraries.
@@ -54,7 +62,7 @@ add_custom_target(nvosd_git_commit
   BYPRODUCTS ${CMAKE_BINARY_DIR}/gen/nvosd_git.h)
 add_library(nvosd_version STATIC src/version.cc)
 target_include_directories(nvosd_version PUBLIC ${CMAKE_SOURCE_DIR}/src PRIVATE ${CMAKE_BINARY_DIR}/gen)
-target_compile_definitions(nvosd_version PRIVATE NVOSD_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(nvosd_version PRIVATE NVOSD_VERSION="${NVOSD_VERSION_STRING}")
 add_dependencies(nvosd_version nvosd_git_commit)
 
 add_library(nvosd_rt STATIC src/rt/reactor.cc)
@@ -240,7 +248,8 @@ target_link_libraries(client_test PRIVATE nvosd_client GTest::gtest)
 add_test(NAME client_test COMMAND client_test)
 add_executable(version_test tests/version_test.cc)
 target_link_libraries(version_test PRIVATE nvosd_version GTest::gtest_main)
-target_compile_definitions(version_test PRIVATE NVOSD_TEST_PROJECT_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(version_test PRIVATE NVOSD_TEST_PROJECT_VERSION="${PROJECT_VERSION}"
+                                                   NVOSD_TEST_PRERELEASE="${NVOSD_PRERELEASE}")
 add_test(NAME version_test COMMAND version_test)
 add_test(NAME osd_version COMMAND nvosd-osd --version)
-set_tests_properties(osd_version PROPERTIES PASS_REGULAR_EXPRESSION "^nvosd-osd ${PROJECT_VERSION} \\(")
+set_tests_properties(osd_version PROPERTIES PASS_REGULAR_EXPRESSION "^nvosd-osd ${NVOSD_VERSION_STRING} \\(")

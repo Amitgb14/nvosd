@@ -93,8 +93,8 @@ Tags are `VERSION-COMMIT`; `CHANGELOG.md` lists what each version has.
 10 like Ceph's v21.2.0 image:
 
 ```
-deploy/build-image.sh registry.example.com/nvosd:0.1.0   # no tag: localhost/nvosd:<commit>
-podman push registry.example.com/nvosd:0.1.0
+deploy/build-image.sh registry.example.com/nvosd:0.0.1-beta   # no tag: localhost/nvosd:<commit>
+podman push registry.example.com/nvosd:0.0.1-beta
 ```
 
 In what follows, `IMAGE` is the image to run.

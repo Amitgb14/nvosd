@@ -1,14 +1,15 @@
 # Changelog
 
 Each release of nvosd, newest first. The version is `project(VERSION)` in
-`CMakeLists.txt`; `nvosd-osd --version` and `ceph osd metadata` show it with
-the commit built from.
+`CMakeLists.txt`, with the pre-release label `NVOSD_PRERELEASE` ("beta");
+`nvosd-osd --version` and `ceph osd metadata` show it with the commit built
+from, e.g. `0.0.1-beta (b1d6c29692)`.
 
-## 0.1.0: lab preview (unreleased)
+## 0.0.1-beta (unreleased)
 
-The first version given to testers. Lab software: the on-disk format can
-still change between commits, with no upgrade path, so do not keep data on
-it that you cannot lose. Built against Ceph v21.2.0.
+The first version given to testers: a beta. Lab software: the on-disk format
+can still change between commits, with no upgrade path, so do not keep data
+on it that you cannot lose. Built against Ceph v21.2.0.
 
 ### What it is
 
@@ -92,8 +93,9 @@ it that you cannot lose. Built against Ceph v21.2.0.
   pool lives on one kind of OSD.
 - **`pg_num` cannot change**: nvosd does not split or merge PGs. After a
   pool's `pg_num` grows (by hand or by the PG autoscaler), the new PGs stay
-  `unknown` and their objects cannot be read. Create nvosd pools with
-  `--autoscale-mode off`.
+  `unknown` and their objects cannot be read. `nvosd-deploy.sh pool` creates
+  nvosd pools with the autoscaler off, `setup` turns it off on existing
+  ones, and `status` warns about any left on.
 - **Tested on one host** only (one NVMe drive, loopback network), mostly in
   `lab` durability mode.
 - **Checksums**: not checked on reads, only at log replay and by deep scrub.
