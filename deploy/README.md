@@ -54,22 +54,37 @@ between the two kinds by changing its rule: backfill would mix them in
 its PGs. Copy the data instead: `rbd migration`, `rbd export | rbd import`,
 or, for a cache such as an LLM KV cache, a new pool that fills again.
 
-## Build the image
-
-On a machine with an nvosd build (`README.md`: `scripts/build-ceph.sh`,
-then `ninja -C build/nvosd`), running Rocky Linux 10 like Ceph's v21.2.0
-image:
-
-```
-deploy/build-image.sh registry.example.com/nvosd:v0     # or no tag: localhost/nvosd:<commit>
-podman push registry.example.com/nvosd:v0
-```
+## Get the image
 
 The image is `quay.io/ceph/ceph:v21.2.0` plus `nvosd-osd`, the
-`libceph-common` it was built with, and any library the base image lacks.
-The Ceph version must match the one nvosd was built against.
+`libceph-common` it was built with, any library the base image lacks, and
+the licence texts (`/usr/share/licenses/nvosd`). It works only with Ceph
+v21.2.0 clusters, the version nvosd is built against.
 
-## A cluster with half its OSDs on nvosd
+**Prebuilt**, on GitHub's registry. The package is private: ask for
+access, then log in with a GitHub token that has `read:packages`:
+
+```
+podman login ghcr.io                      # user: your GitHub name; password: the token
+podman pull ghcr.io/amitgb14/nvosd:0.1.0-3711d3b4b9
+podman run --rm ghcr.io/amitgb14/nvosd:0.1.0-3711d3b4b9 --version
+#   nvosd-osd 0.1.0 (3711d3b4b9)
+```
+
+Tags are `VERSION-COMMIT`; `CHANGELOG.md` lists what each version has.
+
+**Or build it** on a machine with an nvosd build (`README.md`:
+`scripts/build-ceph.sh`, then `ninja -C build/nvosd`), running Rocky Linux
+10 like Ceph's v21.2.0 image:
+
+```
+deploy/build-image.sh registry.example.com/nvosd:0.1.0   # no tag: localhost/nvosd:<commit>
+podman push registry.example.com/nvosd:0.1.0
+```
+
+In what follows, `IMAGE` is the image to run.
+
+## In a Ceph cluster (cephadm): half the OSDs on nvosd
 
 For a new cluster, deploy it as usual (`cephadm`), with `ceph-osd` OSDs on
 half the NVMe drives and the other half left empty. For an existing
@@ -80,7 +95,7 @@ Then, as root, on each host with drives for nvosd:
 
 ```
 export CEPH="cephadm shell -- ceph"     # or plain "ceph" with an admin keyring
-export IMAGE=registry.example.com/nvosd:v0
+export IMAGE=ghcr.io/amitgb14/nvosd:0.1.0-3711d3b4b9   # after podman login ghcr.io
 deploy/nvosd-deploy.sh setup            # once per cluster: root and rule "nvosd"
 deploy/nvosd-deploy.sh add --device /dev/disk/by-id/nvme-XYZ --yes-destroy-data \
     --cores 2 --cpus 8-9                # prints the new OSD id
@@ -94,6 +109,103 @@ and pools for it:
 ceph osd pool create kvcache 128 128 replicated nvosd
 ceph osd pool application enable kvcache rados
 ```
+
+Check that it works:
+
+```
+ceph osd tree                            # the new OSDs under root nvosd, up
+ceph osd metadata ID | grep nvosd_version
+ceph pg ls-by-pool kvcache | head        # its PGs on nvosd OSDs only, active+clean
+rados -p kvcache bench 10 write --no-cleanup && rados -p kvcache bench 10 seq
+rados -p kvcache cleanup
+```
+
+RBD works too (`rbd pool init` on a pool with the `nvosd` rule). CephFS,
+RGW and erasure-coded pools do not: keep them on `ceph-osd` (see "What
+nvosd supports").
+
+## In localceph
+
+[localceph](https://github.com/Amitgb14/localceph) runs a Ceph v21.2.0
+cluster on one machine, each daemon in a rootless podman container, for
+development and tests. nvosd OSDs join it as more containers, with their
+stores in image files. Everything below runs as your user, no root.
+
+1. Start localceph, and get the image (see "Get the image"):
+
+   ```
+   cd ~/localceph                       # your localceph folder
+   ./localceph.sh up                    # Ceph v21.2.0, the default
+   podman login ghcr.io
+   ```
+
+2. Point the script at localceph and the image:
+
+   ```
+   export CEPH="$PWD/localceph.sh ceph"
+   export IMAGE=ghcr.io/amitgb14/nvosd:0.1.0-3711d3b4b9
+   NV=/path/to/nvosd/deploy             # this folder
+   ```
+
+3. Make the CRUSH root and rule. localceph is one host, so copies go to
+   different OSDs, not hosts:
+
+   ```
+   $NV/nvosd-deploy.sh setup --failure-domain osd
+   ```
+
+4. Add nvosd OSDs on image files. Each core keeps about 1.5 GiB for its
+   log, so an 8 GiB file with one core holds about 6.5 GiB of data. Three
+   OSDs, for 3 copies (one is enough for size 1):
+
+   ```
+   for i in 1 2 3; do
+     $NV/nvosd-deploy.sh add --file ~/.local/share/nvosd-disks/osd$i.img --size 8 --cores 1
+   done
+   ```
+
+   Each prints its OSD id. The address is localceph's (127.0.0.1); the
+   directories go to `~/.local/share/nvosd/ID`. `--cpus 4` pins an OSD's
+   thread to CPU 4; rootless podman cannot pin the container itself, so
+   only nvosd's own pinning applies. Add `--lab` to skip flushes, faster
+   and fine for throwaway tests (data is lost on power failure).
+
+5. A pool on them. localceph's pools default to one copy; set 3 for three
+   OSDs:
+
+   ```
+   ./localceph.sh ceph osd pool create nvtest 32 32 replicated nvosd
+   ./localceph.sh ceph osd pool set nvtest size 3
+   ./localceph.sh ceph osd pool application enable nvtest rados
+   ./localceph.sh ceph osd tree         # root nvosd with the new OSDs, up
+   ./localceph.sh ceph -s               # PGs active+clean
+   ```
+
+6. Use it, from `./localceph.sh shell`:
+
+   ```
+   rados -p nvtest bench 10 write --no-cleanup
+   rados -p nvtest bench 10 seq
+   rados -p nvtest cleanup
+   ```
+
+   For RBD: `rbd pool init nvtest`, then `rbd create nvtest/img --size 1G`.
+   localceph's S3 (RGW) pools stay on its BlueStore OSDs.
+
+Day to day:
+
+- `$NV/nvosd-deploy.sh status` lists them; `podman logs nvosd-osd.ID` is
+  an OSD's log.
+- Before `./localceph.sh down`, stop them (`$NV/nvosd-deploy.sh stop ID`);
+  after `./localceph.sh up`, start them again (`start ID`). localceph does
+  not know about them, and an OSD without monitors only waits.
+- Before `./localceph.sh purge`, stop them and delete their files:
+  `~/.local/share/nvosd` and the image files. The cluster they belong to
+  goes away, so there is nothing to remove from it.
+- Keep localceph at Ceph v21.2.0 (no `upgrade --to` a later release) while
+  it has nvosd OSDs.
+- To take one out of a running localceph: `$NV/nvosd-deploy.sh remove ID
+  --yes`, then delete its image file.
 
 Choices for `add`:
 
@@ -123,7 +235,8 @@ Choices for `add`:
   each OSD on a host its own port.
 - `--poll`, `--poll-idle-us`, `--port`, `--cpus` and `--cache-mb` are kept
   in the OSD's `run.env` and used on every start. To change them, edit
-  `/var/lib/nvosd/ID/run.env` (`POLL=on` or microseconds, `PORT`, `CPUS`,
+  `/var/lib/nvosd/ID/run.env` (`~/.local/share/nvosd/ID` when not root;
+  `POLL=on` or microseconds, `PORT`, `CPUS`,
   `CACHE`) and restart the OSD.
 - `--file PATH --size GiB` stores the OSD in an image file, for tests.
   Each store keeps about 1.5 GiB for its log and checkpoints (per OSD
@@ -142,7 +255,8 @@ than hosts, for clusters with nvosd on fewer hosts than a pool's size.
 ## Running it
 
 - Each OSD runs in a container `nvosd-osd.ID` (host network), with its
-  directory in `/var/lib/nvosd/ID` (keyring, fsid, `ceph.conf`, `block`).
+  directory in `/var/lib/nvosd/ID`, or `~/.local/share/nvosd/ID` when run
+  without root (keyring, fsid, `ceph.conf`, `block`).
   `podman logs nvosd-osd.ID` is its log.
 - `deploy/nvosd-deploy.sh status | start ID | stop ID`.
 - `deploy/nvosd-deploy.sh remove ID --yes` marks it out, waits until its
