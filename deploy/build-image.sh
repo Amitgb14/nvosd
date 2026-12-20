@@ -44,7 +44,7 @@ cat >"$ctx/stage/nvosd-osd.sh" <<'W'
 #!/bin/sh
 LD_LIBRARY_PATH=/usr/lib64/nvosd${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} exec /usr/libexec/nvosd/nvosd-osd "$@"
 W
-# The binary's own version ("0.1.0 (1a43bd2b29)"); builds older than
+# The binary's own version ("0.0.1-beta (9aaaed4a68)"); builds older than
 # --version print their usage instead.
 version=$("$RT" run --rm -v "$ctx/stage:/s:ro,z" --entrypoint sh "$base" \
   -c 'LD_LIBRARY_PATH=/s/lib /s/nvosd-osd --version' 2>/dev/null | sed -n 's/^nvosd-osd //p')

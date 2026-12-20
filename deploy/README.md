@@ -81,9 +81,9 @@ access, then log in with a GitHub token that has `read:packages`:
 
 ```
 podman login ghcr.io                      # user: your GitHub name; password: the token
-podman pull ghcr.io/amitgb14/nvosd:0.1.0-3711d3b4b9
-podman run --rm ghcr.io/amitgb14/nvosd:0.1.0-3711d3b4b9 --version
-#   nvosd-osd 0.1.0 (3711d3b4b9)
+podman pull ghcr.io/amitgb14/nvosd:0.0.1-beta-9aaaed4a68
+podman run --rm ghcr.io/amitgb14/nvosd:0.0.1-beta-9aaaed4a68 --version
+#   nvosd-osd 0.0.1-beta (9aaaed4a68)
 ```
 
 Tags are `VERSION-COMMIT`; `CHANGELOG.md` lists what each version has.
@@ -110,7 +110,7 @@ Then, as root, on each host with drives for nvosd:
 
 ```
 export CEPH="cephadm shell -- ceph"     # or plain "ceph" with an admin keyring
-export IMAGE=ghcr.io/amitgb14/nvosd:0.1.0-3711d3b4b9   # after podman login ghcr.io
+export IMAGE=ghcr.io/amitgb14/nvosd:0.0.1-beta-9aaaed4a68   # after podman login ghcr.io
 deploy/nvosd-deploy.sh setup            # once per cluster: root and rule "nvosd"
 deploy/nvosd-deploy.sh add --device /dev/disk/by-id/nvme-XYZ --yes-destroy-data \
     --cores 2 --cpus 8-9                # prints the new OSD id
@@ -161,7 +161,7 @@ stores in image files. Everything below runs as your user, no root.
 
    ```
    export CEPH="$PWD/localceph.sh ceph"
-   export IMAGE=ghcr.io/amitgb14/nvosd:0.1.0-3711d3b4b9
+   export IMAGE=ghcr.io/amitgb14/nvosd:0.0.1-beta-9aaaed4a68
    NV=/path/to/nvosd/deploy             # this folder
    ```
 
