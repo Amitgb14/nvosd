@@ -19,6 +19,8 @@ case "$*" in
   "osd new "*) echo 42 ;;
   "osd crush rule ls") echo replicated_rule; [[ -f $T/rule ]] && echo nvosd ;;
   "osd crush rule create-replicated nvosd"*) touch "$T/rule" ;;
+  "osd crush rule dump nvosd -f json") [[ -f $T/rule ]] && echo '{"rule_id": 1, "rule_name": "nvosd"}' || exit 2 ;;
+  "osd pool ls detail -f json") cat "$T/pools" 2>/dev/null || echo '[]' ;;
   "osd crush ls nvosd") [[ -f $T/root ]] || exit 2 ;;
   "osd crush add-bucket nvosd root") touch "$T/root" ;;
   "auth get-or-create osd.42"*) printf '[osd.42]\n\tkey = x\n' ;;
@@ -48,7 +50,7 @@ run() { "$here/nvosd-deploy.sh" "$@" >"$T/out" 2>"$T/err"; }
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; sed 's/^/     /' "$T/err" | tail -5; fails=$((fails + 1)); }
 called() { grep -qsF -- "$1" "$T/calls"; }
-reset() { rm -f "$T/calls" "$T/down" "$T/rootless" "$T/pubnet"; rm -rf "$T/data" "$T/img"; }
+reset() { rm -f "$T/calls" "$T/down" "$T/rootless" "$T/pubnet" "$T/pools"; rm -rf "$T/data" "$T/img"; }
 
 # add before setup: refused, nothing created
 reset
@@ -60,6 +62,30 @@ reset
 run setup
 if called "osd crush add-bucket nvosd root" && called "osd crush rule create-replicated nvosd nvosd host" && ! called "create-replicated nvosd nvosd host nvosd"; then
   ok "setup makes root nvosd and rule nvosd"; else bad "setup makes root nvosd and rule nvosd"; fi
+
+# pools on nvosd: always without the PG autoscaler (nvosd cannot split PGs)
+reset
+run pool kv 64
+if called "osd pool create kv 64 64 replicated nvosd --autoscale-mode off" &&
+  called "osd pool application enable kv rados"; then
+  ok "pool creates an nvosd pool with the autoscaler off"; else bad "pool creates an nvosd pool with the autoscaler off"; fi
+reset
+run pool vm 32 --size 2 --application rbd
+called "osd pool set vm size 2" && called "osd pool application enable vm rbd" &&
+  ok "pool sets size and application" || bad "pool sets size and application"
+reset
+if ! run pool kv 64x && ! called "osd pool create"; then ok "pool refuses a bad PG count"; else bad "pool refuses a bad PG count"; fi
+cat >"$T/pools" <<'J'
+[{"pool_name": "old", "crush_rule": 1, "pg_autoscale_mode": "on"},
+ {"pool_name": "fixed", "crush_rule": 1, "pg_autoscale_mode": "off"},
+ {"pool_name": "rbd", "crush_rule": 0, "pg_autoscale_mode": "on"}]
+J
+run setup
+if called "osd pool set old pg_autoscale_mode off" && ! called "osd pool set rbd" && ! called "osd pool set fixed"; then
+  ok "setup turns the autoscaler off on nvosd pools only"; else bad "setup turns the autoscaler off on nvosd pools only"; fi
+run status
+grep -q "old" "$T/err" && grep -q "autoscale" "$T/err" && ! grep -q "rbd" "$T/err" &&
+  ok "status warns about nvosd pools with the autoscaler on" || bad "status warns about nvosd pools with the autoscaler on"
 
 # add on an image file
 reset

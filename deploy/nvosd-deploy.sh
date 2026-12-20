@@ -3,7 +3,11 @@
 # ceph-osd OSDs, and run them from the nvosd container image.
 #
 #   nvosd-deploy.sh setup [--failure-domain host|osd]
-#       Once per cluster: the CRUSH root "nvosd" and the rule "nvosd".
+#       Once per cluster: the CRUSH root "nvosd" and the rule "nvosd". Run
+#       again, it turns the PG autoscaler off on every pool on that rule.
+#   nvosd-deploy.sh pool NAME PGS [--size N] [--application APP]
+#       A pool on nvosd, with the PG autoscaler off: nvosd cannot split PGs,
+#       so pg_num must never change (application default rados).
 #   nvosd-deploy.sh add (--device DEV --yes-destroy-data | --file PATH --size GiB)
 #                       [--cores N] [--cpus LIST] [--durability flush|plp]
 #                       [--lab] [--addr IP] [--host NAME] [--cache-mb N]
@@ -66,8 +70,49 @@ setup() {
     # class rule on a root with no device of that class yet.
     ceph_ osd crush rule create-replicated "$RULE" "$ROOT_BUCKET" "$fd"
   fi
+  local p
+  for p in $(autoscaling_pools); do
+    ceph_ osd pool set "$p" pg_autoscale_mode off >/dev/null
+    echo "pool $p: PG autoscaler turned off (nvosd cannot split PGs)"
+  done
   echo "root $ROOT_BUCKET and rule $RULE ready (failure domain $fd)."
-  echo "Pools on nvosd: ceph osd pool create NAME PGS PGS replicated $RULE"
+  echo "Pools on nvosd: $(basename "$0") pool NAME PGS (keeps the autoscaler off)"
+}
+
+# Pools on the nvosd rule whose PG autoscaler is on: it would raise
+# pg_num, and nvosd cannot split PGs (objects in the new PGs are lost).
+autoscaling_pools() {
+  local rule
+  rule=$(ceph_ osd crush rule dump "$RULE" -f json 2>/dev/null |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["rule_id"])' 2>/dev/null) || return 0
+  ceph_ osd pool ls detail -f json | python3 -c '
+import json, sys
+for p in json.load(sys.stdin):
+    if p["crush_rule"] == int(sys.argv[1]) and p.get("pg_autoscale_mode") != "off":
+        print(p["pool_name"])' "$rule"
+}
+
+pool() {
+  local name=${1:-} pgs=${2:-} size="" app=rados
+  [[ -n $name && -n $pgs ]] || die "pool: give NAME PGS"
+  shift 2
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --size) size=$2; shift 2 ;;
+      --application) app=$2; shift 2 ;;
+      *) die "pool: unknown option $1" ;;
+    esac
+  done
+  [[ $pgs =~ ^[1-9][0-9]*$ ]] || die "pool: PGS must be a number (it can never change: pick it for the pool's final size)"
+  [[ -z $size || $size =~ ^[1-9][0-9]*$ ]] || die "pool: --size must be a number"
+  ceph_ osd crush rule dump "$RULE" -f json >/dev/null 2>&1 || die "no rule $RULE; run setup first"
+  ceph_ osd pool create "$name" "$pgs" "$pgs" replicated "$RULE" --autoscale-mode off
+  if [[ -n $size ]]; then
+    if [[ $size == 1 ]]; then ceph_ osd pool set "$name" size 1 --yes-i-really-mean-it
+    else ceph_ osd pool set "$name" size "$size"; fi
+  fi
+  ceph_ osd pool application enable "$name" "$app" >/dev/null
+  echo "pool $name: $pgs PGs on rule $RULE, autoscaler off${size:+, size $size}, application $app"
 }
 
 # A device we may format: a whole, unused block device.
@@ -261,6 +306,11 @@ stop() { "$RT" stop -t 60 "$(name "$1")" >/dev/null && "$RT" rm -f "$(name "$1")
 status() {
   "$RT" ps -a --filter label=nvosd-osd --format '{{.Names}}  {{.Status}}'
   ceph_ osd tree "$ROOT_BUCKET" 2>/dev/null || ceph_ osd tree
+  local p
+  for p in $(autoscaling_pools); do
+    echo "warning: pool $p is on nvosd with the PG autoscaler on; nvosd cannot split PGs:" \
+      "run '$(basename "$0") setup' (or: ceph osd pool set $p pg_autoscale_mode off)" >&2
+  done
 }
 
 unit() {
@@ -301,6 +351,7 @@ remove() {
 case ${1:-} in
   setup) shift; setup "$@" ;;
   add) shift; add "$@" ;;
+  pool) shift; pool "$@" ;;
   start) start "${2:?id}" ;;
   stop) stop "${2:?id}" ;;
   status) status ;;
