@@ -18,13 +18,21 @@ you cannot lose.
 | Pool snapshots and snap trim | HDDs (NVMe only) |
 | Nearfull/full reporting (since 42940e4) | msgr v1 (msgr2 only) |
 | | PGs shared with ceph-osd OSDs |
-| | Changing a pool's `pg_num` (PG split or merge): create nvosd pools with `--autoscale-mode off` |
+| | Changing a pool's `pg_num` (PG split or merge): `nvosd-deploy.sh pool` keeps the autoscaler off |
 
 **Keep `pg_num` fixed.** nvosd cannot split a PG. If a pool's `pg_num`
 grows, by hand or by the PG autoscaler (on by default in Ceph), the new PGs
 stay `unknown` and the objects that now belong to them cannot be read: in
-a test, 15 of 40 objects after 8 -> 16. So create every pool on nvosd with
-`--autoscale-mode off` and the `pg_num` it will keep.
+a test, 15 of 40 objects after 8 -> 16. So pick each nvosd pool's
+`pg_num` for its final size, and keep the autoscaler off. The script does
+this by default:
+
+- `nvosd-deploy.sh pool NAME PGS` creates pools with the autoscaler off;
+- `nvosd-deploy.sh setup`, run again, turns it off on every pool on the
+  `nvosd` rule (pools made with plain `ceph osd pool create`, say);
+- `nvosd-deploy.sh status` warns about any that still have it on.
+
+Pools on `ceph-osd` keep their autoscaler.
 
 Checked by the repository's cluster scripts: `scripts/m3-check.sh` (RBD)
 and `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash); see
@@ -113,11 +121,12 @@ systemctl daemon-reload; systemctl enable nvosd-osd@ID    # start at boot
 and pools for it:
 
 ```
-ceph osd pool create kvcache 128 128 replicated nvosd --autoscale-mode off
-ceph osd pool application enable kvcache rados
+deploy/nvosd-deploy.sh pool kvcache 128                        # application rados
+deploy/nvosd-deploy.sh pool vms 64 --application rbd           # then: rbd pool init vms
 ```
 
-`--autoscale-mode off` is required: see "Keep `pg_num` fixed" above.
+`pool` keeps the PG autoscaler off (see "Keep `pg_num` fixed" above);
+`--size N` sets the number of copies (default: the cluster's).
 
 Check that it works:
 
@@ -180,13 +189,11 @@ stores in image files. Everything below runs as your user, no root.
    only nvosd's own pinning applies. Add `--lab` to skip flushes, faster
    and fine for throwaway tests (data is lost on power failure).
 
-5. A pool on them. localceph's pools default to one copy; set 3 for three
-   OSDs:
+5. A pool on them, with the PG autoscaler off. localceph's pools default
+   to one copy; ask for 3 with three OSDs:
 
    ```
-   ./localceph.sh ceph osd pool create nvtest 32 32 replicated nvosd --autoscale-mode off
-   ./localceph.sh ceph osd pool set nvtest size 3   # with three OSDs; leave at 1 for one
-   ./localceph.sh ceph osd pool application enable nvtest rados
+   $NV/nvosd-deploy.sh pool nvtest 32 --size 3     # --size 1 with one OSD
    ./localceph.sh ceph osd tree         # root nvosd with the new OSDs, up
    ./localceph.sh ceph -s               # PGs active+clean
    ```
