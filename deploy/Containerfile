@@ -4,9 +4,11 @@
 ARG BASE=quay.io/ceph/ceph:v21.2.0
 FROM ${BASE}
 ARG COMMIT=unknown
+ARG VERSION=unknown
 LABEL org.opencontainers.image.title="nvosd" \
       org.opencontainers.image.description="nvosd: a Ceph OSD for NVMe (lab use)" \
-      org.opencontainers.image.licenses="LGPL-2.1-or-later" \
+      org.opencontainers.image.licenses="LGPL-2.1-only OR LGPL-3.0-only" \
+      org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${COMMIT}"
 # Our libceph-common goes in a directory of its own, found only by
 # nvosd-osd (the wrapper sets LD_LIBRARY_PATH), so the image's ceph tools
@@ -14,6 +16,8 @@ LABEL org.opencontainers.image.title="nvosd" \
 COPY stage/lib/ /usr/lib64/nvosd/
 COPY stage/nvosd-osd /usr/libexec/nvosd/nvosd-osd
 COPY stage/nvosd-osd.sh /usr/bin/nvosd-osd
+# nvosd's licence (COPYING) and the licence texts, which go with the binary.
+COPY stage/licenses/ /usr/share/licenses/nvosd/
 RUN chmod 755 /usr/bin/nvosd-osd /usr/libexec/nvosd/nvosd-osd && \
     LD_LIBRARY_PATH=/usr/lib64/nvosd ldd /usr/libexec/nvosd/nvosd-osd | (! grep "not found")
 ENTRYPOINT ["/usr/bin/nvosd-osd"]

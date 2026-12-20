@@ -24,7 +24,8 @@ tag=${1:-localhost/nvosd:$commit}
 
 ctx=$(mktemp -d)
 trap 'rm -rf "$ctx"' EXIT
-mkdir -p "$ctx/stage/lib"
+mkdir -p "$ctx/stage/lib" "$ctx/stage/licenses"
+cp "$here"/../COPYING "$here"/../COPYING-* "$ctx/stage/licenses/"
 # Without debug info: 80+ MiB smaller, same code.
 objcopy --strip-debug "$bin" "$ctx/stage/nvosd-osd"
 cp -L "$lib" "$ctx/stage/lib/libceph-common.so.2"
@@ -43,6 +44,11 @@ cat >"$ctx/stage/nvosd-osd.sh" <<'W'
 #!/bin/sh
 LD_LIBRARY_PATH=/usr/lib64/nvosd${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} exec /usr/libexec/nvosd/nvosd-osd "$@"
 W
+# The binary's own version ("0.1.0 (1a43bd2b29)"); builds older than
+# --version print their usage instead.
+version=$("$RT" run --rm -v "$ctx/stage:/s:ro,z" --entrypoint sh "$base" \
+  -c 'LD_LIBRARY_PATH=/s/lib /s/nvosd-osd --version' 2>/dev/null | sed -n 's/^nvosd-osd //p')
+version=${version:-unknown}
 cp "$here/Containerfile" "$ctx/"
-"$RT" build --build-arg "COMMIT=$commit" -t "$tag" -f "$ctx/Containerfile" "$ctx"
+"$RT" build --build-arg "COMMIT=$commit" --build-arg "VERSION=$version" -t "$tag" -f "$ctx/Containerfile" "$ctx"
 echo "built $tag"
