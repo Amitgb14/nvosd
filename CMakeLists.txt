@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(nvosd CXX C)
+project(nvosd VERSION 0.1.0 LANGUAGES CXX C)  # the release; see CHANGELOG.md
 
 # Ceph is built separately with its own CMake (scripts/build-ceph.sh) into
 # CEPH_BUILD; we compile against its headers and link its libraries.
@@ -47,6 +47,16 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-unknown-pragmas
   -Wno-ignored-qualifiers -Wno-calloc-transposed-args -Wno-array-bounds)  # last three: Ceph headers
 
 # Runtime: coroutine tasks and the per-core reactor (no Ceph dependency).
+# The version string: the number above and the commit, read on every build.
+add_custom_target(nvosd_git_commit
+  COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR} -DOUT=${CMAKE_BINARY_DIR}/gen/nvosd_git.h
+          -P ${CMAKE_SOURCE_DIR}/cmake/git_version.cmake
+  BYPRODUCTS ${CMAKE_BINARY_DIR}/gen/nvosd_git.h)
+add_library(nvosd_version STATIC src/version.cc)
+target_include_directories(nvosd_version PUBLIC ${CMAKE_SOURCE_DIR}/src PRIVATE ${CMAKE_BINARY_DIR}/gen)
+target_compile_definitions(nvosd_version PRIVATE NVOSD_VERSION="${PROJECT_VERSION}")
+add_dependencies(nvosd_version nvosd_git_commit)
+
 add_library(nvosd_rt STATIC src/rt/reactor.cc)
 target_include_directories(nvosd_rt PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(nvosd_rt PUBLIC aio)
@@ -71,7 +81,7 @@ add_library(nvosd_objclass OBJECT src/osd/objclass.cc)
 target_link_libraries(nvosd_objclass PUBLIC nvosd_net nvosd_store ceph_osd_reuse)
 target_link_libraries(nvosd_osd PUBLIC nvosd_objclass)
 target_compile_definitions(nvosd_osd PRIVATE NVOSD_CLASS_DIR="${CEPH_BUILD}/lib")
-target_link_libraries(nvosd_osd PUBLIC nvosd_net nvosd_store ceph_osd_reuse)
+target_link_libraries(nvosd_osd PUBLIC nvosd_net nvosd_store ceph_osd_reuse nvosd_version)
 
 # Ceph's OSD-side code we reuse unchanged (not in libceph-common): the
 # transaction encoding, PG log, and the peering state machine.
@@ -228,3 +238,9 @@ add_test(NAME osd_watch_test COMMAND osd_watch_test)
 add_executable(client_test tests/client_test.cc)
 target_link_libraries(client_test PRIVATE nvosd_client GTest::gtest)
 add_test(NAME client_test COMMAND client_test)
+add_executable(version_test tests/version_test.cc)
+target_link_libraries(version_test PRIVATE nvosd_version GTest::gtest_main)
+target_compile_definitions(version_test PRIVATE NVOSD_TEST_PROJECT_VERSION="${PROJECT_VERSION}")
+add_test(NAME version_test COMMAND version_test)
+add_test(NAME osd_version COMMAND nvosd-osd --version)
+set_tests_properties(osd_version PROPERTIES PASS_REGULAR_EXPRESSION "^nvosd-osd ${PROJECT_VERSION} \\(")
