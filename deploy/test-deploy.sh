@@ -33,6 +33,7 @@ cat >"$T/bin/podman" <<'EOF'
 echo "podman $*" >>"$T/calls"
 case "$1 $2" in
   "image exists") exit 0 ;;
+  "info --format") [[ -f $T/rootless ]] && echo true || echo false ;;
   "logs "*) [[ -f $T/down ]] || echo "osd.42 is up in epoch 7" ;;
   "container inspect") [[ -f $T/down ]] && echo false || echo true ;;
 esac
@@ -45,7 +46,7 @@ run() { "$here/nvosd-deploy.sh" "$@" >"$T/out" 2>"$T/err"; }
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; sed 's/^/     /' "$T/err" | tail -5; fails=$((fails + 1)); }
 called() { grep -qsF -- "$1" "$T/calls"; }
-reset() { rm -f "$T/calls" "$T/down"; rm -rf "$T/data" "$T/img"; }
+reset() { rm -f "$T/calls" "$T/down" "$T/rootless"; rm -rf "$T/data" "$T/img"; }
 
 # add before setup: refused, nothing created
 reset
@@ -99,6 +100,21 @@ for o in "--port 70000" "--port x" "--poll-idle-us -1"; do
   if ! run add --file "$T/img/b" --size 2 --addr 127.0.0.1 $o && ! called "osd new"; then
     ok "add refuses $o"; else bad "add refuses $o"; fi
 done
+
+# rootless podman (localceph): no cgroup cpuset, so only nvosd pins its threads
+reset
+touch "$T/rootless"
+if run add --file "$T/img/b" --size 2 --addr 127.0.0.1 --cpus 2-3 &&
+  ! grep "run -d" "$T/calls" | grep -qF -- "--cpuset-cpus" && grep "run -d" "$T/calls" | grep -qF -- "--cpus 2-3"; then
+  ok "rootless: threads pinned without a cgroup cpuset"; else bad "rootless: threads pinned without a cgroup cpuset"; fi
+
+# not root and no DATA_ROOT: OSD directories go under the user's home
+reset
+if [[ $EUID != 0 ]]; then
+  if (unset DATA_ROOT; HOME=$T/home run add --file "$T/img/b" --size 2 --addr 127.0.0.1) &&
+    [[ -f $T/home/.local/share/nvosd/42/run.env ]]; then
+    ok "without root, OSDs go under ~/.local/share/nvosd"; else bad "without root, OSDs go under ~/.local/share/nvosd"; fi
+fi
 
 # an OSD added before these options still starts
 reset

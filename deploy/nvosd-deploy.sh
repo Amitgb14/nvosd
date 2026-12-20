@@ -22,15 +22,19 @@
 # hosts named HOST-nvosd) and only pools with the "nvosd" rule use them;
 # rules that take the "default" root never reach them. See deploy/README.md.
 #
-# Run as root on the OSD's host, with an admin ceph CLI. Environment:
-#   CEPH       the ceph command (default "ceph"; e.g. "cephadm shell -- ceph")
+# Run on the OSD's host, with an admin ceph CLI: as root for a cluster
+# with devices, or as a user with rootless podman and --file OSDs (as with
+# localceph). Environment:
+#   CEPH       the ceph command (default "ceph"; e.g. "cephadm shell -- ceph"
+#              or "localceph.sh ceph")
 #   IMAGE      the nvosd image (default localhost/nvosd:latest)
-#   DATA_ROOT  where OSD directories go (default /var/lib/nvosd)
+#   DATA_ROOT  where OSD directories go (default /var/lib/nvosd as root,
+#              ~/.local/share/nvosd otherwise)
 #   RT         podman (default) or docker
 set -euo pipefail
 read -ra CEPH <<<"${CEPH:-ceph}"
 IMAGE=${IMAGE:-localhost/nvosd:latest}
-DATA_ROOT=${DATA_ROOT:-/var/lib/nvosd}
+if [[ $EUID == 0 ]]; then DATA_ROOT=${DATA_ROOT:-/var/lib/nvosd}; else DATA_ROOT=${DATA_ROOT:-$HOME/.local/share/nvosd}; fi
 RT=${RT:-podman}
 ROOT_BUCKET=nvosd CLASS=nvosd RULE=nvosd
 
@@ -214,7 +218,13 @@ start() {
   else
     opts+=(-v "$(dirname "$FILE"):$(dirname "$FILE"):z")
   fi
-  [[ -n $CPUS ]] && { opts+=(--cpuset-cpus "$CPUS"); args+=(--cpus "$CPUS"); }
+  if [[ -n $CPUS ]]; then
+    args+=(--cpus "$CPUS")  # nvosd pins each core's thread itself
+    # The container's cgroup too, when the runtime may: rootless podman
+    # usually has no cpuset controller delegated, and would refuse.
+    [[ $("$RT" info --format '{{.Host.Security.Rootless}}' 2>/dev/null) == true ]] ||
+      opts+=(--cpuset-cpus "$CPUS")
+  fi
   [[ -n $CACHE ]] && args+=(--cache-mb "$CACHE")
   [[ $POLL == on ]] && args+=(--poll)
   [[ $POLL =~ ^[0-9]+$ ]] && args+=(--poll-idle-us "$POLL")
