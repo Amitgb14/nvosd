@@ -91,9 +91,19 @@ check_device() {
 
 # This host's address in the cluster's public network.
 public_addr() {
-  local net
+  local net mon
   net=$(ceph_ config get mon public_network 2>/dev/null | tr -d '[:space:]' | cut -d, -f1)
-  [[ -n $net ]] || die "no public_network in the cluster's config; pass --addr IP"
+  if [[ -z $net ]]; then
+    # Not in the monitors' config (localceph keeps it in ceph.conf only):
+    # this host's address on the way to the first monitor.
+    mon=$(ceph_ mon dump -f json 2>/dev/null | python3 -c '
+import json, sys
+a = json.load(sys.stdin)["mons"][0]["public_addrs"]["addrvec"][0]["addr"]
+print(a.rsplit(":", 1)[0].strip("[]"))') || die "no public_network and no monitor address; pass --addr IP"
+    ip route get "$mon" | sed -n 's/.* src \([^ ]*\).*/\1/p' | head -1 | grep . ||
+      die "no route to the monitor at $mon; pass --addr IP"
+    return
+  fi
   python3 - "$net" <<'PY' || die "no address of this host is in $net; pass --addr IP"
 import ipaddress, subprocess, sys
 net = ipaddress.ip_network(sys.argv[1], strict=False)

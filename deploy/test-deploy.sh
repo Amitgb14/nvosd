@@ -24,6 +24,8 @@ case "$*" in
   "auth get-or-create osd.42"*) printf '[osd.42]\n\tkey = x\n' ;;
   "config generate-minimal-conf") printf '[global]\n\tfsid = f\n\tmon_host = v2:127.0.0.1:3300\n' ;;
   "osd safe-to-destroy"*) exit 0 ;;
+  "config get mon public_network") [[ -f $T/pubnet ]] && cat "$T/pubnet" ;;
+  "mon dump -f json") echo '{"mons":[{"public_addrs":{"addrvec":[{"type":"v2","addr":"127.0.0.1:3300","nonce":0}]}}]}' ;;
 esac
 exit 0
 EOF
@@ -46,7 +48,7 @@ run() { "$here/nvosd-deploy.sh" "$@" >"$T/out" 2>"$T/err"; }
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; sed 's/^/     /' "$T/err" | tail -5; fails=$((fails + 1)); }
 called() { grep -qsF -- "$1" "$T/calls"; }
-reset() { rm -f "$T/calls" "$T/down" "$T/rootless"; rm -rf "$T/data" "$T/img"; }
+reset() { rm -f "$T/calls" "$T/down" "$T/rootless" "$T/pubnet"; rm -rf "$T/data" "$T/img"; }
 
 # add before setup: refused, nothing created
 reset
@@ -115,6 +117,17 @@ if [[ $EUID != 0 ]]; then
     [[ -f $T/home/.local/share/nvosd/42/run.env ]]; then
     ok "without root, OSDs go under ~/.local/share/nvosd"; else bad "without root, OSDs go under ~/.local/share/nvosd"; fi
 fi
+
+# the address: public_network from the monitors' config, else the route to them
+reset
+echo 127.0.0.0/8 >"$T/pubnet"
+run add --file "$T/img/b" --size 2
+grep "run -d" "$T/calls" | grep -qF -- "--addr 127.0.0.1 " && ok "address from public_network" ||
+  bad "address from public_network"
+reset
+if run add --file "$T/img/b" --size 2 && grep "run -d" "$T/calls" | grep -qF -- "--addr 127.0.0.1 "; then
+  ok "no public_network (localceph): the address on the route to the monitors"
+else bad "no public_network (localceph): the address on the route to the monitors"; fi
 
 # an OSD added before these options still starts
 reset
