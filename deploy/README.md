@@ -18,6 +18,13 @@ you cannot lose.
 | Pool snapshots and snap trim | HDDs (NVMe only) |
 | Nearfull/full reporting (since 42940e4) | msgr v1 (msgr2 only) |
 | | PGs shared with ceph-osd OSDs |
+| | Changing a pool's `pg_num` (PG split or merge): create nvosd pools with `--autoscale-mode off` |
+
+**Keep `pg_num` fixed.** nvosd cannot split a PG. If a pool's `pg_num`
+grows, by hand or by the PG autoscaler (on by default in Ceph), the new PGs
+stay `unknown` and the objects that now belong to them cannot be read: in
+a test, 15 of 40 objects after 8 -> 16. So create every pool on nvosd with
+`--autoscale-mode off` and the `pg_num` it will keep.
 
 Checked by the repository's cluster scripts: `scripts/m3-check.sh` (RBD)
 and `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash); see
@@ -106,9 +113,11 @@ systemctl daemon-reload; systemctl enable nvosd-osd@ID    # start at boot
 and pools for it:
 
 ```
-ceph osd pool create kvcache 128 128 replicated nvosd
+ceph osd pool create kvcache 128 128 replicated nvosd --autoscale-mode off
 ceph osd pool application enable kvcache rados
 ```
+
+`--autoscale-mode off` is required: see "Keep `pg_num` fixed" above.
 
 Check that it works:
 
@@ -154,9 +163,10 @@ stores in image files. Everything below runs as your user, no root.
    $NV/nvosd-deploy.sh setup --failure-domain osd
    ```
 
-4. Add nvosd OSDs on image files. Each core keeps about 1.5 GiB for its
-   log, so an 8 GiB file with one core holds about 6.5 GiB of data. Three
-   OSDs, for 3 copies (one is enough for size 1):
+4. Add nvosd OSDs on image files. Each file takes its full size on disk
+   at once, and each core keeps about 1.5 GiB of it for its log, so an 8
+   GiB file with one core holds about 6.5 GiB of data. Three OSDs, for 3
+   copies (one is enough for size 1):
 
    ```
    for i in 1 2 3; do
@@ -174,8 +184,8 @@ stores in image files. Everything below runs as your user, no root.
    OSDs:
 
    ```
-   ./localceph.sh ceph osd pool create nvtest 32 32 replicated nvosd
-   ./localceph.sh ceph osd pool set nvtest size 3
+   ./localceph.sh ceph osd pool create nvtest 32 32 replicated nvosd --autoscale-mode off
+   ./localceph.sh ceph osd pool set nvtest size 3   # with three OSDs; leave at 1 for one
    ./localceph.sh ceph osd pool application enable nvtest rados
    ./localceph.sh ceph osd tree         # root nvosd with the new OSDs, up
    ./localceph.sh ceph -s               # PGs active+clean
@@ -184,10 +194,15 @@ stores in image files. Everything below runs as your user, no root.
 6. Use it, from `./localceph.sh shell`:
 
    ```
-   rados -p nvtest bench 10 write --no-cleanup
-   rados -p nvtest bench 10 seq
+   rados -p nvtest bench 3 write --no-cleanup
+   rados -p nvtest bench 3 seq
    rados -p nvtest cleanup
    ```
+
+   Keep write benchmarks short: `rados bench` writes as fast as it can, and
+   10 seconds filled a 6.5 GiB OSD in a test. A full OSD shows as
+   `OSD_FULL` and `POOL_FULL` in `ceph -s`, and writes wait until data is
+   deleted (`rados -p nvtest cleanup`, or delete the pool).
 
    For RBD: `rbd pool init nvtest`, then `rbd create nvtest/img --size 1G`.
    localceph's S3 (RGW) pools stay on its BlueStore OSDs.

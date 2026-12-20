@@ -90,6 +90,10 @@ it that you cannot lose. Built against Ceph v21.2.0.
 - **Not supported**: erasure-coded, CephFS and RGW pools; compression;
   cache tiering; HDDs; msgr v1; and PGs shared with `ceph-osd` OSDs. Every
   pool lives on one kind of OSD.
+- **`pg_num` cannot change**: nvosd does not split or merge PGs. After a
+  pool's `pg_num` grows (by hand or by the PG autoscaler), the new PGs stay
+  `unknown` and their objects cannot be read. Create nvosd pools with
+  `--autoscale-mode off`.
 - **Tested on one host** only (one NVMe drive, loopback network), mostly in
   `lab` durability mode.
 - **Checksums**: not checked on reads, only at log replay and by deep scrub.
