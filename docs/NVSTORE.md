@@ -372,8 +372,11 @@ Each step ends with something that runs.
    zero-filled image (as a raw device behaves) takes 2.46 ms, against
    BlueStore's 4.66 (BlueStore and nvosd-osd were not measured on filled
    images). nvosd-osd's large writes are slower than both here, with one
-   core per OSD. The KV-cache benchmark (vLLM and LMCache) was not run on
-   nvstore. Worth shipping: yes, for data pools, after the gaps below.
+   core per OSD. The KV-cache benchmark (vLLM and LMCache, time to first token;
+   LLMCACHE.md on branch nvosd/goal-find-out-whether-nvosd), on one-OSD
+   clusters of each: with 4 prompts at once a request takes 143 ms on
+   nvstore, 167 on BlueStore and 141 on nvosd-osd; with 8, 141, 160 and
+   140; a 16k-token prompt alone 208, 216 and 226 ms. Worth shipping: yes, for data pools, after the gaps below.
 6. **Memory and checksums.** Measure the index's memory; decide data
    pools only or an on-disk omap. Per-4 KiB read checksums.
    *Done.* Measured with the store alone: about 1,350 bytes of memory per
