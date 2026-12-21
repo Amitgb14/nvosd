@@ -910,6 +910,76 @@ TEST_F(StoreTest, CephTransactionTranslates) {
   });
 }
 
+// Ceph's collection ops, renames and clone ranges translate, with the
+// objects' shard ids and generations; the old ops Ceph no longer sends do
+// not.
+TEST_F(StoreTest, CephCollectionsRenamesAndCloneRangesTranslate) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    std::string err;
+    auto apply = [&](ceph::os::Transaction& t) -> rt::Task<int> {
+      ceph::bufferlist wire;  // as a replica receives it
+      encode(t, wire);
+      ceph::os::Transaction t2;
+      auto p = wire.cbegin();
+      decode(t2, p);
+      Txn txn;
+      int r = store::from_ceph(t2, &txn, &err);
+      if (r < 0) co_return r;
+      co_return co_await s->commit(std::move(txn));
+    };
+    const coll_t parent = pg_coll(1), child = pg_coll(3), ec = pg_coll(1, 1, shard_id_t(2));
+    const ghobject_t tmp(obj_h("tmp", 0x3, hobject_t::get_temp_pool(1)));
+    const ghobject_t fin(obj_h("fin", 0x3)), clone(obj_h("cl", 0x3));
+    const ghobject_t shard(obj_h("s", 0x1), 7, shard_id_t(2)), shard2(obj_h("s", 0x1), 8, shard_id_t(2));
+
+    ceph::os::Transaction t1;
+    t1.create_collection(parent, 1);
+    t1.create_collection(ec, 1);
+    auto data = bl("abcdefgh");
+    t1.write(parent, tmp, 0, 8, data);
+    t1.collection_move_rename(parent, tmp, parent, fin);
+    t1.clone_range(parent, fin, clone, 2, 4, 1);
+    t1.write(ec, shard, 0, 8, data);
+    t1.try_rename(ec, shard, shard2);
+    t1.try_rename(ec, ghobject_t(obj("missing")), ghobject_t(obj("still missing")));
+    EXPECT_EQ(co_await apply(t1), 0) << err;
+    EXPECT_EQ(co_await read_all(*s, fin.hobj), "abcdefgh");
+    EXPECT_EQ(s->lookup(tmp), nullptr);
+    EXPECT_EQ(co_await read_all(*s, clone.hobj), std::string("\0cdef", 5));
+    EXPECT_EQ(s->lookup(shard), nullptr);
+    ceph::bufferlist out;
+    EXPECT_EQ(co_await s->read(shard2, 0, 100, &out), 0);
+    EXPECT_EQ(str(out), "abcdefgh");
+
+    ceph::os::Transaction t2;  // split ps 1 of 2 into 1 and 3 of 4
+    t2.create_collection(child, 2);
+    t2.split_collection(parent, 2, 3, child);
+    EXPECT_EQ(co_await apply(t2), 0) << err;
+    std::vector<ghobject_t> ls;
+    ghobject_t next;
+    EXPECT_EQ(s->collection_list(child, ghobject_t(), ghobject_t::get_max(), 100, &ls, &next), 0);
+    EXPECT_EQ(ls, (std::vector<ghobject_t>{clone, fin}));
+
+    ceph::os::Transaction t3;
+    t3.merge_collection(child, parent, 1);
+    t3.collection_set_bits(ec, 3);
+    EXPECT_EQ(co_await apply(t3), 0) << err;
+    EXPECT_EQ(s->list_collections(), (std::vector<coll_t>{parent, ec}));
+    EXPECT_EQ(s->collection_bits(ec), 3);
+
+    ceph::os::Transaction t4;  // a removal Ceph checks
+    t4.remove_collection(parent);
+    EXPECT_EQ(co_await apply(t4), -ENOTEMPTY);
+
+    ceph::os::Transaction old;  // ops Ceph no longer sends
+    old.collection_move(parent, ec, ghobject_t(obj("x")));
+    EXPECT_EQ(co_await apply(old), -EOPNOTSUPP);
+    co_await s->close();
+  });
+}
+
 }  // namespace
 
 namespace {

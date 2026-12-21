@@ -1,9 +1,11 @@
 // Translate Ceph's ObjectStore::Transaction (what PeeringState, PGLog and
 // MOSDRepOp carry) into our store's Txn.
 //
-// Collections are not stored: objects are keyed by hobject_t alone, and
-// collection ops (create, remove, hints, split bits) are ignored. Clones,
-// renames, collection moves, splits and merges are not supported yet.
+// Objects keep their full ghobject_t names (shard id, generation).
+// Collection ops (create, remove, split bits, split, merge), clones, clone
+// ranges and renames translate; hints are dropped. Ops Ceph no longer sends
+// (collection add, remove and move, collection attrs and renames, the first
+// split and clone range) return -EOPNOTSUPP.
 //
 // nvosd convention: an attr named kVersionAttr (an encoded u64) sets the
 // object's version in the store rather than an attr, so the primary and its
