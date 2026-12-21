@@ -1602,6 +1602,57 @@ TEST_F(StoreTest, StoreOfTheOldFormatAcceptsCollectionsItNeverSaw) {
 // Rename, as Ceph's recovery uses it: an object written as a temp object,
 // its last piece written and the object renamed in one transaction. The
 // data moves with it (no copy); the old name is gone.
+// Ceph's recovery removes the object, then renames its temp copy onto
+// the name, in one transaction.
+TEST_F(StoreTest, RenameOntoAnObjectRemovedEarlierInTheTransaction) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    Txn t1;
+    t1.write(obj("dst"), 0, bl("old"));
+    t1.write(obj("src"), 0, bl("new"));
+    EXPECT_EQ(co_await s->commit(std::move(t1)), 0);
+    Txn t2;
+    t2.remove(obj("dst"));
+    t2.rename(ghobject_t(obj("src")), ghobject_t(obj("dst")));
+    EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+    EXPECT_EQ(co_await read_all(*s, obj("dst")), "new");
+    EXPECT_EQ(s->lookup(obj("src")), nullptr);
+    co_await s->close();
+  });
+}
+
+// As BlueStore: a listing that stops at `end` gives next = end when an
+// object of that name is in the collection, and "max" otherwise.
+TEST_F(StoreTest, CollectionListGivesNextAsBlueStoreDoes) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    const coll_t c = pg_coll(0, 1);
+    Txn t;
+    t.create_collection(c, 0);
+    std::vector<ghobject_t> objs;
+    for (uint32_t h : {0x10u, 0x20u, 0x30u}) {
+      objs.emplace_back(obj_h("o" + std::to_string(h), h));
+      t.touch(objs.back());
+    }
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    std::sort(objs.begin(), objs.end());
+    std::vector<ghobject_t> ls;
+    ghobject_t next;
+    EXPECT_EQ(s->collection_list(c, objs[0], objs[1], 100, &ls, &next), 0);
+    EXPECT_EQ(ls, std::vector<ghobject_t>{objs[0]});
+    EXPECT_EQ(next, objs[1]);
+    ls.clear();
+    ghobject_t between = objs[1];
+    between.hobj.oid.name += "x";  // after objs[1], before objs[2] (same hash)
+    EXPECT_EQ(s->collection_list(c, objs[0], between, 100, &ls, &next), 0);
+    EXPECT_EQ(ls.size(), 2u);
+    EXPECT_TRUE(next.is_max());
+    co_await s->close();
+  });
+}
+
 TEST_F(StoreTest, RenameMovesAnObjectWithItsWritesInTheSameTransaction) {
   run([&]() -> rt::Task<void> {
     EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);

@@ -1882,6 +1882,10 @@ struct Store::Impl {
             op.kind == Txn::kClone || op.kind == Txn::kCloneRange || op.kind == Txn::kRename) {
           sources.insert(op.oid);
           last_read[op.oid] = i;
+          if (op.kind == Txn::kRename) {  // whether the destination exists, as earlier ops leave it
+            sources.insert(op.oid2);
+            last_read[op.oid2] = i;
+          }
         }
     size_t op_index = 0;
     auto state_of = [&](const ghobject_t& o) -> const Onode* {
@@ -2775,12 +2779,18 @@ int Store::collection_list(const coll_t& c, const ghobject_t& start, const ghobj
   for (auto& [rs, re] : coll_ranges(c, ci->second)) {
     const ghobject_t& lo = start < rs ? rs : start;
     const ghobject_t& hi = end < re ? end : re;
-    for (auto it = impl_->objects.lower_bound(lo); it != impl_->objects.end() && it->first < hi; ++it) {
+    auto it = impl_->objects.lower_bound(lo);
+    for (; it != impl_->objects.end() && it->first < hi; ++it) {
       if (out->size() >= max) {
         *next = it->first;
         return 0;
       }
       out->push_back(it->first);
+    }
+    // As BlueStore: an object named `end` is where the next listing starts.
+    if (it != impl_->objects.end() && it->first == end) {
+      *next = end;
+      return 0;
     }
   }
   return 0;
