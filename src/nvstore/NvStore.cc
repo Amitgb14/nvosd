@@ -1,0 +1,724 @@
+// nvstore: nvosd's store as a Ceph ObjectStore backend. See NvStore.h and
+// docs/NVSTORE.md.
+#include "nvstore/NvStore.h"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <future>
+
+#include "common/Formatter.h"
+#include "common/JSONFormatter.h"
+#include "common/debug.h"
+#include "common/errno.h"
+#include "include/stringify.h"
+#include "rt/reactor.h"
+#include "rt/task.h"
+#include "store/ceph_txn.h"
+#include "store/store.h"
+
+#define dout_context cct
+#define dout_subsys ceph_subsys_bluestore
+#undef dout_prefix
+#define dout_prefix *_dout << "nvstore(" << path << ") "
+
+using nvosd::store::Store;
+using nvosd::store::StoreOptions;
+using nvosd::store::Txn;
+namespace rt = nvosd::rt;
+
+// One store shard and the thread that owns it.
+struct NvStore::Shard {
+  unsigned id = 0;
+  std::thread thread;
+  rt::Reactor* reactor = nullptr;  // lives on `thread`
+  std::unique_ptr<Store> store;
+};
+
+struct NvStore::Collection : public ObjectStore::CollectionImpl {
+  Shard* shard;
+  ContextQueue* commit_queue = nullptr;
+  // Transactions queued and committed on this collection, by number:
+  // flush_commit() callbacks wait for the number queued when they came.
+  std::mutex lock;
+  uint64_t queued = 0, committed = 0;
+  std::multimap<uint64_t, Context*> commit_waiters;
+
+  Collection(CephContext* cct, const coll_t& cid, Shard* s) : CollectionImpl(cct, cid), shard(s) {}
+  void flush() override {}  // queue_transactions returns once applied
+  bool flush_commit(Context* c) override {
+    std::lock_guard l(lock);
+    if (committed >= queued) return true;
+    commit_waiters.emplace(queued, c);
+    return false;
+  }
+};
+
+namespace {
+
+StoreOptions store_options(CephContext* cct) {
+  StoreOptions o;
+  auto d = cct->_conf.get_val<std::string>("nvstore_durability");
+  o.durability = d == "plp" ? nvosd::store::Durability::kPlp
+                 : d == "lab" ? nvosd::store::Durability::kLab
+                              : nvosd::store::Durability::kFlush;
+  o.cache_bytes = cct->_conf.get_val<Option::size_t>("nvstore_cache_size");
+  if (auto l = cct->_conf.get_val<Option::size_t>("nvstore_log_size")) o.log_size = l;
+  return o;
+}
+
+// Runs fn, a coroutine, on a reactor of its own in a thread of its own
+// (mkfs, before any shard runs).
+template <typename F>
+int run_alone(F fn) {
+  int r = -EIO;
+  std::thread t([&] {
+    rt::Reactor reactor;
+    rt::spawn_fn([&]() -> rt::Task<void> { r = co_await fn(); });
+    reactor.run();
+  });
+  t.join();
+  return r;
+}
+
+}  // namespace
+
+// fn() runs on the shard's thread; returns what it returns. fn may be a
+// coroutine (returning rt::Task<T>) or a plain function.
+template <typename T>
+struct is_task : std::false_type {};
+template <typename T>
+struct is_task<rt::Task<T>> : std::true_type {
+  using inner = T;
+};
+
+template <typename F>
+static auto call_on(NvStore::Shard& s, F&& fn) {
+  using R = std::invoke_result_t<F&>;
+  if constexpr (is_task<R>::value) {
+    using T = typename is_task<R>::inner;
+    std::promise<T> p;
+    auto f = p.get_future();
+    s.reactor->post([&] {
+      rt::spawn_fn([&]() -> rt::Task<void> { p.set_value(co_await fn()); });
+    });
+    return f.get();
+  } else {
+    std::promise<R> p;
+    auto f = p.get_future();
+    s.reactor->post([&] { p.set_value(fn()); });
+    return f.get();
+  }
+}
+
+NvStore::NvStore(CephContext* cct, const std::string& path)
+    : ObjectStore(cct, path), finisher_(cct, "nvstore", "nvs_fin") {}
+
+NvStore::~NvStore() {
+  if (mounted_) umount();
+}
+
+int NvStore::mkfs() {
+  dout(1) << __func__ << dendl;
+  std::string v;
+  if (int r = read_meta("type", &v); r == 0 && v != "nvstore") {
+    derr << __func__ << " " << path << " holds a " << v << " store" << dendl;
+    return -EEXIST;
+  }
+  int r = read_meta("fsid", &v);
+  if (r == -ENOENT) {
+    if (fsid_.is_zero()) fsid_.generate_random();
+    if ((r = write_meta("fsid", stringify(fsid_))) < 0) return r;
+  } else if (r < 0) {
+    return r;
+  } else if (!fsid_.parse(v.c_str())) {
+    return -EINVAL;
+  }
+  uint64_t size = cct->_conf.get_val<Option::size_t>("nvstore_block_size");
+  unsigned shards = std::max<uint64_t>(1, cct->_conf.get_val<uint64_t>("nvstore_shards"));
+  auto opts = store_options(cct);
+  std::string bp = block_path();
+  r = run_alone([&]() -> rt::Task<int> { co_return co_await Store::mkfs(bp, size, opts, shards); });
+  if (r < 0) {
+    derr << __func__ << " formatting " << bp << ": " << cpp_strerror(r) << dendl;
+    return r;
+  }
+  if ((r = write_meta("type", "nvstore")) < 0) return r;
+  return write_meta("mkfs_done", "yes");
+}
+
+bool NvStore::test_mount_in_use() {
+  int fd = ::open(block_path().c_str(), O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  struct flock fl{};
+  fl.l_type = F_WRLCK;
+  fl.l_whence = SEEK_SET;
+  fl.l_start = 0;
+  fl.l_len = 0;
+  bool busy = ::fcntl(fd, F_OFD_GETLK, &fl) == 0 && fl.l_type != F_UNLCK;
+  ::close(fd);
+  return busy;
+}
+
+int NvStore::start_shards(unsigned n) {
+  auto opts = store_options(cct);
+  std::string bp = block_path();
+  for (unsigned i = 0; i < n; ++i) {
+    auto s = std::make_unique<Shard>();
+    s->id = i;
+    std::promise<std::string> started;  // "" or why the shard did not open
+    auto ready = started.get_future();
+    Shard* sp = s.get();
+    s->thread = std::thread([this, sp, bp, opts, &started] {
+      ceph_pthread_setname(("nvs_shard" + std::to_string(sp->id)).c_str());
+      rt::Reactor reactor;
+      reactor.keep_alive(true);
+      sp->reactor = &reactor;
+      rt::spawn_fn([&]() -> rt::Task<void> {
+        std::string err;
+        sp->store = co_await Store::open(bp, opts, &err, sp->id);
+        if (!sp->store) {
+          started.set_value(err.empty() ? "cannot open" : err);
+          reactor.stop();
+          reactor.keep_alive(false);
+        } else {
+          started.set_value("");
+        }
+      });
+      reactor.run();
+      sp->reactor = nullptr;
+    });
+    std::string err = ready.get();
+    shards_.push_back(std::move(s));
+    if (!err.empty()) {
+      derr << __func__ << " shard " << i << ": " << err << dendl;
+      stop_shards();
+      return -EIO;
+    }
+  }
+  return 0;
+}
+
+void NvStore::stop_shards() {
+  for (auto& s : shards_) {
+    if (s->reactor && s->store) {
+      call_on(*s, [&]() -> rt::Task<int> {
+        co_await s->store->close();
+        co_return 0;
+      });
+      s->store.reset();
+      rt::Reactor* r = s->reactor;
+      r->post([r] {
+        r->keep_alive(false);
+        r->stop();
+      });
+    }
+    if (s->thread.joinable()) s->thread.join();
+  }
+  shards_.clear();
+}
+
+int NvStore::mount() {
+  dout(1) << __func__ << dendl;
+  std::string v;
+  int r = read_meta("type", &v);
+  if (r < 0 || v != "nvstore") {
+    derr << __func__ << " no nvstore at " << path << dendl;
+    return r < 0 ? r : -EINVAL;
+  }
+  if ((r = read_meta("fsid", &v)) < 0) return r;
+  if (!fsid_.parse(v.c_str())) return -EINVAL;
+  unsigned n = 0;
+  std::string err;
+  if ((r = Store::shards(block_path(), &n, &err)) < 0) {
+    derr << __func__ << " " << err << dendl;
+    return r;
+  }
+  if ((r = start_shards(n)) < 0) return r;
+  // Collections are found where they are.
+  std::unique_lock l(coll_lock_);
+  for (auto& s : shards_) {
+    auto ls = call_on(*s, [&] { return s->store->list_collections(); });
+    for (auto& c : ls) colls_[c] = ceph::make_ref<Collection>(cct, c, s.get());
+  }
+  l.unlock();
+  finisher_.start();
+  mounted_ = true;
+  return 0;
+}
+
+int NvStore::umount() {
+  dout(1) << __func__ << dendl;
+  if (!mounted_) return 0;
+  finisher_.wait_for_empty();
+  stop_shards();
+  finisher_.stop();
+  std::unique_lock l(coll_lock_);
+  colls_.clear();
+  mounted_ = false;
+  return 0;
+}
+
+int NvStore::fsck(bool deep) { return 0; }
+int NvStore::repair(bool deep) { return 0; }
+
+int NvStore::get_devices(std::set<std::string>* ls) { return 0; }
+
+void NvStore::collect_metadata(std::map<std::string, std::string>* pm) {
+  (*pm)["nvstore_shards"] = stringify(shards_.size());
+}
+
+int NvStore::statfs(struct store_statfs_t* buf, osd_alert_list_t* alerts) {
+  if (alerts) alerts->clear();
+  buf->reset();
+  // The fullest shard decides: a shard cannot use another's free space,
+  // so the OSD is as full as its fullest shard (docs/NVSTORE.md).
+  double fullest = 0;
+  uint64_t total = 0, used = 0;
+  for (auto& s : shards_) {
+    auto st = call_on(*s, [&] { return s->store->stats(); });
+    total += st.data_bytes_total;
+    used += st.data_bytes_used;
+    if (st.data_bytes_total)
+      fullest = std::max(fullest, double(st.data_bytes_used) / st.data_bytes_total);
+  }
+  buf->total = total;
+  buf->available = total - std::min<uint64_t>(total, uint64_t(fullest * total));
+  buf->internally_reserved = 0;
+  buf->allocated = used;
+  buf->data_stored = used;
+  return 0;
+}
+
+int NvStore::pool_statfs(uint64_t pool_id, struct store_statfs_t* buf, bool* per_pool_omap) {
+  return -ENOTSUP;
+}
+
+void NvStore::dump_perf_counters(ceph::Formatter* f) {
+  f->open_object_section("nvstore");
+  for (auto& s : shards_) {
+    auto st = call_on(*s, [&] { return s->store->stats(); });
+    f->open_object_section(("shard" + stringify(s->id)).c_str());
+    f->dump_unsigned("objects", st.objects);
+    f->dump_unsigned("data_bytes_used", st.data_bytes_used);
+    f->dump_unsigned("cache_hits", st.cache_hits);
+    f->dump_unsigned("cache_misses", st.cache_misses);
+    f->dump_unsigned("log_used", st.log_used);
+    f->dump_unsigned("checkpoints", st.checkpoints);
+    f->close_section();
+  }
+  f->close_section();
+}
+
+// Collections
+
+NvStore::Shard* NvStore::shard_of(const coll_t& cid) {
+  // A new collection's shard: the meta collection on the first; a PG by
+  // its pool and the low bits of its placement seed, so that PGs that
+  // split from or merge into each other mostly share a shard (a split
+  // child always takes its parent's: see queue_transactions).
+  unsigned n = shards_.size();
+  if (n == 1) return shards_[0].get();
+  spg_t pg;
+  if (!cid.is_pg(&pg)) return shards_[0].get();
+  unsigned mask = 1;
+  while (mask < n) mask <<= 1;
+  uint64_t h = uint64_t(pg.pool()) * 0x9e3779b1u + (pg.ps() & (mask - 1));
+  return shards_[h % n].get();
+}
+
+NvStore::Collection* NvStore::coll(CollectionHandle& c) { return static_cast<Collection*>(c.get()); }
+
+ObjectStore::CollectionHandle NvStore::open_collection(const coll_t& cid) {
+  std::shared_lock l(coll_lock_);
+  auto it = colls_.find(cid);
+  if (it == colls_.end()) return {};
+  // A handle made by create_new_collection, for a collection that its
+  // transaction has not created (yet): not there.
+  if (!call_on(*it->second->shard, [&] { return it->second->shard->store->collection_exists(cid); }))
+    return {};
+  return it->second;
+}
+
+ObjectStore::CollectionHandle NvStore::create_new_collection(const coll_t& cid) {
+  std::unique_lock l(coll_lock_);
+  auto& c = colls_[cid];
+  if (!c) c = ceph::make_ref<Collection>(cct, cid, shard_of(cid));
+  return c;
+}
+
+void NvStore::set_collection_commit_queue(const coll_t& cid, ContextQueue* q) {
+  std::shared_lock l(coll_lock_);
+  if (auto it = colls_.find(cid); it != colls_.end()) it->second->commit_queue = q;
+}
+
+int NvStore::list_collections(std::vector<coll_t>& ls) {
+  ls.clear();
+  for (auto& s : shards_) {
+    auto v = call_on(*s, [&] { return s->store->list_collections(); });
+    ls.insert(ls.end(), v.begin(), v.end());
+  }
+  std::sort(ls.begin(), ls.end());
+  return 0;
+}
+
+bool NvStore::collection_exists(const coll_t& c) {
+  std::shared_lock l(coll_lock_);
+  auto it = colls_.find(c);
+  if (it == colls_.end()) return false;
+  Shard& s = *it->second->shard;
+  return call_on(s, [&] { return s.store->collection_exists(c); });
+}
+
+int NvStore::collection_empty(CollectionHandle& ch, bool* empty) {
+  std::vector<ghobject_t> ls;
+  ghobject_t next;
+  int r = collection_list(ch, ghobject_t(), ghobject_t::get_max(), 1, &ls, &next);
+  if (r < 0) return r;
+  *empty = ls.empty();
+  return 0;
+}
+
+int NvStore::collection_bits(CollectionHandle& ch) {
+  Collection* c = coll(ch);
+  Shard& s = *c->shard;
+  return call_on(s, [&] { return s.store->collection_bits(c->cid); });
+}
+
+int NvStore::collection_list(CollectionHandle& ch, const ghobject_t& start, const ghobject_t& end,
+                             int max, std::vector<ghobject_t>* ls, ghobject_t* next) {
+  Collection* c = coll(ch);
+  Shard& s = *c->shard;
+  ghobject_t n;
+  int r = call_on(s, [&] {
+    return s.store->collection_list(c->cid, start, end, max < 0 ? 0 : max, ls, &n);
+  });
+  if (next) *next = n;
+  return r;
+}
+
+// Objects
+
+bool NvStore::exists(CollectionHandle& ch, const ghobject_t& oid) {
+  Shard& s = *coll(ch)->shard;
+  return call_on(s, [&] { return s.store->lookup(oid) != nullptr; });
+}
+
+int NvStore::stat(CollectionHandle& ch, const ghobject_t& oid, struct stat* st, bool allow_eio) {
+  Shard& s = *coll(ch)->shard;
+  return call_on(s, [&] {
+    auto* on = s.store->lookup(oid);
+    if (!on) return -ENOENT;
+    memset(st, 0, sizeof(*st));
+    st->st_size = on->size;
+    st->st_blksize = 4096;
+    uint64_t bytes = 0;
+    for (auto& [off, e] : on->extents) bytes += e.len;
+    st->st_blocks = (bytes + 4095) / 4096 * 8;
+    st->st_nlink = 1;
+    return 0;
+  });
+}
+
+int NvStore::read(CollectionHandle& ch, const ghobject_t& oid, uint64_t offset, size_t len,
+                  ceph::buffer::list& bl, uint32_t op_flags) {
+  Shard& s = *coll(ch)->shard;
+  bl.clear();
+  return call_on(s, [&]() -> rt::Task<int> {
+    auto* on = s.store->lookup(oid);
+    if (!on) co_return -ENOENT;
+    if (offset >= on->size) co_return 0;
+    uint64_t n = len == 0 ? on->size - offset : std::min<uint64_t>(len, on->size - offset);
+    int r = co_await s.store->read(oid, offset, n, &bl);
+    co_return r < 0 ? r : int(bl.length());
+  });
+}
+
+int NvStore::fiemap(CollectionHandle& ch, const ghobject_t& oid, uint64_t offset, size_t len,
+                    std::map<uint64_t, uint64_t>& destmap) {
+  Shard& s = *coll(ch)->shard;
+  destmap.clear();
+  return call_on(s, [&] {
+    auto* on = s.store->lookup(oid);
+    if (!on) return -ENOENT;
+    if (offset >= on->size) return 0;
+    uint64_t end = len == 0 ? on->size : std::min<uint64_t>(on->size, offset + len);
+    for (auto& [o, e] : on->extents) {
+      uint64_t a = std::max(o, offset), b = std::min(o + e.len, end);
+      if (a >= b) continue;
+      if (!destmap.empty()) {
+        auto& [lo, l] = *destmap.rbegin();
+        if (lo + l == a) {
+          l += b - a;
+          continue;
+        }
+      }
+      destmap[a] = b - a;
+    }
+    return 0;
+  });
+}
+
+int NvStore::fiemap(CollectionHandle& ch, const ghobject_t& oid, uint64_t offset, size_t len,
+                    ceph::buffer::list& bl) {
+  std::map<uint64_t, uint64_t> m;
+  int r = fiemap(ch, oid, offset, len, m);
+  if (r >= 0) encode(m, bl);
+  return r;
+}
+
+int NvStore::dump_onode(CollectionHandle& ch, const ghobject_t& oid,
+                        const std::string& section_name, ceph::Formatter* f) {
+  Shard& s = *coll(ch)->shard;
+  return call_on(s, [&] {
+    auto* on = s.store->lookup(oid);
+    if (!on) return -ENOENT;
+    f->open_object_section(section_name.c_str());
+    f->dump_object("oid", oid);
+    f->dump_unsigned("size", on->size);
+    f->dump_unsigned("extents", on->extents.size());
+    f->dump_unsigned("attrs", on->xattrs.size());
+    f->dump_unsigned("omap_keys", on->omap.size());
+    f->close_section();
+    return 0;
+  });
+}
+
+int NvStore::getattr(CollectionHandle& ch, const ghobject_t& oid, const char* name,
+                     ceph::buffer::ptr& value) {
+  Shard& s = *coll(ch)->shard;
+  return call_on(s, [&] {
+    auto* on = s.store->lookup(oid);
+    if (!on) return -ENOENT;
+    auto it = on->xattrs.find(std::string_view(name));
+    if (it == on->xattrs.end()) return -ENODATA;
+    ceph::bufferlist b = it->second;  // a copy: it->second belongs to the shard's thread
+    value = ceph::buffer::copy(b.c_str(), b.length());
+    return 0;
+  });
+}
+
+int NvStore::getattrs(CollectionHandle& ch, const ghobject_t& oid,
+                      std::map<std::string, ceph::buffer::ptr, std::less<>>& aset) {
+  Shard& s = *coll(ch)->shard;
+  return call_on(s, [&] {
+    auto* on = s.store->lookup(oid);
+    if (!on) return -ENOENT;
+    for (auto& [k, v] : on->xattrs) {
+      ceph::bufferlist b = v;  // a copy: v belongs to the shard's thread
+      aset[k] = ceph::buffer::copy(b.c_str(), b.length());
+    }
+    return 0;
+  });
+}
+
+// Omap: values are copied on the shard's thread, which owns the index.
+
+static ceph::bufferlist copy_of(const ceph::bufferlist& b) {
+  ceph::bufferlist out;
+  if (b.length()) {
+    ceph::bufferlist t = b;
+    out.append(t.c_str(), t.length());
+  }
+  return out;
+}
+
+int NvStore::omap_get(CollectionHandle& ch, const ghobject_t& oid, ceph::buffer::list* header,
+                      std::map<std::string, ceph::buffer::list>* out) {
+  Shard& s = *coll(ch)->shard;
+  return call_on(s, [&] {
+    auto* on = s.store->lookup(oid);
+    if (!on) return -ENOENT;
+    if (header) *header = copy_of(on->omap_header);
+    for (auto& [k, v] : on->omap) (*out)[k] = copy_of(v);
+    return 0;
+  });
+}
+
+int NvStore::omap_get_header(CollectionHandle& ch, const ghobject_t& oid,
+                             ceph::buffer::list* header, bool allow_eio) {
+  Shard& s = *coll(ch)->shard;
+  return call_on(s, [&] {
+    auto* on = s.store->lookup(oid);
+    if (!on) return -ENOENT;
+    *header = copy_of(on->omap_header);
+    return 0;
+  });
+}
+
+int NvStore::omap_get_values(CollectionHandle& ch, const ghobject_t& oid,
+                             const std::set<std::string>& keys,
+                             std::map<std::string, ceph::buffer::list>* out) {
+  Shard& s = *coll(ch)->shard;
+  return call_on(s, [&] {
+    auto* on = s.store->lookup(oid);
+    if (!on) return -ENOENT;
+    for (auto& k : keys)
+      if (auto it = on->omap.find(k); it != on->omap.end()) (*out)[k] = copy_of(it->second);
+    return 0;
+  });
+}
+
+int NvStore::omap_check_keys(CollectionHandle& ch, const ghobject_t& oid,
+                             const std::set<std::string>& keys, std::set<std::string>* out) {
+  Shard& s = *coll(ch)->shard;
+  return call_on(s, [&] {
+    auto* on = s.store->lookup(oid);
+    if (!on) return -ENOENT;
+    for (auto& k : keys)
+      if (on->omap.count(k)) out->insert(k);
+    return 0;
+  });
+}
+
+int NvStore::omap_iterate(CollectionHandle& ch, const ghobject_t& oid, omap_iter_seek_t start_from,
+                          std::function<omap_iter_ret_t(std::string_view, std::string_view)> visitor) {
+  // Copied in batches on the shard's thread; the visitor runs on the
+  // caller's (it may call back into the store).
+  Shard& s = *coll(ch)->shard;
+  std::string from = start_from.seek_position;
+  bool upper = start_from.seek_type == omap_iter_seek_t::UPPER_BOUND;
+  constexpr size_t kBatch = 256;
+  while (true) {
+    std::vector<std::pair<std::string, ceph::bufferlist>> batch;
+    int r = call_on(s, [&] {
+      auto* on = s.store->lookup(oid);
+      if (!on) return -ENOENT;
+      auto it = upper ? on->omap.upper_bound(from) : on->omap.lower_bound(from);
+      for (; it != on->omap.end() && batch.size() < kBatch; ++it)
+        batch.emplace_back(it->first, copy_of(it->second));
+      return 0;
+    });
+    if (r < 0) return r;
+    for (auto& [k, v] : batch) {
+      if (visitor(k, std::string_view(v.c_str(), v.length())) == omap_iter_ret_t::STOP) return 0;
+    }
+    if (batch.size() < kBatch) return 0;
+    from = batch.back().first;
+    upper = true;
+  }
+}
+
+// Transactions
+
+int NvStore::queue_transactions(CollectionHandle& ch, std::vector<Transaction>& tls,
+                                 TrackedOpRef op, ThreadPool::TPHandle* handle) {
+  Collection* c = coll(ch);
+  Shard& s = *c->shard;
+  auto txn = std::make_shared<Txn>();
+  for (auto& t : tls) {
+    std::string err;
+    // Collections the transaction names must be on this shard; a split
+    // child takes its parent's.
+    for (auto i = t.begin(); i.have_op();) {
+      auto* o = i.decode_op();
+      if (o->op == Transaction::OP_SPLIT_COLLECTION2) {
+        coll_t parent = i.get_cid(o->cid), child = i.get_cid(o->dest_cid);
+        std::unique_lock l(coll_lock_);
+        auto pit = colls_.find(parent);
+        auto& cr = colls_[child];
+        Shard* ps = pit != colls_.end() ? pit->second->shard : &s;
+        if (!cr) cr = ceph::make_ref<Collection>(cct, child, ps);
+        else cr->shard = ps;
+      }
+    }
+    if (int r = nvosd::store::from_ceph(t, txn.get(), &err); r < 0) {
+      derr << __func__ << " " << err << dendl;
+      ceph_abort_msg("nvstore: unsupported transaction");
+    }
+  }
+  Context *on_apply = nullptr, *on_commit = nullptr, *on_apply_sync = nullptr;
+  Transaction::collect_contexts(tls, &on_apply, &on_commit, &on_apply_sync);
+
+  uint64_t seq;
+  {
+    std::lock_guard l(c->lock);
+    seq = ++c->queued;
+  }
+  // The caller waits until the transaction is in the index (what Ceph
+  // calls applied: reads see it), not until it is durable.
+  struct Wait {
+    std::mutex m;
+    std::condition_variable cv;
+    bool done = false;
+    int r = 0;
+  };
+  auto w = std::make_shared<Wait>();
+  auto signal = [w](int r) {
+    std::lock_guard l(w->m);
+    w->done = true;
+    w->r = r;
+    w->cv.notify_all();
+  };
+  txn->on_applied = [signal] { signal(0); };
+  ceph::ref_t<Collection> cref(c);
+  s.reactor->post([this, &s, txn = std::move(txn), cref, seq, on_commit, signal]() mutable {
+    rt::spawn_fn([this, &s, txn = std::move(txn), cref, seq, on_commit,
+                  signal]() mutable -> rt::Task<void> {
+      bool applied_before = false;
+      auto applied = std::move(txn->on_applied);
+      txn->on_applied = [&] {
+        applied_before = true;
+        applied();
+      };
+      int r = co_await s.store->commit(std::move(*txn));
+      if (r < 0) {
+        if (!applied_before) {
+          signal(r);  // the caller aborts or throws
+          co_return;
+        }
+        derr << "nvstore: commit failed after it was applied: " << cpp_strerror(r) << dendl;
+        ceph_abort_msg("nvstore: I/O error");
+      }
+      std::multimap<uint64_t, Context*> ready;
+      {
+        std::lock_guard l(cref->lock);
+        cref->committed = seq;
+        auto end = cref->commit_waiters.upper_bound(seq);
+        ready.insert(cref->commit_waiters.begin(), end);
+        cref->commit_waiters.erase(cref->commit_waiters.begin(), end);
+      }
+      if (on_commit) {
+        if (cref->commit_queue) {
+          std::list<Context*> ls{on_commit};
+          cref->commit_queue->queue(ls);
+        } else {
+          finisher_.queue(on_commit);
+        }
+      }
+      for (auto& [n, ctx] : ready) finisher_.queue(ctx);
+    });
+  });
+  std::unique_lock l(w->m);
+  w->cv.wait(l, [&] { return w->done; });
+  if (w->r < 0) {
+    derr << __func__ << " transaction failed: " << cpp_strerror(w->r) << dendl;
+    for (auto& t : tls) {
+      JSONFormatter f(true);
+      f.open_object_section("transaction");
+      t.dump(&f);
+      f.close_section();
+      std::ostringstream os;
+      f.flush(os);
+      derr << os.str() << dendl;
+    }
+    {
+      std::lock_guard cl(c->lock);
+      c->committed = std::max(c->committed, seq);
+    }
+    delete on_apply;
+    delete on_apply_sync;
+    delete on_commit;
+    if (cct->_conf.get_val<bool>("objectstore_debug_throw_on_failed_txc")) throw w->r;
+    ceph_abort_msg("nvstore: transaction failed");
+  }
+  if (on_apply_sync) on_apply_sync->complete(0);
+  if (on_apply) finisher_.queue(on_apply);
+  return 0;
+}
+
+// Ceph's ObjectStore::create() calls this for "nvstore".
+std::unique_ptr<ObjectStore> nvstore_create(CephContext* cct, const std::string& path) {
+  return std::make_unique<NvStore>(cct, path);
+}

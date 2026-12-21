@@ -1,0 +1,188 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9aef9f506..73f0d9012 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -244,6 +244,8 @@ if(WITH_XFS)
+ endif()
+ 
+ option(WITH_BLUESTORE "Bluestore OSD backend" ON)
++option(WITH_NVSTORE "nvstore OSD backend (nvosd's store; needs NVOSD_DIR)" OFF)
++set(NVOSD_DIR "" CACHE PATH "nvosd source tree, for WITH_NVSTORE")
+ if(WITH_BLUESTORE)
+   if(FREEBSD)
+     # POSIX AIO is integrated into FreeBSD kernel, and exposed by libc.
+diff --git a/src/common/options/global.yaml.in b/src/common/options/global.yaml.in
+index bf317def2..596dce96a 100644
+--- a/src/common/options/global.yaml.in
++++ b/src/common/options/global.yaml.in
+@@ -4051,6 +4051,45 @@ options:
+   default: 1
+   see_also:
+   - bluestore_cache_autotune
++- name: nvstore_block_size
++  type: size
++  level: advanced
++  desc: Size of the block file nvstore's mkfs creates (when the OSD's block is not a device)
++  default: 10_G
++  flags:
++  - create
++- name: nvstore_shards
++  type: uint
++  level: advanced
++  desc: Store shards nvstore's mkfs formats the device as, one thread each
++  default: 1
++  flags:
++  - create
++- name: nvstore_durability
++  type: str
++  level: advanced
++  desc: 'When nvstore reports a write durable: flush (after fdatasync), plp (on write completion; devices with power-loss protection), lab (no flush; testing only)'
++  default: flush
++  enum_values:
++  - flush
++  - plp
++  - lab
++  flags:
++  - startup
++- name: nvstore_cache_size
++  type: size
++  level: advanced
++  desc: nvstore data cache, per shard
++  default: 512_M
++  flags:
++  - startup
++- name: nvstore_log_size
++  type: size
++  level: advanced
++  desc: nvstore metadata log size (0 = an eighth of the device)
++  default: 0
++  flags:
++  - create
+ - name: memstore_device_bytes
+   type: size
+   level: advanced
+diff --git a/src/os/CMakeLists.txt b/src/os/CMakeLists.txt
+index 5fc57343c..44fd5cc3f 100644
+--- a/src/os/CMakeLists.txt
++++ b/src/os/CMakeLists.txt
+@@ -17,6 +17,13 @@ if(WITH_BLUESTORE)
+     PRIVATE bluestore)
+ endif()
+ 
++if(WITH_NVSTORE)
++  add_subdirectory(nvstore)
++  target_link_libraries(os
++    PRIVATE nvstore)
++  target_compile_definitions(os PRIVATE WITH_NVSTORE)
++endif()
++
+ if(WITH_FUSE)
+   add_library(fusestore
+     FuseStore.cc)
+diff --git a/src/os/ObjectStore.cc b/src/os/ObjectStore.cc
+index 326f61ebc..eb6c6c8e3 100644
+--- a/src/os/ObjectStore.cc
++++ b/src/os/ObjectStore.cc
+@@ -25,6 +25,11 @@
+ 
+ using std::string;
+ 
++#if defined(WITH_NVSTORE)
++// nvosd's store (src/nvstore/NvStore.cc in the nvosd tree).
++std::unique_ptr<ObjectStore> nvstore_create(CephContext* cct, const std::string& path);
++#endif
++
+ std::unique_ptr<ObjectStore> ObjectStore::create(
+   CephContext *cct,
+   const string& type,
+@@ -37,6 +42,11 @@ std::unique_ptr<ObjectStore> ObjectStore::create(
+   if (type == "bluestore" || type == "random") {
+     return std::make_unique<BlueStore>(cct, data);
+   }
++#endif
++#if defined(WITH_NVSTORE)
++  if (type == "nvstore") {
++    return nvstore_create(cct, data);
++  }
+ #endif
+   return nullptr;
+ }
+diff --git a/src/os/nvstore/CMakeLists.txt b/src/os/nvstore/CMakeLists.txt
+new file mode 100644
+index 000000000..3ac92a2b0
+--- /dev/null
++++ b/src/os/nvstore/CMakeLists.txt
+@@ -0,0 +1,13 @@
++# nvstore: nvosd's store, built from an nvosd source tree (NVOSD_DIR).
++if(NOT NVOSD_DIR)
++  message(FATAL_ERROR "WITH_NVSTORE needs NVOSD_DIR (an nvosd source tree)")
++endif()
++add_library(nvstore STATIC
++  ${NVOSD_DIR}/src/nvstore/NvStore.cc
++  ${NVOSD_DIR}/src/store/store.cc
++  ${NVOSD_DIR}/src/store/ceph_txn.cc
++  ${NVOSD_DIR}/src/rt/reactor.cc)
++target_include_directories(nvstore PRIVATE ${NVOSD_DIR}/src)
++target_link_libraries(nvstore
++  PRIVATE legacy-option-headers ${FMT_LIB}
++  PUBLIC aio)
+diff --git a/src/test/objectstore/CMakeLists.txt b/src/test/objectstore/CMakeLists.txt
+index 67a00c910..91a65864b 100644
+--- a/src/test/objectstore/CMakeLists.txt
++++ b/src/test/objectstore/CMakeLists.txt
+@@ -22,6 +22,9 @@ target_link_libraries(ceph_test_objectstore
+   ${BLKID_LIBRARIES}
+   ${CMAKE_DL_LIBS}
+   )
++if(WITH_NVSTORE)
++  target_compile_definitions(ceph_test_objectstore PRIVATE WITH_NVSTORE)
++endif()
+ install(TARGETS ceph_test_objectstore
+   DESTINATION ${CMAKE_INSTALL_BINDIR})
+ 
+diff --git a/src/test/objectstore/store_test.cc b/src/test/objectstore/store_test.cc
+index f5ae63a36..cd86b6416 100644
+--- a/src/test/objectstore/store_test.cc
++++ b/src/test/objectstore/store_test.cc
+@@ -5902,6 +5902,19 @@ TEST_P(StoreTest, Synthetic) {
+   doSyntheticTest(1000, 10000, 400*1024, 40*1024, 0);
+ }
+ 
++#if defined(WITH_NVSTORE)
++// nvstore: the synthetic workload at the length of BlueStore's matrix runs
++// (fsck in it unmounts and mounts, so log replay is covered too).
++TEST_P(StoreTest, NvstoreSyntheticLarge) {
++  if (string(GetParam()) != "nvstore") GTEST_SKIP() << "nvstore only";
++  doSyntheticTest(1000, 50000, 4*1024*1024, 256*1024, 0);
++}
++TEST_P(StoreTest, NvstoreSyntheticAligned) {
++  if (string(GetParam()) != "nvstore") GTEST_SKIP() << "nvstore only";
++  doSyntheticTest(1000, 50000, 256*1024, 64*1024, 4096);
++}
++#endif
++
+ class SyntheticMatrixSharding: public MatrixTest {};
+ TEST_P(SyntheticMatrixSharding, Test)
+ {
+@@ -7677,6 +7690,9 @@ INSTANTIATE_TEST_SUITE_P(
+     "memstore"
+ #if defined(WITH_BLUESTORE)
+     , "bluestore"
++#endif
++#if defined(WITH_NVSTORE)
++    , "nvstore"
+ #endif
+     ));
+ 
+@@ -12836,6 +12852,11 @@ int main(int argc, char **argv) {
+   g_ceph_context->_conf.set_val_or_die("bluefs_check_volume_selector_on_mount", "true");
+ 
+   g_ceph_context->_conf.set_val_or_die("bdev_debug_aio", "true");
++#if defined(WITH_NVSTORE)
++  g_ceph_context->_conf.set_val_or_die("nvstore_block_size", "4294967296");
++  g_ceph_context->_conf.set_val_or_die("nvstore_durability", "lab");
++  g_ceph_context->_conf.set_val_or_die("nvstore_cache_size", "67108864");
++#endif
+   g_ceph_context->_conf.set_val_or_die("log_max_recent", "10000");
+ 
+   // specify device size
