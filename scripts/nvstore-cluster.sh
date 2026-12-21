@@ -14,7 +14,8 @@
 # Environment: CLUSTER_DIR (default build/nvstore-cluster), BIN (Ceph's
 # build bin/), OBJECTSTORE (nvstore|bluestore, for ceph-osd; or nvosd to run
 # nvosd's own nvosd-osd, NVOSD_OSD, instead), OSDS (2), OSD_SIZE (8G),
-# NVSTORE_SHARDS (1), PORT (first of ten ports; 41000), ZERO_FILL (1: write
+# NVSTORE_SHARDS (1), PORT (first of ten ports; 41000), BIND_PORTS (below),
+# ZERO_FILL (1: write
 # zeros over an nvstore image before mkfs; see below).
 #
 # Everything listens on 127.0.0.1, on PORT..PORT+9 only: the monitor on
@@ -31,6 +32,10 @@ nosd=${OSDS:-2}
 osd_size=${OSD_SIZE:-8G}
 shards=${NVSTORE_SHARDS:-1}
 port=${PORT:-${CONCH_PORT:-41000}}
+# The manager's and the OSDs' ports: by default the nine after the monitor's;
+# BIND_PORTS=A-B to leave some of them to other programs (one OSD needs five
+# with the manager, for instance 41005-41009, leaving 41001-41004 free).
+bind=${BIND_PORTS:-$((port + 1))-$((port + 9))}
 conf=$dir/ceph.conf
 nvosd_osd=${NVOSD_OSD:-$root/build/nvosd/tools/osd/nvosd-osd}
 
@@ -53,8 +58,8 @@ public_addr = 127.0.0.1
 public_network = 127.0.0.1/32
 ms_bind_msgr1 = false
 ms_bind_msgr2 = true
-ms_bind_port_min = $((port + 1))
-ms_bind_port_max = $((port + 9))
+ms_bind_port_min = ${bind%-*}
+ms_bind_port_max = ${bind#*-}
 auth_cluster_required = none
 auth_service_required = none
 auth_client_required = none
@@ -94,7 +99,7 @@ start_osd() {
   local id=$1
   if [[ -d $dir/nvosd/$id ]]; then  # nvosd's own OSD: one port, in the foreground
     nohup "$nvosd_osd" --osd-data "$dir/nvosd/$id" -c "$conf" --addr 127.0.0.1 \
-      --port $((port + 2 + id)) --durability flush >"$dir/log/nvosd-osd.$id.log" 2>&1 &
+      --port $((${bind%-*} + 1 + id)) --durability flush >"$dir/log/nvosd-osd.$id.log" 2>&1 &
     echo $! >"$dir/run/osd.$id.pid"
     return
   fi
