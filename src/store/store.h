@@ -83,6 +83,12 @@ struct Extent {
   uint32_t skip = 0;
   uint32_t len = 0;
   uint32_t crc = 0;  // crc32c of the whole allocation as written
+  // For allocations of more than one block (format 5): the crc32c from the
+  // allocation's start through each 4 KiB block, so (*csums)[k] checks
+  // block k from seed (*csums)[k - 1] (-1 for block 0), and back() == crc.
+  // Shared by the pieces of one allocation. Null in stores made before
+  // format 5, and for one-block allocations (crc checks the block).
+  std::shared_ptr<const std::vector<uint32_t>> csums;
 };
 
 struct Onode {

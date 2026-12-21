@@ -35,7 +35,8 @@ constexpr uint64_t kSbMagic = 0x3142535344564f4eull;    // "NVODSSB1"
 constexpr uint64_t kCkptMagic1 = 0x3154504b43564f4eull;  // "NVOCKPT1" (no omap)
 constexpr uint64_t kCkptMagic2 = 0x3254504b43564f4eull;  // "NVOCKPT2"
 constexpr uint64_t kCkptMagic3 = 0x3354504b43564f4eull;  // "NVOCKPT3" (fuzzy, streamed)
-constexpr uint64_t kCkptMagic = 0x3454504b43564f4eull;   // "NVOCKPT4" (3, ghobject_t keys)
+constexpr uint64_t kCkptMagic4 = 0x3454504b43564f4eull;  // "NVOCKPT4" (3, ghobject_t keys)
+constexpr uint64_t kCkptMagic = 0x3554504b43564f4eull;   // "NVOCKPT5" (4, per-4 KiB csums)
 constexpr uint64_t kRecMagic = 0x3143455244564f4eull;   // "NVODREC1"
 constexpr uint32_t kRecWrap = 1;
 // The record names objects by ghobject_t (encode_oid); records without it,
@@ -203,13 +204,18 @@ bool coll_contains(const std::vector<std::pair<ghobject_t, ghobject_t>>& ranges,
   return false;
 }
 
+// Format 5: an extent with per-block csums says so in alloc_blocks' top
+// bit (an allocation is far below 2^31 blocks), and the csums follow; the
+// extents of formats before decode unchanged.
+constexpr uint32_t kHasCsums = 0x80000000u;
 void encode_extent(const Extent& e, ceph::bufferlist& bl) {
   using ceph::encode;
   encode(e.alloc, bl);
-  encode(e.alloc_blocks, bl);
+  encode(e.alloc_blocks | (e.csums ? kHasCsums : 0), bl);
   encode(e.skip, bl);
   encode(e.len, bl);
   encode(e.crc, bl);
+  if (e.csums) bl.append(reinterpret_cast<const char*>(e.csums->data()), e.csums->size() * 4);
 }
 void decode_extent(Extent& e, ceph::bufferlist::const_iterator& p) {
   using ceph::decode;
@@ -218,6 +224,28 @@ void decode_extent(Extent& e, ceph::bufferlist::const_iterator& p) {
   decode(e.skip, p);
   decode(e.len, p);
   decode(e.crc, p);
+  e.csums.reset();
+  if (e.alloc_blocks & kHasCsums) {
+    e.alloc_blocks &= ~kHasCsums;
+    auto v = std::make_shared<std::vector<uint32_t>>(e.alloc_blocks);
+    p.copy(e.alloc_blocks * 4, reinterpret_cast<char*>(v->data()));
+    e.csums = std::move(v);
+  }
+}
+// The crc32c of a whole allocation, and per block for longer ones (see
+// Extent::csums): one pass over the data.
+void checksum(const char* p, uint32_t blocks, Extent& e) {
+  if (blocks <= 1) {
+    e.crc = crc(p, size_t(blocks) * kBlock);
+    e.csums.reset();
+    return;
+  }
+  auto v = std::make_shared<std::vector<uint32_t>>(blocks);
+  uint32_t c = uint32_t(-1);
+  for (uint32_t k = 0; k < blocks; ++k)
+    (*v)[k] = c = ceph_crc32c(c, reinterpret_cast<const unsigned char*>(p) + size_t(k) * kBlock, kBlock);
+  e.crc = c;
+  e.csums = std::move(v);
 }
 
 // Large read buffers, kept for reuse. A new one costs the kernel page
@@ -1526,10 +1554,15 @@ struct Store::Impl {
       uint64_t magic, id;
       decode(magic, p);
       decode(id, p);
-      if ((magic != kCkptMagic && magic != kCkptMagic3 && magic != kCkptMagic2 && magic != kCkptMagic1) ||
+      if ((magic != kCkptMagic && magic != kCkptMagic4 && magic != kCkptMagic3 && magic != kCkptMagic2 &&
+           magic != kCkptMagic1) ||
           id != sb.store_id)
         co_return h;
-      h.format = magic == kCkptMagic ? 4 : magic == kCkptMagic3 ? 3 : magic == kCkptMagic2 ? 2 : 1;
+      h.format = magic == kCkptMagic    ? 5
+                 : magic == kCkptMagic4 ? 4
+                 : magic == kCkptMagic3 ? 3
+                 : magic == kCkptMagic2 ? 2
+                                        : 1;
       decode(h.seq, p);
       decode(h.gen, p);
       decode(h.lsn, p);
@@ -1956,7 +1989,7 @@ struct Store::Impl {
             e.alloc = inline_bytes;  // from the end of the payload, for now
             e.alloc_blocks = nb;
             e.len = op.data.length();
-            e.crc = crc(b.data(), b.size());
+            checksum(b.data(), nb, e);
             encode((uint8_t)rWriteInline, ops);
             encode_oid(op.oid, ops);
             encode(op.off, ops);
@@ -1994,7 +2027,7 @@ struct Store::Impl {
               e.alloc_blocks = got;
               e.skip = 0;
               e.len = plen;
-              e.crc = crc(pb.data(), pb.size());
+              checksum(pb.data(), got, e);
               encode((uint8_t)rWrite, ops);
               encode_oid(op.oid, ops);
               encode(op.off + done, ops);
@@ -2019,7 +2052,7 @@ struct Store::Impl {
           e.alloc_blocks = nb;
           e.skip = 0;
           e.len = op.data.length();
-          e.crc = crc(b.data(), b.size());
+          checksum(b.data(), nb, e);
           encode((uint8_t)rWrite, ops);
           encode_oid(op.oid, ops);
           encode(op.off, ops);
@@ -2373,6 +2406,8 @@ struct Store::Impl {
         }
         if (e.skip + e.len > uint64_t(e.alloc_blocks) * kBlock)
           problem(name(oid) + ": extent at " + std::to_string(off) + " past its allocation");
+        if (e.csums && (e.csums->size() != e.alloc_blocks || e.csums->back() != e.crc))
+          problem(name(oid) + ": allocation " + std::to_string(e.alloc) + " has csums that do not match it");
         auto [it, fresh] = allocs.try_emplace(e.alloc, Alloc{e.alloc_blocks, e.crc});
         if (!fresh && (it->second.blocks != e.alloc_blocks || it->second.crc != e.crc))
           problem(name(oid) + ": allocation " + std::to_string(e.alloc) + " shared with another size or crc");
@@ -2445,6 +2480,9 @@ struct Store::Impl {
       uint64_t n;
       bool whole;     // all of an extent's allocation: crc is its stored crc32c
       uint32_t crc;
+      uint64_t alloc;  // the allocation's start and length, and its per-block csums
+      uint64_t alloc_len;
+      std::shared_ptr<const std::vector<uint32_t>> csums;
     };
     std::vector<Piece> pieces;
     auto e = on.extents.lower_bound(off);
@@ -2461,7 +2499,8 @@ struct Store::Impl {
       const Extent& x = e->second;
       bool whole = x.skip == 0 && x.len == uint64_t(x.alloc_blocks) * kBlock && lo == e->first &&
                    hi == e->first + x.len;
-      pieces.push_back({a, b - a, disk - a, lo - off, hi - lo, whole, x.crc});
+      pieces.push_back({a, b - a, disk - a, lo - off, hi - lo, whole, x.crc, x.alloc,
+                        uint64_t(x.alloc_blocks) * kBlock, x.csums});
     }
     // Pieces in the cache need no I/O (inline data in the log is not
     // cached: log space is reused without going through the allocator).
@@ -2501,10 +2540,25 @@ struct Store::Impl {
       wg.add(int(miss.size()));
       for (size_t i : miss) rt::spawn(io(this, bufs[i].c_str(), pieces[i].span, pieces[i].disk, &wg, &err));
       co_await wg.wait();
+      // A piece read whole checks against the allocation's crc; a part
+      // of a longer one, block by block against its csums (none in stores
+      // made before format 5: such a part is not checked).
+      auto good = [](const Piece& pc, const char* buf) {
+        if (pc.disk == pc.alloc && pc.span == pc.alloc_len) return crc(buf, pc.span) == pc.crc;
+        if (!pc.csums) return true;
+        const auto& cs = *pc.csums;
+        uint64_t b0 = (pc.disk - pc.alloc) / kBlock;
+        for (uint64_t k = 0; k < pc.span / kBlock; ++k) {
+          uint32_t seed = b0 + k == 0 ? uint32_t(-1) : cs[b0 + k - 1];
+          if (ceph_crc32c(seed, reinterpret_cast<const unsigned char*>(buf) + k * kBlock, kBlock) !=
+              cs[b0 + k])
+            return false;
+        }
+        return true;
+      };
       if (err == 0 && opts.verify_reads)
         for (size_t i : miss)
-          if (pieces[i].whole && !in_log(pieces[i].disk) &&
-              crc(bufs[i].c_str(), pieces[i].span) != pieces[i].crc) {
+          if (!in_log(pieces[i].disk) && !good(pieces[i], bufs[i].c_str())) {
             ++read_crc_errors;
             err = -EIO;
           }

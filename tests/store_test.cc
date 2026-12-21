@@ -1890,6 +1890,49 @@ TEST_F(StoreTest, FsckChecksTheIndexAndTheData) {
   });
 }
 
+// With verify_reads, every 4 KiB block a read takes from the disk is
+// checked, also when the read covers part of a larger write.
+TEST_F(StoreTest, VerifiedReadsCheckEvery4KiBBlock) {
+  opts.verify_reads = true;
+  uint64_t at = 0;
+  std::string data;
+  for (int i = 0; i < 16; ++i) data += std::string(4096, char('a' + i));
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    Txn t;
+    t.write(obj("o"), 0, bl(data));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    Txn t2;  // a clone range sharing blocks 4..7
+    t2.clone_range(ghobject_t(obj("o")), ghobject_t(obj("part")), 4 * 4096, 4 * 4096, 0);
+    EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+    at = s->lookup(obj("o"))->extents.begin()->second.alloc;
+    co_await s->close();
+  });
+  int fd = ::open(path.c_str(), O_RDWR);
+  ASSERT_GE(fd, 0);
+  ASSERT_EQ(::pwrite(fd, "X", 1, at + 5 * 4096 + 7), 1);  // block 5
+  ::close(fd);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    auto rd = [&](const hobject_t& o, uint64_t off, uint64_t len, int want) -> rt::Task<void> {
+      ceph::bufferlist out;
+      int r = co_await s->read(o, off, len, &out);
+      EXPECT_EQ(r, want) << "read " << off << "~" << len;
+      if (r == 0) EXPECT_EQ(str(out), data.substr(off + (o == obj("part") ? 4 * 4096 : 0), len));
+    };
+    co_await rd(obj("o"), 2 * 4096, 4096, 0);        // block 2: good
+    co_await rd(obj("o"), 6 * 4096 + 100, 3000, 0);  // part of block 6: good
+    co_await rd(obj("o"), 5 * 4096, 4096, -EIO);     // block 5
+    co_await rd(obj("o"), 4 * 4096 + 10, 6000, -EIO);  // blocks 4 and 5
+    co_await rd(obj("part"), 0, 4096, 0);            // the clone's block 0 is block 4
+    co_await rd(obj("part"), 4096, 100, -EIO);       // and its block 1 is block 5
+    auto r = co_await s->fsck(true);
+    EXPECT_EQ(r.crc_errors, 1u);
+    co_await s->close();
+  });
+}
+
 TEST_F(StoreTest, CloneRangeSharesData) {
   run([&]() -> rt::Task<void> {
     EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
