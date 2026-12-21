@@ -484,6 +484,12 @@ struct Store::Impl {
   // where a group fdatasync moves it)
   rt::Watermark durable;
   std::map<uint64_t, bool> completed;  // lsn -> done, above written
+  // Objects whose data a commit has not finished writing: object -> the
+  // last such commit's lsn, and the same in lsn order to drop them as
+  // writes complete. A commit is in the index (and so readable) before its
+  // data is on disk; a read of such an object waits for the data.
+  std::map<ghobject_t, uint64_t> unwritten;
+  std::deque<std::pair<uint64_t, ghobject_t>> unwritten_q;
   bool flushing = false;
   uint64_t flushes = 0;
   rt::Watermark tail_moved;  // value = tail_v
@@ -1191,6 +1197,11 @@ struct Store::Impl {
       ++v;
     }
     written.advance(v);
+    while (!unwritten_q.empty() && unwritten_q.front().first < v) {
+      auto it = unwritten.find(unwritten_q.front().second);
+      if (it != unwritten.end() && it->second == unwritten_q.front().first) unwritten.erase(it);
+      unwritten_q.pop_front();
+    }
     if (opts.durability != Durability::kFlush) {
       durable.advance(v);
     } else if (!flushing && durable.value() < written.value()) {
@@ -2275,6 +2286,14 @@ struct Store::Impl {
     auto pt2 = std::chrono::steady_clock::now();
     // Apply to the index now: later transactions build on this one.
     for (auto& op : recops) apply(op, lsn);
+    // Objects that now point at data this commit writes, or (clones) that
+    // an earlier commit may still be writing.
+    for (auto& op : recops)
+      if (op.kind == rWrite || op.kind == rWriteInline || op.kind == rClone ||
+          op.kind == rCloneRange) {
+        unwritten[op.oid] = lsn;
+        unwritten_q.emplace_back(lsn, op.oid);
+      }
     if (auto f = std::move(txn.on_applied)) f();
 
     auto pt3 = std::chrono::steady_clock::now();
@@ -2311,6 +2330,12 @@ struct Store::Impl {
   // objects those extra passes over the data cost the shard's thread more
   // than the I/O itself.
   rt::Task<int> read(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
+    // Data not on disk yet: wait for it (commits complete in lsn order),
+    // then look again, as the object may have changed meanwhile.
+    for (auto u = unwritten.find(o); u != unwritten.end(); u = unwritten.find(o)) {
+      if (failed) co_return -EIO;
+      co_await written.wait_for(u->second + 1);
+    }
     auto it = objects.find(o);
     if (it == objects.end()) co_return -ENOENT;
     const Onode& on = it->second;

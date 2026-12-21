@@ -1653,6 +1653,42 @@ TEST_F(StoreTest, RenameMovesAnObjectWithItsWritesInTheSameTransaction) {
 
 // clone_range: part of one object's data becomes part of another's,
 // shared (no copy), as the object was after the transaction's earlier ops.
+// Ceph's OSD reads an object as soon as its write is applied (in the
+// index), before the data is on disk: such a read waits for the data
+// rather than reading what the blocks held before. Each round overwrites
+// the object, so without the wait a read gets the round before's data.
+TEST_F(StoreTest, ReadRightAfterApplySeesTheNewData) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    int bad = 0, done = 0;
+    for (int round = 0; round < 50; ++round) {
+      std::string want(65536, char('a' + round % 26));
+      Txn t;
+      t.write(obj("o"), 0, bl(want));
+      rt::WaitGroup wg;
+      wg.add(2);
+      t.on_applied = [&, want] {
+        rt::spawn_fn([&, want]() -> rt::Task<void> {
+          ceph::bufferlist out;
+          int r = co_await s->read(obj("o"), 0, want.size(), &out);
+          if (r != 0 || str(out) != want) { if (!bad) ADD_FAILURE() << "r=" << r << " got " << str(out).substr(0, 4) << " want " << want.substr(0, 4); ++bad; }
+          ++done;
+          wg.done();
+        });
+      };
+      rt::spawn_fn([&, t = std::move(t)]() mutable -> rt::Task<void> {
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        wg.done();
+      });
+      co_await wg.wait();
+    }
+    EXPECT_EQ(done, 50);
+    EXPECT_EQ(bad, 0);
+    co_await s->close();
+  });
+}
+
 TEST_F(StoreTest, CloneRangeSharesData) {
   run([&]() -> rt::Task<void> {
     EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
