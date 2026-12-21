@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Checks on a cluster made by scripts/nvstore-cluster.sh (same environment):
-# RADOS, RBD, an erasure-coded pool, pg_num up and down, and
+# RADOS, RBD, an erasure-coded pool, pg_num up and down,
+# ceph-objectstore-tool on stopped OSDs, and
 # ceph_test_rados while OSDs are killed and restarted. Makes its own pools
 # and deletes them; each holds well under 1 GiB.
 #
-#   scripts/nvstore-cluster-check.sh [rados|rbd|ec|pgnum|thrash]...  (default: all)
+#   scripts/nvstore-cluster-check.sh [rados|rbd|ec|pgnum|tool|thrash]...  (default: all)
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 cluster=$here/nvstore-cluster.sh
@@ -151,8 +152,42 @@ t_thrash() {
   drop chk_thrash
 }
 
+# ceph-objectstore-tool on stopped OSDs: list the PGs, fsck and deep fsck,
+# export a PG, remove it, import it back; fsck after a kill -9.
+t_tool() {
+  local d0 d1 pg n0 n1 cot=(ceph-objectstore-tool --no-mon-config)
+  pool chk_tool 8 && settle chk_tool && put_objs chk_tool 30 || { bad "tool: pool"; return; }
+  d0=$("$cluster" osd-dir 0)
+  d1=$("$cluster" osd-dir 1)
+  ceph osd set noout >/dev/null 2>&1
+  "$cluster" stop-osd 0
+  pg=$("${cot[@]}" --data-path "$d0" --op list-pgs 2>/dev/null | grep "^$(ceph osd pool ls detail | awk '/chk_tool/{print $2}')\." | head -1)
+  [[ -n $pg ]] && ok "tool: list-pgs (found $pg)" || bad "tool: list-pgs shows no PG of the pool"
+  "${cot[@]}" --data-path "$d0" --op fsck >"$work/fsck" 2>&1 && ok "tool: fsck" || bad "tool: fsck: $(tail -1 "$work/fsck")"
+  "${cot[@]}" --data-path "$d0" --op fsck --deep 1 >"$work/fsck" 2>&1 && ok "tool: deep fsck" ||
+    bad "tool: deep fsck: $(tail -1 "$work/fsck")"
+  n0=$("${cot[@]}" --data-path "$d0" --pgid "$pg" --op list 2>/dev/null | wc -l)
+  "${cot[@]}" --data-path "$d0" --pgid "$pg" --op export --file "$work/pg.export" >/dev/null 2>&1 &&
+    "${cot[@]}" --data-path "$d0" --pgid "$pg" --op remove --force >/dev/null 2>&1 &&
+    "${cot[@]}" --data-path "$d0" --op import --file "$work/pg.export" >/dev/null 2>&1
+  n1=$("${cot[@]}" --data-path "$d0" --pgid "$pg" --op list 2>/dev/null | wc -l)
+  [[ $n0 -gt 0 && $n0 == "$n1" ]] && ok "tool: export, remove, import $pg ($n1 objects)" ||
+    bad "tool: export/remove/import $pg: $n0 objects before, $n1 after"
+  rm -f "$work/pg.export"
+  "$cluster" start-osd 0
+  "$cluster" kill-osd 1
+  "${cot[@]}" --data-path "$d1" --op fsck >"$work/fsck" 2>&1 && ok "tool: fsck after kill -9" ||
+    bad "tool: fsck after kill -9: $(tail -1 "$work/fsck")"
+  "$cluster" start-osd 1
+  ceph osd unset noout >/dev/null 2>&1
+  settle chk_tool || { bad "tool: not clean after"; drop chk_tool; return; }
+  n0=$(check_objs chk_tool 30)
+  [[ $n0 == 0 ]] && ok "tool: 30 objects intact after" || bad "tool: $n0 of 30 objects bad after"
+  drop chk_tool
+}
+
 tests=("$@")
-[[ ${#tests[@]} == 0 ]] && tests=(rados rbd ec pgnum thrash)
+[[ ${#tests[@]} == 0 ]] && tests=(rados rbd ec pgnum tool thrash)
 for t in "${tests[@]}"; do "t_$t"; done
 echo "$fails failed"
 exit $((fails > 0))

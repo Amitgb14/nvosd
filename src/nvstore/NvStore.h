@@ -41,6 +41,10 @@ class NvStore : public ObjectStore {
   bool test_mount_in_use() override;
   int mount() override;
   int umount() override;
+  // For ceph-objectstore-tool's reading commands: mounted as usual (the
+  // log replays, and umount checkpoints), but transactions get -EROFS.
+  int mount_readonly() override;
+  int umount_readonly() override;
   int fsck(bool deep) override;
   int repair(bool deep) override;
   int mkfs() override;
@@ -122,6 +126,7 @@ class NvStore : public ObjectStore {
   std::string block_path() const { return path + "/block"; }
   int check(bool deep, bool repair);
   int start_shards(unsigned n);
+  bool read_only_ = false;
   void stop_shards();
   // Moves a collection, with its objects, to another shard (a transaction
   // names collections on two shards: a PG merge, mostly). Crash-safe with

@@ -234,6 +234,18 @@ void NvStore::stop_shards() {
   shards_.clear();
 }
 
+int NvStore::mount_readonly() {
+  read_only_ = true;
+  int r = mount();
+  if (r < 0) read_only_ = false;
+  return r;
+}
+int NvStore::umount_readonly() {
+  int r = umount();
+  read_only_ = false;
+  return r;
+}
+
 int NvStore::mount() {
   dout(1) << __func__ << dendl;
   std::string v;
@@ -788,6 +800,7 @@ int NvStore::finish_move() {
 
 int NvStore::queue_transactions(CollectionHandle& ch, std::vector<Transaction>& tls,
                                  TrackedOpRef op, ThreadPool::TPHandle* handle) {
+  if (read_only_) return -EROFS;
   Collection* c = coll(ch);
   Shard& s = *c->shard;
   auto txn = std::make_shared<Txn>();

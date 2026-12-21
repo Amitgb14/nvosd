@@ -9,12 +9,13 @@
 #   scripts/nvstore-cluster.sh ceph ...   run the ceph CLI against it
 #   scripts/nvstore-cluster.sh env        print the environment to use its
 #                                         tools by hand (eval "$(... env)")
-#   scripts/nvstore-cluster.sh kill-osd N / start-osd N
+#   scripts/nvstore-cluster.sh kill-osd N / stop-osd N / start-osd N / osd-dir N
 #
 # Environment: CLUSTER_DIR (default build/nvstore-cluster), BIN (Ceph's
 # build bin/), OBJECTSTORE (nvstore|bluestore, for ceph-osd; or nvosd to run
 # nvosd's own nvosd-osd, NVOSD_OSD, instead), OSDS (2), OSD_SIZE (8G),
-# NVSTORE_SHARDS (1), PORT (first of ten ports; 41000).
+# NVSTORE_SHARDS (1), PORT (first of ten ports; 41000), ZERO_FILL (1: write
+# zeros over an nvstore image before mkfs; see below).
 #
 # Everything listens on 127.0.0.1, on PORT..PORT+9 only: the monitor on
 # PORT, the manager and the OSDs (four each) in the rest. Ten ports hold
@@ -134,6 +135,14 @@ start() {
         --cores 1 >"$dir/log/nvosd-osd.$id.mkfs" 2>&1
     else
       mkdir -p "$dir/osd.$id"
+      # On a filesystem, a fallocated block the store writes for the first
+      # time makes the next fdatasync commit filesystem metadata too: a
+      # 4 KiB write at queue depth 1 took 10.7 ms instead of 4.6. A raw
+      # device has no such cost; zeros give an image file the same.
+      if [[ $store == nvstore && ${ZERO_FILL:-1} == 1 ]]; then
+        dd if=/dev/zero of="$dir/osd.$id/block" bs=16M count=$(($(size_bytes "$osd_size") >> 24)) \
+          oflag=direct status=none
+      fi
       "$bin/ceph-osd" -i "$id" -c "$conf" --mkfs --osd-uuid "$uuid" >/dev/null 2>"$dir/log/osd.$id.mkfs"
     fi
     start_osd "$id"
@@ -173,6 +182,12 @@ case ${1:-} in
     echo "export LD_LIBRARY_PATH='$LD_LIBRARY_PATH' PYTHONPATH='$PYTHONPATH' CEPH_CONF='$conf' PATH='$bin':\$PATH"
     ;;
   kill-osd) kill -9 "$(cat "$dir/run/osd.$2.pid")"; rm -f "$dir/run/osd.$2.pid" ;;
+  stop-osd)  # SIGTERM, and wait for it to exit
+    pid=$(cat "$dir/run/osd.$2.pid")
+    kill "$pid"
+    for ((t = 0; t < 120; t++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+    rm -f "$dir/run/osd.$2.pid" ;;
+  osd-dir) [[ -d $dir/osd.$2 ]] && echo "$dir/osd.$2" || echo "$dir/nvosd/$2" ;;
   start-osd) start_osd "$2" ;;
   *) sed -n '2,20p' "$0"; exit 1 ;;
 esac
