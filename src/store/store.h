@@ -67,6 +67,11 @@ struct StoreOptions {
   // it is written to again or restarted. After this long without a commit,
   // a store with such space waiting checkpoints to return it (0: never).
   uint32_t idle_ckpt_ms = 1000;
+  // Check data read from the disk against the crc32c stored when it was
+  // written, where the read covers whole allocations (each write is one,
+  // so whole-object reads, and reads of data as it was written), and fail
+  // the read with -EIO on a mismatch. Costs a pass over the data.
+  bool verify_reads = false;
 };
 
 // A piece of an object's data: len bytes at byte skip of an allocation
@@ -267,6 +272,7 @@ struct StoreStats {
   uint64_t alloc_full_scans = 0;  // searches of all free space that found no run long enough
   uint64_t read_buf_allocs = 0;   // large read buffers allocated (not reused)
   uint64_t cache_hits = 0, cache_misses = 0;  // read pieces served from memory, or from disk
+  uint64_t read_crc_errors = 0;               // reads failed by verify_reads
   uint64_t cache_bytes = 0;                   // data held in the cache
   uint64_t log_used = 0, log_size = 0;
   uint64_t next_lsn = 0, durable_lsn = 0;

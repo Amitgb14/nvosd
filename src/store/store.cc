@@ -471,6 +471,7 @@ struct Store::Impl {
   std::shared_ptr<ReadBufPool> read_bufs = std::make_shared<ReadBufPool>();
   DataCache cache;
   uint64_t cache_hits = 0, cache_misses = 0;
+  uint64_t read_crc_errors = 0;
   uint64_t released_upto = 0;  // pending frees with lsn < this may be released
 
   // Log.
@@ -2409,6 +2410,13 @@ struct Store::Impl {
       wg.add(int(miss.size()));
       for (size_t i : miss) rt::spawn(io(this, bufs[i].c_str(), pieces[i].span, pieces[i].disk, &wg, &err));
       co_await wg.wait();
+      if (err == 0 && opts.verify_reads)
+        for (size_t i : miss)
+          if (pieces[i].whole && !in_log(pieces[i].disk) &&
+              crc(bufs[i].c_str(), pieces[i].span) != pieces[i].crc) {
+            ++read_crc_errors;
+            err = -EIO;
+          }
       // Before release_frees: a block freed meanwhile drops its entry there.
       if (err == 0 && opts.cache_bytes)
         for (size_t i : miss)
@@ -2819,6 +2827,7 @@ StoreStats Store::stats() const {
   for (auto c : m.chunk_cls) (c == Impl::kSmallChunk ? s.small_chunks : c == Impl::kLargeChunk ? s.large_chunks : s.free_chunks)++;
   s.read_buf_allocs = m.read_bufs->allocs();
   s.cache_hits = m.cache_hits;
+  s.read_crc_errors = m.read_crc_errors;
   s.cache_misses = m.cache_misses;
   s.cache_bytes = m.cache.bytes();
   s.log_used = m.head_v - m.tail_v;

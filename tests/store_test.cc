@@ -1740,6 +1740,45 @@ TEST_F(StoreTest, ReadRightAfterApplySeesTheNewData) {
   });
 }
 
+// With verify_reads, a read of whole allocations from the disk checks
+// them against the crc32c stored at write time and gives -EIO on a
+// mismatch, rather than the bad data.
+TEST_F(StoreTest, VerifiedReadsCatchCorruptData) {
+  opts.verify_reads = true;
+  uint64_t at = 0;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    Txn t;
+    t.write(obj("good"), 0, bl(std::string(65536, 'g')));
+    t.write(obj("bad"), 0, bl(std::string(65536, 'b')));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    at = s->lookup(obj("bad"))->extents.begin()->second.alloc;
+    co_await s->close();
+  });
+  int fd = ::open(path.c_str(), O_RDWR);
+  ASSERT_GE(fd, 0);
+  ASSERT_EQ(::pwrite(fd, "X", 1, at + 1000), 1);
+  ::close(fd);
+  for (bool verify : {true, false}) {
+    opts.verify_reads = verify;
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      EXPECT_EQ(co_await read_all(*s, obj("good")), std::string(65536, 'g'));
+      ceph::bufferlist out;
+      int r = co_await s->read(obj("bad"), 0, 65536, &out);
+      if (verify) {
+        EXPECT_EQ(r, -EIO);
+        EXPECT_EQ(s->stats().read_crc_errors, 1u);
+      } else {
+        EXPECT_EQ(r, 0);
+        EXPECT_EQ(str(out)[1000], 'X');
+      }
+      co_await s->close();
+    });
+  }
+}
+
 TEST_F(StoreTest, CloneRangeSharesData) {
   run([&]() -> rt::Task<void> {
     EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
