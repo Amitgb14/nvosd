@@ -4,6 +4,11 @@ Measured on 2026-12-17, on one host, against BlueStore OSDs and MinIO.
 
 ## Conclusion
 
+**Update, 2026-12-21: nvstore, nvosd's store under Ceph's own OSD, keeps
+the lead over BlueStore**: 143 vs 167 ms a request with 4 prompts at once,
+level with nvosd-osd (141); see "nvstore: nvosd's store under Ceph's own
+OSD".
+
 **Update, 2026-12-18: on the current build nvosd is the fastest of the three
 end to end.** A 16k-token prompt loads in 177 ms from nvosd (BlueStore 208,
 MinIO 205), 138 ms with 1 MiB objects; with 4 or 8 prompts at once, 144-156
@@ -525,6 +530,64 @@ Notes:
   All hits covered the whole prompt.
 - `ram` (LMCache's own memory) stays 3-4 times faster than any store: a real
   deployment keeps it in front, and the store serves what does not fit.
+
+### nvstore: nvosd's store under Ceph's own OSD
+
+nvstore (branch nvosd/nvstore-design, docs/NVSTORE.md there) runs nvosd's
+store as an ObjectStore backend of the stock ceph-osd, so the OSD keeps
+all of Ceph's features. Measured on 2026-12-21 with the same driver, model,
+prompts and seed as above, on three clusters made one after the other by
+that branch's `scripts/nvstore-cluster.sh`, each with one monitor, one
+manager and **one OSD** (8 GiB image file on the same NVMe drive; nvstore
+on a zero-filled one) and a size-1 pool: nvstore (one shard), BlueStore,
+and nvosd-osd (one core). The cluster on CPUs 2-7, vLLM, LMCache and the
+driver on 0-1 and 8-15. Backends given as `nvstore-1=rados:kv1` (a pool
+of `$KV_CEPH_CONF`'s cluster). Raw data in
+`bench/kvcache/results/ttft-nvstore.jsonl`. MinIO was not rerun.
+
+Median time to first token in ms, per request:
+
+| Prompt | At once | Backend | Miss (prefill) | First hit | Repeat hits |
+|---|---|---|---|---|---|
+| 4096 | 1 | none | 295 | | |
+| 4096 | 1 | ram | 299 | 22 | 19 |
+| 4096 | 1 | nvstore-1 | 302 | **67** | **57** |
+| 4096 | 1 | bluestore-1 | 301 | 78 | 61 |
+| 4096 | 1 | nvosd-1 | 302 | 69 | 60 |
+| 4096 | 1 | nvstore-1+split | 301 | **57** | **46** |
+| 4096 | 1 | bluestore-1+split | 302 | 58 | 49 |
+| 4096 | 1 | nvosd-1+split | 302 | 61 | 48 |
+| 16384 | 1 | none | 1565 | | |
+| 16384 | 1 | ram | 1573 | 34 | 32 |
+| 16384 | 1 | nvstore-1 | 1578 | **208** | **187** |
+| 16384 | 1 | bluestore-1 | 1576 | 216 | 197 |
+| 16384 | 1 | nvosd-1 | 1577 | 226 | 191 |
+| 16384 | 1 | nvstore-1+split | 1574 | **152** | 146 |
+| 16384 | 1 | bluestore-1+split | 1578 | 157 | **144** |
+| 16384 | 1 | nvosd-1+split | 1578 | 189 | 172 |
+| 4096 | 4 | nvstore-1 | 749 | 143 | **140** |
+| 4096 | 4 | bluestore-1 | 749 | 167 | 162 |
+| 4096 | 4 | nvosd-1 | 751 | **141** | 148 |
+| 2048 | 8 | nvstore-1 | 638 | 141 | **137** |
+| 2048 | 8 | bluestore-1 | 643 | 160 | 143 |
+| 2048 | 8 | nvosd-1 | 636 | **140** | 142 |
+
+Samples as in the table above (one at a time: 3 or 2 prompts, 12 or 8
+repeat hits; at once: 12 or 24 requests per column). Every hit covered
+the whole prompt and gave the miss's first token.
+
+- **nvstore keeps nvosd's lead where it counts.** With 4 prompts at
+  once, 143 ms a request against 167 for BlueStore (14% less), level
+  with nvosd-osd (141); with 8, 141 against 160. One at a time, it is
+  the fastest of the three or level with BlueStore (16k with 1 MiB
+  objects: 152 vs 157 first hit, 146 vs 144 repeat).
+- **nvstore is level with or faster than nvosd-osd** here, though both
+  serve from one core: Ceph's OSD layer does not cost the KV cache's
+  large reads. nvosd-osd with 1 MiB objects at 16k (189 ms) is the
+  outlier; with 2 cores and 3 OSDs it was 133-138 ms above.
+- The gaps are smaller than on the 3-OSD cluster above (one OSD, one
+  copy, a small cluster): these rows are for comparing the three stores
+  with each other, not with the tables before.
 
 ## Method
 
