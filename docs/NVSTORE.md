@@ -298,18 +298,108 @@ Each step ends with something that runs.
 2. **Adapter, single shard.** `src/os/nvstore/` in a Ceph build: mount,
    transactions, reads, listing, omap, callbacks, statfs, meta.
    `ceph_test_objectstore` runs; fix until most of it passes.
+   *Done.* `src/nvstore/` here, built into Ceph by
+   `ceph-patches/0001-os-add-nvstore-backend.patch` (against v21.2.0) and
+   `scripts/build-ceph-nvstore.sh`. Ceph's threads hand each call to the
+   shard's reactor and wait for it; `queue_transactions` returns once the
+   transaction is applied and readable, and its commit callbacks go to
+   the collection's commit queue. Meta (fsid, type, whoami) are files in
+   the OSD directory, as BlueStore's; the store is `<dir>/block`. The
+   first run passed 73 of 77 tests; the rest found store bugs, now fixed
+   with tests here (a read right after a commit saw zeros until the data
+   I/O finished; a rename onto an object removed earlier in the same
+   transaction; `collection_list`'s `next` at the end bound).
 3. **All of `ceph_test_objectstore` passes**, then several shards, with
    the threading above.
+   *Done.* 79 of 80 pass with one shard and with four (the one skipped is
+   BlueFS's own), including two synthetic runs added for nvstore (50,000
+   random ops each, fsck after) and a PG merge across shards checked
+   before and after a remount. **But several shards do not work in a
+   cluster**: the OSD writes SnapMapper's object, in the meta collection,
+   inside PG transactions, so with snapshots a transaction needs two
+   shards at once, and the store cannot commit across shards atomically.
+   One shard is the default; `mkfs` refuses more unless
+   `nvstore_experimental_shards` is set. Several shards need either
+   cross-shard commits or SnapMapper's keys kept per PG.
 4. **A cluster.** ceph-volume and cephadm support; a 3-OSD cluster from
    our image; RBD, RADOS, an EC pool, a pg_num change up and down.
    `ceph_test_rados` with thrashing.
+   *Done on a small cluster, not with cephadm.* `scripts/nvstore-cluster.sh`
+   makes one monitor, one manager and two OSDs on 127.0.0.1 (nvstore,
+   BlueStore or nvosd-osd); `scripts/nvstore-cluster-check.sh` checks it.
+   On nvstore all pass: RADOS objects with data, xattrs and omap; an RBD
+   image imported and exported identical, and a snapshot unchanged by
+   4 KiB writes; a 2+1 EC pool; pg_num 16 -> 64 -> 8 with every object
+   checked; 4,000 `ceph_test_rados` ops with snapshots while OSDs were
+   killed with `kill -9` six times, clean after. Two gaps: the monitor
+   refuses `allow_ec_overwrites` unless every OSD is BlueStore (a check
+   in the monitor, which the patch does not change), so EC pools for RBD
+   or CephFS need a monitor change; ceph-volume and cephadm do not know
+   nvstore yet.
+   With OSD restarts, `ceph_test_rados` then failed in about half the
+   runs with stale omap keys. That was a Ceph v21.2.0 bug, on BlueStore
+   too: a copy_from that replaces an object marked its omap clean when
+   the source had none, so a replica that missed it kept its old keys
+   through recovery. `ceph-patches/0002` fixes it; the check `copyfrom`
+   reproduces it (fails on both stores without the patch, passes on
+   both with it).
 5. **Measure.** The KV-cache benchmark and the 4 KiB tests on nvstore,
    BlueStore and nvosd-osd, same host. Decides whether nvstore is worth
    shipping, and whether the read handoff needs a lock-free path.
+   *Done for RADOS, on the small cluster* (`scripts/nvstore-bench.sh`;
+   two OSDs of 3 GiB on image files on one NVMe drive, pool size 2,
+   `rados bench`, 15 s a workload, mean of 2 runs, durability `flush` on
+   all three):
+
+   | Workload | BlueStore | nvstore | nvstore, zero-filled image | nvosd-osd |
+   |---|---|---|---|---|
+   | 4 MiB writes, 16 in flight | 1.57 GB/s | 1.78 | **2.02** | 1.09 |
+   | 4 MiB reads, sequential | 4.28 GB/s | 4.41 | **4.67** | 3.90 |
+   | 4 MiB reads, random | 7.16 GB/s | 8.38 | **8.65** | 8.27 |
+   | 16 MiB writes, 8 in flight | 1.58 GB/s | 1.63 | **1.66** | 1.23 |
+   | 16 MiB reads | 2.59 GB/s | 2.64 | 3.16 | **3.20** |
+   | 4 KiB writes, 32 in flight | 1,948 IOPS | 3,547 | **4,300** | 3,013 |
+   | 4 KiB reads, random, 32 in flight | 161,839 IOPS | 144,056 | 143,974 | **168,776** |
+   | 4 KiB writes, one at a time | 4.66 ms | 11.43 | **2.46** | 6.70 |
+
+   nvstore is ahead of BlueStore on every write and large read, and 11%
+   behind on small random reads, where nvosd-osd, with its own OSD
+   layer, is ahead of both. The likely cost is the handoff from Ceph's
+   threads to the shard's reactor and back (not profiled); a lock-free
+   path is the thing to try.
+   One-at-a-time writes were slow on image files because XFS converts a
+   fallocated block on its first write, inside the next fdatasync; a
+   zero-filled image (as a raw device behaves) takes 2.46 ms, against
+   BlueStore's 4.66 (BlueStore and nvosd-osd were not measured on filled
+   images). nvosd-osd's large writes are slower than both here, with one
+   core per OSD. The KV-cache benchmark (vLLM and LMCache) was not run on
+   nvstore. Worth shipping: yes, for data pools, after the gaps below.
 6. **Memory and checksums.** Measure the index's memory; decide data
    pools only or an on-disk omap. Per-4 KiB read checksums.
+   *Done.* Measured with the store alone: about 1,350 bytes of memory per
+   object as the OSD writes them (with its 250-byte `_` attr and 30-byte
+   snapset), and about 350 bytes per omap key (38-byte key, 64-byte
+   value). A million 4 MiB objects (4 TB) is about 1.3 GiB, fine; RGW
+   bucket indexes or CephFS metadata, with millions of omap keys, are
+   not. Decision: **data pools only** for now; an on-disk omap is the
+   work that would lift it. Checksums: every 4 KiB block (store format 5;
+   4 bytes per block in the index); with `nvstore_verify_reads` (on by
+   default) every block read from disk is checked and a bad one returns
+   `-EIO`, which Ceph's OSD handles by reading the object from a replica
+   and rewriting it (not yet tried on the cluster). Blocks written by stores before format 5 are checked only
+   when read whole.
 7. **fsck and repair**, `ceph-objectstore-tool` support, upgrade tests
    between nvstore format versions.
+   *Done.* `Store::fsck` checks the index (extents inside their
+   allocations, allocations not overlapping, each shared allocation one
+   size and checksum, the bitmap, every object in a collection); deep
+   fsck reads every allocation and checks its checksums; repair removes
+   orphan objects. The adapter's `fsck()`/`repair()` run it on every
+   shard. `ceph-objectstore-tool` works on a stopped OSD (it needed
+   `mount_readonly()`): list-pgs, list, fsck, deep fsck, and a PG
+   exported, removed and imported back (check `tool`). Upgrades: the
+   store has had formats 3, 4 and 5; images of formats 3 and 4 are in
+   `tests/data` and open, replay and fsck clean in the unit tests.
 
 Steps 1 to 3 are the bulk of the work. Rough size, to be checked after
 step 1: the adapter a few thousand lines, the store changes about a
@@ -320,7 +410,12 @@ thousand.
 - **Speed**: if most of nvosd's gain is in its OSD layer, nvstore is
   slower than nvosd-osd and may not beat BlueStore by enough. Step 5
   answers this; steps 1–4 are needed before it can be measured.
-- **Omap in memory** (above): may limit nvstore to data pools.
+- **Omap in memory** (above): limits nvstore to data pools for now.
+- **One shard per OSD in a cluster** (step 3): an OSD uses one core for
+  its store; several need cross-shard commits.
+- **EC overwrites** are refused by the monitor for any store but
+  BlueStore; nvstore now checks every 4 KiB read, so the monitor's check
+  could accept it.
 - **Uneven shards**: fixed regions per core; a full shard makes the OSD
   full early.
 - **Keeping up with Ceph**: an out-of-tree patch against a fast-moving

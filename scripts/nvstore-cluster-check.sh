@@ -146,7 +146,7 @@ t_thrash() {
   wait $tp
   local rc=$?
   if [[ $rc == 0 ]]; then
-    ok "ceph_test_rados: 4000 ops checked, $kills OSD kills (kill -9) and restarts"
+    ok "ceph_test_rados: 4000 ops checked, $kills OSD restarts ($([[ ${THRASH_HOW:-kill} == kill ]] && echo "kill -9" || echo "clean stops"))"
   else
     bad "ceph_test_rados exit $rc ($kills kills): $(tail -3 "$work/thrash.log" | tr '\n' ' ')"
     cp "$work/thrash.log" "${THRASH_LOG:-/dev/null}" 2>/dev/null
