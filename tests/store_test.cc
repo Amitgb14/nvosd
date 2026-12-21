@@ -1529,6 +1529,163 @@ TEST_F(StoreTest, StoreOfTheOldFormatAcceptsCollectionsItNeverSaw) {
   });
 }
 
+// Rename, as Ceph's recovery uses it: an object written as a temp object,
+// its last piece written and the object renamed in one transaction. The
+// data moves with it (no copy); the old name is gone.
+TEST_F(StoreTest, RenameMovesAnObjectWithItsWritesInTheSameTransaction) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto tmp = obj_h("temp", 0x1, hobject_t::get_temp_pool(1));
+    auto fin = obj_h("final", 0x1);
+    const std::string a(8192, 'a'), b(4096, 'b');
+    {
+      auto s = co_await open();
+      Txn t1;
+      t1.write(tmp, 0, bl(a));
+      t1.omap_setkeys(tmp, {{"k", bl("v")}});
+      EXPECT_EQ(co_await s->commit(std::move(t1)), 0);
+      co_await s->checkpoint();
+      uint64_t used = s->stats().data_bytes_used;
+      Txn t2;
+      t2.write(tmp, 8192, bl(b));
+      t2.setattr(tmp, "_", bl("attr"));
+      t2.rename(ghobject_t(tmp), ghobject_t(fin));
+      t2.set_version(fin, 3);
+      EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+      EXPECT_EQ(s->lookup(tmp), nullptr);
+      EXPECT_EQ(co_await read_all(*s, fin), a + b);
+      EXPECT_EQ(s->stats().data_bytes_used, used + 4096);  // only the new piece
+      Txn t3;  // the old name, used again
+      t3.write(tmp, 0, bl("new temp"));
+      EXPECT_EQ(co_await s->commit(std::move(t3)), 0);
+      // no close: replay from the checkpoint taken before the rename
+    }
+    auto s = co_await open();
+    EXPECT_EQ(co_await read_all(*s, fin), a + b);
+    EXPECT_EQ(str(s->lookup(fin)->xattrs.at("_")), "attr");
+    EXPECT_EQ(str(s->lookup(fin)->omap.at("k")), "v");
+    EXPECT_EQ(s->lookup(fin)->version, 3u);
+    EXPECT_EQ(co_await read_all(*s, tmp), "new temp");
+
+    Txn exists;  // onto an object that exists: refused, nothing done
+    exists.write(obj("z"), 0, bl("z"));
+    exists.rename(ghobject_t(tmp), ghobject_t(fin));
+    EXPECT_EQ(co_await s->commit(std::move(exists)), -EEXIST);
+    EXPECT_EQ(s->lookup(obj("z")), nullptr);
+    EXPECT_EQ(co_await read_all(*s, tmp), "new temp");
+    Txn missing;  // of an object that is not there: nothing to do, as in BlueStore
+    missing.rename(ghobject_t(obj("nothing")), ghobject_t(obj("still nothing")));
+    EXPECT_EQ(co_await s->commit(std::move(missing)), 0);
+    EXPECT_EQ(s->lookup(obj("still nothing")), nullptr);
+    co_await s->close();
+  });
+}
+
+// clone_range: part of one object's data becomes part of another's,
+// shared (no copy), as the object was after the transaction's earlier ops.
+TEST_F(StoreTest, CloneRangeSharesData) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto src = obj("src"), dst = obj("dst");
+    const std::string a(4096, 'a'), b(4096, 'b'), c(4096, 'c'), x(16384, 'x');
+    {
+      auto s = co_await open();
+      Txn t1;
+      t1.write(src, 0, bl(a + b + c));
+      t1.write(src, 20480, bl("tail"));  // a hole at 12288..20480
+      t1.write(dst, 0, bl(x));
+      EXPECT_EQ(co_await s->commit(std::move(t1)), 0);
+      uint64_t used = s->stats().data_bytes_used;
+      Txn t2;
+      t2.clone_range(ghobject_t(src), ghobject_t(dst), 4096, 8192, 2048);  // b + c over x at 2048
+      EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+      std::string want = x;
+      want.replace(2048, 8192, b + c);
+      EXPECT_EQ(co_await read_all(*s, dst), want);
+      EXPECT_EQ(s->stats().data_bytes_used, used);  // shared, not copied
+
+      Txn t3;  // to src's end, past dst's, with src's hole: zeros
+      t3.clone_range(ghobject_t(src), ghobject_t(dst), 8192, 20484 - 8192, 16384);
+      EXPECT_EQ(co_await s->commit(std::move(t3)), 0);
+      want += c + std::string(8192, '\0') + "tail";
+      EXPECT_EQ(co_await read_all(*s, dst), want);
+
+      Txn t4;  // src written first in the same transaction: the clone has it
+      t4.write(src, 0, bl("NEW"));
+      t4.clone_range(ghobject_t(src), ghobject_t(obj("new")), 0, 4096, 0);
+      t4.write(src, 0, bl("LATER"));  // and not what comes after
+      EXPECT_EQ(co_await s->commit(std::move(t4)), 0);
+      EXPECT_EQ(co_await read_all(*s, obj("new")), "NEW" + a.substr(3));
+      // no close
+    }
+    auto s = co_await open();
+    auto got = co_await read_all(*s, dst);
+    EXPECT_EQ(got.size(), 16384u + 12292u);
+    EXPECT_EQ(got.substr(2048, 8192), b + c);
+    EXPECT_EQ(co_await read_all(*s, obj("new")), "NEW" + a.substr(3));
+    Txn t5;  // src overwritten: dst keeps its data
+    t5.write(src, 0, bl(std::string(12288, 'z')));
+    EXPECT_EQ(co_await s->commit(std::move(t5)), 0);
+    EXPECT_EQ((co_await read_all(*s, dst)).substr(2048, 8192), b + c);
+
+    Txn past;  // beyond src's end
+    past.clone_range(ghobject_t(src), ghobject_t(dst), 20000, 4096, 0);
+    EXPECT_EQ(co_await s->commit(std::move(past)), -EINVAL);
+    Txn none;
+    none.clone_range(ghobject_t(obj("none")), ghobject_t(dst), 0, 1, 0);
+    EXPECT_EQ(co_await s->commit(std::move(none)), -ENOENT);
+    co_await s->close();
+  });
+}
+
+// clone() too copies the object as the transaction's earlier ops left it.
+TEST_F(StoreTest, CloneSeesEarlierOpsOfItsTransaction) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    auto head = obj("head");
+    hobject_t snap = head;
+    snap.snap = 2;
+    Txn t;
+    t.write(head, 0, bl("first"));
+    t.setattr(head, "_", bl("1"));
+    t.clone(head, snap);
+    t.write(head, 0, bl("SECOND"));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    EXPECT_EQ(co_await read_all(*s, snap), "first");
+    EXPECT_EQ(str(s->lookup(snap)->xattrs.at("_")), "1");
+    EXPECT_EQ(co_await read_all(*s, head), "SECOND");
+    co_await s->close();
+  });
+}
+
+// With inline writes on: a small write that a later op of its transaction
+// clones goes to the data region (its place in the log is not known when
+// the clone is recorded), and both objects survive replay.
+TEST_F(StoreTest, InlineWriteClonedInItsTransaction) {
+  opts.inline_max = 16 << 10;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto a = obj("a"), b = obj("b"), c = obj("c");
+    {
+      auto s = co_await open();
+      Txn t;
+      t.write(a, 0, bl("small"));
+      t.clone_range(ghobject_t(a), ghobject_t(b), 0, 5, 0);
+      t.rename(ghobject_t(a), ghobject_t(c));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      EXPECT_EQ(co_await read_all(*s, b), "small");
+      EXPECT_EQ(co_await read_all(*s, c), "small");
+      EXPECT_EQ(s->lookup(a), nullptr);
+      // no close
+    }
+    auto s = co_await open();
+    EXPECT_EQ(co_await read_all(*s, b), "small");
+    EXPECT_EQ(co_await read_all(*s, c), "small");
+    co_await s->close();
+  });
+}
+
 TEST_F(StoreTest, UnshardedStoreIsShardZero) {
   run([&]() -> rt::Task<void> {
     EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);

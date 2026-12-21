@@ -135,6 +135,10 @@ enum RecKind : uint8_t {
   // A collection exists with these split bits; a collection is gone. Both
   // set state, as replay onto a fuzzy checkpoint needs.
   rCollSet, rCollRm,
+  // Part of the destination's data: its extents in [off, off + state->size)
+  // become state's (offsets in the destination), the size grows to cover
+  // them. Sets state too.
+  rCloneRange,
 };
 constexpr uint64_t kInlinePerRecord = 64 << 10;  // inline data in one record
 
@@ -147,7 +151,7 @@ struct RecOp {
   std::string name, name2;
   ceph::bufferlist data;
   std::map<std::string, ceph::bufferlist> kv;
-  std::shared_ptr<Onode> state;  // rClone
+  std::shared_ptr<Onode> state;  // rClone, rCloneRange
   coll_t cid;                    // rCollSet, rCollRm
   int bits = 0;                  // rCollSet
 };
@@ -914,6 +918,20 @@ struct Store::Impl {
       case rOmapHeader:
         decode(op.data, p);
         break;
+      case rCloneRange: {
+        decode(op.off, p);
+        auto st = std::make_shared<Onode>();
+        decode(st->size, p);
+        uint32_t n;
+        decode(n, p);
+        while (n--) {
+          uint64_t off;
+          decode(off, p);
+          decode_extent(st->extents[off], p);
+        }
+        op.state = std::move(st);
+        break;
+      }
       case rClone: {
         auto st = std::make_shared<Onode>();
         decode(st->size, p);
@@ -1050,6 +1068,116 @@ struct Store::Impl {
         punch(on, 0, UINT64_MAX, lsn);
         on = *op.state;
         for (auto& [off, e] : on.extents) mark_used(e);
+        break;
+      }
+      case rCloneRange: {
+        auto& on = get_onode(oid);
+        punch(on, op.off, op.off + op.state->size, lsn);
+        for (auto& [off, e] : op.state->extents) {
+          mark_used(e);
+          on.extents.emplace(off, e);
+        }
+        on.size = std::max(on.size, op.off + op.state->size);
+        break;
+      }
+    }
+  }
+
+  // [lo, hi) out of an object's extent map, for a state that is no part of
+  // the index (no references taken or dropped): punch() without accounting.
+  static void punch_state(Onode& on, uint64_t lo, uint64_t hi) {
+    if (lo >= hi) return;
+    auto it = on.extents.lower_bound(lo);
+    if (it != on.extents.begin()) {
+      auto prev = std::prev(it);
+      if (prev->first + prev->second.len > lo) it = prev;
+    }
+    std::vector<std::pair<uint64_t, Extent>> keep;
+    while (it != on.extents.end() && it->first < hi) {
+      uint64_t s = it->first, e = s + it->second.len;
+      Extent x = it->second;
+      it = on.extents.erase(it);
+      if (s < lo) {
+        Extent l = x;
+        l.len = lo - s;
+        keep.emplace_back(s, l);
+      }
+      if (e > hi) {
+        Extent rr = x;
+        rr.skip = x.skip + (hi - s);
+        rr.len = e - hi;
+        keep.emplace_back(hi, rr);
+      }
+    }
+    for (auto& [o, x] : keep) on.extents.emplace(o, x);
+  }
+  // What a recorded op does to one object's state (none: no object), as
+  // apply() does it to the index. commit() uses it to know an object as the
+  // transaction's earlier ops leave it.
+  static void apply_state(std::optional<Onode>& st, const RecOp& op) {
+    auto on = [&]() -> Onode& {
+      if (!st) st.emplace();
+      return *st;
+    };
+    switch (op.kind) {
+      case rTouch:
+        on();
+        break;
+      case rWrite: case rWriteInline: {
+        auto& o = on();
+        punch_state(o, op.off, op.off + op.e.len);
+        o.extents.emplace(op.off, op.e);
+        o.size = std::max(o.size, op.off + op.e.len);
+        break;
+      }
+      case rTruncate: {
+        auto& o = on();
+        if (op.off < o.size) punch_state(o, op.off, o.size);
+        o.size = op.off;
+        break;
+      }
+      case rRemove:
+        st.reset();
+        break;
+      case rSetAttr:
+        on().xattrs[op.name] = op.data;
+        break;
+      case rRmAttr:
+        if (st) st->xattrs.erase(op.name);
+        break;
+      case rRmAttrs:
+        if (st) st->xattrs.clear();
+        break;
+      case rVersion:
+        on().version = op.off;
+        break;
+      case rOmapSet:
+        for (auto& [k, v] : op.kv) on().omap[k] = v;
+        break;
+      case rOmapRm:
+        if (st)
+          for (auto& [k, v] : op.kv) st->omap.erase(k);
+        break;
+      case rOmapRmRange:
+        if (st) st->omap.erase(st->omap.lower_bound(op.name), st->omap.lower_bound(op.name2));
+        break;
+      case rOmapClear:
+        if (st) {
+          st->omap.clear();
+          st->omap_header.clear();
+        }
+        break;
+      case rOmapHeader:
+        on().omap_header = op.data;
+        break;
+      case rClone:
+        st = *op.state;
+        break;
+      case rCloneRange: {
+        auto& o = on();
+        punch_state(o, op.off, op.off + op.state->size);
+        for (auto& [off, e] : op.state->extents) o.extents.emplace(off, e);
+        o.size = std::max(o.size, op.off + op.state->size);
         break;
       }
     }
@@ -1676,8 +1804,14 @@ struct Store::Impl {
         case Txn::kRmAttr: case Txn::kRmAttrs: case Txn::kOmapRm: case Txn::kOmapRmRange:
         case Txn::kOmapClear:
           break;  // these do not create the object
-        case Txn::kClone:
+        case Txn::kClone: case Txn::kCloneRange:
           if (need_exist) made[op.oid2] = true;
+          break;
+        case Txn::kRename:  // when `from` exists; if not, nothing changes
+          if (need_exist && (made.count(op.oid) ? made[op.oid] : objects.count(op.oid) > 0)) {
+            made[op.oid] = false;
+            made[op.oid2] = true;
+          }
           break;
         default:  // the rest create the object if it is not there
           if (need_exist) made[op.oid] = true;
@@ -1689,8 +1823,11 @@ struct Store::Impl {
 
   rt::Task<int> commit(Txn txn) {
     if (failed) co_return -EIO;
+    bool captures = false;  // ops that read an object's state: see below
     for (auto& op : txn.ops_)
-      if (op.kind >= Txn::kMkColl) {
+      captures |= op.kind == Txn::kClone || op.kind == Txn::kCloneRange || op.kind == Txn::kRename;
+    for (auto& op : txn.ops_)
+      if (Txn::is_coll_op(op.kind)) {
         if (int r = check_colls(txn); r < 0) co_return r;
         break;
       }
@@ -1717,8 +1854,62 @@ struct Store::Impl {
       r.oid = std::move(op.oid);
       return r;
     };
+    // Gives back the blocks taken for this transaction's writes so far.
+    auto undo = [&] {
+      for (auto& d : data) set_bits((d.off - sb.data_off) / kBlock, d.buf.size() / kBlock, false);
+    };
+    // Clones, clone ranges and renames record their source's state as the
+    // transaction's earlier ops leave it: those sources, as the ops go
+    // (none: the object does not exist), apart from the index, which the
+    // ops reach only once the record is made.
+    std::set<ghobject_t> sources;
+    std::map<ghobject_t, std::optional<Onode>> view;
+    std::map<ghobject_t, size_t> last_read;  // source -> index of the last op that reads it
+    if (captures)
+      for (size_t i = 0; i < txn.ops_.size(); ++i)
+        if (auto& op = txn.ops_[i];
+            op.kind == Txn::kClone || op.kind == Txn::kCloneRange || op.kind == Txn::kRename) {
+          sources.insert(op.oid);
+          last_read[op.oid] = i;
+        }
+    size_t op_index = 0;
+    auto state_of = [&](const ghobject_t& o) -> const Onode* {
+      if (auto v = view.find(o); v != view.end()) return v->second ? &*v->second : nullptr;
+      auto it = objects.find(o);
+      return it == objects.end() ? nullptr : &it->second;
+    };
+    auto track = [&](size_t from) {
+      for (size_t i = from; i < recops.size(); ++i) {
+        const RecOp& r = recops[i];
+        if (r.kind == rCollSet || r.kind == rCollRm || !sources.count(r.oid)) continue;
+        auto [v, fresh] = view.try_emplace(r.oid);
+        if (fresh)
+          if (auto it = objects.find(r.oid); it != objects.end()) v->second = it->second;
+        apply_state(v->second, r);
+      }
+    };
+    // The record of "dst is now this whole object".
+    auto record_clone = [&](const ghobject_t& dst, std::shared_ptr<Onode> st) {
+      encode((uint8_t)rClone, ops);
+      encode_oid(dst, ops);
+      encode(st->size, ops);
+      encode(st->version, ops);
+      encode(uint32_t(st->extents.size()), ops);
+      for (auto& [off, e] : st->extents) {
+        encode(off, ops);
+        encode_extent(e, ops);
+      }
+      encode(st->xattrs, ops);
+      encode(st->omap, ops);
+      encode(st->omap_header, ops);
+      auto& r = recops.emplace_back();
+      r.kind = rClone;
+      r.oid = dst;
+      r.state = std::move(st);
+    };
     for (auto& op : txn.ops_) {
       ++nops;
+      const size_t first_rec = recops.size();
       switch (op.kind) {
         case Txn::kTouch:
           encode((uint8_t)rTouch, ops);
@@ -1733,7 +1924,13 @@ struct Store::Impl {
             break;
           }
           uint64_t nb = blocks_for(op.data.length());
-          if (op.data.length() <= opts.inline_max && inline_bytes + nb * kBlock <= kInlinePerRecord) {
+          // Not when a later op of this transaction reads the object (a
+          // clone of it): an inline extent's place in the log is known only
+          // once the record has its place.
+          auto lr = last_read.find(op.oid);
+          bool read_later = lr != last_read.end() && lr->second > op_index;
+          if (!read_later && op.data.length() <= opts.inline_max &&
+              inline_bytes + nb * kBlock <= kInlinePerRecord) {
             // In the record: one I/O for the whole commit.
             rt::AlignedBuf b(nb * kBlock, rt::AlignedBuf::Uninit{});
             op.data.begin().copy(op.data.length(), b.data());
@@ -1759,7 +1956,7 @@ struct Store::Impl {
             // No run that long: the write goes in pieces, one record each,
             // into whatever runs are free.
             if (used_blocks + nb > nblocks) {
-              for (auto& d : data) set_bits((d.off - sb.data_off) / kBlock, d.buf.size() / kBlock, false);
+              undo();
               co_return -ENOSPC;
             }
             uint64_t done = 0, len = op.data.length();
@@ -1768,7 +1965,7 @@ struct Store::Impl {
               uint64_t got = 0;
               uint64_t pat = allocate_some(blocks_for(len - done), &got);
               if (!pat) {  // cannot happen after the check above; be safe
-                for (auto& d : data) set_bits((d.off - sb.data_off) / kBlock, d.buf.size() / kBlock, false);
+                undo();
                 co_return -ENOSPC;
               }
               uint64_t plen = std::min(len - done, got * kBlock);
@@ -1891,27 +2088,73 @@ struct Store::Impl {
           rec(rOmapHeader, op).data = std::move(op.data);
           break;
         case Txn::kClone: {
-          auto src = objects.find(op.oid);
-          if (src == objects.end()) {
-            for (auto& d : data) set_bits((d.off - sb.data_off) / kBlock, d.buf.size() / kBlock, false);
+          const Onode* src = state_of(op.oid);
+          if (!src) {
+            undo();
             co_return -ENOENT;
           }
-          auto st = std::make_shared<Onode>(src->second);
-          encode((uint8_t)rClone, ops);
-          encode_oid(op.oid2, ops);
-          encode(st->size, ops);
-          encode(st->version, ops);
-          encode(uint32_t(st->extents.size()), ops);
-          for (auto& [off, e] : st->extents) {
-            encode(off, ops);
-            encode_extent(e, ops);
+          record_clone(op.oid2, std::make_shared<Onode>(*src));
+          break;
+        }
+        case Txn::kRename: {
+          const Onode* src = state_of(op.oid);
+          if (!src) {  // nothing to rename
+            --nops;
+            break;
           }
-          encode(st->xattrs, ops);
-          encode(st->omap, ops);
-          encode(st->omap_header, ops);
+          if (state_of(op.oid2)) {
+            undo();
+            co_return -EEXIST;
+          }
+          // The destination takes the whole object, then the source goes:
+          // its extents keep their references throughout.
+          record_clone(op.oid2, std::make_shared<Onode>(*src));
+          encode((uint8_t)rRemove, ops);
+          encode_oid(op.oid, ops);
+          rec(rRemove, op);
+          ++nops;
+          break;
+        }
+        case Txn::kCloneRange: {
+          const Onode* src = state_of(op.oid);
+          if (!src) {
+            undo();
+            co_return -ENOENT;
+          }
+          if (op.off + op.len > src->size) {
+            undo();
+            co_return -EINVAL;
+          }
+          // src's pieces in [off, off + len), at their places in dst.
+          auto st = std::make_shared<Onode>();
+          st->size = op.len;
+          const uint64_t lo = op.off, hi = op.off + op.len;
+          auto e = src->extents.lower_bound(lo);
+          if (e != src->extents.begin()) {
+            auto prev = std::prev(e);
+            if (prev->first + prev->second.len > lo) e = prev;
+          }
+          for (; e != src->extents.end() && e->first < hi; ++e) {
+            uint64_t a = std::max(lo, e->first), b = std::min(hi, e->first + e->second.len);
+            if (a >= b) continue;
+            Extent x = e->second;
+            x.skip += a - e->first;
+            x.len = b - a;
+            st->extents.emplace(op.off2 + (a - lo), x);
+          }
+          encode((uint8_t)rCloneRange, ops);
+          encode_oid(op.oid2, ops);
+          encode(op.off2, ops);
+          encode(st->size, ops);
+          encode(uint32_t(st->extents.size()), ops);
+          for (auto& [off, x] : st->extents) {
+            encode(off, ops);
+            encode_extent(x, ops);
+          }
           auto& r = recops.emplace_back();
-          r.kind = rClone;
-          r.oid = std::move(op.oid2);
+          r.kind = rCloneRange;
+          r.oid = op.oid2;
+          r.off = op.off2;
           r.state = std::move(st);
           break;
         }
@@ -1947,6 +2190,8 @@ struct Store::Impl {
           break;
         }
       }
+      if (!sources.empty()) track(first_rec);
+      ++op_index;
     }
     auto pt1 = std::chrono::steady_clock::now();
     encode(nops, payload);

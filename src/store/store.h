@@ -147,11 +147,33 @@ class Txn {
     ops_.push_back(std::move(op));
   }
   void omap_clear(const ghobject_t& o) { ops_.emplace_back(kOmapClear, o); }
-  // dst becomes a copy of src as it was before this transaction (data
-  // shared, not copied): size, version, data, xattrs, omap.
+  // dst becomes a copy of src as the transaction's earlier ops leave it
+  // (data shared, not copied): size, version, data, xattrs, omap.
+  // -ENOENT if src does not exist.
   void clone(const ghobject_t& src, const ghobject_t& dst) {
     Op op(kClone, src);
     op.oid2 = dst;
+    ops_.push_back(std::move(op));
+  }
+  // dst's bytes [dstoff, dstoff + len) become src's [srcoff, srcoff + len),
+  // shared, with src as the earlier ops leave it; dst grows to cover them.
+  // -ENOENT if src does not exist, -EINVAL if the range passes its end.
+  void clone_range(const ghobject_t& src, const ghobject_t& dst, uint64_t srcoff, uint64_t len,
+                   uint64_t dstoff) {
+    Op op(kCloneRange, src);
+    op.oid2 = dst;
+    op.off = srcoff;
+    op.len = len;
+    op.off2 = dstoff;
+    ops_.push_back(std::move(op));
+  }
+  // The object called `from` is called `to` from now on, with its data,
+  // attrs and omap (nothing is copied). -EEXIST if `to` exists; nothing is
+  // done if `from` does not exist (Ceph's collection_move_rename and
+  // try_rename, as BlueStore does them).
+  void rename(const ghobject_t& from, const ghobject_t& to) {
+    Op op(kRename, from);
+    op.oid2 = to;
     ops_.push_back(std::move(op));
   }
   void omap_setheader(const ghobject_t& o, ceph::bufferlist h) {
@@ -205,13 +227,16 @@ class Txn {
     kTouch = 1, kWrite, kTruncate, kRemove, kSetAttr, kRmAttr, kVersion,
     kRmAttrs, kOmapSet, kOmapRm, kOmapRmRange, kOmapClear, kOmapHeader, kClone,
     kMkColl, kRmColl, kCollBits, kSplitColl, kMergeColl,
+    kCloneRange, kRename,
   };
+  static bool is_coll_op(Kind k) { return k >= kMkColl && k <= kMergeColl; }
   struct Op {
     Op(Kind k, const ghobject_t& o) : kind(k), oid(o) {}
     Kind kind;
     ghobject_t oid;
-    ghobject_t oid2;  // kClone: the destination
+    ghobject_t oid2;  // kClone, kCloneRange, kRename: the destination
     uint64_t off = 0;
+    uint64_t len = 0, off2 = 0;  // kCloneRange: length, destination offset
     ceph::bufferlist data;
     std::string name, name2;
     std::map<std::string, ceph::bufferlist> kv;  // omap keys (values unused for kOmapRm)
