@@ -7,6 +7,8 @@
 #include <unistd.h>
 
 #include <future>
+#include <set>
+#include <sstream>
 
 #include "common/Formatter.h"
 #include "common/JSONFormatter.h"
@@ -37,7 +39,9 @@ struct NvStore::Shard {
 };
 
 struct NvStore::Collection : public ObjectStore::CollectionImpl {
-  Shard* shard;
+  // Changes only while Ceph sends nothing else to the collection (before
+  // its creation, or for a merge).
+  std::atomic<Shard*> shard;
   ContextQueue* commit_queue = nullptr;
   // Transactions queued and committed on this collection, by number:
   // flush_commit() callbacks wait for the number queued when they came.
@@ -243,6 +247,10 @@ int NvStore::mount() {
     for (auto& c : ls) colls_[c] = ceph::make_ref<Collection>(cct, c, s.get());
   }
   l.unlock();
+  if ((r = finish_move()) < 0) {
+    stop_shards();
+    return r;
+  }
   finisher_.start();
   mounted_ = true;
   return 0;
@@ -336,8 +344,8 @@ ObjectStore::CollectionHandle NvStore::open_collection(const coll_t& cid) {
   if (it == colls_.end()) return {};
   // A handle made by create_new_collection, for a collection that its
   // transaction has not created (yet): not there.
-  if (!call_on(*it->second->shard, [&] { return it->second->shard->store->collection_exists(cid); }))
-    return {};
+  Shard* sh = it->second->shard;
+  if (!call_on(*sh, [&] { return sh->store->collection_exists(cid); })) return {};
   return it->second;
 }
 
@@ -600,6 +608,144 @@ int NvStore::omap_iterate(CollectionHandle& ch, const ghobject_t& oid, omap_iter
   }
 }
 
+// Shards
+
+void NvStore::place_collections(Shard* target, std::vector<Transaction>& tls) {
+  std::set<coll_t> created, named;
+  for (auto& t : tls)
+    for (auto i = t.begin(); i.have_op();) {
+      auto* o = i.decode_op();
+      if (o->op == Transaction::OP_NOP) continue;
+      named.insert(i.get_cid(o->cid));
+      if (o->op == Transaction::OP_MKCOLL) created.insert(i.get_cid(o->cid));
+      if (o->op == Transaction::OP_SPLIT_COLLECTION2 || o->op == Transaction::OP_MERGE_COLLECTION ||
+          o->op == Transaction::OP_COLL_MOVE_RENAME)
+        named.insert(i.get_cid(o->dest_cid));
+    }
+  for (auto& cid : named) {
+    std::unique_lock l(coll_lock_);
+    auto& c = colls_[cid];
+    if (!c) c = ceph::make_ref<Collection>(cct, cid, target);
+    Shard* at = c->shard;
+    if (at == target) continue;
+    if (created.count(cid) &&
+        !call_on(*at, [&] { return at->store->collection_exists(cid); })) {
+      c->shard = target;  // a new collection: no objects to move
+      continue;
+    }
+    l.unlock();
+    if (int r = move_collection(cid, at, target); r < 0) {
+      derr << __func__ << " moving " << cid << " from shard " << at->id << " to " << target->id
+           << ": " << cpp_strerror(r) << dendl;
+      ceph_abort_msg("nvstore: cannot move a collection between shards");
+    }
+  }
+}
+
+// The objects of a collection, as Ceph lists them.
+static std::vector<ghobject_t> list_all(Store& st, const coll_t& cid) {
+  std::vector<ghobject_t> all;
+  ghobject_t start, next;
+  while (true) {
+    std::vector<ghobject_t> ls;
+    if (st.collection_list(cid, start, ghobject_t::get_max(), 4096, &ls, &next) < 0) break;
+    all.insert(all.end(), ls.begin(), ls.end());
+    if (next.is_max()) break;
+    start = next;
+  }
+  return all;
+}
+
+int NvStore::move_collection(const coll_t& cid, Shard* from, Shard* to) {
+  dout(1) << __func__ << " " << cid << " shard " << from->id << " -> " << to->id << dendl;
+  // The note says what to finish after a crash: the copy on `to` is one
+  // transaction, so if the collection is there, the copy is whole.
+  if (int r = write_meta("nvstore_move", stringify(cid) + " " + stringify(from->id) + " " +
+                                             stringify(to->id));
+      r < 0)
+    return r;
+  int bits = call_on(*from, [&] { return from->store->collection_bits(cid); });
+  if (bits < 0) return bits;
+  auto objs = call_on(*from, [&] { return list_all(*from->store, cid); });
+  Txn copy;
+  copy.create_collection(cid, bits);
+  for (auto& o : objs) {
+    // The object's state, copied on its shard's thread.
+    struct State {
+      uint64_t size = 0, version = 0;
+      std::vector<std::pair<uint64_t, uint64_t>> ranges;
+      std::map<std::string, ceph::bufferlist> xattrs, omap;
+      ceph::bufferlist header;
+    };
+    State st = call_on(*from, [&] {
+      State x;
+      auto* on = from->store->lookup(o);
+      if (!on) return x;
+      x.size = on->size;
+      x.version = on->version;
+      for (auto& [off, e] : on->extents) x.ranges.emplace_back(off, e.len);
+      for (auto& [k, v] : on->xattrs) x.xattrs[k] = copy_of(v);
+      for (auto& [k, v] : on->omap) x.omap[k] = copy_of(v);
+      x.header = copy_of(on->omap_header);
+      return x;
+    });
+    copy.touch(o);
+    for (auto& [off, len] : st.ranges) {
+      ceph::bufferlist bl;
+      int r = call_on(*from, [&]() -> rt::Task<int> { co_return co_await from->store->read(o, off, len, &bl); });
+      if (r < 0) return r;
+      copy.write(o, off, std::move(bl));
+    }
+    copy.truncate(o, st.size);
+    if (st.version) copy.set_version(o, st.version);
+    for (auto& [k, v] : st.xattrs) copy.setattr(o, k, v);
+    if (!st.omap.empty()) copy.omap_setkeys(o, std::move(st.omap));
+    if (st.header.length()) copy.omap_setheader(o, std::move(st.header));
+  }
+  int r = call_on(*to, [&]() -> rt::Task<int> { co_return co_await to->store->commit(std::move(copy)); });
+  if (r < 0) return r;
+  {
+    std::unique_lock l(coll_lock_);
+    colls_[cid]->shard = to;
+  }
+  Txn drop;
+  for (auto& o : objs) drop.remove(o);
+  drop.remove_collection(cid);
+  r = call_on(*from, [&]() -> rt::Task<int> { co_return co_await from->store->commit(std::move(drop)); });
+  if (r < 0) return r;
+  return ::unlinkat(AT_FDCWD, (path + "/nvstore_move").c_str(), 0) < 0 ? -errno : 0;
+}
+
+int NvStore::finish_move() {
+  std::string v;
+  if (read_meta("nvstore_move", &v) < 0) return 0;
+  std::istringstream is(v);
+  std::string c;
+  unsigned from = 0, to = 0;
+  is >> c >> from >> to;
+  coll_t cid;
+  if (!cid.parse(c) || from >= shards_.size() || to >= shards_.size()) {
+    derr << __func__ << " bad nvstore_move note: " << v << dendl;
+    return -EINVAL;
+  }
+  Shard* f = shards_[from].get();
+  Shard* t = shards_[to].get();
+  bool copied = call_on(*t, [&] { return t->store->collection_exists(cid); });
+  bool left = call_on(*f, [&] { return f->store->collection_exists(cid); });
+  dout(1) << __func__ << " " << cid << " copied " << copied << " left " << left << dendl;
+  if (copied && left) {  // finish: the copy is whole, drop the original
+    auto objs = call_on(*f, [&] { return list_all(*f->store, cid); });
+    Txn drop;
+    for (auto& o : objs) drop.remove(o);
+    drop.remove_collection(cid);
+    int r = call_on(*f, [&]() -> rt::Task<int> { co_return co_await f->store->commit(std::move(drop)); });
+    if (r < 0) return r;
+    std::unique_lock l(coll_lock_);
+    colls_[cid] = ceph::make_ref<Collection>(cct, cid, t);
+  }
+  return ::unlinkat(AT_FDCWD, (path + "/nvstore_move").c_str(), 0) < 0 ? -errno : 0;
+}
+
 // Transactions
 
 int NvStore::queue_transactions(CollectionHandle& ch, std::vector<Transaction>& tls,
@@ -607,22 +753,9 @@ int NvStore::queue_transactions(CollectionHandle& ch, std::vector<Transaction>& 
   Collection* c = coll(ch);
   Shard& s = *c->shard;
   auto txn = std::make_shared<Txn>();
+  if (shards_.size() > 1) place_collections(&s, tls);
   for (auto& t : tls) {
     std::string err;
-    // Collections the transaction names must be on this shard; a split
-    // child takes its parent's.
-    for (auto i = t.begin(); i.have_op();) {
-      auto* o = i.decode_op();
-      if (o->op == Transaction::OP_SPLIT_COLLECTION2) {
-        coll_t parent = i.get_cid(o->cid), child = i.get_cid(o->dest_cid);
-        std::unique_lock l(coll_lock_);
-        auto pit = colls_.find(parent);
-        auto& cr = colls_[child];
-        Shard* ps = pit != colls_.end() ? pit->second->shard : &s;
-        if (!cr) cr = ceph::make_ref<Collection>(cct, child, ps);
-        else cr->shard = ps;
-      }
-    }
     if (int r = nvosd::store::from_ceph(t, txn.get(), &err); r < 0) {
       derr << __func__ << " " << err << dendl;
       ceph_abort_msg("nvstore: unsupported transaction");

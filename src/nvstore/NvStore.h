@@ -119,6 +119,14 @@ class NvStore : public ObjectStore {
   std::string block_path() const { return path + "/block"; }
   int start_shards(unsigned n);
   void stop_shards();
+  // Moves a collection, with its objects, to another shard (a transaction
+  // names collections on two shards: a PG merge, mostly). Crash-safe with
+  // finish_move() at mount.
+  int move_collection(const coll_t& cid, Shard* from, Shard* to);
+  int finish_move();
+  // Before a transaction on `target`: collections it creates go there,
+  // collections it names that are elsewhere move there.
+  void place_collections(Shard* target, std::vector<Transaction>& tls);
   Shard* shard_of(const coll_t& cid);
   Collection* coll(CollectionHandle& c);
 

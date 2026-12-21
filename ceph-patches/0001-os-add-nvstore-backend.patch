@@ -141,7 +141,7 @@ index 67a00c910..91a65864b 100644
    DESTINATION ${CMAKE_INSTALL_BINDIR})
  
 diff --git a/src/test/objectstore/store_test.cc b/src/test/objectstore/store_test.cc
-index f5ae63a36..cd86b6416 100644
+index f5ae63a36..b7f0ab08e 100644
 --- a/src/test/objectstore/store_test.cc
 +++ b/src/test/objectstore/store_test.cc
 @@ -5902,6 +5902,19 @@ TEST_P(StoreTest, Synthetic) {
@@ -164,7 +164,95 @@ index f5ae63a36..cd86b6416 100644
  class SyntheticMatrixSharding: public MatrixTest {};
  TEST_P(SyntheticMatrixSharding, Test)
  {
-@@ -7677,6 +7690,9 @@ INSTANTIATE_TEST_SUITE_P(
+@@ -7128,6 +7141,87 @@ void test_merge_skewed(ObjectStore *store,
+   }
+ }
+ 
++#if defined(WITH_NVSTORE)
++// nvstore keeps each collection on one shard: PGs 0 and 1 are on
++// different shards (with nvstore_shards >= 2), PGs 2 and 6 on the same one.
++// After a merge, the objects of both keep their data, attrs and omap, also
++// after a remount.
++TEST_P(StoreTest, NvstoreMergeAcrossShards) {
++  if (string(GetParam()) != "nvstore") GTEST_SKIP() << "nvstore only";
++  struct Case { unsigned pa, pb, bits; };  // bits: of both before the merge
++  for (auto [pa, pb, bits] : {Case{0, 1, 1}, Case{2, 6, 3}}) {
++    coll_t a(spg_t(pg_t(pa, 0), shard_id_t::NO_SHARD));
++    coll_t b(spg_t(pg_t(pb, 0), shard_id_t::NO_SHARD));
++    auto cha = store->create_new_collection(a);
++    auto chb = store->create_new_collection(b);
++    auto obj = [&](unsigned ps, unsigned i) {
++      return ghobject_t(hobject_t(sobject_t("o" + stringify(ps) + "_" + stringify(i), CEPH_NOSNAP),
++                                  "", (i << bits) | ps, 0, ""));
++    };
++    bufferlist data, attr, val, hdr;
++    data.append(std::string(10000, 'd'));
++    attr.append("attr");
++    val.append("val");
++    hdr.append("hdr");
++    set<ghobject_t> all;
++    for (auto [c, ch, ps] : {std::tuple{a, cha, pa}, std::tuple{b, chb, pb}}) {
++      ObjectStore::Transaction t;
++      t.create_collection(c, bits);
++      for (unsigned i = 0; i < 300; ++i) {
++        auto o = obj(ps, i);
++        all.insert(o);
++        t.write(c, o, 4096, data.length(), data);
++        t.setattr(c, o, "a", attr);
++        t.omap_setkeys(c, o, {{"k", val}});
++        t.omap_setheader(c, o, hdr);
++      }
++      ASSERT_EQ(queue_transaction(store, ch, std::move(t)), 0);
++    }
++    {
++      ObjectStore::Transaction t;
++      t.merge_collection(b, a, bits - 1);
++      ASSERT_EQ(queue_transaction(store, cha, std::move(t)), 0);
++    }
++    for (int pass = 0; pass < 2; ++pass) {
++      if (pass == 1) {
++        cha.reset();
++        chb.reset();
++        ASSERT_EQ(store->umount(), 0);
++        ASSERT_EQ(store->mount(), 0);
++        cha = store->open_collection(a);
++        ASSERT_TRUE(cha);
++      }
++      ASSERT_FALSE(store->collection_exists(b));
++      ASSERT_EQ(store->collection_bits(cha), (int)bits - 1);
++      vector<ghobject_t> ls;
++      collection_list(store, cha, ghobject_t(), ghobject_t::get_max(), INT_MAX, &ls, 0);
++      ASSERT_EQ(set<ghobject_t>(ls.begin(), ls.end()), all);
++      for (auto& o : all) {
++        struct stat st;
++        ASSERT_EQ(store->stat(cha, o, &st), 0);
++        ASSERT_EQ(st.st_size, 4096 + 10000);
++        bufferlist got;
++        ASSERT_EQ(store->read(cha, o, 4096, data.length(), got), (int)data.length());
++        ASSERT_TRUE(bl_eq(got, data));
++        bufferptr bp;
++        ASSERT_EQ(store->getattr(cha, o, "a", bp), 0);
++        ASSERT_EQ(std::string(bp.c_str(), bp.length()), "attr");
++        bufferlist h;
++        map<string, bufferlist> kv;
++        ASSERT_EQ(store->omap_get(cha, o, &h, &kv), 0);
++        ASSERT_TRUE(bl_eq(h, hdr));
++        ASSERT_EQ(kv.size(), 1u);
++        ASSERT_TRUE(bl_eq(kv["k"], val));
++      }
++    }
++    ObjectStore::Transaction t;
++    for (auto& o : all) t.remove(a, o);
++    t.remove_collection(a);
++    ASSERT_EQ(queue_transaction(store, cha, std::move(t)), 0);
++  }
++}
++#endif
++
+ TEST_P(StoreTest, MergeSkewed) {
+   if (string(GetParam()) != "filestore")
+     return;
+@@ -7677,6 +7771,9 @@ INSTANTIATE_TEST_SUITE_P(
      "memstore"
  #if defined(WITH_BLUESTORE)
      , "bluestore"
@@ -174,7 +262,7 @@ index f5ae63a36..cd86b6416 100644
  #endif
      ));
  
-@@ -12836,6 +12852,11 @@ int main(int argc, char **argv) {
+@@ -12836,6 +12933,11 @@ int main(int argc, char **argv) {
    g_ceph_context->_conf.set_val_or_die("bluefs_check_volume_selector_on_mount", "true");
  
    g_ceph_context->_conf.set_val_or_die("bdev_debug_aio", "true");
