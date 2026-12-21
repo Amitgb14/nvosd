@@ -1,0 +1,31 @@
+From: nvosd
+Subject: [PATCH] osd: a copy_from that replaces an object marks all of it dirty
+
+finish_copyfrom() removes an existing destination and makes it again (a
+REPLACE log entry), but marked the omap dirty only when the source has
+omap. Copying an object without omap over one with omap, while a
+replica is down, then left the omap marked clean: recovery pushed the
+replica only the data, and it kept the old omap keys. They stay hidden
+while the object's info says it has no omap, and come back with the next
+key set (ceph_test_rados: "omap.size() is 40 and old is 20"). Seen on
+BlueStore and on nvstore. Reproduced by nvosd's
+scripts/nvstore-cluster-check.sh copyfrom.
+
+---
+diff --git a/src/osd/PrimaryLogPG.cc b/src/osd/PrimaryLogPG.cc
+index a991f70d5..8203440e6 100644
+--- a/src/osd/PrimaryLogPG.cc
++++ b/src/osd/PrimaryLogPG.cc
+@@ -10310,6 +10310,12 @@ void PrimaryLogPG::finish_copyfrom(CopyFromCallback *cb)
+     dout(20) << __func__ << ": exists, removing" << dendl;
+     ctx->op_t->remove(obs.oi.soid);
+     ctx->use_replace_op = true;
++    // The object is made again: none of the old one stays, its omap
++    // included even when the source has none (has_omap below marks the
++    // omap dirty only then). Without this a replica that misses the
++    // copy_from gets only the new data by recovery and keeps its old omap
++    // keys, which show again once a key is set.
++    ctx->clean_regions.mark_fully_dirty();
+   } else {
+     ctx->delta_stats.num_objects++;
+     obs.exists = true;

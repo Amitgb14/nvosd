@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # Checks on a cluster made by scripts/nvstore-cluster.sh (same environment):
 # RADOS, RBD, an erasure-coded pool, pg_num up and down,
-# ceph-objectstore-tool on stopped OSDs, and
+# ceph-objectstore-tool on stopped OSDs, and (THRASH_KILLS=0: without the kills;
+# THRASH_HOW=stop: clean stops, not kill -9; THRASH_KEEP=1: keep the pool
+# when ceph_test_rados fails)
 # ceph_test_rados while OSDs are killed and restarted. Makes its own pools
 # and deletes them; each holds well under 1 GiB.
 #
-#   scripts/nvstore-cluster-check.sh [rados|rbd|ec|pgnum|tool|thrash]...  (default: all)
+#   scripts/nvstore-cluster-check.sh [rados|rbd|ec|pgnum|tool|copyfrom|thrash]...  (default: all)
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 cluster=$here/nvstore-cluster.sh
@@ -133,9 +135,10 @@ t_thrash() {
   while kill -0 $tp 2>/dev/null; do
     sleep 20
     kill -0 $tp 2>/dev/null || break
+    [[ ${THRASH_KILLS:-1} == 0 ]] && continue
     local o
     o=$(echo "$osds" | sed -n "$((i % $(echo "$osds" | wc -l) + 1))p")
-    "$cluster" kill-osd "$o" && kills=$((kills + 1))
+    "$cluster" "${THRASH_HOW:-kill}-osd" "$o" && kills=$((kills + 1))
     sleep 10
     "$cluster" start-osd "$o" >/dev/null 2>&1
     i=$((i + 1))
@@ -147,6 +150,7 @@ t_thrash() {
   else
     bad "ceph_test_rados exit $rc ($kills kills): $(tail -3 "$work/thrash.log" | tr '\n' ' ')"
     cp "$work/thrash.log" "${THRASH_LOG:-/dev/null}" 2>/dev/null
+    [[ ${THRASH_KEEP:-0} == 1 ]] && { echo "kept pool chk_thrash"; return; }
   fi
   settle chk_thrash && ok "after thrash: clean" || bad "after thrash: not clean"
   drop chk_thrash
@@ -186,8 +190,47 @@ t_tool() {
   drop chk_tool
 }
 
+# copy_from of an object without omap over one with omap, while a replica is
+# down; the replica back and recovered; then the primary stopped, so the
+# replica serves the object, and one omap key set: the object must have
+# that key only. Ceph v21.2.0 logs such a copy_from (a REPLACE) with the
+# omap marked clean, so recovery pushed only the data and the replica kept
+# the old keys, on BlueStore as on nvstore. They stay hidden while the
+# object's info says it has no omap, and come back with the next key set.
+# ceph-patches/0002 fixes it.
+t_copyfrom() {
+  local acting prim rep n
+  pool chk_cf 8 && settle chk_cf || { bad "copyfrom: pool"; return; }
+  head -c 100000 /dev/urandom >"$work/a"
+  head -c 50000 /dev/urandom >"$work/b"
+  rados -p chk_cf put A "$work/a" && rados -p chk_cf put B "$work/b" || { bad "copyfrom: put"; return; }
+  for n in 1 2 3 4 5; do rados -p chk_cf setomapval A "k$n" "v$n"; done
+  acting=$(ceph osd map chk_cf A | grep -oE 'acting \(\[[0-9,]+\]' | grep -oE '[0-9,]+')
+  prim=${acting%%,*}
+  rep=${acting#*,}
+  ceph osd set noout >/dev/null 2>&1
+  "$cluster" stop-osd "$rep"
+  ceph osd down "$rep" >/dev/null 2>&1
+  settle chk_cf active || { bad "copyfrom: not active with osd.$rep down"; return; }
+  rados -p chk_cf cp B A || { bad "copyfrom: rados cp"; return; }
+  "$cluster" start-osd "$rep" >/dev/null 2>&1
+  settle chk_cf || { bad "copyfrom: not clean after osd.$rep came back"; return; }
+  "$cluster" stop-osd "$prim"
+  ceph osd down "$prim" >/dev/null 2>&1
+  settle chk_cf active || { bad "copyfrom: not active with osd.$prim down"; return; }
+  rados -p chk_cf setomapval A new v
+  n=$(rados -p chk_cf listomapkeys A 2>/dev/null | wc -l)
+  rados -p chk_cf get A "$work/g" 2>/dev/null && cmp -s "$work/b" "$work/g" || n="$n, and its data differs"
+  "$cluster" start-osd "$prim" >/dev/null 2>&1
+  ceph osd unset noout >/dev/null 2>&1
+  settle chk_cf
+  [[ $n == 1 ]] && ok "copyfrom: the recovered replica kept no old omap keys" ||
+    bad "copyfrom: on the recovered replica A has $n omap keys after one was set (should be 1)"
+  drop chk_cf
+}
+
 tests=("$@")
-[[ ${#tests[@]} == 0 ]] && tests=(rados rbd ec pgnum tool thrash)
+[[ ${#tests[@]} == 0 ]] && tests=(rados rbd ec pgnum tool copyfrom thrash)
 for t in "${tests[@]}"; do "t_$t"; done
 echo "$fails failed"
 exit $((fails > 0))
