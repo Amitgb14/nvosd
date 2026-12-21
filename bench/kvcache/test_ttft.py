@@ -9,12 +9,35 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ttft  # noqa: E402
 
 
 class AskAll(unittest.TestCase):
+    def test_a_named_pool_on_another_cluster(self):
+        """LABEL=rados:POOL reads POOL through KV_CEPH_CONF's cluster, and
+        make_room empties only that pool, with KV_RADOS."""
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "calls")
+            rados = os.path.join(d, "rados")
+            with open(rados, "w") as f:
+                f.write(f'#!/bin/sh\necho "$@" >> {log}\n')
+            os.chmod(rados, 0o755)
+            env = {"KV_CEPH_CONF": "/x/ceph.conf", "KV_CEPH_KEYRING": "/x/keyring", "KV_RADOS": rados}
+            with unittest.mock.patch.dict(os.environ, env), unittest.mock.patch.object(ttft.time, "sleep"):
+                a = ttft.adapter("nvstore-1=rados:kvns1+split")
+                self.assertEqual(a["adapter_params"], {"pool": "kvns1", "part_bytes": 1 << 20,
+                                                       "conf": "/x/ceph.conf", "keyring": "/x/keyring"})
+                self.assertEqual(ttft.adapter("nvstore-1=rados:kvns1")["adapter_params"]["part_bytes"], 0)
+                ttft.make_room("nvstore-1=rados:kvns1")
+            with open(log) as f:
+                self.assertEqual(f.read().split(), ["-c", "/x/ceph.conf", "purge", "kvns1",
+                                                    "--yes-i-really-really-mean-it"])
+            self.assertEqual(ttft.label("nvstore-1=rados:kvns1+split"), "nvstore-1+split")
+            self.assertEqual(ttft.label("nvosd-3"), "nvosd-3")
+
     def test_requests_overlap_and_keep_their_order(self):
         inside, most, lock = [0], [0], threading.Lock()
 

@@ -46,16 +46,32 @@ ENV = dict(os.environ, LMCACHE_TRACK_USAGE="false", DO_NOT_TRACK="1", VLLM_NO_US
 ETC = f"{run.CLUSTER}/build/cluster/etc"
 
 
+# A backend is a name of run.BACKENDS, or LABEL=rados:POOL for a pool of the
+# cluster of $KV_CEPH_CONF (with $KV_CEPH_KEYRING; $KV_RADOS is its rados
+# command), such as one made by nvosd's scripts/nvstore-cluster.sh. "+split"
+# after either stores 1 MiB objects.
+def conf():
+    return (os.environ.get("KV_CEPH_CONF", f"{ETC}/ceph.conf"),
+            os.environ.get("KV_CEPH_KEYRING", f"{ETC}/ceph.client.admin.keyring"))
+
+
+def label(name):
+    if "=" not in name:
+        return name
+    return name.split("=", 1)[0] + ("+split" if name.endswith("+split") else "")
+
+
 def adapter(name):
     if name.startswith("fs:"):
         return {"type": "fs", "base_path": name[3:]}
     part = name.endswith("+split")
-    spec, _ = run.BACKENDS[name.removesuffix("+split")]
+    base = name.removesuffix("+split")
+    spec = base.split("=", 1)[1] if "=" in base else run.BACKENDS[base][0]
     if spec.startswith("rados:"):
+        c, k = conf()
         return {"type": "plugin", "module_path": "rados_l2", "class_name": "RadosL2Adapter",
                 "adapter_params": {"pool": spec[6:], "part_bytes": run.MIB if part else 0,
-                                   "conf": f"{ETC}/ceph.conf",
-                                   "keyring": f"{ETC}/ceph.client.admin.keyring"}}
+                                   "conf": c, "keyring": k}}
     keys = dict(kv.split("=", 1) for kv in open(f"{KV_DIR}/keys").read().split()[1:])
     return {"type": "s3", "s3_endpoint": f"kvcache.localhost:{run.PORT}", "s3_region": "us-east-1",
             "disable_tls": True, "s3_prefer_http2": False,
@@ -139,7 +155,13 @@ def ask_all(prompts, ask=ask):
 
 def make_room(name):
     """Empties the kv pools (RADOS: space is tight) before a prompt."""
-    spec, kind = run.BACKENDS.get(name.removesuffix("+split"), ("", ""))
+    base = name.removesuffix("+split")
+    if "=" in base:  # a pool of another cluster: empty it, and let its space come back
+        run.sh(os.environ.get("KV_RADOS", "rados"), "-c", conf()[0], "purge", base.split("=", 1)[1][6:],
+               "--yes-i-really-really-mean-it")
+        time.sleep(3)
+        return
+    spec, kind = run.BACKENDS.get(base, ("", ""))
     if not spec.startswith("rados:"):
         return
     for s, _ in run.BACKENDS.values():  # the pools share the OSDs
@@ -178,8 +200,8 @@ def measure(name, a, out):
             if name != "ram":
                 cmd += ["--l2-adapter", json.dumps(adapter(name)),
                         "--l2-store-policy", "skip_l1", "--l2-prefetch-policy", "skip_l1"]
-            lmc = start(cmd, f"{KV_DIR}/lmcache-{name.split(':')[0]}.log")
-            wait_http(P_LMC_HTTP, "/healthcheck", lmc, f"{KV_DIR}/lmcache-{name.split(':')[0]}.log")
+            lmc = start(cmd, f"{KV_DIR}/lmcache-{label(name).split(':')[0]}.log")
+            wait_http(P_LMC_HTTP, "/healthcheck", lmc, f"{KV_DIR}/lmcache-{label(name).split(':')[0]}.log")
             extra = ["--kv-transfer-config", json.dumps(
                 {"kv_connector": "LMCacheMPConnector", "kv_role": "kv_both",
                  "kv_connector_module_path": "lmcache.integration.vllm.lmcache_mp_connector",
@@ -209,7 +231,7 @@ def measure(name, a, out):
                     if h[1] >= n - 512:
                         hits = [h] + [ask(tokens) for _ in range(a.repeat - 1)]
                         break
-                r = dict(name=name, tokens=n, prompt=p, seed=a.seed, miss_ms=round(miss * 1e3, 1), miss_cached=c0,
+                r = dict(name=label(name), tokens=n, prompt=p, seed=a.seed, miss_ms=round(miss * 1e3, 1), miss_cached=c0,
                          hit_ms=[round(h[0] * 1e3, 1) for h in hits], hit_cached=[h[1] for h in hits],
                          same_token=all(h[2] == text for h in hits))
                 print(json.dumps(r), flush=True)
@@ -247,7 +269,7 @@ def at_once(name, a, rng, minio, out):
                     walls.append(time.perf_counter() - t0)
                 break
         flat = [x for b in hits for x in b]
-        r = dict(name=name, tokens=n, conc=a.conc, prompt=p, seed=a.seed,
+        r = dict(name=label(name), tokens=n, conc=a.conc, prompt=p, seed=a.seed,
                  miss_ms=[round(x[0] * 1e3, 1) for x in miss], miss_cached=[x[1] for x in miss],
                  miss_wall_ms=round(miss_wall * 1e3, 1),
                  hit_ms=[round(x[0] * 1e3, 1) for x in flat], hit_cached=[x[1] for x in flat],
