@@ -1111,6 +1111,165 @@ TEST_F(StoreTest, FuzzyCheckpointsUnderConcurrentCommits) {
   }
 }
 
+TEST_F(StoreTest, FuzzyCheckpointsWithClonesRenamesAndOmapClears) {
+  opts.ckpt_slice = 1;
+  struct M {
+    std::string data;
+    std::map<std::string, std::string> omap;
+    std::string attr;
+  };
+  std::map<std::string, M> model;
+  std::mt19937 rng(777);
+  run([&]() -> rt::Task<void> { EXPECT_EQ(co_await Store::mkfs(path, 128 << 20, opts), 0); });
+  for (int round = 0; round < 8; ++round) {
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      auto check = [&]() -> rt::Task<void> {
+        for (auto& [name, m] : model) {
+          EXPECT_EQ(co_await read_all(*s, obj(name)), m.data) << name;
+          auto* on = s->lookup(obj(name));
+          if (!on) {
+            ADD_FAILURE() << "missing " << name;
+            continue;
+          }
+          std::map<std::string, std::string> om;
+          for (auto& [k, v] : on->omap) om[k] = str(v);
+          EXPECT_EQ(om, m.omap) << name;
+          auto a = on->xattrs.find("a");
+          EXPECT_EQ(a == on->xattrs.end() ? "" : str(a->second), m.attr) << name;
+        }
+        EXPECT_EQ(s->stats().objects, model.size());
+      };
+      co_await check();
+      // Allocation: exactly the blocks the objects reference are in use
+      // (replay over a fuzzy checkpoint must not leave one queued to free).
+      co_await s->checkpoint();
+      {
+        std::set<std::pair<uint64_t, uint32_t>> allocs;
+        for (auto& [name, m] : model)
+          if (auto* on = s->lookup(obj(name)))
+            for (auto& [off, e] : on->extents) allocs.emplace(e.alloc, e.alloc_blocks);
+        uint64_t blocks = 0;
+        for (auto& [a, n] : allocs) blocks += n;
+        EXPECT_EQ(s->stats().data_bytes_used, blocks * 4096) << "round " << round;
+      }
+      // Four committers on disjoint objects, plus checkpoints, in parallel.
+      rt::WaitGroup wg;
+      wg.add(5);
+      bool stop = false;
+      int left = 4, commits = 0;
+      for (int w = 0; w < 4; ++w) {
+        rt::spawn_fn([&, w]() -> rt::Task<void> {
+          for (int i = 0; i < 300; ++i) {
+            std::string name = "f" + std::to_string(w) + "_" + std::to_string(rng() % 100);
+            Txn t;
+            switch (rng() % 10) {
+              case 0:
+              case 1: {
+                auto& m = model[name];
+                uint64_t off = rng() % 12000, len = 1 + rng() % 9000;
+                std::string d(len, char('a' + rng() % 26));
+                t.write(obj(name), off, bl(d));
+                if (m.data.size() < off + len) m.data.resize(off + len, '\0');
+                m.data.replace(off, len, d);
+                break;
+              }
+              case 2: {
+                auto& m = model[name];
+                std::map<std::string, ceph::bufferlist> kv;
+                for (int n = 1 + rng() % 60; n; --n) {
+                  auto k = "k" + std::to_string(rng() % 600);
+                  auto v = std::string(1 + rng() % 200, char('A' + rng() % 26));
+                  kv[k] = bl(v);
+                  m.omap[k] = v;
+                }
+                t.touch(obj(name));
+                t.omap_setkeys(obj(name), std::move(kv));
+                break;
+              }
+              case 3: {
+                auto& m = model[name];
+                auto k = "k" + std::to_string(rng() % 600);
+                t.touch(obj(name));
+                t.omap_rmkeys(obj(name), {k});
+                m.omap.erase(k);
+                break;
+              }
+              case 4: {
+                auto& m = model[name];
+                m.attr = std::to_string(i);
+                t.touch(obj(name));
+                t.setattr(obj(name), "a", bl(m.attr));
+                if (rng() % 2) {
+                  uint64_t size = rng() % 10000;
+                  t.truncate(obj(name), size);
+                  m.data.resize(size, '\0');
+                }
+                break;
+              }
+              case 5:
+                t.remove(obj(name));
+                model.erase(name);
+                break;
+              case 6: {  // omap_clear, then a few keys (as rmattr, then setattr)
+                auto& m = model[name];
+                t.touch(obj(name));
+                t.omap_clear(obj(name));
+                m.omap.clear();
+                std::map<std::string, ceph::bufferlist> kv;
+                for (int n = rng() % 4; n; --n) {
+                  auto k = "c" + std::to_string(rng() % 50);
+                  kv[k] = bl(k);
+                  m.omap[k] = k;
+                }
+                if (!kv.empty()) t.omap_setkeys(obj(name), std::move(kv));
+                break;
+              }
+              case 7:
+              case 8:
+              case 9: {  // clone, or copy_from: clone, remove, rename a temp
+                std::string src = "f" + std::to_string(w) + "_" + std::to_string(rng() % 100);
+                if (src == name || !model.count(src)) {
+                  t.touch(obj(name));
+                  model[name];
+                  break;
+                }
+                if (rng() % 3 == 0) {
+                  t.clone(ghobject_t(obj(src)), ghobject_t(obj(name)));
+                  model[name] = model[src];
+                } else {
+                  std::string tmp = "tmp" + std::to_string(w);
+                  t.clone(ghobject_t(obj(src)), ghobject_t(obj(tmp)));
+                  if (model.count(name)) t.clone(ghobject_t(obj(name)), ghobject_t(obj(name + "_snap")));
+                  if (model.count(name)) model[name + "_snap"] = model[name];
+                  t.remove(obj(name));
+                  t.rename(ghobject_t(obj(tmp)), ghobject_t(obj(name)));
+                  model[name] = model[src];
+                }
+                break;
+              }
+            }
+            EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+            // Stop checkpointing with a quarter of the commits to go: the
+            // last checkpoint is fuzzy and a crash replays records over it.
+            if (++commits == 900) stop = true;
+          }
+          --left;
+          wg.done();
+        });
+      }
+      rt::spawn_fn([&]() -> rt::Task<void> {
+        while (!stop) co_await s->checkpoint();
+        wg.done();
+      });
+      co_await wg.wait();
+      co_await check();
+      EXPECT_GT(s->stats().checkpoints, 2u);
+      if (round % 2) co_await s->close();  // else: "crash"
+    });
+  }
+}
+
 }  // namespace
 
 namespace {
@@ -1678,6 +1837,69 @@ TEST_F(StoreTest, RenameOntoAnObjectRemovedEarlierInTheTransaction) {
     EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
     EXPECT_EQ(co_await read_all(*s, obj("dst")), "new");
     EXPECT_EQ(s->lookup(obj("src")), nullptr);
+    co_await s->close();
+  });
+}
+
+// The omap of an object replaced (copy_from: clone the head, remove it,
+// rename a temp object onto it), removed and made again, or cloned over, is
+// the new one only: live, after log replay, and after a checkpoint.
+TEST_F(StoreTest, ReplacedObjectsKeepOnlyTheirNewOmap) {
+  auto keys = [](const std::string& p, int n) {
+    std::map<std::string, ceph::bufferlist> m;
+    for (int i = 0; i < n; ++i) m[p + std::to_string(i)] = bl("v");
+    return m;
+  };
+  const ghobject_t head(obj("head")), clone(obj("head", 4)), tmp(obj("tmp")), tmp2(obj("tmp2")),
+      other(obj("other"));
+  auto check = [&](Store& s, const char* when) {
+    auto n = [&](const ghobject_t& o) {
+      const auto* on = s.lookup(o);
+      return on ? on->omap.size() : size_t(999);
+    };
+    EXPECT_EQ(n(head), 3u) << when;
+    EXPECT_EQ(n(clone), 5u) << when;
+    EXPECT_EQ(n(tmp2), 2u) << when;
+    EXPECT_EQ(n(other), 3u) << when;
+    EXPECT_EQ(s.lookup(tmp), nullptr) << when;
+  };
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    {
+      auto s = co_await open();
+      Txn t1;
+      t1.write(head, 0, bl("head"));
+      t1.omap_setkeys(head, keys("h", 5));
+      t1.write(tmp, 0, bl("tmp"));
+      t1.omap_setkeys(tmp, keys("t", 3));
+      t1.write(tmp2, 0, bl("tmp2"));
+      t1.omap_setkeys(tmp2, keys("a", 7));
+      t1.write(other, 0, bl("other"));
+      t1.omap_setkeys(other, keys("o", 9));
+      EXPECT_EQ(co_await s->commit(std::move(t1)), 0);
+      Txn t2;  // copy_from onto head, with a snapshot
+      t2.clone(head, clone);
+      t2.remove(head);
+      t2.rename(tmp, head);
+      EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+      Txn t3;  // a temp object removed and made again
+      t3.remove(tmp2);
+      EXPECT_EQ(co_await s->commit(std::move(t3)), 0);
+      Txn t4;
+      t4.write(tmp2, 0, bl("again"));
+      t4.omap_setkeys(tmp2, keys("b", 2));
+      t4.clone(head, other);  // clone over an object with its own omap
+      EXPECT_EQ(co_await s->commit(std::move(t4)), 0);
+      check(*s, "live");
+      // no close: the records replay
+    }
+    {
+      auto s = co_await open();
+      check(*s, "after replay");
+      co_await s->checkpoint();
+    }
+    auto s = co_await open();
+    check(*s, "after a checkpoint");
     co_await s->close();
   });
 }
