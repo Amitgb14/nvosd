@@ -1779,6 +1779,57 @@ TEST_F(StoreTest, VerifiedReadsCatchCorruptData) {
   }
 }
 
+// fsck finds nothing in a store that clones, clone ranges and
+// collections share data in; deep fsck finds a corrupt block; repair
+// removes an object in no collection.
+TEST_F(StoreTest, FsckChecksTheIndexAndTheData) {
+  uint64_t at = 0;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    const coll_t c = pg_coll(0, 1);
+    Txn t;
+    t.create_collection(c, 0);
+    t.write(obj_h("a", 0x1), 0, bl(std::string(65536, 'a')));
+    t.write(obj_h("b", 0x2), 0, bl(std::string(8192, 'b')));
+    t.clone(obj_h("a", 0x1), obj_h("a clone", 0x3));
+    t.clone_range(ghobject_t(obj_h("a", 0x1)), ghobject_t(obj_h("part", 0x4)), 4096, 8192, 0);
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    auto r = co_await s->fsck(true);
+    EXPECT_EQ(r.errors, 0u) << (r.problems.empty() ? "" : r.problems[0]);
+    EXPECT_EQ(r.objects, 4u);
+    EXPECT_EQ(r.allocations, 2u);  // a's, shared by its clones, and b's
+    EXPECT_EQ(r.bytes_read, 65536u + 8192u);
+
+    Txn t2;  // an object in no collection (pool 2 has none)
+    t2.touch(obj_h("stray", 0x5, 2));
+    EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+    r = co_await s->fsck(false);
+    EXPECT_EQ(r.orphans, 1u);
+    EXPECT_EQ(r.errors, 1u);
+    r = co_await s->fsck(false, true);
+    EXPECT_EQ(r.repaired, 1u);
+    EXPECT_EQ(s->lookup(obj_h("stray", 0x5, 2)), nullptr);
+    r = co_await s->fsck(false);
+    EXPECT_EQ(r.errors, 0u);
+    at = s->lookup(obj_h("b", 0x2))->extents.begin()->second.alloc;
+    co_await s->close();
+  });
+  int fd = ::open(path.c_str(), O_RDWR);
+  ASSERT_GE(fd, 0);
+  ASSERT_EQ(::pwrite(fd, "X", 1, at + 10), 1);
+  ::close(fd);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    auto r = co_await s->fsck(false);
+    EXPECT_EQ(r.errors, 0u);
+    r = co_await s->fsck(true);
+    EXPECT_EQ(r.crc_errors, 1u);
+    EXPECT_EQ(r.errors, 1u);
+    co_await s->close();
+  });
+}
+
 TEST_F(StoreTest, CloneRangeSharesData) {
   run([&]() -> rt::Task<void> {
     EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);

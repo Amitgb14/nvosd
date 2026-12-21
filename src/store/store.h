@@ -332,6 +332,19 @@ class Store {
   int collection_list(const coll_t& c, const ghobject_t& start, const ghobject_t& end, uint32_t max,
                       std::vector<ghobject_t>* out, ghobject_t* next) const;
 
+  // Checks the index: every extent inside the data region and within its
+  // allocation, an object's extents apart, allocations shared only whole
+  // (clones) and never overlapping, and (stores that keep collections)
+  // every object in a collection. deep also reads every allocation and
+  // checks its crc32c. repair removes objects in no collection; data that
+  // fails its crc is left to Ceph's scrub, which repairs it from a copy.
+  struct FsckReport {
+    uint64_t objects = 0, extents = 0, allocations = 0, bytes_read = 0;
+    uint64_t errors = 0;     // everything found, below included
+    uint64_t crc_errors = 0, orphans = 0, repaired = 0;
+    std::vector<std::string> problems;  // the first few, described
+  };
+  rt::Task<FsckReport> fsck(bool deep, bool repair = false);
   rt::Task<void> checkpoint();
   rt::Task<void> close();  // checkpoint, wait for I/O, close the device
   StoreStats stats() const;

@@ -17,6 +17,7 @@
 #include <mutex>
 #include <random>
 #include <set>
+#include <sstream>
 #include <utility>
 
 #include "common/deleter.h"
@@ -2334,6 +2335,96 @@ struct Store::Impl {
   // result, no copy and no zero fill); only holes are zeroed. For large
   // objects those extra passes over the data cost the shard's thread more
   // than the I/O itself.
+  // Store::fsck. For a quiet store (at mount or unmount): a deep check
+  // reads allocations while commits could free and reuse them.
+  rt::Task<Store::FsckReport> fsck(bool deep, bool repair) {
+    Store::FsckReport r;
+    auto problem = [&](std::string what) {
+      ++r.errors;
+      if (r.problems.size() < 20) r.problems.push_back(std::move(what));
+    };
+    auto name = [](const ghobject_t& o) {
+      std::ostringstream os;
+      os << o;
+      return os.str();
+    };
+    struct Alloc {
+      uint32_t blocks;
+      uint32_t crc;
+    };
+    std::map<uint64_t, Alloc> allocs;
+    std::vector<std::pair<coll_t, std::vector<std::pair<ghobject_t, ghobject_t>>>> ranges;
+    for (auto& [c, bits] : colls) ranges.emplace_back(c, coll_ranges(c, bits));
+    std::vector<ghobject_t> orphans;
+    const uint64_t data_end = sb.data_off + sb.data_size;
+    for (auto& [oid, on] : objects) {
+      ++r.objects;
+      uint64_t end = 0;
+      for (auto& [off, e] : on.extents) {
+        ++r.extents;
+        if (off < end) problem(name(oid) + ": extents overlap at " + std::to_string(off));
+        end = off + e.len;
+        if (e.len == 0) problem(name(oid) + ": empty extent at " + std::to_string(off));
+        if (in_log(e.alloc)) continue;  // inline: checked at replay, moved by checkpoints
+        if (e.alloc < sb.data_off || (e.alloc - sb.data_off) % kBlock ||
+            e.alloc + uint64_t(e.alloc_blocks) * kBlock > data_end || e.alloc_blocks == 0) {
+          problem(name(oid) + ": extent at " + std::to_string(off) + " outside the data region");
+          continue;
+        }
+        if (e.skip + e.len > uint64_t(e.alloc_blocks) * kBlock)
+          problem(name(oid) + ": extent at " + std::to_string(off) + " past its allocation");
+        auto [it, fresh] = allocs.try_emplace(e.alloc, Alloc{e.alloc_blocks, e.crc});
+        if (!fresh && (it->second.blocks != e.alloc_blocks || it->second.crc != e.crc))
+          problem(name(oid) + ": allocation " + std::to_string(e.alloc) + " shared with another size or crc");
+        if (!bit((e.alloc - sb.data_off) / kBlock))
+          problem(name(oid) + ": allocation " + std::to_string(e.alloc) + " is free in the bitmap");
+      }
+      if (colls_tracked) {
+        bool in = false;
+        for (auto& [c, rs] : ranges)
+          if (coll_contains(rs, oid)) {
+            in = true;
+            break;
+          }
+        if (!in) {
+          ++r.orphans;
+          problem(name(oid) + ": in no collection");
+          orphans.push_back(oid);
+        }
+      }
+    }
+    r.allocations = allocs.size();
+    uint64_t prev_end = 0;
+    for (auto& [a, x] : allocs) {
+      if (a < prev_end) problem("allocations overlap at " + std::to_string(a));
+      prev_end = std::max(prev_end, a + uint64_t(x.blocks) * kBlock);
+    }
+    if (deep) {
+      ++active_reads;  // keep freed blocks from reuse meanwhile
+      for (auto& [a, x] : allocs) {
+        uint64_t n = uint64_t(x.blocks) * kBlock;
+        rt::AlignedBuf b(n, rt::AlignedBuf::Uninit{});
+        if (int rc = co_await pread_all(b.data(), n, a); rc < 0) {
+          problem("allocation " + std::to_string(a) + ": read error " + std::to_string(rc));
+          continue;
+        }
+        r.bytes_read += n;
+        if (crc(b.data(), n) != x.crc) {
+          ++r.crc_errors;
+          problem("allocation " + std::to_string(a) + ": data does not match its crc32c");
+        }
+      }
+      --active_reads;
+      release_frees();
+    }
+    if (repair && !orphans.empty()) {
+      Txn t;
+      for (auto& o : orphans) t.remove(o);
+      if (co_await commit(std::move(t)) == 0) r.repaired += orphans.size();
+    }
+    co_return r;
+  }
+
   rt::Task<int> read(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
     // Data not on disk yet: wait for it (commits complete in lsn order),
     // then look again, as the object may have changed meanwhile.
@@ -2802,6 +2893,10 @@ int Store::collection_list(const coll_t& c, const ghobject_t& start, const ghobj
     }
   }
   return 0;
+}
+
+rt::Task<Store::FsckReport> Store::fsck(bool deep, bool repair) {
+  co_return co_await impl_->fsck(deep, repair);
 }
 
 rt::Task<void> Store::checkpoint() { co_await impl_->checkpoint(); }
