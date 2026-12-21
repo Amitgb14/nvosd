@@ -53,6 +53,9 @@ class NvStore : public ObjectStore {
   std::string get_default_device_class() override { return "ssd"; }
   uint64_t get_min_alloc_size() const override { return 4096; }
   int get_devices(std::set<std::string>* ls) override;
+  // The data cache holds clean data only: nothing to write back. (The
+  // OSD's start-up bench calls this.)
+  int flush_cache(std::ostream* os = nullptr) override { return 0; }
   void collect_metadata(std::map<std::string, std::string>* pm) override;
 
   int validate_hobject_key(const hobject_t& obj) const override { return 0; }
@@ -117,6 +120,7 @@ class NvStore : public ObjectStore {
 
  private:
   std::string block_path() const { return path + "/block"; }
+  int check(bool deep, bool repair);
   int start_shards(unsigned n);
   void stop_shards();
   // Moves a collection, with its objects, to another shard (a transaction
@@ -137,5 +141,6 @@ class NvStore : public ObjectStore {
   // Collections Ceph has a handle for: those that exist, and those a
   // transaction is about to create.
   std::shared_mutex coll_lock_;
+  std::mutex move_lock_;  // collection moves between shards, one at a time
   std::map<coll_t, ceph::ref_t<Collection>> colls_;
 };

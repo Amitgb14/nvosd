@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <climits>
 #include <future>
 #include <set>
 #include <sstream>
@@ -68,7 +69,8 @@ StoreOptions store_options(CephContext* cct) {
                  : d == "lab" ? nvosd::store::Durability::kLab
                               : nvosd::store::Durability::kFlush;
   o.cache_bytes = cct->_conf.get_val<Option::size_t>("nvstore_cache_size");
-  if (auto l = cct->_conf.get_val<Option::size_t>("nvstore_log_size")) o.log_size = l;
+  o.verify_reads = cct->_conf.get_val<bool>("nvstore_verify_reads");
+  o.log_size = cct->_conf.get_val<Option::size_t>("nvstore_log_size");  // 0: an eighth of the device
   return o;
 }
 
@@ -141,6 +143,15 @@ int NvStore::mkfs() {
   }
   uint64_t size = cct->_conf.get_val<Option::size_t>("nvstore_block_size");
   unsigned shards = std::max<uint64_t>(1, cct->_conf.get_val<uint64_t>("nvstore_shards"));
+  if (shards > 1 && !cct->_conf.get_val<bool>("nvstore_experimental_shards")) {
+    // Ceph's OSD puts other collections' changes in a PG's transactions
+    // (SnapMapper's object is in the meta collection), so a transaction
+    // can need two shards at once, which the store cannot commit together.
+    derr << __func__ << " nvstore_shards > 1 is experimental: transactions that use the meta "
+         << "collection and a PG on another shard (snapshots) stop the OSD. Run more OSDs per "
+         << "device instead, or set nvstore_experimental_shards to test it" << dendl;
+    return -EINVAL;
+  }
   auto opts = store_options(cct);
   std::string bp = block_path();
   r = run_alone([&]() -> rt::Task<int> { co_return co_await Store::mkfs(bp, size, opts, shards); });
@@ -268,8 +279,28 @@ int NvStore::umount() {
   return 0;
 }
 
-int NvStore::fsck(bool deep) { return 0; }
-int NvStore::repair(bool deep) { return 0; }
+// Ceph runs these on an unmounted store (BlueStore mounts for them) and
+// takes the number of errors left.
+int NvStore::check(bool deep, bool repair) {
+  bool was_mounted = mounted_;
+  if (!was_mounted)
+    if (int r = mount(); r < 0) return r;
+  int64_t errors = 0;
+  for (auto& s : shards_) {
+    auto rep = call_on(*s, [&]() -> rt::Task<Store::FsckReport> {
+      co_return co_await s->store->fsck(deep, repair);
+    });
+    dout(1) << __func__ << " shard " << s->id << ": " << rep.objects << " objects, " << rep.allocations
+            << " allocations, " << rep.bytes_read << " bytes read, " << rep.errors << " errors"
+            << (repair ? ", " + stringify(rep.repaired) + " repaired" : std::string()) << dendl;
+    for (auto& p : rep.problems) derr << __func__ << " shard " << s->id << ": " << p << dendl;
+    errors += rep.errors - rep.repaired;
+  }
+  if (!was_mounted) umount();
+  return int(std::min<int64_t>(errors, INT_MAX));
+}
+int NvStore::fsck(bool deep) { return check(deep, false); }
+int NvStore::repair(bool deep) { return check(deep, true); }
 
 int NvStore::get_devices(std::set<std::string>* ls) { return 0; }
 
@@ -622,6 +653,7 @@ void NvStore::place_collections(Shard* target, std::vector<Transaction>& tls) {
           o->op == Transaction::OP_COLL_MOVE_RENAME)
         named.insert(i.get_cid(o->dest_cid));
     }
+  std::lock_guard ml(move_lock_);  // one move at a time; others see its result
   for (auto& cid : named) {
     std::unique_lock l(coll_lock_);
     auto& c = colls_[cid];
@@ -632,6 +664,12 @@ void NvStore::place_collections(Shard* target, std::vector<Transaction>& tls) {
         !call_on(*at, [&] { return at->store->collection_exists(cid); })) {
       c->shard = target;  // a new collection: no objects to move
       continue;
+    }
+    if (cid.is_meta()) {
+      // The meta collection is shared by all PGs: it cannot follow them.
+      derr << __func__ << " a transaction on shard " << target->id
+           << " uses the meta collection, on shard " << at->id << dendl;
+      ceph_abort_msg("nvstore: a transaction spans shards (meta collection); use nvstore_shards = 1");
     }
     l.unlock();
     if (int r = move_collection(cid, at, target); r < 0) {
