@@ -1,0 +1,319 @@
+# nvstore: nvosd's store as a Ceph ObjectStore backend
+
+Status: design note, nothing built. Written 2026-12-21 against nvosd main
+1a43bd2 and Ceph v21.2.0 (`third_party/ceph`).
+
+## Goal
+
+Run nvosd's store under Ceph's own `ceph-osd`, as a third backend beside
+BlueStore and MemStore (`osd objectstore = nvstore`), so that an OSD on it
+has every feature `ceph-osd` has: erasure coding, PG split and merge,
+snapshots and SnapMapper, Ceph's scrubber, mClock, recovery and backfill
+reservations, cache tiering, the admin socket and `ceph-objectstore-tool`.
+
+nvosd's own daemon (`nvosd-osd`) stays as it is. The two share the store
+code; they are different ways to run it.
+
+## Why a backend, and not more nvosd-osd
+
+Three ways were weighed:
+
+| Way | Features | Speed kept | Size |
+|---|---|---|---|
+| **A. Store backend for classic `ceph-osd`** (this note) | All of `ceph-osd`'s | The store's (see below); not the OSD layer's | An adapter and store changes |
+| B. Store under crimson-osd (`FuturizedStore`) | Crimson's, which are fewer than classic's | More: crimson is one thread per core, as nvosd is | The store must move from our reactor to Seastar |
+| C. Add the missing features to `nvosd-osd` | Each one written again | All | Erasure coding, split/merge, reservations, tiering...: most of the ~47,000 lines of Ceph's OSD code that nvosd replaces |
+
+A is the only way to "every feature" in a bounded amount of work, because
+the features live in the OSD layer and `ceph-osd` already has them. B is
+worth a second look once crimson reaches feature parity; most of the store
+work below (collections, object names, the new operations) would carry
+over to it.
+
+## What speed to expect
+
+Where nvosd's wins come from decides what A keeps. Not measured yet;
+these are the hypotheses the first benchmark (step 5) must test.
+
+| Win of `nvosd-osd` over BlueStore (LLMCACHE.md) | Mostly from | Kept by A? |
+|---|---|---|
+| Large first reads (1.1–2× BlueStore) | the store's read path: few, large, direct reads | probably |
+| Repeat reads, and 92 ms vs 142 ms repeat hits at 16k tokens | the store's data cache | probably |
+| Large puts at size 1 | the allocator and one log record per transaction | probably, in part |
+| 4 KiB reads at a third of the CPU, 1.4–1.6× the IOPS | the OSD layer: no op queue, no thread handoffs, our msgr2 | mostly not |
+| Low write latency at queue depth 1 | both | in part |
+
+So A should keep most of what matters for the KV cache (large objects)
+and lose most of what matters for small random I/O. If the store's part
+turns out small, A is still the way to every feature, but not a reason
+to choose nvstore over BlueStore.
+
+## How Ceph loads a store
+
+There is no runtime plugin: `ObjectStore::create()` in
+`src/os/ObjectStore.cc` is a fixed list of names (`memstore`, `bluestore`).
+nvstore is therefore a patch to Ceph:
+
+- `src/os/nvstore/` in the Ceph tree: the adapter, and nvosd's store
+  sources (`store.cc`, `ceph_txn.cc`, `rt/`), copied or pulled in as a
+  submodule;
+- one line in `ObjectStore::create()` under `#ifdef WITH_NVSTORE`;
+- a CMake option `WITH_NVSTORE` (default off), linking liburing or libaio
+  as nvosd does;
+- ceph-volume: an `nvstore` objectstore class beside
+  `ceph_volume/objectstore/{lvm,raw}.py`, so `ceph-volume raw prepare
+  --objectstore nvstore` works; cephadm passes the option through.
+
+We keep the patch in this repository (`ceph-patches/`) and rebase it on
+each Ceph release we support, until it is upstream, if ever.
+
+## Ceph's store interface, function by function
+
+`ObjectStore.h` has about 80 virtual functions; 43 must be implemented,
+the rest have defaults. "Have" means nvosd's store does it today; "Change"
+and "New" are work.
+
+### Lifecycle and device
+
+| Function | State | Work |
+|---|---|---|
+| `mkfs`, `mount`, `umount` | Have (`Store::mkfs`, `Store::open`, `close`) per shard | Mount all shards; start their reactor threads |
+| `mount_readonly`, `umount_readonly` | New | Open without replaying into new log space; for `ceph-objectstore-tool` |
+| `test_mount_in_use` | Have (a write lock on each shard's first byte) | Expose |
+| `fsck`, `repair`, `quick_fix` | New | fsck: walk the index, check every extent is allocated once and every allocated block is referenced; deep fsck also reads data and checks its crc32c. Repair: free leaked blocks |
+| `get_type`, `get_fsid`, `set_fsid` | Superblock has no fsid | Add the OSD fsid to the superblock |
+| `write_meta`, `read_meta` | New | A small key/value area in the superblock region (BlueStore uses its label) |
+| `statfs`, `pool_statfs` | Store has totals (`StoreStats`) | Sum over shards; per-pool usage counted in the index |
+| `get_devices`, `is_rotational`, `get_default_device_class`, `get_numa_node`, `collect_metadata` | New | Report the NVMe device; class `ssd` (or `nvme`) |
+| `mkjournal`, `needs_journal`, `wants_journal`, `allows_journal` | n/a | 0 / false, as BlueStore |
+| `validate_hobject_key`, `get_max_attr_name_length` | New | Limits of the log record format |
+| `estimate_objects_overhead` | New | Index bytes per object |
+| `get_min_alloc_size` | 4 KiB | Expose |
+| `has_builtin_csum` | **false** for now | See "Checksums" |
+| `get_cur_stats`, `get_perf_counters`, `refresh_perf_counters` | `StoreStats` | Map to a Ceph `PerfCounters` |
+| `flush`, `flush_commit` | New | Wait for, or call back after, every commit queued so far |
+| `set_cache_shards`, `flush_cache`, `dump_cache_stats` | Data cache exists | Map onto it |
+| `compact`, `snapshot`, `inject_*_error` | Defaults | `inject_*` later, for Ceph's tests |
+
+### Collections
+
+| Function | State | Work |
+|---|---|---|
+| `create_new_collection`, `open_collection` | **None**: the store has no collections; nvosd-osd ignores `OP_MKCOLL` | New: a collection table, saved in the checkpoint and logged |
+| `list_collections`, `collection_exists` | New | From the table |
+| `collection_bits` | New | From the table (`OP_COLL_SET_BITS`) |
+| `collection_empty`, `collection_list` | `list_range` over hobject order | Range scan of the collection's hash range, by `ghobject_t` order |
+| `collection_list_legacy` | New | Same, in the old nibblewise order (only for old OSDs; may return -EOPNOTSUPP if Ceph allows) |
+| `set_collection_commit_queue` | New | Deliver the collection's commit callbacks to that queue |
+| `set_collection_opts` | New | Accept and ignore, as BlueStore mostly does |
+
+### Objects
+
+| Function | State | Work |
+|---|---|---|
+| `exists`, `stat` | Have (`lookup`) | Keyed by `ghobject_t` |
+| `read`, `readv` | Have (`read`, coroutine) | Called from Ceph's threads: see "Threads" |
+| `fiemap` | New | From the extent map |
+| `getattr`, `getattrs` | Have (in the onode) | |
+| `omap_get`, `omap_get_header`, `omap_get_values`, `omap_check_keys`, `omap_iterate` | Omap is a sorted map in the onode | Expose; `omap_iterate` with lower/upper-bound seek |
+| `dump_onode` | New | Debug output |
+
+### Transactions
+
+`queue_transactions(ch, tls, op, handle)` is the write path. Ceph's
+transaction is already decoded by `ceph_txn.cc` into our `Txn`. What it
+does not take today:
+
+| Ceph op | State | Work |
+|---|---|---|
+| `OP_TOUCH`, `CREATE`, `WRITE`, `ZERO`, `TRUNCATE`, `REMOVE`, `SETATTR(S)`, `RMATTR(S)`, `CLONE`, `OMAP_*`, `SETALLOCHINT`, `COLL_HINT` | Have | |
+| `OP_MKCOLL`, `OP_RMCOLL`, `OP_COLL_SET_BITS` | Ignored | Real: collection table |
+| `OP_CLONERANGE2` (`OP_CLONERANGE`) | **New** | Share the source's extents for the range (extents are already reference-counted per allocation, so no data copy) |
+| `OP_COLL_MOVE_RENAME` | **New** | Move an onode to a new name and collection (temp object → PG, recovery) |
+| `OP_TRY_RENAME` | **New** | Same within a collection, no error if absent (erasure coding's rollback objects) |
+| `OP_SPLIT_COLLECTION2` | **New** | Metadata only: see "Split and merge" |
+| `OP_MERGE_COLLECTION` | **New** | Metadata only on one shard; a copy across shards |
+| `OP_COLL_ADD`, `OP_COLL_REMOVE`, `OP_COLL_MOVE`, `OP_COLL_(SET\|RM)ATTR(S)`, `OP_COLL_RENAME`, `OP_SPLIT_COLLECTION` | Old ops, not sent by today's OSD | Refuse, as BlueStore does (it returns -EOPNOTSUPP for the collection attributes and aborts on the rest) |
+
+Callbacks: Ceph attaches `on_applied`, `on_commit` and
+`on_applied_sync` contexts to each transaction (`register_on_*`). `on_commit` goes to the
+collection's commit queue (or a finisher) once the record is durable;
+`on_applied_sync` runs when the change is in the index, which is our
+`Txn::on_applied`.
+
+## Object names
+
+The store keys objects by `hobject_t`. Ceph's interface uses `ghobject_t`:
+an `hobject_t` plus a shard id (erasure coding) and a generation (EC
+rollback). Replicated pools use `NO_SHARD` and `NO_GEN`.
+
+- Key the index by `ghobject_t`, compared as Ceph compares it, so a
+  collection's objects stay one contiguous range.
+- The log record and checkpoint encode the shard and generation (two
+  small fields; a format change, see "On disk").
+- Temporary objects (pool `-2 - pool`) and the PG meta object live in
+  their PG's collection, as in BlueStore.
+
+## Threads
+
+`ceph-osd` calls the store from many threads at once: its op shard
+workers (by default 8 shards on SSD), recovery, scrub and the finisher.
+nvosd's store is single-threaded per shard: each shard is owned by one
+reactor thread, with no locks.
+
+- Each store shard keeps its own reactor thread (pinned, polling or
+  epoll, as in nvosd-osd).
+- **Collection → shard** is fixed when the collection is created, saved
+  in the collection table, and inherited by split children (see below).
+- **Writes**: `queue_transactions` decodes the transaction on the
+  caller's thread (as BlueStore does), then hands the `Txn` to the
+  shard's reactor (`Reactor::run`, which other threads may already call)
+  and returns. Durability callbacks come back through the collection's
+  commit queue.
+- **Reads** are synchronous in Ceph's interface: the caller posts the
+  read to the shard's reactor and blocks on a completion. BlueStore's
+  readers block on I/O as well; the added cost is one handoff each way.
+- **Metadata reads** (`stat`, `getattr`, omap) would pay that handoff for
+  a memory lookup. First version: the same post-and-wait. If the
+  handoff shows in profiles, let other threads read the index under a
+  per-shard reader lock, or publish onodes with RCU.
+- Ordering: Ceph requires that transactions on one collection apply in
+  the order queued. One collection is on one shard, and a reactor runs
+  its queue in order, so this holds.
+
+This handoff is where A loses nvosd-osd's small-I/O advantage: Ceph's own
+op queue plus a cross-thread hop to the store. Measure it in step 5.
+
+## Shards and placement
+
+nvosd's device is formatted as N equal regions, one store per core
+(`Store::mkfs(..., shards)`). nvosd-osd places a PG by
+`(ps ^ pool * 0x9e3779b1) % N`, which moves PGs between cores when
+pg_num changes; that is one reason nvosd-osd has no PG split.
+
+For nvstore:
+
+- Place a new collection on the shard with the most free space (ties: by
+  hash), and record it. Do not derive it from the PG id.
+- Equal fixed regions fill unevenly. First version: report the fullest
+  shard's use as the OSD's use (so Ceph's full ratios act early), and
+  warn in `ceph health` when shards differ by more than 10%.
+- Later: let a shard borrow free allocation areas (4 MiB chunks) from
+  another, or give the store one shared allocator with per-shard
+  reservations.
+
+## Split and merge
+
+Objects sort by pool, then by the bit-reversed hash, so a PG and all its
+children cover contiguous key ranges.
+
+- **Split** (`OP_SPLIT_COLLECTION2`): add the child collection to the
+  table, on the parent's shard, with the new bits. No object moves: the
+  child's objects are already a sub-range of the parent's. One log
+  record.
+- **Merge** (`OP_MERGE_COLLECTION`): if source and target are on the same
+  shard, a table change. If not, copy the source's objects to the
+  target's shard (read, write, delete), which costs a full copy of that
+  PG. To make it rare: place a split child on its parent's shard (above),
+  so a merge of two former siblings needs no copy.
+
+## Checksums
+
+BlueStore checks a crc32c per 4 KiB block (by default) on every read, and
+says so with `has_builtin_csum() == true`, which lets PrimaryLogPG skip its
+own data digest. nvosd's store keeps one crc32c per allocation, checks it
+at log replay, and does not check reads (DESIGN.md: "Not checked on reads
+yet; deep scrub compares replicas").
+
+- First version: `has_builtin_csum() = false`; Ceph keeps its own data
+  digests, so nothing is lost but some CPU.
+- For parity: per-4 KiB checksums in the extent, checked on read, with
+  `-EIO` on a mismatch (Ceph then reads another replica and repairs). A
+  format change and a CPU cost on reads; measure it.
+
+## Memory
+
+The index is in memory: every onode, with its extent map, xattrs **and
+its whole omap**. That is fine for RBD and the KV cache (few, large
+objects, small omap). It is not fine for the pools that "every feature"
+brings in:
+
+- RGW bucket index pools: millions of omap keys per object;
+- CephFS metadata pools: a directory's entries are omap keys;
+- many small objects (RGW data, CephFS small files): an onode each.
+
+Before step 6, measure the index's bytes per object and per omap key,
+and set `estimate_objects_overhead` from it. Then either document
+nvstore as "data pools only" (metadata on BlueStore OSDs, by CRUSH rule),
+or do DESIGN.md's planned on-disk B-tree for omap first. This is the
+largest open question in this note.
+
+## On disk
+
+New fields: the OSD fsid and meta area in the superblock, the collection
+table, `ghobject_t` shard and generation in records, and later per-4 KiB
+checksums. Bump the store's format version; a store made by nvosd-osd
+today is not opened by nvstore (no migration: reformat).
+
+nvosd-osd should move to the same format, so there is one store.
+
+## Tests
+
+1. **Ceph's store tests**: `ceph_test_objectstore`
+   (`src/test/objectstore/store_test.cc`), with `"nvstore"` added to the
+   store types its test suites are instantiated with. It is the test
+   BlueStore must pass: transactions, clone ranges, omap,
+   collection split and merge, listing order, attributes, many corner
+   cases. Passing it is the bar for step 3.
+2. nvosd's own store tests, kept passing.
+3. Crash tests: nvosd's store tests already reopen without a close and
+   with a torn last write (`tests/store_test.cc`); add the same through
+   the adapter, and a process killed mid-load.
+4. Ceph's `ceph_test_rados` and the `rados` suites of teuthology on a
+   small cluster of nvstore OSDs, with thrashing (OSDs killed, PGs split
+   and merged, pools with erasure coding).
+5. `ceph-objectstore-tool` export and import of a PG.
+
+## Order of work
+
+Each step ends with something that runs.
+
+1. **Store: collections and names.** Collection table, `ghobject_t` keys,
+   rename, clone range, split and merge on one shard. Unit tests in the
+   nvosd tree. nvosd-osd keeps working on the new format.
+2. **Adapter, single shard.** `src/os/nvstore/` in a Ceph build: mount,
+   transactions, reads, listing, omap, callbacks, statfs, meta.
+   `ceph_test_objectstore` runs; fix until most of it passes.
+3. **All of `ceph_test_objectstore` passes**, then several shards, with
+   the threading above.
+4. **A cluster.** ceph-volume and cephadm support; a 3-OSD cluster from
+   our image; RBD, RADOS, an EC pool, a pg_num change up and down.
+   `ceph_test_rados` with thrashing.
+5. **Measure.** The KV-cache benchmark and the 4 KiB tests on nvstore,
+   BlueStore and nvosd-osd, same host. Decides whether nvstore is worth
+   shipping, and whether the read handoff needs a lock-free path.
+6. **Memory and checksums.** Measure the index's memory; decide data
+   pools only or an on-disk omap. Per-4 KiB read checksums.
+7. **fsck and repair**, `ceph-objectstore-tool` support, upgrade tests
+   between nvstore format versions.
+
+Steps 1 to 3 are the bulk of the work. Rough size, to be checked after
+step 1: the adapter a few thousand lines, the store changes about a
+thousand.
+
+## Risks and open questions
+
+- **Speed**: if most of nvosd's gain is in its OSD layer, nvstore is
+  slower than nvosd-osd and may not beat BlueStore by enough. Step 5
+  answers this; steps 1–4 are needed before it can be measured.
+- **Omap in memory** (above): may limit nvstore to data pools.
+- **Uneven shards**: fixed regions per core; a full shard makes the OSD
+  full early.
+- **Keeping up with Ceph**: an out-of-tree patch against a fast-moving
+  interface (`omap_iterate` is recent). Pin to Ceph releases.
+- **Licence**: no issue expected: nvosd is LGPL-2.1 or LGPL-3, as Ceph
+  (`COPYING`, added on branch nvosd/goal-find-out-whether-nvosd).
+- Open: one reactor thread per shard as now, or run shards on Ceph's own
+  op shard threads (fewer threads, but Ceph's threads block)?
+- Open: should nvosd-osd remain a product, or become nvstore's
+  benchmark only?
