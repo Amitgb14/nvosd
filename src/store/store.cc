@@ -33,9 +33,13 @@ constexpr uint64_t kBlock = 4096;
 constexpr uint64_t kSbMagic = 0x3142535344564f4eull;    // "NVODSSB1"
 constexpr uint64_t kCkptMagic1 = 0x3154504b43564f4eull;  // "NVOCKPT1" (no omap)
 constexpr uint64_t kCkptMagic2 = 0x3254504b43564f4eull;  // "NVOCKPT2"
-constexpr uint64_t kCkptMagic = 0x3354504b43564f4eull;   // "NVOCKPT3" (fuzzy, streamed)
+constexpr uint64_t kCkptMagic3 = 0x3354504b43564f4eull;  // "NVOCKPT3" (fuzzy, streamed)
+constexpr uint64_t kCkptMagic = 0x3454504b43564f4eull;   // "NVOCKPT4" (3, ghobject_t keys)
 constexpr uint64_t kRecMagic = 0x3143455244564f4eull;   // "NVODREC1"
 constexpr uint32_t kRecWrap = 1;
+// The record names objects by ghobject_t (encode_oid); records without it,
+// from stores made before, by hobject_t.
+constexpr uint32_t kRecGhobj = 2;
 
 uint64_t blocks_for(uint64_t bytes) { return (bytes + kBlock - 1) / kBlock; }
 uint32_t crc(const char* p, size_t n) { return ceph_crc32c(-1, reinterpret_cast<const unsigned char*>(p), n); }
@@ -94,6 +98,28 @@ struct RecHdr {
   uint32_t pad;
 } __attribute__((packed));
 
+// An object name in records and checkpoints: the hobject_t, then a byte
+// saying whether a shard id and a generation follow (most objects have
+// neither). `ghobj` false reads the older form, the hobject_t alone.
+void encode_oid(const ghobject_t& o, ceph::bufferlist& bl) {
+  using ceph::encode;
+  o.hobj.encode(bl);
+  uint8_t f = (o.shard_id != shard_id_t::NO_SHARD ? 1 : 0) | (o.generation != ghobject_t::NO_GEN ? 2 : 0);
+  encode(f, bl);
+  if (f & 1) encode(o.shard_id.id, bl);
+  if (f & 2) encode(o.generation, bl);
+}
+void decode_oid(ghobject_t& o, ceph::bufferlist::const_iterator& p, bool ghobj) {
+  using ceph::decode;
+  o = ghobject_t();
+  o.hobj.decode(p);
+  if (!ghobj) return;
+  uint8_t f;
+  decode(f, p);
+  if (f & 1) decode(o.shard_id.id, p);
+  if (f & 2) decode(o.generation, p);
+}
+
 // Ops as recorded in the log (resolved: allocations chosen).
 enum RecKind : uint8_t {
   rTouch = 1, rWrite, rTruncate, rRemove, rSetAttr, rRmAttr, rVersion,
@@ -112,7 +138,7 @@ constexpr uint64_t kInlinePerRecord = 64 << 10;  // inline data in one record
 // One recorded op, decoded.
 struct RecOp {
   uint8_t kind = 0;
-  hobject_t oid;
+  ghobject_t oid;
   uint64_t off = 0;  // write offset, truncate size, version
   Extent e;          // rWrite
   std::string name, name2;
@@ -344,7 +370,7 @@ struct Store::Impl {
   rt::Reactor& r = rt::Reactor::current();
 
   // Index.
-  std::map<hobject_t, Onode> objects;
+  std::map<ghobject_t, Onode> objects;
 
   // Allocation: one bit per data block, and reference counts per allocation.
   std::vector<uint64_t> bitmap;
@@ -790,10 +816,10 @@ struct Store::Impl {
     for (auto& [o, x] : keep) on.extents.emplace(o, x);
   }
 
-  static void decode_op(ceph::bufferlist::const_iterator& p, RecOp& op) {
+  static void decode_op(ceph::bufferlist::const_iterator& p, RecOp& op, bool ghobj) {
     using ceph::decode;
     decode(op.kind, p);
-    op.oid.decode(p);
+    decode_oid(op.oid, p, ghobj);
     switch (op.kind) {
       case rTouch: case rRemove: case rRmAttrs: case rOmapClear:
         break;
@@ -852,15 +878,15 @@ struct Store::Impl {
   // Apply one recorded op to the index (live and replay share this).
   // apply()'s last object: a transaction's ops mostly hit one object in a
   // row (data, attrs, version; then the PG meta object's omap), and an
-  // index lookup compares hobject_ts all the way down the tree. Only
+  // index lookup compares ghobject_ts all the way down the tree. Only
   // apply() erases objects, and it drops the cache first.
-  std::map<hobject_t, Onode>::iterator apply_last = objects.end();
-  Onode& get_onode(const hobject_t& oid) {
+  std::map<ghobject_t, Onode>::iterator apply_last = objects.end();
+  Onode& get_onode(const ghobject_t& oid) {
     if (apply_last == objects.end() || !(apply_last->first == oid))
       apply_last = objects.try_emplace(oid).first;
     return apply_last->second;
   }
-  Onode* find_onode(const hobject_t& oid) {
+  Onode* find_onode(const ghobject_t& oid) {
     if (apply_last != objects.end() && apply_last->first == oid) return &apply_last->second;
     auto it = objects.find(oid);
     if (it == objects.end()) return nullptr;
@@ -868,9 +894,9 @@ struct Store::Impl {
     return &it->second;
   }
 
-  void apply(ceph::bufferlist::const_iterator& p, uint64_t lsn) {
+  void apply(ceph::bufferlist::const_iterator& p, uint64_t lsn, bool ghobj) {
     RecOp op;
-    decode_op(p, op);
+    decode_op(p, op, ghobj);
     apply(op, lsn);
   }
   // A value kept in the index: its own exact-size buffer when it shares a
@@ -1037,7 +1063,7 @@ struct Store::Impl {
     while (it != objects.end()) {
       const Onode& on = it->second;
       encode(uint8_t(1), bl);
-      it->first.encode(bl);
+      encode_oid(it->first, bl);
       encode(on.size, bl);
       encode(on.version, bl);
       encode((uint32_t)on.extents.size(), bl);
@@ -1066,7 +1092,7 @@ struct Store::Impl {
         encode(n, bl);
         bl.claim_append(chunk);
         if (k != om->end() && pause()) {
-          hobject_t oid = it->first;
+          ghobject_t oid = it->first;
           std::string key = std::prev(k)->first;
           co_await ckpt_yield();
           t0 = std::chrono::steady_clock::now();
@@ -1082,7 +1108,7 @@ struct Store::Impl {
       }
       if (gone) continue;
       if (pause()) {
-        hobject_t oid = it->first;
+        ghobject_t oid = it->first;
         co_await ckpt_yield();
         t0 = std::chrono::steady_clock::now();
         it = objects.upper_bound(oid);
@@ -1093,7 +1119,7 @@ struct Store::Impl {
     encode(uint8_t(0), bl);
     co_return bl;
   }
-  void decode_index_stream(ceph::bufferlist::const_iterator& p) {
+  void decode_index_stream(ceph::bufferlist::const_iterator& p, bool ghobj) {
     using ceph::decode;
     Onode* cur = nullptr;
     for (;;) {
@@ -1101,8 +1127,8 @@ struct Store::Impl {
       decode(tag, p);
       if (tag == 0) break;
       if (tag == 1) {
-        hobject_t oid;
-        oid.decode(p);
+        ghobject_t oid;
+        decode_oid(oid, p, ghobj);
         Onode on;
         decode(on.size, p);
         decode(on.version, p);
@@ -1146,8 +1172,8 @@ struct Store::Impl {
     uint64_t n;
     decode(n, p);
     for (uint64_t i = 0; i < n; ++i) {
-      hobject_t oid;
-      oid.decode(p);
+      ghobject_t oid;
+      decode_oid(oid, p, false);
       Onode on;
       decode(on.size, p);
       decode(on.version, p);
@@ -1252,7 +1278,7 @@ struct Store::Impl {
 
   struct CkptHead {
     bool valid = false;
-    int format = 3;  // 1: no omap, 2: whole index at once, 3: stream
+    int format = 4;  // 1: no omap, 2: whole index at once, 3: stream, 4: 3 with ghobject_t
     uint64_t seq = 0, gen = 0, lsn = 0, tail = 0;
     ceph::bufferlist index;
   };
@@ -1275,10 +1301,10 @@ struct Store::Impl {
       uint64_t magic, id;
       decode(magic, p);
       decode(id, p);
-      if ((magic != kCkptMagic && magic != kCkptMagic2 && magic != kCkptMagic1) ||
+      if ((magic != kCkptMagic && magic != kCkptMagic3 && magic != kCkptMagic2 && magic != kCkptMagic1) ||
           id != sb.store_id)
         co_return h;
-      h.format = magic == kCkptMagic ? 3 : magic == kCkptMagic2 ? 2 : 1;
+      h.format = magic == kCkptMagic ? 4 : magic == kCkptMagic3 ? 3 : magic == kCkptMagic2 ? 2 : 1;
       decode(h.seq, p);
       decode(h.gen, p);
       decode(h.lsn, p);
@@ -1463,6 +1489,7 @@ struct Store::Impl {
         h.lsn != next_lsn || h.vpos != head_v)
       co_return false;
     if (crc(reinterpret_cast<const char*>(&h), offsetof(RecHdr, hdr_crc)) != h.hdr_crc) co_return false;
+    const bool ghobj = h.flags & kRecGhobj;
     if (h.flags & kRecWrap) {
       ++next_lsn;
       head_v = (head_v / sb.log_size + 1) * sb.log_size;
@@ -1488,7 +1515,7 @@ struct Store::Impl {
       decode(nops, p);
       for (uint32_t i = 0; i < nops; ++i) {
         RecOp op;
-        decode_op(p, op);
+        decode_op(p, op, ghobj);
         if (op.kind == rWrite) {
           rt::AlignedBuf d(uint64_t(op.e.alloc_blocks) * kBlock);
           if (co_await pread_all(d.data(), d.size(), op.e.alloc) < 0 || crc(d.data(), d.size()) != op.e.crc)
@@ -1502,7 +1529,7 @@ struct Store::Impl {
       p = bl.cbegin();
       decode(nops, p);
       inline_base = phys(head_v) + rt::align_up(sizeof(RecHdr) + h.payload_len);
-      for (uint32_t i = 0; i < nops; ++i) apply(p, next_lsn);
+      for (uint32_t i = 0; i < nops; ++i) apply(p, next_lsn, ghobj);
     } catch (const ceph::buffer::error&) {
       co_return false;
     }
@@ -1544,13 +1571,13 @@ struct Store::Impl {
       switch (op.kind) {
         case Txn::kTouch:
           encode((uint8_t)rTouch, ops);
-          op.oid.encode(ops);
+          encode_oid(op.oid, ops);
           rec(rTouch, op);
           break;
         case Txn::kWrite: {
           if (op.data.length() == 0) {
             encode((uint8_t)rTouch, ops);
-            op.oid.encode(ops);
+            encode_oid(op.oid, ops);
             rec(rTouch, op);
             break;
           }
@@ -1566,7 +1593,7 @@ struct Store::Impl {
             e.len = op.data.length();
             e.crc = crc(b.data(), b.size());
             encode((uint8_t)rWriteInline, ops);
-            op.oid.encode(ops);
+            encode_oid(op.oid, ops);
             encode(op.off, ops);
             encode_extent(e, ops);
             inline_bytes += b.size();
@@ -1604,7 +1631,7 @@ struct Store::Impl {
               e.len = plen;
               e.crc = crc(pb.data(), pb.size());
               encode((uint8_t)rWrite, ops);
-              op.oid.encode(ops);
+              encode_oid(op.oid, ops);
               encode(op.off + done, ops);
               encode_extent(e, ops);
               ++nops;
@@ -1629,7 +1656,7 @@ struct Store::Impl {
           e.len = op.data.length();
           e.crc = crc(b.data(), b.size());
           encode((uint8_t)rWrite, ops);
-          op.oid.encode(ops);
+          encode_oid(op.oid, ops);
           encode(op.off, ops);
           encode_extent(e, ops);
           data.push_back({std::move(b), at});
@@ -1640,18 +1667,18 @@ struct Store::Impl {
         }
         case Txn::kTruncate:
           encode((uint8_t)rTruncate, ops);
-          op.oid.encode(ops);
+          encode_oid(op.oid, ops);
           encode(op.off, ops);
           rec(rTruncate, op).off = op.off;
           break;
         case Txn::kRemove:
           encode((uint8_t)rRemove, ops);
-          op.oid.encode(ops);
+          encode_oid(op.oid, ops);
           rec(rRemove, op);
           break;
         case Txn::kSetAttr: {
           encode((uint8_t)rSetAttr, ops);
-          op.oid.encode(ops);
+          encode_oid(op.oid, ops);
           encode(op.name, ops);
           encode(op.data, ops);
           auto& r = rec(rSetAttr, op);
@@ -1661,30 +1688,30 @@ struct Store::Impl {
         }
         case Txn::kRmAttr:
           encode((uint8_t)rRmAttr, ops);
-          op.oid.encode(ops);
+          encode_oid(op.oid, ops);
           encode(op.name, ops);
           rec(rRmAttr, op).name = std::move(op.name);
           break;
         case Txn::kVersion:
           encode((uint8_t)rVersion, ops);
-          op.oid.encode(ops);
+          encode_oid(op.oid, ops);
           encode(op.off, ops);
           rec(rVersion, op).off = op.off;
           break;
         case Txn::kRmAttrs:
           encode((uint8_t)rRmAttrs, ops);
-          op.oid.encode(ops);
+          encode_oid(op.oid, ops);
           rec(rRmAttrs, op);
           break;
         case Txn::kOmapSet:
           encode((uint8_t)rOmapSet, ops);
-          op.oid.encode(ops);
+          encode_oid(op.oid, ops);
           encode(op.kv, ops);
           rec(rOmapSet, op).kv = std::move(op.kv);
           break;
         case Txn::kOmapRm: {
           encode((uint8_t)rOmapRm, ops);
-          op.oid.encode(ops);
+          encode_oid(op.oid, ops);
           std::set<std::string> keys;
           for (auto& [k, v] : op.kv) keys.insert(k);
           encode(keys, ops);
@@ -1693,7 +1720,7 @@ struct Store::Impl {
         }
         case Txn::kOmapRmRange: {
           encode((uint8_t)rOmapRmRange, ops);
-          op.oid.encode(ops);
+          encode_oid(op.oid, ops);
           encode(op.name, ops);
           encode(op.name2, ops);
           auto& r = rec(rOmapRmRange, op);
@@ -1703,12 +1730,12 @@ struct Store::Impl {
         }
         case Txn::kOmapClear:
           encode((uint8_t)rOmapClear, ops);
-          op.oid.encode(ops);
+          encode_oid(op.oid, ops);
           rec(rOmapClear, op);
           break;
         case Txn::kOmapHeader:
           encode((uint8_t)rOmapHeader, ops);
-          op.oid.encode(ops);
+          encode_oid(op.oid, ops);
           encode(op.data, ops);
           rec(rOmapHeader, op).data = std::move(op.data);
           break;
@@ -1720,7 +1747,7 @@ struct Store::Impl {
           }
           auto st = std::make_shared<Onode>(src->second);
           encode((uint8_t)rClone, ops);
-          op.oid2.encode(ops);
+          encode_oid(op.oid2, ops);
           encode(st->size, ops);
           encode(st->version, ops);
           encode(uint32_t(st->extents.size()), ops);
@@ -1807,7 +1834,7 @@ struct Store::Impl {
     rt::AlignedBuf rb(rec_len, rt::AlignedBuf::Uninit{});
     std::memset(rb.data() + sizeof(RecHdr) + payload.length(), 0,
                 rec_len - sizeof(RecHdr) - payload.length());
-    make_hdr(rb, lsn, head_v, rec_len, 0, &payload);
+    make_hdr(rb, lsn, head_v, rec_len, kRecGhobj, &payload);
     for (uint64_t at = data_at; auto& b : inline_data) {
       std::memcpy(rb.data() + at, b.data(), b.size());
       at += b.size();
@@ -1856,7 +1883,7 @@ struct Store::Impl {
   // result, no copy and no zero fill); only holes are zeroed. For large
   // objects those extra passes over the data cost the shard's thread more
   // than the I/O itself.
-  rt::Task<int> read(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
+  rt::Task<int> read(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
     auto it = objects.find(o);
     if (it == objects.end()) co_return -ENOENT;
     const Onode& on = it->second;
@@ -2189,8 +2216,8 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
   m.reset_chunks();
   try {
     auto ip = ck.index.cbegin();
-    if (ck.format == 3)
-      m.decode_index_stream(ip);
+    if (ck.format >= 3)
+      m.decode_index_stream(ip, ck.format >= 4);
     else
       m.decode_index(ip, ck.format == 2);
   } catch (const ceph::buffer::error& e) {
@@ -2224,11 +2251,11 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
 
 rt::Task<int> Store::commit(Txn txn) { co_return co_await impl_->commit(std::move(txn)); }
 
-rt::Task<int> Store::read(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
+rt::Task<int> Store::read(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
   co_return co_await impl_->read(o, off, len, out);
 }
 
-int Store::read_now(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
+int Store::read_now(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
   auto it = impl_->objects.find(o);
   if (it == impl_->objects.end()) return -ENOENT;
   const Onode& on = it->second;
@@ -2256,7 +2283,7 @@ int Store::read_now(const hobject_t& o, uint64_t off, uint64_t len, ceph::buffer
   return 0;
 }
 
-const Onode* Store::lookup(const hobject_t& o) const {
+const Onode* Store::lookup(const ghobject_t& o) const {
   auto it = impl_->objects.find(o);
   return it == impl_->objects.end() ? nullptr : &it->second;
 }
@@ -2264,10 +2291,11 @@ const Onode* Store::lookup(const hobject_t& o) const {
 std::vector<hobject_t> Store::list_range(const hobject_t& begin, const hobject_t& end,
                                          uint32_t max, hobject_t* next) const {
   std::vector<hobject_t> out;
-  auto it = impl_->objects.lower_bound(begin);
-  for (; it != impl_->objects.end() && it->first < end && out.size() < max; ++it)
-    out.push_back(it->first);
-  *next = (it != impl_->objects.end() && it->first < end) ? it->first : end;
+  const ghobject_t gend(end);
+  auto it = impl_->objects.lower_bound(ghobject_t(begin));
+  for (; it != impl_->objects.end() && it->first < gend && out.size() < max; ++it)
+    if (it->first.is_no_gen() && it->first.is_no_shard()) out.push_back(it->first.hobj);
+  *next = (it != impl_->objects.end() && it->first < gend) ? it->first.hobj : end;
   return out;
 }
 

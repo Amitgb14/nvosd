@@ -1,4 +1,5 @@
 #include <fcntl.h>
+#include <stdio.h>
 #include <unistd.h>
 
 #include <gtest/gtest.h>
@@ -1212,6 +1213,98 @@ TEST_F(StoreTest, ShardsAreSeparateStores) {
         EXPECT_EQ(co_await read_all(*st, obj("o" + std::to_string(k))), data(i, k));
       co_await st->close();
     }
+  });
+}
+
+// Ceph names an object by ghobject_t: the hobject_t, plus a shard id
+// (erasure coding) and a generation (EC rollback). Objects that differ only
+// in those are different objects, through checkpoints and log replay.
+TEST_F(StoreTest, GhobjectKeysKeepShardAndGeneration) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto o = obj("x");
+    ghobject_t plain(o);
+    ghobject_t shard1(o, ghobject_t::NO_GEN, shard_id_t(1));
+    ghobject_t shard1gen5(o, 5, shard_id_t(1));
+    auto check = [&](Store& s) -> rt::Task<void> {
+      for (auto& [g, want] : std::vector<std::pair<ghobject_t, std::string>>{
+               {plain, "plain"}, {shard1, "shard 1"}, {shard1gen5, "shard 1 gen 5"}}) {
+        ceph::bufferlist out;
+        EXPECT_EQ(co_await s.read(g, 0, 100, &out), 0) << g;
+        EXPECT_EQ(str(out), want) << g;
+        if (!s.lookup(g)) {
+          ADD_FAILURE() << "missing " << g;
+          continue;
+        }
+        EXPECT_EQ(str(s.lookup(g)->xattrs.at("_")), want) << g;
+      }
+      EXPECT_EQ(co_await read_all(s, o), "plain");  // hobject_t: no shard, no generation
+    };
+    {
+      auto s = co_await open();
+      Txn t;
+      t.write(o, 0, bl("plain"));
+      t.setattr(o, "_", bl("plain"));
+      for (auto& [g, v] : std::vector<std::pair<ghobject_t, std::string>>{
+               {shard1, "shard 1"}, {shard1gen5, "shard 1 gen 5"}}) {
+        t.write(g, 0, bl(v));
+        t.setattr(g, "_", bl(v));
+      }
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      co_await check(*s);
+      co_await s->checkpoint();  // in the checkpoint
+      Txn t2;                    // and in the log only: replayed at the next open
+      t2.write(ghobject_t(o, 9, shard_id_t(2)), 0, bl("log only"));
+      EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+      // no close
+    }
+    auto s = co_await open();
+    co_await check(*s);
+    ceph::bufferlist out;
+    EXPECT_EQ(co_await s->read(ghobject_t(o, 9, shard_id_t(2)), 0, 100, &out), 0);
+    EXPECT_EQ(str(out), "log only");
+    EXPECT_EQ(s->lookup(ghobject_t(o, 9, shard_id_t(1))), nullptr);
+    co_await s->close();
+  });
+}
+
+// A store made before ghobject_t keys (tests/data/make_v1_store.cc): its
+// checkpoint and its log records still open, and it takes new writes.
+TEST_F(StoreTest, OpensAStoreOfTheOldFormat) {
+  std::string cmd = "xz -dc " NVOSD_TEST_DATA "/store-v1.img.xz > " + path;
+  ASSERT_EQ(system(cmd.c_str()), 0);
+  auto a = obj("a");
+  hobject_t a3 = a;
+  a3.snap = 3;
+  auto check = [&](Store& s) -> rt::Task<void> {
+    EXPECT_EQ(co_await read_all(s, a), "OLD format a");
+    EXPECT_EQ(co_await read_all(s, a3), "old format a");
+    const auto* on = s.lookup(a);
+    if (!on) {
+      ADD_FAILURE() << "a is missing";
+      co_return;
+    }
+    EXPECT_EQ(on->version, 4u);
+    EXPECT_EQ(str(on->xattrs.at("_")), "attr a");
+    EXPECT_EQ(on->omap.size(), 3u);  // k3 is from a log record
+    EXPECT_EQ(str(on->omap.at("k3")), "v3");
+    EXPECT_EQ(str(on->omap_header), "hdr");
+    EXPECT_EQ(co_await read_all(s, obj("c")), "after the checkpoint");
+    EXPECT_EQ(s.lookup(obj("b")), nullptr);  // removed in a log record
+  };
+  run([&]() -> rt::Task<void> {
+    {
+      auto s = co_await open();
+      co_await check(*s);
+      Txn t;
+      t.write(obj("d"), 0, bl("new"));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      // no close: the new record replays after the new checkpoint
+    }
+    auto s = co_await open();
+    co_await check(*s);
+    EXPECT_EQ(co_await read_all(*s, obj("d")), "new");
+    co_await s->close();
   });
 }
 
