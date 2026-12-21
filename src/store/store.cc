@@ -132,6 +132,9 @@ enum RecKind : uint8_t {
   // to a block). In the index the extent then points into the log, until
   // a checkpoint moves it to the data region.
   rWriteInline,
+  // A collection exists with these split bits; a collection is gone. Both
+  // set state, as replay onto a fuzzy checkpoint needs.
+  rCollSet, rCollRm,
 };
 constexpr uint64_t kInlinePerRecord = 64 << 10;  // inline data in one record
 
@@ -145,7 +148,55 @@ struct RecOp {
   ceph::bufferlist data;
   std::map<std::string, ceph::bufferlist> kv;
   std::shared_ptr<Onode> state;  // rClone
+  coll_t cid;                    // rCollSet, rCollRm
+  int bits = 0;                  // rCollSet
 };
+
+// The objects of a collection: up to two ranges of ghobject_t order (a PG's
+// temp objects, then its own), as BlueStore's get_coll_range gives them.
+std::vector<std::pair<ghobject_t, ghobject_t>> coll_ranges(const coll_t& cid, int bits) {
+  constexpr uint32_t kMaxHash = std::numeric_limits<uint32_t>::max();
+  ghobject_t start, end, temp_start, temp_end;
+  spg_t pgid;
+  if (cid.is_pg(&pgid)) {
+    start.shard_id = pgid.shard;
+    temp_start = start;
+    start.hobj.pool = pgid.pool();
+    temp_start.hobj.pool = hobject_t::get_temp_pool(pgid.pool());
+    end = start;
+    temp_end = temp_start;
+    uint32_t reverse_hash = hobject_t::_reverse_bits(pgid.ps());
+    start.hobj.set_bitwise_key_u32(reverse_hash);
+    temp_start.hobj.set_bitwise_key_u32(reverse_hash);
+    uint64_t end_hash = reverse_hash + (1ull << (32 - bits));
+    if (end_hash > kMaxHash) {
+      end.hobj.set_bitwise_key_u32(kMaxHash);
+      temp_end.hobj.set_bitwise_key_u32(kMaxHash);
+      end.hobj.nspace = "\xff";
+      temp_end.hobj.nspace = "\xff";
+    } else {
+      end.hobj.set_bitwise_key_u32(uint32_t(end_hash));
+      temp_end.hobj.set_bitwise_key_u32(uint32_t(end_hash));
+    }
+  } else {
+    start.hobj.pool = -1;
+    end = start;
+    start.hobj.set_bitwise_key_u32(0);
+    end.hobj.set_bitwise_key_u32(kMaxHash);
+    end.hobj.nspace = "\xff";
+    temp_start = temp_end = end;  // none
+  }
+  for (auto* g : {&start, &end, &temp_start, &temp_end}) g->generation = 0;
+  std::vector<std::pair<ghobject_t, ghobject_t>> out;
+  if (temp_start < temp_end) out.emplace_back(temp_start, temp_end);
+  out.emplace_back(start, end);
+  return out;
+}
+bool coll_contains(const std::vector<std::pair<ghobject_t, ghobject_t>>& ranges, const ghobject_t& o) {
+  for (auto& [lo, hi] : ranges)
+    if (!(o < lo) && o < hi) return true;
+  return false;
+}
 
 void encode_extent(const Extent& e, ceph::bufferlist& bl) {
   using ceph::encode;
@@ -371,6 +422,11 @@ struct Store::Impl {
 
   // Index.
   std::map<ghobject_t, Onode> objects;
+  // Collections and their split bits. A store made before collections were
+  // kept (colls_tracked false) has collections it never saw: commit() then
+  // accepts ops on unknown ones rather than failing them.
+  std::map<coll_t, int> colls;
+  bool colls_tracked = false;
 
   // Allocation: one bit per data block, and reference counts per allocation.
   std::vector<uint64_t> bitmap;
@@ -819,6 +875,11 @@ struct Store::Impl {
   static void decode_op(ceph::bufferlist::const_iterator& p, RecOp& op, bool ghobj) {
     using ceph::decode;
     decode(op.kind, p);
+    if (op.kind == rCollSet || op.kind == rCollRm) {
+      op.cid.decode(p);
+      if (op.kind == rCollSet) decode(op.bits, p);
+      return;
+    }
     decode_oid(op.oid, p, ghobj);
     switch (op.kind) {
       case rTouch: case rRemove: case rRmAttrs: case rOmapClear:
@@ -910,6 +971,12 @@ struct Store::Impl {
   void apply(RecOp& op, uint64_t lsn) {
     auto& oid = op.oid;
     switch (op.kind) {
+      case rCollSet:
+        colls[op.cid] = op.bits;
+        break;
+      case rCollRm:
+        colls.erase(op.cid);
+        break;
       case rTouch:
         get_onode(oid);
         break;
@@ -1037,7 +1104,8 @@ struct Store::Impl {
   // index. checkpoint() writes the snapshot only once every record it can
   // hold is durable.
   // Stream: [u8 tag]... 1 = object (oid, size, version, extents, xattrs,
-  // omap header), 2 = omap chunk of the last object (u32 n, pairs), 0 = end.
+  // omap header), 2 = omap chunk of the last object (u32 n, pairs), 3 = a
+  // collection (coll_t, bits), 4 = the store keeps collections, 0 = end.
   // A bufferlist value, encoded as encode(bufferlist) does (u32 length,
   // bytes) but copied: the index then holds a few large buffers rather than
   // a reference to every value, and frees in microseconds.
@@ -1057,6 +1125,14 @@ struct Store::Impl {
       mark = bl.length();
       return true;
     };
+    // The collections first (few, and no yield among them): tag 4 says the
+    // store keeps them, tag 3 is one collection and its bits.
+    if (colls_tracked) encode(uint8_t(4), bl);
+    for (auto& [cid, bits] : colls) {
+      encode(uint8_t(3), bl);
+      cid.encode(bl);
+      encode(bits, bl);
+    }
     // Iterators stay valid while we do not yield; after a yield they are
     // found again by key (the object, or omap key, may have gone).
     auto it = objects.begin();
@@ -1152,6 +1228,14 @@ struct Store::Impl {
         }
         decode(on.omap_header, p);
         cur = &objects.insert_or_assign(std::move(oid), std::move(on)).first->second;
+      } else if (tag == 3) {
+        coll_t cid;
+        int bits;
+        cid.decode(p);
+        decode(bits, p);
+        colls[cid] = bits;
+      } else if (tag == 4) {
+        colls_tracked = true;
       } else if (tag == 2 && cur) {
         uint32_t n;
         decode(n, p);
@@ -1541,8 +1625,75 @@ struct Store::Impl {
 
   // --------------------------------------------------------------- commit
 
+  // The collection ops of a transaction, checked against the store as its
+  // earlier ops leave it (as BlueStore checks them). 0, or the error.
+  int check_colls(const Txn& txn) const {
+    std::map<coll_t, int> cv = colls;  // the table as the ops go
+    bool need_exist = false;
+    for (auto& op : txn.ops_) need_exist |= op.kind == Txn::kRmColl;
+    // Objects the transaction creates (true) or removes (false) before a
+    // collection removal, which needs the collection empty.
+    std::map<ghobject_t, bool> made;
+    const bool strict = colls_tracked;
+    auto known = [&](const coll_t& c) { return cv.count(c) > 0; };
+    for (auto& op : txn.ops_) {
+      switch (op.kind) {
+        case Txn::kMkColl:
+          if (strict && known(op.cid)) return -EEXIST;
+          cv[op.cid] = op.bits;
+          break;
+        case Txn::kCollBits:
+          if (strict && !known(op.cid)) return -ENOENT;
+          cv[op.cid] = op.bits;
+          break;
+        case Txn::kRmColl: {
+          if (!known(op.cid)) {
+            if (strict) return -ENOENT;
+            break;
+          }
+          auto ranges = coll_ranges(op.cid, cv[op.cid]);
+          for (auto& [lo, hi] : ranges)
+            for (auto it = objects.lower_bound(lo); it != objects.end() && it->first < hi; ++it)
+              if (auto m = made.find(it->first); m == made.end() || m->second) return -ENOTEMPTY;
+          for (auto& [o, exists] : made)
+            if (exists && coll_contains(ranges, o)) return -ENOTEMPTY;
+          cv.erase(op.cid);
+          break;
+        }
+        case Txn::kSplitColl:
+          if (strict && (!known(op.cid) || !known(op.cid2))) return -ENOENT;
+          if (strict && cv[op.cid2] != op.bits) return -EINVAL;
+          cv[op.cid] = op.bits;
+          break;
+        case Txn::kMergeColl:
+          if (strict && (!known(op.cid) || !known(op.cid2))) return -ENOENT;
+          cv.erase(op.cid);
+          cv[op.cid2] = op.bits;
+          break;
+        case Txn::kRemove:
+          if (need_exist) made[op.oid] = false;
+          break;
+        case Txn::kRmAttr: case Txn::kRmAttrs: case Txn::kOmapRm: case Txn::kOmapRmRange:
+        case Txn::kOmapClear:
+          break;  // these do not create the object
+        case Txn::kClone:
+          if (need_exist) made[op.oid2] = true;
+          break;
+        default:  // the rest create the object if it is not there
+          if (need_exist) made[op.oid] = true;
+          break;
+      }
+    }
+    return 0;
+  }
+
   rt::Task<int> commit(Txn txn) {
     if (failed) co_return -EIO;
+    for (auto& op : txn.ops_)
+      if (op.kind >= Txn::kMkColl) {
+        if (int r = check_colls(txn); r < 0) co_return r;
+        break;
+      }
     auto pt0 = std::chrono::steady_clock::now();
     using ceph::encode;
     // Resolve writes: allocate, copy into aligned buffers, checksum.
@@ -1762,6 +1913,37 @@ struct Store::Impl {
           r.kind = rClone;
           r.oid = std::move(op.oid2);
           r.state = std::move(st);
+          break;
+        }
+        // Collections: checked above; each becomes "exists with these bits"
+        // or "gone" records.
+        case Txn::kMkColl: case Txn::kCollBits: case Txn::kSplitColl:
+        case Txn::kRmColl: case Txn::kMergeColl: {
+          auto set = [&](const coll_t& c, int bits) {
+            encode((uint8_t)rCollSet, ops);
+            c.encode(ops);
+            encode(bits, ops);
+            auto& r = recops.emplace_back();
+            r.kind = rCollSet;
+            r.cid = c;
+            r.bits = bits;
+          };
+          auto rm = [&](const coll_t& c) {
+            encode((uint8_t)rCollRm, ops);
+            c.encode(ops);
+            auto& r = recops.emplace_back();
+            r.kind = rCollRm;
+            r.cid = c;
+          };
+          if (op.kind == Txn::kRmColl) {
+            rm(op.cid);
+          } else if (op.kind == Txn::kMergeColl) {
+            rm(op.cid);
+            set(op.cid2, op.bits);
+            ++nops;
+          } else {
+            set(op.cid, op.bits);  // create, new bits, or a split's source
+          }
           break;
         }
       }
@@ -2112,6 +2294,7 @@ static rt::Task<int> mkfs_region(int fd, uint64_t base, uint64_t size, StoreOpti
   impl->base = base;
   impl->opts = opts;
   impl->cache.set_limit(opts.cache_bytes);
+  impl->colls_tracked = true;
   auto& sb = impl->sb;
   sb.store_id = std::random_device{}() | uint64_t(std::random_device{}()) << 32;
   sb.dev_size = size;
@@ -2297,6 +2480,40 @@ std::vector<hobject_t> Store::list_range(const hobject_t& begin, const hobject_t
     if (it->first.is_no_gen() && it->first.is_no_shard()) out.push_back(it->first.hobj);
   *next = (it != impl_->objects.end() && it->first < gend) ? it->first.hobj : end;
   return out;
+}
+
+std::vector<coll_t> Store::list_collections() const {
+  std::vector<coll_t> out;
+  for (auto& [c, bits] : impl_->colls) out.push_back(c);
+  return out;
+}
+
+bool Store::collection_exists(const coll_t& c) const { return impl_->colls.count(c) > 0; }
+
+int Store::collection_bits(const coll_t& c) const {
+  auto it = impl_->colls.find(c);
+  return it == impl_->colls.end() ? -ENOENT : it->second;
+}
+
+int Store::collection_list(const coll_t& c, const ghobject_t& start, const ghobject_t& end, uint32_t max,
+                           std::vector<ghobject_t>* out, ghobject_t* next) const {
+  auto ci = impl_->colls.find(c);
+  if (ci == impl_->colls.end()) return -ENOENT;
+  *next = ghobject_t::get_max();
+  if (start.is_max() || start.hobj.is_max()) return 0;
+  // The ranges are in order (a temp pool sorts below its pool).
+  for (auto& [rs, re] : coll_ranges(c, ci->second)) {
+    const ghobject_t& lo = start < rs ? rs : start;
+    const ghobject_t& hi = end < re ? end : re;
+    for (auto it = impl_->objects.lower_bound(lo); it != impl_->objects.end() && it->first < hi; ++it) {
+      if (out->size() >= max) {
+        *next = it->first;
+        return 0;
+      }
+      out->push_back(it->first);
+    }
+  }
+  return 0;
 }
 
 rt::Task<void> Store::checkpoint() { co_await impl_->checkpoint(); }

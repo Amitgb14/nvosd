@@ -4,9 +4,12 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <map>
 #include <random>
+#include <set>
 #include <string>
+#include <vector>
 
 #include "rt/aligned.h"
 #include "rt/reactor.h"
@@ -21,6 +24,13 @@ namespace {
 
 hobject_t obj(const std::string& name, int64_t pool = 1) {
   return hobject_t(object_t(name), "", CEPH_NOSNAP, std::hash<std::string>{}(name) & 0xffffffff, pool, "");
+}
+// An object with a chosen hash (its placement: pg ps = hash & (2^bits - 1)).
+hobject_t obj_h(const std::string& name, uint32_t hash, int64_t pool = 1) {
+  return hobject_t(object_t(name), "", CEPH_NOSNAP, hash, pool, "");
+}
+coll_t pg_coll(uint32_t ps, int64_t pool = 1, shard_id_t shard = shard_id_t::NO_SHARD) {
+  return coll_t(spg_t(pg_t(ps, pool), shard));
 }
 ceph::bufferlist bl(const std::string& s) {
   ceph::bufferlist b;
@@ -1304,6 +1314,217 @@ TEST_F(StoreTest, OpensAStoreOfTheOldFormat) {
     auto s = co_await open();
     co_await check(*s);
     EXPECT_EQ(co_await read_all(*s, obj("d")), "new");
+    co_await s->close();
+  });
+}
+
+// Collections: created with their split bits, changed, removed, and kept
+// through checkpoints and log replay.
+TEST_F(StoreTest, CollectionsAreKeptAcrossReopens) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    const coll_t meta = coll_t::meta(), c0 = pg_coll(0), c1 = pg_coll(1),
+                 ec = pg_coll(2, 3, shard_id_t(1));
+    {
+      auto s = co_await open();
+      EXPECT_TRUE(s->list_collections().empty());
+      Txn t;
+      t.create_collection(meta, 0);
+      t.create_collection(c0, 2);
+      t.create_collection(c1, 2);
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      co_await s->checkpoint();
+      Txn t2;  // only in the log
+      t2.create_collection(ec, 4);
+      t2.set_collection_bits(c0, 3);
+      t2.remove_collection(c1);
+      EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+      // no close
+    }
+    auto s = co_await open();
+    EXPECT_EQ(s->list_collections(), (std::vector<coll_t>{meta, c0, ec}));
+    EXPECT_TRUE(s->collection_exists(c0));
+    EXPECT_FALSE(s->collection_exists(c1));
+    EXPECT_EQ(s->collection_bits(c0), 3);
+    EXPECT_EQ(s->collection_bits(ec), 4);
+    EXPECT_EQ(s->collection_bits(c1), -ENOENT);
+    co_await s->close();
+    auto s2 = co_await open();  // and from a checkpoint alone
+    EXPECT_EQ(s2->list_collections(), (std::vector<coll_t>{meta, c0, ec}));
+    EXPECT_EQ(s2->collection_bits(c0), 3);
+    co_await s2->close();
+  });
+}
+
+// A PG's collection holds the objects of its pool (and of the pool's temp
+// pool) whose hash matches its ps in its bits, of its shard; listing gives
+// them in Ceph's order (temp objects first), a page at a time.
+TEST_F(StoreTest, CollectionListGivesAPgsObjectsInOrder) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    const coll_t c1 = pg_coll(1), meta = coll_t::meta();
+    const coll_t ec = pg_coll(1, 1, shard_id_t(2));
+    Txn t;
+    t.create_collection(meta, 0);
+    t.create_collection(c1, 2);  // ps 1 of 4: hash & 3 == 1
+    t.create_collection(pg_coll(3), 2);
+    t.create_collection(ec, 2);
+    std::set<ghobject_t> in_c1;
+    for (uint32_t i = 0; i < 64; ++i) {
+      uint32_t hash = i * 0x9e3779b1u;
+      auto o = obj_h("o" + std::to_string(i), hash);
+      t.touch(o);
+      if ((hash & 3) == 1) in_c1.insert(ghobject_t(o));
+    }
+    auto tmp = obj_h("temp", 0x5, hobject_t::get_temp_pool(1));  // hash & 3 == 1
+    t.touch(tmp);
+    in_c1.insert(ghobject_t(tmp));
+    t.touch(obj_h("other pool", 0x1, 2));
+    t.touch(ghobject_t(obj_h("shard 2", 0x1), ghobject_t::NO_GEN, shard_id_t(2)));
+    t.touch(obj_h("meta", 0x77, -1));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+
+    std::vector<ghobject_t> all, page;
+    ghobject_t next;
+    for (ghobject_t start;;) {  // pages of 5
+      page.clear();
+      EXPECT_EQ(s->collection_list(c1, start, ghobject_t::get_max(), 5, &page, &next), 0);
+      EXPECT_LE(page.size(), 5u);
+      all.insert(all.end(), page.begin(), page.end());
+      if (next.is_max()) break;
+      start = next;
+    }
+    EXPECT_EQ(all.size(), in_c1.size());
+    EXPECT_EQ(std::set<ghobject_t>(all.begin(), all.end()), in_c1);
+    EXPECT_TRUE(std::is_sorted(all.begin(), all.end()));
+    EXPECT_EQ(all.front(), ghobject_t(tmp));  // temp objects first
+
+    page.clear();
+    EXPECT_EQ(s->collection_list(ec, ghobject_t(), ghobject_t::get_max(), 100, &page, &next), 0);
+    EXPECT_EQ(page, (std::vector<ghobject_t>{ghobject_t(obj_h("shard 2", 0x1), ghobject_t::NO_GEN, shard_id_t(2))}));
+    page.clear();
+    EXPECT_EQ(s->collection_list(meta, ghobject_t(), ghobject_t::get_max(), 100, &page, &next), 0);
+    EXPECT_EQ(page, (std::vector<ghobject_t>{ghobject_t(obj_h("meta", 0x77, -1))}));
+    EXPECT_TRUE(next.is_max());
+    page.clear();
+    EXPECT_EQ(s->collection_list(pg_coll(2), ghobject_t(), ghobject_t::get_max(), 100, &page, &next), -ENOENT);
+    co_await s->close();
+  });
+}
+
+// Collection ops are checked as BlueStore checks them, against the store
+// as the transaction's earlier ops leave it; a transaction that fails a
+// check changes nothing.
+TEST_F(StoreTest, CollectionOpsAreChecked) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    const coll_t c = pg_coll(1);
+    auto o = obj_h("x", 0x1);
+    auto commit = [&](auto fill) -> rt::Task<int> {
+      Txn t;
+      fill(t);
+      co_return co_await s->commit(std::move(t));
+    };
+    EXPECT_EQ(co_await commit([&](Txn& t) { t.remove_collection(c); }), -ENOENT);
+    EXPECT_EQ(co_await commit([&](Txn& t) { t.set_collection_bits(c, 2); }), -ENOENT);
+    EXPECT_EQ(co_await commit([&](Txn& t) {
+      t.create_collection(c, 2);
+      t.create_collection(c, 2);
+    }), -EEXIST);
+    EXPECT_FALSE(s->collection_exists(c));  // the first create did not happen either
+    EXPECT_EQ(co_await commit([&](Txn& t) {
+      t.create_collection(c, 2);
+      t.write(o, 0, bl("x"));
+    }), 0);
+    EXPECT_EQ(co_await commit([&](Txn& t) {
+      t.write(obj_h("y", 0x5), 0, bl("y"));  // also in c (0x5 & 3 == 1)
+      t.remove_collection(c);
+    }), -ENOTEMPTY);
+    EXPECT_EQ(s->lookup(obj_h("y", 0x5)), nullptr);  // not applied
+    EXPECT_EQ(co_await commit([&](Txn& t) {
+      t.remove(o);
+      t.remove_collection(c);  // empty once o is gone: same transaction
+    }), 0);
+    EXPECT_FALSE(s->collection_exists(c));
+    co_await s->close();
+  });
+}
+
+// Split and merge change only the collection table: objects stay where
+// they are, and each collection then lists its share of them.
+TEST_F(StoreTest, SplitAndMergeMoveNoData) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    const coll_t parent = pg_coll(1), child = pg_coll(3);  // ps 1 of 2 splits into 1 and 3 of 4
+    auto list = [](Store& s, const coll_t& c) {
+      std::vector<ghobject_t> out;
+      ghobject_t next;
+      EXPECT_EQ(s.collection_list(c, ghobject_t(), ghobject_t::get_max(), 1000, &out, &next), 0);
+      std::set<std::string> names;
+      for (auto& g : out) names.insert(g.hobj.oid.name);
+      return names;
+    };
+    {
+      auto s = co_await open();
+      Txn t;
+      t.create_collection(parent, 1);  // hash & 1 == 1
+      for (uint32_t h : {0x1u, 0x3u, 0x5u, 0x7u}) t.write(obj_h("h" + std::to_string(h), h), 0, bl("data"));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      uint64_t used = s->stats().data_bytes_used;
+
+      Txn split;
+      split.create_collection(child, 2);
+      split.split_collection(parent, 2, child);
+      EXPECT_EQ(co_await s->commit(std::move(split)), 0);
+      EXPECT_EQ(s->collection_bits(parent), 2);
+      EXPECT_EQ(list(*s, parent), (std::set<std::string>{"h1", "h5"}));
+      EXPECT_EQ(list(*s, child), (std::set<std::string>{"h3", "h7"}));
+      EXPECT_EQ(s->stats().data_bytes_used, used);  // no data written
+      // no close: the split replays
+    }
+    {
+      auto s = co_await open();
+      EXPECT_EQ(list(*s, child), (std::set<std::string>{"h3", "h7"}));
+      Txn bad;
+      bad.split_collection(parent, 2, pg_coll(9));
+      EXPECT_EQ(co_await s->commit(std::move(bad)), -ENOENT);
+      Txn merge;
+      merge.merge_collection(child, parent, 1);
+      EXPECT_EQ(co_await s->commit(std::move(merge)), 0);
+      EXPECT_FALSE(s->collection_exists(child));
+      EXPECT_EQ(s->collection_bits(parent), 1);
+      EXPECT_EQ(list(*s, parent), (std::set<std::string>{"h1", "h3", "h5", "h7"}));
+      co_await s->close();
+    }
+    auto s = co_await open();
+    EXPECT_EQ(s->list_collections(), (std::vector<coll_t>{parent}));
+    EXPECT_EQ(co_await read_all(*s, obj_h("h7", 0x7)), "data");
+    co_await s->close();
+  });
+}
+
+// A store made before collections were kept has PGs whose collections it
+// never recorded: removing one it does not know succeeds there, so nvosd-osd
+// can still delete those PGs. New stores check.
+TEST_F(StoreTest, StoreOfTheOldFormatAcceptsCollectionsItNeverSaw) {
+  std::string cmd = "xz -dc " NVOSD_TEST_DATA "/store-v1.img.xz > " + path;
+  ASSERT_EQ(system(cmd.c_str()), 0);
+  run([&]() -> rt::Task<void> {
+    {
+      auto s = co_await open();
+      Txn t;
+      t.remove_collection(pg_coll(7));
+      t.set_collection_bits(pg_coll(8), 3);
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      co_await s->close();
+    }
+    auto s = co_await open();  // still so after a checkpoint of the new format
+    Txn t;
+    t.remove_collection(pg_coll(9));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    EXPECT_EQ(s->collection_bits(pg_coll(8)), 3);
     co_await s->close();
   });
 }

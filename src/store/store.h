@@ -31,6 +31,7 @@
 
 #include "common/hobject.h"
 #include "include/buffer.h"
+#include "osd/osd_types.h"
 #include "rt/reactor.h"
 #include "rt/sync.h"
 #include "rt/task.h"
@@ -159,6 +160,22 @@ class Txn {
     ops_.push_back(std::move(op));
   }
 
+  // Collections, as Ceph's: a collection is a PG (or a PG shard, or the
+  // meta collection) and holds the objects whose names fall in its range,
+  // which its split bits decide. Objects are not stored per collection, so
+  // splits and merges move no data. commit() checks these as BlueStore
+  // does: -EEXIST to create one that exists, -ENOENT for one that does not,
+  // -ENOTEMPTY to remove one with objects; a transaction that fails a check
+  // changes nothing. Ops on objects do not check their collection.
+  void create_collection(const coll_t& c, int bits) { coll_op(kMkColl, c, c, bits); }
+  void remove_collection(const coll_t& c) { coll_op(kRmColl, c, c, 0); }
+  void set_collection_bits(const coll_t& c, int bits) { coll_op(kCollBits, c, c, bits); }
+  // Ceph's split: dst (created before, with `bits`) takes the objects of
+  // src that fall in its range, and src's bits become `bits`.
+  void split_collection(const coll_t& src, int bits, const coll_t& dst) { coll_op(kSplitColl, src, dst, bits); }
+  // Ceph's merge: src goes away, its objects join dst, whose bits become `bits`.
+  void merge_collection(const coll_t& src, const coll_t& dst, int bits) { coll_op(kMergeColl, src, dst, bits); }
+
   void touch(const hobject_t& o) { touch(ghobject_t(o)); }
   void write(const hobject_t& o, uint64_t off, ceph::bufferlist data) { write(ghobject_t(o), off, std::move(data)); }
   void truncate(const hobject_t& o, uint64_t size) { truncate(ghobject_t(o), size); }
@@ -187,6 +204,7 @@ class Txn {
   enum Kind : uint8_t {
     kTouch = 1, kWrite, kTruncate, kRemove, kSetAttr, kRmAttr, kVersion,
     kRmAttrs, kOmapSet, kOmapRm, kOmapRmRange, kOmapClear, kOmapHeader, kClone,
+    kMkColl, kRmColl, kCollBits, kSplitColl, kMergeColl,
   };
   struct Op {
     Op(Kind k, const ghobject_t& o) : kind(k), oid(o) {}
@@ -197,7 +215,16 @@ class Txn {
     ceph::bufferlist data;
     std::string name, name2;
     std::map<std::string, ceph::bufferlist> kv;  // omap keys (values unused for kOmapRm)
+    coll_t cid, cid2;  // collection ops: the collection, and split's or merge's other one
+    int bits = 0;
   };
+  void coll_op(Kind k, const coll_t& c, const coll_t& c2, int bits) {
+    Op op(k, ghobject_t());
+    op.cid = c;
+    op.cid2 = c2;
+    op.bits = bits;
+    ops_.push_back(std::move(op));
+  }
   std::vector<Op> ops_;
 };
 
@@ -263,6 +290,16 @@ class Store {
   // when the range is exhausted.
   std::vector<hobject_t> list_range(const hobject_t& begin, const hobject_t& end,
                                     uint32_t max, hobject_t* next) const;
+
+  // Collections.
+  std::vector<coll_t> list_collections() const;
+  bool collection_exists(const coll_t& c) const;
+  int collection_bits(const coll_t& c) const;  // or -ENOENT
+  // Objects of collection c in [start, end), in ghobject_t order, at most
+  // max. *next is the first object of c not returned, or the max object
+  // when there is none. 0, or -ENOENT for no such collection.
+  int collection_list(const coll_t& c, const ghobject_t& start, const ghobject_t& end, uint32_t max,
+                      std::vector<ghobject_t>* out, ghobject_t* next) const;
 
   rt::Task<void> checkpoint();
   rt::Task<void> close();  // checkpoint, wait for I/O, close the device
