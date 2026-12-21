@@ -1,7 +1,9 @@
 # nvstore: nvosd's store as a Ceph ObjectStore backend
 
-Status: design note, nothing built. Written 2026-12-21 against nvosd main
-1a43bd2 and Ceph v21.2.0 (`third_party/ceph`).
+Status: step 1 done (store: ghobject_t names, collections, rename, clone
+range, split and merge; see "Order of work"); nothing of steps 2 and
+later. Written 2026-12-21 against nvosd main 1a43bd2 and Ceph v21.2.0
+(`third_party/ceph`).
 
 ## Goal
 
@@ -252,8 +254,10 @@ largest open question in this note.
 
 New fields: the OSD fsid and meta area in the superblock, the collection
 table, `ghobject_t` shard and generation in records, and later per-4 KiB
-checksums. Bump the store's format version; a store made by nvosd-osd
-today is not opened by nvstore (no migration: reformat).
+checksums. The collection table and object names (step 1) came without a
+reformat: a record says in its header how it names objects, and the
+checkpoint format went from 3 to 4. Later changes should do the same
+where they can.
 
 nvosd-osd should move to the same format, so there is one store.
 
@@ -281,6 +285,16 @@ Each step ends with something that runs.
 1. **Store: collections and names.** Collection table, `ghobject_t` keys,
    rename, clone range, split and merge on one shard. Unit tests in the
    nvosd tree. nvosd-osd keeps working on the new format.
+   *Done.* As built: stores made before still open (their records and
+   checkpoints are read as before; `tests/data/store-v1.img.xz` is one)
+   and accept collection ops on collections they never recorded, so no
+   reformat is needed. Collection ops are checked before anything is
+   written, so a failed check leaves the store as it was (BlueStore aborts
+   the OSD instead). Clones, clone ranges and renames read their source as
+   the transaction's earlier ops leave it. A store-only benchmark of 4 KiB
+   replicated-style commits showed no measurable change in commit CPU
+   (median 5.8 vs 5.5 µs before I/O over 5 runs each, ranges overlapping)
+   or in wall time. nvosd-osd was not run on a cluster with it.
 2. **Adapter, single shard.** `src/os/nvstore/` in a Ceph build: mount,
    transactions, reads, listing, omap, callbacks, statfs, meta.
    `ceph_test_objectstore` runs; fix until most of it passes.
