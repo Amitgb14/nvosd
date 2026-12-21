@@ -1388,6 +1388,66 @@ TEST_F(StoreTest, OpensAStoreOfTheOldFormat) {
   });
 }
 
+// A store in format 4 (tests/data/make_v4_store.cc): its checkpoint and its
+// log records, with collections, shards and generations, clone ranges,
+// renames and a split, read as they were written.
+TEST_F(StoreTest, OpensAStoreOfFormat4) {
+  std::string cmd = "xz -dc " NVOSD_TEST_DATA "/store-v4.img.xz > " + path;
+  ASSERT_EQ(system(cmd.c_str()), 0);
+  const coll_t c0 = pg_coll(0, 1), c1 = pg_coll(1, 1), ec = pg_coll(0, 1, shard_id_t(2));
+  auto o = [](const std::string& name, uint32_t hash) { return ghobject_t(obj_h(name, hash)); };
+  const hobject_t sh(object_t("s"), "", CEPH_NOSNAP, 0x30, 1, "");
+  auto check = [&](Store& s) -> rt::Task<void> {
+    EXPECT_EQ(s.list_collections(), (std::vector<coll_t>{coll_t::meta(), c0, ec, c1}));
+    EXPECT_EQ(s.collection_bits(c0), 2);
+    EXPECT_EQ(s.collection_bits(c1), 2);
+    EXPECT_EQ(s.collection_bits(ec), 2);
+    ceph::bufferlist out;
+    EXPECT_EQ(co_await s.read(o("a", 0x10), 0, 100, &out), 0);
+    EXPECT_EQ(str(out), "format 4 a");
+    const auto* a = s.lookup(o("a", 0x10));
+    if (!a) {
+      ADD_FAILURE() << "a is missing";
+      co_return;
+    }
+    EXPECT_EQ(a->version, 7u);
+    EXPECT_EQ(str(a->xattrs.at("_")), "attr a");
+    EXPECT_EQ(a->omap.size(), 2u);
+    EXPECT_EQ(str(a->omap_header), "hdr");
+    out.clear();
+    EXPECT_EQ(co_await s.read(o("part", 0x10), 0, 100, &out), 0);
+    EXPECT_EQ(str(out), "rmat 4");
+    EXPECT_EQ(s.lookup(o("b", 0x21)), nullptr);
+    out.clear();
+    EXPECT_EQ(co_await s.read(o("b2", 0x21), 0, 30000, &out), 0);
+    EXPECT_EQ(str(out), std::string(20000, 'b'));
+    EXPECT_EQ(s.lookup(ghobject_t(sh, 5, shard_id_t(2))), nullptr);
+    out.clear();
+    EXPECT_EQ(co_await s.read(ghobject_t(sh, 6, shard_id_t(2)), 0, 100, &out), 0);
+    EXPECT_EQ(str(out), "shard 2 gen 5");
+    std::vector<ghobject_t> ls;
+    ghobject_t next;
+    EXPECT_EQ(s.collection_list(c1, ghobject_t(), ghobject_t::get_max(), 100, &ls, &next), 0);
+    EXPECT_EQ(ls, std::vector<ghobject_t>{o("b2", 0x21)});
+  };
+  run([&]() -> rt::Task<void> {
+    {
+      auto s = co_await open();
+      co_await check(*s);
+      auto r = co_await s->fsck(true);
+      EXPECT_EQ(r.errors, 0u) << (r.problems.empty() ? "" : r.problems[0]);
+      Txn t;
+      t.write(o("d", 0x10), 0, bl("new"));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      // no close: the new record replays after the new checkpoint
+    }
+    auto s = co_await open();
+    co_await check(*s);
+    EXPECT_EQ(co_await read_all(*s, obj_h("d", 0x10)), "new");
+    co_await s->close();
+  });
+}
+
 // Collections: created with their split bits, changed, removed, and kept
 // through checkpoints and log replay.
 TEST_F(StoreTest, CollectionsAreKeptAcrossReopens) {
