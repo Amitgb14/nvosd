@@ -4,10 +4,11 @@
 // store, sends peering messages through Peers, and turns PeeringState's
 // timers and reservations into reactor events.
 //
-// Scope (M2): clean peering, activation, PG creation and deletion.
-// Recovery and backfill are M4: a PG that needs them is granted the
-// reservation and then stays in recovering/backfilling, with client ops on
-// it blocked (never served from stale data).
+// Scope: peering, activation, PG creation and deletion, replication of
+// writes (here), recovery and backfill (recovery.cc) and scrub (scrub.cc),
+// for replicated pools. Not done: PG split and merge (the merge hooks below
+// do nothing, so a pool's pg_num must not change) and a reservation
+// scheduler (recovery and backfill reservations are granted at once).
 #pragma once
 
 #include <memory>
