@@ -71,6 +71,7 @@ StoreOptions store_options(CephContext* cct) {
   o.cache_bytes = cct->_conf.get_val<Option::size_t>("nvstore_cache_size");
   o.verify_reads = cct->_conf.get_val<bool>("nvstore_verify_reads");
   o.log_size = cct->_conf.get_val<Option::size_t>("nvstore_log_size");  // 0: an eighth of the device
+  o.shared_index = true;  // metadata reads run on Ceph's threads (in_index)
   return o;
 }
 
@@ -116,6 +117,16 @@ static auto call_on(NvStore::Shard& s, F&& fn) {
     s.reactor->post([&] { p.set_value(fn()); });
     return f.get();
   }
+}
+
+// fn() runs on the calling thread under the shard's shared index lock: for
+// reads of the index only (attrs, omap, sizes, collections), which would
+// otherwise cost two thread handoffs each. The shard's thread takes the
+// lock only while it applies a commit, so a reader waits for at most one.
+template <typename F>
+static auto in_index(NvStore::Shard& s, F&& fn) {
+  auto l = s.store->share_index();
+  return fn();
 }
 
 NvStore::NvStore(CephContext* cct, const std::string& path)
@@ -419,7 +430,7 @@ bool NvStore::collection_exists(const coll_t& c) {
   auto it = colls_.find(c);
   if (it == colls_.end()) return false;
   Shard& s = *it->second->shard;
-  return call_on(s, [&] { return s.store->collection_exists(c); });
+  return in_index(s, [&] { return s.store->collection_exists(c); });
 }
 
 int NvStore::collection_empty(CollectionHandle& ch, bool* empty) {
@@ -434,7 +445,7 @@ int NvStore::collection_empty(CollectionHandle& ch, bool* empty) {
 int NvStore::collection_bits(CollectionHandle& ch) {
   Collection* c = coll(ch);
   Shard& s = *c->shard;
-  return call_on(s, [&] { return s.store->collection_bits(c->cid); });
+  return in_index(s, [&] { return s.store->collection_bits(c->cid); });
 }
 
 int NvStore::collection_list(CollectionHandle& ch, const ghobject_t& start, const ghobject_t& end,
@@ -453,12 +464,12 @@ int NvStore::collection_list(CollectionHandle& ch, const ghobject_t& start, cons
 
 bool NvStore::exists(CollectionHandle& ch, const ghobject_t& oid) {
   Shard& s = *coll(ch)->shard;
-  return call_on(s, [&] { return s.store->lookup(oid) != nullptr; });
+  return in_index(s, [&] { return s.store->lookup(oid) != nullptr; });
 }
 
 int NvStore::stat(CollectionHandle& ch, const ghobject_t& oid, struct stat* st, bool allow_eio) {
   Shard& s = *coll(ch)->shard;
-  return call_on(s, [&] {
+  return in_index(s, [&] {
     auto* on = s.store->lookup(oid);
     if (!on) return -ENOENT;
     memset(st, 0, sizeof(*st));
@@ -539,12 +550,12 @@ int NvStore::dump_onode(CollectionHandle& ch, const ghobject_t& oid,
 int NvStore::getattr(CollectionHandle& ch, const ghobject_t& oid, const char* name,
                      ceph::buffer::ptr& value) {
   Shard& s = *coll(ch)->shard;
-  return call_on(s, [&] {
+  return in_index(s, [&] {
     auto* on = s.store->lookup(oid);
     if (!on) return -ENOENT;
     auto it = on->xattrs.find(std::string_view(name));
     if (it == on->xattrs.end()) return -ENODATA;
-    ceph::bufferlist b = it->second;  // a copy: it->second belongs to the shard's thread
+    ceph::bufferlist b = it->second;  // a copy: c_str() may rebuild it
     value = ceph::buffer::copy(b.c_str(), b.length());
     return 0;
   });
@@ -553,18 +564,18 @@ int NvStore::getattr(CollectionHandle& ch, const ghobject_t& oid, const char* na
 int NvStore::getattrs(CollectionHandle& ch, const ghobject_t& oid,
                       std::map<std::string, ceph::buffer::ptr, std::less<>>& aset) {
   Shard& s = *coll(ch)->shard;
-  return call_on(s, [&] {
+  return in_index(s, [&] {
     auto* on = s.store->lookup(oid);
     if (!on) return -ENOENT;
     for (auto& [k, v] : on->xattrs) {
-      ceph::bufferlist b = v;  // a copy: v belongs to the shard's thread
+      ceph::bufferlist b = v;  // a copy: c_str() may rebuild it
       aset[k] = ceph::buffer::copy(b.c_str(), b.length());
     }
     return 0;
   });
 }
 
-// Omap: values are copied on the shard's thread, which owns the index.
+// Omap: values are copied out under the index lock.
 
 static ceph::bufferlist copy_of(const ceph::bufferlist& b) {
   ceph::bufferlist out;
@@ -578,7 +589,7 @@ static ceph::bufferlist copy_of(const ceph::bufferlist& b) {
 int NvStore::omap_get(CollectionHandle& ch, const ghobject_t& oid, ceph::buffer::list* header,
                       std::map<std::string, ceph::buffer::list>* out) {
   Shard& s = *coll(ch)->shard;
-  return call_on(s, [&] {
+  return in_index(s, [&] {
     auto* on = s.store->lookup(oid);
     if (!on) return -ENOENT;
     if (header) *header = copy_of(on->omap_header);
@@ -590,7 +601,7 @@ int NvStore::omap_get(CollectionHandle& ch, const ghobject_t& oid, ceph::buffer:
 int NvStore::omap_get_header(CollectionHandle& ch, const ghobject_t& oid,
                              ceph::buffer::list* header, bool allow_eio) {
   Shard& s = *coll(ch)->shard;
-  return call_on(s, [&] {
+  return in_index(s, [&] {
     auto* on = s.store->lookup(oid);
     if (!on) return -ENOENT;
     *header = copy_of(on->omap_header);
@@ -602,7 +613,7 @@ int NvStore::omap_get_values(CollectionHandle& ch, const ghobject_t& oid,
                              const std::set<std::string>& keys,
                              std::map<std::string, ceph::buffer::list>* out) {
   Shard& s = *coll(ch)->shard;
-  return call_on(s, [&] {
+  return in_index(s, [&] {
     auto* on = s.store->lookup(oid);
     if (!on) return -ENOENT;
     for (auto& k : keys)
@@ -614,7 +625,7 @@ int NvStore::omap_get_values(CollectionHandle& ch, const ghobject_t& oid,
 int NvStore::omap_check_keys(CollectionHandle& ch, const ghobject_t& oid,
                              const std::set<std::string>& keys, std::set<std::string>* out) {
   Shard& s = *coll(ch)->shard;
-  return call_on(s, [&] {
+  return in_index(s, [&] {
     auto* on = s.store->lookup(oid);
     if (!on) return -ENOENT;
     for (auto& k : keys)
