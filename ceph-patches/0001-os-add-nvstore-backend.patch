@@ -1,0 +1,299 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9aef9f506..73f0d9012 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -244,6 +244,8 @@ if(WITH_XFS)
+ endif()
+ 
+ option(WITH_BLUESTORE "Bluestore OSD backend" ON)
++option(WITH_NVSTORE "nvstore OSD backend (nvosd's store; needs NVOSD_DIR)" OFF)
++set(NVOSD_DIR "" CACHE PATH "nvosd source tree, for WITH_NVSTORE")
+ if(WITH_BLUESTORE)
+   if(FREEBSD)
+     # POSIX AIO is integrated into FreeBSD kernel, and exposed by libc.
+diff --git a/src/common/options/global.yaml.in b/src/common/options/global.yaml.in
+index bf317def2..9175569ca 100644
+--- a/src/common/options/global.yaml.in
++++ b/src/common/options/global.yaml.in
+@@ -3878,6 +3878,7 @@ options:
+   - memstore
+   - seastore
+   - cyanstore
++  - nvstore
+   flags:
+   - create
+   with_legacy: true
+@@ -4051,6 +4052,60 @@ options:
+   default: 1
+   see_also:
+   - bluestore_cache_autotune
++- name: nvstore_block_size
++  type: size
++  level: advanced
++  desc: Size of the block file nvstore's mkfs creates (when the OSD's block is not a device)
++  default: 10_G
++  flags:
++  - create
++- name: nvstore_shards
++  type: uint
++  level: advanced
++  desc: Store shards nvstore's mkfs formats the device as, one thread each
++  default: 1
++  flags:
++  - create
++- name: nvstore_experimental_shards
++  type: bool
++  level: dev
++  desc: Let nvstore's mkfs format more than one shard (nvstore_shards). Not for use with snapshots
++  long_desc: Ceph's OSD writes the meta collection (SnapMapper) in PG transactions, so with several shards a transaction can span two of them, which nvstore cannot commit atomically; the OSD then stops.
++  default: false
++  flags:
++  - create
++- name: nvstore_durability
++  type: str
++  level: advanced
++  desc: 'When nvstore reports a write durable: flush (after fdatasync), plp (on write completion; devices with power-loss protection), lab (no flush; testing only)'
++  default: flush
++  enum_values:
++  - flush
++  - plp
++  - lab
++  flags:
++  - startup
++- name: nvstore_cache_size
++  type: size
++  level: advanced
++  desc: nvstore data cache, per shard
++  default: 512_M
++  flags:
++  - startup
++- name: nvstore_verify_reads
++  type: bool
++  level: advanced
++  desc: Check data nvstore reads from its device against the crc32c stored with it, where a read covers whole writes; -EIO on a mismatch
++  default: true
++  flags:
++  - startup
++- name: nvstore_log_size
++  type: size
++  level: advanced
++  desc: nvstore metadata log size (0 = an eighth of the device)
++  default: 0
++  flags:
++  - create
+ - name: memstore_device_bytes
+   type: size
+   level: advanced
+diff --git a/src/os/CMakeLists.txt b/src/os/CMakeLists.txt
+index 5fc57343c..44fd5cc3f 100644
+--- a/src/os/CMakeLists.txt
++++ b/src/os/CMakeLists.txt
+@@ -17,6 +17,13 @@ if(WITH_BLUESTORE)
+     PRIVATE bluestore)
+ endif()
+ 
++if(WITH_NVSTORE)
++  add_subdirectory(nvstore)
++  target_link_libraries(os
++    PRIVATE nvstore)
++  target_compile_definitions(os PRIVATE WITH_NVSTORE)
++endif()
++
+ if(WITH_FUSE)
+   add_library(fusestore
+     FuseStore.cc)
+diff --git a/src/os/ObjectStore.cc b/src/os/ObjectStore.cc
+index 326f61ebc..eb6c6c8e3 100644
+--- a/src/os/ObjectStore.cc
++++ b/src/os/ObjectStore.cc
+@@ -25,6 +25,11 @@
+ 
+ using std::string;
+ 
++#if defined(WITH_NVSTORE)
++// nvosd's store (src/nvstore/NvStore.cc in the nvosd tree).
++std::unique_ptr<ObjectStore> nvstore_create(CephContext* cct, const std::string& path);
++#endif
++
+ std::unique_ptr<ObjectStore> ObjectStore::create(
+   CephContext *cct,
+   const string& type,
+@@ -37,6 +42,11 @@ std::unique_ptr<ObjectStore> ObjectStore::create(
+   if (type == "bluestore" || type == "random") {
+     return std::make_unique<BlueStore>(cct, data);
+   }
++#endif
++#if defined(WITH_NVSTORE)
++  if (type == "nvstore") {
++    return nvstore_create(cct, data);
++  }
+ #endif
+   return nullptr;
+ }
+diff --git a/src/os/nvstore/CMakeLists.txt b/src/os/nvstore/CMakeLists.txt
+new file mode 100644
+index 000000000..3ac92a2b0
+--- /dev/null
++++ b/src/os/nvstore/CMakeLists.txt
+@@ -0,0 +1,13 @@
++# nvstore: nvosd's store, built from an nvosd source tree (NVOSD_DIR).
++if(NOT NVOSD_DIR)
++  message(FATAL_ERROR "WITH_NVSTORE needs NVOSD_DIR (an nvosd source tree)")
++endif()
++add_library(nvstore STATIC
++  ${NVOSD_DIR}/src/nvstore/NvStore.cc
++  ${NVOSD_DIR}/src/store/store.cc
++  ${NVOSD_DIR}/src/store/ceph_txn.cc
++  ${NVOSD_DIR}/src/rt/reactor.cc)
++target_include_directories(nvstore PRIVATE ${NVOSD_DIR}/src)
++target_link_libraries(nvstore
++  PRIVATE legacy-option-headers ${FMT_LIB}
++  PUBLIC aio)
+diff --git a/src/test/objectstore/CMakeLists.txt b/src/test/objectstore/CMakeLists.txt
+index 67a00c910..91a65864b 100644
+--- a/src/test/objectstore/CMakeLists.txt
++++ b/src/test/objectstore/CMakeLists.txt
+@@ -22,6 +22,9 @@ target_link_libraries(ceph_test_objectstore
+   ${BLKID_LIBRARIES}
+   ${CMAKE_DL_LIBS}
+   )
++if(WITH_NVSTORE)
++  target_compile_definitions(ceph_test_objectstore PRIVATE WITH_NVSTORE)
++endif()
+ install(TARGETS ceph_test_objectstore
+   DESTINATION ${CMAKE_INSTALL_BINDIR})
+ 
+diff --git a/src/test/objectstore/store_test.cc b/src/test/objectstore/store_test.cc
+index f5ae63a36..b7f0ab08e 100644
+--- a/src/test/objectstore/store_test.cc
++++ b/src/test/objectstore/store_test.cc
+@@ -5902,6 +5902,19 @@ TEST_P(StoreTest, Synthetic) {
+   doSyntheticTest(1000, 10000, 400*1024, 40*1024, 0);
+ }
+ 
++#if defined(WITH_NVSTORE)
++// nvstore: the synthetic workload at the length of BlueStore's matrix runs
++// (fsck in it unmounts and mounts, so log replay is covered too).
++TEST_P(StoreTest, NvstoreSyntheticLarge) {
++  if (string(GetParam()) != "nvstore") GTEST_SKIP() << "nvstore only";
++  doSyntheticTest(1000, 50000, 4*1024*1024, 256*1024, 0);
++}
++TEST_P(StoreTest, NvstoreSyntheticAligned) {
++  if (string(GetParam()) != "nvstore") GTEST_SKIP() << "nvstore only";
++  doSyntheticTest(1000, 50000, 256*1024, 64*1024, 4096);
++}
++#endif
++
+ class SyntheticMatrixSharding: public MatrixTest {};
+ TEST_P(SyntheticMatrixSharding, Test)
+ {
+@@ -7128,6 +7141,87 @@ void test_merge_skewed(ObjectStore *store,
+   }
+ }
+ 
++#if defined(WITH_NVSTORE)
++// nvstore keeps each collection on one shard: PGs 0 and 1 are on
++// different shards (with nvstore_shards >= 2), PGs 2 and 6 on the same one.
++// After a merge, the objects of both keep their data, attrs and omap, also
++// after a remount.
++TEST_P(StoreTest, NvstoreMergeAcrossShards) {
++  if (string(GetParam()) != "nvstore") GTEST_SKIP() << "nvstore only";
++  struct Case { unsigned pa, pb, bits; };  // bits: of both before the merge
++  for (auto [pa, pb, bits] : {Case{0, 1, 1}, Case{2, 6, 3}}) {
++    coll_t a(spg_t(pg_t(pa, 0), shard_id_t::NO_SHARD));
++    coll_t b(spg_t(pg_t(pb, 0), shard_id_t::NO_SHARD));
++    auto cha = store->create_new_collection(a);
++    auto chb = store->create_new_collection(b);
++    auto obj = [&](unsigned ps, unsigned i) {
++      return ghobject_t(hobject_t(sobject_t("o" + stringify(ps) + "_" + stringify(i), CEPH_NOSNAP),
++                                  "", (i << bits) | ps, 0, ""));
++    };
++    bufferlist data, attr, val, hdr;
++    data.append(std::string(10000, 'd'));
++    attr.append("attr");
++    val.append("val");
++    hdr.append("hdr");
++    set<ghobject_t> all;
++    for (auto [c, ch, ps] : {std::tuple{a, cha, pa}, std::tuple{b, chb, pb}}) {
++      ObjectStore::Transaction t;
++      t.create_collection(c, bits);
++      for (unsigned i = 0; i < 300; ++i) {
++        auto o = obj(ps, i);
++        all.insert(o);
++        t.write(c, o, 4096, data.length(), data);
++        t.setattr(c, o, "a", attr);
++        t.omap_setkeys(c, o, {{"k", val}});
++        t.omap_setheader(c, o, hdr);
++      }
++      ASSERT_EQ(queue_transaction(store, ch, std::move(t)), 0);
++    }
++    {
++      ObjectStore::Transaction t;
++      t.merge_collection(b, a, bits - 1);
++      ASSERT_EQ(queue_transaction(store, cha, std::move(t)), 0);
++    }
++    for (int pass = 0; pass < 2; ++pass) {
++      if (pass == 1) {
++        cha.reset();
++        chb.reset();
++        ASSERT_EQ(store->umount(), 0);
++        ASSERT_EQ(store->mount(), 0);
++        cha = store->open_collection(a);
++        ASSERT_TRUE(cha);
++      }
++      ASSERT_FALSE(store->collection_exists(b));
++      ASSERT_EQ(store->collection_bits(cha), (int)bits - 1);
++      vector<ghobject_t> ls;
++      collection_list(store, cha, ghobject_t(), ghobject_t::get_max(), INT_MAX, &ls, 0);
++      ASSERT_EQ(set<ghobject_t>(ls.begin(), ls.end()), all);
++      for (auto& o : all) {
++        struct stat st;
++        ASSERT_EQ(store->stat(cha, o, &st), 0);
++        ASSERT_EQ(st.st_size, 4096 + 10000);
++        bufferlist got;
++        ASSERT_EQ(store->read(cha, o, 4096, data.length(), got), (int)data.length());
++        ASSERT_TRUE(bl_eq(got, data));
++        bufferptr bp;
++        ASSERT_EQ(store->getattr(cha, o, "a", bp), 0);
++        ASSERT_EQ(std::string(bp.c_str(), bp.length()), "attr");
++        bufferlist h;
++        map<string, bufferlist> kv;
++        ASSERT_EQ(store->omap_get(cha, o, &h, &kv), 0);
++        ASSERT_TRUE(bl_eq(h, hdr));
++        ASSERT_EQ(kv.size(), 1u);
++        ASSERT_TRUE(bl_eq(kv["k"], val));
++      }
++    }
++    ObjectStore::Transaction t;
++    for (auto& o : all) t.remove(a, o);
++    t.remove_collection(a);
++    ASSERT_EQ(queue_transaction(store, cha, std::move(t)), 0);
++  }
++}
++#endif
++
+ TEST_P(StoreTest, MergeSkewed) {
+   if (string(GetParam()) != "filestore")
+     return;
+@@ -7677,6 +7771,9 @@ INSTANTIATE_TEST_SUITE_P(
+     "memstore"
+ #if defined(WITH_BLUESTORE)
+     , "bluestore"
++#endif
++#if defined(WITH_NVSTORE)
++    , "nvstore"
+ #endif
+     ));
+ 
+@@ -12836,6 +12933,11 @@ int main(int argc, char **argv) {
+   g_ceph_context->_conf.set_val_or_die("bluefs_check_volume_selector_on_mount", "true");
+ 
+   g_ceph_context->_conf.set_val_or_die("bdev_debug_aio", "true");
++#if defined(WITH_NVSTORE)
++  g_ceph_context->_conf.set_val_or_die("nvstore_block_size", "4294967296");
++  g_ceph_context->_conf.set_val_or_die("nvstore_durability", "lab");
++  g_ceph_context->_conf.set_val_or_die("nvstore_cache_size", "67108864");
++#endif
+   g_ceph_context->_conf.set_val_or_die("log_max_recent", "10000");
+ 
+   // specify device size

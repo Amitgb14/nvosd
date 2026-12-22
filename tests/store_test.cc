@@ -1,11 +1,17 @@
 #include <fcntl.h>
+#include <stdio.h>
 #include <unistd.h>
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
 #include <map>
 #include <random>
+#include <set>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "rt/aligned.h"
 #include "rt/reactor.h"
@@ -20,6 +26,13 @@ namespace {
 
 hobject_t obj(const std::string& name, int64_t pool = 1) {
   return hobject_t(object_t(name), "", CEPH_NOSNAP, std::hash<std::string>{}(name) & 0xffffffff, pool, "");
+}
+// An object with a chosen hash (its placement: pg ps = hash & (2^bits - 1)).
+hobject_t obj_h(const std::string& name, uint32_t hash, int64_t pool = 1) {
+  return hobject_t(object_t(name), "", CEPH_NOSNAP, hash, pool, "");
+}
+coll_t pg_coll(uint32_t ps, int64_t pool = 1, shard_id_t shard = shard_id_t::NO_SHARD) {
+  return coll_t(spg_t(pg_t(ps, pool), shard));
 }
 ceph::bufferlist bl(const std::string& s) {
   ceph::bufferlist b;
@@ -935,6 +948,76 @@ TEST_F(StoreTest, CephTransactionTranslates) {
   });
 }
 
+// Ceph's collection ops, renames and clone ranges translate, with the
+// objects' shard ids and generations; the old ops Ceph no longer sends do
+// not.
+TEST_F(StoreTest, CephCollectionsRenamesAndCloneRangesTranslate) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    std::string err;
+    auto apply = [&](ceph::os::Transaction& t) -> rt::Task<int> {
+      ceph::bufferlist wire;  // as a replica receives it
+      encode(t, wire);
+      ceph::os::Transaction t2;
+      auto p = wire.cbegin();
+      decode(t2, p);
+      Txn txn;
+      int r = store::from_ceph(t2, &txn, &err);
+      if (r < 0) co_return r;
+      co_return co_await s->commit(std::move(txn));
+    };
+    const coll_t parent = pg_coll(1), child = pg_coll(3), ec = pg_coll(1, 1, shard_id_t(2));
+    const ghobject_t tmp(obj_h("tmp", 0x3, hobject_t::get_temp_pool(1)));
+    const ghobject_t fin(obj_h("fin", 0x3)), clone(obj_h("cl", 0x3));
+    const ghobject_t shard(obj_h("s", 0x1), 7, shard_id_t(2)), shard2(obj_h("s", 0x1), 8, shard_id_t(2));
+
+    ceph::os::Transaction t1;
+    t1.create_collection(parent, 1);
+    t1.create_collection(ec, 1);
+    auto data = bl("abcdefgh");
+    t1.write(parent, tmp, 0, 8, data);
+    t1.collection_move_rename(parent, tmp, parent, fin);
+    t1.clone_range(parent, fin, clone, 2, 4, 1);
+    t1.write(ec, shard, 0, 8, data);
+    t1.try_rename(ec, shard, shard2);
+    t1.try_rename(ec, ghobject_t(obj("missing")), ghobject_t(obj("still missing")));
+    EXPECT_EQ(co_await apply(t1), 0) << err;
+    EXPECT_EQ(co_await read_all(*s, fin.hobj), "abcdefgh");
+    EXPECT_EQ(s->lookup(tmp), nullptr);
+    EXPECT_EQ(co_await read_all(*s, clone.hobj), std::string("\0cdef", 5));
+    EXPECT_EQ(s->lookup(shard), nullptr);
+    ceph::bufferlist out;
+    EXPECT_EQ(co_await s->read(shard2, 0, 100, &out), 0);
+    EXPECT_EQ(str(out), "abcdefgh");
+
+    ceph::os::Transaction t2;  // split ps 1 of 2 into 1 and 3 of 4
+    t2.create_collection(child, 2);
+    t2.split_collection(parent, 2, 3, child);
+    EXPECT_EQ(co_await apply(t2), 0) << err;
+    std::vector<ghobject_t> ls;
+    ghobject_t next;
+    EXPECT_EQ(s->collection_list(child, ghobject_t(), ghobject_t::get_max(), 100, &ls, &next), 0);
+    EXPECT_EQ(ls, (std::vector<ghobject_t>{clone, fin}));
+
+    ceph::os::Transaction t3;
+    t3.merge_collection(child, parent, 1);
+    t3.collection_set_bits(ec, 3);
+    EXPECT_EQ(co_await apply(t3), 0) << err;
+    EXPECT_EQ(s->list_collections(), (std::vector<coll_t>{parent, ec}));
+    EXPECT_EQ(s->collection_bits(ec), 3);
+
+    ceph::os::Transaction t4;  // a removal Ceph checks
+    t4.remove_collection(parent);
+    EXPECT_EQ(co_await apply(t4), -ENOTEMPTY);
+
+    ceph::os::Transaction old;  // ops Ceph no longer sends
+    old.collection_move(parent, ec, ghobject_t(obj("x")));
+    EXPECT_EQ(co_await apply(old), -EOPNOTSUPP);
+    co_await s->close();
+  });
+}
+
 }  // namespace
 
 namespace {
@@ -1044,6 +1127,165 @@ TEST_F(StoreTest, FuzzyCheckpointsUnderConcurrentCommits) {
                 t.remove(obj(name));
                 model.erase(name);
                 break;
+            }
+            EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+            // Stop checkpointing with a quarter of the commits to go: the
+            // last checkpoint is fuzzy and a crash replays records over it.
+            if (++commits == 900) stop = true;
+          }
+          --left;
+          wg.done();
+        });
+      }
+      rt::spawn_fn([&]() -> rt::Task<void> {
+        while (!stop) co_await s->checkpoint();
+        wg.done();
+      });
+      co_await wg.wait();
+      co_await check();
+      EXPECT_GT(s->stats().checkpoints, 2u);
+      if (round % 2) co_await s->close();  // else: "crash"
+    });
+  }
+}
+
+TEST_F(StoreTest, FuzzyCheckpointsWithClonesRenamesAndOmapClears) {
+  opts.ckpt_slice = 1;
+  struct M {
+    std::string data;
+    std::map<std::string, std::string> omap;
+    std::string attr;
+  };
+  std::map<std::string, M> model;
+  std::mt19937 rng(777);
+  run([&]() -> rt::Task<void> { EXPECT_EQ(co_await Store::mkfs(path, 128 << 20, opts), 0); });
+  for (int round = 0; round < 8; ++round) {
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      auto check = [&]() -> rt::Task<void> {
+        for (auto& [name, m] : model) {
+          EXPECT_EQ(co_await read_all(*s, obj(name)), m.data) << name;
+          auto* on = s->lookup(obj(name));
+          if (!on) {
+            ADD_FAILURE() << "missing " << name;
+            continue;
+          }
+          std::map<std::string, std::string> om;
+          for (auto& [k, v] : on->omap) om[k] = str(v);
+          EXPECT_EQ(om, m.omap) << name;
+          auto a = on->xattrs.find("a");
+          EXPECT_EQ(a == on->xattrs.end() ? "" : str(a->second), m.attr) << name;
+        }
+        EXPECT_EQ(s->stats().objects, model.size());
+      };
+      co_await check();
+      // Allocation: exactly the blocks the objects reference are in use
+      // (replay over a fuzzy checkpoint must not leave one queued to free).
+      co_await s->checkpoint();
+      {
+        std::set<std::pair<uint64_t, uint32_t>> allocs;
+        for (auto& [name, m] : model)
+          if (auto* on = s->lookup(obj(name)))
+            for (auto& [off, e] : on->extents) allocs.emplace(e.alloc, e.alloc_blocks);
+        uint64_t blocks = 0;
+        for (auto& [a, n] : allocs) blocks += n;
+        EXPECT_EQ(s->stats().data_bytes_used, blocks * 4096) << "round " << round;
+      }
+      // Four committers on disjoint objects, plus checkpoints, in parallel.
+      rt::WaitGroup wg;
+      wg.add(5);
+      bool stop = false;
+      int left = 4, commits = 0;
+      for (int w = 0; w < 4; ++w) {
+        rt::spawn_fn([&, w]() -> rt::Task<void> {
+          for (int i = 0; i < 300; ++i) {
+            std::string name = "f" + std::to_string(w) + "_" + std::to_string(rng() % 100);
+            Txn t;
+            switch (rng() % 10) {
+              case 0:
+              case 1: {
+                auto& m = model[name];
+                uint64_t off = rng() % 12000, len = 1 + rng() % 9000;
+                std::string d(len, char('a' + rng() % 26));
+                t.write(obj(name), off, bl(d));
+                if (m.data.size() < off + len) m.data.resize(off + len, '\0');
+                m.data.replace(off, len, d);
+                break;
+              }
+              case 2: {
+                auto& m = model[name];
+                std::map<std::string, ceph::bufferlist> kv;
+                for (int n = 1 + rng() % 60; n; --n) {
+                  auto k = "k" + std::to_string(rng() % 600);
+                  auto v = std::string(1 + rng() % 200, char('A' + rng() % 26));
+                  kv[k] = bl(v);
+                  m.omap[k] = v;
+                }
+                t.touch(obj(name));
+                t.omap_setkeys(obj(name), std::move(kv));
+                break;
+              }
+              case 3: {
+                auto& m = model[name];
+                auto k = "k" + std::to_string(rng() % 600);
+                t.touch(obj(name));
+                t.omap_rmkeys(obj(name), {k});
+                m.omap.erase(k);
+                break;
+              }
+              case 4: {
+                auto& m = model[name];
+                m.attr = std::to_string(i);
+                t.touch(obj(name));
+                t.setattr(obj(name), "a", bl(m.attr));
+                if (rng() % 2) {
+                  uint64_t size = rng() % 10000;
+                  t.truncate(obj(name), size);
+                  m.data.resize(size, '\0');
+                }
+                break;
+              }
+              case 5:
+                t.remove(obj(name));
+                model.erase(name);
+                break;
+              case 6: {  // omap_clear, then a few keys (as rmattr, then setattr)
+                auto& m = model[name];
+                t.touch(obj(name));
+                t.omap_clear(obj(name));
+                m.omap.clear();
+                std::map<std::string, ceph::bufferlist> kv;
+                for (int n = rng() % 4; n; --n) {
+                  auto k = "c" + std::to_string(rng() % 50);
+                  kv[k] = bl(k);
+                  m.omap[k] = k;
+                }
+                if (!kv.empty()) t.omap_setkeys(obj(name), std::move(kv));
+                break;
+              }
+              case 7:
+              case 8:
+              case 9: {  // clone, or copy_from: clone, remove, rename a temp
+                std::string src = "f" + std::to_string(w) + "_" + std::to_string(rng() % 100);
+                if (src == name || !model.count(src)) {
+                  t.touch(obj(name));
+                  model[name];
+                  break;
+                }
+                if (rng() % 3 == 0) {
+                  t.clone(ghobject_t(obj(src)), ghobject_t(obj(name)));
+                  model[name] = model[src];
+                } else {
+                  std::string tmp = "tmp" + std::to_string(w);
+                  t.clone(ghobject_t(obj(src)), ghobject_t(obj(tmp)));
+                  if (model.count(name)) t.clone(ghobject_t(obj(name)), ghobject_t(obj(name + "_snap")));
+                  if (model.count(name)) model[name + "_snap"] = model[name];
+                  t.remove(obj(name));
+                  t.rename(ghobject_t(obj(tmp)), ghobject_t(obj(name)));
+                  model[name] = model[src];
+                }
+                break;
+              }
             }
             EXPECT_EQ(co_await s->commit(std::move(t)), 0);
             // Stop checkpointing with a quarter of the commits to go: the
@@ -1251,6 +1493,809 @@ TEST_F(StoreTest, ShardsAreSeparateStores) {
   });
 }
 
+// Ceph names an object by ghobject_t: the hobject_t, plus a shard id
+// (erasure coding) and a generation (EC rollback). Objects that differ only
+// in those are different objects, through checkpoints and log replay.
+TEST_F(StoreTest, GhobjectKeysKeepShardAndGeneration) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto o = obj("x");
+    ghobject_t plain(o);
+    ghobject_t shard1(o, ghobject_t::NO_GEN, shard_id_t(1));
+    ghobject_t shard1gen5(o, 5, shard_id_t(1));
+    auto check = [&](Store& s) -> rt::Task<void> {
+      for (auto& [g, want] : std::vector<std::pair<ghobject_t, std::string>>{
+               {plain, "plain"}, {shard1, "shard 1"}, {shard1gen5, "shard 1 gen 5"}}) {
+        ceph::bufferlist out;
+        EXPECT_EQ(co_await s.read(g, 0, 100, &out), 0) << g;
+        EXPECT_EQ(str(out), want) << g;
+        if (!s.lookup(g)) {
+          ADD_FAILURE() << "missing " << g;
+          continue;
+        }
+        EXPECT_EQ(str(s.lookup(g)->xattrs.at("_")), want) << g;
+      }
+      EXPECT_EQ(co_await read_all(s, o), "plain");  // hobject_t: no shard, no generation
+    };
+    {
+      auto s = co_await open();
+      Txn t;
+      t.write(o, 0, bl("plain"));
+      t.setattr(o, "_", bl("plain"));
+      for (auto& [g, v] : std::vector<std::pair<ghobject_t, std::string>>{
+               {shard1, "shard 1"}, {shard1gen5, "shard 1 gen 5"}}) {
+        t.write(g, 0, bl(v));
+        t.setattr(g, "_", bl(v));
+      }
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      co_await check(*s);
+      co_await s->checkpoint();  // in the checkpoint
+      Txn t2;                    // and in the log only: replayed at the next open
+      t2.write(ghobject_t(o, 9, shard_id_t(2)), 0, bl("log only"));
+      EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+      // no close
+    }
+    auto s = co_await open();
+    co_await check(*s);
+    ceph::bufferlist out;
+    EXPECT_EQ(co_await s->read(ghobject_t(o, 9, shard_id_t(2)), 0, 100, &out), 0);
+    EXPECT_EQ(str(out), "log only");
+    EXPECT_EQ(s->lookup(ghobject_t(o, 9, shard_id_t(1))), nullptr);
+    co_await s->close();
+  });
+}
+
+// A store made before ghobject_t keys (tests/data/make_v1_store.cc): its
+// checkpoint and its log records still open, and it takes new writes.
+TEST_F(StoreTest, OpensAStoreOfTheOldFormat) {
+  std::string cmd = "xz -dc " NVOSD_TEST_DATA "/store-v1.img.xz > " + path;
+  ASSERT_EQ(system(cmd.c_str()), 0);
+  auto a = obj("a");
+  hobject_t a3 = a;
+  a3.snap = 3;
+  auto check = [&](Store& s) -> rt::Task<void> {
+    EXPECT_EQ(co_await read_all(s, a), "OLD format a");
+    EXPECT_EQ(co_await read_all(s, a3), "old format a");
+    const auto* on = s.lookup(a);
+    if (!on) {
+      ADD_FAILURE() << "a is missing";
+      co_return;
+    }
+    EXPECT_EQ(on->version, 4u);
+    EXPECT_EQ(str(on->xattrs.at("_")), "attr a");
+    EXPECT_EQ(on->omap.size(), 3u);  // k3 is from a log record
+    EXPECT_EQ(str(on->omap.at("k3")), "v3");
+    EXPECT_EQ(str(on->omap_header), "hdr");
+    EXPECT_EQ(co_await read_all(s, obj("c")), "after the checkpoint");
+    EXPECT_EQ(s.lookup(obj("b")), nullptr);  // removed in a log record
+  };
+  run([&]() -> rt::Task<void> {
+    {
+      auto s = co_await open();
+      co_await check(*s);
+      Txn t;
+      t.write(obj("d"), 0, bl("new"));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      // no close: the new record replays after the new checkpoint
+    }
+    auto s = co_await open();
+    co_await check(*s);
+    EXPECT_EQ(co_await read_all(*s, obj("d")), "new");
+    co_await s->close();
+  });
+}
+
+// A store in format 4 (tests/data/make_v4_store.cc): its checkpoint and its
+// log records, with collections, shards and generations, clone ranges,
+// renames and a split, read as they were written.
+TEST_F(StoreTest, OpensAStoreOfFormat4) {
+  std::string cmd = "xz -dc " NVOSD_TEST_DATA "/store-v4.img.xz > " + path;
+  ASSERT_EQ(system(cmd.c_str()), 0);
+  const coll_t c0 = pg_coll(0, 1), c1 = pg_coll(1, 1), ec = pg_coll(0, 1, shard_id_t(2));
+  auto o = [](const std::string& name, uint32_t hash) { return ghobject_t(obj_h(name, hash)); };
+  const hobject_t sh(object_t("s"), "", CEPH_NOSNAP, 0x30, 1, "");
+  auto check = [&](Store& s) -> rt::Task<void> {
+    EXPECT_EQ(s.list_collections(), (std::vector<coll_t>{coll_t::meta(), c0, ec, c1}));
+    EXPECT_EQ(s.collection_bits(c0), 2);
+    EXPECT_EQ(s.collection_bits(c1), 2);
+    EXPECT_EQ(s.collection_bits(ec), 2);
+    ceph::bufferlist out;
+    EXPECT_EQ(co_await s.read(o("a", 0x10), 0, 100, &out), 0);
+    EXPECT_EQ(str(out), "format 4 a");
+    const auto* a = s.lookup(o("a", 0x10));
+    if (!a) {
+      ADD_FAILURE() << "a is missing";
+      co_return;
+    }
+    EXPECT_EQ(a->version, 7u);
+    EXPECT_EQ(str(a->xattrs.at("_")), "attr a");
+    EXPECT_EQ(a->omap.size(), 2u);
+    EXPECT_EQ(str(a->omap_header), "hdr");
+    out.clear();
+    EXPECT_EQ(co_await s.read(o("part", 0x10), 0, 100, &out), 0);
+    EXPECT_EQ(str(out), "rmat 4");
+    EXPECT_EQ(s.lookup(o("b", 0x21)), nullptr);
+    out.clear();
+    EXPECT_EQ(co_await s.read(o("b2", 0x21), 0, 30000, &out), 0);
+    EXPECT_EQ(str(out), std::string(20000, 'b'));
+    EXPECT_EQ(s.lookup(ghobject_t(sh, 5, shard_id_t(2))), nullptr);
+    out.clear();
+    EXPECT_EQ(co_await s.read(ghobject_t(sh, 6, shard_id_t(2)), 0, 100, &out), 0);
+    EXPECT_EQ(str(out), "shard 2 gen 5");
+    std::vector<ghobject_t> ls;
+    ghobject_t next;
+    EXPECT_EQ(s.collection_list(c1, ghobject_t(), ghobject_t::get_max(), 100, &ls, &next), 0);
+    EXPECT_EQ(ls, std::vector<ghobject_t>{o("b2", 0x21)});
+  };
+  run([&]() -> rt::Task<void> {
+    {
+      auto s = co_await open();
+      co_await check(*s);
+      auto r = co_await s->fsck(true);
+      EXPECT_EQ(r.errors, 0u) << (r.problems.empty() ? "" : r.problems[0]);
+      Txn t;
+      t.write(o("d", 0x10), 0, bl("new"));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      // no close: the new record replays after the new checkpoint
+    }
+    auto s = co_await open();
+    co_await check(*s);
+    EXPECT_EQ(co_await read_all(*s, obj_h("d", 0x10)), "new");
+    co_await s->close();
+  });
+}
+
+// Collections: created with their split bits, changed, removed, and kept
+// through checkpoints and log replay.
+TEST_F(StoreTest, CollectionsAreKeptAcrossReopens) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    const coll_t meta = coll_t::meta(), c0 = pg_coll(0), c1 = pg_coll(1),
+                 ec = pg_coll(2, 3, shard_id_t(1));
+    {
+      auto s = co_await open();
+      EXPECT_TRUE(s->list_collections().empty());
+      Txn t;
+      t.create_collection(meta, 0);
+      t.create_collection(c0, 2);
+      t.create_collection(c1, 2);
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      co_await s->checkpoint();
+      Txn t2;  // only in the log
+      t2.create_collection(ec, 4);
+      t2.set_collection_bits(c0, 3);
+      t2.remove_collection(c1);
+      EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+      // no close
+    }
+    auto s = co_await open();
+    EXPECT_EQ(s->list_collections(), (std::vector<coll_t>{meta, c0, ec}));
+    EXPECT_TRUE(s->collection_exists(c0));
+    EXPECT_FALSE(s->collection_exists(c1));
+    EXPECT_EQ(s->collection_bits(c0), 3);
+    EXPECT_EQ(s->collection_bits(ec), 4);
+    EXPECT_EQ(s->collection_bits(c1), -ENOENT);
+    co_await s->close();
+    auto s2 = co_await open();  // and from a checkpoint alone
+    EXPECT_EQ(s2->list_collections(), (std::vector<coll_t>{meta, c0, ec}));
+    EXPECT_EQ(s2->collection_bits(c0), 3);
+    co_await s2->close();
+  });
+}
+
+// A PG's collection holds the objects of its pool (and of the pool's temp
+// pool) whose hash matches its ps in its bits, of its shard; listing gives
+// them in Ceph's order (temp objects first), a page at a time.
+TEST_F(StoreTest, CollectionListGivesAPgsObjectsInOrder) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    const coll_t c1 = pg_coll(1), meta = coll_t::meta();
+    const coll_t ec = pg_coll(1, 1, shard_id_t(2));
+    Txn t;
+    t.create_collection(meta, 0);
+    t.create_collection(c1, 2);  // ps 1 of 4: hash & 3 == 1
+    t.create_collection(pg_coll(3), 2);
+    t.create_collection(ec, 2);
+    std::set<ghobject_t> in_c1;
+    for (uint32_t i = 0; i < 64; ++i) {
+      uint32_t hash = i * 0x9e3779b1u;
+      auto o = obj_h("o" + std::to_string(i), hash);
+      t.touch(o);
+      if ((hash & 3) == 1) in_c1.insert(ghobject_t(o));
+    }
+    auto tmp = obj_h("temp", 0x5, hobject_t::get_temp_pool(1));  // hash & 3 == 1
+    t.touch(tmp);
+    in_c1.insert(ghobject_t(tmp));
+    t.touch(obj_h("other pool", 0x1, 2));
+    t.touch(ghobject_t(obj_h("shard 2", 0x1), ghobject_t::NO_GEN, shard_id_t(2)));
+    t.touch(obj_h("meta", 0x77, -1));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+
+    std::vector<ghobject_t> all, page;
+    ghobject_t next;
+    for (ghobject_t start;;) {  // pages of 5
+      page.clear();
+      EXPECT_EQ(s->collection_list(c1, start, ghobject_t::get_max(), 5, &page, &next), 0);
+      EXPECT_LE(page.size(), 5u);
+      all.insert(all.end(), page.begin(), page.end());
+      if (next.is_max()) break;
+      start = next;
+    }
+    EXPECT_EQ(all.size(), in_c1.size());
+    EXPECT_EQ(std::set<ghobject_t>(all.begin(), all.end()), in_c1);
+    EXPECT_TRUE(std::is_sorted(all.begin(), all.end()));
+    EXPECT_EQ(all.front(), ghobject_t(tmp));  // temp objects first
+
+    page.clear();
+    EXPECT_EQ(s->collection_list(ec, ghobject_t(), ghobject_t::get_max(), 100, &page, &next), 0);
+    EXPECT_EQ(page, (std::vector<ghobject_t>{ghobject_t(obj_h("shard 2", 0x1), ghobject_t::NO_GEN, shard_id_t(2))}));
+    page.clear();
+    EXPECT_EQ(s->collection_list(meta, ghobject_t(), ghobject_t::get_max(), 100, &page, &next), 0);
+    EXPECT_EQ(page, (std::vector<ghobject_t>{ghobject_t(obj_h("meta", 0x77, -1))}));
+    EXPECT_TRUE(next.is_max());
+    page.clear();
+    EXPECT_EQ(s->collection_list(pg_coll(2), ghobject_t(), ghobject_t::get_max(), 100, &page, &next), -ENOENT);
+    co_await s->close();
+  });
+}
+
+// Collection ops are checked as BlueStore checks them, against the store
+// as the transaction's earlier ops leave it; a transaction that fails a
+// check changes nothing.
+TEST_F(StoreTest, CollectionOpsAreChecked) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    const coll_t c = pg_coll(1);
+    auto o = obj_h("x", 0x1);
+    auto commit = [&](auto fill) -> rt::Task<int> {
+      Txn t;
+      fill(t);
+      co_return co_await s->commit(std::move(t));
+    };
+    EXPECT_EQ(co_await commit([&](Txn& t) { t.remove_collection(c); }), -ENOENT);
+    EXPECT_EQ(co_await commit([&](Txn& t) { t.set_collection_bits(c, 2); }), -ENOENT);
+    EXPECT_EQ(co_await commit([&](Txn& t) {
+      t.create_collection(c, 2);
+      t.create_collection(c, 2);
+    }), -EEXIST);
+    EXPECT_FALSE(s->collection_exists(c));  // the first create did not happen either
+    EXPECT_EQ(co_await commit([&](Txn& t) {
+      t.create_collection(c, 2);
+      t.write(o, 0, bl("x"));
+    }), 0);
+    EXPECT_EQ(co_await commit([&](Txn& t) {
+      t.write(obj_h("y", 0x5), 0, bl("y"));  // also in c (0x5 & 3 == 1)
+      t.remove_collection(c);
+    }), -ENOTEMPTY);
+    EXPECT_EQ(s->lookup(obj_h("y", 0x5)), nullptr);  // not applied
+    EXPECT_EQ(co_await commit([&](Txn& t) {
+      t.remove(o);
+      t.remove_collection(c);  // empty once o is gone: same transaction
+    }), 0);
+    EXPECT_FALSE(s->collection_exists(c));
+    co_await s->close();
+  });
+}
+
+// Split and merge change only the collection table: objects stay where
+// they are, and each collection then lists its share of them.
+TEST_F(StoreTest, SplitAndMergeMoveNoData) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    const coll_t parent = pg_coll(1), child = pg_coll(3);  // ps 1 of 2 splits into 1 and 3 of 4
+    auto list = [](Store& s, const coll_t& c) {
+      std::vector<ghobject_t> out;
+      ghobject_t next;
+      EXPECT_EQ(s.collection_list(c, ghobject_t(), ghobject_t::get_max(), 1000, &out, &next), 0);
+      std::set<std::string> names;
+      for (auto& g : out) names.insert(g.hobj.oid.name);
+      return names;
+    };
+    {
+      auto s = co_await open();
+      Txn t;
+      t.create_collection(parent, 1);  // hash & 1 == 1
+      for (uint32_t h : {0x1u, 0x3u, 0x5u, 0x7u}) t.write(obj_h("h" + std::to_string(h), h), 0, bl("data"));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      uint64_t used = s->stats().data_bytes_used;
+
+      Txn split;
+      split.create_collection(child, 2);
+      split.split_collection(parent, 2, child);
+      EXPECT_EQ(co_await s->commit(std::move(split)), 0);
+      EXPECT_EQ(s->collection_bits(parent), 2);
+      EXPECT_EQ(list(*s, parent), (std::set<std::string>{"h1", "h5"}));
+      EXPECT_EQ(list(*s, child), (std::set<std::string>{"h3", "h7"}));
+      EXPECT_EQ(s->stats().data_bytes_used, used);  // no data written
+      // no close: the split replays
+    }
+    {
+      auto s = co_await open();
+      EXPECT_EQ(list(*s, child), (std::set<std::string>{"h3", "h7"}));
+      Txn bad;
+      bad.split_collection(parent, 2, pg_coll(9));
+      EXPECT_EQ(co_await s->commit(std::move(bad)), -ENOENT);
+      Txn merge;
+      merge.merge_collection(child, parent, 1);
+      EXPECT_EQ(co_await s->commit(std::move(merge)), 0);
+      EXPECT_FALSE(s->collection_exists(child));
+      EXPECT_EQ(s->collection_bits(parent), 1);
+      EXPECT_EQ(list(*s, parent), (std::set<std::string>{"h1", "h3", "h5", "h7"}));
+      co_await s->close();
+    }
+    auto s = co_await open();
+    EXPECT_EQ(s->list_collections(), (std::vector<coll_t>{parent}));
+    EXPECT_EQ(co_await read_all(*s, obj_h("h7", 0x7)), "data");
+    co_await s->close();
+  });
+}
+
+// A store made before collections were kept has PGs whose collections it
+// never recorded: removing one it does not know succeeds there, so nvosd-osd
+// can still delete those PGs. New stores check.
+TEST_F(StoreTest, StoreOfTheOldFormatAcceptsCollectionsItNeverSaw) {
+  std::string cmd = "xz -dc " NVOSD_TEST_DATA "/store-v1.img.xz > " + path;
+  ASSERT_EQ(system(cmd.c_str()), 0);
+  run([&]() -> rt::Task<void> {
+    {
+      auto s = co_await open();
+      Txn t;
+      t.remove_collection(pg_coll(7));
+      t.set_collection_bits(pg_coll(8), 3);
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      co_await s->close();
+    }
+    auto s = co_await open();  // still so after a checkpoint of the new format
+    Txn t;
+    t.remove_collection(pg_coll(9));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    EXPECT_EQ(s->collection_bits(pg_coll(8)), 3);
+    co_await s->close();
+  });
+}
+
+// Rename, as Ceph's recovery uses it: an object written as a temp object,
+// its last piece written and the object renamed in one transaction. The
+// data moves with it (no copy); the old name is gone.
+// Ceph's recovery removes the object, then renames its temp copy onto
+// the name, in one transaction.
+TEST_F(StoreTest, RenameOntoAnObjectRemovedEarlierInTheTransaction) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    Txn t1;
+    t1.write(obj("dst"), 0, bl("old"));
+    t1.write(obj("src"), 0, bl("new"));
+    EXPECT_EQ(co_await s->commit(std::move(t1)), 0);
+    Txn t2;
+    t2.remove(obj("dst"));
+    t2.rename(ghobject_t(obj("src")), ghobject_t(obj("dst")));
+    EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+    EXPECT_EQ(co_await read_all(*s, obj("dst")), "new");
+    EXPECT_EQ(s->lookup(obj("src")), nullptr);
+    co_await s->close();
+  });
+}
+
+// The omap of an object replaced (copy_from: clone the head, remove it,
+// rename a temp object onto it), removed and made again, or cloned over, is
+// the new one only: live, after log replay, and after a checkpoint.
+TEST_F(StoreTest, ReplacedObjectsKeepOnlyTheirNewOmap) {
+  auto keys = [](const std::string& p, int n) {
+    std::map<std::string, ceph::bufferlist> m;
+    for (int i = 0; i < n; ++i) m[p + std::to_string(i)] = bl("v");
+    return m;
+  };
+  const ghobject_t head(obj("head")), clone(obj("head", 4)), tmp(obj("tmp")), tmp2(obj("tmp2")),
+      other(obj("other"));
+  auto check = [&](Store& s, const char* when) {
+    auto n = [&](const ghobject_t& o) {
+      const auto* on = s.lookup(o);
+      return on ? on->omap.size() : size_t(999);
+    };
+    EXPECT_EQ(n(head), 3u) << when;
+    EXPECT_EQ(n(clone), 5u) << when;
+    EXPECT_EQ(n(tmp2), 2u) << when;
+    EXPECT_EQ(n(other), 3u) << when;
+    EXPECT_EQ(s.lookup(tmp), nullptr) << when;
+  };
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    {
+      auto s = co_await open();
+      Txn t1;
+      t1.write(head, 0, bl("head"));
+      t1.omap_setkeys(head, keys("h", 5));
+      t1.write(tmp, 0, bl("tmp"));
+      t1.omap_setkeys(tmp, keys("t", 3));
+      t1.write(tmp2, 0, bl("tmp2"));
+      t1.omap_setkeys(tmp2, keys("a", 7));
+      t1.write(other, 0, bl("other"));
+      t1.omap_setkeys(other, keys("o", 9));
+      EXPECT_EQ(co_await s->commit(std::move(t1)), 0);
+      Txn t2;  // copy_from onto head, with a snapshot
+      t2.clone(head, clone);
+      t2.remove(head);
+      t2.rename(tmp, head);
+      EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+      Txn t3;  // a temp object removed and made again
+      t3.remove(tmp2);
+      EXPECT_EQ(co_await s->commit(std::move(t3)), 0);
+      Txn t4;
+      t4.write(tmp2, 0, bl("again"));
+      t4.omap_setkeys(tmp2, keys("b", 2));
+      t4.clone(head, other);  // clone over an object with its own omap
+      EXPECT_EQ(co_await s->commit(std::move(t4)), 0);
+      check(*s, "live");
+      // no close: the records replay
+    }
+    {
+      auto s = co_await open();
+      check(*s, "after replay");
+      co_await s->checkpoint();
+    }
+    auto s = co_await open();
+    check(*s, "after a checkpoint");
+    co_await s->close();
+  });
+}
+
+// As BlueStore: a listing that stops at `end` gives next = end when an
+// object of that name is in the collection, and "max" otherwise.
+TEST_F(StoreTest, CollectionListGivesNextAsBlueStoreDoes) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    const coll_t c = pg_coll(0, 1);
+    Txn t;
+    t.create_collection(c, 0);
+    std::vector<ghobject_t> objs;
+    for (uint32_t h : {0x10u, 0x20u, 0x30u}) {
+      objs.emplace_back(obj_h("o" + std::to_string(h), h));
+      t.touch(objs.back());
+    }
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    std::sort(objs.begin(), objs.end());
+    std::vector<ghobject_t> ls;
+    ghobject_t next;
+    EXPECT_EQ(s->collection_list(c, objs[0], objs[1], 100, &ls, &next), 0);
+    EXPECT_EQ(ls, std::vector<ghobject_t>{objs[0]});
+    EXPECT_EQ(next, objs[1]);
+    ls.clear();
+    ghobject_t between = objs[1];
+    between.hobj.oid.name += "x";  // after objs[1], before objs[2] (same hash)
+    EXPECT_EQ(s->collection_list(c, objs[0], between, 100, &ls, &next), 0);
+    EXPECT_EQ(ls.size(), 2u);
+    EXPECT_TRUE(next.is_max());
+    co_await s->close();
+  });
+}
+
+TEST_F(StoreTest, RenameMovesAnObjectWithItsWritesInTheSameTransaction) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto tmp = obj_h("temp", 0x1, hobject_t::get_temp_pool(1));
+    auto fin = obj_h("final", 0x1);
+    const std::string a(8192, 'a'), b(4096, 'b');
+    {
+      auto s = co_await open();
+      Txn t1;
+      t1.write(tmp, 0, bl(a));
+      t1.omap_setkeys(tmp, {{"k", bl("v")}});
+      EXPECT_EQ(co_await s->commit(std::move(t1)), 0);
+      co_await s->checkpoint();
+      uint64_t used = s->stats().data_bytes_used;
+      Txn t2;
+      t2.write(tmp, 8192, bl(b));
+      t2.setattr(tmp, "_", bl("attr"));
+      t2.rename(ghobject_t(tmp), ghobject_t(fin));
+      t2.set_version(fin, 3);
+      EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+      EXPECT_EQ(s->lookup(tmp), nullptr);
+      EXPECT_EQ(co_await read_all(*s, fin), a + b);
+      EXPECT_EQ(s->stats().data_bytes_used, used + 4096);  // only the new piece
+      Txn t3;  // the old name, used again
+      t3.write(tmp, 0, bl("new temp"));
+      EXPECT_EQ(co_await s->commit(std::move(t3)), 0);
+      // no close: replay from the checkpoint taken before the rename
+    }
+    auto s = co_await open();
+    EXPECT_EQ(co_await read_all(*s, fin), a + b);
+    EXPECT_EQ(str(s->lookup(fin)->xattrs.at("_")), "attr");
+    EXPECT_EQ(str(s->lookup(fin)->omap.at("k")), "v");
+    EXPECT_EQ(s->lookup(fin)->version, 3u);
+    EXPECT_EQ(co_await read_all(*s, tmp), "new temp");
+
+    Txn exists;  // onto an object that exists: refused, nothing done
+    exists.write(obj("z"), 0, bl("z"));
+    exists.rename(ghobject_t(tmp), ghobject_t(fin));
+    EXPECT_EQ(co_await s->commit(std::move(exists)), -EEXIST);
+    EXPECT_EQ(s->lookup(obj("z")), nullptr);
+    EXPECT_EQ(co_await read_all(*s, tmp), "new temp");
+    Txn missing;  // of an object that is not there: nothing to do, as in BlueStore
+    missing.rename(ghobject_t(obj("nothing")), ghobject_t(obj("still nothing")));
+    EXPECT_EQ(co_await s->commit(std::move(missing)), 0);
+    EXPECT_EQ(s->lookup(obj("still nothing")), nullptr);
+    co_await s->close();
+  });
+}
+
+// clone_range: part of one object's data becomes part of another's,
+// shared (no copy), as the object was after the transaction's earlier ops.
+// Ceph's OSD reads an object as soon as its write is applied (in the
+// index), before the data is on disk: such a read waits for the data
+// rather than reading what the blocks held before. Each round overwrites
+// the object, so without the wait a read gets the round before's data.
+TEST_F(StoreTest, ReadRightAfterApplySeesTheNewData) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    int bad = 0, done = 0;
+    for (int round = 0; round < 50; ++round) {
+      std::string want(65536, char('a' + round % 26));
+      Txn t;
+      t.write(obj("o"), 0, bl(want));
+      rt::WaitGroup wg;
+      wg.add(2);
+      t.on_applied = [&, want] {
+        rt::spawn_fn([&, want]() -> rt::Task<void> {
+          ceph::bufferlist out;
+          int r = co_await s->read(obj("o"), 0, want.size(), &out);
+          if (r != 0 || str(out) != want) { if (!bad) ADD_FAILURE() << "r=" << r << " got " << str(out).substr(0, 4) << " want " << want.substr(0, 4); ++bad; }
+          ++done;
+          wg.done();
+        });
+      };
+      rt::spawn_fn([&, t = std::move(t)]() mutable -> rt::Task<void> {
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        wg.done();
+      });
+      co_await wg.wait();
+    }
+    EXPECT_EQ(done, 50);
+    EXPECT_EQ(bad, 0);
+    co_await s->close();
+  });
+}
+
+// With verify_reads, a read of whole allocations from the disk checks
+// them against the crc32c stored at write time and gives -EIO on a
+// mismatch, rather than the bad data.
+TEST_F(StoreTest, VerifiedReadsCatchCorruptData) {
+  opts.verify_reads = true;
+  uint64_t at = 0;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    Txn t;
+    t.write(obj("good"), 0, bl(std::string(65536, 'g')));
+    t.write(obj("bad"), 0, bl(std::string(65536, 'b')));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    at = s->lookup(obj("bad"))->extents.begin()->second.alloc;
+    co_await s->close();
+  });
+  int fd = ::open(path.c_str(), O_RDWR);
+  ASSERT_GE(fd, 0);
+  ASSERT_EQ(::pwrite(fd, "X", 1, at + 1000), 1);
+  ::close(fd);
+  for (bool verify : {true, false}) {
+    opts.verify_reads = verify;
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      EXPECT_EQ(co_await read_all(*s, obj("good")), std::string(65536, 'g'));
+      ceph::bufferlist out;
+      int r = co_await s->read(obj("bad"), 0, 65536, &out);
+      if (verify) {
+        EXPECT_EQ(r, -EIO);
+        EXPECT_EQ(s->stats().read_crc_errors, 1u);
+      } else {
+        EXPECT_EQ(r, 0);
+        EXPECT_EQ(str(out)[1000], 'X');
+      }
+      co_await s->close();
+    });
+  }
+}
+
+// fsck finds nothing in a store that clones, clone ranges and
+// collections share data in; deep fsck finds a corrupt block; repair
+// removes an object in no collection.
+TEST_F(StoreTest, FsckChecksTheIndexAndTheData) {
+  uint64_t at = 0;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    const coll_t c = pg_coll(0, 1);
+    Txn t;
+    t.create_collection(c, 0);
+    t.write(obj_h("a", 0x1), 0, bl(std::string(65536, 'a')));
+    t.write(obj_h("b", 0x2), 0, bl(std::string(8192, 'b')));
+    t.clone(obj_h("a", 0x1), obj_h("a clone", 0x3));
+    t.clone_range(ghobject_t(obj_h("a", 0x1)), ghobject_t(obj_h("part", 0x4)), 4096, 8192, 0);
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    auto r = co_await s->fsck(true);
+    EXPECT_EQ(r.errors, 0u) << (r.problems.empty() ? "" : r.problems[0]);
+    EXPECT_EQ(r.objects, 4u);
+    EXPECT_EQ(r.allocations, 2u);  // a's, shared by its clones, and b's
+    EXPECT_EQ(r.bytes_read, 65536u + 8192u);
+
+    Txn t2;  // an object in no collection (pool 2 has none)
+    t2.touch(obj_h("stray", 0x5, 2));
+    EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+    r = co_await s->fsck(false);
+    EXPECT_EQ(r.orphans, 1u);
+    EXPECT_EQ(r.errors, 1u);
+    r = co_await s->fsck(false, true);
+    EXPECT_EQ(r.repaired, 1u);
+    EXPECT_EQ(s->lookup(obj_h("stray", 0x5, 2)), nullptr);
+    r = co_await s->fsck(false);
+    EXPECT_EQ(r.errors, 0u);
+    at = s->lookup(obj_h("b", 0x2))->extents.begin()->second.alloc;
+    co_await s->close();
+  });
+  int fd = ::open(path.c_str(), O_RDWR);
+  ASSERT_GE(fd, 0);
+  ASSERT_EQ(::pwrite(fd, "X", 1, at + 10), 1);
+  ::close(fd);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    auto r = co_await s->fsck(false);
+    EXPECT_EQ(r.errors, 0u);
+    r = co_await s->fsck(true);
+    EXPECT_EQ(r.crc_errors, 1u);
+    EXPECT_EQ(r.errors, 1u);
+    co_await s->close();
+  });
+}
+
+// With verify_reads, every 4 KiB block a read takes from the disk is
+// checked, also when the read covers part of a larger write.
+TEST_F(StoreTest, VerifiedReadsCheckEvery4KiBBlock) {
+  opts.verify_reads = true;
+  uint64_t at = 0;
+  std::string data;
+  for (int i = 0; i < 16; ++i) data += std::string(4096, char('a' + i));
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    Txn t;
+    t.write(obj("o"), 0, bl(data));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    Txn t2;  // a clone range sharing blocks 4..7
+    t2.clone_range(ghobject_t(obj("o")), ghobject_t(obj("part")), 4 * 4096, 4 * 4096, 0);
+    EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+    at = s->lookup(obj("o"))->extents.begin()->second.alloc;
+    co_await s->close();
+  });
+  int fd = ::open(path.c_str(), O_RDWR);
+  ASSERT_GE(fd, 0);
+  ASSERT_EQ(::pwrite(fd, "X", 1, at + 5 * 4096 + 7), 1);  // block 5
+  ::close(fd);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    auto rd = [&](const hobject_t& o, uint64_t off, uint64_t len, int want) -> rt::Task<void> {
+      ceph::bufferlist out;
+      int r = co_await s->read(o, off, len, &out);
+      EXPECT_EQ(r, want) << "read " << off << "~" << len;
+      if (r == 0) EXPECT_EQ(str(out), data.substr(off + (o == obj("part") ? 4 * 4096 : 0), len));
+    };
+    co_await rd(obj("o"), 2 * 4096, 4096, 0);        // block 2: good
+    co_await rd(obj("o"), 6 * 4096 + 100, 3000, 0);  // part of block 6: good
+    co_await rd(obj("o"), 5 * 4096, 4096, -EIO);     // block 5
+    co_await rd(obj("o"), 4 * 4096 + 10, 6000, -EIO);  // blocks 4 and 5
+    co_await rd(obj("part"), 0, 4096, 0);            // the clone's block 0 is block 4
+    co_await rd(obj("part"), 4096, 100, -EIO);       // and its block 1 is block 5
+    auto r = co_await s->fsck(true);
+    EXPECT_EQ(r.crc_errors, 1u);
+    co_await s->close();
+  });
+}
+
+TEST_F(StoreTest, CloneRangeSharesData) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto src = obj("src"), dst = obj("dst");
+    const std::string a(4096, 'a'), b(4096, 'b'), c(4096, 'c'), x(16384, 'x');
+    {
+      auto s = co_await open();
+      Txn t1;
+      t1.write(src, 0, bl(a + b + c));
+      t1.write(src, 20480, bl("tail"));  // a hole at 12288..20480
+      t1.write(dst, 0, bl(x));
+      EXPECT_EQ(co_await s->commit(std::move(t1)), 0);
+      uint64_t used = s->stats().data_bytes_used;
+      Txn t2;
+      t2.clone_range(ghobject_t(src), ghobject_t(dst), 4096, 8192, 2048);  // b + c over x at 2048
+      EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+      std::string want = x;
+      want.replace(2048, 8192, b + c);
+      EXPECT_EQ(co_await read_all(*s, dst), want);
+      EXPECT_EQ(s->stats().data_bytes_used, used);  // shared, not copied
+
+      Txn t3;  // to src's end, past dst's, with src's hole: zeros
+      t3.clone_range(ghobject_t(src), ghobject_t(dst), 8192, 20484 - 8192, 16384);
+      EXPECT_EQ(co_await s->commit(std::move(t3)), 0);
+      want += c + std::string(8192, '\0') + "tail";
+      EXPECT_EQ(co_await read_all(*s, dst), want);
+
+      Txn t4;  // src written first in the same transaction: the clone has it
+      t4.write(src, 0, bl("NEW"));
+      t4.clone_range(ghobject_t(src), ghobject_t(obj("new")), 0, 4096, 0);
+      t4.write(src, 0, bl("LATER"));  // and not what comes after
+      EXPECT_EQ(co_await s->commit(std::move(t4)), 0);
+      EXPECT_EQ(co_await read_all(*s, obj("new")), "NEW" + a.substr(3));
+      // no close
+    }
+    auto s = co_await open();
+    auto got = co_await read_all(*s, dst);
+    EXPECT_EQ(got.size(), 16384u + 12292u);
+    EXPECT_EQ(got.substr(2048, 8192), b + c);
+    EXPECT_EQ(co_await read_all(*s, obj("new")), "NEW" + a.substr(3));
+    Txn t5;  // src overwritten: dst keeps its data
+    t5.write(src, 0, bl(std::string(12288, 'z')));
+    EXPECT_EQ(co_await s->commit(std::move(t5)), 0);
+    EXPECT_EQ((co_await read_all(*s, dst)).substr(2048, 8192), b + c);
+
+    Txn past;  // beyond src's end
+    past.clone_range(ghobject_t(src), ghobject_t(dst), 20000, 4096, 0);
+    EXPECT_EQ(co_await s->commit(std::move(past)), -EINVAL);
+    Txn none;
+    none.clone_range(ghobject_t(obj("none")), ghobject_t(dst), 0, 1, 0);
+    EXPECT_EQ(co_await s->commit(std::move(none)), -ENOENT);
+    co_await s->close();
+  });
+}
+
+// clone() too copies the object as the transaction's earlier ops left it.
+TEST_F(StoreTest, CloneSeesEarlierOpsOfItsTransaction) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    auto head = obj("head");
+    hobject_t snap = head;
+    snap.snap = 2;
+    Txn t;
+    t.write(head, 0, bl("first"));
+    t.setattr(head, "_", bl("1"));
+    t.clone(head, snap);
+    t.write(head, 0, bl("SECOND"));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    EXPECT_EQ(co_await read_all(*s, snap), "first");
+    EXPECT_EQ(str(s->lookup(snap)->xattrs.at("_")), "1");
+    EXPECT_EQ(co_await read_all(*s, head), "SECOND");
+    co_await s->close();
+  });
+}
+
+// With inline writes on: a small write that a later op of its transaction
+// clones goes to the data region (its place in the log is not known when
+// the clone is recorded), and both objects survive replay.
+TEST_F(StoreTest, InlineWriteClonedInItsTransaction) {
+  opts.inline_max = 16 << 10;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto a = obj("a"), b = obj("b"), c = obj("c");
+    {
+      auto s = co_await open();
+      Txn t;
+      t.write(a, 0, bl("small"));
+      t.clone_range(ghobject_t(a), ghobject_t(b), 0, 5, 0);
+      t.rename(ghobject_t(a), ghobject_t(c));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      EXPECT_EQ(co_await read_all(*s, b), "small");
+      EXPECT_EQ(co_await read_all(*s, c), "small");
+      EXPECT_EQ(s->lookup(a), nullptr);
+      // no close
+    }
+    auto s = co_await open();
+    EXPECT_EQ(co_await read_all(*s, b), "small");
+    EXPECT_EQ(co_await read_all(*s, c), "small");
+    co_await s->close();
+  });
+}
+
 TEST_F(StoreTest, UnshardedStoreIsShardZero) {
   run([&]() -> rt::Task<void> {
     EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
@@ -1264,7 +2309,190 @@ TEST_F(StoreTest, UnshardedStoreIsShardZero) {
   });
 }
 
-namespace {
+// With shared_index, another thread reads the index under share_index()
+// while the store's thread commits: creates, overwrites, attrs, omap,
+// removes, and checkpoints that move inline data. Each commit sets attr
+// "a", attr "b" and omap key "k" to the same value, so a reader that sees
+// them differ saw half a commit.
+TEST_F(StoreTest, SharedIndexReadsFromAnotherThread) {
+  opts.shared_index = true;
+  opts.inline_max = 4096;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> seen{0}, torn{0};
+    std::thread reader([&] {
+      while (!stop.load()) {
+        for (int i = 0; i < 16; ++i) {
+          auto l = s->share_index();
+          const auto* on = s->lookup(obj("o" + std::to_string(i)));
+          if (!on) continue;
+          auto a = on->xattrs.find("a"), b = on->xattrs.find("b");
+          auto k = on->omap.find("k");
+          uint64_t bytes = 0;
+          for (auto& [off, e] : on->extents) bytes += e.len;
+          if (a == on->xattrs.end() || b == on->xattrs.end() || k == on->omap.end() ||
+              str(a->second) != str(b->second) || str(a->second) != str(k->second) ||
+              bytes > on->size)
+            ++torn;
+          ++seen;
+        }
+      }
+    });
+    for (int n = 0; n < 4000; ++n) {
+      auto o = obj("o" + std::to_string(n % 16));
+      Txn t;
+      if (n % 7 == 6) {
+        t.remove(o);
+      } else {
+        auto v = std::to_string(n);
+        t.write(o, (n % 3) * 4096, bl(std::string(100 + n % 900, 'x')));
+        t.setattr(o, "a", bl(v));
+        t.setattr(o, "b", bl(v));
+        t.omap_setkeys(o, {{"k", bl(v)}});
+      }
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    stop = true;
+    reader.join();
+    EXPECT_GT(seen.load(), 0u);
+    EXPECT_EQ(torn.load(), 0u);
+    EXPECT_GT(s->stats().checkpoints, 0u);
+    co_await s->close();
+  });
+}
+
+// read_cached() from another thread while the store's thread overwrites,
+// reads (filling the cache), removes and checkpoints (freeing blocks for
+// reuse). Each commit fills the object with one letter and sets attr "c"
+// to it: a reader that gets other data than "c" says read stale or torn
+// data from the cache.
+TEST_F(StoreTest, CachedReadsFromAnotherThread) {
+  opts.shared_index = true;
+  opts.cache_bytes = 1 << 20;  // small: entries are evicted as well
+  run([&]() -> rt::Task<void> {
+    // Small, so freed blocks are soon written again.
+    EXPECT_EQ(co_await Store::mkfs(path, 16 << 20, opts), 0);
+    auto s = co_await open();
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> hits{0}, bad{0};
+    std::thread reader([&] {
+      while (!stop.load()) {
+        for (int i = 0; i < 16; ++i) {
+          auto l = s->share_index();
+          auto o = obj("o" + std::to_string(i));
+          const auto* on = s->lookup(o);
+          if (!on) continue;
+          std::string c = str(on->xattrs.at("c"));
+          uint64_t size = on->size;
+          ceph::bufferlist out;
+          if (!s->read_cached(ghobject_t(o), 0, UINT64_MAX, &out)) continue;
+          ++hits;
+          if (out.length() != size || str(out) != std::string(size, c[0])) ++bad;
+        }
+      }
+    });
+    for (int n = 0; n < 6000; ++n) {
+      auto o = obj("o" + std::to_string(n % 16));
+      Txn t;
+      if (n % 11 == 10) {
+        t.remove(o);
+      } else {
+        std::string c(1, char('a' + n % 26));
+        t.write(o, 0, bl(std::string(4096 * (1 + n % 3), c[0])));
+        t.truncate(o, 4096 * (1 + n % 3));
+        t.setattr(o, "c", bl(c));
+      }
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      ceph::bufferlist out;  // fills the cache
+      co_await s->read(obj("o" + std::to_string((n * 7) % 16)), 0, UINT64_MAX, &out);
+    }
+    stop = true;
+    reader.join();
+    EXPECT_GT(hits.load(), 0u);
+    EXPECT_EQ(bad.load(), 0u);
+    EXPECT_GT(s->stats().checkpoints, 0u);
+    co_await s->close();
+  });
+}
+
+// read_cached() serves only what is all in the cache: not an object never
+// read, then the same bytes as read() once read() has cached them, holes
+// as zeros, and a range past the end as nothing.
+TEST_F(StoreTest, CachedReadsMatchRead) {
+  opts.shared_index = true;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    auto a = obj("a");
+    Txn t;
+    t.write(a, 0, bl(std::string(4096, 'x')));
+    t.write(a, 3 * 4096, bl("tail"));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    ceph::bufferlist out;
+    {
+      auto l = s->share_index();
+      EXPECT_FALSE(s->read_cached(ghobject_t(a), 0, UINT64_MAX, &out));
+      EXPECT_FALSE(s->read_cached(ghobject_t(obj("none")), 0, 10, &out));
+    }
+    ceph::bufferlist want;
+    EXPECT_EQ(co_await s->read(a, 0, UINT64_MAX, &want), 0);
+    {
+      auto l = s->share_index();
+      EXPECT_TRUE(s->read_cached(ghobject_t(a), 0, UINT64_MAX, &out));
+      EXPECT_EQ(str(out), str(want));
+      ceph::bufferlist part;
+      EXPECT_TRUE(s->read_cached(ghobject_t(a), 4090, 4096 * 2, &part));
+      EXPECT_EQ(str(part), std::string(6, 'x') + std::string(4096 * 2 - 6, '\0'));
+      ceph::bufferlist past;
+      EXPECT_TRUE(s->read_cached(ghobject_t(a), 1 << 20, 10, &past));
+      EXPECT_EQ(past.length(), 0u);
+    }
+    EXPECT_GT(s->stats().cache_hits, 0u);
+    co_await s->close();
+  });
+}
+
+// An allocation split into many pieces by small overwrites: each piece is
+// stored with the csums of its own blocks only, not of the allocation's.
+TEST_F(StoreTest, PiecesOfALargeWriteKeepTheIndexSmall) {
+  opts.ckpt_slot_size = 16 << 20;
+  opts.verify_reads = true;
+  opts.cache_bytes = 0;
+  std::string want(4 << 20, 'a');
+  auto check = [&](Store& s) -> rt::Task<void> {
+    EXPECT_TRUE(co_await read_all(s, obj("o")) == want);
+    ceph::bufferlist part;  // from inside a piece, checked against its csums
+    EXPECT_EQ(co_await s.read(obj("o"), 4096 * 511 + 100, 8192, &part), 0);
+    EXPECT_TRUE(str(part) == want.substr(4096 * 511 + 100, 8192));
+    auto r = co_await s.fsck(true);
+    EXPECT_EQ(r.errors, 0u) << (r.problems.empty() ? "" : r.problems[0]);
+  };
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 128 << 20, opts), 0);
+    auto s = co_await open();
+    Txn c;
+    c.create_collection(pg_coll(0), 0);
+    c.write(obj("o"), 0, bl(want));
+    EXPECT_EQ(co_await s->commit(std::move(c)), 0);
+    for (int i = 0; i < 1024; i += 2) {
+      Txn t;
+      t.write(obj("o"), i * 4096, bl(std::string(4096, 'x')));
+      want.replace(i * 4096, 4096, 4096, 'x');
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    co_await s->checkpoint();
+    EXPECT_LT(s->stats().last_ckpt_bytes, 40u * 1024 + 1024);
+    co_await check(*s);
+    co_await s->close();
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    co_await check(*s);
+    co_await s->close();
+  });
+}
 
 // The index must fit a checkpoint slot. A store whose index has no room left
 // refuses the commit that would outgrow it (-ENOSPC, nothing changed), says
@@ -1322,10 +2550,6 @@ TEST_F(StoreTest, IndexFullRefusesCommitsAndStaysUsable) {
   });
 }
 
-}  // namespace
-
-namespace {
-
 // StoreStats::index_bytes follows every kind of change: never less than what
 // a checkpoint writes, at most the omap chunk headers more, and the same
 // when counted afresh at mount.
@@ -1342,8 +2566,9 @@ TEST_F(StoreTest, IndexSizeIsTracked) {
     for (int64_t p : {1, 2})
       for (int i = 0; i < 12; ++i)
         if (auto* on = s.lookup(obj("obj" + std::to_string(i), p))) keys += on->omap.size();
-    EXPECT_GE(st.index_bytes + 1, st.last_ckpt_bytes);  // 1: the end tag
-    EXPECT_LE(st.index_bytes + 1, st.last_ckpt_bytes + 5 * keys);
+    // 2: the end tag, and the one that says collections are kept.
+    EXPECT_GE(st.index_bytes + 2, st.last_ckpt_bytes);
+    EXPECT_LE(st.index_bytes + 2, st.last_ckpt_bytes + 5 * keys);
     before = st.index_bytes;
   };
   run([&]() -> rt::Task<void> {
@@ -1353,7 +2578,7 @@ TEST_F(StoreTest, IndexSizeIsTracked) {
       Txn t;
       for (int n = 1 + rnd(3); n > 0; --n) {
         auto o = name();
-        switch (rnd(13)) {
+        switch (rnd(16)) {
           case 0: t.touch(o); break;
           case 1: case 2: case 3: t.write(o, rnd(60000), bl(std::string(1 + rnd(20000), 'x'))); break;
           case 4: t.truncate(o, rnd(60000)); break;
@@ -1371,12 +2596,29 @@ TEST_F(StoreTest, IndexSizeIsTracked) {
             else t.omap_setheader(o, bl(std::string(rnd(200), 'h')));
             break;
           }
-          case 12: {
+          case 12: case 13: case 14: {
             auto dst = name();
-            if (s->lookup(o) && t.empty() && !(dst == o)) {
+            auto* src = s->lookup(o);
+            if (!src || !t.empty() || dst == o) break;
+            n = 1;
+            if (rnd(3) == 0) {
               t.clone(o, dst);
-              n = 1;
+            } else if (rnd(2) && !s->lookup(dst)) {
+              t.rename(ghobject_t(o), ghobject_t(dst));
+            } else if (src->size > 1) {
+              uint64_t off = rnd(src->size - 1), len = 1 + rnd(src->size - off);
+              t.clone_range(ghobject_t(o), ghobject_t(dst), off, len, rnd(60000));
             }
+            break;
+          }
+          case 15: {  // a collection made or removed; an EC shard's object
+            auto c = pg_coll(rnd(4), 5);
+            if (s->collection_exists(c)) t.remove_collection(c);
+            else t.create_collection(c, 2);
+            ghobject_t g(obj("ec", 9), rnd(3), shard_id_t(rnd(3)));
+            if (rnd(2)) t.write(g, 0, bl(std::string(9000, 'e')));
+            else t.remove(g);
+            n = 1;
             break;
           }
         }
@@ -1460,12 +2702,12 @@ TEST_F(StoreTest, CheckpointSlotsFollowTheDevice) {
     });
     return max;
   };
-  EXPECT_NEAR(index_max(64 << 20, 1), 8 << 20, 4096);
-  EXPECT_NEAR(index_max(2ull << 30, 1), 256 << 20, 4096);
-  EXPECT_NEAR(index_max(2ull << 30, 4), 64 << 20, 1 << 20);
+  // Less the reserve, a sixteenth.
+  EXPECT_NEAR(index_max(64 << 20, 1), (8 << 20) / 16 * 15, 4096);
+  EXPECT_NEAR(index_max(2ull << 30, 1), (256 << 20) / 16 * 15, 4096);
+  EXPECT_NEAR(index_max(2ull << 30, 4), (64 << 20) / 16 * 15, 1 << 20);
 }
 
-}  // namespace
 
 // Deep scrub's read: the stored crc and the data cache must not hide what is
 // on the disk.
@@ -1567,6 +2809,88 @@ TEST_F(StoreTest, ReadVerifyOfInlineData) {
       EXPECT_EQ(str(b), "in the log");
       co_await s->checkpoint();
     }
+    co_await s->close();
+  });
+}
+
+// A store in format 5 (tests/data/make_v5_store.cc): pieces stored with all
+// of their allocation's csums, in the checkpoint and in log records.
+TEST_F(StoreTest, OpensAStoreOfFormat5) {
+  std::string cmd = "xz -dc " NVOSD_TEST_DATA "/store-v5.img.xz > " + path;
+  ASSERT_EQ(system(cmd.c_str()), 0);
+  opts.verify_reads = true;
+  opts.cache_bytes = 0;
+  std::string c(16 * 4096, 'a');
+  c.replace(3 * 4096, 4096, 4096, 'x');
+  c.replace(8 * 4096, 4096, 4096, 'x');
+  std::string a = c;
+  a.replace(12 * 4096, 4096, 4096, 'y');
+  auto o = [](const std::string& n) { return obj_h(n, 0x10); };
+  for (int round = 0; round < 3; ++round) {  // format 5, then 6 without and with a close
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      if (!s) co_return;
+      EXPECT_EQ(s->stats().replayed_records, round == 0 ? 1u : 0u);
+      EXPECT_TRUE(co_await read_all(*s, o("a")) == a);
+      EXPECT_TRUE(co_await read_all(*s, o("c")) == c);
+      auto r = co_await s->fsck(true);
+      EXPECT_EQ(r.errors, 0u) << (r.problems.empty() ? "" : r.problems[0]);
+      if (round) co_await s->close();
+    });
+  }
+}
+
+// Large additions stop short of the slot's end, so a store they filled still
+// has room for what an OSD writes to start and to delete: small commits, and
+// removes together with a log entry.
+TEST_F(StoreTest, FullIndexKeepsAReserveForDeletes) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    int n = 0;
+    for (;; ++n) {
+      Txn t;
+      t.setattr(obj("o" + std::to_string(n)), "v", bl(std::string(50000, 'v')));
+      if (int r = co_await s->commit(std::move(t)); r < 0) {
+        EXPECT_EQ(r, -ENOSPC);
+        break;
+      }
+    }
+    EXPECT_GT(s->used_ratio(), 0.98);
+    for (int i = 0; i < 20; ++i) {  // more than 16 KiB with each remove
+      Txn t;
+      t.omap_setkeys(obj("log"), {{"entry" + std::to_string(i), bl(std::string(20000, 'l'))}});
+      t.remove(obj("o" + std::to_string(i)));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0) << i;
+      Txn u;
+      u.omap_setkeys(obj("log"), {{"info" + std::to_string(i), bl(std::string(1000, 'i'))}});
+      EXPECT_EQ(co_await s->commit(std::move(u)), 0) << i;
+    }
+    EXPECT_LT(s->used_ratio(), 0.9);
+    Txn t;
+    t.setattr(obj("again"), "v", bl(std::string(50000, 'v')));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    co_await s->close();
+  });
+}
+
+// The same, when a later op of the transaction reads the object: commit()
+// then works out its state on a path of its own (apply_state).
+TEST_F(StoreTest, OmapRmRangeInvertedThenClone) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    Txn t;
+    std::map<std::string, ceph::bufferlist> kv;
+    for (char c = 'a'; c <= 'z'; ++c) kv[std::string(1, c)] = bl("v");
+    t.omap_setkeys(obj("a"), kv);
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    Txn t2;
+    t2.omap_rmkeyrange(obj("a"), "f", "c");
+    t2.clone(obj("a"), obj("b"));
+    EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+    EXPECT_EQ(s->lookup(obj("b"))->omap.size(), 26u);
+    EXPECT_EQ(s->lookup(obj("a"))->omap.size(), 26u);
     co_await s->close();
   });
 }

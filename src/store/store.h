@@ -27,11 +27,13 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
 #include "common/hobject.h"
 #include "include/buffer.h"
+#include "osd/osd_types.h"
 #include "rt/reactor.h"
 #include "rt/sync.h"
 #include "rt/task.h"
@@ -71,6 +73,16 @@ struct StoreOptions {
   // it is written to again or restarted. After this long without a commit,
   // a store with such space waiting checkpoints to return it (0: never).
   uint32_t idle_ckpt_ms = 1000;
+  // Check data read from the disk against the crc32c stored when it was
+  // written, where the read covers whole allocations (each write is one,
+  // so whole-object reads, and reads of data as it was written), and fail
+  // the read with -EIO on a mismatch. Costs a pass over the data.
+  bool verify_reads = false;
+  // Let other threads read the index while holding Store::share_index():
+  // the store's thread then takes it exclusively whenever it changes the
+  // index (applying a commit, moving inline data at a checkpoint). Off:
+  // only the store's thread reads the index, with no lock.
+  bool shared_index = false;
 };
 
 // A piece of an object's data: len bytes at byte skip of an allocation
@@ -82,6 +94,13 @@ struct Extent {
   uint32_t skip = 0;
   uint32_t len = 0;
   uint32_t crc = 0;  // crc32c of the whole allocation as written
+  // For allocations of more than one block (format 5): the crc32c from the
+  // allocation's start through each 4 KiB block, so (*csums)[k] checks
+  // block k from seed (*csums)[k - 1] (-1 for block 0), and back() == crc.
+  // Shared by the pieces of one allocation. Only those the object's pieces
+  // need are saved: the others may be 0 after a mount. Null in stores made before
+  // format 5, and for one-block allocations (crc checks the block).
+  std::shared_ptr<const std::vector<uint32_t>> csums;
 };
 
 struct Onode {
@@ -100,66 +119,128 @@ class Txn {
   // next transactions see), before it is on disk: commit() returns later.
   std::function<void()> on_applied;
 
-  void touch(const hobject_t& o) { ops_.emplace_back(kTouch, o); }
-  void write(const hobject_t& o, uint64_t off, ceph::bufferlist data) {
+  // Objects are named as Ceph names them, by ghobject_t (an hobject_t, a
+  // shard id and a generation); the hobject_t forms name the object with no
+  // shard and no generation, as replicated pools do.
+  void touch(const ghobject_t& o) { ops_.emplace_back(kTouch, o); }
+  void write(const ghobject_t& o, uint64_t off, ceph::bufferlist data) {
     Op op(kWrite, o);
     op.off = off;
     op.data = std::move(data);
     ops_.push_back(std::move(op));
   }
-  void truncate(const hobject_t& o, uint64_t size) {
+  void truncate(const ghobject_t& o, uint64_t size) {
     Op op(kTruncate, o);
     op.off = size;
     ops_.push_back(std::move(op));
   }
-  void remove(const hobject_t& o) { ops_.emplace_back(kRemove, o); }
-  void setattr(const hobject_t& o, std::string name, ceph::bufferlist v) {
+  void remove(const ghobject_t& o) { ops_.emplace_back(kRemove, o); }
+  void setattr(const ghobject_t& o, std::string name, ceph::bufferlist v) {
     Op op(kSetAttr, o);
     op.name = std::move(name);
     op.data = std::move(v);
     ops_.push_back(std::move(op));
   }
-  void rmattr(const hobject_t& o, std::string name) {
+  void rmattr(const ghobject_t& o, std::string name) {
     Op op(kRmAttr, o);
     op.name = std::move(name);
     ops_.push_back(std::move(op));
   }
-  void rmattrs(const hobject_t& o) { ops_.emplace_back(kRmAttrs, o); }
-  void set_version(const hobject_t& o, uint64_t v) {
+  void rmattrs(const ghobject_t& o) { ops_.emplace_back(kRmAttrs, o); }
+  void set_version(const ghobject_t& o, uint64_t v) {
     Op op(kVersion, o);
     op.off = v;
     ops_.push_back(std::move(op));
   }
-  void omap_setkeys(const hobject_t& o, std::map<std::string, ceph::bufferlist> kv) {
+  void omap_setkeys(const ghobject_t& o, std::map<std::string, ceph::bufferlist> kv) {
     Op op(kOmapSet, o);
     op.kv = std::move(kv);
     ops_.push_back(std::move(op));
   }
-  void omap_rmkeys(const hobject_t& o, std::vector<std::string> keys) {
+  void omap_rmkeys(const ghobject_t& o, std::vector<std::string> keys) {
     Op op(kOmapRm, o);
     for (auto& k : keys) op.kv.emplace(std::move(k), ceph::bufferlist());
     ops_.push_back(std::move(op));
   }
   // Removes keys in [first, last).
-  void omap_rmkeyrange(const hobject_t& o, std::string first, std::string last) {
+  void omap_rmkeyrange(const ghobject_t& o, std::string first, std::string last) {
     Op op(kOmapRmRange, o);
     op.name = std::move(first);
     op.name2 = std::move(last);
     ops_.push_back(std::move(op));
   }
-  void omap_clear(const hobject_t& o) { ops_.emplace_back(kOmapClear, o); }
-  // dst becomes a copy of src as it was before this transaction (data
-  // shared, not copied): size, version, data, xattrs, omap.
-  void clone(const hobject_t& src, const hobject_t& dst) {
+  void omap_clear(const ghobject_t& o) { ops_.emplace_back(kOmapClear, o); }
+  // dst becomes a copy of src as the transaction's earlier ops leave it
+  // (data shared, not copied): size, version, data, xattrs, omap.
+  // -ENOENT if src does not exist.
+  void clone(const ghobject_t& src, const ghobject_t& dst) {
     Op op(kClone, src);
     op.oid2 = dst;
     ops_.push_back(std::move(op));
   }
-  void omap_setheader(const hobject_t& o, ceph::bufferlist h) {
+  // dst's bytes [dstoff, dstoff + len) become src's [srcoff, srcoff + len),
+  // shared, with src as the earlier ops leave it; dst grows to cover them.
+  // -ENOENT if src does not exist, -EINVAL if the range passes its end.
+  void clone_range(const ghobject_t& src, const ghobject_t& dst, uint64_t srcoff, uint64_t len,
+                   uint64_t dstoff) {
+    Op op(kCloneRange, src);
+    op.oid2 = dst;
+    op.off = srcoff;
+    op.len = len;
+    op.off2 = dstoff;
+    ops_.push_back(std::move(op));
+  }
+  // The object called `from` is called `to` from now on, with its data,
+  // attrs and omap (nothing is copied). -EEXIST if `to` exists; nothing is
+  // done if `from` does not exist (Ceph's collection_move_rename and
+  // try_rename, as BlueStore does them).
+  void rename(const ghobject_t& from, const ghobject_t& to) {
+    Op op(kRename, from);
+    op.oid2 = to;
+    ops_.push_back(std::move(op));
+  }
+  void omap_setheader(const ghobject_t& o, ceph::bufferlist h) {
     Op op(kOmapHeader, o);
     op.data = std::move(h);
     ops_.push_back(std::move(op));
   }
+
+  // Collections, as Ceph's: a collection is a PG (or a PG shard, or the
+  // meta collection) and holds the objects whose names fall in its range,
+  // which its split bits decide. Objects are not stored per collection, so
+  // splits and merges move no data. commit() checks these as BlueStore
+  // does: -EEXIST to create one that exists, -ENOENT for one that does not,
+  // -ENOTEMPTY to remove one with objects; a transaction that fails a check
+  // changes nothing. Ops on objects do not check their collection.
+  void create_collection(const coll_t& c, int bits) { coll_op(kMkColl, c, c, bits); }
+  void remove_collection(const coll_t& c) { coll_op(kRmColl, c, c, 0); }
+  void set_collection_bits(const coll_t& c, int bits) { coll_op(kCollBits, c, c, bits); }
+  // Ceph's split: dst (created before, with `bits`) takes the objects of
+  // src that fall in its range, and src's bits become `bits`.
+  void split_collection(const coll_t& src, int bits, const coll_t& dst) { coll_op(kSplitColl, src, dst, bits); }
+  // Ceph's merge: src goes away, its objects join dst, whose bits become `bits`.
+  void merge_collection(const coll_t& src, const coll_t& dst, int bits) { coll_op(kMergeColl, src, dst, bits); }
+
+  void touch(const hobject_t& o) { touch(ghobject_t(o)); }
+  void write(const hobject_t& o, uint64_t off, ceph::bufferlist data) { write(ghobject_t(o), off, std::move(data)); }
+  void truncate(const hobject_t& o, uint64_t size) { truncate(ghobject_t(o), size); }
+  void remove(const hobject_t& o) { remove(ghobject_t(o)); }
+  void setattr(const hobject_t& o, std::string name, ceph::bufferlist v) {
+    setattr(ghobject_t(o), std::move(name), std::move(v));
+  }
+  void rmattr(const hobject_t& o, std::string name) { rmattr(ghobject_t(o), std::move(name)); }
+  void rmattrs(const hobject_t& o) { rmattrs(ghobject_t(o)); }
+  void set_version(const hobject_t& o, uint64_t v) { set_version(ghobject_t(o), v); }
+  void omap_setkeys(const hobject_t& o, std::map<std::string, ceph::bufferlist> kv) {
+    omap_setkeys(ghobject_t(o), std::move(kv));
+  }
+  void omap_rmkeys(const hobject_t& o, std::vector<std::string> keys) { omap_rmkeys(ghobject_t(o), std::move(keys)); }
+  void omap_rmkeyrange(const hobject_t& o, std::string first, std::string last) {
+    omap_rmkeyrange(ghobject_t(o), std::move(first), std::move(last));
+  }
+  void omap_clear(const hobject_t& o) { omap_clear(ghobject_t(o)); }
+  void clone(const hobject_t& src, const hobject_t& dst) { clone(ghobject_t(src), ghobject_t(dst)); }
+  void omap_setheader(const hobject_t& o, ceph::bufferlist h) { omap_setheader(ghobject_t(o), std::move(h)); }
   bool empty() const { return ops_.empty(); }
   size_t size() const { return ops_.size(); }
 
@@ -168,17 +249,30 @@ class Txn {
   enum Kind : uint8_t {
     kTouch = 1, kWrite, kTruncate, kRemove, kSetAttr, kRmAttr, kVersion,
     kRmAttrs, kOmapSet, kOmapRm, kOmapRmRange, kOmapClear, kOmapHeader, kClone,
+    kMkColl, kRmColl, kCollBits, kSplitColl, kMergeColl,
+    kCloneRange, kRename,
   };
+  static bool is_coll_op(Kind k) { return k >= kMkColl && k <= kMergeColl; }
   struct Op {
-    Op(Kind k, const hobject_t& o) : kind(k), oid(o) {}
+    Op(Kind k, const ghobject_t& o) : kind(k), oid(o) {}
     Kind kind;
-    hobject_t oid;
-    hobject_t oid2;  // kClone: the destination
+    ghobject_t oid;
+    ghobject_t oid2;  // kClone, kCloneRange, kRename: the destination
     uint64_t off = 0;
+    uint64_t len = 0, off2 = 0;  // kCloneRange: length, destination offset
     ceph::bufferlist data;
     std::string name, name2;
     std::map<std::string, ceph::bufferlist> kv;  // omap keys (values unused for kOmapRm)
+    coll_t cid, cid2;  // collection ops: the collection, and split's or merge's other one
+    int bits = 0;
   };
+  void coll_op(Kind k, const coll_t& c, const coll_t& c2, int bits) {
+    Op op(k, ghobject_t());
+    op.cid = c;
+    op.cid2 = c2;
+    op.bits = bits;
+    ops_.push_back(std::move(op));
+  }
   std::vector<Op> ops_;
 };
 
@@ -193,12 +287,14 @@ struct StoreStats {
   uint64_t data_bytes_total = 0;
   uint64_t data_bytes_used = 0;
   // The index as a checkpoint holds it (never less than its real size), and
-  // the most a checkpoint slot takes.
+  // the size at which the store is full: what a checkpoint slot takes, less a
+  // reserve for deletes and small commits (so index_bytes can be more).
   uint64_t index_bytes = 0, index_bytes_max = 0;
   uint64_t small_chunks = 0, large_chunks = 0, free_chunks = 0;  // 4 MiB allocation areas
   uint64_t alloc_full_scans = 0;  // searches of all free space that found no run long enough
   uint64_t read_buf_allocs = 0;   // large read buffers allocated (not reused)
   uint64_t cache_hits = 0, cache_misses = 0;  // read pieces served from memory, or from disk
+  uint64_t read_crc_errors = 0;               // reads failed by verify_reads
   uint64_t cache_bytes = 0;                   // data held in the cache
   uint64_t log_used = 0, log_size = 0;
   uint64_t next_lsn = 0, durable_lsn = 0;
@@ -239,7 +335,12 @@ class Store {
   rt::Task<int> commit(Txn txn);
 
   // Reads see every committed transaction.
-  rt::Task<int> read(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out);
+  rt::Task<int> read(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out);
+  // A coroutine of its own, so the ghobject_t lives in its frame while the
+  // read runs (the read keeps a reference to it).
+  rt::Task<int> read(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
+    co_return co_await read(ghobject_t(o), off, len, out);
+  }
   // The whole object, for deep scrub: always from the disk, never the data
   // cache, with every allocation it uses checked against the crc32c stored
   // when it was written. -EIO if one does not match. (read() only attaches
@@ -249,15 +350,54 @@ class Store {
   // Where the object's byte at off is on the device, or -1 (a hole, or no
   // such object). For tests and tools that damage the disk itself.
   int64_t disk_offset(const hobject_t& o, uint64_t off) const;
-  // The same as read(), blocking the calling thread (object-class methods, which are
+  // [off, off + len) of o into *out without I/O, when every piece of it
+  // is in the data cache (holes read as zeros; nothing past the end):
+  // true. Else false and nothing done: read() it. With
+  // StoreOptions::shared_index any thread may call it under
+  // share_index(); without, only the store's thread.
+  bool read_cached(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out);
+  // The same, blocking the calling thread (object-class methods, which are
   // synchronous). Only for objects with no write in flight.
-  int read_now(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out);
-  const Onode* lookup(const hobject_t& o) const;
-  // Objects in [begin, end) in hobject_t sort order, at most max. *next is
-  // the first object not returned, or end when the range is exhausted.
+  int read_now(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out);
+  int read_now(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
+    return read_now(ghobject_t(o), off, len, out);
+  }
+  // With StoreOptions::shared_index, a thread other than the store's may
+  // call lookup(), use the Onode it returns, and call collection_exists(),
+  // collection_bits() and collection_list(), while it holds this lock.
+  // Without it the lock is empty: only the store's thread may read.
+  std::shared_lock<std::shared_mutex> share_index() const;
+  const Onode* lookup(const ghobject_t& o) const;
+  const Onode* lookup(const hobject_t& o) const { return lookup(ghobject_t(o)); }
+  // Objects with no shard and no generation in [begin, end), in hobject_t
+  // sort order, at most max. *next is the first object not returned, or end
+  // when the range is exhausted.
   std::vector<hobject_t> list_range(const hobject_t& begin, const hobject_t& end,
                                     uint32_t max, hobject_t* next) const;
 
+  // Collections.
+  std::vector<coll_t> list_collections() const;
+  bool collection_exists(const coll_t& c) const;
+  int collection_bits(const coll_t& c) const;  // or -ENOENT
+  // Objects of collection c in [start, end), in ghobject_t order, at most
+  // max. *next is the first object of c not returned, or the max object
+  // when there is none. 0, or -ENOENT for no such collection.
+  int collection_list(const coll_t& c, const ghobject_t& start, const ghobject_t& end, uint32_t max,
+                      std::vector<ghobject_t>* out, ghobject_t* next) const;
+
+  // Checks the index: every extent inside the data region and within its
+  // allocation, an object's extents apart, allocations shared only whole
+  // (clones) and never overlapping, and (stores that keep collections)
+  // every object in a collection. deep also reads every allocation and
+  // checks its crc32c. repair removes objects in no collection; data that
+  // fails its crc is left to Ceph's scrub, which repairs it from a copy.
+  struct FsckReport {
+    uint64_t objects = 0, extents = 0, allocations = 0, bytes_read = 0;
+    uint64_t errors = 0;     // everything found, below included
+    uint64_t crc_errors = 0, orphans = 0, repaired = 0;
+    std::vector<std::string> problems;  // the first few, described
+  };
+  rt::Task<FsckReport> fsck(bool deep, bool repair = false);
   rt::Task<void> checkpoint();
   rt::Task<void> close();  // checkpoint, wait for I/O, close the device
   StoreStats stats() const;

@@ -9,9 +9,30 @@ int from_ceph(ceph::os::Transaction& t, Txn* out, std::string* err) {
     T::Op* op = i.decode_op();
     switch (op->op) {
       case T::OP_NOP:
+        break;
       case T::OP_MKCOLL:
+        out->create_collection(i.get_cid(op->cid), op->split_bits);
+        break;
       case T::OP_RMCOLL:
+        out->remove_collection(i.get_cid(op->cid));
+        break;
       case T::OP_COLL_SET_BITS:
+        out->set_collection_bits(i.get_cid(op->cid), op->split_bits);
+        break;
+      case T::OP_SPLIT_COLLECTION2:
+        out->split_collection(i.get_cid(op->cid), op->split_bits, i.get_cid(op->dest_cid));
+        break;
+      case T::OP_MERGE_COLLECTION:
+        out->merge_collection(i.get_cid(op->cid), i.get_cid(op->dest_cid), op->split_bits);
+        break;
+      case T::OP_CLONERANGE2:
+        out->clone_range(i.get_oid(op->oid), i.get_oid(op->dest_oid), op->off, op->len, op->dest_off);
+        break;
+      // Objects are not stored per collection: a move between collections
+      // is a rename (BlueStore, too, takes only moves within one).
+      case T::OP_COLL_MOVE_RENAME:
+      case T::OP_TRY_RENAME:
+        out->rename(i.get_oid(op->oid), i.get_oid(op->dest_oid));
         break;
       case T::OP_COLL_HINT: {
         ceph::bufferlist hint;  // carries data: consume it
@@ -22,34 +43,34 @@ int from_ceph(ceph::os::Transaction& t, Txn* out, std::string* err) {
         break;
       case T::OP_CREATE:
       case T::OP_TOUCH:
-        out->touch(i.get_oid(op->oid).hobj);
+        out->touch(i.get_oid(op->oid));
         break;
       case T::OP_WRITE: {
         ceph::bufferlist bl;
         i.decode_bl(bl);
-        out->write(i.get_oid(op->oid).hobj, op->off, std::move(bl));
+        out->write(i.get_oid(op->oid), op->off, std::move(bl));
         break;
       }
       case T::OP_ZERO: {
         ceph::bufferlist z;
         z.append_zero(op->len);
-        out->write(i.get_oid(op->oid).hobj, op->off, std::move(z));
+        out->write(i.get_oid(op->oid), op->off, std::move(z));
         break;
       }
       case T::OP_TRUNCATE:
-        out->truncate(i.get_oid(op->oid).hobj, op->off);
+        out->truncate(i.get_oid(op->oid), op->off);
         break;
       case T::OP_REMOVE:
-        out->remove(i.get_oid(op->oid).hobj);
+        out->remove(i.get_oid(op->oid));
         break;
       case T::OP_CLONE:
-        out->clone(i.get_oid(op->oid).hobj, i.get_oid(op->dest_oid).hobj);
+        out->clone(i.get_oid(op->oid), i.get_oid(op->dest_oid));
         break;
       case T::OP_SETATTR: {
         std::string name = i.decode_string();
         ceph::bufferlist bl;
         i.decode_bl(bl);
-        const hobject_t& o = i.get_oid(op->oid).hobj;
+        const ghobject_t& o = i.get_oid(op->oid);
         if (name == kVersionAttr) {
           uint64_t v;
           auto p = bl.cbegin();
@@ -63,7 +84,7 @@ int from_ceph(ceph::os::Transaction& t, Txn* out, std::string* err) {
       case T::OP_SETATTRS: {
         std::map<std::string, ceph::bufferlist> aset;
         i.decode_attrset(aset);
-        const hobject_t& o = i.get_oid(op->oid).hobj;
+        const ghobject_t& o = i.get_oid(op->oid);
         for (auto& [k, v] : aset) {
           if (k == kVersionAttr) {
             uint64_t ver;
@@ -77,36 +98,36 @@ int from_ceph(ceph::os::Transaction& t, Txn* out, std::string* err) {
         break;
       }
       case T::OP_RMATTR:
-        out->rmattr(i.get_oid(op->oid).hobj, i.decode_string());
+        out->rmattr(i.get_oid(op->oid), i.decode_string());
         break;
       case T::OP_RMATTRS:
-        out->rmattrs(i.get_oid(op->oid).hobj);
+        out->rmattrs(i.get_oid(op->oid));
         break;
       case T::OP_OMAP_CLEAR:
-        out->omap_clear(i.get_oid(op->oid).hobj);
+        out->omap_clear(i.get_oid(op->oid));
         break;
       case T::OP_OMAP_SETKEYS: {
         std::map<std::string, ceph::bufferlist> kv;
         i.decode_attrset(kv);
-        out->omap_setkeys(i.get_oid(op->oid).hobj, std::move(kv));
+        out->omap_setkeys(i.get_oid(op->oid), std::move(kv));
         break;
       }
       case T::OP_OMAP_RMKEYS: {
         std::set<std::string> keys;
         i.decode_keyset(keys);
-        out->omap_rmkeys(i.get_oid(op->oid).hobj, {keys.begin(), keys.end()});
+        out->omap_rmkeys(i.get_oid(op->oid), {keys.begin(), keys.end()});
         break;
       }
       case T::OP_OMAP_RMKEYRANGE: {
         std::string first = i.decode_string();
         std::string last = i.decode_string();
-        out->omap_rmkeyrange(i.get_oid(op->oid).hobj, std::move(first), std::move(last));
+        out->omap_rmkeyrange(i.get_oid(op->oid), std::move(first), std::move(last));
         break;
       }
       case T::OP_OMAP_SETHEADER: {
         ceph::bufferlist bl;
         i.decode_bl(bl);
-        out->omap_setheader(i.get_oid(op->oid).hobj, std::move(bl));
+        out->omap_setheader(i.get_oid(op->oid), std::move(bl));
         break;
       }
       default:
