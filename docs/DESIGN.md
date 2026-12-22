@@ -8,8 +8,7 @@ to be chosen).
 Milestones M0 to M5 are done except RDMA, and each OSD runs on several
 cores. The rest of this doc is the plan as written on 2026-12-16; this
 section says where the code follows it and where it differs. Results are
-on the benchmark dashboard (https://claude.ai/artifact/2eQubdm2SHeWkEhJAPcCz8)
-and in `bench/results/`.
+in `bench/results/`.
 
 | Area | Design | Built |
 | --- | --- | --- |
