@@ -335,15 +335,15 @@ int NvStore::statfs(struct store_statfs_t* buf, osd_alert_list_t* alerts) {
   if (alerts) alerts->clear();
   buf->reset();
   // The fullest shard decides: a shard cannot use another's free space,
-  // so the OSD is as full as its fullest shard (docs/NVSTORE.md).
+  // so the OSD is as full as its fullest shard (docs/NVSTORE.md): by its
+  // data, or by its index, which must fit a checkpoint slot.
   double fullest = 0;
   uint64_t total = 0, used = 0;
   for (auto& s : shards_) {
     auto st = call_on(*s, [&] { return s->store->stats(); });
     total += st.data_bytes_total;
     used += st.data_bytes_used;
-    if (st.data_bytes_total)
-      fullest = std::max(fullest, double(st.data_bytes_used) / st.data_bytes_total);
+    fullest = std::max(fullest, st.used_ratio());
   }
   buf->total = total;
   buf->available = total - std::min<uint64_t>(total, uint64_t(fullest * total));
@@ -364,6 +364,8 @@ void NvStore::dump_perf_counters(ceph::Formatter* f) {
     f->open_object_section(("shard" + stringify(s->id)).c_str());
     f->dump_unsigned("objects", st.objects);
     f->dump_unsigned("data_bytes_used", st.data_bytes_used);
+    f->dump_unsigned("index_bytes", st.index_bytes);
+    f->dump_unsigned("index_bytes_max", st.index_bytes_max);
     f->dump_unsigned("cache_hits", st.cache_hits);
     f->dump_unsigned("cache_misses", st.cache_misses);
     f->dump_unsigned("log_used", st.log_used);
