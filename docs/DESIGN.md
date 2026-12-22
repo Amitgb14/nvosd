@@ -27,7 +27,7 @@ in `bench/results/`.
 | Peering, recovery | Ceph's `PeeringState` unchanged | As designed: peering, recovery, backfill, scrub and repair (M4), snapshots and snap trim. |
 | Object classes | Stock `libcls_rbd` and `libcls_lock` | As designed (M3): the object-class host loads the stock libraries; omap, xattrs and watch/notify work, so librbd runs on nvosd. |
 | Placement | CRUSH as classic OSDs | `crush_location` and `osd_crush_update_on_start` honoured at start, so a restarted OSD stays where it was put. |
-| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (9), OSD placement and full state (8) and store (26: crash and replay, torn writes, model checks across reopens, checkpoints under load, allocation, data cache). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). Simulation, sanitizers and fuzzing not started. |
+| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (10), msgr2 against misbehaving peers (6), OSD placement and full state (8) and store (31: crash and replay, torn writes, model checks across reopens, checkpoints under load, allocation, data cache). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). Simulation, sanitizers and fuzzing not started. |
 | Memory allocator | Not specified | tcmalloc, as `ceph-osd` uses. |
 
 | Milestone | State |
