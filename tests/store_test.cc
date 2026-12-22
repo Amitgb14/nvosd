@@ -5,10 +5,12 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <random>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "rt/aligned.h"
@@ -2267,6 +2269,60 @@ TEST_F(StoreTest, UnshardedStoreIsShardZero) {
     EXPECT_EQ(n, 1u);
     EXPECT_FALSE(co_await Store::open(path, opts, &err, 1));
     auto s = co_await open();
+    co_await s->close();
+  });
+}
+
+// With shared_index, another thread reads the index under share_index()
+// while the store's thread commits: creates, overwrites, attrs, omap,
+// removes, and checkpoints that move inline data. Each commit sets attr
+// "a", attr "b" and omap key "k" to the same value, so a reader that sees
+// them differ saw half a commit.
+TEST_F(StoreTest, SharedIndexReadsFromAnotherThread) {
+  opts.shared_index = true;
+  opts.inline_max = 4096;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> seen{0}, torn{0};
+    std::thread reader([&] {
+      while (!stop.load()) {
+        for (int i = 0; i < 16; ++i) {
+          auto l = s->share_index();
+          const auto* on = s->lookup(obj("o" + std::to_string(i)));
+          if (!on) continue;
+          auto a = on->xattrs.find("a"), b = on->xattrs.find("b");
+          auto k = on->omap.find("k");
+          uint64_t bytes = 0;
+          for (auto& [off, e] : on->extents) bytes += e.len;
+          if (a == on->xattrs.end() || b == on->xattrs.end() || k == on->omap.end() ||
+              str(a->second) != str(b->second) || str(a->second) != str(k->second) ||
+              bytes > on->size)
+            ++torn;
+          ++seen;
+        }
+      }
+    });
+    for (int n = 0; n < 4000; ++n) {
+      auto o = obj("o" + std::to_string(n % 16));
+      Txn t;
+      if (n % 7 == 6) {
+        t.remove(o);
+      } else {
+        auto v = std::to_string(n);
+        t.write(o, (n % 3) * 4096, bl(std::string(100 + n % 900, 'x')));
+        t.setattr(o, "a", bl(v));
+        t.setattr(o, "b", bl(v));
+        t.omap_setkeys(o, {{"k", bl(v)}});
+      }
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    stop = true;
+    reader.join();
+    EXPECT_GT(seen.load(), 0u);
+    EXPECT_EQ(torn.load(), 0u);
+    EXPECT_GT(s->stats().checkpoints, 0u);
     co_await s->close();
   });
 }

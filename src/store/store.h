@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -72,6 +73,11 @@ struct StoreOptions {
   // so whole-object reads, and reads of data as it was written), and fail
   // the read with -EIO on a mismatch. Costs a pass over the data.
   bool verify_reads = false;
+  // Let other threads read the index while holding Store::share_index():
+  // the store's thread then takes it exclusively whenever it changes the
+  // index (applying a commit, moving inline data at a checkpoint). Off:
+  // only the store's thread reads the index, with no lock.
+  bool shared_index = false;
 };
 
 // A piece of an object's data: len bytes at byte skip of an allocation
@@ -320,6 +326,11 @@ class Store {
   int read_now(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
     return read_now(ghobject_t(o), off, len, out);
   }
+  // With StoreOptions::shared_index, a thread other than the store's may
+  // call lookup(), use the Onode it returns, and call collection_exists(),
+  // collection_bits() and collection_list(), while it holds this lock.
+  // Without it the lock is empty: only the store's thread may read.
+  std::shared_lock<std::shared_mutex> share_index() const;
   const Onode* lookup(const ghobject_t& o) const;
   const Onode* lookup(const hobject_t& o) const { return lookup(ghobject_t(o)); }
   // Objects with no shard and no generation in [begin, end), in hobject_t

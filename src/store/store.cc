@@ -448,6 +448,12 @@ thread_local CommitProf g_commit_prof;
 struct Store::Impl {
   std::string path;
   StoreOptions opts;
+  // Held exclusively while the index changes, with opts.shared_index
+  // (Store::share_index()). Never held across a co_await.
+  mutable std::shared_mutex index_mu;
+  std::unique_lock<std::shared_mutex> lock_index() {
+    return opts.shared_index ? std::unique_lock(index_mu) : std::unique_lock<std::shared_mutex>();
+  }
   int fd = -1;
   uint64_t base = 0;  // where this store starts on the device (its shard's region)
   Superblock sb;
@@ -1620,16 +1626,19 @@ struct Store::Impl {
     }
     // Point every piece (including pieces split or cloned meanwhile) at
     // its new place, in one go.
-    for (auto& [oid, on] : objects)
-      for (auto& [off, e] : on.extents) {
-        if (!in_log(e.alloc)) continue;
-        auto it = moved.find(e.alloc);
-        if (it == moved.end()) continue;
-        if (err) continue;
-        unref(e, 0);
-        e.alloc = it->second.first;
-        mark_used(e);
-      }
+    {
+      auto l = lock_index();
+      for (auto& [oid, on] : objects)
+        for (auto& [off, e] : on.extents) {
+          if (!in_log(e.alloc)) continue;
+          auto it = moved.find(e.alloc);
+          if (it == moved.end()) continue;
+          if (err) continue;
+          unref(e, 0);
+          e.alloc = it->second.first;
+          mark_used(e);
+        }
+    }
     // Blocks nobody points at any more (written over while moving), or
     // all of them after a failure.
     for (auto& [from, to] : moved)
@@ -2324,7 +2333,10 @@ struct Store::Impl {
 
     auto pt2 = std::chrono::steady_clock::now();
     // Apply to the index now: later transactions build on this one.
-    for (auto& op : recops) apply(op, lsn);
+    {
+      auto l = lock_index();
+      for (auto& op : recops) apply(op, lsn);
+    }
     // Objects that now point at data this commit writes, or (clones) that
     // an earlier commit may still be writing.
     for (auto& op : recops)
@@ -2589,6 +2601,11 @@ struct Store::Impl {
 };
 
 Store::Store(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+
+std::shared_lock<std::shared_mutex> Store::share_index() const {
+  return impl_->opts.shared_index ? std::shared_lock(impl_->index_mu)
+                                  : std::shared_lock<std::shared_mutex>();
+}
 
 Store::~Store() {
   if (impl_) *impl_->alive = false;
