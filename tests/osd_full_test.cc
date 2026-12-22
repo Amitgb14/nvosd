@@ -32,6 +32,20 @@ TEST(FullState, UnsetRatiosUseFailsafe) {
   EXPECT_EQ(full_state(0.98, 0, 0, 0, 97.0f), unsigned(CEPH_OSD_FULL));  // percent
 }
 
+TEST(FullState, WritesPastTheFailsafeRatio) {
+  using nvosd::FullAction;
+  using nvosd::full_action;
+  const unsigned w = CEPH_OSD_FLAG_WRITE, r = CEPH_OSD_FLAG_READ, tr = CEPH_OSD_FLAG_FULL_TRY;
+  for (float conf : {0.97f, 97.0f}) {  // a percentage never triggered
+    EXPECT_EQ(full_action(0.96, conf, false, w), FullAction::kRun);
+    EXPECT_EQ(full_action(0.98, conf, false, w), FullAction::kDrop);
+    EXPECT_EQ(full_action(0.98, conf, false, w | tr), FullAction::kEnospc);  // was dropped, with no answer
+    EXPECT_EQ(full_action(0.96, conf, false, w | tr), FullAction::kRun);
+    EXPECT_EQ(full_action(0.98, conf, true, w), FullAction::kRun);  // a delete
+    EXPECT_EQ(full_action(0.98, conf, false, r), FullAction::kRun);
+  }
+}
+
 TEST(FullState, MapBits) {
   EXPECT_EQ(full_bits(CEPH_OSD_UP | CEPH_OSD_EXISTS), 0u);
   EXPECT_EQ(full_bits(CEPH_OSD_UP | CEPH_OSD_NEARFULL), unsigned(CEPH_OSD_NEARFULL));
