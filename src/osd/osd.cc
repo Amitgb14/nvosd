@@ -380,7 +380,10 @@ rt::Task<void> Osd::process_maps() {
       if (int r = co_await store_map(*next); r < 0) {
         std::cerr << "osd." << cfg_.whoami << ": cannot store osdmap " << e << ": "
                   << cpp_strerror(r) << std::endl;
-        co_return;
+        if (stopping_) co_return;
+        // As for a PG's commit: the store has failed. Going on would leave
+        // the OSD up on an old map, with no later one ever processed.
+        ceph_abort_msg("cannot store osdmap");
       }
       if (stopping_) co_return;
       fresh.push_back(next);
@@ -1485,14 +1488,13 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   }
   // Failsafe full (as classic OSDs: osd_failsafe_full_ratio). The
   // cluster's full flag takes seconds to reach clients, and a fast writer
-  // fills a core's region before that; a commit that finds no space would
-  // stop the OSD. Drop the write instead: the client resends it when the
-  // map changes (the pool marked full, or space freed). Deletes still go
-  // through, since they free space.
-  if ((op->get_flags() & CEPH_OSD_FLAG_WRITE) &&
-      store_->used_ratio() >= cct_->_conf->osd_failsafe_full_ratio &&
-      !std::any_of(op->ops.begin(), op->ops.end(),
-                   [](const OSDOp& o) { return o.op.op == CEPH_OSD_OP_DELETE; })) {
+  // fills a core's region before that: see full_action().
+  const auto full = nvosd::full_action(
+      store_->used_ratio(), cct_->_conf->osd_failsafe_full_ratio,
+      std::any_of(op->ops.begin(), op->ops.end(),
+                  [](const OSDOp& o) { return o.op.op == CEPH_OSD_OP_DELETE; }),
+      op->get_flags());
+  if (full == nvosd::FullAction::kDrop) {
     ++stats_.failsafe_drops;
     OPTRACE(op, "dropped: store failsafe full");
     co_return;
@@ -1537,6 +1539,10 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   const epoch_t interval = pg->ps().get_info().history.same_interval_since;
   if (auto d = find_logged(pg)) {
     co_await answer_logged(pg, *d);
+    co_return;
+  }
+  if (full == nvosd::FullAction::kEnospc) {  // (one already applied was answered above)
+    reply(-ENOSPC, eversion_t(), 0);
     co_return;
   }
   // An object some shard misses: recover it first (as Ceph does for a
