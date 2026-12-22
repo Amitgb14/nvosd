@@ -19,19 +19,13 @@
 #include "osd/op_ctx.h"
 #include "osd/osd.h"
 #include "osd/pg.h"
+#include "osd/push.h"
 #include "store/ceph_txn.h"
 #include "store/store.h"
 
 namespace nvosd::osd {
 
 namespace {
-// Set on a push when the source does not have the object.
-constexpr const char* kAbsentAttr = "@absent";
-// Set too when the source has the object but could not read it. Such a push
-// says nothing about the object: never remove another copy because of it.
-// (With kAbsentAttr, so that an OSD that does not know this one does not
-// take the push for an empty object.)
-constexpr const char* kReadErrorAttr = "@read_error";
 constexpr size_t kRecoveryParallel = 8;
 constexpr uint32_t kBackfillBatch = 64;
 constexpr auto kReadErrorRetry = std::chrono::seconds(30);
@@ -101,59 +95,15 @@ bool PG::should_send_op(pg_shard_t peer, const hobject_t& oid) const {
 // ------------------------------------------------------------ objects as pushes
 
 rt::Task<PushOp> PG::build_push(const hobject_t& oid, eversion_t v) {
-  store::Store& store = osd_.store();
   auto alive = alive_;
-  PushOp p;
-  p.soid = oid;
-  p.version = v;
-  p.recovery_info.soid = oid;
-  p.recovery_info.version = v;
-  p.before_progress.first = true;
-  p.after_progress.data_complete = p.after_progress.omap_complete = true;
-  store::OnodeRef on;
-  co_await store.read_index([&] {
-    p.omap_entries.clear();
-    on = store.lookup(oid);
-    if (on) p.omap_entries = store.omap_all(*on);
-  });
-  if (!on) {
-    p.attrset[kAbsentAttr];
-    co_return p;
+  int err = 0;
+  PushOp p = co_await read_push(osd_.store(), oid, v, &err);
+  if (err < 0 && *alive) {
+    get_clog_error() << pgid_ << " cannot read " << p.soid << ": " << cpp_strerror(err);
+    std::cerr << "pg " << pgid_ << ": cannot read " << p.soid << ": " << cpp_strerror(err)
+              << std::endl;
   }
-  p.recovery_info.size = on->size;
-  for (auto& [k, val] : on->xattrs) p.attrset[k] = val;
-  ceph::bufferlist ver;
-  ceph::encode(uint64_t(on->version), ver);
-  p.attrset[store::kVersionAttr] = std::move(ver);
-  p.omap_header = on->omap_header;
-  interval_set<uint64_t> ranges;
-  for (auto& [off, e] : on->extents)
-    if (off < on->size) ranges.union_insert(off, std::min<uint64_t>(e.len, on->size - off));
-  // `on` may change across the reads below: everything is copied above.
-  for (auto i = ranges.begin(); i != ranges.end(); ++i) {
-    ceph::bufferlist bl;
-    int r = co_await store.read(oid, i.get_start(), i.get_len(), &bl);
-    if (r < 0 || bl.length() != i.get_len()) {
-      p = PushOp();
-      p.soid = oid;
-      p.attrset[kAbsentAttr];
-      if (*alive && store.lookup(oid)) {  // else removed while we read it
-        p.attrset[kReadErrorAttr];
-        get_clog_error() << pgid_ << " cannot read " << oid << ": " << cpp_strerror(r < 0 ? r : -EIO);
-        std::cerr << "pg " << pgid_ << ": cannot read " << oid << ": "
-                  << cpp_strerror(r < 0 ? r : -EIO) << std::endl;
-      }
-      co_return p;
-    }
-    p.data.claim_append(bl);
-  }
-  p.data_included = std::move(ranges);
   co_return p;
-}
-
-bool PG::unreadable(const std::vector<PushOp>& pushes) {
-  return std::any_of(pushes.begin(), pushes.end(),
-                     [](const PushOp& p) { return p.attrset.count(kReadErrorAttr) > 0; });
 }
 
 rt::Task<std::vector<PushOp>> PG::build_pushes(const hobject_t& oid, eversion_t v,
@@ -175,6 +125,43 @@ rt::Task<std::vector<PushOp>> PG::build_pushes(const hobject_t& oid, eversion_t 
   }
   out.push_back(co_await build_push(oid, v));
   co_return out;
+}
+
+rt::Task<bool> PG::restore_own_copy(const hobject_t& o) {
+  auto alive = alive_;
+  uint64_t gen = rec_gen_;
+  std::vector<pg_shard_t> from;
+  for (auto& s : ps_.get_actingset()) {
+    if (s == whoami_ || ps_.get_backfill_targets().count(s)) continue;
+    auto pm = ps_.get_peer_missing().find(s);
+    if (pm == ps_.get_peer_missing().end() || pm->second.is_missing(head_of(o))) continue;
+    from.push_back(s);
+  }
+  for (auto& s : from) {
+    int r = co_await repair_copy(o, s, whoami_);
+    if (!*alive || gen != rec_gen_) co_return false;
+    if (r == 0) {
+      std::cerr << "pg " << pgid_ << ": restored " << o << " from osd." << s.osd << std::endl;
+      co_return true;
+    }
+  }
+  co_return false;
+}
+
+rt::Task<std::vector<PushOp>> PG::build_good_pushes(const hobject_t& oid, eversion_t v,
+                                                    bool must_exist) {
+  auto alive = alive_;
+  uint64_t gen = rec_gen_;
+  auto pushes = co_await build_pushes(oid, v, true);
+  std::vector<hobject_t> bad;
+  for (auto& p : pushes)
+    if (is_unreadable(p) || (must_exist && p.soid == oid && is_absent(p))) bad.push_back(p.soid);
+  if (bad.empty()) co_return pushes;
+  for (auto& o : bad) {
+    if (!*alive || gen != rec_gen_) co_return pushes;
+    if (!co_await restore_own_copy(o)) co_return pushes;
+  }
+  co_return co_await build_pushes(oid, v, true);
 }
 
 void PG::remove_with_clones(const hobject_t& head, ObjectStore::Transaction& t) {
@@ -205,7 +192,7 @@ void PG::apply_pushes(const std::vector<PushOp>& pushes, ObjectStore::Transactio
   auto g = [&](const hobject_t& o) { return ghobject_t(o, ghobject_t::NO_GEN, pgid_.shard); };
   for (auto& p : pushes) {
     if (!owns(p.soid)) continue;
-    if (p.attrset.count(kAbsentAttr)) {
+    if (is_absent(p)) {
       if (absent) *absent = true;
       continue;
     }
@@ -353,34 +340,38 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
     if (del) {
       remove_with_clones(oid, t);
     } else {
-      std::optional<pg_shard_t> from;
+      // A source may fail to read its copy, or not have it: try them all.
+      std::vector<pg_shard_t> sources;
       for (auto& s : ps_.get_missing_loc().get_locations(oid))
-        if (s != whoami_) {
-          from = s;
+        if (s != whoami_) sources.push_back(s);
+      if (sources.empty()) co_return -EAGAIN;
+      bool got = false;
+      for (auto& from : sources) {
+        auto m = ceph::make_message<MOSDPGPull>();
+        m->from = whoami_;
+        m->pgid = spg_t(pgid_.pgid, from.shard);
+        m->map_epoch = get_osdmap_epoch();
+        m->min_epoch = ps_.get_last_peering_reset();
+        PullOp po;
+        po.soid = oid;
+        po.recovery_info.soid = oid;
+        po.recovery_info.version = need;
+        po.recovery_progress.first = true;
+        m->set_pulls({po});
+        osd->send_to_osd(from.osd, m);
+        auto reply = co_await await_reply({kPull, from.osd, oid});
+        if (!live() || !reply) co_return kCancelled;
+        const auto& pushes = static_cast<MOSDPGPush*>(reply.get())->pushes;
+        if (carries_object(pushes)) {
+          apply_pushes(pushes, t);
+          got = true;
           break;
         }
-      if (!from) co_return -EAGAIN;
-      auto m = ceph::make_message<MOSDPGPull>();
-      m->from = whoami_;
-      m->pgid = spg_t(pgid_.pgid, from->shard);
-      m->map_epoch = get_osdmap_epoch();
-      m->min_epoch = ps_.get_last_peering_reset();
-      PullOp po;
-      po.soid = oid;
-      po.recovery_info.soid = oid;
-      po.recovery_info.version = need;
-      po.recovery_progress.first = true;
-      m->set_pulls({po});
-      osd->send_to_osd(from->osd, m);
-      auto reply = co_await await_reply({kPull, from->osd, oid});
-      if (!live() || !reply) co_return kCancelled;
-      bool absent = false;
-      apply_pushes(static_cast<MOSDPGPush*>(reply.get())->pushes, t, &absent);
-      if (absent) {
-        std::cerr << "pg " << pgid_ << ": osd." << from->osd << " does not have " << oid
+        std::cerr << "pg " << pgid_ << ": osd." << from.osd
+                  << (unreadable(pushes) ? " cannot read " : " does not have ") << oid
                   << " to recover" << std::endl;
-        co_return -ENOENT;
       }
+      if (!got) co_return -EIO;
     }
     ps_.recover_got(oid, need, del, t);
     co_await commit(std::move(t));
@@ -402,10 +393,10 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
       osd->send_to_osd(peer.osd, m);
       reply = co_await await_reply({kDelete, peer.osd, oid});
     } else {
-      auto pushes = co_await build_pushes(oid, item.need, true);
+      auto pushes = co_await build_good_pushes(oid, item.need, true);
       if (!live()) co_return kCancelled;
       // Still missing there: the replica must not count it as recovered.
-      if (unreadable(pushes)) co_return -EIO;
+      if (!carries_object(pushes)) co_return -EIO;
       auto m = ceph::make_message<MOSDPGPush>();
       m->from = whoami_;
       m->pgid = spg_t(pgid_.pgid, peer.shard);
@@ -467,6 +458,13 @@ void PG::handle_push(ceph::ref_t<MOSDPGPush> m) {
     return;
   }
   if (ps_.get_primary().osd != m->from.osd) return;
+  if (!carries_object(m->pushes)) {
+    // (From an older primary.) It has nothing for us: keep what we have, and
+    // do not say that we recovered the object.
+    std::cerr << "pg " << pgid_ << ": osd." << m->from.osd << " sent no copy of "
+              << m->pushes.back().soid << ": not recovered" << std::endl;
+    return;
+  }
   ObjectStore::Transaction t;
   apply_pushes(m->pushes, t);
   const PushOp& head = m->pushes.back();
@@ -603,11 +601,11 @@ rt::Task<void> PG::backfill_loop() {
                         h = heads[i + j]]() -> rt::Task<void> {
             co_await osd->lock_object(h);
             if (*alive && gen == rec_gen_) {
-              auto pushes = co_await build_pushes(h, eversion_t(), true);
+              auto pushes = co_await build_good_pushes(h, eversion_t(), false);
               if (*alive && gen == rec_gen_) {
                 if (unreadable(pushes)) {
                   read_error = true;  // leave theirs alone
-                } else if (pushes.back().attrset.count(kAbsentAttr)) {
+                } else if (is_absent(pushes.back())) {
                   // Deleted since we listed it: theirs goes, clones too.
                   auto rm = ceph::make_message<MOSDPGBackfillRemove>(tpg, get_osdmap_epoch());
                   for (auto& [o, v] : theirs)
