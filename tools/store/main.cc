@@ -3,12 +3,18 @@
 // scrub has something to find.
 //   nvosd-store PATH list [POOL]                 objects (pool, name, snap, size, version)
 //   nvosd-store PATH corrupt POOL NAME [SNAP]    overwrite the first 16 bytes
+//                                                (a write: its checksum matches)
+//   nvosd-store PATH rot POOL NAME [SNAP]        change 16 bytes on the disk under
+//                                                the store: the checksum does not match
 //   nvosd-store PATH rm POOL NAME [SNAP]         remove the object (this copy)
 //   nvosd-store PATH setattr POOL NAME KEY VAL   set a user xattr (this copy)
 //   nvosd-store PATH setomap POOL NAME KEY VAL   set an omap value (this copy)
 // SNAP: a clone id (default: the head). A store formatted for several OSD
 // cores has one store per core: list shows them all, the others change the
 // core's store that holds the object.
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -26,7 +32,7 @@ namespace {
 
 int usage() {
   std::cerr << "usage: nvosd-store PATH list [POOL]\n"
-               "       nvosd-store PATH corrupt|rm POOL NAME [SNAP]\n"
+               "       nvosd-store PATH corrupt|rot|rm POOL NAME [SNAP]\n"
                "       nvosd-store PATH setattr|setomap POOL NAME KEY VAL\n";
   return 2;
 }
@@ -95,7 +101,7 @@ int main(int argc, char** argv) {
     int64_t pool = std::stoll(a[2]);
     const std::string& name = a[3];
     snapid_t snap = CEPH_NOSNAP;
-    if ((cmd == "corrupt" || cmd == "rm") && a.size() > 4) snap = std::stoull(a[4]);
+    if ((cmd == "corrupt" || cmd == "rot" || cmd == "rm") && a.size() > 4) snap = std::stoull(a[4]);
     std::optional<hobject_t> target;
     store::Store* s = nullptr;
     for (auto& st : stores)
@@ -108,6 +114,20 @@ int main(int argc, char** argv) {
       std::cerr << "no object " << pool << "/" << name << "\n";
       rc = 1;
       co_await close_all();
+      co_return;
+    }
+    if (cmd == "rot") {
+      const auto& ext = s->lookup(*target)->extents;
+      int64_t at = ext.empty() ? -1 : s->disk_offset(*target, ext.begin()->first);
+      co_await close_all();  // checkpoints: the damage is not in a record to be replayed
+      int fd = at < 0 ? -1 : ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+      if (fd < 0 || ::pwrite(fd, "nvosd-bit-rot!!!", 16, at) != 16 || ::fsync(fd) < 0) {
+        std::cerr << "rot: " << (at < 0 ? "the object has no data" : strerror(errno)) << "\n";
+        rc = 1;
+      } else {
+        std::cout << "rot " << pool << "/" << name << ": 16 bytes at " << at << "\n";
+      }
+      if (fd >= 0) ::close(fd);
       co_return;
     }
     store::Txn t;
