@@ -55,10 +55,12 @@ OSD peers connect from core i using a port that names core i, so
 replication between OSDs with the same N never crosses cores. A client
 op that arrives on another core is passed to its PG's core and the reply
 passed back (a post to the other reactor: no syscall when polling).
-`--cpus 2-5` pins core i's thread to the i-th CPU listed. With `--poll`,
-give each core a physical core of its own: a polling thread on the other
-hyperthread slows it by ~30% (the OSD warns about siblings in its own
-list). `--poll-idle-us N` polls but sleeps after N µs without work.
+`--cpus 2-5` pins core i's thread to the i-th CPU listed. A core polls for
+work and sleeps after 2 ms without any; `--poll-idle-us N` changes that
+time, `--poll` never sleeps, and `--no-poll` sleeps whenever there is no
+work (the least CPU, and the slowest requests take longer). Give each core
+a physical core of its own: a polling thread on the other hyperthread slows
+it by ~30% (the OSD warns about siblings in its own list).
 
 Measured (3 OSDs on one 8-core Ryzen, 4K random, size-1 pool, 4 clients
 at QD32): writes 62k / 90k / 111k IOPS and reads 134k / 163k / 227k

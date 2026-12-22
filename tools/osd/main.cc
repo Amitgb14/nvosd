@@ -1,7 +1,7 @@
 // nvosd-osd: the OSD daemon.
 //
-// Usage: nvosd-osd --osd-data DIR -c ceph.conf [--addr IP] [--port N] [--poll] [--poll-idle-us N]
-//                  [--cpus LIST] [--durability lab|plp|flush]
+// Usage: nvosd-osd --osd-data DIR -c ceph.conf [--addr IP] [--port N]
+//                  [--poll-idle-us N | --poll | --no-poll] [--cpus LIST] [--durability lab|plp|flush]
 //        nvosd-osd --osd-data DIR --mkfs [--size GiB] [--cores N]
 //   DIR holds 'fsid' (the OSD's uuid, from 'ceph osd new') and 'keyring';
 //   the OSD id is the directory's name (scripts/test-cluster.sh create-osd).
@@ -12,7 +12,10 @@
 //   core a physical core of its own: a busy-polling thread on the other
 //   hyperthread slows it ~30% (QD1 write 131 -> 162 us in a test). Across
 //   OSDs on one host that is the deployer's job; within one OSD it warns.
-//   --poll-idle-us N: poll, but sleep after N us without work.
+//   --poll-idle-us N: sleep after N us without work (default 2000). A core
+//   that sleeps between two requests must be woken for the second, and wait
+//   for whatever has its CPU by then: most of the slowest requests at low
+//   load. --poll: never sleep. --no-poll: sleep whenever there is no work.
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -42,8 +45,8 @@ int main(int argc, const char** argv) {
   auto args = argv_to_vec(argc, argv);
   std::string data, addr = "127.0.0.1";
   int port = 0;
-  bool poll = false, mkfs = false;
-  unsigned poll_idle_us = 0;
+  bool poll = true, mkfs = false;
+  unsigned poll_idle_us = 2000;  // 0: never sleeps
   std::string durability = "lab", cpus_arg;
   uint64_t size_gib = 4;
   long cache_mb = -1;  // data cache per OSD core; -1: by osd_memory_target
@@ -53,9 +56,13 @@ int main(int argc, const char** argv) {
     if (ceph_argparse_witharg(args, i, &val, "--osd-data", (char*)nullptr)) data = val;
     else if (ceph_argparse_witharg(args, i, &val, "--addr", (char*)nullptr)) addr = val;
     else if (ceph_argparse_witharg(args, i, &val, "--port", (char*)nullptr)) port = std::stoi(val);
-    else if (ceph_argparse_flag(args, i, "--poll", (char*)nullptr)) poll = true;
+    else if (ceph_argparse_flag(args, i, "--poll", (char*)nullptr)) {
+      poll = true;
+      poll_idle_us = 0;
+    }
+    else if (ceph_argparse_flag(args, i, "--no-poll", (char*)nullptr)) poll = false;
     else if (ceph_argparse_witharg(args, i, &val, "--poll-idle-us", (char*)nullptr)) {
-      poll = true;  // poll, but sleep after N µs without work
+      poll = true;
       poll_idle_us = std::stoul(val);
     }
     else if (ceph_argparse_flag(args, i, "--mkfs", (char*)nullptr)) mkfs = true;
@@ -67,7 +74,7 @@ int main(int argc, const char** argv) {
     else ++i;  // ceph options, handled by global_init
   }
   if (data.empty()) {
-    std::cerr << "usage: nvosd-osd --osd-data DIR -c ceph.conf [--addr IP] [--port N] [--poll] [--poll-idle-us N]\n";
+    std::cerr << "usage: nvosd-osd --osd-data DIR -c ceph.conf [--addr IP] [--port N] [--poll-idle-us N | --poll | --no-poll]\n";
     return 2;
   }
   int id;
