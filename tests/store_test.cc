@@ -588,6 +588,143 @@ TEST_F(StoreTest, FlushModeGroupsCommits) {
   });
 }
 
+// Commits made at the same time share log records, and replay from them.
+TEST_F(StoreTest, CommitsMadeTogetherShareARecord) {
+  constexpr int kN = 64;
+  uint64_t records = 0;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    const uint64_t before = s->stats().next_lsn;
+    std::vector<int> acks;
+    rt::WaitGroup wg;
+    wg.add(kN);
+    for (int i = 0; i < kN; ++i)
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        Txn t;
+        t.write(obj("g" + std::to_string(i)), 0, bl("data" + std::to_string(i)));
+        t.write(obj("same"), uint64_t(i % 3) * 1000, bl(std::string(3000, char('0' + i))));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        acks.push_back(i);
+        wg.done();
+      });
+    co_await wg.wait();
+    EXPECT_TRUE(std::is_sorted(acks.begin(), acks.end()));
+    records = s->stats().next_lsn - before;
+    EXPECT_LE(records, 4u);
+    // No close: a crash.
+  });
+  std::string same(5000, '\0');
+  for (int i = 0; i < kN; ++i) same.replace(size_t(i % 3) * 1000, 3000, std::string(3000, char('0' + i)));
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_EQ(s->stats().replayed_records, records);
+    for (int i = 0; i < kN; ++i)
+      EXPECT_EQ(co_await read_all(*s, obj("g" + std::to_string(i))), "data" + std::to_string(i));
+    EXPECT_EQ(co_await read_all(*s, obj("same")), same);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// A shared record whose data did not all reach the disk is not replayed at
+// all: none of its commits was acked.
+TEST_F(StoreTest, TornSharedRecordIsDroppedWhole) {
+  uint64_t alloc = 0;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    Txn t0;
+    t0.write(obj("a"), 0, bl("first"));
+    EXPECT_EQ(co_await s->commit(std::move(t0)), 0);
+    const uint64_t before = s->stats().next_lsn;
+    rt::WaitGroup wg;
+    wg.add(8);
+    for (int i = 0; i < 8; ++i)
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        Txn t;
+        t.write(i == 3 ? obj("a") : obj("b" + std::to_string(i)), 0, bl("later"));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        wg.done();
+      });
+    co_await wg.wait();
+    EXPECT_EQ(s->stats().next_lsn - before, 1u);
+    alloc = s->lookup(obj("b5"))->extents.begin()->second.alloc;
+  });
+  int fd = ::open(path.c_str(), O_RDWR | O_DIRECT);
+  rt::AlignedBuf junk(4096);
+  std::memset(junk.data(), 0x5a, 4096);
+  ASSERT_EQ(pwrite(fd, junk.data(), 4096, off_t(alloc)), 4096);
+  close(fd);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_EQ(co_await read_all(*s, obj("a")), "first");
+    EXPECT_EQ(s->stats().objects, 1u);
+    co_await fsck_clean(*s);
+    EXPECT_EQ(s->stats().data_bytes_used, 4096u);
+    co_await s->close();
+  });
+}
+
+// Many committers on a small log: records of all sizes, full ones, wraps,
+// checkpoints in between, inline data in some rounds; then a crash.
+TEST_F(StoreTest, SharedRecordsOnASmallLogMatchModel) {
+  opts.log_size = 1 << 20;
+  std::map<std::string, std::pair<std::string, std::map<std::string, std::string>>> model;
+  std::mt19937 rng(77);
+  run([&]() -> rt::Task<void> { EXPECT_EQ(co_await Store::mkfs(path, 128 << 20, opts), 0); });
+  for (int round = 0; round < 6; ++round) {
+    opts.inline_max = round % 3 == 2 ? 4096 : 0;
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      auto check = [&]() -> rt::Task<void> {
+        EXPECT_EQ(s->stats().objects, model.size());
+        for (auto& [n, m] : model) {
+          EXPECT_EQ(co_await read_all(*s, obj(n)), m.first) << n;
+          EXPECT_EQ(omap(*s, obj(n)), m.second) << n;
+        }
+        co_await fsck_clean(*s);
+      };
+      co_await check();
+      const uint64_t before = s->stats().next_lsn;
+      constexpr int kWorkers = 32, kEach = 60;
+      rt::WaitGroup wg;
+      wg.add(kWorkers);
+      for (int w = 0; w < kWorkers; ++w)
+        rt::spawn_fn([&]() -> rt::Task<void> {
+          for (int i = 0; i < kEach; ++i) {
+            const std::string n = "o" + std::to_string(rng() % 60);
+            Txn t;
+            const unsigned what = rng() % 10;
+            if (what == 0) {
+              t.remove(obj(n));
+              model.erase(n);
+            } else {
+              auto& m = model[n];
+              const uint64_t off = rng() % 20000, len = 1 + rng() % (what < 8 ? 4096 : 70000);
+              const std::string d(len, char('a' + rng() % 26));
+              t.write(obj(n), off, bl(d));
+              if (m.first.size() < off + len) m.first.resize(off + len, '\0');
+              m.first.replace(off, len, d);
+              if (what > 6) {
+                const std::string k = "k" + std::to_string(rng() % 5), v(1 + rng() % 40000, char('A' + rng() % 26));
+                t.omap_setkeys(obj(n), {{k, bl(v)}});
+                m.second[k] = v;
+              }
+            }
+            EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+          }
+          wg.done();
+        });
+      co_await wg.wait();
+      if (!opts.inline_max) EXPECT_LT(s->stats().next_lsn - before, uint64_t(kWorkers * kEach) / 2);
+      EXPECT_GT(s->stats().checkpoints, 1u);
+      co_await check();
+      if (round % 2) co_await s->close();  // else: a crash
+    });
+  }
+}
+
 // Far more concurrent commits than the aio queue holds (regression: the
 // overflow failed with EAGAIN, then every later commit hung).
 TEST_F(StoreTest, ManyConcurrentCommitsOnASmallAioQueue) {

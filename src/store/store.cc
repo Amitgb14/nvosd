@@ -779,6 +779,13 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     long res = co_await r.pwrite(fd, buf, len, base + off);
     co_return res == long(len) ? 0 : (res < 0 ? int(res) : -EIO);
   }
+  rt::Task<int> pwritev_all(const std::vector<iovec>& v, uint64_t off) {
+    if (!*alive) co_return -EBADF;
+    size_t len = 0;
+    for (auto& i : v) len += i.iov_len;
+    long res = co_await r.pwritev(fd, v.data(), int(v.size()), base + off);
+    co_return res == long(len) ? 0 : (res < 0 ? int(res) : -EIO);
+  }
   rt::Task<int> pread_all(char* buf, size_t len, uint64_t off) {
     if (!*alive) co_return -EBADF;
     long res = co_await r.pread(fd, buf, len, base + off);
@@ -2086,6 +2093,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     Head h;
     std::vector<BitsChange> changes;
     {
+      seal();  // its changes are in what is frozen
       auto l = lock_index();
       index.freeze();
     }
@@ -2582,6 +2590,115 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     Impl* s;
   };
 
+  // Commits made in one pass of the reactor share a log record: an I/O costs
+  // more CPU than the rest of a small commit. Their ops are one after the
+  // other in it, as if they were one transaction, so a crash keeps all of them
+  // or none (none is acked before all are written). Blocks next to each other
+  // are given to small writes in turn, so their data goes in few writes too.
+  struct Group {
+    uint64_t lsn = 0, first_lsn = 0;  // (first_lsn: of a wrap record before it, if there is one)
+    uint64_t room = 0;                // the most its record may take, kept free in the log
+    uint32_t nops = 0;
+    ceph::bufferlist ops;
+    std::vector<rt::AlignedBuf> inline_data;                // after the payload, in order
+    std::vector<std::pair<rt::AlignedBuf, uint64_t>> writes;  // buffer, where on the device
+    rt::WaitGroup wg;
+    int err = 0;
+
+    static uint64_t payload_at(uint64_t ops_len) { return sizeof(RecHdr) + sizeof(uint32_t) + ops_len; }
+    bool fits(uint64_t more) const { return payload_at(ops.length() + more) <= room; }
+  };
+  static constexpr uint64_t kGroupWrite = 256 << 10;  // the most data in one write
+  std::shared_ptr<Group> open_group;  // takes more commits; its record has no place in the log yet
+  uint64_t group_room(uint64_t rec_len) const {
+    return std::max(rec_len, std::min<uint64_t>(64 << 10, sb.log_size / 4));
+  }
+
+  rt::AlignedBuf make_record(uint64_t lsn, uint64_t vpos, uint64_t total, uint32_t flags,
+                             const ceph::bufferlist& payload) const {
+    rt::AlignedBuf b(total, rt::AlignedBuf::Uninit{});
+    const uint64_t used = sizeof(RecHdr) + payload.length();
+    payload.begin().copy(payload.length(), b.data() + sizeof(RecHdr));
+    std::memset(b.data() + used, 0, rt::align_up(used) - used);
+    RecHdr h{};
+    h.magic = kRecMagic;
+    h.store_id = sb.store_id;
+    h.gen = gen;
+    h.lsn = lsn;
+    h.vpos = vpos;
+    h.total_len = uint32_t(total);
+    h.flags = flags;
+    if (payload.length()) {
+      h.payload_len = payload.length();
+      h.payload_crc = crc(b.data() + sizeof(RecHdr), payload.length());
+    }
+    h.hdr_crc = crc(reinterpret_cast<const char*>(&h), offsetof(RecHdr, hdr_crc));
+    std::memcpy(b.data(), &h, sizeof h);
+    return b;
+  }
+  // A new group, for a record of rec_len bytes or more. There is space.
+  void start_group(uint64_t room) {
+    auto g = open_group = std::make_shared<Group>();
+    g->room = room;
+    g->first_lsn = next_lsn;
+    const uint64_t lap_end = (head_v / sb.log_size + 1) * sb.log_size;
+    if (head_v + room > lap_end) {
+      g->writes.emplace_back(make_record(next_lsn++, head_v, kBlock, kRecWrap, {}), phys(head_v));
+      head_v = lap_end;
+    }
+    g->lsn = next_lsn++;
+  }
+  // The open group, if there is one, takes no more commits: its record gets
+  // its place in the log, and all of it is written.
+  void seal() {
+    auto g = std::exchange(open_group, nullptr);
+    if (!g) return;
+    ceph::bufferlist payload;
+    ceph::encode(g->nops, payload);
+    payload.claim_append(g->ops);
+    uint64_t at = rt::align_up(sizeof(RecHdr) + payload.length()), len = at;
+    for (auto& b : g->inline_data) len += b.size();
+    auto rec = make_record(g->lsn, head_v, len, kRecGhobj, payload);
+    for (auto& b : g->inline_data) {
+      std::memcpy(rec.data() + at, b.data(), b.size());
+      at += b.size();
+    }
+    g->inline_data.clear();
+    g->writes.emplace_back(std::move(rec), phys(head_v));
+    head_v += len;
+    rt::spawn(write_group(this, std::move(g)));
+  }
+  // Once the other tasks that are ready have run, some of which may be commits.
+  static rt::Task<void> seal_soon(std::shared_ptr<Impl> s, std::shared_ptr<Group> g) {
+    co_await s->r.yield();
+    if (s->open_group == g) s->seal();
+  }
+  // Record(s) and data in parallel, neighbours in one write.
+  static rt::Task<void> write_group(Impl* s, std::shared_ptr<Group> g) {
+    auto self = s->shared_from_this();
+    auto& w = g->writes;
+    std::sort(w.begin(), w.end(), [](auto& a, auto& b) { return a.second < b.second; });
+    auto io = [](Impl* s, Group* g, size_t i, size_t j) -> rt::Task<void> {
+      std::vector<iovec> v;
+      for (size_t k = i; k < j; ++k) v.push_back({g->writes[k].first.data(), g->writes[k].first.size()});
+      if (int rc = co_await s->pwritev_all(v, g->writes[i].second); rc < 0) g->err = rc;
+      g->wg.done();
+    };
+    for (size_t i = 0, j; i < w.size(); i = j) {
+      uint64_t len = w[i].first.size();
+      for (j = i + 1; j < w.size() && w[j].second == w[i].second + len && len + w[j].first.size() <= kGroupWrite; ++j)
+        len += w[j].first.size();
+      g->wg.add();
+      rt::spawn(io(s, g.get(), i, j));
+    }
+    co_await g->wg.wait();
+    if (g->err < 0) {
+      s->fail_store();  // the index already has the change; stop accepting writes
+      co_return;
+    }
+    for (uint64_t l = g->first_lsn; l <= g->lsn; ++l) s->complete(l);
+  }
+
   rt::Task<int> commit(Txn txn) {
     using ceph::encode;
     if (closing) co_return -ESHUTDOWN;
@@ -2688,7 +2805,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     std::vector<DataIo> data;
     std::vector<rt::AlignedBuf> inline_data;  // after the payload, in order
     uint64_t inline_bytes = 0;
-    ceph::bufferlist payload, ops;
+    ceph::bufferlist ops;
     std::vector<RecOp> recops;
     recops.reserve(txn.ops_.size());
     auto rec = [&](uint8_t kind, const ghobject_t& o) -> RecOp& {
@@ -2804,12 +2921,10 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       }
     }
     for (auto& op : recops) encode_op(op, ops);
-    encode(uint32_t(recops.size()), payload);
-    payload.claim_append(ops);
     auto pt1 = std::chrono::steady_clock::now();
 
-    const uint64_t data_at = rt::align_up(sizeof(RecHdr) + payload.length());
-    uint64_t rec_len = data_at + inline_bytes;
+    const uint64_t data_at = rt::align_up(Group::payload_at(ops.length()));
+    const uint64_t rec_len = data_at + inline_bytes;
     if (rec_len + kBlock > sb.log_size / 4) {
       undo();
       co_return -E2BIG;
@@ -2821,7 +2936,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     // so they stay reserved meanwhile.)
     auto have_space = [&] {
       uint64_t lap_end = (head_v / sb.log_size + 1) * sb.log_size;
-      uint64_t need = head_v + rec_len > lap_end ? (lap_end - head_v) + rec_len : rec_len;
+      const uint64_t most = (open_group ? open_group->room : 0) + group_room(rec_len);
+      uint64_t need = head_v + most > lap_end ? (lap_end - head_v) + most : most;
       return head_v + need - tail_v <= sb.log_size;
     };
     auto have_memory = [&] {
@@ -2854,48 +2970,22 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       log_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(rt::Clock::now() - w0).count());
     }
 
-    // No wait from here until it is applied.
-    std::vector<std::pair<rt::AlignedBuf, uint64_t>> recs;  // buffer, vpos
-    auto make_hdr = [&](rt::AlignedBuf& b, uint64_t lsn, uint64_t vpos, uint32_t total,
-                        uint32_t flags, const ceph::bufferlist* pl) {
-      RecHdr h{};
-      h.magic = kRecMagic;
-      h.store_id = sb.store_id;
-      h.gen = gen;
-      h.lsn = lsn;
-      h.vpos = vpos;
-      h.total_len = total;
-      h.flags = flags;
-      if (pl) {
-        h.payload_len = pl->length();
-        pl->begin().copy(pl->length(), b.data() + sizeof(RecHdr));
-        h.payload_crc = crc(b.data() + sizeof(RecHdr), pl->length());
-      }
-      h.hdr_crc = crc(reinterpret_cast<const char*>(&h), offsetof(RecHdr, hdr_crc));
-      std::memcpy(b.data(), &h, sizeof h);
-    };
-    uint64_t lap_end = (head_v / sb.log_size + 1) * sb.log_size;
-    if (head_v + rec_len > lap_end) {
-      rt::AlignedBuf w(kBlock);
-      make_hdr(w, next_lsn, head_v, kBlock, kRecWrap, nullptr);
-      recs.emplace_back(std::move(w), head_v);
-      ++next_lsn;
-      head_v = lap_end;
+    // No wait from here until it is applied. A commit with inline data has a
+    // record of its own, whose place must be known now.
+    const bool alone = inline_bytes > 0;
+    if (open_group && (alone || !open_group->fits(ops.length()))) seal();
+    const bool first = !open_group;
+    if (first) start_group(group_room(rec_len));
+    auto g = open_group;
+    const uint64_t lsn = g->lsn;
+    g->nops += uint32_t(recops.size());
+    g->ops.claim_append(ops);
+    for (auto& d : data) g->writes.emplace_back(std::move(d.buf), d.off);
+    g->inline_data = std::move(inline_data);
+    if (alone) {
+      inline_base = phys(head_v) + data_at;
+      inline_blocks += inline_bytes / kBlock;
     }
-    uint64_t lsn = next_lsn++;
-    rt::AlignedBuf rb(rec_len, rt::AlignedBuf::Uninit{});
-    std::memset(rb.data() + sizeof(RecHdr) + payload.length(), 0,
-                rec_len - sizeof(RecHdr) - payload.length());
-    make_hdr(rb, lsn, head_v, rec_len, kRecGhobj, &payload);
-    for (uint64_t at = data_at; auto& b : inline_data) {
-      std::memcpy(rb.data() + at, b.data(), b.size());
-      at += b.size();
-    }
-    inline_base = phys(head_v) + data_at;
-    inline_blocks += inline_bytes / kBlock;
-    recs.emplace_back(std::move(rb), head_v);
-    head_v += rec_len;
-    uint64_t first_lsn = lsn - (recs.size() - 1);
 
     auto pt2 = std::chrono::steady_clock::now();
     // Apply to the index now: later transactions build on this one.
@@ -2920,24 +3010,9 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     g_commit_prof.ops_ns += (pt1 - pt0).count();
     g_commit_prof.rec_ns += (pt2 - pt1).count();
     g_commit_prof.apply_ns += (pt3 - pt2).count();
-    // Record(s) and data in parallel.
-    rt::WaitGroup wg;
-    int err = 0;
-    auto io = [](Impl* s, const char* buf, size_t len, uint64_t off, rt::WaitGroup* g,
-                 int* e) -> rt::Task<void> {
-      int rc = co_await s->pwrite_all(buf, len, off);
-      if (rc < 0) *e = rc;
-      g->done();
-    };
-    wg.add(int(recs.size() + data.size()));
-    for (auto& [b, v] : recs) rt::spawn(io(this, b.data(), b.size(), phys(v), &wg, &err));
-    for (auto& d : data) rt::spawn(io(this, d.buf.data(), d.buf.size(), d.off, &wg, &err));
-    co_await wg.wait();
-    if (err < 0) {
-      fail_store();  // the index already has the change; stop accepting writes
-      co_return -EIO;
-    }
-    for (uint64_t l = first_lsn; l <= lsn; ++l) complete(l);
+    if (alone) seal();
+    else if (first) rt::spawn(seal_soon(shared_from_this(), g));
+    // (Commits wait in the order they came, so they are acked in it.)
     co_await durable.wait_for(lsn + 1);
     if (failed) co_return -EIO;
     maybe_checkpoint();

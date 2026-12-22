@@ -6,10 +6,11 @@
 // - Data is never overwritten in place: every write goes to fresh blocks
 //   (copy-on-write); blocks freed by an overwrite or delete are reused only
 //   after a checkpoint has passed the record that freed them.
-// - Every transaction is one log record (metadata only, with a crc32c of
-//   each data extent). The record and its data are written in parallel;
-//   the transaction is acknowledged when both are durable and every
-//   earlier record is durable too (acks in log order).
+// - Every transaction goes in a log record (metadata only, with a crc32c of
+//   each data extent), which those committed at the same time share. The
+//   record and its data are written in parallel; the transaction is
+//   acknowledged when both are durable and every earlier record is durable
+//   too (acks in log order).
 // - The index (objects -> extents, xattrs, sizes, omap) is a copy-on-write
 //   B+tree on the disk, as of the last checkpoint, plus what changed since,
 //   in memory (index.h). A checkpoint writes the tree's changed pages, and
