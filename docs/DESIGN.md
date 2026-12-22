@@ -250,6 +250,7 @@ nobody has yet run them from scratch on another machine.
 | Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9, scrub, thrash; every object checked against a model |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
 | Fan-out | `build/nvosd/tools/bench/nvosd-bench --pool nv3 --qd 1 --mode both` | with and without client fan-out |
+| KV-cache offload | `bench/nixl/bench.sh run LABEL` | LMCache over NIXL's RADOS plugin, large objects (`bench/results/NIXL.md`) |
 | Load | `rados bench`, `rbd bench` | throughput; deep-scrub the pool afterwards |
 
 To report a problem: the OSD's log (`build/osdN.log`), the commit, the
