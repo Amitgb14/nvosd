@@ -1,0 +1,87 @@
+// Scrub's comparison of an object's copies (scrub.cc), apart from the PG so
+// that it can be tested by itself.
+#pragma once
+
+#include <algorithm>
+#include <map>
+#include <optional>
+#include <string>
+
+#include "include/buffer.h"
+#include "osd/osd_types.h"
+
+namespace nvosd::osd {
+
+// What must match across copies.
+struct Signature {
+  bool exists = false;
+  uint64_t size = 0;
+  std::map<std::string, ceph::bufferlist, std::less<>> attrs;
+  bool deep = false;
+  bool read_error = false;  // its data does not match its checksum, or cannot be read
+  uint32_t digest = 0, omap_digest = 0;
+  bool operator==(const Signature& o) const {
+    if (exists != o.exists) return false;
+    if (!exists) return true;
+    if (read_error != o.read_error) return false;
+    if (size != o.size || attrs.size() != o.attrs.size()) return false;
+    for (auto& [k, v] : attrs) {
+      auto it = o.attrs.find(k);
+      if (it == o.attrs.end() || !it->second.contents_equal(v)) return false;
+    }
+    return !deep || (digest == o.digest && omap_digest == o.omap_digest);
+  }
+};
+
+inline Signature sig_of(const ScrubMap& m, const hobject_t& o, bool deep) {
+  Signature s;
+  auto it = m.objects.find(o);
+  if (it == m.objects.end()) return s;
+  s.exists = true;
+  s.size = it->second.size;
+  s.attrs = it->second.attrs;
+  s.deep = deep;
+  s.read_error = it->second.read_error;
+  s.digest = it->second.digest;
+  s.omap_digest = it->second.omap_digest;
+  return s;
+}
+
+// What differs, for the cluster log.
+inline std::string diff(const Signature& a, const Signature& auth) {
+  if (!a.exists) return "missing";
+  if (!auth.exists) return a.read_error ? "read error (checksum); " : "should not exist";
+  std::string out;
+  if (a.read_error) out += "read error (checksum); ";
+  if (a.size != auth.size) out += "size " + std::to_string(a.size) + " != " + std::to_string(auth.size) + "; ";
+  for (auto& [k, v] : auth.attrs) {
+    auto it = a.attrs.find(k);
+    if (it == a.attrs.end()) out += "attr " + k + " missing; ";
+    else if (!it->second.contents_equal(v)) out += "attr " + k + " differs; ";
+  }
+  for (auto& [k, v] : a.attrs)
+    if (!auth.attrs.count(k)) out += "extra attr " + k + "; ";
+  if (a.deep && !a.read_error && a.digest != auth.digest) out += "data digest differs; ";
+  if (a.deep && a.omap_digest != auth.omap_digest) out += "omap digest differs; ";
+  return out;
+}
+
+// The copy the others are held to: from the largest group of equal copies
+// that exist and could be read (ties: the primary's group). None if every
+// copy that exists has a read error: a bad copy must never replace another.
+inline std::optional<pg_shard_t> authoritative(const std::map<pg_shard_t, Signature>& sigs,
+                                               pg_shard_t primary) {
+  std::optional<pg_shard_t> auth;
+  size_t best = 0;
+  for (auto& [s, sig] : sigs) {
+    if (!sig.exists || sig.read_error) continue;
+    size_t n = std::count_if(sigs.begin(), sigs.end(), [&](auto& x) { return x.second == sig; });
+    if (n > best || (n == best && s == primary)) {
+      best = n;
+      auth = s;
+    }
+  }
+  return auth;
+}
+
+}  // namespace nvosd::osd

@@ -158,31 +158,52 @@ std::set<int> Peers::hb_targets() const {
 }
 
 rt::Task<void> Peers::heartbeat_loop() {
-  auto last_tick = rt::Clock::now();
+  last_round_ = rt::Clock::now();
   while (!stopping_) {
-    double interval = cct_->_conf->osd_heartbeat_interval;
-    co_await r_.sleep_for(std::chrono::milliseconds(int64_t(interval * 1000)));
+    co_await r_.sleep_for(std::chrono::seconds(cct_->_conf->osd_heartbeat_interval));
     if (stopping_) break;
     if (!map_ || !up_epoch_) continue;
-    auto now = rt::Clock::now();
-    auto mnow_ = mnow();
-    for (int osd : hb_targets()) {
-      auto& p = peer(osd);
-      if (p.first_tx == rt::Clock::time_point{}) p.first_tx = now;
-      std::optional<ceph::signedspan> delta_ub;
-      p.hb_stamps->sent_ping(&delta_ub);
-      send(osd,
-           ceph::make_message<MOSDPing>(mon_.fsid(), map_->get_epoch(), MOSDPing::PING,
-                                        ceph_clock_now(), mnow_, mnow_, up_epoch_, 0, delta_ub),
-           kHeartbeat);
-    }
-    // If this loop itself was stalled (we were paused or overloaded), the
-    // missing replies are ours: skip one round rather than report peers.
-    auto gap = now - last_tick;
-    last_tick = now;
-    if (gap < std::chrono::milliseconds(int64_t(interval * 2000)) + std::chrono::seconds(1))
-      check_failures(now);
+    heartbeat_round(rt::Clock::now());
   }
+}
+
+void Peers::heartbeat_round(rt::Clock::time_point now) {
+  auto mnow_ = mnow();
+  const std::set<int> targets = hb_targets();
+  // An OSD we stopped pinging (its PGs moved away from us) sends no more
+  // replies: its silence says nothing. Forget its times, so that it is not
+  // reported now, nor when it becomes a peer again, and take back a report
+  // that no reply of its could cancel any more.
+  for (auto& [osd, p] : peers_) {
+    if (targets.count(osd)) continue;
+    if (p.reported && map_->is_up(osd)) send_alive(osd);
+    p.first_tx = p.last_rx = {};
+    p.reported = false;
+  }
+  for (int osd : targets) {
+    auto& p = peer(osd);
+    if (p.first_tx == rt::Clock::time_point{}) {
+      p.first_tx = now;
+      p.last_rx = {};  // a late reply to a ping from before we stopped
+    }
+    std::optional<ceph::signedspan> delta_ub;
+    p.hb_stamps->sent_ping(&delta_ub);
+    send(osd,
+         ceph::make_message<MOSDPing>(mon_.fsid(), map_->get_epoch(), MOSDPing::PING,
+                                      ceph_clock_now(), mnow_, mnow_, up_epoch_, 0, delta_ub),
+         kHeartbeat);
+  }
+  // If the rounds themselves were stalled (we were paused or overloaded), the
+  // missing replies are ours: skip one round rather than report peers.
+  auto gap = now - last_round_;
+  last_round_ = now;
+  if (gap < std::chrono::seconds(2 * cct_->_conf->osd_heartbeat_interval + 1)) check_failures(now);
+}
+
+// Take back our failure report of osd.
+void Peers::send_alive(int osd) {
+  mon_.send(new MOSDFailure(mon_.fsid(), osd, map_->get_addrs(osd), 0, map_->get_epoch(),
+                            MOSDFailure::FLAG_ALIVE));
 }
 
 void Peers::check_failures(rt::Clock::time_point now) {
@@ -201,7 +222,8 @@ void Peers::check_failures(rt::Clock::time_point now) {
   }
 }
 
-void Peers::handle_ping(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDPing> m) {
+void Peers::handle_ping(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDPing> m,
+                        rt::Clock::time_point now) {
   if (stopping_ || !map_) return;
   int from = m->get_source().num();
   if (m->fsid != mon_.fsid()) return;
@@ -215,10 +237,9 @@ void Peers::handle_ping(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDPing>
                                          0, sender_delta_ub));
   } else if (m->op == MOSDPing::PING_REPLY) {
     p.hb_stamps->got_ping_reply(mnow(), m->mono_send_stamp, m->delta_ub);
-    p.last_rx = rt::Clock::now();
+    p.last_rx = now;
     if (p.reported && map_->is_up(from)) {
-      mon_.send(new MOSDFailure(mon_.fsid(), from, map_->get_addrs(from), 0, map_->get_epoch(),
-                                MOSDFailure::FLAG_ALIVE));
+      send_alive(from);
       std::cerr << "osd." << whoami_ << ": osd." << from << " replies again" << std::endl;
     }
     p.reported = false;

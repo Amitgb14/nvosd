@@ -240,7 +240,16 @@ class Store {
 
   // Reads see every committed transaction.
   rt::Task<int> read(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out);
-  // The same, blocking the calling thread (object-class methods, which are
+  // The whole object, for deep scrub: always from the disk, never the data
+  // cache, with every allocation it uses checked against the crc32c stored
+  // when it was written. -EIO if one does not match. (read() only attaches
+  // the stored crc to the buffers: their crc32c() then says what was
+  // written, not what the disk returned.)
+  rt::Task<int> read_verify(const hobject_t& o, ceph::bufferlist* out);
+  // Where the object's byte at off is on the device, or -1 (a hole, or no
+  // such object). For tests and tools that damage the disk itself.
+  int64_t disk_offset(const hobject_t& o, uint64_t off) const;
+  // The same as read(), blocking the calling thread (object-class methods, which are
   // synchronous). Only for objects with no write in flight.
   int read_now(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out);
   const Onode* lookup(const hobject_t& o) const;
