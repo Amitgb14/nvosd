@@ -21,8 +21,15 @@ namespace {
 }
 }  // namespace
 
-TcpStream::TcpStream(rt::Reactor& r, int fd)
-    : r_(r), fd_(fd), w_(&r.watch(fd)), rbuf_(new char[kRbufSize]) {}
+TcpStream::TcpStream(rt::Reactor& r, int fd) : r_(r), fd_(fd) {
+  try {
+    rbuf_.reset(new char[kRbufSize]);
+    w_ = &r.watch(fd);
+  } catch (...) {
+    ::close(fd);
+    throw;
+  }
+}
 
 TcpStream::~TcpStream() { close(); }
 
@@ -241,11 +248,13 @@ TcpListener::TcpListener(rt::Reactor& r, const std::string& host, int port) : r_
 }
 
 TcpListener::~TcpListener() {
+  *open_ = false;
   r_.unwatch(fd_);
   ::close(fd_);
 }
 
 rt::Task<int> TcpListener::accept() {
+  auto open = open_;
   for (;;) {
     int fd = ::accept4(fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (fd >= 0) {
@@ -255,6 +264,7 @@ rt::Task<int> TcpListener::accept() {
     }
     if (errno == EAGAIN) {
       co_await w_->readable();
+      if (!*open) co_return -1;
     } else if (errno != EINTR && errno != ECONNABORTED) {
       fail("accept", errno);
     }

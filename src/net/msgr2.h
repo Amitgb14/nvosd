@@ -111,6 +111,9 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   template <class F>
   rt::Task<void> write_frame(F& frame);
   rt::Task<RxFrame> read_frame();
+  // Close the connection if its handshake takes too long.
+  void limit_handshake_time();
+  void handshake_timed_out();
 
   rt::Task<void> banner_exchange();
   rt::Task<void> handshake();
@@ -121,6 +124,8 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   rt::Task<void> client_read();
   void handle_message(ceph::msgr::v2::segment_bls_t& segments);
   rt::Task<void> flush();
+
+  friend struct Msgr2ConnTest;  // tests/net_test.cc: sends broken frames
 
   Msgr2Server& srv_;
   TcpStream stream_;
@@ -135,6 +140,7 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   // Everything sent and received before authentication finished, signed by
   // both sides (AUTH_SIGNATURE).
   bool pre_auth_ = true;
+  bool ready_ = false;  // the handshake is done
   ceph::bufferlist pre_auth_rx_, pre_auth_tx_;
 
   AuthConnectionMeta auth_meta_;
@@ -166,9 +172,11 @@ class Msgr2Server {
   Msgr2Server(CephContext* cct, const KeyStore* keys, entity_name_t myname,
               entity_addrvec_t myaddrs, Handler handler);
 
-  // Accept and serve connections until the listener fails. place, if
-  // set, takes each accepted socket instead (to serve it on another
-  // reactor, with that reactor's server's adopt()).
+  // Accept and serve connections, for as long as the listener lives. An
+  // accept that fails (no file descriptors left, say) is tried again after
+  // a pause: it must not take the daemon down. place, if set, takes each
+  // accepted socket instead (to serve it on another reactor, with that
+  // reactor's server's adopt()).
   using PlaceFn = std::function<void(int fd, const entity_addr_t& peer)>;
   rt::Task<void> serve(TcpListener& listener, PlaceFn place = nullptr);
   // Serve an accepted socket on the calling thread's reactor.

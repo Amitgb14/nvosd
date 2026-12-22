@@ -38,6 +38,39 @@ TEST(Task, ChainsValuesWithoutTheReactor) {
   EXPECT_EQ(got, 1000 * 999 / 2 + 1000);
 }
 
+// A task waiting on an fd that is unwatched resumes, so that it can end: it
+// used to stay suspended for ever, and leak all it held.
+TEST(Reactor, UnwatchResumesWaiters) {
+  int sv[2];
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv), 0);
+  Reactor r;
+  FdWatch& w = r.watch(sv[0]);
+  bool open = true;
+  int ended = 0;
+  auto wait = [&](bool write) -> Task<void> {
+    if (write) co_await w.writable();
+    else co_await w.readable();
+    EXPECT_FALSE(open);
+    ++ended;
+  };
+  char buf[4096] = {};
+  while (::write(sv[0], buf, sizeof buf) > 0) {}  // not writable, either
+  spawn_fn([&]() -> Task<void> {
+    co_await r.sleep_for(std::chrono::milliseconds(5));  // the first events are in
+    spawn(wait(false));
+    spawn(wait(true));
+    co_await r.sleep_for(std::chrono::milliseconds(5));
+    EXPECT_EQ(ended, 0);
+    open = false;
+    r.unwatch(sv[0]);
+    r.unwatch(sv[0]);  // not watched: nothing to do
+  });
+  r.run();
+  EXPECT_EQ(ended, 2);
+  ::close(sv[0]);
+  ::close(sv[1]);
+}
+
 TEST(Task, PropagatesExceptions) {
   Reactor r;
   std::string msg;

@@ -140,7 +140,9 @@ class Reactor {
   }
   auto sleep_for(Clock::duration d) { return sleep_until(Clock::now() + d); }
 
-  // Watch a non-blocking fd. The watch lives until unwatch(fd).
+  // Watch a non-blocking fd. The watch lives until unwatch(fd), which
+  // resumes the tasks waiting on it: they must check that their fd is still
+  // open before they use it (or the watch) again.
   FdWatch& watch(int fd);
   void unwatch(int fd);
 

@@ -88,7 +88,12 @@ FdWatch& Reactor::watch(int fd) {
 
 void Reactor::unwatch(int fd) {
   epoll_ctl(epfd_, EPOLL_CTL_DEL, fd, nullptr);
-  fds_.erase(fd);
+  auto it = fds_.find(fd);
+  if (it == fds_.end()) return;
+  // Nothing else would ever resume them (and free their frames).
+  if (auto h = it->second->reader_) ready_.push_back(h);
+  if (auto h = it->second->writer_) ready_.push_back(h);
+  fds_.erase(it);
 }
 
 bool Reactor::AioOp::await_suspend(std::coroutine_handle<> handle) {
