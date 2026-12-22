@@ -1465,22 +1465,32 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
 
   // A resent write we already have in the PG log: answer from the log
   // (after it is on disk everywhere), never apply it twice.
-  if (op->get_flags() & CEPH_OSD_FLAG_WRITE) {
+  struct Logged {
     eversion_t v;
-    version_t uv;
-    int rc;
+    version_t uv = 0;
+    int rc = 0;
+  };
+  auto find_logged = [&op](PG* p) -> std::optional<Logged> {
+    Logged d;
     std::vector<pg_log_op_return_item_t> rets;
-    if (pg->ps().get_pg_log().get_log().get_request(op->get_reqid(), &v, &uv, &rc, &rets)) {
-      ++stats_.dup_ops;
-      int r = co_await pg->wait_for_write(v);
-      OPTRACE(op, "dup of " << v << ": " << r);
-      if (r == PG::kCancelled) {
-        dispatch_op(std::move(c), std::move(op));  // again, in the new interval
-        co_return;
-      }
-      reply(rc, v, uv);
-      co_return;
-    }
+    if (!(op->get_flags() & CEPH_OSD_FLAG_WRITE) ||
+        !p->ps().get_pg_log().get_log().get_request(op->get_reqid(), &d.v, &d.uv, &d.rc, &rets))
+      return std::nullopt;
+    return d;
+  };
+  auto answer_logged = [&](PG* p, Logged d) -> rt::Task<void> {
+    ++stats_.dup_ops;
+    int r = co_await p->wait_for_write(d.v);
+    OPTRACE(op, "dup of " << d.v << ": " << r);
+    if (r == PG::kCancelled)
+      dispatch_op(std::move(c), std::move(op));  // again, in the new interval
+    else
+      reply(d.rc, d.v, d.uv);
+  };
+  const epoch_t interval = pg->ps().get_info().history.same_interval_since;
+  if (auto d = find_logged(pg)) {
+    co_await answer_logged(pg, *d);
+    co_return;
   }
   // An object some shard misses: recover it first (as Ceph does for a
   // degraded object). If that cannot finish now (interval change, object
@@ -1519,6 +1529,20 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   pg = find_pg(spg);
   if (!pg) {
     unlock_obj(oid, l);
+    co_return;
+  }
+  // Again: the first copy of a resent write may have been waiting (for a
+  // recovery, a scrub or this lock) when we looked above, and has logged
+  // its write since. No later copy can get past here before this one logs
+  // its own: that happens under the lock.
+  if (auto d = find_logged(pg)) {
+    unlock_obj(oid, l);
+    if (pg->ps().get_info().history.same_interval_since != interval) {
+      // Peering may yet roll that entry back: look again when it is done.
+      dispatch_op(std::move(c), std::move(op));
+      co_return;
+    }
+    co_await answer_logged(pg, *d);
     co_return;
   }
   // Scrub waits for the writes in flight in its chunk.

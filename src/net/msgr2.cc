@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <iostream>
 
 #include "auth/AuthAuthorizeHandler.h"
 #include "common/ceph_strings.h"
@@ -29,6 +30,29 @@ inline double us_since(std::chrono::steady_clock::time_point t) {
 [[noreturn]] void protocol_error(const std::string& what) {
   throw NetError("protocol error: " + what);
 }
+
+// What a peer may send us before it has authenticated, in all: we keep it
+// for the signatures. (Tickets and authorizers are a few KB.)
+constexpr uint64_t kMaxPreAuthBytes = 1 << 20;
+
+// We never negotiate compression, but any peer can set a frame's
+// "compressed" flag, and Ceph's frame code asserts that there is a receive
+// handler for it. This one refuses: the frame is an error, which closes the
+// connection.
+class NoCompression final : public Compressor {
+ public:
+  NoCompression() : Compressor(COMP_ALG_NONE, "none") {}
+  int compress(const ceph::bufferlist&, ceph::bufferlist&, std::optional<int32_t>&) override {
+    return -EOPNOTSUPP;
+  }
+  int decompress(const ceph::bufferlist&, ceph::bufferlist&, std::optional<int32_t>) override {
+    return -EOPNOTSUPP;
+  }
+  int decompress(ceph::bufferlist::const_iterator&, size_t, ceph::bufferlist&,
+                 std::optional<int32_t>) override {
+    return -EOPNOTSUPP;
+  }
+};
 }  // namespace
 
 // ------------------------------------------------------- CephConnection
@@ -65,8 +89,25 @@ Msgr2Server::Msgr2Server(CephContext* cct, const KeyStore* keys,
 }
 
 rt::Task<void> Msgr2Server::serve(TcpListener& listener, PlaceFn place) {
-  for (;;) {
-    int fd = co_await listener.accept();
+  auto open = listener.open();
+  bool failing = false;
+  while (*open) {
+    int fd = -1;
+    std::string error;
+    try {
+      fd = co_await listener.accept();
+    } catch (const std::exception& e) {
+      error = e.what();
+    }
+    if (fd < 0) {
+      if (!*open) co_return;
+      if (!std::exchange(failing, true))
+        std::cerr << "nvosd msgr2: " << error << "; trying again" << std::endl;
+      co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(100));
+      continue;
+    }
+    if (std::exchange(failing, false))
+      std::cerr << "nvosd msgr2: accepting connections again" << std::endl;
     sockaddr_storage ss{};
     socklen_t len = sizeof ss;
     getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &len);
@@ -79,7 +120,13 @@ rt::Task<void> Msgr2Server::serve(TcpListener& listener, PlaceFn place) {
 }
 
 void Msgr2Server::adopt(int fd, const entity_addr_t& peer) {
-  auto conn = std::make_shared<Msgr2Conn>(*this, fd, peer);
+  std::shared_ptr<Msgr2Conn> conn;
+  try {
+    conn = std::make_shared<Msgr2Conn>(*this, fd, peer);
+  } catch (const std::exception& e) {  // no memory, or no epoll watch: fd is closed
+    std::cerr << "nvosd msgr2: cannot serve " << peer << ": " << e.what() << std::endl;
+    return;
+  }
   rt::spawn([](std::shared_ptr<Msgr2Conn> c) -> rt::Task<void> {
     co_await c->run();
   }(conn));
@@ -111,7 +158,10 @@ Msgr2Conn::Msgr2Conn(Msgr2Server& srv, int fd, const entity_addr_t& peer, bool c
       rx_asm_(&crypto_, false, srv.cct_->_conf->ms_crc_data, &compression_),
       peer_type_(peer_type),
       r_(&rt::Reactor::current()),
-      client_(client) {}
+      client_(client) {
+  compression_.rx = std::make_unique<ceph::compression::onwire::RxHandler>(
+      srv.cct_, std::make_shared<NoCompression>());
+}
 
 Msgr2Conn::~Msgr2Conn() = default;
 
@@ -128,6 +178,8 @@ void Msgr2Conn::close() {
 }
 
 rt::Task<ceph::bufferptr> Msgr2Conn::read_bytes(size_t n, unsigned align) {
+  if (pre_auth_ && pre_auth_rx_.length() + n > kMaxPreAuthBytes)
+    protocol_error("too much data before authentication");
   auto bp = co_await stream_.read_ptr(n, align);
   if (pre_auth_) pre_auth_rx_.append(bp);
   co_return bp;
@@ -356,6 +408,7 @@ rt::Task<void> Msgr2Conn::handshake() {
 
 rt::Task<void> Msgr2Conn::client_handshake() {
   auto* cct = srv_.cct_;
+  limit_handshake_time();
   co_await banner_exchange();
   RxFrame f = co_await read_frame();
   if (f.tag != Tag::HELLO) protocol_error("expected HELLO");
@@ -439,8 +492,26 @@ rt::Task<void> Msgr2Conn::client_handshake() {
   auto sident = ServerIdentFrame::Decode(f.segments.back());
   peer_name_ = entity_name_t(peer_type_, sident.gid());
   features_ = sident.supported_features() & srv_.features_supported_;
+  ready_ = true;
   ldout(cct, 5) << "connected to " << peer_name_ << " mode "
                 << ceph_con_mode_name(auth_meta_.con_mode) << dendl;
+}
+
+void Msgr2Conn::limit_handshake_time() {
+  const std::chrono::seconds limit(srv_.cct_->_conf->ms_connection_ready_timeout);
+  if (limit.count() == 0) return;
+  rt::spawn([](std::weak_ptr<Msgr2Conn> w, rt::Reactor& r, std::chrono::seconds limit)
+                -> rt::Task<void> {
+    co_await r.sleep_for(limit);
+    if (auto c = w.lock(); c && !c->ready_ && !c->closed()) {
+      c->handshake_timed_out();
+    }
+  }(weak_from_this(), *r_, limit));
+}
+
+void Msgr2Conn::handshake_timed_out() {
+  ldout(srv_.cct_, 1) << "closing: handshake timed out" << dendl;
+  close();
 }
 
 void Msgr2Conn::start_reading() { rt::spawn(client_read()); }
@@ -475,6 +546,9 @@ void Msgr2Conn::handle_message(segment_bls_t& segments) {
               cpu_now() - c0, stage, type,
               (std::string(ceph_entity_type_name(peer_name_.type())) + "." + std::to_string(peer_name_.num())).c_str());
   };
+  // header() below is a cast of this segment, whatever its length.
+  if (segments.empty() || segments[0].length() != sizeof(ceph_msg_header2))
+    protocol_error("bad message header length");
   auto frame = MessageFrame::Decode(segments);
   ceph_msg_header2 h2 = frame.header();
   ceph_msg_header header{h2.seq, h2.tid, h2.type, h2.priority, h2.version,
@@ -541,7 +615,9 @@ rt::Task<void> Msgr2Conn::read_loop() {
 rt::Task<void> Msgr2Conn::run() {
   auto self = shared_from_this();
   try {
+    limit_handshake_time();
     co_await handshake();
+    ready_ = true;
     co_await read_loop();
   } catch (const std::exception& e) {
     ldout(srv_.cct_, 1) << "closing: " << e.what() << dendl;

@@ -318,6 +318,7 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
   std::vector<PushOp> pushes;
   pushes.push_back(co_await build_push(o, v));
   if (!live()) co_return -EAGAIN;
+  if (unreadable(pushes)) co_return -EIO;  // ours is the bad one: keep theirs
   if (pushes.back().attrset.count("@absent")) {
     // auth (we) does not have it: remove the copy.
     auto rm = ceph::make_message<MOSDPGBackfillRemove>(spg_t(pgid_.pgid, bad.shard),

@@ -70,6 +70,42 @@ class StoreTest : public ::testing::Test {
                     .ckpt_slot_size = 4 << 20};
 };
 
+// A client may send omap_rm_range with first > last: an empty range. It used
+// to crash the OSD (and its replicas), and would again at replay.
+TEST_F(StoreTest, OmapRmRangeInverted) {
+  auto a = obj("a");
+  auto keys = [&](Store& s) {
+    std::string k;
+    for (auto& [n, v] : s.lookup(a)->omap) k += n;
+    return k;
+  };
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    Txn t;
+    std::map<std::string, ceph::bufferlist> kv;
+    for (char c = 'a'; c <= 'j'; ++c) kv[std::string(1, c)] = bl("v");
+    t.omap_setkeys(a, kv);
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    for (auto [first, last] : {std::pair{"f", "c"}, {"z", "a"}, {"zz", "b"}, {"c", "c"}}) {
+      Txn t2;
+      t2.omap_rmkeyrange(a, first, last);
+      EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+      EXPECT_EQ(keys(*s), "abcdefghij") << first << ".." << last;
+    }
+    Txn t3;
+    t3.omap_rmkeyrange(a, "c", "f");
+    EXPECT_EQ(co_await s->commit(std::move(t3)), 0);
+    EXPECT_EQ(keys(*s), "abfghij");
+    // No close: the log is replayed.
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_EQ(keys(*s), "abfghij");
+    co_await s->close();
+  });
+}
+
 TEST_F(StoreTest, WriteReadOverwriteTruncateRemove) {
   run([&]() -> rt::Task<void> {
     EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);

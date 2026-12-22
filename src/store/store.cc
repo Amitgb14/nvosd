@@ -1017,6 +1017,9 @@ struct Store::Impl {
             }
         break;
       case rOmapRmRange:
+        // first > last is an empty range, as in RocksDB. Clients can send
+        // one, and the iterators below would then run off the map.
+        if (op.name >= op.name2) break;
         if (Onode* on = find_onode(oid)) {
           auto& om = on->omap;
           auto first = om.lower_bound(op.name), last = om.lower_bound(op.name2);
