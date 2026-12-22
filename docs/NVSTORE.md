@@ -351,16 +351,16 @@ Each step ends with something that runs.
    `rados bench`, 15 s a workload, mean of 2 runs, durability `flush` on
    all three):
 
-   | Workload | BlueStore | nvstore | nvstore, zero-filled image | nvosd-osd |
-   |---|---|---|---|---|
-   | 4 MiB writes, 16 in flight | 1.57 GB/s | 1.78 | **2.02** | 1.09 |
-   | 4 MiB reads, sequential | 4.28 GB/s | 4.41 | **4.67** | 3.90 |
-   | 4 MiB reads, random | 7.16 GB/s | 8.38 | **8.65** | 8.27 |
-   | 16 MiB writes, 8 in flight | 1.58 GB/s | 1.63 | **1.66** | 1.23 |
-   | 16 MiB reads | 2.59 GB/s | 2.64 | 3.16 | **3.20** |
-   | 4 KiB writes, 32 in flight | 1,948 IOPS | 3,547 | **4,300** | 3,013 |
-   | 4 KiB reads, random, 32 in flight | 161,839 IOPS | 144,056 | 143,974 | **168,776** |
-   | 4 KiB writes, one at a time | 4.66 ms | 11.43 | **2.46** | 6.70 |
+   | Workload | BlueStore | nvstore | nvstore, zero-filled image | nvosd-osd || FlashStore, lab build |
+   |---|---|---|---|---|---|
+   | 4 MiB writes, 16 in flight | 1.57 GB/s | 1.78 | **2.02** | 1.09 | 0.72 |
+   | 4 MiB reads, sequential | 4.28 GB/s | 4.41 | **4.67** | 3.90 | 2.64 |
+   | 4 MiB reads, random | 7.16 GB/s | 8.38 | **8.65** | 8.27 | 6.19 |
+   | 16 MiB writes, 8 in flight | 1.58 GB/s | 1.63 | **1.66** | 1.23 | 0.86 |
+   | 16 MiB reads | 2.59 GB/s | 2.64 | 3.16 | **3.20** | 2.24 |
+   | 4 KiB writes, 32 in flight | 1,948 IOPS | 3,547 | **4,300** | 3,013 | 875 |
+   | 4 KiB reads, random, 32 in flight | 161,839 IOPS | 144,056 | 143,974 | **168,776** | 127,220 |
+   | 4 KiB writes, one at a time | 4.66 ms | 11.43 | **2.46** | 6.70 | 2.59 |
 
    nvstore is ahead of BlueStore on every write and large read, and 11%
    behind on small random reads, where nvosd-osd, with its own OSD
@@ -377,6 +377,16 @@ Each step ends with something that runs.
    clusters of each: with 4 prompts at once a request takes 143 ms on
    nvstore, 167 on BlueStore and 141 on nvosd-osd; with 8, 141, 160 and
    140; a 16k-token prompt alone 208, 216 and 226 ms. Worth shipping: yes, for data pools, after the gaps below.
+   FlashStore, croit's Rust OSD, was added on 2026-12-21: its packages
+   only store data through SPDK on a whole NVMe drive, so it was built
+   from croit's source (77f3aec) with the `lab` file device and run by
+   `OBJECTSTORE=flashstore` (one store shard and core per OSD, zero-filled
+   images, `--no-discard`). It is behind on everything but one-at-a-time
+   writes, and the KV cache with 4 prompts at once takes 265 ms
+   (LLMCACHE.md). That is its lab file device, which runs every read and
+   write synchronously on the OSD's core and completes writes after one
+   fdatasync per batch, not its production path (SPDK or io_uring on a raw
+   drive), which this host cannot run: not a verdict on FlashStore.
 6. **Memory and checksums.** Measure the index's memory; decide data
    pools only or an on-disk omap. Per-4 KiB read checksums.
    *Done.* Measured with the store alone: about 1,350 bytes of memory per
