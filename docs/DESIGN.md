@@ -156,10 +156,50 @@ The setups differ, so these numbers do not compare directly with nvosd's.
   fan-out is a step FlashStore does not describe. nvosd's lead there
   still has to hold on several hosts over a real network, on PLP drives
   in `plp` mode.
-- To close the gap: tests on several hosts, checksums checked on reads
-  and a versioned on-disk format, a persistent B-tree in place of the
-  in-memory index, io_uring or SPDK and RDMA, and mixed PGs with classic
-  OSDs for migration.
+- What nvosd lacks that FlashStore has is listed below.
+
+### Missing in nvosd
+
+What FlashStore has or documents and nvosd does not, as of 2026-12-21.
+"When" says what each blocks: **testers** (before others run it),
+**production** (before data anyone keeps), or **scope** (out of scope
+today; a decision, not a gap).
+
+| Area | FlashStore | nvosd today | When |
+| --- | --- | --- | --- |
+| Validation | Benchmarked on clusters of 4 and 5 hosts, 24 and 30 OSDs, 100-400 Gbit/s | One host, all OSDs on one drive, loopback network, mostly `lab` mode | testers |
+| Hardware check | `croit-flashstore-osd --check`: PLP and volatile write cache, LBA format, whole namespace (no partitions, LVM, mounts, swap), kernel, io_uring, hugepages, RAM, NIC speed; mkfs refuses a drive without PLP unless `--allow-vwc` | None; the durability mode is chosen by hand and not checked against the drive | testers |
+| Packaging | deb and rpm packages, systemd units (`croit-flashstore-osd@ID`), a container mode | Source only; started by `scripts/test-cluster.sh` | testers |
+| OSD lifecycle tool | `croit-flashstore-tool prepare` (wipe, mkfs, register with the monitors) and `inspect` | `nvosd-osd --mkfs`; `ceph osd create` and the CRUSH steps by hand; `nvosd-store` for a stopped store | testers |
+| Documentation | Tutorials, hardware requirements and sizing, host tuning, migration | This design doc and the README | testers |
+| On-disk format | Released format | Changes between commits; no version, no upgrade path | production |
+| Checksums on read | Not documented | crc32c stored, checked at replay only | production |
+| Persistent index | Copy-on-write B+tree per shard | In-memory index (onodes, extent maps, omap) rebuilt at mount: memory and mount time grow with the number of objects and omap keys | production |
+| Omap at scale | Own LSM engine, RocksDB optional; omap benchmarked (+22% against BlueStore) | Omap kept in each object's in-memory onode; not benchmarked | production |
+| Memory limits | `osd_memory_target`, hugepages sized per OSD (`flashstore_hugepages_mb`) | Data cache size (`--cache-mb`) only; the index is not bounded | production |
+| Space | Not documented | No reserve inside the store for peering and deletes; no defragmentation | production |
+| Migration | Mixed PGs with classic OSDs; wipe a drive, backfill | Pools of nvosd OSDs only; data moves between pools | production |
+| Ceph releases | 21.2.0, also 20.2.5 and 20.2.4 | 21.2.0 only | production |
+| Disk I/O | io_uring with NVMe passthrough, or SPDK | libaio with O_DIRECT | performance |
+| Network | Zero-copy receive on some NICs (one copy otherwise), RDMA over RoCEv2 | Kernel TCP with epoll or polling; RDMA not started | performance |
+| I/O buffers | Hugepages | Pooled buffers from tcmalloc | performance |
+| Client libraries | librustyrados and librustyrbd, drop-in for librados and librbd (system-wide through ld.so) | Own client for benchmarks and fan-out only | performance |
+| Encryption | SED-OPAL self-encrypting drives (documented) | None | production |
+| Erasure coding | Yes ("FastEC", experimental) | Not in scope | scope |
+| RGW, CephFS | Rust versions planned for Q1 2027 | Not in scope (RGW on nvosd pools not tested) | scope |
+| Dedup | Planned | Not planned | scope |
+
+nvosd has what FlashStore does not describe: client fan-out (replicas
+ack the client directly), and recovery, backfill, scrub and repair checked
+by `scripts/m4-check.sh` with kill -9 and thrashing. FlashStore's
+recovery and scrub are not documented, not necessarily missing.
+
+Order proposed for nvosd: the **testers** rows first (a hardware check
+and packages are small, and tests on several hosts decide whether the
+4K QD1 lead is real), then checksums on read, a versioned format and the
+persistent index, then io_uring passthrough and RDMA. Erasure coding
+stays out of scope unless the several-host tests show the replicated
+design holds.
 
 ### Testing FlashStore next to nvosd
 
