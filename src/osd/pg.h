@@ -312,6 +312,8 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   rt::Task<std::vector<PushOp>> build_pushes(const hobject_t& oid, eversion_t v,
                                              bool with_clones);
   rt::Task<PushOp> build_push(const hobject_t& oid, eversion_t v);
+  // Some object of pushes could not be read (see kReadErrorAttr).
+  static bool unreadable(const std::vector<PushOp>& pushes);
   // Write pushed objects (replacing ours) into t; *absent if the source
   // did not have the object.
   bool owns(const hobject_t& o) const;

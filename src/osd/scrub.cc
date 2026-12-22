@@ -2,11 +2,14 @@
 // chunk by chunk, as Ceph's scrubber does (with its MOSDRepScrub and
 // MOSDRepScrubMap messages and ScrubMap):
 // - shallow: which objects exist, sizes, versions, xattrs;
-// - deep: also a crc32c of each copy's data and of its omap.
+// - deep: also a crc32c of each copy's data and of its omap. The data is
+//   read from the disk and checked against its stored checksums.
 // Writes to the chunk being compared wait (and the ones in flight finish
 // first), so every copy is compared at the same version. A copy that
 // differs from the majority (ties: the primary's) is an error; repair
-// replaces it with an authoritative copy, through the recovery pushes.
+// replaces it with an authoritative copy, through the recovery pushes. A
+// copy that fails its checksums is an error too, whatever the others hold,
+// and is never authoritative.
 #include <algorithm>
 #include <iostream>
 
@@ -14,6 +17,7 @@
 #include "osd/op_ctx.h"
 #include "osd/osd.h"
 #include "osd/pg.h"
+#include "osd/scrub_compare.h"
 #include "store/ceph_txn.h"
 #include "store/store.h"
 
@@ -23,56 +27,6 @@ namespace {
 constexpr uint32_t kScrubChunk = 64;
 
 bool is_pgmeta_obj(const hobject_t& o) { return o.pool >= 0 && o.oid.name.empty(); }
-
-// What must match across copies.
-struct Signature {
-  bool exists = false;
-  uint64_t size = 0;
-  std::map<std::string, ceph::bufferlist, std::less<>> attrs;
-  bool deep = false;
-  uint32_t digest = 0, omap_digest = 0;
-  bool operator==(const Signature& o) const {
-    if (exists != o.exists) return false;
-    if (!exists) return true;
-    if (size != o.size || attrs.size() != o.attrs.size()) return false;
-    for (auto& [k, v] : attrs) {
-      auto it = o.attrs.find(k);
-      if (it == o.attrs.end() || !it->second.contents_equal(v)) return false;
-    }
-    return !deep || (digest == o.digest && omap_digest == o.omap_digest);
-  }
-};
-
-Signature sig_of(const ScrubMap& m, const hobject_t& o, bool deep) {
-  Signature s;
-  auto it = m.objects.find(o);
-  if (it == m.objects.end()) return s;
-  s.exists = true;
-  s.size = it->second.size;
-  s.attrs = it->second.attrs;
-  s.deep = deep;
-  s.digest = it->second.digest;
-  s.omap_digest = it->second.omap_digest;
-  return s;
-}
-
-// What differs, for the cluster log.
-std::string diff(const Signature& a, const Signature& auth) {
-  if (!a.exists) return "missing";
-  if (!auth.exists) return "should not exist";
-  std::string out;
-  if (a.size != auth.size) out += "size " + std::to_string(a.size) + " != " + std::to_string(auth.size) + "; ";
-  for (auto& [k, v] : auth.attrs) {
-    auto it = a.attrs.find(k);
-    if (it == a.attrs.end()) out += "attr " + k + " missing; ";
-    else if (!it->second.contents_equal(v)) out += "attr " + k + " differs; ";
-  }
-  for (auto& [k, v] : a.attrs)
-    if (!auth.attrs.count(k)) out += "extra attr " + k + "; ";
-  if (a.deep && a.digest != auth.digest) out += "data digest differs; ";
-  if (a.deep && a.omap_digest != auth.omap_digest) out += "omap digest differs; ";
-  return out;
-}
 }  // namespace
 
 // ------------------------------------------------------------ requests
@@ -145,7 +99,9 @@ rt::Task<ScrubMap> PG::build_scrub_map(hobject_t start, hobject_t end, bool deep
       so.omap_digest_present = true;
       uint64_t size = on->size;
       ceph::bufferlist data;
-      int r = size ? co_await store.read(o, 0, size, &data) : 0;
+      // From the disk and checked, not read(): its buffers carry the stored
+      // crc, which would hide what the disk returned.
+      int r = size ? co_await store.read_verify(o, &data) : 0;
       if (!*alive) co_return map;
       if (r < 0 || data.length() != size) {
         so.read_error = true;
@@ -253,30 +209,23 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
       ++objects;
       std::map<pg_shard_t, Signature> sigs;
       for (auto& [s, m] : maps) sigs[s] = sig_of(m, o, deep);
-      // The authoritative copy: the largest group of equal copies that
-      // exist (ties: the primary's group).
-      pg_shard_t auth = whoami_;
-      size_t best = 0;
+      const std::optional<pg_shard_t> good = authoritative(sigs, whoami_);
+      const pg_shard_t auth = good.value_or(whoami_);
       for (auto& [s, sig] : sigs) {
-        if (!sig.exists) continue;
-        size_t n = std::count_if(sigs.begin(), sigs.end(), [&](auto& x) { return x.second == sig; });
-        if (n > best || (n == best && s == whoami_)) {
-          best = n;
-          auth = s;
-        }
-      }
-      for (auto& [s, sig] : sigs) {
-        if (sig == sigs[auth]) continue;
-        bool deep_only = sig.exists && sigs[auth].exists && sig.size == sigs[auth].size &&
-                         Signature{sig.exists, sig.size, sig.attrs} ==
-                             Signature{sigs[auth].exists, sigs[auth].size, sigs[auth].attrs};
+        if (good && sig == sigs[auth]) continue;
+        bool deep_only = sig.read_error ||
+                         (sig.exists && sigs[auth].exists && sig.size == sigs[auth].size &&
+                          Signature{sig.exists, sig.size, sig.attrs} ==
+                              Signature{sigs[auth].exists, sigs[auth].size, sigs[auth].attrs});
         (deep_only ? deep_errors : shallow_errors)++;
         std::cerr << "pg " << pgid_ << " scrub: " << o << " on osd." << s.osd << ": "
-                  << diff(sig, sigs[auth]) << "(authoritative: osd." << auth.osd << ")"
+                  << diff(sig, sigs[auth])
+                  << (good ? "(authoritative: osd." + std::to_string(auth.osd) + ")"
+                           : std::string("(no good copy)"))
                   << std::endl;
         get_clog_error() << pgid_ << " shard osd." << s.osd << " " << o << " : "
                          << diff(sig, sigs[auth]);
-        if (repair && co_await repair_copy(o, auth, s) == 0) ++fixed;
+        if (repair && good && co_await repair_copy(o, auth, s) == 0) ++fixed;
         if (!live()) {
           if (*alive) finish(false);
           co_return;
@@ -369,6 +318,7 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
   std::vector<PushOp> pushes;
   pushes.push_back(co_await build_push(o, v));
   if (!live()) co_return -EAGAIN;
+  if (unreadable(pushes)) co_return -EIO;  // ours is the bad one: keep theirs
   if (pushes.back().attrset.count("@absent")) {
     // auth (we) does not have it: remove the copy.
     auto rm = ceph::make_message<MOSDPGBackfillRemove>(spg_t(pgid_.pgid, bad.shard),

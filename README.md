@@ -1,5 +1,9 @@
 # nvosd (working name)
 
+> **Warning: this is an experimental project, not for production use.**
+> It can lose or corrupt data, and the on-disk format may change without an
+> upgrade path. Use it only on test clusters, with data you can afford to lose.
+
 A Ceph OSD for NVMe, built for the lowest 4K replicated write latency.
 C++, reusing Ceph's own code (LGPL). Design, what was built, and how to
 test it: `docs/DESIGN.md`.

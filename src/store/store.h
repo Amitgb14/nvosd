@@ -341,6 +341,15 @@ class Store {
   rt::Task<int> read(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
     co_return co_await read(ghobject_t(o), off, len, out);
   }
+  // The whole object, for deep scrub: always from the disk, never the data
+  // cache, with every allocation it uses checked against the crc32c stored
+  // when it was written. -EIO if one does not match. (read() only attaches
+  // the stored crc to the buffers: their crc32c() then says what was
+  // written, not what the disk returned.)
+  rt::Task<int> read_verify(const hobject_t& o, ceph::bufferlist* out);
+  // Where the object's byte at off is on the device, or -1 (a hole, or no
+  // such object). For tests and tools that damage the disk itself.
+  int64_t disk_offset(const hobject_t& o, uint64_t off) const;
   // [off, off + len) of o into *out without I/O, when every piece of it
   // is in the data cache (holes read as zeros; nothing past the end):
   // true. Else false and nothing done: read() it. With

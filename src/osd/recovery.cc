@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <iostream>
 
+#include "common/errno.h"
 #include "include/Context.h"
 #include "osd/op_ctx.h"
 #include "osd/osd.h"
@@ -26,8 +27,14 @@ namespace nvosd::osd {
 namespace {
 // Set on a push when the source does not have the object.
 constexpr const char* kAbsentAttr = "@absent";
+// Set too when the source has the object but could not read it. Such a push
+// says nothing about the object: never remove another copy because of it.
+// (With kAbsentAttr, so that an OSD that does not know this one does not
+// take the push for an empty object.)
+constexpr const char* kReadErrorAttr = "@read_error";
 constexpr size_t kRecoveryParallel = 8;
 constexpr uint32_t kBackfillBatch = 64;
+constexpr auto kReadErrorRetry = std::chrono::seconds(30);
 
 bool is_pgmeta(const hobject_t& o) { return o.pool >= 0 && o.oid.name.empty(); }
 
@@ -95,6 +102,7 @@ bool PG::should_send_op(pg_shard_t peer, const hobject_t& oid) const {
 
 rt::Task<PushOp> PG::build_push(const hobject_t& oid, eversion_t v) {
   store::Store& store = osd_.store();
+  auto alive = alive_;
   PushOp p;
   p.soid = oid;
   p.version = v;
@@ -125,12 +133,23 @@ rt::Task<PushOp> PG::build_push(const hobject_t& oid, eversion_t v) {
       p = PushOp();
       p.soid = oid;
       p.attrset[kAbsentAttr];
+      if (*alive && store.lookup(oid)) {  // else removed while we read it
+        p.attrset[kReadErrorAttr];
+        get_clog_error() << pgid_ << " cannot read " << oid << ": " << cpp_strerror(r < 0 ? r : -EIO);
+        std::cerr << "pg " << pgid_ << ": cannot read " << oid << ": "
+                  << cpp_strerror(r < 0 ? r : -EIO) << std::endl;
+      }
       co_return p;
     }
     p.data.claim_append(bl);
   }
   p.data_included = std::move(ranges);
   co_return p;
+}
+
+bool PG::unreadable(const std::vector<PushOp>& pushes) {
+  return std::any_of(pushes.begin(), pushes.end(),
+                     [](const PushOp& p) { return p.attrset.count(kReadErrorAttr) > 0; });
 }
 
 rt::Task<std::vector<PushOp>> PG::build_pushes(const hobject_t& oid, eversion_t v,
@@ -376,6 +395,8 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
     } else {
       auto pushes = co_await build_pushes(oid, item.need, true);
       if (!live()) co_return kCancelled;
+      // Still missing there: the replica must not count it as recovered.
+      if (unreadable(pushes)) co_return -EIO;
       auto m = ceph::make_message<MOSDPGPush>();
       m->from = whoami_;
       m->pgid = spg_t(pgid_.pgid, peer.shard);
@@ -559,18 +580,21 @@ rt::Task<void> PG::backfill_loop() {
         hobject_t h = head_of(o);
         if (heads.empty() || heads.back() != h) heads.push_back(h);
       }
+      bool read_error = false;
       for (size_t i = 0; i < heads.size();) {
         size_t n = std::min(kRecoveryParallel, heads.size() - i);
         rt::WaitGroup wg;
         wg.add(n);
         for (size_t j = 0; j < n; ++j)
-          rt::spawn_fn([this, alive, gen, osd, peer, tpg, &wg, &pushed, &theirs,
+          rt::spawn_fn([this, alive, gen, osd, peer, tpg, &wg, &pushed, &theirs, &read_error,
                         h = heads[i + j]]() -> rt::Task<void> {
             co_await osd->lock_object(h);
             if (*alive && gen == rec_gen_) {
               auto pushes = co_await build_pushes(h, eversion_t(), true);
               if (*alive && gen == rec_gen_) {
-                if (pushes.back().attrset.count(kAbsentAttr)) {
+                if (unreadable(pushes)) {
+                  read_error = true;  // leave theirs alone
+                } else if (pushes.back().attrset.count(kAbsentAttr)) {
                   // Deleted since we listed it: theirs goes, clones too.
                   auto rm = ceph::make_message<MOSDPGBackfillRemove>(tpg, get_osdmap_epoch());
                   for (auto& [o, v] : theirs)
@@ -597,6 +621,13 @@ rt::Task<void> PG::backfill_loop() {
         co_await wg.wait();
         if (!live()) co_return;
         i += n;
+      }
+      if (read_error) {
+        // The target does not have the whole batch, so it must not be taken
+        // for complete: stay in backfill, and do the batch again later.
+        co_await osd->reactor().sleep_for(kReadErrorRetry);
+        if (!live()) co_return;
+        continue;
       }
       if (last) break;
       // The batch is on the target now (through its last object's head).

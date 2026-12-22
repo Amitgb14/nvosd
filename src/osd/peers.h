@@ -75,8 +75,13 @@ class Peers {
   // Peers to heartbeat (from the PGs); every up OSD is added while the
   // set is smaller than osd_heartbeat_min_peers, as Ceph does.
   void set_hb_peers(uint64_t owner, std::set<int> peers);
-  void handle_ping(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDPing> m);
+  void handle_ping(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDPing> m,
+                   rt::Clock::time_point now = rt::Clock::now());
+  // One round every osd_heartbeat_interval.
   rt::Task<void> heartbeat_loop();
+  // A round: ping the peers to heartbeat, and report the ones that have not
+  // answered for osd_heartbeat_grace.
+  void heartbeat_round(rt::Clock::time_point now);
   void shutdown();
 
   ceph::signedspan mnow() const { return hb_.mnow(); }
@@ -99,7 +104,8 @@ class Peers {
   };
   struct Peer {
     Chan ch[2];
-    // Heartbeat state.
+    // Heartbeat state. first_tx: when we began to ping it, unset while it is
+    // not a peer to heartbeat.
     rt::Clock::time_point first_tx{}, last_rx{};
     bool reported = false;
     HeartbeatStampsRef hb_stamps;
@@ -110,6 +116,7 @@ class Peers {
   rt::Task<void> connect(int osd, Channel ch, uint64_t gen);
   std::set<int> hb_targets() const;
   void check_failures(rt::Clock::time_point now);
+  void send_alive(int osd);
 
   CephContext* cct_;
   int whoami_;
@@ -121,6 +128,7 @@ class Peers {
   epoch_t up_epoch_ = 0;
   std::map<int, Peer> peers_;
   std::map<uint64_t, std::set<int>> hb_by_owner_;  // owner (a PG) -> peers
+  rt::Clock::time_point last_round_ = rt::Clock::now();
   bool stopping_ = false;
   unsigned core_ = 0, cores_ = 1;
   Stats stats_;

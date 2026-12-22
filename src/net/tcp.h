@@ -21,6 +21,7 @@ struct NetError : std::runtime_error {
 
 class TcpStream {
  public:
+  // Owns fd, also when it throws.
   TcpStream(rt::Reactor& r, int fd);
   ~TcpStream();
   TcpStream(const TcpStream&) = delete;
@@ -45,7 +46,7 @@ class TcpStream {
 
   rt::Reactor& r_;
   int fd_;
-  rt::FdWatch* w_;
+  rt::FdWatch* w_ = nullptr;
   std::unique_ptr<char[]> rbuf_;
   size_t rstart_ = 0, rend_ = 0;
   static constexpr size_t kRbufSize = 64 * 1024;
@@ -65,13 +66,20 @@ class TcpListener {
   ~TcpListener();
   int port() const { return port_; }
   // Accept one connection; returns a non-blocking fd with TCP_NODELAY set.
+  // Throws NetError (out of file descriptors or memory, for one): the
+  // listener is still good, and a later call may succeed.
+  // Returns -1 if the listener is destroyed meanwhile.
   rt::Task<int> accept();
+  // False once the listener is destroyed (outlives it).
+  std::shared_ptr<const bool> open() const { return open_; }
 
  private:
   rt::Reactor& r_;
   int fd_;
   int port_;
   rt::FdWatch* w_;
+  // Cleared by the destructor, for an accept() it leaves waiting.
+  std::shared_ptr<bool> open_ = std::make_shared<bool>(true);
 };
 
 }  // namespace nvosd::net
