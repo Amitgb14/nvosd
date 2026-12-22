@@ -30,6 +30,7 @@
 #include "messages/MOSDOp.h"
 #include "msg/msg_types.h"
 #include "net/msgr2.h"
+#include "osd/boot_state.h"
 #include "osd/OSDMap.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/mon_session.h"
@@ -288,7 +289,7 @@ class Osd {
   std::deque<ceph::ref_t<MOSDMap>> map_queue_;
   bool map_busy_ = false;
   epoch_t trim_lower_bound_ = 1;
-  bool boot_sent_ = false;
+  BootState boot_;  // core 0
   bool up_ = false;
   bool stopping_ = false;
   epoch_t up_epoch_ = 0;
