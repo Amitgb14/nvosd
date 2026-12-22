@@ -307,7 +307,7 @@ int main(int argc, const char** argv) {
   nvosd::osd::OsdStats st;
   for (auto& o : osds) st += o->stats();
   std::cout << "ops " << st.ops << " (writes " << st.writes << ", reads " << st.reads
-            << ", errors " << st.errors << ", misdirected " << st.misdirected << ")";
+            << ", not found " << st.not_found << ", errors " << st.errors << ", misdirected " << st.misdirected << ")";
   if (ncores > 1) std::cout << "; " << st.forwarded << " messages passed between cores";
   if (st.failsafe_drops) std::cout << "; " << st.failsafe_drops << " writes dropped (failsafe full)";
   std::cout << "; writes pipelined " << st.pipelined << ", not " << st.unpipelined_writes << " (flags 0x"

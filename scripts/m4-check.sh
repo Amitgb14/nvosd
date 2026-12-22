@@ -13,8 +13,9 @@
 #   crash     SIGKILL of an OSD during writes; then SIGKILL of a recovery
 #             source while another OSD recovers from it
 #   scrub     deep scrub finds damage made offline on replica copies (data,
-#             xattr, omap, a deleted copy; nvosd-store), repair fixes it,
-#             a new deep scrub finds nothing
+#             xattr, omap, a deleted copy, bytes changed on the disk under
+#             the store; nvosd-store), repair fixes it, a new deep scrub
+#             finds nothing
 #   thrash    random stops and SIGKILLs of one or two OSDs at a time during
 #             writes (THRASH rounds, default 12); then every PG deep-scrubbed
 #             with no errors and every OSD checked alone
@@ -189,19 +190,20 @@ if [[ $WHAT == all || $WHAT == scrub ]]; then
   victims=()
   for o in "${names[@]}"; do
     c osd map $POOL "$o" | grep -q "($pg)" && victims+=("$o")
-    [[ ${#victims[@]} == 4 ]] && break
+    [[ ${#victims[@]} == 5 ]] && break
   done
-  [[ ${#victims[@]} == 4 ]] || fail "not enough objects in $pg"
+  [[ ${#victims[@]} == 5 ]] || fail "not enough objects in $pg"
   "$T" "build/cluster/osd/$rep/block" corrupt "$(pool_id)" "${victims[0]}" >/dev/null
   "$T" "build/cluster/osd/$rep/block" setattr "$(pool_id)" "${victims[1]}" k0 tampered >/dev/null
   "$T" "build/cluster/osd/$rep/block" setomap "$(pool_id)" "${victims[2]}" m1 tampered >/dev/null
   "$T" "build/cluster/osd/$rep/block" rm "$(pool_id)" "${victims[3]}" >/dev/null
+  "$T" "build/cluster/osd/$rep/block" rot "$(pool_id)" "${victims[4]}" >/dev/null
   start_small "$rep"
   wait_clean || fail "not clean after damaging osd.$rep"
   scrub_pool || fail "deep scrub did not finish"
   read -r e i < <(scrub_errors)
-  [[ $e == 4 && $i == 1 ]] || fail "deep scrub found $e errors in $i PGs (want 4 in 1)"
-  ok "deep scrub found the 4 damaged copies on osd.$rep"
+  [[ $e == 5 && $i == 1 ]] || fail "deep scrub found $e errors in $i PGs (want 5 in 1)"
+  ok "deep scrub found the 5 damaged copies on osd.$rep"
   scrub_pool repair || fail "repair did not finish"
   scrub_pool || fail "deep scrub after repair did not finish"
   read -r e i < <(scrub_errors)

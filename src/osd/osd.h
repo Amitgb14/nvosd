@@ -60,7 +60,7 @@ struct OsdConfig {
 };
 
 struct OsdStats {
-  uint64_t ops = 0, writes = 0, reads = 0, errors = 0, misdirected = 0, waited_for_map = 0;
+  uint64_t ops = 0, writes = 0, reads = 0, errors = 0, not_found = 0, misdirected = 0, waited_for_map = 0;
   uint64_t waited_for_pg = 0, dup_ops = 0, fanout_replies = 0, fanout_acks = 0, pipelined = 0, unpipelined_writes = 0, last_unpipelined_flags = 0, snaps_trimmed = 0, recovery_waits = 0;
   uint64_t forwarded = 0;  // messages posted to another core
   uint64_t failsafe_drops = 0;  // writes dropped: this core's store past the failsafe full ratio

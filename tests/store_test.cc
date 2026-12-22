@@ -1466,3 +1466,107 @@ TEST_F(StoreTest, CheckpointSlotsFollowTheDevice) {
 }
 
 }  // namespace
+
+// Deep scrub's read: the stored crc and the data cache must not hide what is
+// on the disk.
+TEST_F(StoreTest, ReadVerifyFindsDamageOnDisk) {
+  auto whole = obj("whole"), pieces = obj("pieces"), copy = obj("copy"), other = obj("other");
+  std::string d(1 << 20, 0), e;
+  std::mt19937 rng(7);
+  for (auto& c : d) c = char(rng());
+  auto damage = [&](int64_t at) {
+    ASSERT_GE(at, 0);
+    int fd = ::open(path.c_str(), O_RDWR);
+    ASSERT_GE(fd, 0);
+    char c;
+    ASSERT_EQ(::pread(fd, &c, 1, at), 1);
+    c ^= 1;
+    ASSERT_EQ(::pwrite(fd, &c, 1, at), 1);
+    ::fsync(fd);
+    ::close(fd);
+  };
+  auto verify = [&](Store& s, const hobject_t& o, std::string* out) -> rt::Task<int> {
+    ceph::bufferlist b;
+    int r = co_await s.read_verify(o, &b);
+    *out = str(b);
+    co_return r;
+  };
+  int64_t at_whole = 0, at_shared = 0;
+  std::string expect;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    Txn t;
+    t.write(whole, 0, bl(d));
+    t.write(other, 0, bl("short"));
+    // Overwritten in the middle (pieces of one allocation), then a hole and
+    // an unaligned end.
+    t.write(pieces, 0, bl(d.substr(0, 300000)));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    Txn t2;
+    t2.write(pieces, 5000, bl("overwritten"));
+    t2.write(pieces, 400001, bl("end"));
+    t2.truncate(pieces, 500000);
+    EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+    Txn t3;
+    t3.clone(pieces, copy);
+    EXPECT_EQ(co_await s->commit(std::move(t3)), 0);
+    expect = co_await read_all(*s, pieces);
+    EXPECT_EQ(expect.size(), 500000u);
+    for (auto* o : {&pieces, &copy}) {
+      EXPECT_EQ(co_await verify(*s, *o, &e), 0);
+      EXPECT_TRUE(e == expect);
+    }
+    EXPECT_EQ(co_await verify(*s, whole, &e), 0);
+    EXPECT_TRUE(e == d);
+    EXPECT_EQ(co_await verify(*s, obj("none"), &e), -ENOENT);
+    EXPECT_EQ(s->disk_offset(pieces, 350000), -1);  // the hole
+    EXPECT_EQ(s->disk_offset(obj("none"), 0), -1);
+
+    // Damaged while the good data is in the cache: read() still returns
+    // that, read_verify() goes to the disk.
+    EXPECT_EQ(co_await read_all(*s, whole), d);
+    at_whole = s->disk_offset(whole, 700000);
+    damage(at_whole);
+    EXPECT_TRUE(co_await read_all(*s, whole) == d);
+    EXPECT_EQ(co_await verify(*s, whole, &e), -EIO);
+    at_shared = s->disk_offset(copy, 200000);
+    co_await s->close();
+  });
+  damage(at_shared);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_EQ(co_await verify(*s, whole, &e), -EIO);
+    // Both objects sharing the damaged allocation; not the ones next to it.
+    EXPECT_EQ(co_await verify(*s, pieces, &e), -EIO);
+    EXPECT_EQ(co_await verify(*s, copy, &e), -EIO);
+    EXPECT_EQ(co_await verify(*s, other, &e), 0);
+    EXPECT_EQ(e, "short");
+    // Written again (as repair does), it is good again.
+    Txn t;
+    t.remove(whole);
+    t.write(whole, 0, bl(d));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    EXPECT_EQ(co_await verify(*s, whole, &e), 0);
+    EXPECT_TRUE(e == d);
+    co_await s->close();
+  });
+}
+
+TEST_F(StoreTest, ReadVerifyOfInlineData) {
+  opts.inline_max = 4096;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    Txn t;
+    t.write(obj("a"), 0, bl("in the log"));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    for (int i = 0; i < 2; ++i) {  // in the log, then moved to the data region
+      ceph::bufferlist b;
+      EXPECT_EQ(co_await s->read_verify(obj("a"), &b), 0);
+      EXPECT_EQ(str(b), "in the log");
+      co_await s->checkpoint();
+    }
+    co_await s->close();
+  });
+}

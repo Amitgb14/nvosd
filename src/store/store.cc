@@ -2071,6 +2071,54 @@ struct Store::Impl {
     co_return 0;
   }
 
+  rt::Task<int> read_verify(const hobject_t& o, ceph::bufferlist* out) {
+    auto it = objects.find(o);
+    if (it == objects.end()) co_return -ENOENT;
+    // Copied: the object may change while we wait for the disk. Its blocks
+    // stay as they are until we finish (active_reads).
+    const uint64_t size = it->second.size, tail = tail_v;
+    const std::map<uint64_t, Extent> extents = it->second.extents;
+    ++active_reads;
+    int rc = 0;
+    uint64_t at = 0;
+    auto zeros = [&](uint64_t n) {
+      if (n == 0) return;
+      ceph::bufferptr z = ceph::buffer::create(n);
+      z.zero();
+      out->append(std::move(z));
+    };
+    ceph::bufferptr buf;  // the allocation read last: pieces of one are often neighbours
+    uint64_t have = UINT64_MAX;
+    for (auto& [off, e] : extents) {
+      if (off >= size) break;
+      if (e.alloc != have) {
+        const uint64_t n = uint64_t(e.alloc_blocks) * kBlock;
+        buf = ceph::bufferptr(ReadBufPool::get(read_bufs, n));
+        have = e.alloc;
+        rc = co_await pread_all(buf.c_str(), n, e.alloc);
+        if (rc < 0) break;
+        if (crc(buf.c_str(), n) != e.crc) {
+          // Inline data whose log space a checkpoint freed meanwhile: it
+          // has moved, not rotted. Again, from its new place.
+          rc = in_log(e.alloc) && tail_v != tail ? -EAGAIN : -EIO;
+          break;
+        }
+      }
+      zeros(off - at);  // a hole
+      const uint64_t n = std::min<uint64_t>(e.len, size - off);
+      out->append(ceph::bufferptr(buf, e.skip, n));
+      at = off + n;
+    }
+    if (rc == 0) zeros(size - at);
+    --active_reads;
+    release_frees();
+    if (rc == -EAGAIN) {
+      out->clear();
+      co_return co_await read_verify(o, out);
+    }
+    co_return rc;
+  }
+
 };
 
 Store::Store(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -2371,6 +2419,20 @@ rt::Task<int> Store::commit(Txn txn) { co_return co_await impl_->commit(std::mov
 
 rt::Task<int> Store::read(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
   co_return co_await impl_->read(o, off, len, out);
+}
+
+rt::Task<int> Store::read_verify(const hobject_t& o, ceph::bufferlist* out) {
+  co_return co_await impl_->read_verify(o, out);
+}
+
+int64_t Store::disk_offset(const hobject_t& o, uint64_t off) const {
+  const Onode* on = lookup(o);
+  if (!on) return -1;
+  auto e = on->extents.upper_bound(off);
+  if (e == on->extents.begin()) return -1;
+  --e;
+  if (off >= e->first + e->second.len) return -1;
+  return int64_t(impl_->base + e->second.alloc + e->second.skip + (off - e->first));
 }
 
 int Store::read_now(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {

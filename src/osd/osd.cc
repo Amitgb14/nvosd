@@ -67,7 +67,7 @@ bool is_pgmeta(const hobject_t& o) { return o.pool >= 0 && o.oid.name.empty(); }
 }  // namespace
 
 OsdStats& OsdStats::operator+=(const OsdStats& o) {
-  ops += o.ops; writes += o.writes; reads += o.reads; errors += o.errors;
+  ops += o.ops; writes += o.writes; reads += o.reads; errors += o.errors; not_found += o.not_found;
   misdirected += o.misdirected; waited_for_map += o.waited_for_map;
   waited_for_pg += o.waited_for_pg; dup_ops += o.dup_ops; fanout_replies += o.fanout_replies; fanout_acks += o.fanout_acks; pipelined += o.pipelined; unpipelined_writes += o.unpipelined_writes; last_unpipelined_flags |= o.last_unpipelined_flags; snaps_trimmed += o.snaps_trimmed;
   recovery_waits += o.recovery_waits; forwarded += o.forwarded; failsafe_drops += o.failsafe_drops;
@@ -1455,7 +1455,8 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   bool fanout = false;
   auto reply = [&](int r, eversion_t v, version_t uv) {
     ++stats_.ops;
-    if (r < 0) ++stats_.errors;
+    if (r == -ENOENT) ++stats_.not_found;  // an answer, not a fault
+    else if (r < 0) ++stats_.errors;
     auto m = ceph::make_message<MOSDOpReply>(op.get(), r, epoch(),
                                             CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, r < 0);
     m->set_reply_versions(v, uv);
@@ -1723,7 +1724,7 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           auto v = ctx.getattr(user_attr(name));
           if (!v) { r = -ENODATA; break; }
           o.outdata = std::move(*v);
-          r = o.outdata.length();
+          o.op.xattr.value_len = o.outdata.length();  // the result stays 0, as Ceph
           break;
         }
         case CEPH_OSD_OP_GETXATTRS: {
