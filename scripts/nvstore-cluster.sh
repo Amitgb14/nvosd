@@ -12,8 +12,10 @@
 #   scripts/nvstore-cluster.sh kill-osd N / stop-osd N / start-osd N / osd-dir N
 #
 # Environment: CLUSTER_DIR (default build/nvstore-cluster), BIN (Ceph's
-# build bin/), OBJECTSTORE (nvstore|bluestore, for ceph-osd; or nvosd to run
-# nvosd's own nvosd-osd, NVOSD_OSD, instead), OSDS (2), OSD_SIZE (8G),
+# build bin/), OBJECTSTORE (nvstore|bluestore, for ceph-osd; nvosd to run
+# nvosd's own nvosd-osd, NVOSD_OSD, instead; or flashstore to run croit's
+# FlashStore OSD, built with its `lab` feature for file devices, from
+# FLASHSTORE_BIN), OSDS (2), OSD_SIZE (8G),
 # NVSTORE_SHARDS (1), PORT (first of ten ports; 41000), BIND_PORTS (below),
 # ZERO_FILL (1: write
 # zeros over an nvstore image before mkfs; see below).
@@ -38,6 +40,13 @@ port=${PORT:-${CONCH_PORT:-41000}}
 bind=${BIND_PORTS:-$((port + 1))-$((port + 9))}
 conf=$dir/ceph.conf
 nvosd_osd=${NVOSD_OSD:-$root/build/nvosd/tools/osd/nvosd-osd}
+# croit-flashstore-osd and croit-flashstore-tool, built from croit's source
+# (github.com/croit/ceph-rust) with
+#   cargo build --release -p croit-flashstore-osd --features knet,mimalloc,lab
+#   cargo build --release -p croit-flashstore-tool --features mimalloc
+# The released packages have no file device. One OSD gets four ports, so ten
+# ports hold two OSDs: the manager's first, then 4 per OSD.
+fs_bin=${FLASHSTORE_BIN:-$root/build/flashstore}
 
 export LD_LIBRARY_PATH=$build/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 export PYTHONPATH=$build/lib/cython_modules/lib.3:$src/src/pybind${PYTHONPATH:+:$PYTHONPATH}
@@ -84,7 +93,7 @@ mgr_initial_modules =
 mgr_data = $dir/mgr.\$id
 mon_data = $dir/mon.\$id
 osd_data = $dir/osd.\$id
-osd_objectstore = ${store/nvosd/nvstore}
+osd_objectstore = $(case $store in nvosd|flashstore) echo nvstore ;; *) echo "$store" ;; esac)
 nvstore_block_size = $(size_bytes "$osd_size")
 nvstore_shards = $shards
 nvstore_durability = flush
@@ -97,6 +106,12 @@ EOF
 
 start_osd() {
   local id=$1
+  if [[ -d $dir/fs/ceph-$id ]]; then  # FlashStore: four ports from flashstore_port_base
+    nohup "$fs_bin/croit-flashstore-osd" run --id "$id" --conf "$conf" \
+      --set osd_data="$dir/fs/ceph-$id" -f >"$dir/log/flashstore.$id.log" 2>&1 &
+    echo $! >"$dir/run/osd.$id.pid"
+    return
+  fi
   if [[ -d $dir/nvosd/$id ]]; then  # nvosd's own OSD: one port, in the foreground
     nohup "$nvosd_osd" --osd-data "$dir/nvosd/$id" -c "$conf" --addr 127.0.0.1 \
       --port $((${bind%-*} + 1 + id)) --durability flush >"$dir/log/nvosd-osd.$id.log" 2>&1 &
@@ -110,9 +125,10 @@ start() {
   if [[ -f $conf ]]; then  # made before: just start the daemons
     "$bin/ceph-mon" -i a -c "$conf"
     "$bin/ceph-mgr" -i x -c "$conf"
-    for d in "$dir"/osd.* "$dir"/nvosd/*; do
+    for d in "$dir"/osd.* "$dir"/nvosd/* "$dir"/fs/ceph-*; do
       [[ -d $d ]] || continue
       local n=${d##*/}
+      n=${n#ceph-}
       start_osd "${n#osd.}"
     done
     return
@@ -129,6 +145,25 @@ start() {
   "$bin/ceph-mgr" -i x -c "$conf"
   for ((i = 0; i < nosd; i++)); do
     local uuid id
+    if [[ $store == flashstore ]]; then
+      # The tool registers the OSD with the monitor itself. A zero-filled
+      # image and --no-discard, for the reason given for nvstore below
+      # (FlashStore's own prepare would punch holes in all of it).
+      mkdir -p "$dir/fs"
+      cat >>"$conf" <<EOF
+[osd.$i]
+flashstore_port_base = $((${bind%-*} + 1 + 4 * i))
+flashstore_cores = $shards
+flashstore_hugepages_mb = 0
+EOF
+      dd if=/dev/zero of="$dir/fs/block$i" bs=16M count=$(($(size_bytes "$osd_size") >> 24)) \
+        oflag=direct status=none
+      "$fs_bin/croit-flashstore-tool" prepare --dev "file:$dir/fs/block$i" --id "$i" \
+        --store-shards "$shards" --no-discard --conf "$conf" --mon-host "v2:127.0.0.1:$port" \
+        --osd-data-root "$dir/fs" >"$dir/log/flashstore.$i.prepare" 2>&1
+      start_osd "$i"
+      continue
+    fi
     uuid=$(uuidgen)
     id=$(ceph osd new "$uuid")
     if [[ $store == nvosd ]]; then
@@ -192,7 +227,8 @@ case ${1:-} in
     kill "$pid"
     for ((t = 0; t < 120; t++)); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
     rm -f "$dir/run/osd.$2.pid" ;;
-  osd-dir) [[ -d $dir/osd.$2 ]] && echo "$dir/osd.$2" || echo "$dir/nvosd/$2" ;;
+  osd-dir)
+    for d in "$dir/osd.$2" "$dir/nvosd/$2" "$dir/fs/ceph-$2"; do [[ -d $d ]] && echo "$d" && break; done ;;
   start-osd) start_osd "$2" ;;
   *) sed -n '2,20p' "$0"; exit 1 ;;
 esac
