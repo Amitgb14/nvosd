@@ -384,6 +384,47 @@ Each step ends with something that runs.
    write synchronously on the OSD's core and completes writes after one
    fdatasync per batch, not its production path (SPDK or io_uring on a raw
    drive), which this host cannot run: not a verdict on FlashStore.
+
+   **Measured again on 2026-12-22**, nvstore against BlueStore only, with
+   the on-disk index (store format 7) and shared log records, `main` at
+   bcc07da. Mean of 3 runs, the lowest and highest in brackets:
+
+   | Workload | BlueStore | nvstore | nvstore / BlueStore |
+   |---|---|---|---|
+   | 4 MiB writes, 16 in flight | 1.77 GB/s (1.70-1.88) | 1.95 (1.79-2.17) | 1.10, ranges overlap |
+   | 4 MiB reads, sequential | 3.95 GB/s (3.84-4.07) | 3.84 (3.53-4.00) | 0.97, ranges overlap |
+   | 4 MiB reads, random | 5.50 GB/s (5.31-5.84) | **8.11** (7.53-8.40) | 1.48 |
+   | 16 MiB writes, 8 in flight | 1.65 GB/s (1.61-1.69) | 1.69 (1.68-1.72) | 1.03, ranges overlap |
+   | 16 MiB reads | 2.42 GB/s (2.36-2.53) | **2.83** (2.74-2.93) | 1.17 |
+   | 4 KiB writes, 32 in flight | 3,001 IOPS (2,585-3,226) | **4,003** (3,531-4,899) | 1.33 |
+   | 4 KiB reads, random, 32 in flight | 145,381 IOPS (143,235-146,753) | 146,593 (146,002-147,598) | 1.01, ranges overlap |
+
+   4 KiB, one at a time (`bench/lat.py`, 6 s each), in µs:
+
+   | Operation | BlueStore avg | nvstore avg | BlueStore p99 | nvstore p99 |
+   |---|---|---|---|---|
+   | Write, new object | 5,663 (3,863-6,576) | **2,599** (2,317-2,940) | 11,037 | **6,385** |
+   | Overwrite | 4,359 (4,219-4,455) | **2,024** (1,962-2,124) | 8,758 | **4,843** |
+   | Random read | 94 (94-94) | 89 (89-91) | 141 | 146 |
+
+   nvstore is clearly ahead on small writes, random 4 MiB reads and 16 MiB
+   reads. Large writes, sequential 4 MiB reads and 4 KiB reads are about
+   level; the 11% it was behind on 4 KiB random reads is gone. An OSD held
+   443 MiB of memory at the end on nvstore and 225 on BlueStore, both under
+   the same `osd_memory_target`.
+
+   Setup: `scripts/nvstore-bench.sh` with 8 s a workload, on two OSDs of
+   3 GiB, pool size 2, flushes on. The same `ceph-osd` binary ran both
+   stores. Fresh cluster for each run, in the order nvstore, BlueStore,
+   BlueStore, nvstore, nvstore, BlueStore. Unlike `nvstore-cluster.sh` as
+   it is: BlueStore's images were zero-filled too, `osd_memory_target` was
+   2 GiB, and each OSD had two physical cores of its own (`taskset`), apart
+   from the client and the monitor.
+   Limits: one host, image files on one consumer NVMe drive without
+   power-loss protection, so the write latencies are mostly its flushes. No
+   recovery, no nearly full store, and data sets under 1 GiB. The absolute
+   numbers are not comparable with the table above, which had no CPU
+   pinning and 15 s runs.
 6. **Memory and checksums.** Measure the index's memory; decide data
    pools only or an on-disk omap. Per-4 KiB read checksums.
    *Done.* Measured with the store alone: about 1,350 bytes of memory per
