@@ -118,7 +118,7 @@ run here.
 | RBD | Yes, and its own Rust client libraries (librustyrados, librustyrbd) | Yes, with stock cls_rbd and cls_lock; snapshots |
 | RGW, CephFS | Not measured; Rust versions planned for Q1 2027 | Not in scope |
 | Recovery, backfill, scrub | Not documented | Done; `scripts/m4-check.sh` |
-| Mixed PGs with classic OSDs | Yes | No; pools of nvosd OSDs only |
+| Mixed PGs with classic OSDs | Yes | No; pools of nvosd OSDs only. nvosd refuses a mixed PG: its I/O waits, with a cluster log error |
 | Migration from BlueStore | Wipe a drive, bring it back as FlashStore, backfill | Data move between pools |
 | Ceph releases | 21.2.0 (the product page also lists 20.2.5 and 20.2.4) | 21.2.0 |
 | Delivery | Unsigned packages for Debian, Ubuntu and Alma on GitHub; no fee | Source only, private repository |
@@ -231,6 +231,14 @@ scripts/test-cluster.sh ceph osd crush rule create-replicated nv default osd nvo
 scripts/test-cluster.sh ceph osd pool create nv3 32 32 replicated nv
 ```
 
+Before adding any other kind of OSD, keep every pool on one kind. The
+default CRUSH rule takes any OSD, and the manager's `.mgr` pool uses it
+(`quickstart.sh` does this):
+
+```
+scripts/test-cluster.sh ceph osd pool set .mgr crush_rule nv
+```
+
 For a comparison on the same drive, `scripts/test-cluster.sh
 bluestore-create 4` adds a classic BlueStore OSD (and `bluestore-start ID
 nosync` runs it without flushes, matching nvosd's lab mode).
@@ -242,6 +250,7 @@ nobody has yet run them from scratch on another machine.
 
 | Check | Command | Shows |
 | --- | --- | --- |
+| Mixed clusters | `scripts/mixed-check.sh` | a pool moved between nvosd and BlueStore OSDs waits, nothing crashes, and it comes back with its data |
 | Unit tests | `rt_test`, `store_test` | runtime and store, including crash and replay |
 | Placement | `scripts/m0-check.sh` | CRUSH placement matches Ceph's |
 | RBD | `scripts/m3-check.sh` (pools `nvrbd`, `nvsnap`) | librbd, locks, watch/notify, snapshots |

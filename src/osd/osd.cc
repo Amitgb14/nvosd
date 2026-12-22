@@ -14,6 +14,7 @@
 #include "messages/MOSDBeacon.h"
 #include "messages/MOSDBoot.h"
 #include "messages/MOSDScrub2.h"
+#include "messages/MLog.h"
 #include "messages/MOSDMarkMeDown.h"
 #include "messages/MOSDOpReply.h"
 #include "net/fanout.h"
@@ -32,6 +33,7 @@
 #include "osd/op_ctx.h"
 #include "osd/watch.h"
 #include "osd/osd_perf_counters.h"
+#include "osd/mixed_pg.h"
 #include "osd/pg.h"
 #include "store/ceph_txn.h"
 
@@ -282,7 +284,38 @@ bool Osd::ack_client(const osd_reqid_t& reqid, eversion_t v) {
 }
 
 void Osd::send_to_osd(int osd, ceph::ref_t<Message> m) {
-  if (peers_) peers_->send(osd, std::move(m));
+  if (!peers_ || refuse_mixed(osd, *m)) return;
+  peers_->send(osd, std::move(m));
+}
+
+bool Osd::refuse_mixed(int peer, const Message& m) {
+  if (!map_ || may_exchange(*map_, peer, m)) return false;
+  spg_t pgid;
+  pg_of(m, &pgid);
+  report_mixed(pgid.pgid, peer);
+  return true;
+}
+
+void Osd::report_mixed(pg_t pgid, int peer) {
+  auto now = rt::Clock::now();
+  auto [it, first] = mixed_reported_.try_emplace(pgid, now);
+  if (!first && now - it->second < std::chrono::minutes(1)) return;
+  it->second = now;
+  std::ostringstream s;
+  s << "pg " << pgid << " is shared by osd." << cfg_.whoami << " (nvosd) and osd." << peer
+    << " (not nvosd), which is not supported: it waits, with its data untouched, until its "
+    << "pool's CRUSH rule takes OSDs of one kind only (the kind that has the data)";
+  std::cerr << s.str() << std::endl;
+  LogEntry e;
+  e.name = cct_->_conf->name;
+  e.rank = entity_name_t::OSD(cfg_.whoami);
+  e.addrs = cfg_.public_addrs;
+  e.stamp = ceph_clock_now();
+  e.seq = ++sh_.clog_seq;
+  e.prio = CLOG_ERROR;
+  e.msg = s.str();
+  e.channel = CLOG_CHANNEL_CLUSTER;
+  send_to_mon(new MLog(mon_->fsid(), std::deque<LogEntry>{std::move(e)}));
 }
 
 void Osd::send_to_mon(Message* m) { mon_->send(m); }
@@ -1320,8 +1353,8 @@ void Osd::handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message>
     auto r = ceph::ref_cast<MOSDPGRemove>(m);
     for (auto& pgid : r->pg_list) {
       Osd* o = &core(sh_.shard_of(pgid));
-      o->post([o, pgid, e = r->get_epoch()] {
-        o->run_pg_event(pgid, std::make_shared<PGPeeringEvent>(e, e, PeeringState::DeleteStart()));
+      o->post([o, pgid, from = int(m->get_source().num()), e = r->get_epoch()] {
+        o->handle_pg_remove(pgid, from, e);
       });
     }
     return;
@@ -1377,13 +1410,26 @@ void Osd::handle_local(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m
       if (from_peer_osd(*c, *m)) {
         auto r = ceph::ref_cast<MOSDPGRemove>(m);
         for (auto& pgid : r->pg_list)
-          run_pg_event(pgid, std::make_shared<PGPeeringEvent>(
-                                 r->get_epoch(), r->get_epoch(), PeeringState::DeleteStart()));
+          handle_pg_remove(pgid, m->get_source().num(), r->get_epoch());
       }
       return;
     default:
       ldout(cct_, 1) << "unhandled message " << *m << " from " << m->get_source() << dendl;
   }
+}
+
+void Osd::handle_pg_remove(spg_t pgid, int from, epoch_t e) {
+  if (stopping_) return;
+  if (!map_ || e > map_->get_epoch()) {
+    wait_for_map(e, [this, pgid, from, e] { handle_pg_remove(pgid, from, e); });
+    return;
+  }
+  // Another kind of OSD cannot have taken over our data.
+  if (PG* pg = find_pg(pgid); pg && !pg->ps().get_info().is_empty() && !is_nvosd(*map_, from)) {
+    report_mixed(pgid.pgid, from);
+    return;
+  }
+  run_pg_event(pgid, std::make_shared<PGPeeringEvent>(e, e, PeeringState::DeleteStart()));
 }
 
 // In message order with the peering messages from the same primary (an
@@ -1394,6 +1440,7 @@ void Osd::handle_repop(ceph::ref_t<MOSDRepOp> m) {
     wait_for_map(m->map_epoch, [this, m] { handle_repop(m); });
     return;
   }
+  if (refuse_mixed(m->get_source().num(), *m)) return;
   if (PG* pg = find_pg(m->pgid)) pg->handle_repop(std::move(m));
 }
 
@@ -1404,6 +1451,7 @@ void Osd::handle_recovery_msg(ceph::ref_t<Message> m) {
     wait_for_map(fm->get_map_epoch(), [this, m] { handle_recovery_msg(m); });
     return;
   }
+  if (refuse_mixed(m->get_source().num(), *m)) return;
   PG* pg = find_pg(fm->get_spg());
   if (!pg) return;
   switch (m->get_type()) {
@@ -1428,8 +1476,14 @@ void Osd::handle_recovery_msg(ceph::ref_t<Message> m) {
   }
 }
 
-void Osd::handle_peering_op(std::shared_ptr<net::Msgr2Conn>, ceph::ref_t<Message> m) {
+void Osd::handle_peering_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
+  if (stopping_) return;
   auto* pm = static_cast<MOSDPeeringOp*>(m.get());
+  if (!map_ || pm->get_map_epoch() > map_->get_epoch()) {
+    wait_for_map(pm->get_map_epoch(), [this, c, m] { handle_peering_op(c, m); });
+    return;
+  }
+  if (refuse_mixed(m->get_source().num(), *m)) return;
   PGPeeringEventRef evt(pm->get_event());
   run_pg_event(pm->get_spg(), std::move(evt));
 }
