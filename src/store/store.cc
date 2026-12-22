@@ -2566,8 +2566,20 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     uint64_t n_;
   };
 
+  // Commits running, for close(): it refuses new ones and waits for these.
+  bool closing = false;
+  rt::WaitGroup commits;
+  struct Running {
+    explicit Running(Impl* s) : s(s) { s->commits.add(); }
+    ~Running() { s->commits.done(); }
+    Running(const Running&) = delete;
+    Impl* s;
+  };
+
   rt::Task<int> commit(Txn txn) {
     using ceph::encode;
+    if (closing) co_return -ESHUTDOWN;
+    Running running(this);
     Turn my(this);
     auto pt0 = std::chrono::steady_clock::now();
     uint64_t want = 0, keys = 0, bytes = 0;  // data blocks, index entries and their bytes, about
@@ -2819,7 +2831,10 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       if (!have_space()) ++log_waits;
       else if (!have_memory()) ++memory_waits;
       for (;;) {
-        if (failed) co_return -EIO;
+        if (failed) {
+          undo();
+          co_return -EIO;
+        }
         if (!hold && have_space() && have_memory()) {
           if (read_ready(look_recs)) break;
           co_await index.read(look_recs);
@@ -3820,6 +3835,8 @@ rt::Task<void> Store::checkpoint() {
 }
 
 rt::Task<void> Store::close() {
+  impl_->closing = true;
+  co_await impl_->commits.wait();  // (they start the checkpoints they need)
   co_await impl_->checkpoint();
   while (impl_->ckpt_lock.locked()) {  // another that began meanwhile
     co_await impl_->ckpt_lock.lock();

@@ -343,8 +343,8 @@ class Store {
                                                std::string* err, unsigned shard = 0);
   ~Store();
 
-  // Apply and make durable. Returns 0 or -errno (-ENOSPC, -EIO). -ENOSPC
-  // leaves the store as it was.
+  // Apply and make durable. Returns 0 or -errno (-ENOSPC, -E2BIG, -EIO, and
+  // -ESHUTDOWN once close() was called). All but -EIO leave the store as it was.
   rt::Task<int> commit(Txn txn);
 
   // Reads see every committed transaction.
@@ -438,7 +438,9 @@ class Store {
   };
   rt::Task<FsckReport> fsck(bool deep, bool repair = false);
   rt::Task<void> checkpoint();
-  rt::Task<void> close();  // checkpoint, wait for I/O, close the device
+  // Refuses new commits, waits for those running, checkpoints, and closes the
+  // device.
+  rt::Task<void> close();
   StoreStats stats() const;
   // How full the store is, 0..1: the share of the data region that data and
   // index take (cheap: for every write).

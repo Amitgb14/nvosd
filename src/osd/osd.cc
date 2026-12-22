@@ -1171,6 +1171,10 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t) {
     if (g_lat_enabled)
       g_write_lat.store.add(
           std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - t0).count());
+    if (r == -ESHUTDOWN && stopping_) {  // too late: nothing was changed, and nobody is told
+      for (Context* c : {on_applied_sync, on_applied, on_commit}) delete c;
+      co_return;
+    }
     if (r < 0) {
       std::cerr << "pg " << pgid << ": store commit failed: " << cpp_strerror(r) << std::endl;
       ceph_abort_msg("store commit failed");
