@@ -244,7 +244,8 @@ Each second the adapter sets every shard's data cache and index memory from
 `osd_memory_target`: what the rest of the OSD leaves, two fifths of it for the
 index. `nvstore_cache_size` fixes the data cache; 0, the default, does not.
 The shards' counters (`index_memory`, `index_changes`, `index_misses`,
-`memory_waits`) are in the store's perf dump.
+`memory_waits` and others) are in the output of the OSD's admin command
+`dump_objectstore_kv_stats` (`ceph daemon osd.N dump_objectstore_kv_stats`).
 
 ## On disk
 
