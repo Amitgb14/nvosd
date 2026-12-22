@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <map>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -1075,13 +1076,12 @@ TEST_F(StoreTest, FuzzyCheckpointsUnderConcurrentCommits) {
       // (replay over a fuzzy checkpoint must not leave one queued to free).
       co_await s->checkpoint();
       {
-        std::set<std::pair<uint64_t, uint32_t>> allocs;
+        std::set<uint64_t> blocks;
         for (auto& [name, m] : model)
           if (auto on = s->lookup(obj(name)))
-            for (auto& [off, e] : on->extents) allocs.emplace(e.alloc, e.alloc_blocks);
-        uint64_t blocks = 0;
-        for (auto& [a, n] : allocs) blocks += n;
-        EXPECT_EQ(s->stats().data_bytes_used, blocks * 4096) << "round " << round;
+            for (auto& [off, e] : on->extents)
+              for (uint64_t b = (e.alloc + e.skip) / 4096; b * 4096 < e.alloc + e.skip + e.len; ++b) blocks.insert(b);
+        EXPECT_EQ(s->stats().data_bytes_used, blocks.size() * 4096) << "round " << round;
       }
       // Four committers on disjoint objects, plus checkpoints, in parallel.
       rt::WaitGroup wg;
@@ -1195,13 +1195,12 @@ TEST_F(StoreTest, FuzzyCheckpointsWithClonesRenamesAndOmapClears) {
       // (replay over a fuzzy checkpoint must not leave one queued to free).
       co_await s->checkpoint();
       {
-        std::set<std::pair<uint64_t, uint32_t>> allocs;
+        std::set<uint64_t> blocks;
         for (auto& [name, m] : model)
           if (auto on = s->lookup(obj(name)))
-            for (auto& [off, e] : on->extents) allocs.emplace(e.alloc, e.alloc_blocks);
-        uint64_t blocks = 0;
-        for (auto& [a, n] : allocs) blocks += n;
-        EXPECT_EQ(s->stats().data_bytes_used, blocks * 4096) << "round " << round;
+            for (auto& [off, e] : on->extents)
+              for (uint64_t b = (e.alloc + e.skip) / 4096; b * 4096 < e.alloc + e.skip + e.len; ++b) blocks.insert(b);
+        EXPECT_EQ(s->stats().data_bytes_used, blocks.size() * 4096) << "round " << round;
       }
       // Four committers on disjoint objects, plus checkpoints, in parallel.
       rt::WaitGroup wg;
@@ -2128,7 +2127,7 @@ TEST_F(StoreTest, FsckChecksTheIndexAndTheData) {
     auto r = co_await s->fsck(true);
     EXPECT_EQ(r.errors, 0u) << (r.problems.empty() ? "" : r.problems[0]);
     EXPECT_EQ(r.objects, 4u);
-    EXPECT_EQ(r.allocations, 2u);  // a's, shared by its clones, and b's
+    EXPECT_EQ(r.blocks, 18u);  // a's, shared by its clones, and b's
     EXPECT_EQ(r.bytes_read, 65536u + 8192u);
 
     Txn t2;  // an object in no collection (pool 2 has none)
@@ -2979,6 +2978,252 @@ TEST_F(StoreTest, OpensAStoreOfFormat5) {
       if (round) co_await s->close();
     });
   }
+}
+
+// A store in format 7 (tests/data/make_v7_store.cc): one count of pieces for
+// an allocation, which stayed in use as a whole. Its records are replayed
+// after the counts are converted, and the blocks no piece uses come free.
+TEST_F(StoreTest, OpensAStoreOfFormat7) {
+  std::string cmd = "xz -dc " NVOSD_TEST_DATA "/store-v7.img.xz > " + path;
+  ASSERT_EQ(system(cmd.c_str()), 0);
+  opts.verify_reads = true;
+  opts.cache_bytes = 0;
+  const size_t kB = 4096;
+  auto with = [&](std::string v, size_t at, size_t n, char c) { return v.replace(at, n, n, c); };
+  const std::string plain(16 * kB, 'a');
+  std::map<std::string, std::string> want;
+  want["c"] = with(with(plain, 3 * kB, kB, 'x'), 8 * kB, kB, 'x');
+  want["a"] = with(want["c"], 12 * kB, kB, 'y');
+  want["s"] = want["g"] = with(plain, 5 * kB, kB, 's');
+  want["t"] = with(plain, 100, 100, 'z');
+  want["u"] = std::string(16 * kB, 'u');
+  for (int round = 0; round < 3; ++round)
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      if (!s) co_return;
+      EXPECT_EQ(s->stats().replayed_records, round == 0 ? 2u : 0u);
+      for (auto& [n, v] : want) {
+        EXPECT_TRUE(co_await read_all(*s, obj_h(n, 0x10)) == v) << n;
+        ceph::bufferlist b;
+        EXPECT_EQ(co_await s->read_verify(obj_h(n, 0x10), &b), 0) << n;
+        EXPECT_TRUE(str(b) == v) << n;
+      }
+      auto r = co_await s->fsck(true);
+      EXPECT_EQ(r.errors, 0u) << (r.problems.empty() ? "" : r.problems[0]);
+      // a and c: 16 blocks and "y". s and t: 16 and "s", "z". g, u: 16 each.
+      EXPECT_EQ(s->stats().data_bytes_used, (17 + 18 + 16 + 16) * kB);
+      if (round) co_await s->close();
+    });
+}
+
+// Blocks of a large write that small ones replace come free, those left stay
+// readable and checked, and what is allocated is what the objects hold.
+TEST_F(StoreTest, OverwrittenPartsOfExtentsGiveSpaceBack) {
+  opts.verify_reads = true;
+  opts.cache_bytes = 1 << 20;
+  const size_t kSize = 4 << 20, kB = 4096;
+  std::mt19937 rng(3);
+  std::map<std::string, std::string> model;
+  auto o = [](const std::string& n) { return obj(n); };
+  for (int round = 0; round < 3; ++round)
+    run([&]() -> rt::Task<void> {
+      if (round == 0) EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+      auto s = co_await open();
+      if (round == 0)
+        for (int i = 0; i < 4; ++i) {
+          auto& v = model["o" + std::to_string(i)] = std::string(kSize, char('a' + i));
+          Txn t;
+          t.write(o("o" + std::to_string(i)), 0, bl(v));
+          EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        }
+      // More than the store could hold if the old blocks stayed.
+      for (int i = 0; i < 6000; ++i) {
+        const std::string n = "o" + std::to_string(rng() % 4);
+        const size_t at = rng() % (kSize / kB) * kB;
+        const char c = char('A' + rng() % 26);
+        Txn t;
+        t.write(o(n), at, bl(std::string(kB, c)));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        model[n].replace(at, kB, kB, c);
+      }
+      co_await s->checkpoint();
+      EXPECT_EQ(s->stats().data_bytes_used, 4 * kSize);
+      for (auto& [n, v] : model) EXPECT_TRUE(co_await read_all(*s, o(n)) == v) << n;
+      co_await fsck_clean(*s);
+      if (round == 1) co_await s->close();  // else as after a crash
+    });
+}
+
+// The same for what clones share, and once they are gone.
+TEST_F(StoreTest, ClonesGiveBackWhatNoneUses) {
+  opts.verify_reads = true;
+  opts.cache_bytes = 0;
+  const size_t kB = 4096, kBlocks = 300;
+  auto o = [](const std::string& n) { return obj(n); };
+  auto used = [&](Store& s) -> rt::Task<uint64_t> {
+    co_await s.checkpoint();
+    co_return s.stats().data_bytes_used / kB;
+  };
+  auto put = [&](Store& s, const std::string& n, size_t at, size_t len, char c) -> rt::Task<void> {
+    Txn t;
+    t.write(o(n), at, bl(std::string(len, c)));
+    EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+  };
+  std::string head(kBlocks * kB, 'a'), snap = head;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    co_await put(*s, "head", 0, head.size(), 'a');
+    Txn t;
+    t.clone(o("head"), o("snap"));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    EXPECT_EQ(co_await used(*s), kBlocks);
+    for (size_t i = 10; i < 210; ++i) {  // both have the old ones: 200 more
+      co_await put(*s, "head", i * kB, kB, 'h');
+      head.replace(i * kB, kB, kB, 'h');
+    }
+    EXPECT_EQ(co_await used(*s), kBlocks + 200);
+    for (size_t i = 200; i < 220; ++i) {  // 10 the clone had alone, 10 shared
+      co_await put(*s, "snap", i * kB, kB, 's');
+      snap.replace(i * kB, kB, kB, 's');
+    }
+    EXPECT_EQ(co_await used(*s), kBlocks + 210);
+    co_await fsck_clean(*s);
+  });
+  run([&]() -> rt::Task<void> {  // after a crash
+    auto s = co_await open();
+    EXPECT_TRUE(co_await read_all(*s, o("head")) == head);
+    EXPECT_TRUE(co_await read_all(*s, o("snap")) == snap);
+    Txn t;
+    t.remove(o("snap"));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    EXPECT_EQ(co_await used(*s), kBlocks);
+    EXPECT_TRUE(co_await read_all(*s, o("head")) == head);
+    co_await fsck_clean(*s);
+
+    // A range: only the blocks it has are kept by it.
+    Txn u;
+    u.clone_range(ghobject_t(o("head")), ghobject_t(o("part")), 250 * kB, 8 * kB, 0);
+    u.remove(o("head"));
+    EXPECT_EQ(co_await s->commit(std::move(u)), 0);
+    EXPECT_EQ(co_await used(*s), 8u);
+    EXPECT_TRUE(co_await read_all(*s, o("part")) == std::string(8 * kB, 'a'));
+    co_await fsck_clean(*s);
+
+    // Writes within a block: it stays while either side of them does.
+    co_await put(*s, "part", 3 * kB + 100, 200, 'x');
+    EXPECT_EQ(co_await used(*s), 9u);
+    co_await put(*s, "part", 3 * kB, 100, 'y');
+    EXPECT_EQ(co_await used(*s), 10u);
+    co_await put(*s, "part", 3 * kB + 300, kB - 300, 'z');
+    EXPECT_EQ(co_await used(*s), 10u);  // the old block is gone
+    EXPECT_TRUE(co_await read_all(*s, o("part")) ==
+                std::string(3 * kB, 'a') + std::string(100, 'y') + std::string(200, 'x') +
+                    std::string(kB - 300, 'z') + std::string(4 * kB, 'a'));
+    Txn v;
+    v.truncate(o("part"), kB + 1);
+    EXPECT_EQ(co_await s->commit(std::move(v)), 0);
+    EXPECT_EQ(co_await used(*s), 2u);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// Data stays right on a store kept nearly full, where the holes in old
+// extents are written again at once: with clones, writes of any size and
+// place, checkpoints under way, inline data, and crashes.
+TEST_F(StoreTest, ReusedHolesMatchModel) {
+  std::mt19937 rng(11);
+  opts.verify_reads = true;
+  opts.ckpt_slice_us = 0;
+  opts.index_memory = 256 << 10;
+  opts.log_size = 1 << 20;
+  std::map<std::string, std::string> model;
+  auto rnd = [&](size_t n) { return size_t(rng() % n); };
+  const size_t kMax = 1 << 20;
+  size_t refused = 0, done = 0;
+  double fullest = 0;
+  for (int round = 0; round < 6; ++round)
+    run([&]() -> rt::Task<void> {
+      if (round == 0) EXPECT_EQ(co_await Store::mkfs(path, 14 << 20, opts), 0);
+      opts.inline_max = round % 4 == 3 ? 8192 : 0;
+      opts.cache_bytes = round % 2 ? 2 << 20 : 0;
+      auto s = co_await open();
+      if (!s) co_return;
+      for (auto& [n, v] : model) EXPECT_TRUE(co_await read_all(*s, obj(n)) == v) << n << " after a mount";
+      co_await fsck_clean(*s);
+      for (int i = 0; i < 1200; ++i) {
+        const std::string n = "m" + std::to_string(rnd(48));
+        std::string to_name = n;  // what the commit changes, and to what
+        std::optional<std::string> to_data;
+        Txn t;
+        const size_t what = i < 300 && round == 0 ? 0 : rnd(20);
+        if (what < 15 || !model.count(n)) {
+          size_t len = rnd(3) ? 4096 : 1 + rnd(rnd(3) ? 20000 : 600000), at = rnd(kMax - len);
+          if (rnd(5)) at = at / 4096 * 4096;
+          const char c = char('a' + rnd(26));
+          t.write(obj(n), at, bl(std::string(len, c)));
+          auto& v = to_data.emplace(model.count(n) ? model[n] : "");
+          if (v.size() < at + len) v.resize(at + len, '\0');
+          v.replace(at, len, len, c);
+        } else if (what == 15 && rnd(4) == 0) {
+          t.remove(obj(n));
+        } else if (what <= 16) {
+          const size_t to = kMax / 2 + rnd(kMax / 2);
+          t.truncate(obj(n), to);
+          to_data = model[n];
+          to_data->resize(to, '\0');
+        } else {
+          const std::string m = "m" + std::to_string(rnd(48));
+          if (m == n) continue;
+          to_name = m;
+          if (what < 19) {
+            t.clone(obj(n), obj(m));
+            to_data = model[n];
+          } else {
+            const size_t off = rnd(model[n].size() + 1), len = std::min(model[n].size() - off, rnd(kMax / 2)),
+                         to = rnd(kMax / 2);
+            if (len == 0) continue;
+            t.clone_range(ghobject_t(obj(n)), ghobject_t(obj(m)), off, len, to);
+            auto& v = to_data.emplace(model.count(m) ? model[m] : "");
+            if (v.size() < to + len) v.resize(to + len, '\0');
+            v.replace(to, len, model[n], off, len);
+          }
+        }
+        const int rc = co_await s->commit(std::move(t));
+        if (rc == 0) {
+          if (to_data) model[to_name] = std::move(*to_data);
+          else model.erase(to_name);
+          ++done;
+        } else {
+          EXPECT_EQ(rc, -ENOSPC);
+          ++refused;
+          Txn u;  // make room
+          const auto victim = std::next(model.begin(), rnd(model.size()));
+          u.remove(obj(victim->first));
+          EXPECT_EQ(co_await s->commit(std::move(u)), 0);
+          model.erase(victim);
+        }
+        fullest = std::max(fullest, s->stats().used_ratio());
+        if (rnd(16) == 0 && !model.empty()) {
+          const auto one = std::next(model.begin(), rnd(model.size()));
+          ceph::bufferlist b;
+          int got;  // (not `? co_await : co_await`: gcc 14 may run both)
+          if (rnd(2)) got = co_await s->read_verify(obj(one->first), &b);
+          else got = co_await s->read(obj(one->first), 0, UINT64_MAX, &b);
+          EXPECT_EQ(got, 0) << one->first;
+          EXPECT_TRUE(str(b) == one->second) << one->first;
+        }
+        if (i % 300 == 299) {
+          co_await s->checkpoint();
+          co_await fsck_clean(*s);
+        }
+      }
+      if (round % 3 == 2) co_await s->close();
+    });
+  EXPECT_GT(fullest, 0.95);
+  EXPECT_GT(refused, 10u);
+  EXPECT_GT(done, 4000u);
 }
 
 // An inverted range, and a clone of the object in the same transaction.

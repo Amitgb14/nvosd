@@ -90,8 +90,8 @@ struct StoreOptions {
 };
 
 // A piece of an object's data: len bytes at byte skip of an allocation
-// (alloc_blocks 4 KiB blocks at disk offset alloc). Overwrites split pieces;
-// an allocation is freed when no piece references it.
+// (alloc_blocks 4 KiB blocks at disk offset alloc). Overwrites split pieces.
+// A piece uses the blocks its data is in; those no piece uses are freed.
 struct Extent {
   uint64_t alloc = 0;
   uint32_t alloc_blocks = 0;
@@ -105,8 +105,8 @@ struct Extent {
   // need are saved: the others may be 0 after a mount. Null in stores made before
   // format 5, and for one-block allocations (crc checks the block).
   std::shared_ptr<const std::vector<uint32_t>> csums;
-  // Other pieces may use the allocation too: the index has their number.
-  // Not set: this is the only one.
+  // Other pieces may use some of its blocks too: the index has their number
+  // for each block. Not set: this is the only one.
   bool shared = false;
 };
 
@@ -431,7 +431,7 @@ class Store {
   // checks its crc32c. repair removes objects in no collection; data that
   // fails its crc is left to Ceph's scrub, which repairs it from a copy.
   struct FsckReport {
-    uint64_t objects = 0, extents = 0, allocations = 0, bytes_read = 0;
+    uint64_t objects = 0, extents = 0, blocks = 0, bytes_read = 0;
     uint64_t errors = 0;     // everything found, below included
     uint64_t crc_errors = 0, orphans = 0, repaired = 0;
     std::vector<std::string> problems;  // the first few, described

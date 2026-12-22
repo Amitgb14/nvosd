@@ -27,7 +27,7 @@ constexpr uint64_t kExtentMemory = 112;
 constexpr uint64_t kAttrMemory = 240;
 constexpr uint64_t kOmapMemory = 144;
 constexpr uint64_t kObjectMemory = 640;
-constexpr uint64_t kRefMemory = 64;
+constexpr uint64_t kRefMemory = 96;
 constexpr uint64_t kSegmentMemory = 48;
 
 uint64_t segment_of(uint64_t off) { return off >> kSegmentShift; }
@@ -758,37 +758,61 @@ void Index::omap_clear(Onode& on) {
   live_.keys += 2;
 }
 
-uint32_t Index::refs_below(uint64_t alloc) const {
+std::string Index::refs_below(uint64_t group) const {
   if (frozen_)
-    if (auto it = frozen_->refs.find(alloc); it != frozen_->refs.end()) return it->second.n;
+    if (auto it = frozen_->refs.find(group); it != frozen_->refs.end()) return it->second.v;
   PagePtr page;
   std::string_view v;
-  if (!tree_get(ref_key(alloc), &page, &v)) return 0;
-  const char* p = v.data();
-  uint64_t n;
-  if (!get_varint(p, p + v.size(), &n)) fatal("a bad reference count");
-  return uint32_t(n);
+  if (!tree_get(ref_key(group), &page, &v)) return {};
+  return std::string(v);
 }
-uint32_t Index::refs(const Extent& e) const {
-  if (!e.shared) return 1;
-  if (auto it = live_.refs.find(e.alloc); it != live_.refs.end()) return std::max(1u, it->second.n);
-  return std::max(1u, refs_below(e.alloc));
+// An entry's value: runs of blocks with the same count, as (blocks, count),
+// from the group's first block to the last with one.
+Index::Refs Index::refs(uint64_t group) const {
+  Refs out{};
+  auto it = live_.refs.find(group);
+  const std::string v = it != live_.refs.end() ? it->second.v : refs_below(group);
+  const char *p = v.data(), *end = p + v.size();
+  for (uint64_t at = 0; p < end;) {
+    uint64_t blocks, n;
+    if (!get_varint(p, end, &blocks) || !get_varint(p, end, &n) || blocks == 0 || blocks > kRefGroup - at)
+      fatal("bad reference counts");
+    std::fill_n(out.begin() + at, blocks, uint32_t(n));
+    at += blocks;
+  }
+  return out;
 }
-void Index::set_refs(uint64_t alloc, uint32_t n, bool unshared) {
-  auto it = live_.refs.find(alloc);
+void Index::set_refs(uint64_t group, const Refs& n) {
+  std::string v;
+  uint32_t last = kRefGroup;
+  while (last > 0 && n[last - 1] == 0) --last;
+  for (uint32_t i = 0; i < last;) {
+    uint32_t j = i + 1;
+    while (j < last && n[j] == n[i]) ++j;
+    put_varint(v, j - i);
+    put_varint(v, n[i]);
+    i = j;
+  }
+  auto it = live_.refs.find(group);
   if (it == live_.refs.end()) {
-    const bool below = !unshared && refs_below(alloc) > 0;
-    if (n < 2 && !below) return;
-    it = live_.refs.emplace(alloc, RefEntry{n, !below}).first;
+    const bool below = !refs_below(group).empty();
+    if (v.empty() && !below) return;
+    it = live_.refs.emplace(group, RefEntry{{}, !below}).first;
     live_.bytes += kRefMemory;
     ++live_.keys;
-    changed();
   }
-  it->second.n = n < 2 ? 0 : n;
-  if (n < 2 && it->second.fresh) {
+  live_.bytes -= std::min<uint64_t>(live_.bytes, it->second.v.size());
+  live_.bytes += v.size();
+  it->second.v = std::move(v);
+  if (it->second.v.empty() && it->second.fresh) {
     live_.refs.erase(it);
     live_.bytes -= std::min(live_.bytes, kRefMemory);
   }
+  changed();
+}
+void Index::drop_refs7() {
+  live_.drop_refs7 = true;
+  live_.keys += 2;  // the leaves at the range's ends
 }
 
 // ------------------------------------------------------------- checkpoint
@@ -819,6 +843,7 @@ class ChangeStream {
     enter_omap();
     ob_ = l_.objects.begin();
     rf_ = l_.refs.begin();
+    refs7_ = l_.drop_refs7;
     ex_ = l_.extents.begin();
     enter_extents();
     make();
@@ -880,11 +905,14 @@ class ChangeStream {
       ++ob_;
       return;
     }
+    if (std::exchange(refs7_, false)) {
+      c_ = {Change::kRange, std::string(1, kRefSpace7), std::string(1, kRefSpace7End)};
+      return;
+    }
     if (rf_ != l_.refs.end()) {
       c_.key = ref_key(rf_->first);
-      c_.kind = rf_->second.n ? Change::kPut : Change::kRemove;
-      c_.value.clear();
-      if (rf_->second.n) put_varint(c_.value, rf_->second.n);
+      c_.kind = rf_->second.v.empty() ? Change::kRemove : Change::kPut;
+      c_.value = keys_only_ ? std::string() : rf_->second.v;
       ++rf_;
       return;
     }
@@ -911,7 +939,7 @@ class ChangeStream {
   const Index::Layer& l_;
   const bool keys_only_;
   Change c_;
-  bool have_ = false, whole_ = false;
+  bool have_ = false, whole_ = false, refs7_ = false;
   std::map<uint64_t, Index::OmapChanges>::const_iterator om_;
   decltype(Index::OmapChanges::kv)::const_iterator kv_;
   decltype(Index::OmapChanges::holes)::const_iterator hole_;

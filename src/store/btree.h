@@ -36,14 +36,16 @@ uint64_t get_be64(const char* p);
 // ---- keys. The first byte says what the entry is.
 //   'M' nid key      omap value of object nid
 //   'O' name         object (Index::encode_onode)
-//   'R' allocation   how many pieces use it, when more than one
+//   'S' group        how many pieces use each block of a group, when more than one
 //   'X' nid segment  the object's extents that start in that segment
-inline constexpr char kOmapSpace = 'M', kObjectSpace = 'O', kRefSpace = 'R', kExtentSpace = 'X';
+inline constexpr char kOmapSpace = 'M', kObjectSpace = 'O', kRefSpace = 'S', kExtentSpace = 'X';
 // In ghobject_t's order: a < b exactly when object_key(a) < object_key(b).
 std::string object_key(const ghobject_t& o);
 bool parse_object_key(std::string_view k, ghobject_t* o);
 std::string omap_key(uint64_t nid, std::string_view key);  // also: the first key of nid's omap
-std::string ref_key(uint64_t alloc);
+std::string ref_key(uint64_t group);
+// Format 7 had one count for an allocation, in keys from the first to the second.
+inline constexpr char kRefSpace7 = 'R', kRefSpace7End = 'S';
 std::string extent_key(uint64_t nid, uint64_t segment);
 
 struct PageRef {

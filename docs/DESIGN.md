@@ -27,7 +27,7 @@ in `bench/results/`.
 | Peering, recovery | Ceph's `PeeringState` unchanged | As designed: peering, recovery, backfill, scrub and repair (M4), snapshots and snap trim. |
 | Object classes | Stock `libcls_rbd` and `libcls_lock` | As designed (M3): the object-class host loads the stock libraries; omap, xattrs and watch/notify work, so librbd runs on nvosd. |
 | Placement | CRUSH as classic OSDs | `crush_location` and `osd_crush_update_on_start` honoured at start, so a restarted OSD stays where it was put. |
-| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (10), msgr2 against misbehaving peers (6), OSD placement and full state (8), heartbeats (8), scrub's comparison (5) and store (63: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
+| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (10), msgr2 against misbehaving peers (6), OSD placement and full state (8), heartbeats (8), scrub's comparison (5) and store (67: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
 | Memory allocator | Not specified | tcmalloc, as `ceph-osd` uses. |
 
 | Milestone | State |
@@ -403,13 +403,13 @@ from the hot path.
 
 ### The index as built
 
-(`src/store/btree.h`, `src/store/index.h`; store format 7.)
+(`src/store/btree.h`, `src/store/index.h`; store format 8.)
 
 - **Tree**: one per shard, in the data region next to the data. Pages are
   4 KiB (more when one entry is larger), written once to fresh blocks, each
   named in its parent with its crc32c. Entries: an object (size, xattrs,
   small extent maps), a segment of a large extent map, one omap key, the
-  reference count of a shared allocation. A rename does not move the omap
+  counts of a group of blocks that clones share. A rename does not move the omap
   or extents.
 - **Changes** since the last checkpoint are in memory, above the tree. A
   checkpoint freezes them (new ones go to a new layer), merges them into the
@@ -431,6 +431,15 @@ from the hot path.
 - **Mount** reads the header, the bitmap and the tree's root, then replays
   the log. The OSD finds its PGs from the collections, without listing
   objects.
+- **Blocks in use**: a piece of an extent uses the blocks its data is in, and
+  no others: what small writes replace in a large extent is free after the
+  next checkpoint. (Each block's crc32c is checked from the one before it, so
+  what is left can still be checked.) Clones share blocks: where more than one
+  piece uses a block the index has their number, in groups of 128 blocks, and
+  the last one frees it.
+- **Format 7** (one count for a whole allocation, freed as a whole) is
+  converted at the first mount, which reads the whole index once and finds the
+  blocks nothing uses.
 - **Older stores** (formats 3 to 6) are converted at the first mount: that
   one loads the old index in memory as before, and needs free space for the
   tree. After it, older builds cannot open the store.
@@ -438,6 +447,8 @@ from the hot path.
 Known limits:
 
 - Cloning an object copies its omap keys through memory.
+- A large read's buffer leaves the data cache when a small write replaces part
+  of it (the disk blocks under that part are used again).
 - An omap read inside a class method, and the listing when a PG is deleted,
   block the core for pages not in memory.
 - Small overwrites spread over many objects cost more CPU than with the

@@ -130,9 +130,9 @@ std::string omap_key(uint64_t nid, std::string_view key) {
   k.append(key);
   return k;
 }
-std::string ref_key(uint64_t alloc) {
+std::string ref_key(uint64_t group) {
   std::string k(1, kRefSpace);
-  put_be64(k, alloc);
+  put_be64(k, group);
   return k;
 }
 std::string extent_key(uint64_t nid, uint64_t segment) {

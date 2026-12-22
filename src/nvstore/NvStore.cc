@@ -357,8 +357,8 @@ int NvStore::check(bool deep, bool repair) {
     auto rep = call_on(*s, [&]() -> rt::Task<Store::FsckReport> {
       co_return co_await s->store->fsck(deep, repair);
     });
-    dout(1) << __func__ << " shard " << s->id << ": " << rep.objects << " objects, " << rep.allocations
-            << " allocations, " << rep.bytes_read << " bytes read, " << rep.errors << " errors"
+    dout(1) << __func__ << " shard " << s->id << ": " << rep.objects << " objects, " << rep.blocks
+            << " data blocks, " << rep.bytes_read << " bytes read, " << rep.errors << " errors"
             << (repair ? ", " + stringify(rep.repaired) + " repaired" : std::string()) << dendl;
     for (auto& p : rep.problems) derr << __func__ << " shard " << s->id << ": " << p << dendl;
     errors += rep.errors - rep.repaired;
