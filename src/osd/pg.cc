@@ -47,11 +47,6 @@ struct ClogSink : OstreamTemp::OstreamTempSink {
 };
 ClogSink clog_sink;
 
-const ceph::bufferlist* omap_get(const store::Onode& on, std::string_view k) {
-  auto it = on.omap.find(k);
-  return it == on.omap.end() ? nullptr : &it->second;
-}
-
 }  // namespace
 
 bool g_lat_enabled = getenv("NVOSD_LAT") != nullptr;
@@ -114,7 +109,8 @@ void PG::init_new(const PGCreateInfo& ci, PeeringCtx& ctx) {
 }
 
 int PG::load(std::string* err) {
-  const store::Onode* on = osd_.store().lookup(pgmeta_oid_.hobj);
+  store::Store& store = osd_.store();
+  const store::OnodeRef on = store.lookup(pgmeta_oid_.hobj);
   if (!on) {
     *err = "no pgmeta object";
     return -ENOENT;
@@ -122,28 +118,27 @@ int PG::load(std::string* err) {
   pg_info_t info;
   PastIntervals past_intervals;
   try {
-    auto* v = omap_get(*on, infover_key);
-    auto* i = omap_get(*on, info_key);
-    auto* b = omap_get(*on, biginfo_key);
-    if (!v || !i || !b) {
+    ceph::bufferlist v, i, b, f;
+    if (!store.omap_get(*on, infover_key, &v) || !store.omap_get(*on, info_key, &i) ||
+        !store.omap_get(*on, biginfo_key, &b)) {
       *err = "incomplete PG info";
       return -EINVAL;
     }
     __u8 struct_v;
-    auto p = v->cbegin();
+    auto p = v.cbegin();
     decode(struct_v, p);
     if (struct_v < pg_compat_struct_v) {
       *err = "PG info too old (v" + std::to_string(struct_v) + ")";
       return -EINVAL;
     }
-    p = i->cbegin();
+    p = i.cbegin();
     decode(info, p);
-    p = b->cbegin();
+    p = b.cbegin();
     decode(past_intervals, p);
     decode(info.purged_snaps, p);
-    if (auto* f = omap_get(*on, fastinfo_key); f && f->length()) {
+    if (store.omap_get(*on, fastinfo_key, &f) && f.length()) {
       pg_fast_info_t fast;
-      p = f->cbegin();
+      p = f.cbegin();
       decode(fast, p);
       fast.try_apply_to(&info);
     }
@@ -163,12 +158,15 @@ int PG::load(std::string* err) {
         auto& missing = PGLogAccess::missing_of(pglog);
         missing.may_include_deletes = false;
         try {
-          for (auto& [key, val] : on->omap) {
-            if (key[0] == '_') continue;
+          bool legacy = false;
+          store.omap_scan(*on, "", false, [&](std::string_view key, std::string_view v) {
+            if (key[0] == '_') return true;
+            ceph::bufferlist val;
+            val.append(v);
             auto bp = val.cbegin();
             if (key == "divergent_priors") {
-              *err = "legacy divergent_priors in PG log";
-              return -EINVAL;
+              legacy = true;
+              return false;
             } else if (key == "can_rollback_to") {
               decode(can_rollback_to, bp);
             } else if (key == "rollback_info_trimmed_to") {
@@ -190,6 +188,11 @@ int PG::load(std::string* err) {
               e.decode_with_checksum(bp);
               entries.push_back(e);
             }
+            return true;
+          });
+          if (legacy) {
+            *err = "legacy divergent_priors in PG log";
+            return -EINVAL;
           }
         } catch (const ceph::buffer::error& e) {
           *err = std::string("corrupt PG log: ") + e.what();

@@ -131,11 +131,15 @@ rt::Task<int> Osd::mount(std::string* err) {
   store_ = co_await store::Store::open(cfg_.store_path, cfg_.store_opts, err, shard_);
   if (!store_) co_return -EIO;
   if (shard_ == 0) {
-    if (auto* on = store_->lookup(maps_oid())) {
+    std::map<std::string, ceph::bufferlist> stored;
+    co_await store_->read_index([&] {
+      stored.clear();
+      if (auto on = store_->lookup(maps_oid())) stored = store_->omap_all(*on);
+    });
+    if (!stored.empty()) {
       try {
-        for (auto& [k, v] : on->omap) {
+        for (auto& [k, bl] : stored) {
           auto m = std::make_shared<OSDMap>();
-          ceph::bufferlist bl = v;
           m->decode(bl);
           maps_[m->get_epoch()] = m;
         }
@@ -186,7 +190,23 @@ void Osd::start() {
   };
 }
 
+// Every second: this core's share of osd_memory_target (what the rest of the
+// OSD leaves of it), for its data cache and its store's index.
+rt::Task<void> Osd::memory_loop() {
+  uint64_t held = 0;
+  while (!stopping_) {
+    const auto st = store_->stats();
+    const uint64_t target = cct_->_conf.get_val<Option::size_t>("osd_memory_target");
+    const uint64_t least = cct_->_conf.get_val<Option::size_t>("osd_memory_cache_min");
+    const auto s = sh_.memory.update(target, least, st.cache_bytes + st.index_memory, &held, sh_.nshards,
+                                     cfg_.data_cache_fixed);
+    store_->set_memory(s.data, s.index);
+    co_await reactor_.sleep_for(std::chrono::seconds(1));
+  }
+}
+
 void Osd::run(net::TcpListener* listener) {
+  rt::spawn(memory_loop());
   load_pgs();
   if (shard_ == 0) {
     mon_->subscribe_osdmap(map_ ? map_->get_epoch() + 1 : 0);  // boot follows
@@ -544,15 +564,18 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
   // Heads with clones.
   std::vector<hobject_t> heads;
   for (hobject_t next = begin; next < end;) {
-    for (auto& o : store_->list_range(next, end, 1024, &next)) {
+    auto batch = co_await store_->list(next, end, 1024, &next);
+    for (auto& o : batch) {
       if (o.pool != int64_t(pgid.pool())) { next = end; break; }
       if (o.snap != CEPH_NOSNAP || is_pgmeta(o)) continue;
-      const store::Onode* on = store_->lookup(o);
+      co_await store_->warm(o);
+      const store::OnodeRef on = store_->lookup(o);
       if (on && on->xattrs.count(kSnapsetAttr)) heads.push_back(o);
     }
   }
   for (auto& head : heads) {
     ObjLock* l = co_await lock_obj(head, true);
+    co_await store_->warm(head);
     int r = 0;
     pg = find_pg(pgid);
     if (pg && pg->scrub_blocks(head)) {  // try again on the next pass
@@ -560,7 +583,7 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
       co_return false;
     }
     if (pg) pg->write_started(head);
-    const store::Onode* on = store_->lookup(head);
+    const store::OnodeRef on = store_->lookup(head);
     if (pg && on) {
       SnapSet ss = load_snapset(on);
       bool whiteout = is_whiteout(on);
@@ -678,7 +701,7 @@ rt::Task<void> Osd::report_loop() {
 // Core 0, every second: the OSD's PG and OSD stats, for the mgr.
 rt::Task<void> Osd::stats_loop() {
   uint64_t seq = 0;
-  double used = 0, index = 0;
+  double used = 0;
   unsigned full_sent = 0;  // the state last sent, and when
   rt::Clock::time_point full_sent_at{};
   while (!stopping_) {
@@ -692,11 +715,9 @@ rt::Task<void> Osd::stats_loop() {
       // as full as its fullest core. Report the space that way, so the
       // cluster's full ratios (nearfull, backfillfull, full) stop writes
       // before any core's region fills, not only the device as a whole.
-      // A core's store is also full when its index fills its checkpoint
-      // slot, however little data it holds.
+      // (A store's index takes space along with its data.)
       std::lock_guard l(sh_.report_lock);
       double free_frac = 1;
-      index = 0;
       for (auto& r : sh_.reports) {
         if (!r.valid) continue;
         for (auto& [pgid, st] : r.pg_stat) m->pg_stat[pgid] = st;
@@ -704,13 +725,12 @@ rt::Task<void> Osd::stats_loop() {
         os.statfs.data_stored += r.store.data_bytes_used;
         os.num_pgs += r.pgs;
         free_frac = std::min(free_frac, 1 - r.store.used_ratio());
-        index = std::max(index, r.store.index_ratio());
       }
       os.statfs.available = uint64_t(free_frac * os.statfs.total);
       os.statfs.allocated = os.statfs.total - os.statfs.available;
       used = 1 - free_frac;
     }
-    send_full_state(used, index, &full_sent, &full_sent_at);
+    send_full_state(used, &full_sent, &full_sent_at);
     os.up_from = up_epoch_;
     os.seq = (uint64_t(up_epoch_) << 32) | seq;
     os.num_osds = 1;
@@ -724,7 +744,7 @@ rt::Task<void> Osd::stats_loop() {
 // clients' writes with an answer (without them, writes past the failsafe
 // ratio are dropped and the clients only wait). Sent while the map still
 // differs, at most every 2 s, in case a message is lost.
-void Osd::send_full_state(double used, double index, unsigned* sent, rt::Clock::time_point* at) {
+void Osd::send_full_state(double used, unsigned* sent, rt::Clock::time_point* at) {
   if (!map_ || !map_->exists(cfg_.whoami)) return;
   unsigned want = nvosd::full_state(used, map_->get_nearfull_ratio(), map_->get_backfillfull_ratio(),
                                     map_->get_full_ratio(),
@@ -735,7 +755,7 @@ void Osd::send_full_state(double used, double index, unsigned* sent, rt::Clock::
     std::set<std::string> ss;
     OSDMap::calc_state_set(want, ss);
     ldout(cct_, 0) << "full state " << (ss.empty() ? std::string("none") : *ss.begin()) << ", "
-            << int(used * 100 + 0.5) << "% used (index " << int(index * 100 + 0.5) << "%)" << dendl;
+            << int(used * 100 + 0.5) << "% used" << dendl;
   }
   if (want == have) {
     *sent = want;
@@ -829,6 +849,10 @@ rt::Task<void> Osd::pg_summary_loop() {
                   << " commits waited for log space, " << st.log_wait_us / 1000 << " ms in all\n";
         std::cerr << "  cache: " << st.cache_hits << " hits, " << st.cache_misses << " misses, "
                   << st.cache_bytes / 1048576 << " MiB held\n";
+        std::cerr << "  index: " << st.index_bytes / 1048576 << " MiB on disk, "
+                  << st.index_memory / 1048576 << " in memory (" << st.index_changes / 1048576
+                  << " of it changes), " << st.index_misses << " pages read, " << st.memory_waits
+                  << " commits waited for memory\n";
       }
       for (auto& w : g_slowest)
         std::cerr << "  slow: total " << int(w.total) << " sent " << int(w.sent) << " logged "
@@ -871,16 +895,35 @@ rt::Task<void> Osd::beacon_loop() {
 void Osd::load_pgs() {
   std::set<int64_t> deleted_pools;
   std::vector<hobject_t> metas;
+  auto pool_deleted = [&](int64_t pool) {
+    return pool >= 0 && map_ && !map_->have_pg_pool(pool) && pool <= int64_t(map_->get_pool_max());
+  };
   hobject_t next;
-  for (hobject_t from; !from.is_max(); from = next) {
+  if (store_->keeps_collections()) {
+    // Each PG is a collection, and a look at each pool's first object tells
+    // which pools there are: a start does not read every object's name.
+    for (auto& c : store_->list_collections()) {
+      spg_t pgid;
+      if (!c.is_pg(&pgid)) continue;
+      hobject_t o = pgid.make_pgmeta_oid().hobj;
+      if (store_->lookup(o)) metas.push_back(o);
+    }
+    std::sort(metas.begin(), metas.end());
+    for (hobject_t from;; ) {
+      auto first = store_->list_range(from, hobject_t::get_max(), 1, &next);
+      if (first.empty()) break;
+      const int64_t pool = first[0].pool;
+      if (pool_deleted(pool)) deleted_pools.insert(pool);
+      from = hobject_t(object_t(), "", 0, 0, pool + 1, "");
+    }
+  } else for (hobject_t from; !from.is_max(); from = next) {
     auto batch = store_->list_range(from, hobject_t::get_max(), 10000, &next);
     for (auto& o : batch) {
       if (is_pgmeta(o)) metas.push_back(o);
       // Objects of a pool our map says was deleted (pool ids are never
       // reused), with or without their PG: left by a removal that did not
       // see them (a PG removed with a pg_num it never split to).
-      if (o.pool >= 0 && map_ && !map_->have_pg_pool(o.pool) &&
-          o.pool <= int64_t(map_->get_pool_max()))
+      if (pool_deleted(o.pool))
         deleted_pools.insert(o.pool);
     }
     if (batch.empty()) break;
@@ -892,10 +935,10 @@ void Osd::load_pgs() {
                 << sh_.shard_of(pgid) << ": skipped" << std::endl;
       continue;
     }
-    const store::Onode* on = store_->lookup(o);
+    const store::OnodeRef on = store_->lookup(o);
     epoch_t pe = 0;
-    if (auto it = on->omap.find(std::string_view(epoch_key)); it != on->omap.end()) {
-      auto p = it->second.cbegin();
+    if (ceph::bufferlist v; store_->omap_get(*on, epoch_key, &v)) {
+      auto p = v.cbegin();
       decode(pe, p);
     }
     OSDMapRef pmap = get_map(pe);
@@ -948,7 +991,7 @@ rt::Task<void> Osd::purge_pool(int64_t pool) {
   uint64_t removed = 0;
   while (!stopping_) {
     hobject_t next;
-    auto objs = store_->list_range(begin, end, batch, &next);
+    auto objs = co_await store_->list(begin, end, batch, &next);
     if (objs.empty()) break;
     store::Txn t;
     for (auto& o : objs) t.remove(o);
@@ -1520,6 +1563,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   if (pipelined) ++stats_.pipelined;
   else if (is_write) { ++stats_.unpipelined_writes; stats_.last_unpipelined_flags = op->get_flags(); }
   ObjLock* l = co_await lock_obj(oid, !pipelined);
+  co_await store_->warm(oid);  // into memory, for the lookups from here on
   // A write to the chunk being scrubbed waits for it (lock released).
   while (is_write && (pg = find_pg(spg)) && pg->scrub_blocks(oid)) {
     unlock_obj(oid, l);
@@ -1563,7 +1607,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     if (op->get_flags() & CEPH_OSD_FLAG_WRITE) {
       sr = -EINVAL;  // writes go to the head
     } else {
-      const store::Onode* head = store_->lookup(oid);
+      const store::OnodeRef head = store_->lookup(oid);
       sr = resolve_snap(load_snapset(head), head && !is_whiteout(head), snap, &target);
     }
     if (sr < 0) {
@@ -1572,6 +1616,14 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
       co_return;
     }
     op->set_snapid(target);
+    if (target != CEPH_NOSNAP) {
+      co_await store_->warm(op->get_hobj());
+      pg = find_pg(spg);
+      if (!pg) {
+        unlock_obj(oid, l);
+        co_return;
+      }
+    }
   }
   WriteOut w;
   int r = co_await do_ops(*pg, *op, c, &w);
@@ -1648,7 +1700,7 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
   out->ctx = std::make_unique<OpCtx>(*store_, cct_, *out->map, pg, m, conn, out->t, out->info);
   OpCtx& ctx = *out->ctx;
   const hobject_t& oid = ctx.oid;
-  const store::Onode* on = ctx.on;
+  const store::OnodeRef& on = ctx.on;
   bool& exists = ctx.exists;
   uint64_t& size = ctx.size;
   out->user_version = ctx.user_version;
@@ -1779,7 +1831,9 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           if (!exists) { r = -ENOENT; break; }
           std::set<std::string> keys;
           bool more;
-          ctx.omap_range(start_after, "", std::min(max, max_omap), nullptr, &keys, &more);
+          co_await store_->read_index([&] {
+            ctx.omap_range(start_after, "", std::min(max, max_omap), nullptr, &keys, &more);
+          });
           ceph::encode(keys, o.outdata);
           ceph::encode(more, o.outdata);
           break;
@@ -1793,7 +1847,9 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           if (!exists) { r = -ENOENT; break; }
           std::map<std::string, ceph::bufferlist> vals;
           bool more;
-          ctx.omap_range(start_after, prefix, std::min(max, max_omap), &vals, nullptr, &more);
+          co_await store_->read_index([&] {
+            ctx.omap_range(start_after, prefix, std::min(max, max_omap), &vals, nullptr, &more);
+          });
           ceph::encode(vals, o.outdata);
           ceph::encode(more, o.outdata);
           break;
@@ -1807,9 +1863,12 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           ceph::decode(keys, in);
           if (!exists) { r = -ENOENT; break; }
           std::map<std::string, ceph::bufferlist> vals;
-          const auto& om = *ctx.omap();
-          for (auto& k : keys)
-            if (auto it = om.find(k); it != om.end()) vals[k] = it->second;
+          co_await store_->read_index([&] {
+            vals.clear();
+            ceph::bufferlist v;
+            for (auto& k : keys)
+              if (ctx.omap_get(k, &v)) vals[k] = v;
+          });
           ceph::encode(vals, o.outdata);
           break;
         }
@@ -1817,10 +1876,12 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           std::map<std::string, std::pair<ceph::bufferlist, int>> asserts;
           ceph::decode(asserts, in);
           if (!exists) { r = -ENOENT; break; }
-          const auto& om = *ctx.omap();
+          std::map<std::string, ceph::bufferlist> values;
+          co_await store_->read_index([&] {
+            for (auto& [k, want] : asserts) ctx.omap_get(k, &values[k]);
+          });
           for (auto& [k, want] : asserts) {
-            auto it = om.find(k);
-            ceph::bufferlist have = it == om.end() ? ceph::bufferlist() : it->second;
+            const ceph::bufferlist& have = values[k];
             int c = have.contents_equal(want.first) ? 0 : (have < want.first ? -1 : 1);
             bool ok;
             switch (want.second) {
@@ -1957,13 +2018,14 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           hobject_t next = lower;
           // Filter as we go; ask the store for more until max entries or done.
           while (resp.entries.size() < max && next < pg_end) {
-            auto batch = store_->list_range(next, pg_end, max - resp.entries.size(), &next);
+            auto batch = co_await store_->list(next, pg_end, max - resp.entries.size(), &next);
             for (auto& c : batch) {
               if (c.pool != int64_t(pgt.pool())) {  // a pool's last PG ends at max
                 next = pg_end;
                 break;
               }
               if (c.snap != CEPH_NOSNAP || is_pgmeta(c)) continue;
+              co_await store_->warm(c);
               if (is_whiteout(store_->lookup(c))) continue;
               if (ns != LIBRADOS_ALL_NSPACES && c.get_namespace() != ns) continue;
               librados::ListObjectImpl item;
@@ -2080,6 +2142,13 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           ceph::bufferlist cin;
           in.copy(o.op.cls.indata_len, cin);
           bool is_write = false;
+          // Methods read the omap as they go, which blocks this core for what
+          // is not in memory. Most objects they are for have little: get it.
+          if (on)
+            co_await store_->read_index([&] {
+              int n = 0;
+              store_->omap_scan(*on, "", false, [&](std::string_view, std::string_view) { return ++n < 64; });
+            });
           r = sh_.classes->call(ctx, cls, method, cin, &o.outdata, &is_write);
           if (r == -EOPNOTSUPP && cls == "lock" && !sh_.classes->loaded(cls)) {
             // libcls_lock.so not found: the built-in lock class.

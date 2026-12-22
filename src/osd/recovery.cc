@@ -110,7 +110,12 @@ rt::Task<PushOp> PG::build_push(const hobject_t& oid, eversion_t v) {
   p.recovery_info.version = v;
   p.before_progress.first = true;
   p.after_progress.data_complete = p.after_progress.omap_complete = true;
-  const store::Onode* on = store.lookup(oid);
+  store::OnodeRef on;
+  co_await store.read_index([&] {
+    p.omap_entries.clear();
+    on = store.lookup(oid);
+    if (on) p.omap_entries = store.omap_all(*on);
+  });
   if (!on) {
     p.attrset[kAbsentAttr];
     co_return p;
@@ -121,7 +126,6 @@ rt::Task<PushOp> PG::build_push(const hobject_t& oid, eversion_t v) {
   ceph::encode(uint64_t(on->version), ver);
   p.attrset[store::kVersionAttr] = std::move(ver);
   p.omap_header = on->omap_header;
-  for (auto& [k, val] : on->omap) p.omap_entries[k] = val;
   interval_set<uint64_t> ranges;
   for (auto& [off, e] : on->extents)
     if (off < on->size) ranges.union_insert(off, std::min<uint64_t>(e.len, on->size - off));
@@ -155,14 +159,19 @@ bool PG::unreadable(const std::vector<PushOp>& pushes) {
 rt::Task<std::vector<PushOp>> PG::build_pushes(const hobject_t& oid, eversion_t v,
                                                bool with_clones) {
   store::Store& store = osd_.store();
+  auto alive = alive_;  // callers look at it too, and drop what we return
   std::vector<PushOp> out;
   if (with_clones && oid.snap == CEPH_NOSNAP) {
+    co_await store.warm(oid);
     SnapSet ss = load_snapset(store.lookup(oid));
     for (auto cid : ss.clones) {
       hobject_t c = oid;
       c.snap = cid;
+      co_await store.warm(c);
+      if (!*alive) co_return out;
       if (store.lookup(c)) out.push_back(co_await build_push(c, v));
     }
+    if (!*alive) co_return out;
   }
   out.push_back(co_await build_push(oid, v));
   co_return out;
@@ -412,7 +421,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
   }
   object_stat_sum_t st;
   st.num_objects_recovered = 1;
-  if (const auto* on = osd->store().lookup(oid)) st.num_bytes_recovered = on->size;
+  if (const auto on = osd->store().lookup(oid)) st.num_bytes_recovered = on->size;
   ps_.object_recovered(oid, st);
   co_return 0;
 }
@@ -541,7 +550,8 @@ rt::Task<void> PG::backfill_loop() {
     for (;;) {
       // Ours in [from, next): one batch.
       hobject_t next;
-      auto raw = store.list_range(from, pg_end, kBackfillBatch, &next);
+      auto raw = co_await store.list(from, pg_end, kBackfillBatch, &next);
+      if (!live()) co_return;
       std::vector<hobject_t> ours;
       for (auto& o : raw)
         if (!(o == done) && !is_pgmeta(o)) ours.push_back(o);
@@ -566,8 +576,11 @@ rt::Task<void> PG::backfill_loop() {
         co_return;
       }
       auto rm = ceph::make_message<MOSDPGBackfillRemove>(tpg, get_osdmap_epoch());
-      for (auto& [o, v] : theirs)
+      for (auto& [o, v] : theirs) {
+        co_await store.warm(o);
+        if (!live()) co_return;
         if (!is_pgmeta(o) && !store.lookup(o)) rm->ls.emplace_back(o, v);
+      }
       removed += rm->ls.size();
       if (!rm->ls.empty()) osd->send_to_osd(peer.osd, rm);
       // Ours, by head: each head with its clones as they are when pushed
@@ -662,22 +675,28 @@ void PG::handle_scan(ceph::ref_t<MOSDPGScan> m) {
     deliver({kScan, m->from.osd, m->begin}, m);
     return;
   }
-  std::map<hobject_t, eversion_t> objs;
-  store::Store& store = osd_.store();
-  const pg_pool_t& pool = ps_.get_pgpool().info;
-  hobject_t end = std::min(m->end, pg_objects_end(pgid_.pgid, pool.get_pg_num()));
-  for (hobject_t next = m->begin; next < end;) {
-    for (auto& o : store.list_range(next, end, 1024, &next)) {
-      if (is_pgmeta(o)) continue;
-      const store::Onode* on = store.lookup(o);
-      objs[o] = eversion_t(0, on ? on->version : 0);
+  auto alive = alive_;
+  rt::spawn_fn([this, alive, m]() -> rt::Task<void> {
+    std::map<hobject_t, eversion_t> objs;
+    store::Store& store = osd_.store();
+    const pg_pool_t& pool = ps_.get_pgpool().info;
+    const hobject_t end = std::min(m->end, pg_objects_end(pgid_.pgid, pool.get_pg_num()));
+    for (hobject_t next = m->begin; next < end;) {
+      auto batch = co_await store.list(next, end, 1024, &next);
+      for (auto& o : batch) {
+        if (is_pgmeta(o)) continue;
+        co_await store.warm(o);
+        const store::OnodeRef on = store.lookup(o);
+        objs[o] = eversion_t(0, on ? on->version : 0);
+      }
+      if (!*alive) co_return;
     }
-  }
-  auto r = ceph::make_message<MOSDPGScan>(MOSDPGScan::OP_SCAN_DIGEST, whoami_, get_osdmap_epoch(),
-                                          m->query_epoch, spg_t(pgid_.pgid, m->from.shard),
-                                          m->begin, m->end);
-  ceph::encode(objs, r->get_data());
-  osd_.send_to_osd(m->from.osd, r);
+    auto r = ceph::make_message<MOSDPGScan>(MOSDPGScan::OP_SCAN_DIGEST, whoami_, get_osdmap_epoch(),
+                                            m->query_epoch, spg_t(pgid_.pgid, m->from.shard),
+                                            m->begin, m->end);
+    ceph::encode(objs, r->get_data());
+    osd_.send_to_osd(m->from.osd, r);
+  });
 }
 
 void PG::handle_backfill(ceph::ref_t<MOSDPGBackfill> m) {

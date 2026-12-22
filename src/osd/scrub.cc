@@ -77,11 +77,15 @@ rt::Task<ScrubMap> PG::build_scrub_map(hobject_t start, hobject_t end, bool deep
   auto alive = alive_;
   ScrubMap map;
   std::vector<hobject_t> objs;
-  for (hobject_t next = start; next < end;)
-    for (auto& o : store.list_range(next, end, 1024, &next))
+  for (hobject_t next = start; next < end;) {
+    auto batch = co_await store.list(next, end, 1024, &next);
+    for (auto& o : batch)
       if (!is_pgmeta_obj(o)) objs.push_back(o);
+  }
   for (auto& o : objs) {
-    const store::Onode* on = store.lookup(o);
+    co_await store.warm(o);
+    if (!*alive) co_return map;
+    const store::OnodeRef on = store.lookup(o);
     if (!on) continue;
     ScrubMap::object so;
     so.size = on->size;
@@ -90,14 +94,35 @@ rt::Task<ScrubMap> PG::build_scrub_map(hobject_t start, hobject_t end, bool deep
     ceph::encode(uint64_t(on->version), ver);
     so.attrs[store::kVersionAttr] = std::move(ver);
     if (deep) {
+      const uint64_t size = on->size;
+      // A part of the omap at a time: it can be larger than memory. (Writes
+      // to the chunk wait, so it stays as it is meanwhile.)
       uint32_t oc = on->omap_header.crc32c(-1);
-      for (auto& [k, v] : on->omap) {
-        oc = ceph_crc32c(oc, (const unsigned char*)k.data(), k.size());
-        oc = v.crc32c(oc);
+      std::string at;
+      for (bool first = true, more = true; more; first = false) {
+        uint32_t c = oc;
+        std::string last;
+        co_await store.read_index([&] {
+          c = oc;
+          more = false;
+          uint32_t n = 0;
+          store.omap_scan(*on, at, !first, [&](std::string_view k, std::string_view v) {
+            if (n++ == 1024) {
+              more = true;
+              return false;
+            }
+            c = ceph_crc32c(c, (const unsigned char*)k.data(), k.size());
+            c = ceph_crc32c(c, (const unsigned char*)v.data(), v.size());
+            last = k;
+            return true;
+          });
+        });
+        if (!*alive) co_return map;
+        oc = c;
+        at = std::move(last);
       }
       so.omap_digest = oc;
       so.omap_digest_present = true;
-      uint64_t size = on->size;
       ceph::bufferlist data;
       // From the disk and checked, not read(): its buffers carry the stored
       // crc, which would hide what the disk returned.
@@ -162,7 +187,11 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
   uint64_t shallow_errors = 0, deep_errors = 0, fixed = 0, objects = 0;
   for (hobject_t start = pg_begin; start < pg_end;) {
     hobject_t end;
-    store.list_range(start, pg_end, kScrubChunk, &end);
+    co_await store.list(start, pg_end, kScrubChunk, &end);
+    if (!live()) {
+      if (*alive) finish(false);
+      co_return;
+    }
     // Block writes to [start, end), then wait for those in flight.
     scrub_begin_ = start;
     scrub_end_ = end;

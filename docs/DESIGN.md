@@ -14,12 +14,12 @@ in `bench/results/`.
 | --- | --- | --- |
 | Disk I/O | io_uring with NVMe passthrough, polling | libaio with O_DIRECT, completions on an eventfd, one `io_submit` per reactor pass. io_uring is off on the development host (`kernel.io_uring_disabled = 2`). |
 | Threads | One thread per core, PGs hashed to cores | As designed: one reactor thread per core (`--cores`, `--cpus` to pin), PGs hashed to cores, messages passed between cores. Epoll or busy-poll, with adaptive polling. |
-| Store | Copy-on-write extents, redo log and a B-tree per core; small writes inline in the log | Copy-on-write data, one region of the device per core. One metadata-only log record per transaction, written in parallel with its data. The index is in memory, saved by background checkpoints written in small slices, and rebuilt from checkpoint plus log at mount. No B-tree yet. Inline small writes exist but are off: under load they cost about 10%. |
+| Store | Copy-on-write extents, redo log and a B-tree per core; small writes inline in the log | Copy-on-write data, one region of the device per core. One metadata-only log record per transaction, written in parallel with its data. The index (objects, xattrs, extents, omap) is a copy-on-write B+tree on the disk, with what changed since the last checkpoint, and caches of its pages and objects, in memory. A background checkpoint writes the pages on the way to what changed; a mount reads the tree's root and replays the log. See "The index as built". Inline small writes exist but are off: under load they cost about 10%. |
 | Allocation | Not specified | A bitmap in 4 MiB chunks, each free, small or large: writes of 64 KiB or less go to small chunks, larger ones outside them, so small overwrites do not fragment the space large objects need. Large writes take the smallest free extent that holds them (best fit, from trees of free extents kept in step with the bitmap, which stays the truth), outside small chunks first; a write no single extent fits is split over the longest. Freed blocks are reused after the next checkpoint, and an idle store checkpoints within a second (`idle_ckpt_ms`) so freed space shows up in `ceph df` without new writes. |
-| Reads | Not specified | A data cache per core (512 MiB by default, `--cache-mb`), keyed by disk offset and dropped when blocks are freed: repeat reads need no I/O. Reads return the buffers the disk read into (no copy), from a pool of reused large buffers. |
+| Reads | Not specified | A data cache per core (its size follows `osd_memory_target`; `--cache-mb` fixes it), keyed by disk offset and dropped when blocks are freed: repeat reads need no I/O. Reads return the buffers the disk read into (no copy), from a pool of reused large buffers. |
 | Checksums | crc32c per 4K block, checked on every read | crc32c per data extent in the log record, checked at replay, and handed to the messenger with whole-extent reads so frames need no second pass. Not checked on client reads yet; deep scrub reads every copy from the disk, checks it against these checksums and compares the replicas. |
 | Durability | PLP NVMe only, no flush | Three modes: PLP and lab (no flushes), flush (group `fdatasync`). |
-| Full device | Reserves for peering and deletes | The OSD reports its fullest core's region to the cluster, and drops client writes (not deletes) past `osd_failsafe_full_ratio`, as classic OSDs do. It reports nearfull, backfillfull and full to the monitors (`MOSDFull`), so `ceph health` shows OSD_NEARFULL/OSD_FULL and pools are flagged full as with classic OSDs. No reserve inside the store yet. A core's store also counts as full when its index fills its checkpoint slot (the whole index must fit one): the store tracks the index's size, refuses with -ENOSPC a commit that would outgrow the slot, and still takes deletes. Slots are sized at mkfs, 1/64 of the region up to 2 GiB, so stores made before keep their smaller ones until reformatted. |
+| Full device | Reserves for peering and deletes | The OSD reports its fullest core's region to the cluster, and drops client writes (not deletes) past `osd_failsafe_full_ratio`, as classic OSDs do. It reports nearfull, backfillfull and full to the monitors (`MOSDFull`), so `ceph health` shows OSD_NEARFULL/OSD_FULL and pools are flagged full as with classic OSDs. The index takes its space from the same region as the data and counts as used. The store keeps some of the region (1/64, at most 16 MiB, or more when index entries are large) for checkpoints, and half of that for small commits: past it a commit gets -ENOSPC, and deletes are still taken. |
 | Network | msgr2 on io_uring sockets | Own msgr2 server on the reactor using Ceph's frame code; monitor traffic on Ceph's `MonClient` and `AsyncMessenger`. |
 | Replication | Primary-copy, replicas sent first | As designed: one `MOSDRepOp`, built once, sent to both replicas before the local commit; ack after all copies are durable. Up to 4 plain writes to one object commit at once (pipelined); readers, class calls and other ops wait for them. (Class calls were pipelined until 7ea4cc1, which left rbd object maps invalid under load.) |
 | Client fan-out (M5) | Replicas ack the client | Done: with our client, each replica acks the client directly, one network hop less per write. |
@@ -27,7 +27,7 @@ in `bench/results/`.
 | Peering, recovery | Ceph's `PeeringState` unchanged | As designed: peering, recovery, backfill, scrub and repair (M4), snapshots and snap trim. |
 | Object classes | Stock `libcls_rbd` and `libcls_lock` | As designed (M3): the object-class host loads the stock libraries; omap, xattrs and watch/notify work, so librbd runs on nvosd. |
 | Placement | CRUSH as classic OSDs | `crush_location` and `osd_crush_update_on_start` honoured at start, so a restarted OSD stays where it was put. |
-| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (10), msgr2 against misbehaving peers (6), OSD placement and full state (8), heartbeats (8), scrub's comparison (5) and store (61: crash and replay, torn writes, model checks across reopens, checkpoints under load, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). Simulation, sanitizers and fuzzing not started. |
+| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (10), msgr2 against misbehaving peers (6), OSD placement and full state (8), heartbeats (8), scrub's comparison (5) and store (63: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
 | Memory allocator | Not specified | tcmalloc, as `ceph-osd` uses. |
 
 | Milestone | State |
@@ -84,8 +84,7 @@ flight each.
   backfill, kill -9, scrub and repair, 12 thrash rounds); `ceph health`
   shows nearfull and full on nvosd OSDs and clears when space returns.
 
-Next: background defragmentation, checksums checked on reads, a B-tree in place of the
-in-memory index, RDMA.
+Next: background defragmentation, checksums checked on reads, RDMA.
 
 ## FlashStore (croit) compared, as of 2026-12-21
 
@@ -102,7 +101,7 @@ run here.
 | Language and base | New OSD in Rust | C++, linking Ceph v21.2.0 code (PeeringState, PGLog, CRUSH, msgr2 frames) |
 | Threads | One thread per core, a PG owned by one core, lock-free rings; core 0 also serves monitors, managers, heartbeats and maps | The same, core 0 included |
 | Disk I/O | io_uring (NVMe passthrough where the kernel allows) or SPDK | libaio with O_DIRECT; io_uring passthrough planned |
-| Store | Per shard: WAL, copy-on-write B+tree, allocator, device queue; data in fresh 4K extents | Per core: copy-on-write data, metadata-only log record, in-memory index saved by checkpoints; B-tree not yet |
+| Store | Per shard: WAL, copy-on-write B+tree, allocator, device queue; data in fresh 4K extents | Per core: copy-on-write data, metadata-only log record, copy-on-write B+tree for the index and omap |
 | Omap | Own LSM engine, RocksDB optional | In the store, no RocksDB |
 | Checksums | Not documented | crc32c per extent, checked at replay and by deep scrub, not on client reads yet |
 | Network | Kernel TCP on io_uring, optional RDMA (RoCEv2), zero-copy receive on some NICs | Own msgr2 server on the reactor; RDMA not started |
@@ -156,8 +155,7 @@ The setups differ, so these numbers do not compare directly with nvosd's.
   still has to hold on several hosts over a real network, on PLP drives
   in `plp` mode.
 - To close the gap: tests on several hosts, checksums checked on reads
-  and a versioned on-disk format, a persistent B-tree in place of the
-  in-memory index, io_uring or SPDK and RDMA, and mixed PGs with classic
+  and a versioned on-disk format, io_uring or SPDK and RDMA, and mixed PGs with classic
   OSDs for migration.
 
 ### Testing FlashStore next to nvosd
@@ -400,8 +398,53 @@ else (B-tree, allocation, extent placement) is kept off this path.
 - **Space**: reserves so peering and deletes can still run when the device
   is full.
 
-Open: B-tree page size and cache sizing; whether checkpoint writes need
-their own NVMe queue to keep them away from the hot path.
+Open: whether checkpoint writes need their own NVMe queue to keep them away
+from the hot path.
+
+### The index as built
+
+(`src/store/btree.h`, `src/store/index.h`; store format 7.)
+
+- **Tree**: one per shard, in the data region next to the data. Pages are
+  4 KiB (more when one entry is larger), written once to fresh blocks, each
+  named in its parent with its crc32c. Entries: an object (size, xattrs,
+  small extent maps), a segment of a large extent map, one omap key, the
+  reference count of a shared allocation. A rename does not move the omap
+  or extents.
+- **Changes** since the last checkpoint are in memory, above the tree. A
+  checkpoint freezes them (new ones go to a new layer), merges them into the
+  tree while commits go on, then writes the changed parts of the allocation
+  bitmap and a header naming the new root. The old tree stays whole until
+  then, so a crash at any point leaves one good tree plus the log. The merge
+  reads the leaves it will need ahead (up to 128), and writes new pages next
+  to each other, so many go in one write.
+- **Memory**: the index gets a limit. A checkpoint starts when changes take
+  a quarter of it. While it runs, commits may add to the new layer in step
+  with its progress, up to half of the limit for both layers: when it cannot
+  keep up they slow down a little all along instead of stopping at the end.
+  The caches of pages and objects share the rest. Each second every core sets its data cache and index from
+  `osd_memory_target`: what the rest of the process leaves, two fifths for
+  the index, at least 32 MiB. nvstore does the same.
+- **Pages not in memory**: a lookup that misses reads the pages and starts
+  again, so the core goes on with other work. Synchronous callers (object
+  class methods, log replay) block the thread instead.
+- **Mount** reads the header, the bitmap and the tree's root, then replays
+  the log. The OSD finds its PGs from the collections, without listing
+  objects.
+- **Older stores** (formats 3 to 6) are converted at the first mount: that
+  one loads the old index in memory as before, and needs free space for the
+  tree. After it, older builds cannot open the store.
+
+Known limits:
+
+- Cloning an object copies its omap keys through memory.
+- An omap read inside a class method, and the listing when a PG is deleted,
+  block the core for pages not in memory.
+- Small overwrites spread over many objects cost more CPU than with the
+  whole index in memory: each checkpoint rewrites most leaves, on the core
+  that serves the commits.
+- A store nearly full refuses a transaction whose changes to the index need
+  more pages than are left, also a very large delete: delete in smaller ones.
 
 ## Replication and peering
 

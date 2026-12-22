@@ -297,18 +297,17 @@ int cls_cxx_map_read_header(cls_method_context_t h, ceph::bufferlist* outbl) {
 }
 
 int cls_cxx_map_get_val(cls_method_context_t h, const std::string& key, ceph::bufferlist* outbl) {
-  const auto& om = *ctx_of(h).omap();
-  auto it = om.find(key);
-  if (it == om.end()) return -ENOENT;
-  *outbl = it->second;
+  ceph::bufferlist v;
+  if (!ctx_of(h).omap_get(key, &v)) return -ENOENT;
+  *outbl = std::move(v);
   return 0;
 }
 
 int cls_cxx_map_get_vals_by_keys(cls_method_context_t h, const std::set<std::string>& keys,
                                  std::map<std::string, ceph::bufferlist>* map) {
-  const auto& om = *ctx_of(h).omap();
+  ceph::bufferlist v;
   for (auto& k : keys)
-    if (auto it = om.find(k); it != om.end()) (*map)[k] = it->second;
+    if (ctx_of(h).omap_get(k, &v)) (*map)[k] = v;
   return 0;
 }
 

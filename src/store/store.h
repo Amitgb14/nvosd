@@ -1,7 +1,7 @@
 // The object store, v0 (M1): one shard, single core.
 //
 // Device layout (4 KiB blocks):
-//   superblock | checkpoint slot A | checkpoint slot B | log ring | data
+//   superblock | checkpoint slot A | checkpoint slot B | log ring | data and index
 //
 // - Data is never overwritten in place: every write goes to fresh blocks
 //   (copy-on-write); blocks freed by an overwrite or delete are reused only
@@ -10,16 +10,20 @@
 //   each data extent). The record and its data are written in parallel;
 //   the transaction is acknowledged when both are durable and every
 //   earlier record is durable too (acks in log order).
-// - The index (objects -> extents, xattrs, sizes) is in memory. At mount it
-//   is rebuilt from the newest valid checkpoint plus the log; replay stops
-//   at the first record that is torn or whose data checksum does not match.
+// - The index (objects -> extents, xattrs, sizes, omap) is a copy-on-write
+//   B+tree on the disk, as of the last checkpoint, plus what changed since,
+//   in memory (index.h). A checkpoint writes the tree's changed pages, and
+//   in a slot the changed parts of the allocation bitmap and a header that
+//   names the tree's root. A mount reads the newest valid slot and replays
+//   the log from there; it stops at the first record that is torn or whose
+//   data checksum does not match.
+// - What it takes in memory follows StoreOptions (and set_memory()), not the
+//   number of objects.
 // - Durability: kPlp and kLab issue no flushes (power-loss-protected NVMe,
 //   or a lab machine where losing the newest writes on power loss is
 //   acceptable); kFlush (volatile write cache) makes commits durable with
 //   a group fdatasync: one flush covers every commit written before it.
 //
-// Later (design doc): B-tree instead of the in-memory index, one shard per
-// core, small writes inside the log record, per-4K checksums on reads.
 #pragma once
 
 #include <algorithm>
@@ -27,8 +31,10 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <set>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/hobject.h"
@@ -45,11 +51,10 @@ enum class Durability { kPlp, kLab, kFlush };
 struct StoreOptions {
   Durability durability = Durability::kLab;
   uint64_t log_size = 1ull << 30;        // bytes; 0 = 1/8 of the device
-  // Bytes per checkpoint slot (two per shard), fixed at mkfs. The whole
-  // index must fit one, so this limits how much the store can index: past
-  // it, commits get -ENOSPC. 0: from the device's size (1/64 of it, enough
-  // for data written in 4 KiB pieces throughout; at most 2 GiB per shard).
-  uint64_t ckpt_slot_size = 0;
+  // Memory for the index: changes no checkpoint has saved yet (one starts
+  // when they take a quarter of it, commits wait at half), and caches of
+  // its pages and of objects.
+  uint64_t index_memory = 256ull << 20;
   double ckpt_at = 0.5;                  // checkpoint when the log is this full
   // Writes up to this size go in their log record (one I/O per commit)
   // and move to the data region at the next checkpoint. Off by default:
@@ -57,10 +62,9 @@ struct StoreOptions {
   // (31.5k vs 35.0k IOPS): a 4K write takes 8K of log instead of 4K, so
   // checkpoints come twice as often, and each copies the data again.
   uint64_t inline_max = 0;
-  // A checkpoint encodes, checksums and writes the index in slices of about
-  // this many bytes, with commits running in between.
-  uint64_t ckpt_slice = 64 << 10;
-  uint64_t ckpt_slice_us = 15;  // ...or after about this much work
+  // A checkpoint works in slices of about this long, with commits running in
+  // between.
+  uint64_t ckpt_slice_us = 15;
   // Checkpoint writes go in pieces of this size at no more than this rate,
   // so client I/O does not queue behind them on the device (0: no limit).
   uint64_t ckpt_piece = 128 << 10;
@@ -101,16 +105,29 @@ struct Extent {
   // need are saved: the others may be 0 after a mount. Null in stores made before
   // format 5, and for one-block allocations (crc checks the block).
   std::shared_ptr<const std::vector<uint32_t>> csums;
+  // Other pieces may use the allocation too: the index has their number.
+  // Not set: this is the only one.
+  bool shared = false;
 };
 
+// An object, less its omap (which can be larger than memory: see
+// Store::omap_scan()).
 struct Onode {
   uint64_t size = 0;
   uint64_t version = 0;
   std::map<uint64_t, Extent> extents;  // logical offset -> piece
   std::map<std::string, ceph::bufferlist, std::less<>> xattrs;
-  std::map<std::string, ceph::bufferlist, std::less<>> omap;
   ceph::bufferlist omap_header;
+
+  // The index's own (store/index.h).
+  uint64_t nid = 0;        // names its omap and extents in the tree; a rename keeps it
+  bool has_omap = false;   // it had an omap key once
+  bool segmented = false;  // its extents have tree entries of their own
+  uint64_t extent_bytes = 0;            // the extents' size in the tree, about
+  uint64_t memory = 0;                  // about what it takes in memory
+  std::set<uint64_t> dirty_segments;    // extents changed since the last checkpoint
 };
+using OnodeRef = std::shared_ptr<const Onode>;
 
 // One atomic change. The OSD builds one per client MOSDOp.
 class Txn {
@@ -286,10 +303,10 @@ struct StoreStats {
   uint64_t objects = 0;
   uint64_t data_bytes_total = 0;
   uint64_t data_bytes_used = 0;
-  // The index as a checkpoint holds it (never less than its real size), and
-  // the size at which the store is full: what a checkpoint slot takes, less a
-  // reserve for deletes and small commits (so index_bytes can be more).
-  uint64_t index_bytes = 0, index_bytes_max = 0;
+  uint64_t index_bytes = 0;    // the index's pages on the disk (not in data_bytes_used)
+  uint64_t index_memory = 0;   // what it takes in memory: changes and caches
+  uint64_t index_changes = 0;  // the changes alone
+  uint64_t index_misses = 0;   // pages that were not in memory
   uint64_t small_chunks = 0, large_chunks = 0, free_chunks = 0;  // 4 MiB allocation areas
   uint64_t alloc_full_scans = 0;  // searches of all free space that found no run long enough
   uint64_t read_buf_allocs = 0;   // large read buffers allocated (not reused)
@@ -299,20 +316,16 @@ struct StoreStats {
   uint64_t log_used = 0, log_size = 0;
   uint64_t next_lsn = 0, durable_lsn = 0;
   uint64_t checkpoints = 0;
-  uint64_t ckpt_retakes = 0;  // snapshots taken again, in one go, to fit the slot
-  uint64_t last_ckpt_bytes = 0, last_ckpt_us = 0;  // size, start to done
+  uint64_t last_ckpt_bytes = 0, last_ckpt_us = 0;  // written, start to done
   uint64_t replayed_records = 0;
   uint64_t flushes = 0;
   uint64_t split_writes = 0;  // writes put in pieces: no free run was long enough
-  uint64_t log_waits = 0, log_wait_us = 0;  // commits that waited for log space, and how long
+  uint64_t log_waits = 0, log_wait_us = 0;  // commits that waited for a checkpoint, and how long
+  uint64_t memory_waits = 0;                // ... as the changes took too much memory
 
-  double index_ratio() const {
-    return index_bytes_max ? double(index_bytes) / double(index_bytes_max) : 0;
-  }
   // As Store::used_ratio().
   double used_ratio() const {
-    double data = data_bytes_total ? double(data_bytes_used) / double(data_bytes_total) : 0;
-    return std::min(1.0, std::max(data, index_ratio()));
+    return data_bytes_total ? double(data_bytes_used + index_bytes) / double(data_bytes_total) : 0;
   }
 };
 
@@ -331,7 +344,7 @@ class Store {
   ~Store();
 
   // Apply and make durable. Returns 0 or -errno (-ENOSPC, -EIO). -ENOSPC
-  // (no data blocks, or no room in the index) leaves the store as it was.
+  // leaves the store as it was.
   rt::Task<int> commit(Txn txn);
 
   // Reads see every committed transaction.
@@ -367,16 +380,41 @@ class Store {
   // collection_bits() and collection_list(), while it holds this lock.
   // Without it the lock is empty: only the store's thread may read.
   std::shared_lock<std::shared_mutex> share_index() const;
-  const Onode* lookup(const ghobject_t& o) const;
-  const Onode* lookup(const hobject_t& o) const { return lookup(ghobject_t(o)); }
+  // The calls below that read the index (const) block the thread when they
+  // need a page of it that is not in memory. read_index() and with_index()
+  // avoid that: they run fn, which makes such calls, as often as it takes to
+  // find all it needs in memory, reading what it missed in between. So fn
+  // starts afresh each time, and does nothing but read. read_index() is for
+  // the store's thread, which runs other tasks meanwhile. with_index() is
+  // for the others: it takes share_index() for fn, and not to read pages.
+  rt::Task<void> read_index(std::function<void()> fn);
+  void with_index(const std::function<void()>& fn) const;
+  rt::Task<void> warm(ghobject_t o);  // the object into memory, for lookup()
+  rt::Task<void> warm(hobject_t o) { return warm(ghobject_t(o)); }
+
+  // Null: no such object. It says what the object is until the next commit
+  // that changes it.
+  OnodeRef lookup(const ghobject_t& o) const;
+  OnodeRef lookup(const hobject_t& o) const { return lookup(ghobject_t(o)); }
+  // An object's omap: one key (its value is added to *value; false: no such
+  // key), and the keys from `from` on (after it, if `after`) in order until
+  // fn returns false.
+  bool omap_get(const Onode& on, std::string_view key, ceph::bufferlist* value) const;
+  void omap_scan(const Onode& on, std::string_view from, bool after,
+                 const std::function<bool(std::string_view, std::string_view)>& fn) const;
+  std::map<std::string, ceph::bufferlist> omap_all(const Onode& on) const;
   // Objects with no shard and no generation in [begin, end), in hobject_t
   // sort order, at most max. *next is the first object not returned, or end
   // when the range is exhausted.
   std::vector<hobject_t> list_range(const hobject_t& begin, const hobject_t& end,
                                     uint32_t max, hobject_t* next) const;
+  // The same, without blocking.
+  rt::Task<std::vector<hobject_t>> list(hobject_t begin, hobject_t end, uint32_t max, hobject_t* next);
 
   // Collections.
   std::vector<coll_t> list_collections() const;
+  // Has every object a collection? (Not in a store made before they were kept.)
+  bool keeps_collections() const;
   bool collection_exists(const coll_t& c) const;
   int collection_bits(const coll_t& c) const;  // or -ENOENT
   // Objects of collection c in [start, end), in ghobject_t order, at most
@@ -385,10 +423,11 @@ class Store {
   int collection_list(const coll_t& c, const ghobject_t& start, const ghobject_t& end, uint32_t max,
                       std::vector<ghobject_t>* out, ghobject_t* next) const;
 
-  // Checks the index: every extent inside the data region and within its
-  // allocation, an object's extents apart, allocations shared only whole
-  // (clones) and never overlapping, and (stores that keep collections)
-  // every object in a collection. deep also reads every allocation and
+  // Checks the index: its pages, every extent inside the data region and
+  // within its allocation, an object's extents apart, allocations shared
+  // only whole (clones) and as counted, none overlapping, no block in use
+  // for nothing, and (stores that keep collections) every object in a
+  // collection. deep also reads every allocation and
   // checks its crc32c. repair removes objects in no collection; data that
   // fails its crc is left to Ceph's scrub, which repairs it from a copy.
   struct FsckReport {
@@ -401,16 +440,17 @@ class Store {
   rt::Task<void> checkpoint();
   rt::Task<void> close();  // checkpoint, wait for I/O, close the device
   StoreStats stats() const;
-  // How full the store is, 0..1: the allocated share of the data region or
-  // the index's share of its checkpoint slot, whichever is more (cheap: for
-  // every write).
+  // How full the store is, 0..1: the share of the data region that data and
+  // index take (cheap: for every write).
   double used_ratio() const;
+  // Changes StoreOptions::cache_bytes and index_memory.
+  void set_memory(uint64_t data_cache, uint64_t index);
 
   struct Impl;
 
  private:
-  explicit Store(std::unique_ptr<Impl> impl);
-  std::unique_ptr<Impl> impl_;
+  explicit Store(std::shared_ptr<Impl> impl);
+  std::shared_ptr<Impl> impl_;  // its background tasks hold it too
 };
 
 }  // namespace nvosd::store

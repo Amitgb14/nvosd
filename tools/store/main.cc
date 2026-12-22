@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
       for (auto& s : stores) {
         for (auto& o : all_objects(*s)) {
           if (a.size() > 2 && o.pool != std::stoll(a[2])) continue;
-          const store::Onode* on = s->lookup(o);
+          const store::OnodeRef on = s->lookup(o);
           std::cout << o.pool << " " << (o.oid.name.empty() ? "<pgmeta>" : o.oid.name) << " "
                     << (o.snap == CEPH_NOSNAP ? std::string("head") : std::to_string(uint64_t(o.snap)))
                     << " size " << on->size << " v " << on->version << "\n";
@@ -117,7 +117,8 @@ int main(int argc, char** argv) {
       co_return;
     }
     if (cmd == "rot") {
-      const auto& ext = s->lookup(*target)->extents;
+      const store::OnodeRef on = s->lookup(*target);
+      const auto& ext = on->extents;
       int64_t at = ext.empty() ? -1 : s->disk_offset(*target, ext.begin()->first);
       co_await close_all();  // checkpoints: the damage is not in a record to be replayed
       int fd = at < 0 ? -1 : ::open(path.c_str(), O_RDWR | O_CLOEXEC);
