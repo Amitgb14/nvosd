@@ -1,5 +1,7 @@
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <gtest/gtest.h>
@@ -662,6 +664,220 @@ TEST_F(StoreTest, TornSharedRecordIsDroppedWhole) {
     EXPECT_EQ(s->stats().objects, 1u);
     co_await fsck_clean(*s);
     EXPECT_EQ(s->stats().data_bytes_used, 4096u);
+    co_await s->close();
+  });
+}
+
+// Whatever part of a shared record's writes reached the disk before a crash,
+// its commits are all there or none is, and older ones are whole.
+TEST_F(StoreTest, AnyPartOfASharedRecordIsAllOrNothing) {
+  constexpr int kN = 12;
+  constexpr uint64_t kSize = 32 << 20;
+  auto image = [&] {
+    std::string b(kSize, '\0');
+    int fd = ::open(path.c_str(), O_RDONLY);
+    EXPECT_EQ(::pread(fd, b.data(), b.size(), 0), ssize_t(b.size()));
+    ::close(fd);
+    return b;
+  };
+  std::string before, after;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, kSize, opts), 0);
+    auto s = co_await open();
+    for (int i = 0; i < kN; ++i) {
+      Txn t;
+      t.write(obj("o" + std::to_string(i)), 0, bl(std::string(9000, 'a')));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    before = image();
+    const uint64_t lsn = s->stats().next_lsn;
+    rt::WaitGroup wg;
+    wg.add(kN);
+    for (int i = 0; i < kN; ++i)
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        // The keys make the record several blocks long. The first is longer
+        // than a block: without one in its middle, only the checksum tells.
+        Txn t;
+        t.write(obj("o" + std::to_string(i)), 4096, bl(std::string(4096, 'b')));
+        t.omap_setkeys(obj("o" + std::to_string(i)), {{"k", bl(std::string(i ? 1500 : 16000, 'v'))}});
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        wg.done();
+      });
+    co_await wg.wait();
+    EXPECT_EQ(s->stats().next_lsn - lsn, 1u);
+    after = image();
+  });
+  std::vector<uint64_t> changed;
+  for (uint64_t at = 0; at < kSize; at += 4096)
+    if (before.compare(at, 4096, after, at, 4096) != 0) changed.push_back(at);
+  ASSERT_GE(changed.size(), size_t(kN) + 4);
+  std::mt19937 rng(3);
+  // Without one block each, then random parts, then all.
+  const size_t rounds = changed.size() + 20;
+  for (size_t round = 0; round <= rounds; ++round) {
+    std::string img = before;
+    size_t n = 0;
+    for (size_t i = 0; i < changed.size(); ++i)
+      if (round == rounds || (round < changed.size() ? i != round : rng() % 2)) {
+        img.replace(changed[i], 4096, after, changed[i], 4096);
+        ++n;
+      }
+    int fd = ::open(path.c_str(), O_WRONLY);
+    ASSERT_EQ(::pwrite(fd, img.data(), img.size(), 0), ssize_t(img.size()));
+    ::close(fd);
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      const bool all = n == changed.size();
+      for (int i = 0; i < kN; ++i) {
+        const auto o = obj("o" + std::to_string(i));
+        EXPECT_EQ(co_await read_all(*s, o), all ? std::string(4096, 'a') + std::string(4096, 'b') + std::string(808, 'a')
+                                                : std::string(9000, 'a')) << "round " << round;
+        EXPECT_EQ(omap(*s, o).size(), all ? 1u : 0u);
+      }
+      co_await fsck_clean(*s);
+    });
+  }
+}
+
+// A write that fails: every commit that shared it says so, as do later ones,
+// and what was acked before is there after a restart.
+TEST_F(StoreTest, FailedWriteFailsAllCommitsOfItsRecord) {
+  struct NoWrites {  // every write to a file fails with EFBIG
+    rlimit old;
+    sighandler_t sig = signal(SIGXFSZ, SIG_IGN);
+    NoWrites() {
+      getrlimit(RLIMIT_FSIZE, &old);
+      rlimit none{0, old.rlim_max};
+      setrlimit(RLIMIT_FSIZE, &none);
+    }
+    ~NoWrites() {
+      setrlimit(RLIMIT_FSIZE, &old);
+      signal(SIGXFSZ, sig);
+    }
+  };
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    Txn t0;
+    t0.write(obj("a"), 0, bl("kept"));
+    EXPECT_EQ(co_await s->commit(std::move(t0)), 0);
+    std::vector<int> rc;
+    {
+      NoWrites w;
+      rt::WaitGroup wg;
+      wg.add(8);
+      for (int i = 0; i < 8; ++i)
+        rt::spawn_fn([&, i]() -> rt::Task<void> {
+          Txn t;
+          t.write(obj(i ? "b" + std::to_string(i) : "a"), 0, bl("lost"));
+          rc.push_back(co_await s->commit(std::move(t)));
+          wg.done();
+        });
+      co_await wg.wait();
+    }
+    EXPECT_EQ(rc, std::vector<int>(8, -EIO));
+    Txn t1;
+    t1.touch(obj("late"));
+    EXPECT_EQ(co_await s->commit(std::move(t1)), -EIO);
+    co_await s->close();
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_EQ(co_await read_all(*s, obj("a")), "kept");
+    EXPECT_EQ(s->stats().objects, 1u);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// Two commits that fill the room of one record to the last byte share it; one
+// byte more and they do not. Both replay.
+TEST_F(StoreTest, CommitsAroundTheSizeOfASharedRecord) {
+  std::map<std::string, size_t> want;
+  run([&]() -> rt::Task<void> {
+    opts.log_size = 32 << 20;
+    EXPECT_EQ(co_await Store::mkfs(path, 128 << 20, opts), 0);
+    auto s = co_await open();
+    const uint64_t checkpoints = s->stats().checkpoints;
+    // How many records two commits with attrs of 1000 and `large` bytes take.
+    auto records = [&](size_t large) -> rt::Task<uint64_t> {
+      const uint64_t lsn = s->stats().next_lsn;
+      rt::WaitGroup wg;
+      wg.add(2);
+      for (size_t part : {size_t(1000), large})
+        rt::spawn_fn([&, part]() -> rt::Task<void> {
+          const std::string name = std::to_string(1000000 + large) + (part == large ? "l" : "s");
+          Txn t;
+          t.setattr(obj(name), "a", bl(std::string(part, 'x')));
+          want[name] = part;
+          EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+          wg.done();
+        });
+      co_await wg.wait();
+      co_return s->stats().next_lsn - lsn;
+    };
+    size_t fits = 2000, over = 256 << 10;
+    EXPECT_EQ(co_await records(fits), 1u);
+    EXPECT_EQ(co_await records(over), 2u);
+    while (over - fits > 1) {
+      const size_t mid = (fits + over) / 2;
+      const uint64_t n = co_await records(mid);
+      (n == 1 ? fits : over) = mid;
+    }
+    for (size_t size = fits - 4; size <= over + 4; ++size) {
+      const uint64_t used = s->stats().log_used;
+      const uint64_t n = co_await records(size);
+      EXPECT_EQ(n, size <= fits ? 1u : 2u) << size - fits;
+      if (n == 1) EXPECT_EQ(s->stats().log_used - used, 64u << 10);  // the room kept for it
+    }
+    EXPECT_EQ(s->stats().checkpoints, checkpoints);  // all of it is replayed
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_EQ(s->stats().objects, want.size());
+    for (auto& [name, part] : want) {
+      auto on = s->lookup(obj(name));
+      EXPECT_TRUE(on && on->xattrs.at("a").length() == part) << name;
+    }
+    co_await s->close();
+  });
+}
+
+// Commits that are refused (no space, too large) among others made at the
+// same time: the others are not touched by it.
+TEST_F(StoreTest, RefusedCommitsLeaveTheirNeighboursAlone) {
+  std::map<int, int> rc;
+  auto body = [](int i) { return std::string(300 << 10, char('a' + i % 26)); };
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 24 << 20, opts), 0);
+    auto s = co_await open();
+    rt::WaitGroup wg;
+    wg.add(100);
+    for (int i = 0; i < 100; ++i)
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        Txn t;
+        t.write(obj("w" + std::to_string(i)), 0, bl(body(i)));
+        if (i % 10 == 5) t.omap_setkeys(obj("w" + std::to_string(i)), {{"k", bl(std::string(opts.log_size / 4, 'v'))}});
+        rc[i] = co_await s->commit(std::move(t));
+        wg.done();
+      });
+    co_await wg.wait();
+    // No close: a crash.
+  });
+  int ok = 0, full = 0, large = 0;
+  for (auto& [i, r] : rc) ++(r == 0 ? ok : r == -ENOSPC ? full : large);
+  EXPECT_GT(ok, 20);
+  EXPECT_GT(full, 10);
+  EXPECT_GT(large, 0);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    for (auto& [i, r] : rc) {
+      const auto o = obj("w" + std::to_string(i));
+      if (r == 0) EXPECT_TRUE(co_await read_all(*s, o) == body(i)) << i;
+      else EXPECT_EQ(s->lookup(o), nullptr) << i;
+    }
+    co_await fsck_clean(*s);
+    EXPECT_EQ(s->stats().data_bytes_used, uint64_t(ok) * (300 << 10));
     co_await s->close();
   });
 }

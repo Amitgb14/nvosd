@@ -4,7 +4,9 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdlib>
+#include <ctime>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -233,6 +235,75 @@ TEST(Reactor, PollModeRunsTheSameCode) {
   });
   r.run();
   EXPECT_EQ(n, 3);
+}
+
+// A reactor that polls and then sleeps: each kind of event wakes it, and it
+// does sleep (a core that never did would take all of its CPU).
+TEST(Reactor, PollThenSleepWakesForEveryKindOfEvent) {
+  Reactor r(ReactorOptions{.poll = true, .poll_idle_us = 500});
+  r.keep_alive(true);
+  int sv[2];
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv), 0);
+  auto cpu_ms = [] {
+    timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return double(t.tv_sec) * 1e3 + double(t.tv_nsec) / 1e6;
+  };
+  bool timer = false, posted = false, readable = false;
+  double used = 0;
+  std::thread t;
+  spawn_fn([&]() -> Task<void> {
+    const double c0 = cpu_ms();
+    co_await Reactor::current().sleep_for(400ms);
+    used = cpu_ms() - c0;
+    timer = true;
+    t = std::thread([&] {
+      std::this_thread::sleep_for(50ms);
+      r.post([&] { posted = true; });
+      std::this_thread::sleep_for(50ms);
+      EXPECT_EQ(::write(sv[1], "x", 1), 1);
+    });
+    FdWatch& w = r.watch(sv[0]);
+    char c;
+    while (::read(sv[0], &c, 1) != 1) co_await w.readable();
+    readable = true;
+    r.unwatch(sv[0]);
+    r.stop();
+  });
+  r.run();
+  t.join();
+  EXPECT_TRUE(timer && posted && readable);
+  EXPECT_LT(used, 200);  // of 400 ms
+  close(sv[0]);
+  close(sv[1]);
+}
+
+// Work posted just as the reactor goes to sleep is not left waiting.
+TEST(Reactor, PostsAroundTheMomentItSleepsAreSeen) {
+  Reactor r(ReactorOptions{.poll = true, .poll_idle_us = 50});
+  r.keep_alive(true);
+  int late = 0;
+  std::thread t([&] {
+    for (int i = 0; i < 4000; ++i) {
+      std::atomic<bool> seen = false;
+      r.post([&] { seen = true; });
+      const auto t0 = std::chrono::steady_clock::now();
+      bool counted = false;
+      while (!seen) {
+        if (!counted && std::chrono::steady_clock::now() - t0 > 1s) {
+          counted = true;
+          ++late;
+          r.post([] {});
+        }
+      }
+      const auto next = std::chrono::steady_clock::now() + std::chrono::microseconds(30 + i % 60);
+      while (std::chrono::steady_clock::now() < next) {}
+    }
+    r.post([&r] { r.stop(); });
+  });
+  r.run();
+  t.join();
+  EXPECT_EQ(late, 0);
 }
 
 TEST(Reactor, PostFromAnotherThread) {
