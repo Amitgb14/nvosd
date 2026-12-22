@@ -130,6 +130,40 @@ TEST_F(StoreTest, CloseWaitsForRunningCommits) {
   });
 }
 
+// The task that waits to return freed space kept a closed store, and its open
+// device, for good when the reactor stopped before the task woke, as nvstore's
+// does at umount: the space of an image removed after that never came back.
+TEST_F(StoreTest, ClosedStoreLetsGoOfTheDevice) {
+  auto open_fds = [&] {
+    int n = 0;
+    for (int fd = 0; fd < 1024; ++fd) {
+      char to[256];
+      ssize_t l = ::readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(), to, sizeof to);
+      n += l > 0 && std::string_view(to, l) == path;
+    }
+    return n;
+  };
+  rt::Reactor r(rt::ReactorOptions{.aio_depth = aio_depth});
+  bool waited = false;
+  rt::spawn_fn([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    for (int i = 0; i < 2; ++i) {  // the second frees the first's blocks
+      Txn t;
+      t.write(obj("a"), 0, bl(std::string(64 << 10, 'a')));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    EXPECT_EQ(open_fds(), 1);
+    waited = true;
+    co_await s->close();
+    s.reset();
+    r.stop();
+  });
+  r.run();
+  EXPECT_TRUE(waited);
+  EXPECT_EQ(open_fds(), 0);
+}
+
 // Writers that never stop do not hold up close(): it refuses new commits.
 TEST_F(StoreTest, CloseDuringWrites) {
   opts.log_size = 1 << 20;
