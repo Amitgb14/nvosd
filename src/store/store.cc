@@ -317,9 +317,12 @@ class ReadBufPool {
 class DataCache {
  public:
   void set_limit(uint64_t limit) { limit_ = limit; }
+  // Used from other threads too (Store::read_cached): every call locks.
+  void set_shared(bool shared) { shared_ = shared; }
 
   // The cached buffer holding [disk, disk + n), or false.
   bool get(uint64_t disk, uint64_t n, ceph::bufferptr* bp, uint64_t* from) {
+    auto l = lock();
     if (by_disk_.empty()) return false;
     auto it = by_disk_.upper_bound(disk);
     if (it == by_disk_.begin()) return false;
@@ -333,7 +336,8 @@ class DataCache {
   void put(uint64_t disk, const ceph::bufferptr& bp) {
     uint64_t n = bp.length();
     if (n == 0 || n > limit_ / 8) return;
-    drop(disk, disk + n);
+    auto l = lock();
+    drop_locked(disk, disk + n);
     lru_.push_back(disk);
     by_disk_.emplace(disk, Entry{bp, std::prev(lru_.end())});
     bytes_ += n;
@@ -341,6 +345,19 @@ class DataCache {
   }
   // Forget everything overlapping [lo, hi).
   void drop(uint64_t lo, uint64_t hi) {
+    auto l = lock();
+    drop_locked(lo, hi);
+  }
+  uint64_t bytes() const {
+    auto l = lock();
+    return bytes_;
+  }
+
+ private:
+  std::unique_lock<std::mutex> lock() const {
+    return shared_ ? std::unique_lock(m_) : std::unique_lock<std::mutex>();
+  }
+  void drop_locked(uint64_t lo, uint64_t hi) {
     if (by_disk_.empty()) return;
     auto it = by_disk_.lower_bound(lo);
     if (it != by_disk_.begin()) {
@@ -349,9 +366,6 @@ class DataCache {
     }
     while (it != by_disk_.end() && it->first < hi) it = erase(it);
   }
-  uint64_t bytes() const { return bytes_; }
-
- private:
   struct Entry {
     ceph::bufferptr bp;
     std::list<uint64_t>::iterator lru;
@@ -363,6 +377,8 @@ class DataCache {
   }
   uint64_t limit_ = 0;
   uint64_t bytes_ = 0;
+  bool shared_ = false;
+  mutable std::mutex m_;
   std::map<uint64_t, Entry> by_disk_;
   std::list<uint64_t> lru_;  // oldest first
 };
@@ -506,6 +522,7 @@ struct Store::Impl {
   std::shared_ptr<ReadBufPool> read_bufs = std::make_shared<ReadBufPool>();
   DataCache cache;
   uint64_t cache_hits = 0, cache_misses = 0;
+  std::atomic<uint64_t> shared_cache_hits{0};  // by read_cached(), on other threads
   uint64_t read_crc_errors = 0;
   uint64_t released_upto = 0;  // pending frees with lsn < this may be released
 
@@ -2472,6 +2489,48 @@ struct Store::Impl {
     co_return r;
   }
 
+  // Store::read_cached(). Needs no check of unwritten: the cache holds only
+  // data read from the disk, an entry goes when its blocks are freed, and
+  // blocks the index (held still by the caller's lock) points at are not
+  // free. Data in flight is in new blocks, so never in the cache.
+  bool read_cached(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
+    auto it = objects.find(o);
+    if (it == objects.end()) return false;
+    const Onode& on = it->second;
+    if (off >= on.size) return true;
+    len = std::min(len, on.size - off);
+    ceph::bufferlist r;
+    auto zeros = [&r](uint64_t n) {
+      if (n == 0) return;
+      ceph::bufferptr z = ceph::buffer::create(n);
+      z.zero();
+      r.append(std::move(z));
+    };
+    auto e = on.extents.lower_bound(off);
+    if (e != on.extents.begin()) {
+      auto prev = std::prev(e);
+      if (prev->first + prev->second.len > off) e = prev;
+    }
+    uint64_t at = off, pieces = 0;
+    for (; e != on.extents.end() && e->first < off + len; ++e) {
+      uint64_t lo = std::max(off, e->first);
+      uint64_t hi = std::min(off + len, e->first + e->second.len);
+      uint64_t disk = e->second.alloc + e->second.skip + (lo - e->first);
+      uint64_t a = disk / kBlock * kBlock;
+      ceph::bufferptr bp;
+      uint64_t from;
+      if (in_log(a) || !cache.get(a, rt::align_up(disk + (hi - lo)) - a, &bp, &from)) return false;
+      zeros(lo - at);
+      r.append(ceph::bufferptr(std::move(bp), from + (disk - a), hi - lo));
+      at = hi;
+      ++pieces;
+    }
+    zeros(off + len - at);
+    shared_cache_hits.fetch_add(pieces, std::memory_order_relaxed);
+    out->claim_append(r);
+    return true;
+  }
+
   rt::Task<int> read(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
     // Data not on disk yet: wait for it (commits complete in lsn order),
     // then look again, as the object may have changed meanwhile.
@@ -2601,6 +2660,10 @@ struct Store::Impl {
 };
 
 Store::Store(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+
+bool Store::read_cached(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
+  return impl_->read_cached(o, off, len, out);
+}
 
 std::shared_lock<std::shared_mutex> Store::share_index() const {
   return impl_->opts.shared_index ? std::shared_lock(impl_->index_mu)
@@ -2738,6 +2801,7 @@ static rt::Task<int> mkfs_region(int fd, uint64_t base, uint64_t size, StoreOpti
   impl->base = base;
   impl->opts = opts;
   impl->cache.set_limit(opts.cache_bytes);
+  impl->cache.set_shared(opts.shared_index);
   impl->colls_tracked = true;
   auto& sb = impl->sb;
   sb.store_id = std::random_device{}() | uint64_t(std::random_device{}()) << 32;
@@ -2777,6 +2841,7 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
   impl->path = path;
   impl->opts = opts;
   impl->cache.set_limit(opts.cache_bytes);
+  impl->cache.set_shared(opts.shared_index);
   impl->fd = open_device(path, false);
   if (impl->fd < 0) {
     *err = path + ": " + std::strerror(-impl->fd);
@@ -2992,7 +3057,7 @@ StoreStats Store::stats() const {
   s.alloc_full_scans = m.alloc_full_scans;
   for (auto c : m.chunk_cls) (c == Impl::kSmallChunk ? s.small_chunks : c == Impl::kLargeChunk ? s.large_chunks : s.free_chunks)++;
   s.read_buf_allocs = m.read_bufs->allocs();
-  s.cache_hits = m.cache_hits;
+  s.cache_hits = m.cache_hits + m.shared_cache_hits.load(std::memory_order_relaxed);
   s.read_crc_errors = m.read_crc_errors;
   s.cache_misses = m.cache_misses;
   s.cache_bytes = m.cache.bytes();

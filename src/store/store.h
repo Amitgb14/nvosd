@@ -320,6 +320,12 @@ class Store {
   rt::Task<int> read(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
     co_return co_await read(ghobject_t(o), off, len, out);
   }
+  // [off, off + len) of o into *out without I/O, when every piece of it
+  // is in the data cache (holes read as zeros; nothing past the end):
+  // true. Else false and nothing done: read() it. With
+  // StoreOptions::shared_index any thread may call it under
+  // share_index(); without, only the store's thread.
+  bool read_cached(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out);
   // The same, blocking the calling thread (object-class methods, which are
   // synchronous). Only for objects with no write in flight.
   int read_now(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out);

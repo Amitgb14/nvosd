@@ -2326,3 +2326,94 @@ TEST_F(StoreTest, SharedIndexReadsFromAnotherThread) {
     co_await s->close();
   });
 }
+
+// read_cached() from another thread while the store's thread overwrites,
+// reads (filling the cache), removes and checkpoints (freeing blocks for
+// reuse). Each commit fills the object with one letter and sets attr "c"
+// to it: a reader that gets other data than "c" says read stale or torn
+// data from the cache.
+TEST_F(StoreTest, CachedReadsFromAnotherThread) {
+  opts.shared_index = true;
+  opts.cache_bytes = 1 << 20;  // small: entries are evicted as well
+  run([&]() -> rt::Task<void> {
+    // Small, so freed blocks are soon written again.
+    EXPECT_EQ(co_await Store::mkfs(path, 16 << 20, opts), 0);
+    auto s = co_await open();
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> hits{0}, bad{0};
+    std::thread reader([&] {
+      while (!stop.load()) {
+        for (int i = 0; i < 16; ++i) {
+          auto l = s->share_index();
+          auto o = obj("o" + std::to_string(i));
+          const auto* on = s->lookup(o);
+          if (!on) continue;
+          std::string c = str(on->xattrs.at("c"));
+          uint64_t size = on->size;
+          ceph::bufferlist out;
+          if (!s->read_cached(ghobject_t(o), 0, UINT64_MAX, &out)) continue;
+          ++hits;
+          if (out.length() != size || str(out) != std::string(size, c[0])) ++bad;
+        }
+      }
+    });
+    for (int n = 0; n < 6000; ++n) {
+      auto o = obj("o" + std::to_string(n % 16));
+      Txn t;
+      if (n % 11 == 10) {
+        t.remove(o);
+      } else {
+        std::string c(1, char('a' + n % 26));
+        t.write(o, 0, bl(std::string(4096 * (1 + n % 3), c[0])));
+        t.truncate(o, 4096 * (1 + n % 3));
+        t.setattr(o, "c", bl(c));
+      }
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      ceph::bufferlist out;  // fills the cache
+      co_await s->read(obj("o" + std::to_string((n * 7) % 16)), 0, UINT64_MAX, &out);
+    }
+    stop = true;
+    reader.join();
+    EXPECT_GT(hits.load(), 0u);
+    EXPECT_EQ(bad.load(), 0u);
+    EXPECT_GT(s->stats().checkpoints, 0u);
+    co_await s->close();
+  });
+}
+
+// read_cached() serves only what is all in the cache: not an object never
+// read, then the same bytes as read() once read() has cached them, holes
+// as zeros, and a range past the end as nothing.
+TEST_F(StoreTest, CachedReadsMatchRead) {
+  opts.shared_index = true;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    auto a = obj("a");
+    Txn t;
+    t.write(a, 0, bl(std::string(4096, 'x')));
+    t.write(a, 3 * 4096, bl("tail"));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    ceph::bufferlist out;
+    {
+      auto l = s->share_index();
+      EXPECT_FALSE(s->read_cached(ghobject_t(a), 0, UINT64_MAX, &out));
+      EXPECT_FALSE(s->read_cached(ghobject_t(obj("none")), 0, 10, &out));
+    }
+    ceph::bufferlist want;
+    EXPECT_EQ(co_await s->read(a, 0, UINT64_MAX, &want), 0);
+    {
+      auto l = s->share_index();
+      EXPECT_TRUE(s->read_cached(ghobject_t(a), 0, UINT64_MAX, &out));
+      EXPECT_EQ(str(out), str(want));
+      ceph::bufferlist part;
+      EXPECT_TRUE(s->read_cached(ghobject_t(a), 4090, 4096 * 2, &part));
+      EXPECT_EQ(str(part), std::string(6, 'x') + std::string(4096 * 2 - 6, '\0'));
+      ceph::bufferlist past;
+      EXPECT_TRUE(s->read_cached(ghobject_t(a), 1 << 20, 10, &past));
+      EXPECT_EQ(past.length(), 0u);
+    }
+    EXPECT_GT(s->stats().cache_hits, 0u);
+    co_await s->close();
+  });
+}
