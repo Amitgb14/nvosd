@@ -87,7 +87,7 @@ target_compile_definitions(ceph_osd_reuse PUBLIC
 target_compile_options(ceph_osd_reuse PRIVATE -w)
 
 # The store, and the translation from Ceph transactions.
-add_library(nvosd_store STATIC src/store/store.cc src/store/ceph_txn.cc)
+add_library(nvosd_store STATIC src/store/btree.cc src/store/index.cc src/store/store.cc src/store/ceph_txn.cc)
 target_link_libraries(nvosd_store PUBLIC nvosd_rt ceph_deps ceph_osd_reuse)
 
 add_subdirectory(tools/probe)

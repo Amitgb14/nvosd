@@ -1,0 +1,1375 @@
+#include "store/index.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+
+#include "include/crc32c.h"
+#include "rt/aligned.h"
+#include "store/extent.h"
+
+namespace nvosd::store {
+
+thread_local int NoWait::depth = 0;
+
+namespace {
+
+// An object's extents are entries of their own, one per segment of this many
+// bytes that has any (by where they start), so that a small write to a large
+// object rewrites one of them; unless all are this small: then they are in
+// the object's entry.
+constexpr unsigned kSegmentShift = 18;  // 256 KiB
+constexpr uint64_t kInlineExtents = 512;
+
+// What things take in memory, about: map nodes, small heap blocks.
+constexpr uint64_t kExtentMemory = 112;
+constexpr uint64_t kAttrMemory = 240;
+constexpr uint64_t kOmapMemory = 144;
+constexpr uint64_t kObjectMemory = 640;
+constexpr uint64_t kRefMemory = 64;
+constexpr uint64_t kSegmentMemory = 48;
+
+uint64_t segment_of(uint64_t off) { return off >> kSegmentShift; }
+
+// An extent's size in the tree, about.
+uint64_t encoded_size(const Extent& e) { return 18 + 4 * uint64_t(csum_range(e).n); }
+uint64_t memory_of(const Extent& e) {
+  // (Pieces of one allocation share its csums: each counts its own part.)
+  return kExtentMemory + (e.csums ? 64 + 4 * uint64_t(csum_range(e).n) : 0);
+}
+
+// The index cannot be read: nothing true can be said about any object, and an
+// object taken for missing would be made anew. As BlueStore does when RocksDB
+// fails.
+[[noreturn]] void fatal(const std::string& what) {
+  std::cerr << "nvosd store: the index is damaged: " << what << std::endl;
+  std::abort();
+}
+
+void put_extents(std::string& s, const std::map<uint64_t, Extent>& all, uint64_t lo, uint64_t hi) {
+  auto b = all.lower_bound(lo), e = hi == UINT64_MAX ? all.end() : all.lower_bound(hi);
+  put_varint(s, uint64_t(std::distance(b, e)));
+  for (; b != e; ++b) {
+    const Extent& x = b->second;
+    put_varint(s, b->first - lo);
+    put_varint(s, x.alloc / kPageBlock);
+    put_varint(s, x.alloc_blocks);
+    put_varint(s, x.skip);
+    put_varint(s, x.len);
+    auto [first, n] = csum_range(x);
+    s.push_back(char((x.shared ? 1 : 0) | (n ? 2 : 0)));
+    s.append(reinterpret_cast<const char*>(&x.crc), 4);
+    if (n) s.append(reinterpret_cast<const char*>(x.csums->data() + first), size_t(n) * 4);
+  }
+}
+bool get_extents(const char*& p, const char* end, uint64_t base, std::map<uint64_t, Extent>* out,
+                 CsumShare* share) {
+  uint64_t n;
+  if (!get_varint(p, end, &n)) return false;
+  while (n--) {
+    uint64_t off, alloc, blocks, skip, len;
+    if (!get_varint(p, end, &off) || !get_varint(p, end, &alloc) || !get_varint(p, end, &blocks) ||
+        !get_varint(p, end, &skip) || !get_varint(p, end, &len) || end - p < 5)
+      return false;
+    Extent e;
+    e.alloc = alloc * kPageBlock;
+    e.alloc_blocks = uint32_t(blocks);
+    e.skip = uint32_t(skip);
+    e.len = uint32_t(len);
+    const uint8_t flags = uint8_t(*p++);
+    std::memcpy(&e.crc, p, 4);
+    p += 4;
+    e.shared = flags & 1;
+    if (blocks == 0 || len == 0 || skip + len > blocks * kPageBlock) return false;
+    if (flags & 2) {
+      auto v = csum_room(e, share);
+      e.csums = v;
+      auto [first, k] = csum_range(e);
+      if (uint64_t(end - p) < uint64_t(k) * 4) return false;
+      std::memcpy(v->data() + first, p, size_t(k) * 4);
+      p += size_t(k) * 4;
+    }
+    out->emplace_hint(out->end(), base + off, std::move(e));
+  }
+  return true;
+}
+
+// A value kept in the index: its own exact-size buffer when it shares a
+// much larger one (a received message, a whole record), so it does not
+// pin that buffer for as long as the key lives.
+void own(ceph::bufferlist& v) {
+  if (v.length() == 0) return;
+  if (v.get_num_buffers() == 1 && v.front().raw_length() <= v.length() + 64) return;
+  v.rebuild();
+}
+
+}  // namespace
+
+// ------------------------------------------------------------ onode cache
+
+void Index::OnodeCache::set_limit(uint64_t bytes) {
+  auto l = lock();
+  limit_ = bytes;
+  trim();
+}
+std::shared_ptr<Onode> Index::OnodeCache::get(const ghobject_t& o) {
+  auto l = lock();
+  auto it = onodes_.find(o);
+  if (it == onodes_.end()) return nullptr;
+  lru_.splice(lru_.end(), lru_, it->second.lru);
+  return it->second.on;
+}
+void Index::OnodeCache::put(const ghobject_t& o, std::shared_ptr<Onode> on) {
+  auto l = lock();
+  auto [it, fresh] = onodes_.try_emplace(o);
+  if (fresh) {
+    lru_.push_back(&it->first);
+    it->second.lru = std::prev(lru_.end());
+  } else {
+    bytes_ -= it->second.bytes;
+    lru_.splice(lru_.end(), lru_, it->second.lru);
+  }
+  it->second.bytes = on->memory;
+  it->second.on = std::move(on);
+  bytes_ += it->second.bytes;
+  trim();
+}
+void Index::OnodeCache::erase(const ghobject_t& o) {
+  auto l = lock();
+  if (auto it = onodes_.find(o); it != onodes_.end()) drop(it);
+}
+void Index::OnodeCache::drop(Map::iterator it) {
+  bytes_ -= it->second.bytes;
+  lru_.erase(it->second.lru);
+  onodes_.erase(it);
+}
+void Index::OnodeCache::trim() {
+  while (bytes_ > limit_ && lru_.size() > 1) drop(onodes_.find(*lru_.front()));  // the newest stays
+}
+uint64_t Index::OnodeCache::bytes() const {
+  auto l = lock();
+  return bytes_;
+}
+
+// ----------------------------------------------------------------- memory
+
+void Index::set_shared(bool shared) {
+  shared_ = shared;
+  pages_.set_shared(shared);
+  onodes_.set_shared(shared);
+}
+void Index::set_limit(uint64_t bytes) {
+  limit_ = bytes;
+  balanced_at_ = UINT64_MAX;
+  changed();
+}
+// The caches get what the layers leave, and an eighth each at least.
+void Index::changed() {
+  const uint64_t used = layer_bytes();
+  if (balanced_at_ != UINT64_MAX && std::max(used, balanced_at_) - std::min(used, balanced_at_) < limit_ / 32)
+    return;
+  balanced_at_ = used;
+  const uint64_t each = std::max(limit_ / 8, (limit_ - std::min(limit_, used)) / 2);
+  pages_.set_limit(each);
+  onodes_.set_limit(each);
+}
+uint64_t Index::base_memory(const ghobject_t& o, const Onode& on) {
+  uint64_t n = kObjectMemory + 2 * (o.hobj.oid.name.size() + o.hobj.nspace.size()) + on.omap_header.length();
+  for (auto& [off, e] : on.extents) n += memory_of(e);
+  for (auto& [k, v] : on.xattrs) n += kAttrMemory + k.size() + v.length();
+  return n;
+}
+void Index::grow(Onode& on, int64_t bytes) {
+  on.memory += bytes;
+  live_.bytes += bytes;
+  changed();
+}
+
+uint64_t Index::blocks_needed(uint64_t more_keys, uint64_t more_bytes) const {
+  auto of = [&](uint64_t keys, uint64_t bytes) -> uint64_t {
+    if (keys == 0) return 0;
+    // Each changed entry can rewrite a leaf as two, and the pages above it;
+    // new entries fill pages half at least. At most every page of the tree
+    // is written again, as two.
+    const uint64_t above = std::min(3 * keys, root_.blocks / 16 + 4);
+    return std::min(2 * keys * root_.largest + 2 * above, 2 * root_.blocks) + bytes / (kPageBlock / 2) + 16;
+  };
+  return of(live_.keys + more_keys, live_.bytes + more_bytes) + (frozen_ ? of(frozen_->keys, frozen_->bytes) : 0);
+}
+
+// ------------------------------------------------------------------ pages
+
+PagePtr Index::checked(const PageRef& r, const char* blocks) {
+  if (ceph_crc32c(-1, reinterpret_cast<const unsigned char*>(blocks), r.len) != r.crc) return nullptr;
+  return Page::parse(std::string(blocks, r.len), r.id);
+}
+
+PagePtr Index::fetch(const PageRef& r, const Page* parent, uint32_t i) const {
+  if (!r) fatal("a bad page reference");
+  if (auto p = pages_.get(r.id)) return p;
+  if (NoWait::active()) {
+    PagesMissing m;
+    m.pages.push_back(r);
+    constexpr uint32_t kAhead = 8;
+    if (parent && parent->level() == 1)
+      for (uint32_t j = i + 1; j < parent->size() && j <= i + kAhead; ++j)
+        if (PageRef a = parent->child(j); a && !pages_.has(a.id)) m.pages.push_back(std::move(a));
+    throw m;
+  }
+  rt::AlignedBuf b(uint64_t(r.blocks()) * kPageBlock, rt::AlignedBuf::Uninit{});
+  PagePtr p;
+  int rc = 0;
+  for (int tries = 0; tries < 2 && !p; ++tries)
+    if ((rc = io_.read_now(r, b.data())) == 0) p = checked(r, b.data());
+  if (!p) fatal("page " + std::to_string(r.id) + (rc < 0 ? ": read error " + std::to_string(rc) : ": bad checksum"));
+  pages_.put(p);
+  return p;
+}
+void Index::load_now(const std::vector<PageRef>& pages) const {
+  for (auto& r : pages) {
+    if (pages_.has(r.id)) continue;
+    rt::AlignedBuf b(uint64_t(r.blocks()) * kPageBlock, rt::AlignedBuf::Uninit{});
+    if (io_.read_now(r, b.data()) < 0) continue;
+    if (auto p = checked(r, b.data())) pages_.put(std::move(p));
+  }
+}
+rt::Task<PagePtr> Index::load(PageRef r) {
+  if (!r) fatal("a bad page reference");
+  if (auto p = pages_.get(r.id)) co_return p;
+  rt::AlignedBuf b(uint64_t(r.blocks()) * kPageBlock, rt::AlignedBuf::Uninit{});
+  PagePtr p;
+  int rc = 0;
+  for (int tries = 0; tries < 2 && !p; ++tries)
+    if ((rc = co_await io_.read(r, b.data())) == 0) p = checked(r, b.data());
+  // Left running when its store closed (or, in a test, went away): there is
+  // no answer to give, so it goes no further.
+  if (!p && io_.closed()) co_await std::suspend_always{};
+  if (!p) fatal("page " + std::to_string(r.id) + (rc < 0 ? ": read error " + std::to_string(rc) : ": bad checksum"));
+  co_return p;
+}
+rt::Task<void> Index::load_all(std::vector<PageRef> pages) {
+  auto one = [](Index* ix, PageRef r, rt::WaitGroup* wg) -> rt::Task<void> {
+    PagePtr p = co_await ix->load(std::move(r));
+    ix->pages_.put(std::move(p));
+    wg->done();
+  };
+  if (pages.size() == 1) {
+    PagePtr p = co_await load(std::move(pages[0]));
+    pages_.put(std::move(p));
+    co_return;
+  }
+  rt::WaitGroup wg;
+  wg.add(int(pages.size()));
+  for (auto& r : pages) rt::spawn(one(this, std::move(r), &wg));
+  co_await wg.wait();
+}
+
+void Index::load(const Root& root, uint64_t next_nid, uint64_t objects) {
+  root_ = root;
+  next_nid_ = next_nid;
+  live_.first_nid = next_nid;
+  objects_ = objects;
+}
+
+rt::Task<int> Index::check_root() {
+  if (!root_.page) co_return 0;
+  rt::AlignedBuf b(uint64_t(root_.page.blocks()) * kPageBlock, rt::AlignedBuf::Uninit{});
+  if (int rc = co_await io_.read(root_.page, b.data()); rc < 0) co_return rc;
+  PagePtr p = checked(root_.page, b.data());
+  if (!p) co_return -EIO;
+  pages_.put(std::move(p));
+  co_return 0;
+}
+
+// ---------------------------------------------------------------- lookups
+
+bool Index::tree_get(std::string_view key, PagePtr* page, std::string_view* value) const {
+  if (!root_.page) return false;
+  PagePtr p = fetch(root_.page, nullptr, 0);
+  while (p->level() > 0) p = fetch(p->child(p->child_for(key)), nullptr, 0);
+  const uint32_t i = p->lower_bound(key);
+  if (i >= p->size() || p->key(i) != key) return false;
+  *value = p->value(i);
+  *page = std::move(p);
+  return true;
+}
+
+std::string Index::encode_onode(const Onode& on) {
+  std::string s;
+  s.push_back(char((on.segmented ? 1 : 0) | (on.has_omap ? 2 : 0)));
+  put_varint(s, on.nid);
+  put_varint(s, on.size);
+  put_varint(s, on.version);
+  auto put_value = [&](const ceph::bufferlist& v) {
+    put_varint(s, v.length());
+    for (const auto& b : v.buffers()) s.append(b.c_str(), b.length());
+  };
+  put_varint(s, on.xattrs.size());
+  for (auto& [k, v] : on.xattrs) {
+    put_varint(s, k.size());
+    s.append(k);
+    put_value(v);
+  }
+  put_value(on.omap_header);
+  if (!on.segmented) put_extents(s, on.extents, 0, UINT64_MAX);
+  return s;
+}
+std::string Index::encode_segment(const Onode& on, uint64_t segment) {
+  std::string s;
+  const uint64_t lo = segment << kSegmentShift;
+  const uint64_t hi = segment == segment_of(UINT64_MAX) ? UINT64_MAX : lo + (1ull << kSegmentShift);
+  auto first = on.extents.lower_bound(lo);
+  if (first == on.extents.end() || first->first >= hi) return s;  // none: no entry
+  put_extents(s, on.extents, lo, hi);
+  return s;
+}
+
+std::shared_ptr<Onode> Index::decode_onode(const ghobject_t& o, std::string_view v) const {
+  auto bad = [&]() { fatal("an object's entry does not decode"); };
+  auto on = std::make_shared<Onode>();
+  const char *p = v.data(), *end = p + v.size();
+  if (p == end) bad();
+  const uint8_t flags = uint8_t(*p++);
+  on->segmented = flags & 1;
+  on->has_omap = flags & 2;
+  uint64_t n;
+  auto get_bytes = [&](std::string_view* out) {
+    uint64_t len;
+    if (!get_varint(p, end, &len) || len > uint64_t(end - p)) bad();
+    *out = std::string_view(p, len);
+    p += len;
+  };
+  auto to_list = [](std::string_view b) {
+    ceph::bufferlist l;
+    if (!b.empty()) l.append(ceph::buffer::copy(b.data(), b.size()));
+    return l;
+  };
+  if (!get_varint(p, end, &on->nid) || !get_varint(p, end, &on->size) || !get_varint(p, end, &on->version) ||
+      !get_varint(p, end, &n))
+    bad();
+  while (n--) {
+    std::string_view k, val;
+    get_bytes(&k);
+    get_bytes(&val);
+    on->xattrs.emplace_hint(on->xattrs.end(), std::string(k), to_list(val));
+  }
+  std::string_view h;
+  get_bytes(&h);
+  on->omap_header = to_list(h);
+  CsumShare share;
+  if (!on->segmented) {
+    if (!get_extents(p, end, 0, &on->extents, &share)) bad();
+  } else {
+    const std::string first = extent_key(on->nid, 0);
+    TreeCursor c(*this, root_.page);
+    for (c.seek(first); c.valid() && c.key().size() == 17 && c.key().compare(0, 9, first, 0, 9) == 0; c.next()) {
+      auto sv = c.value();
+      const char *q = sv.data(), *qe = q + sv.size();
+      if (!get_extents(q, qe, get_be64(c.key().data() + 9) << kSegmentShift, &on->extents, &share)) bad();
+    }
+  }
+  for (auto& [off, e] : on->extents) on->extent_bytes += encoded_size(e);
+  on->memory = base_memory(o, *on);
+  return on;
+}
+
+std::shared_ptr<Onode> Index::find_clean(const ghobject_t& o) const {
+  if (auto on = onodes_.get(o)) return on;
+  PagePtr page;
+  std::string_view v;
+  if (!tree_get(object_key(o), &page, &v)) return nullptr;
+  auto on = decode_onode(o, v);
+  onodes_.put(o, on);
+  return on;
+}
+
+OnodeRef Index::find(const ghobject_t& o) const {
+  if (auto it = live_.objects.find(o); it != live_.objects.end()) return it->second.on;
+  if (frozen_)
+    if (auto it = frozen_->objects.find(o); it != frozen_->objects.end()) return it->second.on;
+  return find_clean(o);
+}
+
+void Index::scan(const ghobject_t& from, const std::function<bool(const ghobject_t&)>& fn) const {
+  using It = std::map<ghobject_t, ObjectEntry>::const_iterator;
+  It it[2], end[2];
+  int layers = 0;
+  for (const Layer* l : {&live_, static_cast<const Layer*>(frozen_.get())})
+    if (l) {
+      it[layers] = l->objects.lower_bound(from);
+      end[layers++] = l->objects.end();
+    }
+  TreeCursor c(*this, root_.page);
+  c.seek(object_key(from));
+  ghobject_t at;  // the tree's
+  bool tree = false;
+  auto parse = [&] {
+    tree = c.valid() && c.key()[0] == kObjectSpace;
+    if (tree && !parse_object_key(c.key(), &at)) fatal("a bad object name");
+  };
+  parse();
+  for (;;) {
+    // The lowest name; the uppermost of those that have it says what it is.
+    int who = -1;
+    const ghobject_t* low = nullptr;
+    for (int i = 0; i < layers; ++i)
+      if (it[i] != end[i] && (!low || it[i]->first < *low)) {
+        low = &it[i]->first;
+        who = i;
+      }
+    if (tree && (!low || at < *low)) {
+      low = &at;
+      who = 2;
+    }
+    if (!low) return;
+    if (who == 2 || it[who]->second.on)
+      if (!fn(*low)) return;
+    const ghobject_t name = *low;
+    for (int i = 0; i < layers; ++i)
+      if (it[i] != end[i] && it[i]->first == name) ++it[i];
+    if (tree && at == name) {
+      c.next();
+      parse();
+    }
+  }
+}
+
+// ------------------------------------------------------------------- omap
+
+const std::string* Index::OmapChanges::hole(std::string_view k) const {
+  auto h = holes.upper_bound(k);
+  if (h == holes.begin()) return nullptr;
+  --h;
+  return k < h->second ? &h->second : nullptr;
+}
+
+bool Index::omap_get(const Onode& on, std::string_view key, std::string* value) const {
+  if (!on.has_omap) return false;
+  for (const Layer* l : {&live_, static_cast<const Layer*>(frozen_.get())}) {
+    if (!l) continue;
+    auto o = l->omap.find(on.nid);
+    if (o == l->omap.end()) continue;
+    if (auto it = o->second.kv.find(key); it != o->second.kv.end()) {
+      if (it->second) *value = *it->second;
+      return it->second.has_value();
+    }
+    if (o->second.cleared || o->second.hole(key)) return false;
+  }
+  PagePtr page;
+  std::string_view v;
+  if (!tree_get(omap_key(on.nid, key), &page, &v)) return false;
+  value->assign(v);
+  return true;
+}
+
+void Index::omap_scan(const Onode& on, std::string_view from, bool after,
+                      const std::function<bool(std::string_view, std::string_view)>& fn) const {
+  if (!on.has_omap) return;
+  using Kv = decltype(OmapChanges::kv);
+  const OmapChanges* ch[2];
+  Kv::const_iterator it[2];
+  int layers = 0;
+  bool tree = true;
+  for (const Layer* l : {&live_, static_cast<const Layer*>(frozen_.get())}) {
+    if (!l) continue;
+    auto o = l->omap.find(on.nid);
+    if (o == l->omap.end()) continue;
+    ch[layers] = &o->second;
+    it[layers++] = after ? o->second.kv.upper_bound(from) : o->second.kv.lower_bound(from);
+    if (o->second.cleared) {
+      tree = false;
+      break;
+    }
+  }
+  const std::string prefix = omap_key(on.nid, "");
+  TreeCursor c(*this, root_.page);
+  std::string_view tk;
+  auto check = [&] {
+    tree = c.valid() && c.key().size() >= prefix.size() && c.key().compare(0, prefix.size(), prefix) == 0;
+    if (tree) tk = std::string_view(c.key()).substr(prefix.size());
+  };
+  if (tree) {
+    c.seek(omap_key(on.nid, from));
+    check();
+    if (tree && after && tk == from) {
+      c.next();
+      check();
+    }
+  }
+  for (;;) {
+    int who = -1;
+    std::string_view low;
+    for (int i = 0; i < layers; ++i)
+      if (it[i] != ch[i]->kv.end() && (who < 0 || std::string_view(it[i]->first) < low)) {
+        low = it[i]->first;
+        who = i;
+      }
+    if (tree && (who < 0 || tk < low)) {
+      low = tk;
+      who = 2;
+    }
+    if (who < 0) return;
+    const std::string* hole = nullptr;  // removed by a layer above
+    for (int i = 0; i < std::min(who, layers) && !hole; ++i) hole = ch[i]->hole(low);
+    if (hole) {
+      if (who == 2) {
+        c.seek(omap_key(on.nid, *hole));
+        check();
+      } else {
+        it[who] = ch[who]->kv.lower_bound(*hole);
+      }
+      continue;
+    }
+    if (who == 2) {
+      if (!fn(low, c.value())) return;
+    } else if (it[who]->second) {
+      if (!fn(low, *it[who]->second)) return;
+    }
+    // Past this key, wherever it is. (`low` points into one of them.)
+    bool same[2] = {false, false};
+    for (int i = 0; i < layers; ++i) same[i] = it[i] != ch[i]->kv.end() && std::string_view(it[i]->first) == low;
+    const bool same_tree = tree && tk == low;
+    for (int i = 0; i < layers; ++i)
+      if (same[i]) ++it[i];
+    if (same_tree) {
+      c.next();
+      check();
+    }
+  }
+}
+
+// ---------------------------------------------------------------- changes
+
+Onode* Index::mutate(const ghobject_t& o, bool create) {
+  if (last_ != live_.objects.end() && last_->first == o) return last_->second.on.get();
+  auto it = live_.objects.find(o);
+  if (it != live_.objects.end() && it->second.on) {
+    last_ = it;
+    return it->second.on.get();
+  }
+  std::shared_ptr<Onode> on;
+  bool fresh = false;
+  if (it == live_.objects.end()) {
+    // From below, to be changed here: the frozen layer's is copied (it is
+    // being written), one from the cache is taken.
+    bool below = false;
+    if (frozen_)
+      if (auto f = frozen_->objects.find(o); f != frozen_->objects.end()) {
+        below = true;
+        if (f->second.on) on = std::make_shared<Onode>(*f->second.on);
+        // (Removed there: gone from the tree by the time this layer goes in.)
+        fresh = !on;
+      }
+    if (!below) {
+      on = find_clean(o);
+      if (on) onodes_.erase(o);
+      fresh = !on;
+    }
+    if (on) on->dirty_segments.clear();  // what the last checkpoint wrote
+  }
+  if (!on) {
+    if (!create) return nullptr;
+    on = std::make_shared<Onode>();
+    on->nid = next_nid_++;
+    on->memory = base_memory(o, *on);
+    ++objects_;
+  }
+  if (it == live_.objects.end()) {
+    it = live_.objects.try_emplace(o).first;
+    it->second.fresh = fresh;
+    ++live_.keys;
+  }
+  live_.bytes += on->memory;
+  it->second.on = std::move(on);
+  last_ = it;
+  changed();
+  return it->second.on.get();
+}
+
+void Index::remove(const ghobject_t& o) {
+  Onode* on = mutate(o, false);
+  if (!on) return;
+  omap_clear(*on);
+  if (auto it = live_.omap.find(on->nid); it != live_.omap.end() && !it->second.below) live_.omap.erase(it);
+  if (on->nid < live_.first_nid && on->segmented) {
+    live_.extents[on->nid] = nullptr;
+    live_.keys += 2;  // the leaves at the range's ends
+  } else {
+    live_.extents.erase(on->nid);
+  }
+  live_.bytes -= std::min(live_.bytes, on->memory);
+  auto it = std::exchange(last_, live_.objects.end());
+  if (it->second.fresh) live_.objects.erase(it);
+  else it->second.on = nullptr;
+  --objects_;
+  changed();
+}
+
+void Index::rename(const ghobject_t& from, const ghobject_t& to) {
+  if (from == to || !mutate(from, false)) return;
+  auto f = std::exchange(last_, live_.objects.end());
+  std::shared_ptr<Onode> on = std::move(f->second.on);
+  if (f->second.fresh) live_.objects.erase(f);
+  else f->second.on = nullptr;
+  auto [t, added] = live_.objects.try_emplace(to);
+  if (added) {
+    t->second.fresh = true;  // it does not exist, and not because this layer removed it
+    ++live_.keys;
+  }
+  t->second.on = std::move(on);
+  last_ = t;
+}
+
+void Index::dirty_segment(Onode& on, uint64_t off) {
+  if (on.segmented) {
+    if (on.dirty_segments.insert(segment_of(off)).second) {
+      live_.extents[on.nid] = &on;
+      live_.bytes += kSegmentMemory;
+      ++live_.keys;
+    }
+    return;
+  }
+  if (on.extent_bytes <= kInlineExtents) return;
+  on.segmented = true;
+  for (auto& [o, e] : on.extents) dirty_segment(on, o);
+  dirty_segment(on, off);
+}
+void Index::put_extent(Onode& on, uint64_t off, Extent e) {
+  const uint64_t mem = memory_of(e);
+  on.extent_bytes += encoded_size(e);
+  on.extents.insert_or_assign(off, std::move(e));
+  dirty_segment(on, off);
+  grow(on, int64_t(mem));
+}
+std::map<uint64_t, Extent>::iterator Index::erase_extent(Onode& on, std::map<uint64_t, Extent>::iterator it) {
+  const uint64_t mem = memory_of(it->second);
+  on.extent_bytes -= encoded_size(it->second);
+  dirty_segment(on, it->first);
+  it = on.extents.erase(it);
+  grow(on, -int64_t(mem));
+  return it;
+}
+void Index::extent_changed(Onode& on, uint64_t off) { dirty_segment(on, off); }
+
+void Index::set_attr(Onode& on, const std::string& name, ceph::bufferlist v) {
+  own(v);
+  auto [it, added] = on.xattrs.try_emplace(name);
+  int64_t d = int64_t(v.length()) - (added ? 0 : int64_t(it->second.length()));
+  if (added) d += int64_t(kAttrMemory + name.size());
+  it->second = std::move(v);
+  grow(on, d);
+}
+void Index::rm_attr(Onode& on, std::string_view name) {
+  auto it = on.xattrs.find(name);
+  if (it == on.xattrs.end()) return;
+  const int64_t d = int64_t(kAttrMemory + it->first.size() + it->second.length());
+  on.xattrs.erase(it);
+  grow(on, -d);
+}
+void Index::clear_attrs(Onode& on) {
+  int64_t d = 0;
+  for (auto& [k, v] : on.xattrs) d += int64_t(kAttrMemory + k.size() + v.length());
+  on.xattrs.clear();
+  grow(on, -d);
+}
+void Index::set_omap_header(Onode& on, ceph::bufferlist h) {
+  own(h);
+  const int64_t d = int64_t(h.length()) - int64_t(on.omap_header.length());
+  on.omap_header = std::move(h);
+  grow(on, d);
+}
+
+Index::OmapChanges& Index::omap_changes(Onode& on) {
+  auto [it, added] = live_.omap.try_emplace(on.nid);
+  if (added) {
+    // No key below: an object of this layer, or one that had none so far.
+    it->second.below = on.nid < live_.first_nid && on.has_omap;
+    it->second.cleared = !it->second.below;
+    live_.bytes += kOmapMemory;
+  }
+  return it->second;
+}
+void Index::omap_set(Onode& on, const std::string& key, std::string value) {
+  auto& ch = omap_changes(on);
+  on.has_omap = true;
+  auto [it, added] = ch.kv.try_emplace(key);
+  if (added) {
+    live_.bytes += kOmapMemory + key.size();
+    ++live_.keys;
+  } else if (it->second) {
+    live_.bytes -= std::min<uint64_t>(live_.bytes, it->second->size());
+  }
+  live_.bytes += value.size();
+  it->second = std::move(value);
+  changed();
+}
+void Index::omap_rm(Onode& on, const std::string& key) {
+  if (!on.has_omap) return;
+  auto& ch = omap_changes(on);
+  auto it = ch.kv.find(key);
+  if (it != ch.kv.end() && it->second) live_.bytes -= std::min<uint64_t>(live_.bytes, it->second->size());
+  if (ch.cleared || ch.hole(key)) {
+    if (it == ch.kv.end()) return;
+    live_.bytes -= std::min<uint64_t>(live_.bytes, kOmapMemory + key.size());
+    ch.kv.erase(it);
+    return;
+  }
+  if (it == ch.kv.end()) {
+    ch.kv.emplace(key, std::nullopt);
+    live_.bytes += kOmapMemory + key.size();
+    ++live_.keys;
+    changed();
+  } else {
+    it->second.reset();
+  }
+}
+void Index::omap_rm_range(Onode& on, const std::string& first, const std::string& last) {
+  // first > last is an empty range, as in RocksDB. Clients can send one.
+  if (first >= last || !on.has_omap) return;
+  auto& ch = omap_changes(on);
+  auto b = ch.kv.lower_bound(first), e = ch.kv.lower_bound(last);
+  for (auto it = b; it != e; ++it)
+    live_.bytes -= std::min<uint64_t>(live_.bytes, kOmapMemory + it->first.size() + (it->second ? it->second->size() : 0));
+  ch.kv.erase(b, e);
+  if (ch.cleared) return;
+  // One hole with those it meets.
+  std::string lo = first, hi = last;
+  auto h = ch.holes.upper_bound(lo);
+  if (h != ch.holes.begin() && std::prev(h)->second >= lo) --h;
+  while (h != ch.holes.end() && h->first <= hi) {
+    lo = std::min(lo, h->first);
+    hi = std::max(hi, h->second);
+    h = ch.holes.erase(h);
+  }
+  live_.bytes += kOmapMemory + lo.size() + hi.size();
+  live_.keys += 2;  // the leaves at its ends
+  ch.holes.emplace(std::move(lo), std::move(hi));
+  changed();
+}
+void Index::omap_clear(Onode& on) {
+  if (!on.has_omap) return;
+  auto& ch = omap_changes(on);
+  for (auto& [k, v] : ch.kv)
+    live_.bytes -= std::min<uint64_t>(live_.bytes, kOmapMemory + k.size() + (v ? v->size() : 0));
+  ch.kv.clear();
+  ch.holes.clear();
+  ch.cleared = true;
+  live_.keys += 2;
+}
+
+uint32_t Index::refs_below(uint64_t alloc) const {
+  if (frozen_)
+    if (auto it = frozen_->refs.find(alloc); it != frozen_->refs.end()) return it->second.n;
+  PagePtr page;
+  std::string_view v;
+  if (!tree_get(ref_key(alloc), &page, &v)) return 0;
+  const char* p = v.data();
+  uint64_t n;
+  if (!get_varint(p, p + v.size(), &n)) fatal("a bad reference count");
+  return uint32_t(n);
+}
+uint32_t Index::refs(const Extent& e) const {
+  if (!e.shared) return 1;
+  if (auto it = live_.refs.find(e.alloc); it != live_.refs.end()) return std::max(1u, it->second.n);
+  return std::max(1u, refs_below(e.alloc));
+}
+void Index::set_refs(uint64_t alloc, uint32_t n, bool unshared) {
+  auto it = live_.refs.find(alloc);
+  if (it == live_.refs.end()) {
+    const bool below = !unshared && refs_below(alloc) > 0;
+    if (n < 2 && !below) return;
+    it = live_.refs.emplace(alloc, RefEntry{n, !below}).first;
+    live_.bytes += kRefMemory;
+    ++live_.keys;
+    changed();
+  }
+  it->second.n = n < 2 ? 0 : n;
+  if (n < 2 && it->second.fresh) {
+    live_.refs.erase(it);
+    live_.bytes -= std::min(live_.bytes, kRefMemory);
+  }
+}
+
+// ------------------------------------------------------------- checkpoint
+
+void Index::freeze() {
+  frozen_ = std::make_unique<Layer>(std::move(live_));
+  live_ = Layer();
+  live_.first_nid = next_nid_;
+  merge_done_ = 0;
+  last_ = live_.objects.end();
+  merged_ = root_;
+  obsolete_.clear();
+  changed();
+}
+
+// The changes of a layer as tree entries, in key order: to put, to remove,
+// and ranges to remove. A range comes before the entries in it, which are put
+// after it is emptied; ranges do not overlap.
+class ChangeStream {
+ public:
+  struct Change {
+    enum Kind { kPut, kRemove, kRange } kind = kPut;
+    std::string key, value;  // kRange: the range's first key, and its end
+  };
+  // keys_only: no values, and nothing else is done: to look ahead.
+  explicit ChangeStream(Index& ix, bool keys_only = false) : ix_(ix), l_(*ix.frozen_), keys_only_(keys_only) {
+    om_ = l_.omap.begin();
+    enter_omap();
+    ob_ = l_.objects.begin();
+    rf_ = l_.refs.begin();
+    ex_ = l_.extents.begin();
+    enter_extents();
+    make();
+  }
+  const Change* peek() const { return have_ ? &c_ : nullptr; }
+  Change& front() { return c_; }
+  void pop() { make(); }
+
+ private:
+  void enter_omap() {
+    if (om_ == l_.omap.end()) return;
+    kv_ = om_->second.kv.begin();
+    hole_ = om_->second.holes.begin();
+    whole_ = om_->second.cleared && om_->second.below;
+  }
+  void enter_extents() {
+    if (ex_ != l_.extents.end() && ex_->second) sg_ = ex_->second->dirty_segments.begin();
+  }
+  void make() {
+    have_ = true;
+    while (om_ != l_.omap.end()) {
+      const uint64_t nid = om_->first;
+      auto& ch = om_->second;
+      if (std::exchange(whole_, false)) {
+        c_ = {Change::kRange, omap_key(nid, ""), omap_key(nid + 1, "")};
+        return;
+      }
+      if (hole_ != ch.holes.end() && (kv_ == ch.kv.end() || hole_->first <= kv_->first)) {
+        c_ = {Change::kRange, omap_key(nid, hole_->first), omap_key(nid, hole_->second)};
+        ++hole_;
+        return;
+      }
+      if (kv_ != ch.kv.end()) {
+        c_.key = omap_key(nid, kv_->first);
+        c_.kind = kv_->second ? Change::kPut : Change::kRemove;
+        c_.value = kv_->second && !keys_only_ ? *kv_->second : std::string();
+        ++kv_;
+        return;
+      }
+      ++om_;
+      enter_omap();
+    }
+    if (ob_ != l_.objects.end()) {
+      c_.key = object_key(ob_->first);
+      if (keys_only_) {
+        c_.kind = Change::kPut;
+        c_.value.clear();
+      } else if (ob_->second.on) {
+        c_.kind = Change::kPut;
+        c_.value = Index::encode_onode(*ob_->second.on);
+        // It outlives the layer, as a clean one. (Until the switch, lookups
+        // find the layer's own first.)
+        ix_.onodes_.put(ob_->first, ob_->second.on);
+      } else {
+        c_.kind = Change::kRemove;
+        c_.value.clear();
+        ix_.onodes_.erase(ob_->first);
+      }
+      ++ob_;
+      return;
+    }
+    if (rf_ != l_.refs.end()) {
+      c_.key = ref_key(rf_->first);
+      c_.kind = rf_->second.n ? Change::kPut : Change::kRemove;
+      c_.value.clear();
+      if (rf_->second.n) put_varint(c_.value, rf_->second.n);
+      ++rf_;
+      return;
+    }
+    while (ex_ != l_.extents.end()) {
+      auto [nid, on] = *ex_;
+      if (on && sg_ != on->dirty_segments.end()) {
+        c_.key = extent_key(nid, *sg_);
+        c_.value = keys_only_ ? std::string() : Index::encode_segment(*on, *sg_);
+        c_.kind = c_.value.empty() ? Change::kRemove : Change::kPut;
+        ++sg_;
+        return;
+      }
+      ++ex_;
+      enter_extents();
+      if (!on) {
+        c_ = {Change::kRange, extent_key(nid, 0), extent_key(nid + 1, 0)};
+        return;
+      }
+    }
+    have_ = false;
+  }
+
+  Index& ix_;
+  const Index::Layer& l_;
+  const bool keys_only_;
+  Change c_;
+  bool have_ = false, whole_ = false;
+  std::map<uint64_t, Index::OmapChanges>::const_iterator om_;
+  decltype(Index::OmapChanges::kv)::const_iterator kv_;
+  decltype(Index::OmapChanges::holes)::const_iterator hole_;
+  std::map<ghobject_t, Index::ObjectEntry>::const_iterator ob_;
+  std::map<uint64_t, Index::RefEntry>::const_iterator rf_;
+  std::map<uint64_t, Onode*>::const_iterator ex_;
+  std::set<uint64_t>::const_iterator sg_;
+};
+
+// Writes the tree of root_ with the frozen layer's changes in it: the pages
+// that change, and those above them, anew; the rest stay part of it.
+class Merger {
+ public:
+  explicit Merger(Index& ix) : ix_(ix), io_(ix.io_), ch_(ix), next_(ix, true) {}
+
+  rt::Task<int> run() {
+    const int rc = co_await merge();
+    // Not needed after all, or an error: the reads use the index.
+    for (auto& [id, a] : ahead_) co_await a->done.wait();
+    co_return rc;
+  }
+
+ private:
+  rt::Task<int> merge() {
+    if (!ch_.peek()) co_return 0;
+    std::vector<Child> top;
+    uint8_t level = 0;
+    if (ix_.root_.page) {
+      PagePtr root = co_await ix_.load(ix_.root_.page);
+      level = root->level();
+      Builder b(*this, level);
+      b.begin("");
+      if (int r = co_await rewrite(ix_.root_.page, "", nullptr, &b); r < 0) co_return r;
+      b.end(&top);
+    } else {
+      Builder b(*this, 0);
+      b.begin("");
+      if (int r = co_await merge_leaf(nullptr, nullptr, &b); r < 0) co_return r;
+      b.end(&top);
+    }
+    while (top.size() > 1) {
+      Builder b(*this, ++level);
+      b.begin("");
+      for (auto& c : top) add_child(b, c);
+      top.clear();
+      b.end(&top);
+    }
+    if (!ok_) co_return -ENOSPC;
+    PageRef root;
+    if (!top.empty()) root = std::move(top[0].ref);
+    if (int r = co_await io_.pause(true); r < 0) co_return r;
+    while (root && level > 0) {  // a root with one child: the child is the root
+      PagePtr p = co_await ix_.load(root);
+      if (p->size() != 1) break;
+      PageRef c = p->child(0);
+      drop(root);
+      root = std::move(c);
+      --level;
+    }
+    ix_.merged_.page = std::move(root);
+    co_return 0;
+  }
+
+  struct Child {
+    std::string first;  // no key in the page is lower, and none that is higher is in the one before
+    PageRef ref;
+  };
+  using Entry = Page::Entry;
+
+  // Packs entries, added in key order, into pages of one level.
+  struct Builder {
+    Builder(Merger& m, uint8_t level) : m(m), level(level) {}
+    Merger& m;
+    uint8_t level;
+    std::vector<Entry> e;
+    uint64_t bytes = 0;  // their size, keys whole
+    std::string first;   // the next page's lower bound
+    bool open = false;
+    bool cache = false;  // its pages go in the cache: they replace some that were
+    std::vector<Child> pages;
+
+    // Pages from here on hold keys from lo.
+    void begin(const std::string& lo) {
+      if (std::exchange(open, true)) return;
+      first = lo;
+      cache = level > 0;
+    }
+    void add(std::string k, std::string v) {
+      e.emplace_back(std::move(k), std::move(v));
+      bytes += Page::entry_size(e.back());
+      // Entries that share a long prefix take less: see what fits.
+      if (bytes > 6 * Page::kTarget || size(uint32_t(e.size())) > 2 * Page::kTarget) cut(fit());
+    }
+    // The size of a page of the first n.
+    uint64_t size(uint32_t n) const {
+      if (n == 0) return Page::kHeader;
+      uint64_t b = bytes;
+      if (n < e.size()) {
+        b = 0;
+        for (uint32_t i = 0; i < n; ++i) b += Page::entry_size(e[i]);
+      }
+      return Page::kHeader + b - (n - 1) * shared(n);
+    }
+    uint64_t shared(uint32_t n) const {
+      const std::string &a = e[0].first, &z = e[n - 1].first;
+      uint64_t i = 0;
+      while (i < a.size() && i < z.size() && a[i] == z[i]) ++i;
+      return i;
+    }
+    // How many of the first entries fill a page.
+    uint32_t fit() const {
+      uint64_t b = 0;
+      uint32_t n = 0;
+      while (n < e.size()) {
+        b += Page::entry_size(e[n]);
+        if (n > 0 && Page::kHeader + b - n * shared(n + 1) > Page::kTarget) break;
+        ++n;
+      }
+      return n;
+    }
+    void cut(uint32_t n) {
+      Child c;
+      c.first = first;
+      if (n < e.size()) {
+        // The shortest key that parts this page from the next. (Above the
+        // leaves the whole one: the last child here has keys past its own.)
+        const std::string &a = e[n - 1].first, &z = e[n].first;
+        size_t i = 0;
+        while (i < a.size() && a[i] == z[i]) ++i;
+        first = level ? z : z.substr(0, i + 1);
+      }
+      c.ref = m.write(level, e.data(), n, cache);
+      for (uint32_t i = 0; i < n; ++i) bytes -= Page::entry_size(e[i]);
+      e.erase(e.begin(), e.begin() + n);
+      pages.push_back(std::move(c));
+    }
+    // No more for now: all to pages, which go to *out. Two pages' worth is
+    // halved, so that both have room.
+    void end(std::vector<Child>* out) {
+      while (!e.empty()) {
+        uint32_t n = fit();
+        if (n < e.size()) {
+          uint64_t rest = 0, half = 0;
+          for (uint32_t i = n; i < e.size(); ++i) rest += Page::entry_size(e[i]);
+          if (rest < bytes / 2) {
+            uint32_t h = 0;
+            while (h < n && half < bytes / 2) half += Page::entry_size(e[h++]);
+            n = std::max(1u, h);
+          }
+        }
+        cut(n);
+      }
+      for (auto& p : pages) out->push_back(std::move(p));
+      pages.clear();
+      open = false;
+    }
+  };
+
+  PageRef write(uint8_t level, const Entry* e, uint32_t n, bool cache) {
+    PageRef r;
+    r.id = ix_.merged_.next_page++;
+    std::string bytes = Page::build(r.id, level, e, n);
+    r.len = uint32_t(bytes.size());
+    r.crc = ceph_crc32c(-1, reinterpret_cast<const unsigned char*>(bytes.data()), r.len);
+    if (!ok_ || !io_.allocate_page((r.len + kPageBlock - 1) / kPageBlock, &r)) {
+      ok_ = false;
+      return r;
+    }
+    ix_.merged_.blocks += r.blocks();
+    ix_.merged_.largest = std::max(ix_.merged_.largest, r.blocks());
+    io_.write_page(r, bytes);
+    if (cache) ix_.pages_.put(Page::parse(std::move(bytes), r.id));
+    return r;
+  }
+  void drop(const PageRef& r) {
+    ix_.merged_.blocks -= r.blocks();
+    ix_.obsolete_.push_back(r);
+  }
+  static void add_child(Builder& b, Child& c) {
+    std::string v;
+    c.ref.encode(v);
+    b.add(std::move(c.first), std::move(v));
+  }
+
+  // Ranges that start at or before lo are taken from the stream: their
+  // entries go.
+  void enter(const std::string& lo) {
+    while (auto* c = ch_.peek()) {
+      if (c->kind != ChangeStream::Change::kRange || c->key > lo) break;
+      take_range();
+    }
+  }
+  void take_range() {
+    from_ = std::move(ch_.front().key);
+    to_ = std::move(ch_.front().value);
+    ch_.pop();
+  }
+  bool removed(std::string_view k) const { return from_ <= k && k < to_; }
+  // Does anything change in [lo, hi) (hi null: no end)?
+  bool touches(const std::string& lo, const std::string* hi) const {
+    const auto* c = ch_.peek();
+    return (c && (!hi || c->key < *hi)) || (to_ > lo && (!hi || from_ < *hi));
+  }
+  // Does all of it go, and nothing come?
+  bool all_removed(const std::string& lo, const std::string* hi) const {
+    const auto* c = ch_.peek();
+    return hi && from_ <= lo && *hi <= to_ && !(c && c->key < *hi);
+  }
+
+  // Loads pages the merge comes to soon, many at a time: one after the other
+  // they would take most of its time.
+  struct Ahead {
+    PagePtr page;
+    rt::Event done;
+  };
+  static constexpr size_t kAhead = 128;
+  static rt::Task<void> load_ahead(Index* ix, PageRef r, std::shared_ptr<Ahead> a) {
+    a->page = co_await ix->load(std::move(r));
+    a->done.set();
+  }
+  // The leaves under p, from its child *looked on, that have changes in them.
+  // (Ranges count by their first key only: what they cover mostly goes
+  // unread. For leaves alone: next_ passes the changes once, and the pages
+  // above them are few, and mostly in memory.)
+  void look_ahead(const Page& p, const std::string* hi, uint32_t at, uint32_t* looked) {
+    for (*looked = std::max(*looked, at); *looked < p.size() && ahead_.size() < kAhead; ++*looked) {
+      const uint32_t i = *looked;
+      if (i > 0) {
+        const std::string lo = p.key(i);
+        while (next_.peek() && next_.peek()->key < lo) next_.pop();
+      }
+      const auto* c = next_.peek();
+      if (!c) {
+        *looked = p.size();
+        return;
+      }
+      if (i + 1 < p.size() ? c->key >= p.key(i + 1) : hi && c->key >= *hi) continue;
+      PageRef r = p.child(i);
+      if (!r || ahead_.count(r.id) || ix_.pages_.has(r.id)) continue;
+      auto a = std::make_shared<Ahead>();
+      ahead_.emplace(r.id, a);
+      rt::spawn(load_ahead(&ix_, std::move(r), std::move(a)));
+    }
+  }
+  // Past the last child of p, the children of the page after p, if that is in
+  // memory. `up` is the page above p, and p its child i.
+  void look_past(const Page& up, const std::string* hi, uint32_t i) {
+    if (i + 1 >= up.size() || ahead_.size() >= kAhead) return;
+    const PageRef r = up.child(i + 1);
+    if (!r || !ix_.pages_.has(r.id)) return;
+    PagePtr p = ix_.pages_.get(r.id);
+    if (!p) return;
+    if (std::exchange(past_, r.id) != r.id) past_looked_ = 0;
+    std::string end;
+    if (i + 2 < up.size()) {
+      end = up.key(i + 2);
+      hi = &end;
+    }
+    // Changes that belong before it are not there to be found again.
+    const std::string lo = up.key(i + 1);
+    while (next_.peek() && next_.peek()->key < lo) next_.pop();
+    look_ahead(*p, hi, 0, &past_looked_);
+  }
+  rt::Task<PagePtr> load(PageRef r) {
+    if (auto it = ahead_.find(r.id); it != ahead_.end()) {
+      auto a = it->second;
+      const bool wait = !a->done.is_set();
+      co_await a->done.wait();
+      ahead_.erase(r.id);
+      if (wait) io_.resumed();
+      co_return std::move(a->page);
+    }
+    if (auto p = ix_.pages_.get(r.id)) co_return p;
+    PagePtr p = co_await ix_.load(std::move(r));
+    io_.resumed();
+    co_return p;
+  }
+
+  // The entries of page r, which holds [lo, hi), with the changes in that
+  // range, into b. r is then no part of the new tree.
+  // (`up`, up_hi: the page above, where it ends; r is its child `at`.)
+  rt::Task<int> rewrite(PageRef r, std::string lo, const std::string* hi, Builder* b, const Page* up = nullptr,
+                        const std::string* up_hi = nullptr, uint32_t at = 0) {
+    if (b->level == 0 && !b->cache) b->cache = ix_.pages_.has(r.id);
+    PagePtr p = co_await load(r);
+    if (p->level() != b->level) fatal("page " + std::to_string(r.id) + " is of another level");
+    if (p->level() == 0) {
+      if (int rc = co_await merge_leaf(p.get(), hi, b); rc < 0) co_return rc;
+    } else {
+      Builder kids(*this, p->level() - 1);
+      std::vector<Child> out;
+      uint32_t looked = past_ == r.id ? past_looked_ : 0;
+      for (uint32_t i = 0; i < p->size(); ++i) {
+        if (p->level() == 1) {
+          look_ahead(*p, hi, i, &looked);
+          if (up && looked == p->size()) look_past(*up, up_hi, at);
+        }
+        std::string clo = i ? p->key(i) : lo;
+        std::string next;
+        const std::string* chi = hi;
+        if (i + 1 < p->size()) {
+          next = p->key(i + 1);
+          chi = &next;
+        }
+        PageRef c = p->child(i);
+        enter(clo);
+        if (!touches(clo, chi)) {
+          // It stays, unless what is left of the pages before it is little,
+          // or fits into it: then they become one.
+          const uint64_t left = kids.e.empty() ? 0 : kids.size(uint32_t(kids.e.size()));
+          if (left == 0 || c.len > 2 * Page::kTarget ||
+              (left >= Page::kTarget / 4 && left + c.len > Page::kTarget)) {
+            kids.end(&out);
+            out.push_back({std::move(clo), std::move(c)});
+            continue;
+          }
+        } else if (all_removed(clo, chi)) {
+          if (int rc = co_await drop_tree(std::move(c), p->level() - 1); rc < 0) co_return rc;
+          continue;
+        }
+        kids.begin(clo);
+        if (int rc = co_await rewrite(std::move(c), std::move(clo), chi, &kids, p.get(), hi, i); rc < 0) co_return rc;
+      }
+      kids.end(&out);
+      for (auto& c : out) add_child(*b, c);
+    }
+    drop(r);
+    if (!ok_) co_return -ENOSPC;
+    // (Not `co_return due() ? co_await pause() : 0`: gcc 14 pauses either way.)
+    if (io_.due()) co_return co_await io_.pause();
+    co_return 0;
+  }
+
+  // A leaf's entries (null: none) and the changes below hi.
+  rt::Task<int> merge_leaf(const Page* p, const std::string* hi, Builder* b) {
+    using Change = ChangeStream::Change;
+    uint32_t i = 0, n = p ? p->size() : 0, steps = 0;
+    std::string key;
+    if (i < n) key = p->key(i);
+    for (;;) {
+      const Change* c = ch_.peek();
+      if (c && hi && c->key >= *hi) c = nullptr;
+      if (i < n && (!c || key < c->key)) {
+        if (!removed(key)) b->add(std::move(key), std::string(p->value(i)));
+        if (++i < n) key = p->key(i);
+        continue;
+      }
+      if (!c) break;
+      if (c->kind == Change::kRange) {
+        take_range();
+        continue;
+      }
+      if (i < n && key == c->key && ++i < n) key = p->key(i);
+      if (c->kind == Change::kPut) b->add(std::move(ch_.front().key), std::move(ch_.front().value));
+      ch_.pop();
+      ++ix_.merge_done_;
+      if (++steps % 16 == 0 && io_.due()) {
+        if (!ok_) co_return -ENOSPC;
+        if (int rc = co_await io_.pause(); rc < 0) co_return rc;
+      }
+    }
+    co_return 0;
+  }
+
+  // The page and all below it are no part of the new tree.
+  rt::Task<int> drop_tree(PageRef r, uint8_t level) {
+    if (level > 0) {
+      PagePtr p = co_await ix_.load(r);
+      for (uint32_t i = 0; i < p->size(); ++i) {
+        if (level == 1) {
+          PageRef c = p->child(i);
+          if (!c) fatal("a bad page reference");
+          drop(c);
+        } else if (int rc = co_await drop_tree(p->child(i), level - 1); rc < 0) {
+          co_return rc;
+        }
+      }
+    }
+    drop(r);
+    if (io_.due()) co_return co_await io_.pause();
+    co_return 0;
+  }
+
+  Index& ix_;
+  Index::Io& io_;
+  ChangeStream ch_;
+  ChangeStream next_;  // keys only, ahead of ch_
+  std::unordered_map<uint64_t, std::shared_ptr<Ahead>> ahead_;
+  uint64_t past_ = 0;         // the page look_past() looked at last
+  uint32_t past_looked_ = 0;  // ... and how far
+  std::string from_, to_;  // the range being removed
+  bool ok_ = true;         // there was space for every page
+};
+
+rt::Task<int> Index::merge() {
+  Merger m(*this);
+  co_return co_await m.run();
+}
+
+std::vector<PageRef> Index::switch_to_merged() {
+  root_ = merged_;
+  for (auto& r : obsolete_) pages_.erase(r.id);
+  retired_ = std::move(frozen_);
+  changed();
+  return std::exchange(obsolete_, {});
+}
+rt::Task<void> Index::free_retired() {
+  auto l = std::move(retired_);
+  if (!l) co_return;
+  // A little at a time: large layers take milliseconds to free.
+  auto free_some = [&](auto& m) -> rt::Task<void> {
+    while (!m.empty()) {
+      for (int i = 0; i < 64 && !m.empty(); ++i) m.erase(m.begin());
+      if (io_.due()) co_await io_.pause();
+    }
+  };
+  co_await free_some(l->objects);
+  for (auto& [nid, ch] : l->omap) co_await free_some(ch.kv);
+  co_await free_some(l->omap);
+  co_await free_some(l->refs);
+}
+
+rt::Task<void> Index::check_pages(std::function<void(const PageRef&)> mark,
+                                  std::function<void(std::string)> problem) {
+  uint64_t blocks = 0;
+  std::vector<std::pair<PageRef, int>> todo;  // and the level it must be of (-1: any)
+  if (root_.page) todo.emplace_back(root_.page, -1);
+  std::string last;
+  while (!todo.empty()) {
+    auto [r, level] = std::move(todo.back());
+    todo.pop_back();
+    mark(r);
+    blocks += r.blocks();
+    rt::AlignedBuf b(uint64_t(r.blocks()) * kPageBlock, rt::AlignedBuf::Uninit{});
+    int rc = co_await io_.read(r, b.data());
+    PagePtr p = rc < 0 ? nullptr : checked(r, b.data());
+    const std::string name = "index page " + std::to_string(r.id);
+    if (!p) {
+      problem(name + (rc < 0 ? ": read error " + std::to_string(rc) : ": bad checksum"));
+      continue;
+    }
+    if (level >= 0 && p->level() != level) problem(name + ": wrong level");
+    if (p->level() == 0) {
+      for (uint32_t i = 0; i < p->size(); ++i) {
+        std::string k = p->key(i);
+        if (k <= last) problem(name + ": keys out of order");
+        last = std::move(k);
+      }
+    } else {
+      for (uint32_t i = p->size(); i-- > 0;) {
+        PageRef c = p->child(i);
+        if (c) todo.emplace_back(std::move(c), p->level() - 1);
+        else problem(name + ": a bad page reference");
+      }
+    }
+  }
+  if (blocks != root_.blocks)
+    problem("the index has " + std::to_string(blocks) + " blocks, not " + std::to_string(root_.blocks));
+}
+
+}  // namespace nvosd::store

@@ -36,7 +36,7 @@ inline std::string user_attr(const std::string& name) { return "_" + name; }
 inline constexpr const char* kSnapsetAttr = "@snapset";
 inline constexpr const char* kWhiteoutAttr = "@whiteout";
 
-inline SnapSet load_snapset(const store::Onode* on) {
+inline SnapSet load_snapset(const store::OnodeRef& on) {
   SnapSet ss;
   if (on)
     if (auto it = on->xattrs.find(kSnapsetAttr); it != on->xattrs.end()) {
@@ -45,7 +45,7 @@ inline SnapSet load_snapset(const store::Onode* on) {
     }
   return ss;
 }
-inline bool is_whiteout(const store::Onode* on) {
+inline bool is_whiteout(const store::OnodeRef& on) {
   return on && on->xattrs.count(kWhiteoutAttr);
 }
 // The object at snapshot s: *out = CEPH_NOSNAP for the head, else the
@@ -106,7 +106,7 @@ class OpCtx {
   MOSDOp& m;
   std::shared_ptr<net::Msgr2Conn> conn;
   const hobject_t oid;
-  const store::Onode* on;  // before the message
+  const store::OnodeRef on;  // before the message
 
   bool exists = false;
   uint64_t size = 0;
@@ -230,9 +230,11 @@ class OpCtx {
   }
 
   // ---- omap (reads: state before the message)
-  const std::map<std::string, ceph::bufferlist, std::less<>>* omap() const {
-    static const std::map<std::string, ceph::bufferlist, std::less<>> empty;
-    return (on && !omap_cleared_) ? &on->omap : &empty;
+  // They block for index pages that are not in memory: in a coroutine, run
+  // them under store.read_index() (they start afresh each time).
+  bool omap_get(const std::string& key, ceph::bufferlist* value) const {
+    value->clear();
+    return on && !omap_cleared_ && store.omap_get(*on, key, value);
   }
   ceph::bufferlist omap_header() const {
     return (on && !omap_cleared_) ? on->omap_header : ceph::bufferlist();
@@ -241,21 +243,25 @@ class OpCtx {
   void omap_range(const std::string& start_after, const std::string& prefix, uint64_t max,
                   std::map<std::string, ceph::bufferlist>* vals, std::set<std::string>* keys,
                   bool* more) const {
-    const auto& om = *omap();
-    auto it = om.upper_bound(start_after);
-    if (!prefix.empty() && prefix > start_after) it = om.lower_bound(prefix);
     uint64_t n = 0;
     *more = false;
-    for (; it != om.end(); ++it) {
-      if (!prefix.empty() && it->first.compare(0, prefix.size(), prefix) != 0) break;
-      if (n == max) {
-        *more = true;
-        break;
-      }
-      if (vals) vals->emplace(it->first, it->second);
-      if (keys) keys->insert(it->first);
-      ++n;
-    }
+    if (vals) vals->clear();
+    if (keys) keys->clear();
+    if (!on || omap_cleared_) return;
+    const bool at_prefix = !prefix.empty() && prefix > start_after;
+    // (Nothing comes before the empty key: start there with no start_after.)
+    store.omap_scan(*on, at_prefix ? prefix : start_after, !at_prefix,
+                    [&](std::string_view k, std::string_view v) {
+                      if (!k.starts_with(prefix)) return false;
+                      if (n == max) {
+                        *more = true;
+                        return false;
+                      }
+                      if (vals) vals->try_emplace(vals->end(), std::string(k))->second.append(v);
+                      if (keys) keys->emplace_hint(keys->end(), k);
+                      ++n;
+                      return true;
+                    });
   }
   void omap_set(const std::map<std::string, ceph::bufferlist>& kv) {
     touch();

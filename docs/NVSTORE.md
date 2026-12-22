@@ -234,20 +234,17 @@ yet; deep scrub compares replicas").
 
 ## Memory
 
-The index is in memory: every onode, with its extent map, xattrs **and
-its whole omap**. That is fine for RBD and the KV cache (few, large
-objects, small omap). It is not fine for the pools that "every feature"
-brings in:
+The index is a B+tree on the disk with bounded caches (DESIGN.md, "The
+index as built"): onodes, extent maps and omap are read as needed, so an
+object's omap, or all of them, can be larger than memory. (Up to store format
+6 the whole index was in memory, about 1,350 bytes per object and 350 per
+omap key, which made nvstore a store for data pools only.)
 
-- RGW bucket index pools: millions of omap keys per object;
-- CephFS metadata pools: a directory's entries are omap keys;
-- many small objects (RGW data, CephFS small files): an onode each.
-
-Before step 6, measure the index's bytes per object and per omap key,
-and set `estimate_objects_overhead` from it. Then either document
-nvstore as "data pools only" (metadata on BlueStore OSDs, by CRUSH rule),
-or do DESIGN.md's planned on-disk B-tree for omap first. This is the
-largest open question in this note.
+Each second the adapter sets every shard's data cache and index memory from
+`osd_memory_target`: what the rest of the OSD leaves, two fifths of it for the
+index. `nvstore_cache_size` fixes the data cache; 0, the default, does not.
+The shards' counters (`index_memory`, `index_changes`, `index_misses`,
+`memory_waits`) are in the store's perf dump.
 
 ## On disk
 
@@ -393,8 +390,9 @@ Each step ends with something that runs.
    snapset), and about 350 bytes per omap key (38-byte key, 64-byte
    value). A million 4 MiB objects (4 TB) is about 1.3 GiB, fine; RGW
    bucket indexes or CephFS metadata, with millions of omap keys, are
-   not. Decision: **data pools only** for now; an on-disk omap is the
-   work that would lift it. Checksums: every 4 KiB block (store format 5;
+   not. Decision then: **data pools only**, until an
+   on-disk omap. *Lifted* by the B+tree of store format 7 (see "Memory");
+   RGW and CephFS metadata pools are not tried on it yet. Checksums: every 4 KiB block (store format 5;
    4 bytes per block in the index); with `nvstore_verify_reads` (on by
    default) every block read from disk is checked and a bad one returns
    `-EIO`, which Ceph's OSD handles by reading the object from a replica
@@ -410,7 +408,7 @@ Each step ends with something that runs.
    shard. `ceph-objectstore-tool` works on a stopped OSD (it needed
    `mount_readonly()`): list-pgs, list, fsck, deep fsck, and a PG
    exported, removed and imported back (check `tool`). Upgrades: the
-   store has had formats 3 to 6; images of formats 3, 4 and 5 are in
+   store has had formats 3 to 7; images of formats 3, 4 and 5 are in
    `tests/data` and open, replay and fsck clean in the unit tests.
 
 Steps 1 to 3 are the bulk of the work. Rough size, to be checked after
@@ -422,24 +420,15 @@ thousand.
 - **Speed**: if most of nvosd's gain is in its OSD layer, nvstore is
   slower than nvosd-osd and may not beat BlueStore by enough. Step 5
   answers this; steps 1–4 are needed before it can be measured.
-- **Omap in memory** (above): limits nvstore to data pools for now.
-- **Index size**: the whole index must fit one checkpoint slot. mkfs makes
-  the slots 1/64 of a shard's region, at most 2 GiB (stores made before keep
-  their 256 MiB). The index takes 4 bytes per 4 KiB block for checksums, 32
-  per piece of data, and the names, attrs and omap. A
-  transaction that would outgrow the slot is refused, which stops the OSD
-  (Ceph's stores cannot refuse a write), so `statfs` reports the index's
-  share when it is more than the data's, and Ceph's full ratios stop
-  clients first. Ceph looks only every few seconds: clients that fill the
-  last few percent faster than that still stop the OSD. A sixteenth of the
-  slot (at most 64 MiB) is therefore kept for deletes and small
+- **Index size**: the index shares the region with the data and counts as
+  used in `statfs`, so Ceph's full ratios stop clients first. Ceph looks only
+  every few seconds: clients that fill the last few percent faster than that
+  still get a transaction refused, which stops the OSD (Ceph's stores cannot
+  refuse a write). Some space is therefore kept for deletes and small
   transactions, so such an OSD starts again, reports itself full and can be
-  emptied. Format 6 stores with each piece only the checksums of its own
-  blocks; format 5 stored the whole allocation's, so a 4 MiB object cut in
-  1,024 pieces took 2.1 MB of index (now 37 KB).
-- **No way back** to a build from before format 6 once a newer one has opened
-  the store: the older build does not know the new checkpoint, and may open
-  the previous one, without the writes since.
+  emptied.
+- **No way back** to a build from before format 7 once a newer one has opened
+  the store.
 - **One shard per OSD in a cluster** (step 3): an OSD uses one core for
   its store; several need cross-shard commits.
 - **EC overwrites** are refused by the monitor for any store but

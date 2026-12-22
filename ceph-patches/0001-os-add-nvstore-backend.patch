@@ -63,8 +63,8 @@ index bf317def2..9175569ca 100644
 +- name: nvstore_cache_size
 +  type: size
 +  level: advanced
-+  desc: nvstore data cache, per shard
-+  default: 512_M
++  desc: nvstore data cache, per shard (0 = by osd_memory_target)
++  default: 0
 +  flags:
 +  - startup
 +- name: nvstore_verify_reads
@@ -135,13 +135,15 @@ new file mode 100644
 index 000000000..3ac92a2b0
 --- /dev/null
 +++ b/src/os/nvstore/CMakeLists.txt
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,15 @@
 +# nvstore: nvosd's store, built from an nvosd source tree (NVOSD_DIR).
 +if(NOT NVOSD_DIR)
 +  message(FATAL_ERROR "WITH_NVSTORE needs NVOSD_DIR (an nvosd source tree)")
 +endif()
 +add_library(nvstore STATIC
 +  ${NVOSD_DIR}/src/nvstore/NvStore.cc
++  ${NVOSD_DIR}/src/store/btree.cc
++  ${NVOSD_DIR}/src/store/index.cc
 +  ${NVOSD_DIR}/src/store/store.cc
 +  ${NVOSD_DIR}/src/store/ceph_txn.cc
 +  ${NVOSD_DIR}/src/rt/reactor.cc)

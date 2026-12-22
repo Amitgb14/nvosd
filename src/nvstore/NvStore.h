@@ -147,5 +147,10 @@ class NvStore : public ObjectStore {
   // transaction is about to create.
   std::shared_mutex coll_lock_;
   std::mutex move_lock_;  // collection moves between shards, one at a time
+  void memory_loop();
+  std::thread memory_thread_;
+  std::mutex memory_lock_;
+  std::condition_variable memory_wake_;
+  bool memory_stop_ = false;  // under memory_lock_
   std::map<coll_t, ceph::ref_t<Collection>> colls_;
 };

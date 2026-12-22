@@ -46,7 +46,7 @@ int main(int argc, const char** argv) {
   unsigned poll_idle_us = 0;
   std::string durability = "lab", cpus_arg;
   uint64_t size_gib = 4;
-  long cache_mb = -1;  // per store (OSD core); -1: the store's default
+  long cache_mb = -1;  // data cache per OSD core; -1: by osd_memory_target
   unsigned mkfs_cores = 1;
   for (auto i = args.begin(); i != args.end();) {
     std::string val;
@@ -86,7 +86,7 @@ int main(int argc, const char** argv) {
     return 2;
   }
   cfg.store_path = (fs::path(data) / "block").string();
-  if (cache_mb >= 0) cfg.store_opts.cache_bytes = uint64_t(cache_mb) << 20;
+  if (cache_mb >= 0) cfg.data_cache_fixed = int64_t(cfg.store_opts.cache_bytes = uint64_t(cache_mb) << 20);
   if (durability == "lab") cfg.store_opts.durability = nvosd::store::Durability::kLab;
   else if (durability == "plp") cfg.store_opts.durability = nvosd::store::Durability::kPlp;
   else if (durability == "flush") cfg.store_opts.durability = nvosd::store::Durability::kFlush;

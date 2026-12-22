@@ -37,6 +37,7 @@
 #include "osd/pg.h"
 #include "rt/reactor.h"
 #include "rt/sync.h"
+#include "store/memory_target.h"
 #include "store/store.h"
 #include "osd/objclass.h"
 
@@ -57,6 +58,7 @@ struct OsdConfig {
   std::string hostname;
   std::string store_path;
   store::StoreOptions store_opts;
+  int64_t data_cache_fixed = -1;  // bytes per core; -1: by osd_memory_target
 };
 
 struct OsdStats {
@@ -95,6 +97,7 @@ struct OsdShared {
   PerfCounters* perf_osd = nullptr;      // thread-safe (atomic counters)
   PerfCounters* perf_rs = nullptr;
   std::atomic<int> total_pgs{0};
+  store::MemoryTarget memory;
 
   // Every second each core reports here what core 0 sends for the OSD:
   // its primary PGs' stats (for the mgr), last_epoch_clean (beacons) and
@@ -231,7 +234,8 @@ class Osd {
   rt::Task<void> beacon_loop();
   rt::Task<void> pg_summary_loop();
   rt::Task<void> stats_loop();      // core 0: the OSD's
-  void send_full_state(double used, double index, unsigned* sent, rt::Clock::time_point* at);
+  void send_full_state(double used, unsigned* sent, rt::Clock::time_point* at);
+  rt::Task<void> memory_loop();
   rt::Task<void> report_loop();     // every core: its CoreReport
   rt::Task<void> purge_pool(int64_t pool);
 

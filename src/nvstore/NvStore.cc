@@ -19,6 +19,7 @@
 #include "rt/reactor.h"
 #include "rt/task.h"
 #include "store/ceph_txn.h"
+#include "store/memory_target.h"
 #include "store/store.h"
 
 #define dout_context cct
@@ -68,7 +69,8 @@ StoreOptions store_options(CephContext* cct) {
   o.durability = d == "plp" ? nvosd::store::Durability::kPlp
                  : d == "lab" ? nvosd::store::Durability::kLab
                               : nvosd::store::Durability::kFlush;
-  o.cache_bytes = cct->_conf.get_val<Option::size_t>("nvstore_cache_size");
+  // 0: by osd_memory_target (memory_loop), from the first second on.
+  if (uint64_t c = cct->_conf.get_val<Option::size_t>("nvstore_cache_size")) o.cache_bytes = c;
   o.verify_reads = cct->_conf.get_val<bool>("nvstore_verify_reads");
   o.log_size = cct->_conf.get_val<Option::size_t>("nvstore_log_size");  // 0: an eighth of the device
   o.shared_index = true;  // metadata reads run on Ceph's threads (in_index)
@@ -123,10 +125,13 @@ static auto call_on(NvStore::Shard& s, F&& fn) {
 // reads of the index only (attrs, omap, sizes, collections), which would
 // otherwise cost two thread handoffs each. The shard's thread takes the
 // lock only while it applies a commit, so a reader waits for at most one.
+// Pages of the index that are not in memory are read between runs of fn,
+// without the lock: fn may run several times, so it starts afresh each time.
 template <typename F>
 static auto in_index(NvStore::Shard& s, F&& fn) {
-  auto l = s.store->share_index();
-  return fn();
+  std::invoke_result_t<F&> r{};
+  s.store->with_index([&] { r = fn(); });
+  return r;
 }
 
 NvStore::NvStore(CephContext* cct, const std::string& path)
@@ -226,7 +231,41 @@ int NvStore::start_shards(unsigned n) {
   return 0;
 }
 
+// Every second: each shard's share of osd_memory_target (what the rest of the
+// OSD leaves of it), for its data cache and its index.
+void NvStore::memory_loop() {
+  nvosd::store::MemoryTarget memory;
+  uint64_t held = 0;
+  std::unique_lock l(memory_lock_);
+  do {
+    l.unlock();
+    uint64_t now = 0;
+    for (auto& s : shards_) {
+      auto st = call_on(*s, [&] { return s->store->stats(); });
+      now += st.cache_bytes + st.index_memory;
+    }
+    const uint64_t fixed = cct->_conf.get_val<Option::size_t>("nvstore_cache_size");
+    const auto share = memory.update(cct->_conf.get_val<Option::size_t>("osd_memory_target"),
+                                     cct->_conf.get_val<Option::size_t>("osd_memory_cache_min"), now,
+                                     &held, shards_.size(), fixed ? int64_t(fixed) : -1);
+    for (auto& s : shards_)
+      call_on(*s, [&] {
+        s->store->set_memory(share.data, share.index);
+        return 0;
+      });
+    l.lock();
+  } while (!memory_wake_.wait_for(l, std::chrono::seconds(1), [this] { return memory_stop_; }));
+}
+
 void NvStore::stop_shards() {
+  if (memory_thread_.joinable()) {
+    {
+      std::lock_guard l(memory_lock_);
+      memory_stop_ = true;
+    }
+    memory_wake_.notify_all();
+    memory_thread_.join();
+  }
   for (auto& s : shards_) {
     if (s->reactor && s->store) {
       call_on(*s, [&]() -> rt::Task<int> {
@@ -286,6 +325,11 @@ int NvStore::mount() {
     return r;
   }
   finisher_.start();
+  memory_stop_ = false;
+  memory_thread_ = std::thread([this] {
+    ceph_pthread_setname("nvs_memory");
+    memory_loop();
+  });
   mounted_ = true;
   return 0;
 }
@@ -335,8 +379,8 @@ int NvStore::statfs(struct store_statfs_t* buf, osd_alert_list_t* alerts) {
   if (alerts) alerts->clear();
   buf->reset();
   // The fullest shard decides: a shard cannot use another's free space,
-  // so the OSD is as full as its fullest shard (docs/NVSTORE.md): by its
-  // data, or by its index, which must fit a checkpoint slot.
+  // so the OSD is as full as its fullest shard (docs/NVSTORE.md), counting
+  // its data and its index.
   double fullest = 0;
   uint64_t total = 0, used = 0;
   for (auto& s : shards_) {
@@ -365,7 +409,11 @@ void NvStore::dump_perf_counters(ceph::Formatter* f) {
     f->dump_unsigned("objects", st.objects);
     f->dump_unsigned("data_bytes_used", st.data_bytes_used);
     f->dump_unsigned("index_bytes", st.index_bytes);
-    f->dump_unsigned("index_bytes_max", st.index_bytes_max);
+    f->dump_unsigned("index_memory", st.index_memory);
+    f->dump_unsigned("index_changes", st.index_changes);
+    f->dump_unsigned("index_misses", st.index_misses);
+    f->dump_unsigned("memory_waits", st.memory_waits);
+    f->dump_unsigned("cache_bytes", st.cache_bytes);
     f->dump_unsigned("cache_hits", st.cache_hits);
     f->dump_unsigned("cache_misses", st.cache_misses);
     f->dump_unsigned("log_used", st.log_used);
@@ -455,9 +503,12 @@ int NvStore::collection_list(CollectionHandle& ch, const ghobject_t& start, cons
   Collection* c = coll(ch);
   Shard& s = *c->shard;
   ghobject_t n;
-  int r = call_on(s, [&] {
-    return s.store->collection_list(c->cid, start, end, max < 0 ? 0 : max, ls, &n);
+  std::vector<ghobject_t> found;  // what *ls holds already counts to max
+  int r = in_index(s, [&] {
+    found = *ls;
+    return s.store->collection_list(c->cid, start, end, max < 0 ? 0 : max, &found, &n);
   });
+  *ls = std::move(found);
   if (next) *next = n;
   return r;
 }
@@ -472,7 +523,7 @@ bool NvStore::exists(CollectionHandle& ch, const ghobject_t& oid) {
 int NvStore::stat(CollectionHandle& ch, const ghobject_t& oid, struct stat* st, bool allow_eio) {
   Shard& s = *coll(ch)->shard;
   return in_index(s, [&] {
-    auto* on = s.store->lookup(oid);
+    auto on = s.store->lookup(oid);
     if (!on) return -ENOENT;
     memset(st, 0, sizeof(*st));
     st->st_size = on->size;
@@ -491,7 +542,8 @@ int NvStore::read(CollectionHandle& ch, const ghobject_t& oid, uint64_t offset, 
   bl.clear();
   // Data all in the cache: read here, with no handoff; else on the shard.
   int cached = in_index(s, [&] {
-    auto* on = s.store->lookup(oid);
+    bl.clear();
+    auto on = s.store->lookup(oid);
     if (!on) return -ENOENT;
     if (offset >= on->size) return 0;
     uint64_t n = len == 0 ? on->size - offset : std::min<uint64_t>(len, on->size - offset);
@@ -499,7 +551,8 @@ int NvStore::read(CollectionHandle& ch, const ghobject_t& oid, uint64_t offset, 
   });
   if (cached != -EAGAIN) return cached;
   return call_on(s, [&]() -> rt::Task<int> {
-    auto* on = s.store->lookup(oid);
+    co_await s.store->warm(oid);
+    auto on = s.store->lookup(oid);
     if (!on) co_return -ENOENT;
     if (offset >= on->size) co_return 0;
     uint64_t n = len == 0 ? on->size - offset : std::min<uint64_t>(len, on->size - offset);
@@ -511,9 +564,9 @@ int NvStore::read(CollectionHandle& ch, const ghobject_t& oid, uint64_t offset, 
 int NvStore::fiemap(CollectionHandle& ch, const ghobject_t& oid, uint64_t offset, size_t len,
                     std::map<uint64_t, uint64_t>& destmap) {
   Shard& s = *coll(ch)->shard;
-  destmap.clear();
-  return call_on(s, [&] {
-    auto* on = s.store->lookup(oid);
+  return in_index(s, [&] {
+    destmap.clear();
+    auto on = s.store->lookup(oid);
     if (!on) return -ENOENT;
     if (offset >= on->size) return 0;
     uint64_t end = len == 0 ? on->size : std::min<uint64_t>(on->size, offset + len);
@@ -544,25 +597,38 @@ int NvStore::fiemap(CollectionHandle& ch, const ghobject_t& oid, uint64_t offset
 int NvStore::dump_onode(CollectionHandle& ch, const ghobject_t& oid,
                         const std::string& section_name, ceph::Formatter* f) {
   Shard& s = *coll(ch)->shard;
-  return call_on(s, [&] {
-    auto* on = s.store->lookup(oid);
+  struct {
+    uint64_t size = 0, extents = 0, attrs = 0;
+  } d;
+  int r = in_index(s, [&] {
+    auto on = s.store->lookup(oid);
     if (!on) return -ENOENT;
-    f->open_object_section(section_name.c_str());
-    f->dump_object("oid", oid);
-    f->dump_unsigned("size", on->size);
-    f->dump_unsigned("extents", on->extents.size());
-    f->dump_unsigned("attrs", on->xattrs.size());
-    f->dump_unsigned("omap_keys", on->omap.size());
-    f->close_section();
+    d = {on->size, on->extents.size(), on->xattrs.size()};
     return 0;
   });
+  if (r < 0) return r;
+  uint64_t keys = 0;
+  r = omap_iterate(ch, oid, omap_iter_seek_t::min_lower_bound(),
+                   [&](std::string_view, std::string_view) {
+                     ++keys;
+                     return omap_iter_ret_t::NEXT;
+                   });
+  if (r < 0) return r;
+  f->open_object_section(section_name.c_str());
+  f->dump_object("oid", oid);
+  f->dump_unsigned("size", d.size);
+  f->dump_unsigned("extents", d.extents);
+  f->dump_unsigned("attrs", d.attrs);
+  f->dump_unsigned("omap_keys", keys);
+  f->close_section();
+  return 0;
 }
 
 int NvStore::getattr(CollectionHandle& ch, const ghobject_t& oid, const char* name,
                      ceph::buffer::ptr& value) {
   Shard& s = *coll(ch)->shard;
   return in_index(s, [&] {
-    auto* on = s.store->lookup(oid);
+    auto on = s.store->lookup(oid);
     if (!on) return -ENOENT;
     auto it = on->xattrs.find(std::string_view(name));
     if (it == on->xattrs.end()) return -ENODATA;
@@ -576,7 +642,8 @@ int NvStore::getattrs(CollectionHandle& ch, const ghobject_t& oid,
                       std::map<std::string, ceph::buffer::ptr, std::less<>>& aset) {
   Shard& s = *coll(ch)->shard;
   return in_index(s, [&] {
-    auto* on = s.store->lookup(oid);
+    aset.clear();
+    auto on = s.store->lookup(oid);
     if (!on) return -ENOENT;
     for (auto& [k, v] : on->xattrs) {
       ceph::bufferlist b = v;  // a copy: c_str() may rebuild it
@@ -600,20 +667,24 @@ static ceph::bufferlist copy_of(const ceph::bufferlist& b) {
 int NvStore::omap_get(CollectionHandle& ch, const ghobject_t& oid, ceph::buffer::list* header,
                       std::map<std::string, ceph::buffer::list>* out) {
   Shard& s = *coll(ch)->shard;
-  return in_index(s, [&] {
-    auto* on = s.store->lookup(oid);
+  std::map<std::string, ceph::bufferlist> all;
+  int r = in_index(s, [&] {
+    all.clear();
+    auto on = s.store->lookup(oid);
     if (!on) return -ENOENT;
     if (header) *header = copy_of(on->omap_header);
-    for (auto& [k, v] : on->omap) (*out)[k] = copy_of(v);
+    all = s.store->omap_all(*on);
     return 0;
   });
+  for (auto& [k, v] : all) (*out)[k] = std::move(v);
+  return r;
 }
 
 int NvStore::omap_get_header(CollectionHandle& ch, const ghobject_t& oid,
                              ceph::buffer::list* header, bool allow_eio) {
   Shard& s = *coll(ch)->shard;
   return in_index(s, [&] {
-    auto* on = s.store->lookup(oid);
+    auto on = s.store->lookup(oid);
     if (!on) return -ENOENT;
     *header = copy_of(on->omap_header);
     return 0;
@@ -624,51 +695,66 @@ int NvStore::omap_get_values(CollectionHandle& ch, const ghobject_t& oid,
                              const std::set<std::string>& keys,
                              std::map<std::string, ceph::buffer::list>* out) {
   Shard& s = *coll(ch)->shard;
-  return in_index(s, [&] {
-    auto* on = s.store->lookup(oid);
+  std::map<std::string, ceph::bufferlist> found;
+  int r = in_index(s, [&] {
+    found.clear();
+    auto on = s.store->lookup(oid);
     if (!on) return -ENOENT;
-    for (auto& k : keys)
-      if (auto it = on->omap.find(k); it != on->omap.end()) (*out)[k] = copy_of(it->second);
+    ceph::bufferlist v;
+    for (auto& k : keys) {
+      v.clear();
+      if (s.store->omap_get(*on, k, &v)) found[k] = v;
+    }
     return 0;
   });
+  for (auto& [k, v] : found) (*out)[k] = std::move(v);
+  return r;
 }
 
 int NvStore::omap_check_keys(CollectionHandle& ch, const ghobject_t& oid,
                              const std::set<std::string>& keys, std::set<std::string>* out) {
   Shard& s = *coll(ch)->shard;
-  return in_index(s, [&] {
-    auto* on = s.store->lookup(oid);
+  std::set<std::string> found;
+  int r = in_index(s, [&] {
+    found.clear();
+    auto on = s.store->lookup(oid);
     if (!on) return -ENOENT;
+    ceph::bufferlist v;
     for (auto& k : keys)
-      if (on->omap.count(k)) out->insert(k);
+      if (s.store->omap_get(*on, k, &v)) found.insert(k);
     return 0;
   });
+  out->insert(found.begin(), found.end());
+  return r;
 }
 
 int NvStore::omap_iterate(CollectionHandle& ch, const ghobject_t& oid, omap_iter_seek_t start_from,
                           std::function<omap_iter_ret_t(std::string_view, std::string_view)> visitor) {
-  // Copied in batches on the shard's thread; the visitor runs on the
-  // caller's (it may call back into the store).
+  // Copied in batches; the visitor runs without the index lock (it may call
+  // back into the store).
   Shard& s = *coll(ch)->shard;
   std::string from = start_from.seek_position;
   bool upper = start_from.seek_type == omap_iter_seek_t::UPPER_BOUND;
-  constexpr size_t kBatch = 256;
+  constexpr size_t kBatch = 256, kBatchBytes = 256 << 10;
   while (true) {
-    std::vector<std::pair<std::string, ceph::bufferlist>> batch;
-    int r = call_on(s, [&] {
-      auto* on = s.store->lookup(oid);
+    std::vector<std::pair<std::string, std::string>> batch;
+    int r = in_index(s, [&] {
+      batch.clear();
+      auto on = s.store->lookup(oid);
       if (!on) return -ENOENT;
-      auto it = upper ? on->omap.upper_bound(from) : on->omap.lower_bound(from);
-      for (; it != on->omap.end() && batch.size() < kBatch; ++it)
-        batch.emplace_back(it->first, copy_of(it->second));
+      size_t bytes = 0;
+      s.store->omap_scan(*on, from, upper, [&](std::string_view k, std::string_view v) {
+        batch.emplace_back(k, v);
+        bytes += k.size() + v.size();
+        return batch.size() < kBatch && bytes < kBatchBytes;
+      });
       return 0;
     });
     if (r < 0) return r;
-    for (auto& [k, v] : batch) {
-      if (visitor(k, std::string_view(v.c_str(), v.length())) == omap_iter_ret_t::STOP) return 0;
-    }
-    if (batch.size() < kBatch) return 0;
-    from = batch.back().first;
+    if (batch.empty()) return 0;
+    for (auto& [k, v] : batch)
+      if (visitor(k, v) == omap_iter_ret_t::STOP) return 0;
+    from = std::move(batch.back().first);
     upper = true;
   }
 }
@@ -715,12 +801,16 @@ void NvStore::place_collections(Shard* target, std::vector<Transaction>& tls) {
 }
 
 // The objects of a collection, as Ceph lists them.
-static std::vector<ghobject_t> list_all(Store& st, const coll_t& cid) {
+static std::vector<ghobject_t> list_all(NvStore::Shard& s, const coll_t& cid) {
   std::vector<ghobject_t> all;
   ghobject_t start, next;
   while (true) {
     std::vector<ghobject_t> ls;
-    if (st.collection_list(cid, start, ghobject_t::get_max(), 4096, &ls, &next) < 0) break;
+    int r = in_index(s, [&] {
+      ls.clear();
+      return s.store->collection_list(cid, start, ghobject_t::get_max(), 4096, &ls, &next);
+    });
+    if (r < 0) break;
     all.insert(all.end(), ls.begin(), ls.end());
     if (next.is_max()) break;
     start = next;
@@ -738,7 +828,7 @@ int NvStore::move_collection(const coll_t& cid, Shard* from, Shard* to) {
     return r;
   int bits = call_on(*from, [&] { return from->store->collection_bits(cid); });
   if (bits < 0) return bits;
-  auto objs = call_on(*from, [&] { return list_all(*from->store, cid); });
+  auto objs = list_all(*from, cid);
   Txn copy;
   copy.create_collection(cid, bits);
   for (auto& o : objs) {
@@ -749,15 +839,15 @@ int NvStore::move_collection(const coll_t& cid, Shard* from, Shard* to) {
       std::map<std::string, ceph::bufferlist> xattrs, omap;
       ceph::bufferlist header;
     };
-    State st = call_on(*from, [&] {
+    State st = in_index(*from, [&] {
       State x;
-      auto* on = from->store->lookup(o);
+      auto on = from->store->lookup(o);
       if (!on) return x;
       x.size = on->size;
       x.version = on->version;
       for (auto& [off, e] : on->extents) x.ranges.emplace_back(off, e.len);
       for (auto& [k, v] : on->xattrs) x.xattrs[k] = copy_of(v);
-      for (auto& [k, v] : on->omap) x.omap[k] = copy_of(v);
+      x.omap = from->store->omap_all(*on);
       x.header = copy_of(on->omap_header);
       return x;
     });
@@ -806,7 +896,7 @@ int NvStore::finish_move() {
   bool left = call_on(*f, [&] { return f->store->collection_exists(cid); });
   dout(1) << __func__ << " " << cid << " copied " << copied << " left " << left << dendl;
   if (copied && left) {  // finish: the copy is whole, drop the original
-    auto objs = call_on(*f, [&] { return list_all(*f->store, cid); });
+    auto objs = list_all(*f, cid);
     Txn drop;
     for (auto& o : objs) drop.remove(o);
     drop.remove_collection(cid);
