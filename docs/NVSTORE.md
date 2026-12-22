@@ -1,8 +1,7 @@
 # nvstore: nvosd's store as a Ceph ObjectStore backend
 
-Status: step 1 done (store: ghobject_t names, collections, rename, clone
-range, split and merge; see "Order of work"); nothing of steps 2 and
-later. Written 2026-12-21 against nvosd main 1a43bd2 and Ceph v21.2.0
+Status: steps 1 to 7 done, with gaps (see "Order of work").
+Written 2026-12-21 against nvosd main 1a43bd2 and Ceph v21.2.0
 (`third_party/ceph`).
 
 ## Goal
@@ -411,7 +410,7 @@ Each step ends with something that runs.
    shard. `ceph-objectstore-tool` works on a stopped OSD (it needed
    `mount_readonly()`): list-pgs, list, fsck, deep fsck, and a PG
    exported, removed and imported back (check `tool`). Upgrades: the
-   store has had formats 3, 4 and 5; images of formats 3 and 4 are in
+   store has had formats 3 to 6; images of formats 3, 4 and 5 are in
    `tests/data` and open, replay and fsck clean in the unit tests.
 
 Steps 1 to 3 are the bulk of the work. Rough size, to be checked after
@@ -424,6 +423,23 @@ thousand.
   slower than nvosd-osd and may not beat BlueStore by enough. Step 5
   answers this; steps 1–4 are needed before it can be measured.
 - **Omap in memory** (above): limits nvstore to data pools for now.
+- **Index size**: the whole index must fit one checkpoint slot. mkfs makes
+  the slots 1/64 of a shard's region, at most 2 GiB (stores made before keep
+  their 256 MiB). The index takes 4 bytes per 4 KiB block for checksums, 32
+  per piece of data, and the names, attrs and omap. A
+  transaction that would outgrow the slot is refused, which stops the OSD
+  (Ceph's stores cannot refuse a write), so `statfs` reports the index's
+  share when it is more than the data's, and Ceph's full ratios stop
+  clients first. Ceph looks only every few seconds: clients that fill the
+  last few percent faster than that still stop the OSD. A sixteenth of the
+  slot (at most 64 MiB) is therefore kept for deletes and small
+  transactions, so such an OSD starts again, reports itself full and can be
+  emptied. Format 6 stores with each piece only the checksums of its own
+  blocks; format 5 stored the whole allocation's, so a 4 MiB object cut in
+  1,024 pieces took 2.1 MB of index (now 37 KB).
+- **No way back** to a build from before format 6 once a newer one has opened
+  the store: the older build does not know the new checkpoint, and may open
+  the previous one, without the writes since.
 - **One shard per OSD in a cluster** (step 3): an OSD uses one core for
   its store; several need cross-shard commits.
 - **EC overwrites** are refused by the monitor for any store but

@@ -22,10 +22,12 @@
 // core, small writes inside the log record, per-4K checksums on reads.
 #pragma once
 
+#include <algorithm>
 #include <functional>
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -43,7 +45,11 @@ enum class Durability { kPlp, kLab, kFlush };
 struct StoreOptions {
   Durability durability = Durability::kLab;
   uint64_t log_size = 1ull << 30;        // bytes; 0 = 1/8 of the device
-  uint64_t ckpt_slot_size = 256ull << 20;
+  // Bytes per checkpoint slot (two per shard), fixed at mkfs. The whole
+  // index must fit one, so this limits how much the store can index: past
+  // it, commits get -ENOSPC. 0: from the device's size (1/64 of it, enough
+  // for data written in 4 KiB pieces throughout; at most 2 GiB per shard).
+  uint64_t ckpt_slot_size = 0;
   double ckpt_at = 0.5;                  // checkpoint when the log is this full
   // Writes up to this size go in their log record (one I/O per commit)
   // and move to the data region at the next checkpoint. Off by default:
@@ -72,6 +78,11 @@ struct StoreOptions {
   // so whole-object reads, and reads of data as it was written), and fail
   // the read with -EIO on a mismatch. Costs a pass over the data.
   bool verify_reads = false;
+  // Let other threads read the index while holding Store::share_index():
+  // the store's thread then takes it exclusively whenever it changes the
+  // index (applying a commit, moving inline data at a checkpoint). Off:
+  // only the store's thread reads the index, with no lock.
+  bool shared_index = false;
 };
 
 // A piece of an object's data: len bytes at byte skip of an allocation
@@ -86,7 +97,8 @@ struct Extent {
   // For allocations of more than one block (format 5): the crc32c from the
   // allocation's start through each 4 KiB block, so (*csums)[k] checks
   // block k from seed (*csums)[k - 1] (-1 for block 0), and back() == crc.
-  // Shared by the pieces of one allocation. Null in stores made before
+  // Shared by the pieces of one allocation. Only those the object's pieces
+  // need are saved: the others may be 0 after a mount. Null in stores made before
   // format 5, and for one-block allocations (crc checks the block).
   std::shared_ptr<const std::vector<uint32_t>> csums;
 };
@@ -274,6 +286,10 @@ struct StoreStats {
   uint64_t objects = 0;
   uint64_t data_bytes_total = 0;
   uint64_t data_bytes_used = 0;
+  // The index as a checkpoint holds it (never less than its real size), and
+  // the size at which the store is full: what a checkpoint slot takes, less a
+  // reserve for deletes and small commits (so index_bytes can be more).
+  uint64_t index_bytes = 0, index_bytes_max = 0;
   uint64_t small_chunks = 0, large_chunks = 0, free_chunks = 0;  // 4 MiB allocation areas
   uint64_t alloc_full_scans = 0;  // searches of all free space that found no run long enough
   uint64_t read_buf_allocs = 0;   // large read buffers allocated (not reused)
@@ -283,11 +299,21 @@ struct StoreStats {
   uint64_t log_used = 0, log_size = 0;
   uint64_t next_lsn = 0, durable_lsn = 0;
   uint64_t checkpoints = 0;
+  uint64_t ckpt_retakes = 0;  // snapshots taken again, in one go, to fit the slot
   uint64_t last_ckpt_bytes = 0, last_ckpt_us = 0;  // size, start to done
   uint64_t replayed_records = 0;
   uint64_t flushes = 0;
   uint64_t split_writes = 0;  // writes put in pieces: no free run was long enough
   uint64_t log_waits = 0, log_wait_us = 0;  // commits that waited for log space, and how long
+
+  double index_ratio() const {
+    return index_bytes_max ? double(index_bytes) / double(index_bytes_max) : 0;
+  }
+  // As Store::used_ratio().
+  double used_ratio() const {
+    double data = data_bytes_total ? double(data_bytes_used) / double(data_bytes_total) : 0;
+    return std::min(1.0, std::max(data, index_ratio()));
+  }
 };
 
 class Store {
@@ -304,7 +330,8 @@ class Store {
                                                std::string* err, unsigned shard = 0);
   ~Store();
 
-  // Apply and make durable. Returns 0 or -errno (-ENOSPC, -EIO).
+  // Apply and make durable. Returns 0 or -errno (-ENOSPC, -EIO). -ENOSPC
+  // (no data blocks, or no room in the index) leaves the store as it was.
   rt::Task<int> commit(Txn txn);
 
   // Reads see every committed transaction.
@@ -314,12 +341,23 @@ class Store {
   rt::Task<int> read(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
     co_return co_await read(ghobject_t(o), off, len, out);
   }
+  // [off, off + len) of o into *out without I/O, when every piece of it
+  // is in the data cache (holes read as zeros; nothing past the end):
+  // true. Else false and nothing done: read() it. With
+  // StoreOptions::shared_index any thread may call it under
+  // share_index(); without, only the store's thread.
+  bool read_cached(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out);
   // The same, blocking the calling thread (object-class methods, which are
   // synchronous). Only for objects with no write in flight.
   int read_now(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out);
   int read_now(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
     return read_now(ghobject_t(o), off, len, out);
   }
+  // With StoreOptions::shared_index, a thread other than the store's may
+  // call lookup(), use the Onode it returns, and call collection_exists(),
+  // collection_bits() and collection_list(), while it holds this lock.
+  // Without it the lock is empty: only the store's thread may read.
+  std::shared_lock<std::shared_mutex> share_index() const;
   const Onode* lookup(const ghobject_t& o) const;
   const Onode* lookup(const hobject_t& o) const { return lookup(ghobject_t(o)); }
   // Objects with no shard and no generation in [begin, end), in hobject_t
@@ -354,7 +392,9 @@ class Store {
   rt::Task<void> checkpoint();
   rt::Task<void> close();  // checkpoint, wait for I/O, close the device
   StoreStats stats() const;
-  // Allocated share of the data region, 0..1 (cheap: for every write).
+  // How full the store is, 0..1: the allocated share of the data region or
+  // the index's share of its checkpoint slot, whichever is more (cheap: for
+  // every write).
   double used_ratio() const;
 
   struct Impl;

@@ -8,8 +8,7 @@ to be chosen).
 Milestones M0 to M5 are done except RDMA, and each OSD runs on several
 cores. The rest of this doc is the plan as written on 2026-12-16; this
 section says where the code follows it and where it differs. Results are
-on the benchmark dashboard (https://claude.ai/artifact/2eQubdm2SHeWkEhJAPcCz8)
-and in `bench/results/`.
+in `bench/results/`.
 
 | Area | Design | Built |
 | --- | --- | --- |
@@ -20,7 +19,7 @@ and in `bench/results/`.
 | Reads | Not specified | A data cache per core (512 MiB by default, `--cache-mb`), keyed by disk offset and dropped when blocks are freed: repeat reads need no I/O. Reads return the buffers the disk read into (no copy), from a pool of reused large buffers. |
 | Checksums | crc32c per 4K block, checked on every read | crc32c per data extent in the log record, checked at replay, and handed to the messenger with whole-extent reads so frames need no second pass. Not checked on reads yet; deep scrub compares replicas. |
 | Durability | PLP NVMe only, no flush | Three modes: PLP and lab (no flushes), flush (group `fdatasync`). |
-| Full device | Reserves for peering and deletes | The OSD reports its fullest core's region to the cluster, and drops client writes (not deletes) past `osd_failsafe_full_ratio`, as classic OSDs do. It reports nearfull, backfillfull and full to the monitors (`MOSDFull`), so `ceph health` shows OSD_NEARFULL/OSD_FULL and pools are flagged full as with classic OSDs. No reserve inside the store yet. |
+| Full device | Reserves for peering and deletes | The OSD reports its fullest core's region to the cluster, and drops client writes (not deletes) past `osd_failsafe_full_ratio`, as classic OSDs do. It reports nearfull, backfillfull and full to the monitors (`MOSDFull`), so `ceph health` shows OSD_NEARFULL/OSD_FULL and pools are flagged full as with classic OSDs. No reserve inside the store yet. A core's store also counts as full when its index fills its checkpoint slot (the whole index must fit one): the store tracks the index's size, refuses with -ENOSPC a commit that would outgrow the slot, and still takes deletes. Slots are sized at mkfs, 1/64 of the region up to 2 GiB, so stores made before keep their smaller ones until reformatted. |
 | Network | msgr2 on io_uring sockets | Own msgr2 server on the reactor using Ceph's frame code; monitor traffic on Ceph's `MonClient` and `AsyncMessenger`. |
 | Replication | Primary-copy, replicas sent first | As designed: one `MOSDRepOp`, built once, sent to both replicas before the local commit; ack after all copies are durable. Up to 4 plain writes to one object commit at once (pipelined); readers, class calls and other ops wait for them. (Class calls were pipelined until 7ea4cc1, which left rbd object maps invalid under load.) |
 | Client fan-out (M5) | Replicas ack the client | Done: with our client, each replica acks the client directly, one network hop less per write. |
@@ -87,6 +86,91 @@ flight each.
 
 Next: background defragmentation, checksums checked on reads, a B-tree in place of the
 in-memory index, RDMA.
+
+## FlashStore (croit) compared, as of 2026-12-21
+
+croit's FlashStore OSD (public preview since 9-10 November 2026, general
+availability planned for Q1 2027) follows the same design as nvosd. It was
+read from croit's product page, the `croit/ceph-rust` repository (snapshot
+of 2026-12-01) and the Ceph blog post of 2026-12-07; nothing below was
+run here.
+
+### Design
+
+| | FlashStore | nvosd |
+| --- | --- | --- |
+| Language and base | New OSD in Rust | C++, linking Ceph v21.2.0 code (PeeringState, PGLog, CRUSH, msgr2 frames) |
+| Threads | One thread per core, a PG owned by one core, lock-free rings; core 0 also serves monitors, managers, heartbeats and maps | The same, core 0 included |
+| Disk I/O | io_uring (NVMe passthrough where the kernel allows) or SPDK | libaio with O_DIRECT; io_uring passthrough planned |
+| Store | Per shard: WAL, copy-on-write B+tree, allocator, device queue; data in fresh 4K extents | Per core: copy-on-write data, metadata-only log record, in-memory index saved by checkpoints; B-tree not yet |
+| Omap | Own LSM engine, RocksDB optional | In the store, no RocksDB |
+| Checksums | Not documented | crc32c per extent, checked at replay, not on reads yet |
+| Network | Kernel TCP on io_uring, optional RDMA (RoCEv2), zero-copy receive on some NICs | Own msgr2 server on the reactor; RDMA not started |
+| Client fan-out | Not described | Done (M5) with our client |
+| Durability | PLP NVMe only; `--allow-vwc` for lab drives without PLP | `plp`, `lab` or `flush` mode |
+| Ack point | The blog says once durable in the WAL; croit says on media on every replica | After the log record and its extents are durable on all replicas |
+
+### Features and state
+
+| | FlashStore | nvosd |
+| --- | --- | --- |
+| Replicated pools | Yes | Yes |
+| Erasure coding | Yes ("FastEC", experimental) | Not in scope |
+| RBD | Yes, and its own Rust client libraries (librustyrados, librustyrbd) | Yes, with stock cls_rbd and cls_lock; snapshots |
+| RGW, CephFS | Not measured; Rust versions planned for Q1 2027 | Not in scope |
+| Recovery, backfill, scrub | Not documented | Done; `scripts/m4-check.sh` |
+| Mixed PGs with classic OSDs | Yes | No; pools of nvosd OSDs only |
+| Migration from BlueStore | Wipe a drive, bring it back as FlashStore, backfill | Data move between pools |
+| Ceph releases | 21.2.0 (the product page also lists 20.2.5 and 20.2.4) | 21.2.0 |
+| Delivery | Unsigned packages for Debian, Ubuntu and Alma on GitHub; no fee | Source only, private repository |
+| License | LGPL-3.0 daemon, MPL-2.0 or LGPL client libraries | LGPL |
+| Maturity | Public preview, "not yet recommended for production data" | Lab only, on-disk format still changes |
+
+### Published results
+
+The setups differ, so these numbers do not compare directly with nvosd's.
+
+- croit (5 hosts with AMD EPYC 9455P, 30 NVMe OSDs, 6 cores each, 2 x 200
+  Gbit/s, kernel TCP, against BlueStore on Ceph 21.2.0, one run per
+  test): at 48 clients x QD16, throughput +50% replicated and +54% EC,
+  p99 -52% and -57%, CPU per op -36% and -37%. **4K replicated QD1 IOPS
+  +9% on average** (at most +18%). 4 MiB writes +14 to +28%, reads +1 to
+  +4%. Omap +22%.
+- Ceph blog (4 hosts with EPYC 7742, 24 Samsung PM983, 100 GbE, size 3,
+  fio on librbd): 4K random reads over 3.3M IOPS, about twice BlueStore,
+  read p99 under 2 ms. 4K random write p99 worse than BlueStore, with a
+  spike above QD64. Large reads slightly below BlueStore. The build used
+  had to be patched to start (a heap overflow in a hardware check).
+- nvosd (one host, 3 OSDs on one NVMe drive, `lab` mode; see the results
+  of 2026-12-18 above): 4K size-3 QD1 write p50/p99 169/254 µs against
+  BlueStore's 288/2305 µs; the same write IOPS as BlueStore under load on
+  half the CPU, 36% more read IOPS.
+
+### What it means for nvosd
+
+- FlashStore is ahead on breadth: EC, mixed PGs with BlueStore,
+  packages, SPDK and RDMA, and tests on clusters of several hosts.
+- Its published gains are in throughput, reads and CPU; at 4K QD1
+  replicated writes it shows only +9%. That is nvosd's goal, and client
+  fan-out is a step FlashStore does not describe. nvosd's lead there
+  still has to hold on several hosts over a real network, on PLP drives
+  in `plp` mode.
+- To close the gap: tests on several hosts, checksums checked on reads
+  and a versioned on-disk format, a persistent B-tree in place of the
+  in-memory index, io_uring or SPDK and RDMA, and mixed PGs with classic
+  OSDs for migration.
+
+### Testing FlashStore next to nvosd
+
+FlashStore needs a whole NVMe namespace per OSD (no partitions, image
+files or loop devices), PLP (or `--allow-vwc` in a lab), 4096-byte
+sectors (512 only warns), io_uring allowed for the `ceph` group, 2 GiB of
+hugepages and 4 to 8 physical cores per OSD. The development host fails
+the first two: its only NVMe drive (a 990 PRO, 512-byte sectors, no PLP)
+holds the system, and io_uring is disabled (`kernel.io_uring_disabled =
+2`). A fair test needs a second NVMe drive, or better hosts with several
+PLP drives, running `bench/compare.sh` on FlashStore, nvosd and BlueStore
+on the same drives.
 
 ## Delivering it and testing it with others
 
@@ -368,7 +452,8 @@ better than BlueStore, stop and find out why before M3.
 - **Reused code on the hot path** (`bufferlist`, message decode) may
   allocate or use atomics too much. Mitigation: measure in M1; per-core
   allocators; replace pieces that cost.
-- **Hot PGs** limited to one core (a known problem in croit's design).
+- **Hot PGs** limited to one core (a known problem in croit's design,
+  now FlashStore; see the comparison above).
   Mitigation: measure early; PG-to-core rebalancing.
 - **Crimson overlap**: same language, same reuse. What makes us different
   is the narrow scope (PLP NVMe, replicated, RBD first), our own store and
