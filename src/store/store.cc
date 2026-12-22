@@ -36,7 +36,8 @@ constexpr uint64_t kCkptMagic1 = 0x3154504b43564f4eull;  // "NVOCKPT1" (no omap)
 constexpr uint64_t kCkptMagic2 = 0x3254504b43564f4eull;  // "NVOCKPT2"
 constexpr uint64_t kCkptMagic3 = 0x3354504b43564f4eull;  // "NVOCKPT3" (fuzzy, streamed)
 constexpr uint64_t kCkptMagic4 = 0x3454504b43564f4eull;  // "NVOCKPT4" (3, ghobject_t keys)
-constexpr uint64_t kCkptMagic = 0x3554504b43564f4eull;   // "NVOCKPT5" (4, per-4 KiB csums)
+constexpr uint64_t kCkptMagic5 = 0x3554504b43564f4eull;  // "NVOCKPT5" (4, per-4 KiB csums)
+constexpr uint64_t kCkptMagic = 0x3654504b43564f4eull;   // "NVOCKPT6" (5, csums of a piece's blocks only)
 constexpr uint64_t kRecMagic = 0x3143455244564f4eull;   // "NVODREC1"
 constexpr uint32_t kRecWrap = 1;
 // The record names objects by ghobject_t (encode_oid); records without it,
@@ -204,20 +205,40 @@ bool coll_contains(const std::vector<std::pair<ghobject_t, ghobject_t>>& ranges,
   return false;
 }
 
-// Format 5: an extent with per-block csums says so in alloc_blocks' top
-// bit (an allocation is far below 2^31 blocks), and the csums follow; the
-// extents of formats before decode unchanged.
-constexpr uint32_t kHasCsums = 0x80000000u;
+// An extent's per-block csums follow it, as alloc_blocks' top bits say (an
+// allocation is far below 2^30 blocks); extents of the formats before 5
+// decode unchanged.
+constexpr uint32_t kHasCsums = 0x80000000u;    // format 5: all of the allocation's
+constexpr uint32_t kPieceCsums = 0x40000000u;  // format 6: those the piece needs (csum_range)
+
+// The csums that check a piece's blocks: its blocks' own, and the one before
+// them (the seed of the first). Storing only these keeps the index small
+// when small overwrites split a large write in many pieces.
+struct CsumRange {
+  uint32_t first = 0, n = 0;
+};
+CsumRange csum_range(const Extent& e) {
+  if (!e.csums || e.len == 0) return {};
+  uint32_t b0 = e.skip / kBlock, b1 = (uint64_t(e.skip) + e.len - 1) / kBlock;
+  uint32_t first = b0 ? b0 - 1 : 0;
+  return {first, b1 - first + 1};
+}
+constexpr uint64_t kExtentFixed = 24;  // encode_extent() without csums
+uint64_t extent_size(const Extent& e) { return kExtentFixed + 4 * uint64_t(csum_range(e).n); }
 void encode_extent(const Extent& e, ceph::bufferlist& bl) {
   using ceph::encode;
   encode(e.alloc, bl);
-  encode(e.alloc_blocks | (e.csums ? kHasCsums : 0), bl);
+  encode(e.alloc_blocks | (e.csums ? kPieceCsums : 0), bl);
   encode(e.skip, bl);
   encode(e.len, bl);
   encode(e.crc, bl);
-  if (e.csums) bl.append(reinterpret_cast<const char*>(e.csums->data()), e.csums->size() * 4);
+  auto [first, n] = csum_range(e);
+  if (n) bl.append(reinterpret_cast<const char*>(e.csums->data() + first), n * 4);
 }
-void decode_extent(Extent& e, ceph::bufferlist::const_iterator& p) {
+// The csums read so far, by allocation: the pieces of one share them again,
+// as they did before they were written. For one object.
+using CsumShare = std::map<uint64_t, std::shared_ptr<std::vector<uint32_t>>>;
+void decode_extent(Extent& e, ceph::bufferlist::const_iterator& p, CsumShare* share = nullptr) {
   using ceph::decode;
   decode(e.alloc, p);
   decode(e.alloc_blocks, p);
@@ -225,12 +246,27 @@ void decode_extent(Extent& e, ceph::bufferlist::const_iterator& p) {
   decode(e.len, p);
   decode(e.crc, p);
   e.csums.reset();
-  if (e.alloc_blocks & kHasCsums) {
-    e.alloc_blocks &= ~kHasCsums;
-    auto v = std::make_shared<std::vector<uint32_t>>(e.alloc_blocks);
-    p.copy(e.alloc_blocks * 4, reinterpret_cast<char*>(v->data()));
-    e.csums = std::move(v);
+  const uint32_t has = e.alloc_blocks & (kHasCsums | kPieceCsums);
+  if (!has) return;
+  e.alloc_blocks &= ~has;
+  if (e.alloc_blocks == 0 || uint64_t(e.skip) + e.len > uint64_t(e.alloc_blocks) * kBlock)
+    throw ceph::buffer::malformed_input("bad extent");
+  std::shared_ptr<std::vector<uint32_t>> v;
+  if (share) {
+    auto& kept = (*share)[e.alloc];
+    if (!kept || kept->size() != e.alloc_blocks)
+      kept = std::make_shared<std::vector<uint32_t>>(e.alloc_blocks);
+    v = kept;
+  } else {
+    v = std::make_shared<std::vector<uint32_t>>(e.alloc_blocks);
   }
+  e.csums = v;
+  // Blocks no piece here covers stay 0 (nothing reads them), but the last
+  // is the whole allocation's crc.
+  CsumRange cr{0, e.alloc_blocks};
+  if (has & kPieceCsums) cr = csum_range(e);
+  p.copy(cr.n * 4, reinterpret_cast<char*>(v->data() + cr.first));
+  v->back() = e.crc;
 }
 // The crc32c of a whole allocation, and per block for longer ones (see
 // Extent::csums): one pass over the data.
@@ -558,6 +594,7 @@ struct Store::Impl {
   bool idle_waiting = false;
   std::shared_ptr<bool> alive = std::make_shared<bool>(true);
   uint64_t checkpoints = 0, replayed = 0;
+  uint64_t ckpt_retakes = 0;  // snapshots taken again, in one go, to fit the slot
   uint64_t log_waits = 0, log_wait_us = 0;  // commits that waited for log space
 
   // How far the log is past the checkpoint trigger, 0..1 (1 at 90% full).
@@ -577,6 +614,83 @@ struct Store::Impl {
   uint64_t ckpt_slice_us_now() const { return uint64_t(opts.ckpt_slice_us * (1 + 7 * ckpt_urgency())); }
   uint64_t last_ckpt_bytes = 0, last_ckpt_us = 0;
   bool failed = false;
+
+  // --------------------------------------------------------- index size
+
+  // The index's size as encode_index() writes it, kept in step by apply()
+  // and punch(). Exact but for the omap chunks' headers, counted once per
+  // key (more than there can be): never less than the real size.
+  uint64_t index_bytes = 0;
+  // An extent: its offset and encode_extent().
+  static uint64_t extent_bytes(const Extent& e) { return 8 + extent_size(e); }
+  // What cutting a piece in two adds at most: an extent, and the csum of a
+  // block both parts hold and of the one before each.
+  static constexpr uint64_t kSplitBytes = 8 + kExtentFixed + 3 * 4;
+  static constexpr uint64_t kChunkHdrBytes = 5;    // omap chunk: tag, count
+  static constexpr uint64_t kCkptOverhead = 64;    // slot and body headers, tag 4, end tag
+  uint64_t index_max() const { return sb.ckpt_size - std::min(sb.ckpt_size, kCkptOverhead); }
+  // The last part of it is kept for commits that remove objects or add
+  // little: an OSD writes a log entry with every delete, and its maps and PG
+  // infos to start at all, so a store full to the brim could not be emptied.
+  // Fullness is told against the rest.
+  static constexpr uint64_t kSmallGrowth = 16 << 10;
+  uint64_t index_soft_max() const { return index_max() - std::min<uint64_t>(index_max() / 16, 64 << 20); }
+
+  static uint64_t attr_bytes(size_t name, size_t value) { return 8 + name + value; }
+  static uint64_t omap_bytes(size_t key, size_t value) { return kChunkHdrBytes + 8 + key + value; }
+  // An object with nothing in it: tag, name (encode_oid), size,
+  // version, and the counts of extents, xattrs and omap header bytes.
+  static uint64_t object_bytes(const ghobject_t& g) {
+    const hobject_t& o = g.hobj;
+    return 1 + (39 + o.get_key().size() + o.oid.name.size() + o.nspace.size()) +
+           1 + (g.shard_id != shard_id_t::NO_SHARD ? 1 : 0) + (g.generation != ghobject_t::NO_GEN ? 8 : 0) +
+           8 + 8 + 4 + 4 + 4;
+  }
+  static uint64_t coll_bytes(const coll_t& c) { return 1 + c.encoded_size() + 4; }
+  static uint64_t content_bytes(const Onode& on) {
+    uint64_t n = on.omap_header.length();
+    for (auto& [off, e] : on.extents) n += extent_bytes(e);
+    for (auto& [k, v] : on.xattrs) n += attr_bytes(k.size(), v.length());
+    for (auto& [k, v] : on.omap) n += omap_bytes(k.size(), v.length());
+    return n;
+  }
+  // The most these ops can add to the index (what they free not counted).
+  uint64_t index_growth(const std::vector<RecOp>& recops) const {
+    uint64_t n = 0;
+    for (auto& op : recops) {
+      bool creates = true;
+      switch (op.kind) {
+        case rWrite: case rWriteInline:
+          n += extent_bytes(op.e) + kSplitBytes;  // its own, and the piece it may cut in two
+          break;
+        case rSetAttr:
+          n += attr_bytes(op.name.size(), op.data.length());
+          break;
+        case rOmapSet:
+          for (auto& [k, v] : op.kv) n += omap_bytes(k.size(), v.length());
+          break;
+        case rOmapHeader:
+          n += op.data.length();
+          break;
+        case rClone:
+          n += content_bytes(*op.state);
+          break;
+        case rCloneRange:
+          n += content_bytes(*op.state) + kSplitBytes;
+          break;
+        case rCollSet:
+          if (!colls.count(op.cid)) n += coll_bytes(op.cid);
+          creates = false;
+          break;
+        case rTouch: case rTruncate: case rVersion:
+          break;
+        default:
+          creates = false;
+      }
+      if (creates && !objects.count(op.oid)) n += object_bytes(op.oid);
+    }
+    return n;
+  }
 
   // ------------------------------------------------------------ helpers
 
@@ -916,6 +1030,7 @@ struct Store::Impl {
     while (it != on.extents.end() && it->first < hi) {
       uint64_t s = it->first, e = s + it->second.len;
       Extent x = it->second;
+      index_bytes -= extent_bytes(x);
       it = on.extents.erase(it);
       if (s < lo) {  // left remainder
         Extent l = x;
@@ -932,7 +1047,8 @@ struct Store::Impl {
       }
       unref(x, lsn);
     }
-    for (auto& [o, x] : keep) on.extents.emplace(o, x);
+    for (auto& [o, x] : keep)
+      if (on.extents.emplace(o, x).second) index_bytes += extent_bytes(x);
   }
 
   static void decode_op(ceph::bufferlist::const_iterator& p, RecOp& op, bool ghobj) {
@@ -983,10 +1099,11 @@ struct Store::Impl {
         decode(st->size, p);
         uint32_t n;
         decode(n, p);
+        CsumShare share;
         while (n--) {
           uint64_t off;
           decode(off, p);
-          decode_extent(st->extents[off], p);
+          decode_extent(st->extents[off], p, &share);
         }
         op.state = std::move(st);
         break;
@@ -997,10 +1114,11 @@ struct Store::Impl {
         decode(st->version, p);
         uint32_t n;
         decode(n, p);
+        CsumShare share;
         while (n--) {
           uint64_t off;
           decode(off, p);
-          decode_extent(st->extents[off], p);
+          decode_extent(st->extents[off], p, &share);
         }
         decode(st->xattrs, p);
         decode(st->omap, p);
@@ -1020,8 +1138,11 @@ struct Store::Impl {
   // apply() erases objects, and it drops the cache first.
   std::map<ghobject_t, Onode>::iterator apply_last = objects.end();
   Onode& get_onode(const ghobject_t& oid) {
-    if (apply_last == objects.end() || !(apply_last->first == oid))
-      apply_last = objects.try_emplace(oid).first;
+    if (apply_last == objects.end() || !(apply_last->first == oid)) {
+      bool created;
+      std::tie(apply_last, created) = objects.try_emplace(oid);
+      if (created) index_bytes += object_bytes(oid);
+    }
     return apply_last->second;
   }
   Onode* find_onode(const ghobject_t& oid) {
@@ -1049,10 +1170,10 @@ struct Store::Impl {
     auto& oid = op.oid;
     switch (op.kind) {
       case rCollSet:
-        colls[op.cid] = op.bits;
+        if (colls.insert_or_assign(op.cid, op.bits).second) index_bytes += coll_bytes(op.cid);
         break;
       case rCollRm:
-        colls.erase(op.cid);
+        if (colls.erase(op.cid)) index_bytes -= coll_bytes(op.cid);
         break;
       case rTouch:
         get_onode(oid);
@@ -1064,7 +1185,7 @@ struct Store::Impl {
         auto& on = get_onode(oid);
         punch(on, op.off, op.off + op.e.len, lsn);
         mark_used(op.e);
-        on.extents.emplace(op.off, op.e);
+        if (on.extents.emplace(op.off, op.e).second) index_bytes += extent_bytes(op.e);
         on.size = std::max(on.size, op.off + op.e.len);
         break;
       }
@@ -1077,19 +1198,31 @@ struct Store::Impl {
       case rRemove: {
         if (Onode* on = find_onode(oid)) {
           punch(*on, 0, UINT64_MAX, lsn);
+          index_bytes -= object_bytes(oid) + content_bytes(*on);
           objects.erase(std::exchange(apply_last, objects.end()));
         }
         break;
       }
-      case rSetAttr:
+      case rSetAttr: {
         own(op.data);
-        get_onode(oid).xattrs[op.name] = std::move(op.data);
+        auto [it, added] = get_onode(oid).xattrs.try_emplace(op.name);
+        if (!added) index_bytes -= attr_bytes(op.name.size(), it->second.length());
+        index_bytes += attr_bytes(op.name.size(), op.data.length());
+        it->second = std::move(op.data);
         break;
+      }
       case rRmAttr:
-        if (Onode* on = find_onode(oid)) on->xattrs.erase(op.name);
+        if (Onode* on = find_onode(oid))
+          if (auto it = on->xattrs.find(op.name); it != on->xattrs.end()) {
+            index_bytes -= attr_bytes(op.name.size(), it->second.length());
+            on->xattrs.erase(it);
+          }
         break;
       case rRmAttrs:
-        if (Onode* on = find_onode(oid)) on->xattrs.clear();
+        if (Onode* on = find_onode(oid)) {
+          for (auto& [k, v] : on->xattrs) index_bytes -= attr_bytes(k.size(), v.length());
+          on->xattrs.clear();
+        }
         break;
       case rVersion:
         get_onode(oid).version = op.off;
@@ -1098,33 +1231,49 @@ struct Store::Impl {
         auto& om = get_onode(oid).omap;
         for (auto& [k, v] : op.kv) {
           own(v);
-          om[k] = std::move(v);
+          auto [it, added] = om.try_emplace(k);
+          if (!added) index_bytes -= omap_bytes(k.size(), it->second.length());
+          index_bytes += omap_bytes(k.size(), v.length());
+          it->second = std::move(v);
         }
         break;
       }
       case rOmapRm:
         if (Onode* on = find_onode(oid))
-          for (auto& [k, v] : op.kv) on->omap.erase(k);
+          for (auto& [k, v] : op.kv)
+            if (auto it = on->omap.find(k); it != on->omap.end()) {
+              index_bytes -= omap_bytes(k.size(), it->second.length());
+              on->omap.erase(it);
+            }
         break;
       case rOmapRmRange:
         if (Onode* on = find_onode(oid)) {
           auto& om = on->omap;
-          om.erase(om.lower_bound(op.name), om.lower_bound(op.name2));
+          auto first = om.lower_bound(op.name), last = om.lower_bound(op.name2);
+          for (auto it = first; it != last; ++it)
+            index_bytes -= omap_bytes(it->first.size(), it->second.length());
+          om.erase(first, last);
         }
         break;
       case rOmapClear:
         if (Onode* on = find_onode(oid)) {
+          for (auto& [k, v] : on->omap) index_bytes -= omap_bytes(k.size(), v.length());
+          index_bytes -= on->omap_header.length();
           on->omap.clear();
           on->omap_header.clear();
         }
         break;
-      case rOmapHeader:
+      case rOmapHeader: {
         own(op.data);
-        get_onode(oid).omap_header = std::move(op.data);
+        auto& on = get_onode(oid);
+        index_bytes += uint64_t(op.data.length()) - on.omap_header.length();
+        on.omap_header = std::move(op.data);
         break;
+      }
       case rClone: {
         auto& on = get_onode(oid);
         punch(on, 0, UINT64_MAX, lsn);
+        index_bytes += content_bytes(*op.state) - content_bytes(on);
         on = *op.state;
         for (auto& [off, e] : on.extents) mark_used(e);
         break;
@@ -1134,7 +1283,7 @@ struct Store::Impl {
         punch(on, op.off, op.off + op.state->size, lsn);
         for (auto& [off, e] : op.state->extents) {
           mark_used(e);
-          on.extents.emplace(off, e);
+          if (on.extents.emplace(off, e).second) index_bytes += extent_bytes(e);
         }
         on.size = std::max(on.size, op.off + op.state->size);
         break;
@@ -1305,12 +1454,15 @@ struct Store::Impl {
     ceph::encode((uint32_t)v.length(), out);
     for (const auto& b : v.buffers()) out.append(b.c_str(), b.length());
   }
-  rt::Task<ceph::bufferlist> encode_index() {
+  // With `yield` false the reactor does not run in between: the index as it
+  // is at one moment.
+  rt::Task<ceph::bufferlist> encode_index(bool yield = true) {
     using ceph::encode;
     ceph::bufferlist bl;
     size_t mark = 0;
     auto t0 = std::chrono::steady_clock::now();
     auto pause = [&]() -> bool {
+      if (!yield) return false;
       bool due = bl.length() - mark >= ckpt_slice_bytes() ||
                  std::chrono::steady_clock::now() - t0 >= std::chrono::microseconds(ckpt_slice_us_now());
       if (!due) return false;
@@ -1402,11 +1554,12 @@ struct Store::Impl {
         decode(on.version, p);
         uint32_t ne;
         decode(ne, p);
+        CsumShare share;
         for (uint32_t j = 0; j < ne; ++j) {
           uint64_t off;
           decode(off, p);
           Extent e;
-          decode_extent(e, p);
+          decode_extent(e, p, &share);
           on.extents.emplace(off, e);
         }
         uint32_t nx;
@@ -1554,7 +1707,7 @@ struct Store::Impl {
 
   struct CkptHead {
     bool valid = false;
-    int format = 4;  // 1: no omap, 2: whole index at once, 3: stream, 4: 3 with ghobject_t
+    int format = 4;  // 1: no omap, 2: whole index at once, 3: stream, 4: 3 with ghobject_t, 5 and 6: with csums
     uint64_t seq = 0, gen = 0, lsn = 0, tail = 0;
     ceph::bufferlist index;
   };
@@ -1567,7 +1720,12 @@ struct Store::Impl {
     std::memcpy(&c, first.data() + 4, 4);
     if (len == 0 || 8 + uint64_t(len) > sb.ckpt_size) co_return h;
     rt::AlignedBuf all(rt::align_up(8 + uint64_t(len)));
-    if (co_await pread_all(all.data(), all.size(), sb.ckpt_off[slot]) < 0) co_return h;
+    // In pieces: one read returns a little less than 2 GiB at most.
+    constexpr size_t kPieceMax = 64 << 20;
+    for (size_t at = 0; at < all.size(); at += kPieceMax)
+      if (co_await pread_all(all.data() + at, std::min(kPieceMax, all.size() - at),
+                             sb.ckpt_off[slot] + at) < 0)
+        co_return h;
     if (crc(all.data() + 8, len) != c) co_return h;
     ceph::bufferlist body;
     body.append(all.data() + 8, len);
@@ -1577,11 +1735,12 @@ struct Store::Impl {
       uint64_t magic, id;
       decode(magic, p);
       decode(id, p);
-      if ((magic != kCkptMagic && magic != kCkptMagic4 && magic != kCkptMagic3 && magic != kCkptMagic2 &&
+      if ((magic != kCkptMagic && magic != kCkptMagic5 && magic != kCkptMagic4 && magic != kCkptMagic3 && magic != kCkptMagic2 &&
            magic != kCkptMagic1) ||
           id != sb.store_id)
         co_return h;
-      h.format = magic == kCkptMagic    ? 5
+      h.format = magic == kCkptMagic    ? 6
+                 : magic == kCkptMagic5 ? 5
                  : magic == kCkptMagic4 ? 4
                  : magic == kCkptMagic3 ? 3
                  : magic == kCkptMagic2 ? 2
@@ -1677,6 +1836,15 @@ struct Store::Impl {
       co_return;
     }
     ceph::bufferlist index = co_await encode_index();
+    // The index fits its slot (commit() sees to it), but a fuzzy snapshot can
+    // hold more than the index ever did: an object captured and then removed,
+    // and one made since in the room it left. Then take it in one go, which
+    // holds up commits meanwhile, but only on a store that is nearly full.
+    if (index.length() > index_max()) {
+      index.clear();
+      index = co_await encode_index(false);
+      ++ckpt_retakes;
+    }
     uint64_t bytes = index.length();
     co_await durable.wait_for(next_lsn);  // every record the snapshot may hold
     if (failed) {
@@ -2306,6 +2474,22 @@ struct Store::Impl {
       log_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(rt::Clock::now() - w0).count();
     }
 
+    // The index must still fit a checkpoint slot after this. (No wait from
+    // here until it is applied.) The exact sum only when it may matter: the
+    // ops add at most a few times their record's size. Commits that add
+    // nothing always pass, so deletes can make room.
+    if (index_bytes + 4 * uint64_t(payload.length()) > index_soft_max()) {
+      const uint64_t grow = index_growth(recops);
+      const bool reserve = grow <= kSmallGrowth ||
+                           std::any_of(recops.begin(), recops.end(),
+                                       [](const RecOp& op) { return op.kind == rRemove; });
+      if (grow > 0 && index_bytes + grow > (reserve ? index_max() : index_soft_max())) {
+        undo();
+        if (space_locked) space_lock.unlock();
+        co_return -ENOSPC;
+      }
+    }
+
     std::vector<std::pair<rt::AlignedBuf, uint64_t>> recs;  // buffer, vpos
     auto make_hdr = [&](rt::AlignedBuf& b, uint64_t lsn, uint64_t vpos, uint32_t total,
                         uint32_t flags, const ceph::bufferlist* pl) {
@@ -2746,6 +2930,23 @@ int Store::shards(const std::string& path, unsigned* n, std::string* err) {
 // One store in [base, base + size) of fd.
 static rt::Task<int> mkfs_region(int fd, uint64_t base, uint64_t size, StoreOptions opts);
 
+// Each shard's checkpoint slot size, for shards of `region` bytes.
+static uint64_t ckpt_slot_bytes(const StoreOptions& opts, uint64_t region, unsigned shards) {
+  // The slot's length field and Ceph's bufferlists count in 32 bits.
+  constexpr uint64_t kMax = 2ull << 30;
+  uint64_t n = opts.ckpt_slot_size;
+  if (n == 0) {
+    // An extent takes 32 bytes of index, 40 with csums: about 1/100 of the
+    // data when all of it is in 4 KiB pieces. The rest is for names, attrs
+    // and omap.
+    n = std::max<uint64_t>({region / 64, (256ull << 20) / shards, 32ull << 20});
+    n = std::min(n, region / 8);
+  } else if (shards > 1) {
+    n = std::min(std::max<uint64_t>(n / shards, 32 << 20), region / 8);
+  }
+  return std::min(n, kMax);
+}
+
 rt::Task<int> Store::mkfs(const std::string& path, uint64_t size, StoreOptions opts,
                           unsigned shards) {
   int fd = open_device(path, true);
@@ -2767,6 +2968,7 @@ rt::Task<int> Store::mkfs(const std::string& path, uint64_t size, StoreOptions o
   size = size / kBlock * kBlock;
   int rc = 0;
   if (shards <= 1) {
+    opts.ckpt_slot_size = ckpt_slot_bytes(opts, size, 1);
     rc = co_await mkfs_region(fd, 0, size, opts);
   } else {
     // Regions of 1 MiB multiples. Each shard holds about 1/shards of the
@@ -2775,7 +2977,7 @@ rt::Task<int> Store::mkfs(const std::string& path, uint64_t size, StoreOptions o
     StoreOptions o = opts;
     uint64_t log = opts.log_size ? opts.log_size : size / 8;
     o.log_size = std::min(std::max<uint64_t>(log / shards, 64 << 20), region / 4);
-    o.ckpt_slot_size = std::min(std::max<uint64_t>(opts.ckpt_slot_size / shards, 32 << 20), region / 8);
+    o.ckpt_slot_size = ckpt_slot_bytes(opts, region, shards);
     for (unsigned i = 0; i < shards && rc == 0; ++i)
       rc = co_await mkfs_region(fd, kShardTable + i * region, region, o);
     if (rc == 0) {
@@ -2926,6 +3128,10 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
   // allocation state from the final index. Nothing references the blocks
   // left free, and the checkpoint below is written before any new commit.
   m.rebuild_alloc();
+  m.index_bytes = 0;
+  for (auto& [oid, on] : m.objects)
+    m.index_bytes += Impl::object_bytes(oid) + Impl::content_bytes(on);
+  for (auto& [cid, bits] : m.colls) m.index_bytes += Impl::coll_bytes(cid);
   m.written.advance(m.next_lsn);
   m.durable.advance(m.next_lsn);
   m.tail_moved.advance(m.tail_v);
@@ -2936,6 +3142,10 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
   co_await m.checkpoint();
   if (m.failed) {
     *err = "cannot write a checkpoint";
+    // (A store filled by a version that did not check.)
+    if (m.index_bytes > m.index_max())
+      *err += ": the index (" + std::to_string(m.index_bytes) + " bytes) does not fit its slot (" +
+              std::to_string(m.index_max()) + ")";
     co_return nullptr;
   }
   co_return store;
@@ -3045,7 +3255,10 @@ rt::Task<void> Store::close() {
 }
 
 double Store::used_ratio() const {
-  return impl_->nblocks ? double(impl_->used_blocks) / double(impl_->nblocks) : 0;
+  const Impl& m = *impl_;
+  double data = m.nblocks ? double(m.used_blocks) / double(m.nblocks) : 0;
+  double index = m.index_soft_max() ? double(m.index_bytes) / double(m.index_soft_max()) : 0;
+  return std::min(1.0, std::max(data, index));
 }
 
 StoreStats Store::stats() const {
@@ -3054,6 +3267,8 @@ StoreStats Store::stats() const {
   s.objects = m.objects.size();
   s.data_bytes_total = m.sb.data_size;
   s.data_bytes_used = m.used_blocks * kBlock;
+  s.index_bytes = m.index_bytes;
+  s.index_bytes_max = m.index_soft_max();
   s.alloc_full_scans = m.alloc_full_scans;
   for (auto c : m.chunk_cls) (c == Impl::kSmallChunk ? s.small_chunks : c == Impl::kLargeChunk ? s.large_chunks : s.free_chunks)++;
   s.read_buf_allocs = m.read_bufs->allocs();
@@ -3066,6 +3281,7 @@ StoreStats Store::stats() const {
   s.next_lsn = m.next_lsn;
   s.durable_lsn = m.durable.value();
   s.checkpoints = m.checkpoints;
+  s.ckpt_retakes = m.ckpt_retakes;
   s.last_ckpt_bytes = m.last_ckpt_bytes;
   s.last_ckpt_us = m.last_ckpt_us;
   s.replayed_records = m.replayed;
