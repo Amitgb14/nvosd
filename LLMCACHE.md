@@ -589,6 +589,42 @@ the whole prompt and gave the miss's first token.
   copy, a small cluster): these rows are for comparing the three stores
   with each other, not with the tables before.
 
+### FlashStore (croit), lab build, on the same one-OSD shape
+
+croit's FlashStore is a Rust OSD with the same aim as nvosd. Its released
+packages (preview of 2026-12-01) only store data through SPDK on a whole
+NVMe drive, and this host's only drive holds the system, so it was built
+from croit's public source (commit 77f3aec) with the `lab` feature, which
+adds a file device. Measured on 2026-12-21 like the nvstore section
+above: one monitor and manager of the same Ceph build, **one FlashStore
+OSD** with one store shard on one core (CPU 2; its other threads on 3-7),
+an 8 GiB zero-filled image prepared with `--no-discard`, a size-1 pool.
+Raw data in `bench/kvcache/results/ttft-flashstore.jsonl`; the other
+columns are the nvstore section's.
+
+Median time to first token in ms, per request (first hit / repeat hits):
+
+| Prompt | At once | FlashStore | nvstore | BlueStore | nvosd-osd |
+|---|---|---|---|---|---|
+| 4096 | 1 | 86 / 66 | **67** / **57** | 78 / 61 | 69 / 60 |
+| 4096, 1 MiB objects | 1 | 85 / 50 | **57** / **46** | 58 / 49 | 61 / 48 |
+| 16384 | 1 | 262 / 206 | **208** / **187** | 216 / 197 | 226 / 191 |
+| 16384, 1 MiB objects | 1 | 278 / **130** | **152** / 146 | 157 / 144 | 189 / 172 |
+| 4096 | 4 | 265 / 154 | 143 / **140** | 167 / 162 | **141** / 148 |
+| 2048 | 8 | 223 / 159 | 141 / **137** | 160 / 143 | **140** / 142 |
+
+FlashStore's lab build is slower on first hits, by about half again with
+several prompts at once, and level or ahead on repeat hits of 1 MiB
+objects. That is its file device rather than its design: the device
+runs every read and write synchronously on the OSD's core through the
+page cache (so repeated reads come from RAM, and first reads and writes
+stall the core) and completes writes after one `fdatasync` per batch.
+croit's production paths (SPDK, or io_uring on a raw NVMe device) could
+not run here, so **these numbers say nothing about FlashStore on its own
+hardware**; they show only that it runs as a drop-in OSD under a stock
+Ceph v21.2.0 monitor and serves an LMCache KV cache correctly (every hit
+gave the same first token as the miss).
+
 ## Method
 
 Host: Ryzen 7 7700X (8 cores, 16 threads), 61 GiB RAM, one Samsung 990 PRO
