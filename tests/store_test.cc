@@ -99,6 +99,160 @@ class StoreTest : public ::testing::Test {
                     .log_size = 4 << 20};
 };
 
+// close() used to shut the device under commits that were still running, and
+// under those its own checkpoint had just woken.
+TEST_F(StoreTest, CloseWaitsForRunningCommits) {
+  opts.log_size = 1 << 20;
+  const int n = 12;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    std::vector<int> rc(n, 1);
+    for (int i = 0; i < n; ++i)  // more than the log holds: some wait for a checkpoint
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        Txn t;
+        t.write(obj("w" + std::to_string(i)), 0, bl(std::string(8192, char('a' + i))));
+        t.omap_setkeys(obj("w" + std::to_string(i)), {{"k", bl(std::string(200 << 10, 'v'))}});
+        rc[i] = co_await s->commit(std::move(t));
+      });
+    co_await s->close();
+    for (int i = 0; i < n; ++i) EXPECT_EQ(rc[i], 0) << i;
+    Txn t;
+    t.touch(obj("late"));
+    EXPECT_EQ(co_await s->commit(std::move(t)), -ESHUTDOWN);
+    s.reset();
+    s = co_await open();
+    for (int i = 0; i < n; ++i)
+      EXPECT_EQ(co_await read_all(*s, obj("w" + std::to_string(i))), std::string(8192, char('a' + i))) << i;
+    EXPECT_EQ(s->lookup(obj("late")), nullptr);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// The task that waits to return freed space kept a closed store, and its open
+// device, for good when the reactor stopped before the task woke, as nvstore's
+// does at umount: the space of an image removed after that never came back.
+TEST_F(StoreTest, ClosedStoreLetsGoOfTheDevice) {
+  auto open_fds = [&] {
+    int n = 0;
+    for (int fd = 0; fd < 1024; ++fd) {
+      char to[256];
+      ssize_t l = ::readlink(("/proc/self/fd/" + std::to_string(fd)).c_str(), to, sizeof to);
+      n += l > 0 && std::string_view(to, l) == path;
+    }
+    return n;
+  };
+  rt::Reactor r(rt::ReactorOptions{.aio_depth = aio_depth});
+  bool waited = false;
+  rt::spawn_fn([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    for (int i = 0; i < 2; ++i) {  // the second frees the first's blocks
+      Txn t;
+      t.write(obj("a"), 0, bl(std::string(64 << 10, 'a')));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    EXPECT_EQ(open_fds(), 1);
+    waited = true;
+    co_await s->close();
+    s.reset();
+    r.stop();
+  });
+  r.run();
+  EXPECT_TRUE(waited);
+  EXPECT_EQ(open_fds(), 0);
+}
+
+// Writers that never stop do not hold up close(): it refuses new commits.
+TEST_F(StoreTest, CloseDuringWrites) {
+  opts.log_size = 1 << 20;
+  const int writers = 4;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    std::vector<int> acked(writers, 0), last(writers, 0);
+    rt::WaitGroup wg;
+    wg.add(writers);
+    for (int w = 0; w < writers; ++w)
+      rt::spawn_fn([&, w]() -> rt::Task<void> {
+        for (int i = 0; last[w] == 0; ++i) {
+          Txn t;
+          t.write(obj(std::to_string(w) + "." + std::to_string(i % 50)), 0,
+                  bl(std::to_string(i) + std::string(5000, 'x')));
+          last[w] = co_await s->commit(std::move(t));
+          if (last[w] == 0) acked[w] = i + 1;
+        }
+        wg.done();
+      });
+    co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(100));
+    co_await s->close();
+    co_await wg.wait();
+    s.reset();
+    s = co_await open();
+    for (int w = 0; w < writers; ++w) {
+      EXPECT_EQ(last[w], -ESHUTDOWN);
+      EXPECT_GT(acked[w], 0);
+      for (int i = std::max(0, acked[w] - 50); i < acked[w]; ++i)
+        EXPECT_EQ(co_await read_all(*s, obj(std::to_string(w) + "." + std::to_string(i % 50))),
+                  std::to_string(i) + std::string(5000, 'x'));
+    }
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// A transaction too large for the log is refused, and takes no space.
+TEST_F(StoreTest, TooLargeTransactionTakesNoSpace) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    const uint64_t used = s->stats().data_bytes_used;
+    for (int i = 0; i < 5; ++i) {
+      Txn t;
+      t.write(obj("a"), 0, bl(std::string(4 << 20, 'a')));
+      t.omap_setkeys(obj("a"), {{"k", bl(std::string(opts.log_size / 4, 'v'))}});
+      EXPECT_EQ(co_await s->commit(std::move(t)), -E2BIG);
+    }
+    EXPECT_EQ(s->stats().data_bytes_used, used);
+    EXPECT_EQ(s->lookup(obj("a")), nullptr);
+    Txn t;
+    t.touch(obj("b"));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    co_await s->close();
+  });
+}
+
+// A clone's record names its source only: the omap and attrs copied may be
+// larger than any one transaction could write (a snapshot of such an object
+// used to be refused, which stops the OSD).
+TEST_F(StoreTest, CloneOfAnOmapLargerThanARecord) {
+  std::map<std::string, std::string> want;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    for (int i = 0; i < 1000; ++i) {  // 2 MB, and a record takes 1 MB
+      Txn t;
+      std::string k = "k" + std::to_string(i), v(2000, char('a' + i % 26));
+      want[k] = v;
+      t.omap_setkeys(obj("a"), {{k, bl(v)}});
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    Txn t;
+    t.clone(obj("a"), obj("c"));
+    t.omap_rmkeys(obj("a"), {"k0"});
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    EXPECT_TRUE(omap(*s, obj("c")) == want);
+  });  // (not closed: the clone is replayed)
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_TRUE(omap(*s, obj("c")) == want);
+    EXPECT_EQ(omap(*s, obj("a")).size(), want.size() - 1);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
 // A client may send omap_rm_range with first > last: an empty range. It used
 // to crash the OSD (and its replicas), and would again at replay.
 TEST_F(StoreTest, OmapRmRangeInverted) {
