@@ -2652,6 +2652,122 @@ TEST_F(StoreTest, IndexLargerThanItsMemory) {
   });
 }
 
+// An index entry too large to share a page (over 8 KiB: a large omap value,
+// or an object with large attrs) got a page of its own, and the page after it
+// then the same first key: a checkpoint lost the entries of all but one.
+TEST_F(StoreTest, LargeIndexEntries) {
+  opts.log_size = 16 << 20;
+  for (size_t size : {4000, 8000, 8200, 9000, 16000, 70000, 1000000}) {
+    std::map<std::string, std::string> want;
+    auto check = [&](Store& s) {
+      EXPECT_TRUE(omap(s, obj("a")) == want) << "values of " << size;
+      for (int i = 0; i < 10; ++i) {
+        auto on = s.lookup(obj("x" + std::to_string(i)));
+        EXPECT_TRUE(on) << "attrs of " << size;
+        if (on) EXPECT_TRUE(str(on->xattrs.at("big")) == std::string(size, char('a' + i)));
+      }
+    };
+    run([&]() -> rt::Task<void> {
+      EXPECT_EQ(co_await Store::mkfs(path, 256 << 20, opts), 0);
+      auto s = co_await open();
+      for (int i = 0; i < 10; ++i) {
+        std::string k = "k" + std::to_string(i);
+        want[k] = std::string(size, char('a' + i));
+        want[k + ".small"] = "v";
+        Txn t;
+        t.omap_setkeys(obj("a"), {{k, bl(want[k])}, {k + ".small", bl("v")}});
+        t.setattr(obj("x" + std::to_string(i)), "big", bl(want[k]));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+      co_await s->checkpoint();
+      check(*s);
+      co_await fsck_clean(*s);
+      co_await s->close();
+    });
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      check(*s);
+      co_await s->close();
+    });
+  }
+}
+
+// The same for many keys with a long part in common, which take little of a
+// page each: all of them could go into one page at once.
+TEST_F(StoreTest, LongSharedKeyPrefixes) {
+  const std::string pre(1500, 'p');
+  std::map<std::string, std::string> want;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    for (int i = 0; i < 500; ++i) {
+      std::string k = pre + std::to_string(1000 + i);
+      want[k] = std::to_string(i);
+      Txn t;
+      t.omap_setkeys(obj("a"), {{k, bl(want[k])}});
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    co_await s->checkpoint();
+    EXPECT_TRUE(omap(*s, obj("a")) == want);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_TRUE(omap(*s, obj("a")) == want);
+    co_await s->close();
+  });
+}
+
+// Entries of all sizes set, replaced and removed between checkpoints, so that
+// the merge meets large ones next to pages it keeps, against a plain map.
+TEST_F(StoreTest, IndexEntriesOfAllSizesAgainstAModel) {
+  opts.log_size = 16 << 20;
+  for (unsigned seed = 1; seed <= 4; ++seed) {
+    std::mt19937 rnd(seed);
+    std::map<std::string, std::map<std::string, std::string>> want;
+    auto check = [&](Store& s) {
+      for (auto& [o, m] : want) EXPECT_TRUE(omap(s, obj(o)) == m) << "seed " << seed << " object " << o;
+    };
+    run([&]() -> rt::Task<void> {
+      EXPECT_EQ(co_await Store::mkfs(path, 256 << 20, opts), 0);
+    });
+    for (int round = 0; round < 6; ++round) {
+      run([&]() -> rt::Task<void> {
+        auto s = co_await open();
+        check(*s);
+        for (int i = 0; i < 300; ++i) {
+          const std::string o = "o" + std::to_string(rnd() % 3);
+          auto& m = want[o];
+          std::string k = std::to_string(rnd() % 400);
+          if (rnd() % 4 == 0) k = std::string(900, 'p') + k;
+          Txn t;
+          if (rnd() % 4 == 0) {
+            t.omap_rmkeys(obj(o), {k});
+            m.erase(k);
+          } else {
+            static constexpr size_t kSizes[] = {0, 20, 300, 3900, 4090, 8100, 8200, 12000, 40000};
+            m[k] = std::string(kSizes[rnd() % std::size(kSizes)], char('a' + rnd() % 26));
+            t.omap_setkeys(obj(o), {{k, bl(m[k])}});
+          }
+          EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+          if (rnd() % 60 == 0) {
+            co_await s->checkpoint();
+            check(*s);
+          }
+        }
+        co_await fsck_clean(*s);
+        if (round % 2) co_await s->close();  // else: replayed
+      });
+    }
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      check(*s);
+      co_await s->close();
+    });
+  }
+}
+
 // One object with more omap than the index may take in memory: written, read
 // by key and in order, trimmed by range, and gone when the object is.
 TEST_F(StoreTest, OmapLargerThanMemory) {

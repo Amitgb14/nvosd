@@ -1030,8 +1030,11 @@ class Merger {
     void add(std::string k, std::string v) {
       e.emplace_back(std::move(k), std::move(v));
       bytes += Page::entry_size(e.back());
-      // Entries that share a long prefix take less: see what fits.
-      if (bytes > 6 * Page::kTarget || size(uint32_t(e.size())) > 2 * Page::kTarget) cut(fit());
+      // Entries that share a long prefix take less: see what fits. If all do
+      // (one large entry too), wait for the next one: cut() takes the first
+      // key of the next page from it.
+      if (bytes > 6 * Page::kTarget || size(uint32_t(e.size())) > 2 * Page::kTarget)
+        if (const uint32_t n = fit(); n < e.size()) cut(n);
     }
     // The size of a page of the first n.
     uint64_t size(uint32_t n) const {
