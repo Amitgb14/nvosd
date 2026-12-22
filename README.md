@@ -57,7 +57,7 @@ op that arrives on another core is passed to its PG's core and the reply
 passed back (a post to the other reactor: no syscall when polling).
 `--cpus 2-5` pins core i's thread to the i-th CPU listed. A core polls for
 work and sleeps after 2 ms without any; `--poll-idle-us N` changes that
-time, `--poll` never sleeps, and `--no-poll` sleeps whenever there is no
+time, `--poll` (or 0) never sleeps, and `--no-poll` sleeps whenever there is no
 work (the least CPU, and the slowest requests take longer). Give each core
 a physical core of its own: a polling thread on the other hyperthread slows
 it by ~30% (the OSD warns about siblings in its own list).

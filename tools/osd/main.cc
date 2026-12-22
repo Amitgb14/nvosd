@@ -15,12 +15,13 @@
 //   --poll-idle-us N: sleep after N us without work (default 2000). A core
 //   that sleeps between two requests must be woken for the second, and wait
 //   for whatever has its CPU by then: most of the slowest requests at low
-//   load. --poll: never sleep. --no-poll: sleep whenever there is no work.
+//   load. --poll, or N = 0: never sleep. --no-poll: sleep whenever there is no work.
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
 #include <unistd.h>
 
+#include <charconv>
 #include <condition_variable>
 #include <future>
 #include <mutex>
@@ -62,8 +63,13 @@ int main(int argc, const char** argv) {
     }
     else if (ceph_argparse_flag(args, i, "--no-poll", (char*)nullptr)) poll = false;
     else if (ceph_argparse_witharg(args, i, &val, "--poll-idle-us", (char*)nullptr)) {
+      // (stoul would take "-1", and a cast could make a large one 0: never.)
+      auto [end, ec] = std::from_chars(val.data(), val.data() + val.size(), poll_idle_us);
+      if (ec != std::errc() || end != val.data() + val.size()) {
+        std::cerr << "--poll-idle-us must be a number of microseconds, at most 4294967295\n";
+        return 2;
+      }
       poll = true;
-      poll_idle_us = std::stoul(val);
     }
     else if (ceph_argparse_flag(args, i, "--mkfs", (char*)nullptr)) mkfs = true;
     else if (ceph_argparse_witharg(args, i, &val, "--size", (char*)nullptr)) size_gib = std::stoull(val);
