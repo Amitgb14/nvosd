@@ -401,7 +401,9 @@ int NvStore::pool_statfs(uint64_t pool_id, struct store_statfs_t* buf, bool* per
   return -ENOTSUP;
 }
 
-void NvStore::dump_perf_counters(ceph::Formatter* f) {
+// The OSD's admin command dump_objectstore_kv_stats. (Ceph calls no
+// dump_perf_counters.)
+void NvStore::get_db_statistics(ceph::Formatter* f) {
   f->open_object_section("nvstore");
   for (auto& s : shards_) {
     auto st = call_on(*s, [&] { return s->store->stats(); });

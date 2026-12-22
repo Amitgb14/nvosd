@@ -69,7 +69,7 @@ class NvStore : public ObjectStore {
   objectstore_perf_stat_t get_cur_stats() override { return {}; }
   void refresh_perf_counters() override {}
   const PerfCounters* get_perf_counters() const override { return nullptr; }
-  void dump_perf_counters(ceph::Formatter* f) override;
+  void get_db_statistics(ceph::Formatter* f) override;
 
   CollectionHandle open_collection(const coll_t& cid) override;
   CollectionHandle create_new_collection(const coll_t& cid) override;
