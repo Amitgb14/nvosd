@@ -1227,3 +1227,206 @@ TEST_F(StoreTest, UnshardedStoreIsShardZero) {
     co_await s->close();
   });
 }
+
+namespace {
+
+// The index must fit a checkpoint slot. A store whose index has no room left
+// refuses the commit that would outgrow it (-ENOSPC, nothing changed), says
+// it is full, goes on serving, and still opens; deletes make room again.
+TEST_F(StoreTest, IndexFullRefusesCommitsAndStaysUsable) {
+  std::map<std::string, std::string> model;
+  int refused = -1;
+  auto put = [&](int i) {
+    Txn t;
+    std::string v(8000, char('a' + i % 26));
+    t.setattr(obj("o" + std::to_string(i)), "v", bl(v));
+    return std::pair(std::move(t), v);
+  };
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    for (int i = 0; i < 1000; ++i) {  // 8 MB of attrs into a 4 MiB slot
+      auto [t, v] = put(i);
+      int r = co_await s->commit(std::move(t));
+      if (r < 0) {
+        EXPECT_EQ(r, -ENOSPC);
+        refused = i;
+        break;
+      }
+      model["o" + std::to_string(i)] = v;
+    }
+    EXPECT_GT(refused, 480);
+    EXPECT_LT(refused, 530);
+    EXPECT_EQ(s->lookup(obj("o" + std::to_string(refused))), nullptr);
+    EXPECT_GT(s->used_ratio(), 0.99);  // few data blocks in use: the index counts
+    co_await s->checkpoint();
+    Txn t;  // no growth: still taken
+    t.set_version(obj("o0"), 9);
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    co_await s->close();
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    if (!s) co_return;
+    EXPECT_EQ(s->stats().objects, model.size());
+    for (auto& [name, v] : model) {
+      auto* on = s->lookup(obj(name));
+      EXPECT_TRUE(on && str(on->xattrs.at("v")) == v) << name;
+    }
+    EXPECT_GT(s->used_ratio(), 0.99);
+    for (int i = 0; i < refused / 2; ++i) {
+      Txn t;
+      t.remove(obj("o" + std::to_string(i)));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    EXPECT_LT(s->used_ratio(), 0.6);
+    auto [t, v] = put(refused);
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    co_await s->close();
+  });
+}
+
+}  // namespace
+
+namespace {
+
+// StoreStats::index_bytes follows every kind of change: never less than what
+// a checkpoint writes, at most the omap chunk headers more, and the same
+// when counted afresh at mount.
+TEST_F(StoreTest, IndexSizeIsTracked) {
+  std::mt19937 rng(7);
+  auto rnd = [&](int n) { return int(rng() % n); };
+  auto name = [&] { return obj("obj" + std::to_string(rnd(12)), rnd(2) + 1); };
+  auto key = [&] { return std::string(1 + rnd(3), char('a' + rnd(8))); };
+  uint64_t before = 0;
+  auto check = [&](Store& s) -> rt::Task<void> {
+    co_await s.checkpoint();
+    auto st = s.stats();
+    uint64_t keys = 0;
+    for (int64_t p : {1, 2})
+      for (int i = 0; i < 12; ++i)
+        if (auto* on = s.lookup(obj("obj" + std::to_string(i), p))) keys += on->omap.size();
+    EXPECT_GE(st.index_bytes + 1, st.last_ckpt_bytes);  // 1: the end tag
+    EXPECT_LE(st.index_bytes + 1, st.last_ckpt_bytes + 5 * keys);
+    before = st.index_bytes;
+  };
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    for (int i = 0; i < 3000; ++i) {
+      Txn t;
+      for (int n = 1 + rnd(3); n > 0; --n) {
+        auto o = name();
+        switch (rnd(13)) {
+          case 0: t.touch(o); break;
+          case 1: case 2: case 3: t.write(o, rnd(60000), bl(std::string(1 + rnd(20000), 'x'))); break;
+          case 4: t.truncate(o, rnd(60000)); break;
+          case 5: t.remove(o); break;
+          case 6: t.setattr(o, key(), bl(std::string(rnd(300), 'v'))); break;
+          case 7: t.rmattr(o, key()); break;
+          case 8: if (rnd(4) == 0) t.rmattrs(o); break;
+          case 9: t.omap_setkeys(o, {{key(), bl(std::string(rnd(300), 'v'))}, {key(), bl("")}}); break;
+          case 10: t.omap_rmkeys(o, {key(), key()}); break;
+          case 11: {
+            auto a = key(), b = key();
+            if (b < a) std::swap(a, b);
+            if (rnd(2)) t.omap_rmkeyrange(o, a, b);
+            else if (rnd(4) == 0) t.omap_clear(o);
+            else t.omap_setheader(o, bl(std::string(rnd(200), 'h')));
+            break;
+          }
+          case 12: {
+            auto dst = name();
+            if (s->lookup(o) && t.empty() && !(dst == o)) {
+              t.clone(o, dst);
+              n = 1;
+            }
+            break;
+          }
+        }
+      }
+      if (!t.empty()) EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      if (i % 100 == 0) co_await check(*s);
+    }
+    co_await check(*s);
+    co_await s->close();
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_EQ(s->stats().index_bytes, before);
+    co_await s->close();
+  });
+}
+
+// Commits that replace objects while a checkpoint of a nearly full index
+// runs: the snapshot can catch both the old and the new ones and not fit.
+// It is then taken again, and the store goes on.
+TEST_F(StoreTest, CheckpointOfAFullIndexUnderReplacement) {
+  opts.log_size = 32 << 20;
+  opts.ckpt_slice = 4 << 10;
+  std::string v(8000, 'v');
+  // Sorted by hash: the low ones are captured first.
+  auto at = [](uint32_t hash) { return hobject_t(object_t("o"), "", CEPH_NOSNAP, hash, 1, ""); };
+  std::vector<hobject_t> os;
+  for (uint32_t i = 0; i < 1000; ++i) os.push_back(at(i * 1000));
+  std::sort(os.begin(), os.end());
+  size_t n = 0;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 128 << 20, opts), 0);
+    auto s = co_await open();
+    for (;; ++n) {
+      Txn t;
+      t.setattr(os[n], "v", bl(v));
+      if (co_await s->commit(std::move(t)) < 0) break;
+    }
+    EXPECT_LT(n, 600u);
+    rt::WaitGroup wg;
+    wg.add(1);
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      co_await s->checkpoint();
+      wg.done();
+    });
+    for (size_t i = 0; i < 300; ++i) {  // the first ones go, new ones come last
+      Txn t;
+      t.remove(os[i]);
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      Txn u;
+      u.setattr(os[n + i], "v", bl(v));
+      EXPECT_EQ(co_await s->commit(std::move(u)), 0);
+    }
+    co_await wg.wait();
+    EXPECT_GE(s->stats().ckpt_retakes, 1u);
+    // Dropped without a close: opens from that checkpoint and the log.
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    if (!s) co_return;
+    EXPECT_EQ(s->stats().objects, n);
+    for (size_t i = 0; i < n + 300; ++i) EXPECT_EQ(s->lookup(os[i]) != nullptr, i >= 300) << i;
+    co_await s->close();
+  });
+}
+
+// mkfs sizes the checkpoint slots from the device: enough index for a device
+// full of data written in 4 KiB pieces.
+TEST_F(StoreTest, CheckpointSlotsFollowTheDevice) {
+  opts.ckpt_slot_size = 0;
+  opts.durability = store::Durability::kLab;
+  auto index_max = [&](uint64_t size, unsigned shards) {
+    uint64_t max = 0;
+    run([&]() -> rt::Task<void> {
+      EXPECT_EQ(co_await Store::mkfs(path, size, opts, shards), 0);
+      auto s = co_await open();
+      auto st = s->stats();
+      max = st.index_bytes_max;
+      EXPECT_GE(max, st.data_bytes_total / 4096 * 32);
+      co_await s->close();
+    });
+    return max;
+  };
+  EXPECT_NEAR(index_max(64 << 20, 1), 8 << 20, 4096);
+  EXPECT_NEAR(index_max(2ull << 30, 1), 256 << 20, 4096);
+  EXPECT_NEAR(index_max(2ull << 30, 4), 64 << 20, 1 << 20);
+}
+
+}  // namespace

@@ -678,7 +678,7 @@ rt::Task<void> Osd::report_loop() {
 // Core 0, every second: the OSD's PG and OSD stats, for the mgr.
 rt::Task<void> Osd::stats_loop() {
   uint64_t seq = 0;
-  double used = 0;
+  double used = 0, index = 0;
   unsigned full_sent = 0;  // the state last sent, and when
   rt::Clock::time_point full_sent_at{};
   while (!stopping_) {
@@ -692,23 +692,25 @@ rt::Task<void> Osd::stats_loop() {
       // as full as its fullest core. Report the space that way, so the
       // cluster's full ratios (nearfull, backfillfull, full) stop writes
       // before any core's region fills, not only the device as a whole.
+      // A core's store is also full when its index fills its checkpoint
+      // slot, however little data it holds.
       std::lock_guard l(sh_.report_lock);
       double free_frac = 1;
+      index = 0;
       for (auto& r : sh_.reports) {
         if (!r.valid) continue;
         for (auto& [pgid, st] : r.pg_stat) m->pg_stat[pgid] = st;
         os.statfs.total += r.store.data_bytes_total;
         os.statfs.data_stored += r.store.data_bytes_used;
         os.num_pgs += r.pgs;
-        if (r.store.data_bytes_total)
-          free_frac = std::min(free_frac, double(r.store.data_bytes_total - r.store.data_bytes_used) /
-                                              r.store.data_bytes_total);
+        free_frac = std::min(free_frac, 1 - r.store.used_ratio());
+        index = std::max(index, r.store.index_ratio());
       }
       os.statfs.available = uint64_t(free_frac * os.statfs.total);
       os.statfs.allocated = os.statfs.total - os.statfs.available;
       used = 1 - free_frac;
     }
-    send_full_state(used, &full_sent, &full_sent_at);
+    send_full_state(used, index, &full_sent, &full_sent_at);
     os.up_from = up_epoch_;
     os.seq = (uint64_t(up_epoch_) << 32) | seq;
     os.num_osds = 1;
@@ -722,7 +724,7 @@ rt::Task<void> Osd::stats_loop() {
 // clients' writes with an answer (without them, writes past the failsafe
 // ratio are dropped and the clients only wait). Sent while the map still
 // differs, at most every 2 s, in case a message is lost.
-void Osd::send_full_state(double used, unsigned* sent, rt::Clock::time_point* at) {
+void Osd::send_full_state(double used, double index, unsigned* sent, rt::Clock::time_point* at) {
   if (!map_ || !map_->exists(cfg_.whoami)) return;
   unsigned want = nvosd::full_state(used, map_->get_nearfull_ratio(), map_->get_backfillfull_ratio(),
                                     map_->get_full_ratio(),
@@ -733,7 +735,7 @@ void Osd::send_full_state(double used, unsigned* sent, rt::Clock::time_point* at
     std::set<std::string> ss;
     OSDMap::calc_state_set(want, ss);
     ldout(cct_, 0) << "full state " << (ss.empty() ? std::string("none") : *ss.begin()) << ", "
-            << int(used * 100 + 0.5) << "% used" << dendl;
+            << int(used * 100 + 0.5) << "% used (index " << int(index * 100 + 0.5) << "%)" << dendl;
   }
   if (want == have) {
     *sent = want;
