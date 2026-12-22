@@ -68,5 +68,6 @@ two modes overlap, so read it as no difference.
 - Other Ceph tests ran on the host at the same time. Ignore differences
   under about 15%.
 - The two backends ran one after the other, not interleaved.
-- One nvosd OSD counted 5 op errors per run at shutdown. The client saw no
-  failures. Not looked into.
+- One nvosd OSD counted 5 op errors per run at shutdown. They are not from
+  the benchmark: the mgr's devicehealth database probes for SQLite journal
+  objects that do not exist yet, and BlueStore answers the same way.
