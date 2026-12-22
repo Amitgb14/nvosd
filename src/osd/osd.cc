@@ -1699,7 +1699,7 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           auto v = ctx.getattr(user_attr(name));
           if (!v) { r = -ENODATA; break; }
           o.outdata = std::move(*v);
-          r = o.outdata.length();
+          o.op.xattr.value_len = o.outdata.length();  // the result stays 0, as Ceph
           break;
         }
         case CEPH_OSD_OP_GETXATTRS: {
