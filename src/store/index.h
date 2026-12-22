@@ -16,6 +16,7 @@
 // (const calls) while they keep that thread from changing it.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <list>
@@ -93,7 +94,11 @@ class Index : public PageFetcher {
                  const std::function<bool(std::string_view, std::string_view)>& fn) const;
   // Objects from `from`, in order, until fn returns false.
   void scan(const ghobject_t& from, const std::function<bool(const ghobject_t&)>& fn) const;
-  uint32_t refs(const Extent& e) const;  // pieces using e's allocation
+  // How many pieces use each block of a group, where more than one does (else
+  // 0). Blocks count from the store's first byte.
+  static constexpr uint32_t kRefGroup = 128;
+  using Refs = std::array<uint32_t, kRefGroup>;
+  Refs refs(uint64_t group) const;
   uint64_t objects() const { return objects_; }
 
   // Runs fn, which only reads the index, with no wait for the disk. False,
@@ -145,9 +150,8 @@ class Index : public PageFetcher {
   void omap_rm(Onode& on, const std::string& key);
   void omap_rm_range(Onode& on, const std::string& first, const std::string& last);
   void omap_clear(Onode& on);  // the keys; not the header
-  // How many pieces use the allocation from now on (its entry goes at 1 or
-  // 0). `unshared`: it was not shared before, so it has no entry.
-  void set_refs(uint64_t alloc, uint32_t n, bool unshared);
+  void set_refs(uint64_t group, const Refs& n);
+  void drop_refs7();  // a tree of format 7: its counts go
 
   // ---- checkpoints
   void freeze();
@@ -200,13 +204,14 @@ class Index : public PageFetcher {
     const std::string* hole(std::string_view k) const;
   };
   struct RefEntry {
-    uint32_t n = 0;
-    bool fresh = false;
+    std::string v;       // as in the tree; empty: no block is shared
+    bool fresh = false;  // the layer below and the tree have no entry
   };
   struct Layer {
     std::map<ghobject_t, ObjectEntry> objects;
     std::map<uint64_t, OmapChanges> omap;  // by nid
-    std::map<uint64_t, RefEntry> refs;     // by allocation
+    std::map<uint64_t, RefEntry> refs;     // by group
+    bool drop_refs7 = false;
     // Objects whose extent entries change, by nid; null: they all go.
     std::map<uint64_t, Onode*> extents;
     uint64_t first_nid = 1;                // ids from here on are of this layer
@@ -255,8 +260,8 @@ class Index : public PageFetcher {
   void grow(Onode& on, int64_t bytes);
   void dirty_segment(Onode& on, uint64_t off);
   OmapChanges& omap_changes(Onode& on);
-  // The count below the live layer: 0 if there is no entry.
-  uint32_t refs_below(uint64_t alloc) const;
+  // The entry below the live layer: empty if there is none.
+  std::string refs_below(uint64_t group) const;
   void changed();  // after a change: the caches' share follows the layers
 
   Io& io_;

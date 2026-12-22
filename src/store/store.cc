@@ -42,7 +42,8 @@ constexpr uint64_t kCkptMagic3 = 0x3354504b43564f4eull;  // "NVOCKPT3" (fuzzy, s
 constexpr uint64_t kCkptMagic4 = 0x3454504b43564f4eull;  // "NVOCKPT4" (3, ghobject_t keys)
 constexpr uint64_t kCkptMagic5 = 0x3554504b43564f4eull;  // "NVOCKPT5" (4, per-4 KiB csums)
 constexpr uint64_t kCkptMagic6 = 0x3654504b43564f4eull;  // "NVOCKPT6" (5, csums of a piece's blocks only)
-constexpr uint64_t kCkptMagic = 0x3754504b43564f4eull;   // "NVOCKPT7" (the index is a tree: a header and the bitmap)
+constexpr uint64_t kCkptMagic7 = 0x3754504b43564f4eull;  // "NVOCKPT7" (the index is a tree: a header and the bitmap)
+constexpr uint64_t kCkptMagic = 0x3854504b43564f4eull;   // "NVOCKPT8" (7, references counted by block)
 constexpr uint64_t kRecMagic = 0x3143455244564f4eull;   // "NVODREC1"
 constexpr uint32_t kRecWrap = 1;
 // The record names objects by ghobject_t (encode_oid); records without it,
@@ -267,6 +268,59 @@ void checksum(const char* p, uint32_t blocks, Extent& e) {
   e.crc = c;
   e.csums = std::move(v);
 }
+
+// Are these what was written to blocks [first, first + n) of e's allocation?
+// Several blocks from before format 5, not all of them: cannot be told.
+bool blocks_good(const Extent& e, uint64_t first, uint64_t n, const char* p) {
+  if (first == 0 && n == e.alloc_blocks) return crc(p, n * kBlock) == e.crc;
+  if (!e.csums) return true;
+  const auto& cs = *e.csums;
+  for (uint64_t k = first; k < first + n; ++k, p += kBlock)
+    if (ceph_crc32c(k ? cs[k - 1] : uint32_t(-1), reinterpret_cast<const unsigned char*>(p), kBlock) != cs[k])
+      return false;
+  return true;
+}
+
+// How many pieces use each block, for a walk over all objects: a bit for a
+// block that one does, a number only where more do.
+class BlockCounts {
+ public:
+  static constexpr uint32_t kGroup = Index::kRefGroup;
+  explicit BlockCounts(uint64_t blocks) : used_((blocks + kGroup - 1) / kGroup * (kGroup / 64), 0) {}
+  // True if no piece used [b, b + n) before.
+  bool add(uint64_t b, uint64_t n) {
+    bool fresh = true;
+    for (; n; ++b, --n) {
+      uint64_t& w = used_[b / 64];
+      const uint64_t m = 1ull << (b % 64);
+      if (w & m) {
+        uint32_t& c = more_[b / kGroup][b % kGroup];
+        c = std::max(c, 1u) + 1;
+        fresh = false;
+      }
+      w |= m;
+    }
+    return fresh;
+  }
+  bool used(uint64_t b) const { return used_[b / 64] >> (b % 64) & 1; }
+  bool shared(uint64_t b) const {
+    auto it = more_.find(b / kGroup);
+    return it != more_.end() && it->second[b % kGroup] > 1;
+  }
+  uint64_t groups() const { return used_.size() / (kGroup / 64); }
+  bool any(uint64_t group) const { return used_[group * 2] || used_[group * 2 + 1]; }
+  static_assert(kGroup == 128);
+  // As Index::refs() has them.
+  Index::Refs of(uint64_t group) const {
+    auto it = more_.find(group);
+    return it == more_.end() ? Index::Refs{} : it->second;
+  }
+  const std::map<uint64_t, Index::Refs>& more() const { return more_; }
+
+ private:
+  std::vector<uint64_t> used_;
+  std::map<uint64_t, Index::Refs> more_;
+};
 
 // Large read buffers, kept for reuse. A new one costs the kernel page
 // faults and zeroing when io_submit pins its pages; with tcmalloc returning
@@ -1253,21 +1307,64 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     alloc_cls = kLargeChunk;
     bits_changes.push_back({b, e.alloc_blocks, true});
   }
-  // One more piece uses e's allocation.
-  void add_ref(Extent& e) {
-    if (converting) return;
-    index.set_refs(e.alloc, index.refs(e) + 1, !e.shared);
-    e.shared = true;
+  // Blocks of the store, by the groups their counts are kept in:
+  // fn(group, lo, hi), of its blocks [lo, hi).
+  template <typename F>
+  static void each_group(uint64_t b, uint64_t n, F fn) {
+    constexpr uint64_t kG = Index::kRefGroup;
+    for (const uint64_t end = b + n; b < end;) {
+      const uint64_t g = b / kG, hi = std::min(end, (g + 1) * kG);
+      fn(g, uint32_t(b - g * kG), uint32_t(hi - g * kG));
+      b = hi;
+    }
   }
-  void unref(const Extent& e, uint64_t lsn) {
+  // One more piece uses n blocks of e's allocation from its block `first` on.
+  void add_refs(const Extent& e, uint64_t first, uint64_t n) {
     if (converting) return;
-    const uint32_t n = index.refs(e);
-    if (e.shared) index.set_refs(e.alloc, n - 1, false);
-    if (n > 1 || in_log(e.alloc)) return;  // (log space is freed by checkpoints)
-    const uint64_t b = block_of(e.alloc);
-    pending_free.push_back({lsn, b, e.alloc_blocks});
-    pending_free_blocks += e.alloc_blocks;
-    bits_changes.push_back({b, e.alloc_blocks, false});
+    each_group(e.alloc / kBlock + first, n, [&](uint64_t g, uint32_t lo, uint32_t hi) {
+      auto c = index.refs(g);
+      for (uint32_t i = lo; i < hi; ++i) c[i] = std::max(c[i], 1u) + 1;
+      index.set_refs(g, c);
+    });
+  }
+  // One less: those no piece uses any more are free.
+  void drop_refs(const Extent& e, uint64_t first, uint64_t n, uint64_t lsn) {
+    if (converting || n == 0) return;
+    const uint64_t at = e.alloc / kBlock + first;
+    if (!e.shared) return free_blocks(e, at, n, lsn);
+    uint64_t run = at, len = 0;  // free now
+    each_group(at, n, [&](uint64_t g, uint32_t lo, uint32_t hi) {
+      auto c = index.refs(g);
+      bool changes = false;
+      for (uint32_t i = lo; i < hi; ++i) {
+        if (c[i] < 2) {
+          if (len == 0) run = g * Index::kRefGroup + i;
+          ++len;
+          continue;
+        }
+        c[i] = c[i] == 2 ? 0 : c[i] - 1;
+        changes = true;
+        if (len) free_blocks(e, run, std::exchange(len, 0), lsn);
+      }
+      if (changes) index.set_refs(g, c);
+    });
+    if (len) free_blocks(e, run, len, lsn);
+  }
+  // How many pieces use each block from `at` on.
+  void put_refs(uint64_t at, const std::vector<uint32_t>& pieces) {
+    uint64_t k = 0;
+    each_group(at, pieces.size(), [&](uint64_t g, uint32_t lo, uint32_t hi) {
+      auto c = index.refs(g);
+      for (uint32_t i = lo; i < hi; ++i, ++k) c[i] = pieces[k] < 2 ? 0 : pieces[k];
+      index.set_refs(g, c);
+    });
+  }
+  void free_blocks(const Extent& e, uint64_t at, uint64_t n, uint64_t lsn) {
+    if (in_log(e.alloc)) return;  // (log space is freed by checkpoints)
+    const uint64_t b = at - sb.data_off / kBlock;
+    pending_free.push_back({lsn, b, uint32_t(n)});
+    pending_free_blocks += n;
+    bits_changes.push_back({b, uint32_t(n), false});
   }
   // Batches no running read may still use.
   void release_frees() {
@@ -1305,20 +1402,30 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       Extent x = it->second;
       it = index.erase_extent(on, it);
       const bool left = s < lo, right = e > hi;
-      if (!left && !right) {
-        unref(x, lsn);
-        continue;
-      }
-      if (left && right) add_ref(x);
+      Extent l, rr;
+      // The blocks the left part uses end at `a`, those of the right one
+      // begin at `b`. What is between is used no more. Or both have some:
+      // [lo, hi) is within one block.
+      uint64_t a = blocks_used(x).first, b = blocks_used(x).end();
       if (left) {
-        Extent l = x;
+        l = x;
         l.len = uint32_t(lo - s);
-        index.put_extent(on, s, std::move(l));
+        a = blocks_used(l).end();
       }
       if (right) {
-        Extent rr = x;
+        rr = x;
         rr.skip = uint32_t(x.skip + (hi - s));
         rr.len = uint32_t(e - hi);
+        b = blocks_used(rr).first;
+      }
+      if (a <= b) {
+        drop_refs(x, a, b - a, lsn);
+      } else {
+        add_refs(x, b, a - b);
+        l.shared = rr.shared = true;
+      }
+      if (left) index.put_extent(on, s, std::move(l));
+      if (right) {
         index.put_extent(on, hi, std::move(rr));
         break;
       }
@@ -1551,7 +1658,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         Onode& to = *index.mutate(op.oid2, true);
         Onode& from = *index.mutate(oid, false);
         for (auto& [off, e] : from.extents) {
-          share(from, off, e);
+          share(from, off, e, e);
           index.put_extent(to, off, e);
         }
         to.size = from.size;
@@ -1573,10 +1680,11 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         for (auto it = first_extent(*from, lo); it != from->extents.end() && it->first < hi; ++it) {
           const uint64_t a = std::max(lo, it->first), b = std::min(hi, it->first + it->second.len);
           if (a >= b) continue;
-          share(*from, it->first, it->second);
           Extent x = it->second;
           x.skip += uint32_t(a - it->first);
           x.len = uint32_t(b - a);
+          share(*from, it->first, it->second, x);
+          x.shared = true;
           pieces.emplace_back(op.off2 + (a - lo), std::move(x));
         }
         Onode& to = *index.mutate(op.oid2, true);
@@ -1592,10 +1700,11 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         break;
     }
   }
-  void share(Onode& on, uint64_t off, Extent& e) {
-    const bool was = e.shared;
-    add_ref(e);
-    if (e.shared != was) index.extent_changed(on, off);
+  // e, at `off` in the object, gets a copy of its part x.
+  void share(Onode& on, uint64_t off, Extent& e, const Extent& x) {
+    const auto u = blocks_used(x);
+    add_refs(x, u.first, u.n);
+    if (!std::exchange(e.shared, true)) index.extent_changed(on, off);
   }
   void remove(const ghobject_t& oid, uint64_t lsn) {
     Onode* on = index.mutate(oid, false);
@@ -1618,11 +1727,20 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
 
   // What apply() will read of the index for an op, read now: to run under
   // Index::read(), which gets its pages into memory without blocking.
-  void look_at(const ghobject_t& o, uint64_t lo, uint64_t hi) const {
+  // (`copied`: [lo, hi) gets one more piece, else one less.)
+  void look_at(const ghobject_t& o, uint64_t lo, uint64_t hi, bool copied = false) const {
     OnodeRef on = index.find(o);
     if (!on || lo >= hi) return;
-    for (auto it = first_extent(*on, lo); it != on->extents.end() && it->first < hi; ++it)
-      if (it->second.shared) index.refs(it->second);
+    for (auto it = first_extent(*on, lo); it != on->extents.end() && it->first < hi; ++it) {
+      const uint64_t s = it->first, e = s + it->second.len;
+      const uint64_t a = std::max(lo, s), b = std::min(hi, e);
+      if (!it->second.shared && !copied && !(s < a && b < e && b - a < 2 * kBlock)) continue;
+      Extent x = it->second;
+      x.skip += uint32_t(a - s);
+      x.len = uint32_t(b - a);
+      const auto u = blocks_used(x);
+      each_group(x.alloc / kBlock + u.first, u.n, [&](uint64_t g, uint32_t, uint32_t) { index.refs(g); });
+    }
   }
   void look_at_omap(const ghobject_t& o) const {
     if (OnodeRef on = index.find(o))
@@ -1642,11 +1760,11 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         look_at_omap(op.oid);
         [[fallthrough]];
       case rRemove: case rRename:
-        look_at(op.oid, 0, UINT64_MAX);
+        look_at(op.oid, 0, UINT64_MAX, op.kind == rCloneOf);
         if (op.kind != rRemove) look_at(op.oid2, 0, UINT64_MAX);
         break;
       case rCloneRangeOf:
-        look_at(op.oid, op.off, op.off + op.len);
+        look_at(op.oid, op.off, op.off + op.len, true);
         look_at(op.oid2, op.off2, op.off2 + op.len);
         break;
       default:
@@ -1734,7 +1852,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
 
   struct Head {
     bool valid = false;
-    int format = 7;  // 1: no omap, 2: whole index at once, 3: stream, 4: 3 with ghobject_t, 5 and 6: with csums
+    int format = 8;  // 1: no omap, 2: whole index at once, 3: stream, 4: 3 with ghobject_t, 5 and 6: with csums, 7: a tree
     uint64_t seq = 0, gen = 0, lsn = 0, tail = 0;
     ceph::bufferlist index;  // the rest of an older one: the whole index
     uint64_t next_nid = 1, objects = 0;
@@ -1812,7 +1930,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       decode(id, p);
       if (id != sb.store_id) co_return h;
       switch (magic) {
-        case kCkptMagic: h.format = 7; break;
+        case kCkptMagic: h.format = 8; break;
+        case kCkptMagic7: h.format = 7; break;
         case kCkptMagic6: h.format = 6; break;
         case kCkptMagic5: h.format = 5; break;
         case kCkptMagic4: h.format = 4; break;
@@ -1867,7 +1986,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     if (failed) co_return -EIO;
     struct Move {
       uint64_t to = 0;
-      uint32_t blocks = 0, pieces = 0;
+      std::vector<uint32_t> pieces;  // that use each block
       bool shared = false;
     };
     std::map<uint64_t, Move> moved;
@@ -1881,7 +2000,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
           err = -ENOSPC;
           break;
         }
-        moved[from] = {to, nb, 0, false};
+        moved[from] = {to, std::vector<uint32_t>(nb, 0), false};
         wg.add();
         rt::spawn([](Impl* s, uint64_t from, uint64_t to, uint32_t nb, rt::WaitGroup* g, int* e) -> rt::Task<void> {
           rt::AlignedBuf b(uint64_t(nb) * kBlock, rt::AlignedBuf::Uninit{});
@@ -1908,7 +2027,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
             left = true;
             continue;
           }
-          ++m->second.pieces;
+          const auto u = blocks_used(e);
+          for (uint64_t i = u.first; i < u.end(); ++i) ++m->second.pieces[i];
           m->second.shared |= e.shared;
           e.alloc = m->second.to;
           index.extent_changed(*on, off);
@@ -1916,10 +2036,14 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       o = left ? std::next(o) : inline_objects.erase(o);
     }
     for (auto& [from, m] : moved) {
-      if (m.shared) index.set_refs(from, 0, true);
-      if (m.pieces > 1) index.set_refs(m.to, m.pieces, true);
-      if (m.pieces) bits_changes.push_back({block_of(m.to), m.blocks, true});
-      else set_bits(block_of(m.to), m.blocks, false);
+      if (m.shared) {
+        put_refs(from / kBlock, std::vector<uint32_t>(m.pieces.size(), 0));
+        put_refs(m.to / kBlock, m.pieces);
+      }
+      for (uint32_t i = 0; i < m.pieces.size(); ++i) {
+        if (m.pieces[i]) bits_changes.push_back({block_of(m.to) + i, 1, true});
+        else set_bits(block_of(m.to) + i, 1, false);  // written over meanwhile
+      }
     }
     co_return 0;
   }
@@ -2151,39 +2275,51 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // After an older store's log is replayed: its whole index is in memory.
   // What uses each block comes from that, once.
   int finish_conversion() {
+    BlockCounts counts((sb.data_off + nblocks * kBlock) / kBlock);
+    auto add = [&](const Extent& e) {
+      const auto u = blocks_used(e);
+      counts.add(e.alloc / kBlock + u.first, u.n);
+    };
     std::vector<ghobject_t> all;
     all.reserve(index.objects());
     index.scan(ghobject_t(), [&](const ghobject_t& o) {
       all.push_back(o);
       return true;
     });
-    std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> allocs;  // offset -> pieces, blocks
+    std::unordered_map<uint64_t, uint32_t> allocs;  // offset -> blocks
     for (auto& o : all) {
       OnodeRef on = index.find(o);
       for (auto& [off, e] : on->extents) {
         const uint64_t end = e.alloc + uint64_t(e.alloc_blocks) * kBlock;
         if (!in_log(e.alloc) && (e.alloc < sb.data_off || end > sb.data_off + nblocks * kBlock)) return -EINVAL;
-        auto& a = allocs[e.alloc];
-        ++a.first;
-        a.second = e.alloc_blocks;
+        if (e.len == 0 || uint64_t(e.skip) + e.len > uint64_t(e.alloc_blocks) * kBlock) return -EINVAL;
+        allocs[e.alloc] = e.alloc_blocks;
+        add(e);
       }
     }
     converting = false;
     std::vector<uint32_t> small(chunk_cls.size(), 0);
-    for (auto& [at, a] : allocs) {
-      if (a.first > 1) index.set_refs(at, a.first, true);
+    for (auto& [g, n] : counts.more()) index.set_refs(g, n);
+    for (auto& [at, blocks] : allocs) {
       if (in_log(at)) continue;
       const uint64_t b = block_of(at);
-      set_bits(b, a.second, true);
-      bits_changes.push_back({b, a.second, true});
-      if (a.second <= kSmallMax) small[b / kChunk] += a.second;
+      for (uint32_t i = 0; i < blocks; ++i) {
+        if (!counts.used(at / kBlock + i)) continue;
+        set_bits(b + i, 1, true);
+        bits_changes.push_back({b + i, 1, true});
+        if (blocks <= kSmallMax) ++small[b / kChunk];
+      }
+      // (What no piece uses stays until the new checkpoint is on disk, too:
+      // the older format counts it as in use.)
+      replayed_blocks.emplace_back(b, blocks);
     }
     for (auto& o : all) {
       Onode* on = index.mutate(o, false);
       for (auto& [off, e] : on->extents) {
         if (in_log(e.alloc)) inline_objects.insert(o);
-        if (allocs[e.alloc].first < 2) continue;
-        e.shared = true;
+        const auto u = blocks_used(e);
+        for (uint64_t i = u.first; i < u.end() && !e.shared; ++i) e.shared = counts.shared(e.alloc / kBlock + i);
+        if (!e.shared) continue;
         index.extent_changed(*on, off);
       }
     }
@@ -2204,6 +2340,47 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       if (chunk_used[c]) chunk_cls[c] = small[c] * 2 > chunk_used[c] ? kSmallChunk : kLargeChunk;
     fx_rebuild(&large_free, &all_free);
     return index.blocks_needed() <= nblocks - used_blocks ? 0 : -ENOSPC;
+  }
+
+  // A store of format 7, before its log is replayed: its counts, one for an
+  // allocation, become counts by block, and the blocks no piece uses are free
+  // once the new checkpoint is on disk. 0 or -errno.
+  rt::Task<int> convert_refs() {
+    BlockCounts counts((sb.data_off + nblocks * kBlock) / kBlock);
+    bool good = true;
+    index.scan(ghobject_t(), [&](const ghobject_t& o) {
+      OnodeRef on = index.find(o);
+      for (auto& [off, e] : on->extents) {
+        const auto u = blocks_used(e);
+        if (e.alloc < sb.data_off || block_of(e.alloc) + u.end() > nblocks) good = false;
+        else counts.add(e.alloc / kBlock + u.first, u.n);
+      }
+      return good;
+    });
+    if (!good) co_return -EINVAL;
+    std::vector<uint64_t> kept(bitmap.size(), 0);
+    auto keep = [&](uint64_t b) { kept[b / 64] |= 1ull << (b % 64); };
+    co_await index.check_pages(
+        [&](const PageRef& p) {
+          for (auto& [b, n] : p.runs)
+            for (uint64_t i = b; i < b + n && i < nblocks; ++i) keep(i);
+        },
+        [&](std::string) { good = false; });
+    if (!good) co_return -EIO;
+    const uint64_t first = sb.data_off / kBlock;
+    for (uint64_t b = 0; b < nblocks;) {
+      uint64_t e = b;
+      while (e < nblocks && e - b < kChunk && bit(e) && !counts.used(first + e) && !(kept[e / 64] >> (e % 64) & 1)) ++e;
+      if (e > b) {
+        pending_free.push_back({0, b, uint32_t(e - b)});
+        pending_free_blocks += e - b;
+        bits_changes.push_back({b, uint32_t(e - b), false});
+      }
+      b = std::max(e, b + 1);
+    }
+    index.drop_refs7();
+    for (auto& [g, n] : counts.more()) index.set_refs(g, n);
+    co_return 0;
   }
 
   // -------------------------------------------------------------- replay
@@ -2772,10 +2949,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       }
       if (twice) problem("allocations overlap at " + what);
     };
-    struct Shared {
-      uint32_t blocks, crc, pieces;
-    };
-    std::map<uint64_t, Shared> shared;  // allocations more than one piece may use
+    BlockCounts shared((sb.data_off + nblocks * kBlock) / kBlock);  // by pieces that may not be the only ones
     std::vector<std::pair<coll_t, std::vector<std::pair<ghobject_t, ghobject_t>>>> ranges;
     for (auto& [c, bits] : colls) ranges.emplace_back(c, coll_ranges(c, bits));
     std::vector<ghobject_t> orphans;
@@ -2783,17 +2957,17 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
 
     co_await ckpt_lock.lock();  // the tree stays, and no block is freed
     auto rd = std::make_unique<Reading>(this);
-    auto check_data = [&](uint64_t a, uint32_t blocks, uint32_t want) -> rt::Task<void> {
-      const uint64_t n = uint64_t(blocks) * kBlock;
+    auto check_data = [&](Extent e, BlockRange u) -> rt::Task<void> {
+      const uint64_t a = e.alloc + u.first * kBlock, n = u.n * kBlock;
       rt::AlignedBuf b(n, rt::AlignedBuf::Uninit{});
       if (int rc = co_await pread_all(b.data(), n, a); rc < 0) {
-        problem("allocation " + std::to_string(a) + ": read error " + std::to_string(rc));
+        problem("allocation " + std::to_string(e.alloc) + ": read error " + std::to_string(rc));
         co_return;
       }
       r.bytes_read += n;
-      if (crc(b.data(), n) != want) {
+      if (!blocks_good(e, u.first, u.n, b.data())) {
         ++r.crc_errors;
-        problem("allocation " + std::to_string(a) + ": data does not match its crc32c");
+        problem("allocation " + std::to_string(e.alloc) + ": data does not match its crc32c");
       }
     };
     // The tree's pages first: a damaged one would stop the rest.
@@ -2840,22 +3014,34 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
               problem(name(oid) + ": extent at " + std::to_string(off) + " outside the data region");
               continue;
             }
-            if (e.skip + e.len > uint64_t(e.alloc_blocks) * kBlock)
+            if (uint64_t(e.skip) + e.len > uint64_t(e.alloc_blocks) * kBlock) {
               problem(name(oid) + ": extent at " + std::to_string(off) + " past its allocation");
-            if (e.csums && (e.csums->size() != e.alloc_blocks || e.csums->back() != e.crc))
-              problem(name(oid) + ": allocation " + std::to_string(e.alloc) + " has csums that do not match it");
-            if (!bit(block_of(e.alloc)))
-              problem(name(oid) + ": allocation " + std::to_string(e.alloc) + " is free in the bitmap");
-            if (!e.shared) {
-              ++r.allocations;
-              see(block_of(e.alloc), e.alloc_blocks, std::to_string(e.alloc));
-              if (deep) co_await check_data(e.alloc, e.alloc_blocks, e.crc);
               continue;
             }
-            auto [it, fresh] = shared.try_emplace(e.alloc, Shared{e.alloc_blocks, e.crc, 0});
-            if (!fresh && (it->second.blocks != e.alloc_blocks || it->second.crc != e.crc))
-              problem(name(oid) + ": allocation " + std::to_string(e.alloc) + " shared with another size or crc");
-            ++it->second.pieces;
+            if (e.csums && (e.csums->size() != e.alloc_blocks || e.csums->back() != e.crc))
+              problem(name(oid) + ": allocation " + std::to_string(e.alloc) + " has csums that do not match it");
+            const auto u = blocks_used(e);
+            const uint64_t b = block_of(e.alloc) + u.first;
+            uint64_t unused = 0;
+            for (uint64_t i = b; i < b + u.n; ++i) unused += !bit(i);
+            if (unused)
+              problem(name(oid) + ": " + std::to_string(unused) + " blocks of allocation " +
+                      std::to_string(e.alloc) + " are free in the bitmap");
+            // Those no other piece had yet, in runs.
+            for (uint64_t i = 0; i < u.n;) {
+              uint64_t n = u.n;
+              if (e.shared) {
+                const uint64_t at = e.alloc / kBlock + u.first;
+                for (n = 0; i + n < u.n && shared.add(at + i + n, 1);) ++n;
+              }
+              if (n) {
+                see(b + i, n, std::to_string(e.alloc));
+                r.blocks += n;
+                const bool whole = !e.csums && e.alloc_blocks > 1;  // all or nothing to check
+                if (deep && (!whole || n == u.n)) co_await check_data(e, {u.first + i, n});
+              }
+              i += n + 1;  // (the one after them another piece had, or the end)
+            }
           }
           if (colls_tracked && std::none_of(ranges.begin(), ranges.end(), [&](auto& c) {
                 return coll_contains(c.second, oid);
@@ -2866,19 +3052,18 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
           }
         }
       }
-      for (auto& [a, x] : shared) {
-        ++r.allocations;
-        see(block_of(a), x.blocks, std::to_string(a));
-        Extent e;
-        e.alloc = a;
-        e.shared = true;
-        uint32_t n = 0;
-        auto count = [&] { n = index.refs(e); };
+      for (uint64_t g = 0; g < shared.groups(); ++g) {
+        if (!shared.any(g)) continue;
+        Index::Refs n;
+        auto count = [&] { n = index.refs(g); };
         if (!read_ready(count)) co_await index.read(count);
-        if (n != x.pieces)
-          problem("allocation " + std::to_string(a) + ": " + std::to_string(x.pieces) + " pieces, counted as " +
-                  std::to_string(n));
-        if (deep) co_await check_data(a, x.blocks, x.crc);
+        const auto want = shared.of(g);
+        for (uint32_t i = 0; i < n.size(); ++i)
+          if (n[i] != want[i]) {
+            problem("block " + std::to_string(g * Index::kRefGroup + i) + ": " + std::to_string(want[i]) +
+                    " pieces, counted as " + std::to_string(n[i]));
+            break;
+          }
       }
       // Blocks in use that belong to nothing.
       for (auto& f : pending_free)
@@ -3095,25 +3280,35 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       z.zero();
       out->append(std::move(z));
     };
-    ceph::bufferptr buf;  // the allocation read last: pieces of one are often neighbours
-    uint64_t have = UINT64_MAX;
-    for (auto& [off, e] : extents) {
-      if (off >= size) break;
-      if (e.alloc != have) {
-        const uint64_t n = uint64_t(e.alloc_blocks) * kBlock;
-        buf = ceph::bufferptr(ReadBufPool::get(read_bufs, n));
-        have = e.alloc;
-        rc = co_await pread_all(buf.c_str(), n, e.alloc);
-        if (rc < 0) break;
-        if (crc(buf.c_str(), n) != e.crc) {
-          rc = -EIO;
-          break;
-        }
+    // A piece at a time, several at once: small overwrites make many.
+    auto check = [](Impl* s, const Extent* e, ceph::bufferptr* buf, rt::WaitGroup* g, int* er) -> rt::Task<void> {
+      const auto u = blocks_used(*e);
+      const uint64_t n = u.n * kBlock;
+      *buf = ceph::bufferptr(ReadBufPool::get(s->read_bufs, n));
+      int rc = co_await s->pread_all(buf->c_str(), n, e->alloc + u.first * kBlock);
+      if (rc == 0 && !blocks_good(*e, u.first, u.n, buf->c_str())) rc = -EIO;
+      if (rc < 0) *er = rc;
+      g->done();
+    };
+    constexpr size_t kAtOnce = 32;
+    for (auto it = extents.begin(); it != extents.end() && it->first < size && rc == 0;) {
+      ceph::bufferptr bufs[kAtOnce];
+      const auto begin = it;
+      rt::WaitGroup wg;
+      for (size_t k = 0; k < kAtOnce && it != extents.end() && it->first < size; ++k, ++it) {
+        wg.add();
+        rt::spawn(check(this, &it->second, &bufs[k], &wg, &rc));
       }
-      zeros(off - at);  // a hole
-      const uint64_t n = std::min<uint64_t>(e.len, size - off);
-      out->append(ceph::bufferptr(buf, e.skip, n));
-      at = off + n;
+      co_await wg.wait();
+      if (rc < 0) break;
+      size_t k = 0;
+      for (auto p = begin; p != it; ++p, ++k) {
+        const auto& [off, e] = *p;
+        zeros(off - at);  // a hole
+        const uint64_t n = std::min<uint64_t>(e.len, size - off);
+        out->append(ceph::bufferptr(std::move(bufs[k]), e.skip - blocks_used(e).first * kBlock, n));
+        at = off + n;
+      }
     }
     if (rc == 0) zeros(size - at);
     co_return rc;
@@ -3405,12 +3600,18 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
     ck.index.clear();
   }
 
+  if (ck.format == 7)
+    if (int rc = co_await m.convert_refs(); rc < 0) {
+      *err = rc == -EIO ? "corrupt index: cannot read a page of it"
+                        : "corrupt checkpoint: an extent outside the data region";
+      co_return nullptr;
+    }
   while (co_await m.replay_one()) {
   }
   m.written.advance(m.next_lsn);
   m.durable.advance(m.next_lsn);
-  const bool converted = m.converting;
-  if (converted)
+  const bool converted = ck.format < 8;
+  if (m.converting)
     if (int rc = m.finish_conversion(); rc < 0) {
       *err = rc == -ENOSPC ? "cannot convert this store to the current format: not enough free space for its index"
                            : "corrupt checkpoint: an extent outside the data region";

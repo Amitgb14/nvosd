@@ -401,14 +401,14 @@ Each step ends with something that runs.
 7. **fsck and repair**, `ceph-objectstore-tool` support, upgrade tests
    between nvstore format versions.
    *Done.* `Store::fsck` checks the index (extents inside their
-   allocations, allocations not overlapping, each shared allocation one
-   size and checksum, the bitmap, every object in a collection); deep
-   fsck reads every allocation and checks its checksums; repair removes
+   allocations, blocks used by one piece only or counted as shared,
+   the bitmap, every object in a collection); deep
+   fsck reads every block in use and checks its checksum; repair removes
    orphan objects. The adapter's `fsck()`/`repair()` run it on every
    shard. `ceph-objectstore-tool` works on a stopped OSD (it needed
    `mount_readonly()`): list-pgs, list, fsck, deep fsck, and a PG
    exported, removed and imported back (check `tool`). Upgrades: the
-   store has had formats 3 to 7; images of formats 3, 4 and 5 are in
+   store has had formats 3 to 8; images of formats 3, 4, 5 and 7 are in
    `tests/data` and open, replay and fsck clean in the unit tests.
 
 Steps 1 to 3 are the bulk of the work. Rough size, to be checked after
@@ -427,7 +427,7 @@ thousand.
   refuse a write). Some space is therefore kept for deletes and small
   transactions, so such an OSD starts again, reports itself full and can be
   emptied.
-- **No way back** to a build from before format 7 once a newer one has opened
+- **No way back** to a build from before format 8 once a newer one has opened
   the store.
 - **One shard per OSD in a cluster** (step 3): an OSD uses one core for
   its store; several need cross-shard commits.
