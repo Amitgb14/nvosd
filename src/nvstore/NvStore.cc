@@ -487,6 +487,15 @@ int NvStore::read(CollectionHandle& ch, const ghobject_t& oid, uint64_t offset, 
                   ceph::buffer::list& bl, uint32_t op_flags) {
   Shard& s = *coll(ch)->shard;
   bl.clear();
+  // Data all in the cache: read here, with no handoff; else on the shard.
+  int cached = in_index(s, [&] {
+    auto* on = s.store->lookup(oid);
+    if (!on) return -ENOENT;
+    if (offset >= on->size) return 0;
+    uint64_t n = len == 0 ? on->size - offset : std::min<uint64_t>(len, on->size - offset);
+    return s.store->read_cached(oid, offset, n, &bl) ? int(bl.length()) : -EAGAIN;
+  });
+  if (cached != -EAGAIN) return cached;
   return call_on(s, [&]() -> rt::Task<int> {
     auto* on = s.store->lookup(oid);
     if (!on) co_return -ENOENT;
