@@ -34,6 +34,21 @@ read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
 [[ ${#OSDS[@]} == 3 ]] || fail "need exactly 3 nvosd OSDs (found: ${OSDS[*]:-none})"
 start() { scripts/test-cluster.sh nvosd-start "$1" "${FAST[@]}" "${@:2}" >/dev/null || fail "osd.$1 did not start"; }
 stop() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; }
+# Starts osd.$1 and returns as soon as its process runs, before it is up: peering
+# writes a log within some tenths of a second from then. Then: kill_it.
+launch() {
+  rm -f "build/osd$1.log" "build/osd$1.pid"
+  scripts/test-cluster.sh nvosd-start "$1" "${FAST[@]}" >/dev/null 2>&1 &
+  starter=$!
+  for _ in $(seq 500); do alive "$1" && [[ -f build/osd$1.log ]] && return; sleep 0.01; done
+  fail "osd.$1 did not start"
+}
+kill_it() {
+  kill -9 "$(cat "build/osd$1.pid")"
+  while alive "$1"; do sleep 0.02; done
+  wait "$starter" || true
+}
+wait_logged() { for _ in $(seq 1500); do grep -q 'in several transactions' "build/osd$1.log" && return; sleep 0.005; done; fail "$2: no large PG log"; }
 alive() { kill -0 "$(cat "build/osd$1.pid" 2>/dev/null)" 2>/dev/null; }
 all_up() { for o in "${OSDS[@]}"; do alive "$o" || fail "$1: osd.$o stopped: $(grep -m1 'commit failed' "build/osd$o.log")"; done; }
 logged() { grep -c 'in several transactions' "build/osd$1.log" || true; }
@@ -130,12 +145,11 @@ if [[ $WHAT == all || $WHAT == killed ]]; then
   py make killed 7000 || fail "writes"
   cut=0
   for i in $(seq 12); do
-    start "$X"
+    launch "$X"
     # From when it gets the log on, a little later each time.
-    for _ in $(seq 100); do (($(logged "$X"))) && break; sleep 0.05; done
-    sleep "0.0$((i % 10))"
-    kill -9 "$(cat "build/osd$X.pid")"
-    while alive "$X"; do sleep 0.05; done
+    wait_logged "$X" killed
+    sleep "0.$(printf %03d $((i * 12)))"
+    kill_it "$X"
     grep -q 'transactions: done' "build/osd$X.log" || cut=$((cut + $(logged "$X")))
   done
   ((cut > 0)) || fail "killed: never while it wrote a log"
@@ -175,31 +189,53 @@ if [[ -n $OLD && ( $WHAT == all || $WHAT == older ) ]]; then
   c osd lost "$X" --yes-i-really-mean-it >/dev/null 2>&1
   wait_active "without osd.$X"
   py make kept2 100 || fail "writes without osd.$X"
-  # The removals take some tens of ms: try until the kill hits them. (Each time
-  # from the store as it was, or they would be done.)
-  hit=
-  for i in $(seq 25); do
-    start "$X"
-    for _ in $(seq 400); do (($(logged "$X"))) && break; sleep 0.02; done
-    for _ in $(seq $((i * 2))); do grep -q 'transactions: done' "build/osd$X.log" && break; sleep 0.01; done
-    kill -9 "$(cat "build/osd$X.pid")"
-    while alive "$X"; do sleep 0.05; done
-    NVOSD_OSD=$OLD scripts/test-cluster.sh nvosd-start "$X" "${FAST[@]}" >/dev/null 2>&1 || true
-    for _ in $(seq 20); do grep -q "incomplete PG info" "build/osd$X.log" && hit=$i && break; alive "$X" || break; sleep 0.1; done
-    [[ -z $hit ]] || break
-    stop "$X" || true
+  # The removals take some tens of ms: look for them, later if the older build
+  # finds the old log, sooner if all was done. (Each time from the store as it
+  # was, or they would be done.)
+  start_old() {
+    export NVOSD_OSD=$OLD
+    launch "$X"
+    unset NVOSD_OSD
+    local exe=
+    for _ in $(seq 100); do
+      exe=$(readlink "/proc/$(cat "build/osd$X.pid")/exe") || break
+      [[ $exe == */nvosd-osd* ]] && break
+      sleep 0.01
+    done
+    [[ $exe == "$(realpath "$OLD")" ]] || fail "older: '$exe' runs, not $OLD"
+    wait "$starter" || true  # up, or stopped
+  }
+  hit= ms=150 step=80 tries=
+  for i in $(seq 30); do
+    launch "$X"
+    wait_logged "$X" older
+    sleep "0.$(printf %03d $ms)"
+    kill_it "$X"
+    tries+=" $ms"
+    if grep -q 'transactions: done' "build/osd$X.log"; then
+      ms=$((ms > step ? ms - step : 1))
+    else
+      start_old
+      grep -q "incomplete PG info" "build/osd$X.log" && hit=$i && break
+      ms=$((ms + step < 900 ? ms + step : 900))
+      stop "$X" || true
+    fi
+    step=$((step > 16 ? step * 2 / 3 : 11))
     cp --sparse=always "$D/osd/$X/block.before" "$D/osd/$X/block"
   done
-  [[ -n $hit ]] || fail "older: never killed during the removals"
-  for _ in $(seq 60); do alive "$X" || break; sleep 1; done
-  cp "build/osd$X.log" build/osd-older.log
-  ! alive "$X" || fail "older: the older build goes on without the PG"
+  [[ -n $hit ]] || fail "older: never killed during the removals (after ms:$tries)"
+  for again in "" " again"; do
+    [[ -z $again ]] || start_old
+    for _ in $(seq 60); do alive "$X" || break; sleep 1; done
+    cp "build/osd$X.log" "build/osd-older${again# }.log"
+    ! alive "$X" || fail "older: the older build goes on$again without the PG"
+  done
   start "$X"
   grep -q "half written when the OSD stopped" "build/osd$X.log" || fail "older: the list was not there any more"
   wait_clean older
   scrub older
   py check kept2 100 || fail "older: objects"
   py gone older 8000 || fail "older: objects that are to be gone"
-  ok "an older build in between (kill $hit): $(grep -m1 'commit failed\|abort' build/osd-older.log | cut -c1-100)"
+  ok "an older build in between (try $hit); it stopped: $(grep -m1 'commit failed' build/osd-older.log | cut -c1-100)"
 fi
 echo "PG log check passed"
