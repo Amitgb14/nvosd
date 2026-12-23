@@ -15,6 +15,7 @@
 
 #include "rt/reactor.h"
 #include "store/store.h"
+#include "temp_file.h"
 
 using namespace nvosd;
 using store::Store;
@@ -44,13 +45,8 @@ std::string pattern(size_t n, unsigned seed = 1) {
 class StoreReadTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    char p[] = "/var/tmp/nvosd-read-XXXXXX";
-    int fd = mkstemp(p);
-    ASSERT_GE(fd, 0);
-    close(fd);
-    path = p;
+    ASSERT_FALSE(path.empty());
   }
-  void TearDown() override { unlink(path.c_str()); }
 
   template <typename F>
   void run(F&& f) {
@@ -118,7 +114,8 @@ class StoreReadTest : public ::testing::Test {
     }
   }
 
-  std::string path;
+  TempFile file;
+  const std::string path = file.path();
   StoreOptions opts{.durability = store::Durability::kLab, .log_size = 4 << 20};
 };
 
@@ -788,7 +785,8 @@ TEST_F(StoreReadTest, ABadReadDuringAMountLosesNothing) {
     for (int i = 0; i < 6; ++i) co_await write(*s, obj("o" + std::to_string(i)), 0, pattern(i % 2 ? 500 : 9000, i));
     // no close: they are in the log
   });
-  const std::string saved = path + ".saved";
+  const TempFile copy;
+  const std::string saved = copy.path();
   ASSERT_EQ(system(("cp --sparse=always " + image + " " + saved).c_str()), 0);
   for (int64_t k = 0; k < 40 && !HasFailure(); ++k) {  // (it takes fewer)
     ASSERT_EQ(system(("cp --sparse=always " + saved + " " + image).c_str()), 0);
@@ -806,7 +804,6 @@ TEST_F(StoreReadTest, ABadReadDuringAMountLosesNothing) {
       co_await s->close();
     });
   }
-  unlink(saved.c_str());
 }
 
 // Random operations against a model, with errors that pass injected in objects
