@@ -690,7 +690,12 @@ TEST_F(PeersTest, ConnectionsMoveBetweenCores) {
       if (rng() % 2) co_await r.sleep_for(std::chrono::microseconds(rng() % 2500));
       if (rng() % 3 == 0) proxy.cut_all();
     }
-    EXPECT_TRUE(co_await until([&] { return !a().peers->held(1); }, 30s));
+    // On a slow machine few of these got through: let each core have some.
+    for (int i = 0; i < 4 * kCores; ++i) {
+      send(0, 1, ++n);
+      EXPECT_TRUE(co_await until([&] { return !a().peers->held(1); }, 30s));
+      proxy.cut_all();
+    }
     EXPECT_TRUE(co_await until([&] { return count >= n; }));
     a().peers->shutdown();
     proxy.cut_all();
