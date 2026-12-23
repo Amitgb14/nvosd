@@ -41,9 +41,14 @@ int op_needs(const std::vector<OSDOp>& ops, const MethodFlagsFn& method_flags, O
 // 0: caps (null: none) allow m, which must be fully decoded, sent from addr.
 // -EPERM: they do not. Another -errno: m is refused whatever the caps, also
 // because it would reach what is not the client's: the PG's own object (the
-// one with an empty name), or a clone, by writing at a snapshot.
+// one with an empty name), or a clone, by writing at a snapshot or with a snap
+// context that is not valid.
 int check_op_caps(const OSDCap* caps, const OSDMap& map, const MOSDOp& m,
                   const entity_addr_t& addr, const MethodFlagsFn& method_flags);
+
+// The snap context m's writes are done with: a pool with pool snapshots has its
+// own, whatever the client sent; else the client's.
+SnapContext write_snapc(const pg_pool_t* pool, const MOSDOp& m);
 
 // Decodes what decode_message left of m (finish_decode). False if m is cut
 // off or nonsense: *err says why, and its connection is to be closed.

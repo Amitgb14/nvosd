@@ -1899,11 +1899,8 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
   uint64_t& size = ctx.size;
   out->user_version = ctx.user_version;
 
-  // Pool snapshots: the pool's snap context, not the client's (as Ceph).
-  SnapContext snapc(m.get_snap_seq(), m.get_snaps());
-  if (const pg_pool_t* pool = out->map->get_pg_pool(m.get_pg().pool()); pool && pool->is_pool_snaps_mode())
-    snapc = pool->get_snap_context();
-  if ((m.get_flags() & CEPH_OSD_FLAG_WRITE) && !snapc.is_valid()) co_return -EINVAL;
+  // Valid if m writes: check_op_caps saw to it.
+  const SnapContext snapc = write_snapc(out->map->get_pg_pool(m.get_pg().pool()), m);
 
   const uint64_t max_omap = cct_->_conf.get_val<uint64_t>("osd_max_omap_entries_per_request");
 

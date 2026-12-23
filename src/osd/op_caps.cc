@@ -92,7 +92,14 @@ int check_op_caps(const OSDCap* caps, const OSDMap& map, const MOSDOp& m,
   const bool writes = needs.write || std::any_of(needs.classes.begin(), needs.classes.end(),
                                                  [](const auto& c) { return c.write; });
   if (writes && m.get_snapid() != CEPH_NOSNAP) return -EINVAL;
+  // Its head would be cloned to seq, over an older clone if snaps are newer.
+  if (writes && !write_snapc(pool, m).is_valid()) return -EINVAL;
   return 0;
+}
+
+SnapContext write_snapc(const pg_pool_t* pool, const MOSDOp& m) {
+  if (pool && pool->is_pool_snaps_mode()) return pool->get_snap_context();
+  return SnapContext(m.get_snap_seq(), m.get_snaps());
 }
 
 bool finish_op_decode(MOSDOp& m, std::string* err) {

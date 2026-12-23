@@ -391,6 +391,59 @@ TEST_F(CapsTest, WriteAtSnapshot) {
     }
 }
 
+// Whatever the message's flags say: a write with seq 5 and snaps {100} put
+// the head over clone 5.
+TEST_F(CapsTest, SnapContext) {
+  OSDMap::Incremental i(map.get_epoch() + 1);
+  i.fsid = map.get_fsid();
+  pg_pool_t p = *map.get_pg_pool(a);
+  p.add_snap("s", utime_t());
+  const int64_t snapped = i.new_pool_max = map.get_pool_max() + 1;
+  i.new_pools[snapped] = p;
+  i.new_pool_names[snapped] = "snapped";
+  ASSERT_EQ(map.apply_incremental(i), 0);
+  auto c = caps("allow *");
+  auto with = [&](int64_t pool, std::vector<OSDOp> ops, uint32_t flags, snapid_t seq,
+                  std::vector<snapid_t> snaps) {
+    spg_t pg(pg_t(0, pool));
+    auto m = ceph::make_message<MOSDOp>(0, 1, hobject_t(object_t("o"), "", CEPH_NOSNAP, 0, pool, ""), pg,
+                                        map.get_epoch(), flags, 0);
+    m->ops = std::move(ops);
+    m->set_snap_seq(seq);
+    m->set_snaps(snaps);
+    return check_op_caps(c.get(), map, *m, addr("10.1.2.3"), flags_of);
+  };
+  using Snaps = std::vector<snapid_t>;
+  const std::vector<std::pair<snapid_t, Snaps>> bad{
+      {5, {100}}, {5, {6}}, {0, {1}}, {5, {4, 4}}, {5, {3, 4}}, {5, {4, 0, 0}},
+      {CEPH_MAXSNAP + 1, {}}, {CEPH_NOSNAP, {5}}};
+  const std::vector<std::pair<snapid_t, Snaps>> good{
+      {0, {}}, {5, {}}, {5, {5}}, {5, {4}}, {5, {5, 4, 1}}, {CEPH_MAXSNAP, {CEPH_MAXSNAP}}};
+  const std::vector<std::vector<OSDOp>> writes{
+      kWrite, {op(CEPH_OSD_OP_WRITEFULL)}, {op(CEPH_OSD_OP_DELETE)}, {op(CEPH_OSD_OP_ROLLBACK)},
+      {call("rbd", "set")}, {call("rbd", "put")}, {op(CEPH_OSD_OP_READ), op(CEPH_OSD_OP_WRITE)}};
+  for (uint32_t flags : {0u, unsigned(CEPH_OSD_FLAG_READ), unsigned(CEPH_OSD_FLAG_WRITE)}) {
+    for (auto& ops : writes) {
+      for (auto& [seq, snaps] : bad) {
+        EXPECT_EQ(with(a, ops, flags, seq, snaps), -EINVAL) << flags << " " << seq << " " << snaps;
+        EXPECT_EQ(with(snapped, ops, flags, seq, snaps), 0);  // the pool's own is used
+      }
+      for (auto& [seq, snaps] : good)
+        EXPECT_EQ(with(a, ops, flags, seq, snaps), 0) << flags << " " << seq << " " << snaps;
+    }
+    for (auto& ops : {kRead, {call("rbd", "get")}, {watch(CEPH_OSD_WATCH_OP_PING)}})
+      EXPECT_EQ(with(a, ops, flags, 5, {100}), 0);  // nothing to clone
+  }
+  spg_t pg(pg_t(0, a));
+  auto m = ceph::make_message<MOSDOp>(0, 1, hobject_t(object_t("o"), "", CEPH_NOSNAP, 0, a, ""), pg,
+                                      map.get_epoch(), 0, 0);
+  m->set_snap_seq(5);
+  m->set_snaps(Snaps{100});
+  EXPECT_EQ(write_snapc(map.get_pg_pool(snapped), *m).seq, map.get_pg_pool(snapped)->get_snap_seq());
+  EXPECT_EQ(write_snapc(map.get_pg_pool(a), *m).seq, snapid_t(5));
+  EXPECT_FALSE(write_snapc(nullptr, *m).is_valid());
+}
+
 TEST_F(CapsTest, ObjectNotInThePg) {
   auto in = [&](uint32_t ps, uint32_t hash, int64_t pool, snapid_t snap = CEPH_NOSNAP) {
     spg_t pg(pg_t(ps, pool));
