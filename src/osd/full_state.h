@@ -20,8 +20,10 @@ enum class FullAction { kRun, kDrop, kEnospc };
 // So the write is dropped, and the client resends it when the map changes; one
 // with FULL_TRY asked for an answer instead of a wait and gets -ENOSPC.
 // (ceph-osd lets FULL_TRY through here.) Deletes run: they free space.
-inline FullAction full_action(double used, float failsafe_conf, bool deletes, unsigned op_flags) {
-  if (!(op_flags & CEPH_OSD_FLAG_WRITE) || deletes || used < failsafe_ratio(failsafe_conf))
+// writes, deletes: what the ops do, whatever op_flags say.
+inline FullAction full_action(double used, float failsafe_conf, bool writes, bool deletes,
+                              unsigned op_flags) {
+  if (!writes || deletes || used < failsafe_ratio(failsafe_conf))
     return FullAction::kRun;
   return op_flags & CEPH_OSD_FLAG_FULL_TRY ? FullAction::kEnospc : FullAction::kDrop;
 }
