@@ -2495,7 +2495,7 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
             ClsObject co;
             co.exists = exists;
             co.client = m.get_source();
-            co.client_addr = conn ? conn->peer_addr() : entity_addr_t();
+            co.client_addr = conn ? conn->peer_ident_addr() : entity_addr_t();
             co.getxattr = [&](const std::string& n) { return ctx.getattr(user_attr(n)); };
             int refused = 0;  // a lock too large, or with too long a name
             co.setxattr = [&](const std::string& n, ceph::bufferlist v) {
@@ -2522,6 +2522,8 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
             co_return -EIO;
           }
           if (r > 0) r = 0;  // a method's positive result is not an op result
+          if (r == 0 && cls == "lock" && method == "get_info")
+            cls_lock_fix_addrs(&o.outdata, [&](const entity_name_t& who) { return watches_->address_of(oid, who); });
           break;
         }
         default:

@@ -115,8 +115,15 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   int con_mode() const { return auth_meta_.con_mode; }
   const entity_addr_t& peer_addr() const { return peer_socket_addr_; }
   // What the peer says its addresses are (accepted connections). A client's
-  // stay the same when it reconnects, and are what Ceph blocklists.
+  // (its IP as the monitors see it, port 0, and a random nonce) stay the same
+  // when it reconnects: they are what Ceph shows and blocklists. Only the
+  // peer's word, as in ceph-osd: access checks go by peer_addr().
   const entity_addrvec_t& peer_ident_addrs() const { return peer_ident_addrs_; }
+  // The first of them, for watches, locks and object classes, as Ceph's
+  // Connection::get_peer_addr(). Blank for a connection we made.
+  entity_addr_t peer_ident_addr() const {
+    return peer_ident_addrs_.v.empty() ? entity_addr_t() : peer_ident_addrs_.front();
+  }
 
  private:
   using Tag = ceph::msgr::v2::Tag;

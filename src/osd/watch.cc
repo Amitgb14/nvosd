@@ -60,8 +60,7 @@ void WatchRegistry::connect(const hobject_t& oid, const entity_name_t& who, cons
   const bool same = w.connected() && w.conn.lock() == conn;
   w.conn = conn;
   w.timeout = wc.timeout;
-  w.addr = conn ? conn->peer_addr() : entity_addr_t();
-  w.own_addrs = conn ? conn->peer_ident_addrs() : entity_addrvec_t();
+  w.addrs = conn ? conn->peer_ident_addrs() : entity_addrvec_t();
   w.last_seen = Clock::now();
   w.will_ping = wc.will_ping;
   w.closed_seen = false;
@@ -166,9 +165,18 @@ void WatchRegistry::list(const hobject_t& oid, obj_list_watch_response_t* out) c
   auto ow = watches_.find(oid);
   if (ow == watches_.end()) return;
   for (auto& [k, w] : ow->second) {
-    watch_item_t wi(k.second, k.first, w.timeout, w.addr);
+    watch_item_t wi(k.second, k.first, w.timeout, w.addr());
     out->entries.push_back(wi);
   }
+}
+
+std::optional<entity_addr_t> WatchRegistry::address_of(const hobject_t& oid,
+                                                       const entity_name_t& who) const {
+  auto ow = watches_.find(oid);
+  if (ow == watches_.end()) return std::nullopt;
+  for (auto& [k, w] : ow->second)
+    if (k.second == who) return w.addr();
+  return std::nullopt;
 }
 
 void WatchRegistry::sweep() {
@@ -211,8 +219,7 @@ void WatchRegistry::drop_blocklisted(const OSDMap& map, const InPg& in_pg) {
   for (auto& [oid, ws] : watches_) {
     if (!in_pg(oid)) continue;
     for (auto& [k, w] : ws) {
-      // Listed by the address we show (rbd's lock breaker), or by its own.
-      if (!map.is_blocklisted(w.addr) && !map.is_blocklisted(w.own_addrs)) continue;
+      if (!map.is_blocklisted(w.addrs)) continue;
       gone.emplace_back(oid, k);
       if (auto c = w.conn.lock(); c && !c->closed())
         c->send(ceph::make_message<MWatchNotify>(k.first, 0, 0, CEPH_WATCH_EVENT_DISCONNECT,

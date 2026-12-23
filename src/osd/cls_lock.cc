@@ -100,6 +100,29 @@ int remove_locker(ClsObject& o, const std::string& name, const entity_name_t& wh
 
 }  // namespace
 
+void cls_lock_fix_addrs(ceph::bufferlist* reply,
+                        const std::function<std::optional<entity_addr_t>(const entity_name_t&)>& own_addr) {
+  cls_lock_get_info_reply info;
+  try {
+    auto p = reply->cbegin();
+    decode(info, p);
+  } catch (const ceph::buffer::error&) {
+    return;
+  }
+  bool changed = false;
+  for (auto& [id, l] : info.lockers) {
+    if (!l.addr.is_ip() || !l.addr.get_port() || l.addr.get_nonce()) continue;
+    auto a = own_addr(id.locker);
+    if (!a) continue;
+    a->set_type(entity_addr_t::TYPE_LEGACY);
+    l.addr = *a;
+    changed = true;
+  }
+  if (!changed) return;
+  reply->clear();
+  encode(info, *reply, CEPH_FEATURES_ALL);
+}
+
 int cls_lock_method_flags(const std::string& method) {
   if (method == "lock" || method == "unlock" || method == "break_lock")
     return CLS_METHOD_RD | CLS_METHOD_WR;

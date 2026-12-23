@@ -36,4 +36,12 @@ int cls_lock_method_flags(const std::string& method);
 int cls_lock_call(const std::string& method, const ceph::bufferlist& in,
                   ceph::bufferlist* out, ClsObject& obj);
 
+// Older builds stored a locker's socket address (IP:port/0) where Ceph stores
+// the client's own (IP:0/nonce). Such a locker looks dead to librbd, as no
+// watcher has its address, and to blocklist it fences nobody. In a reply of
+// get_info, put the client's own address in its place, if own_addr knows it:
+// librbd watches the object that it locks.
+void cls_lock_fix_addrs(ceph::bufferlist* reply,
+                        const std::function<std::optional<entity_addr_t>(const entity_name_t&)>& own_addr);
+
 }  // namespace nvosd::osd
