@@ -393,6 +393,30 @@ TEST_F(LimitsTest, DataMadeFromALength) {
   });
 }
 
+// Units that do not go into the doubling evenly.
+TEST_F(LimitsTest, WriteSameRepeatsTheUnit) {
+  run([&]() -> rt::Task<void> {
+    for (uint64_t unit : {1, 2, 3, 511, 4096, 5000})
+      for (uint64_t times : {1, 2, 3, 7, 64}) {
+        std::string u, want;
+        for (uint64_t i = 0; i < unit; ++i) u += char('a' + i * 7 % 26);
+        for (uint64_t i = 0; i < times; ++i) want += u;
+        ceph::bufferlist d;  // (in two buffers)
+        d.append(u.substr(0, unit / 2));
+        d.append_zero(0);
+        ceph::bufferlist rest;
+        rest.append(u.substr(unit / 2));
+        d.claim_append(rest);
+        auto x = msg();
+        EXPECT_EQ((*x)->write_same(0, want.size(), d), 0);
+        EXPECT_EQ(co_await commit(*x), 0);
+        ceph::bufferlist got;
+        EXPECT_EQ(co_await st->read((*x)->oid, 0, want.size(), &got), 0);
+        EXPECT_TRUE(got.to_str() == want) << unit << " " << times;
+      }
+  });
+}
+
 TEST_F(LimitsTest, OffsetsAndClassMethods) {
   run([&]() -> rt::Task<void> {
     const uint64_t object = 128 * kMiB;
