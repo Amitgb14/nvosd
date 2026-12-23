@@ -809,13 +809,10 @@ rt::Task<void> PG::backfill_loop() {
         remove(std::move(gone));
         co_return true;
       }
-      // Clones that it has and we do not.
-      std::vector<std::pair<hobject_t, eversion_t>> gone;
-      for (auto& x : i.theirs)
-        if (std::none_of(pushes.begin(), pushes.end(),
-                         [&](const PushOp& p) { return p.soid == x.first && !is_absent(p); }))
-          gone.push_back(x);
-      if (!gone.empty()) remove(std::move(gone));
+      std::vector<hobject_t> sent;
+      for (auto& p : pushes)
+        if (!is_absent(p)) sent.push_back(p.soid);
+      if (auto gone = only_theirs(i.theirs, sent); !gone.empty()) remove(std::move(gone));
       const size_t count = pushes.size();
       auto m = ceph::make_message<MOSDPGPush>();
       m->from = whoami_;

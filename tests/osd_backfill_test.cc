@@ -18,6 +18,7 @@ namespace {
 
 using Data = std::map<int, int>;  // an object: offset -> what was written there
 using Side = std::map<hobject_t, Data>;
+enum { kStored, kRefused, kUnreadable };
 constexpr int kWhiteout = -1;  // a deleted head that has clones
 
 hobject_t head(int i) { return {object_t("o"), "", CEPH_NOSNAP, uint32_t(i) << 8, 7, ""}; }
@@ -39,6 +40,9 @@ struct Model {
   std::map<hobject_t, rt::Mutex> locks;
   std::multiset<hobject_t> writing;
   size_t batch = 4, at_once = 64;
+  std::function<int()> outcome = [] { return kStored; };  // of a push
+  int refused = 0, unread = 0;
+  size_t max_behind = kMaxBehind;
   bool live = true;
   int serial = 0, removals = 0, removed = 0;
   std::function<rt::Task<void>()> wait = []() -> rt::Task<void> { co_return; };
@@ -114,7 +118,7 @@ struct Model {
   }
 
   rt::Task<bool> backfill() {
-    hobject_t done, from;
+    hobject_t done = told, from = told.is_min() ? hobject_t() : list_after(told);
     co_return co_await backfill_in_batches<BackfillItem>(
         [&]() -> rt::Task<std::optional<BackfillBatch<BackfillItem>>> {
           std::vector<hobject_t> raw;
@@ -146,23 +150,43 @@ struct Model {
           co_return b;
         },
         [&](std::vector<BackfillItem> v) -> rt::Task<std::vector<BackfillItem>> {
+          std::vector<BackfillItem> failed;
           for (auto& i : v) {
             co_await locks[i.head].lock();
-            if (live) {
-              reach.sent(i.head);
-              for (auto& [o, e] : i.theirs) target.erase(o);  // a push replaces it all
-              target.erase(i.head);
-              for (auto o = ours.lower_bound(clone_of(i.head, 0));
-                   o != ours.end() && o->first <= i.head; ++o)
-                target[o->first] = o->second;
-              co_await wait();
-            }
+            if (live && !co_await push(i)) failed.push_back(i);
             locks[i.head].unlock();
           }
-          co_return std::vector<BackfillItem>();
+          co_return failed;
         },
-        [&] { told = done; }, [] { return false; }, [](size_t) -> rt::Task<void> { co_return; },
-        [&] { return live; });
+        [&] { told = done; }, [&] { return serial % 2 == 0; },
+        [&](size_t) -> rt::Task<void> { co_await pause(50); }, [&] { return live; }, max_behind);
+  }
+  // As the PG's: what is pushed replaces the same object there, and no other.
+  rt::Task<bool> push(const BackfillItem& i) {
+    const int how = outcome();
+    if (how == kUnreadable) {
+      ++unread;
+      co_return false;
+    }
+    reach.sent(i.head);
+    if (!ours.count(i.head)) {
+      auto gone = i.theirs;
+      if (gone.empty() || gone.back().first != i.head) gone.push_back({i.head, {}});
+      send_removal(gone);
+      co_return true;
+    }
+    Side pushed(ours.lower_bound(clone_of(i.head, 0)), ours.upper_bound(i.head));
+    std::vector<hobject_t> sent;
+    for (auto& [o, d] : pushed) sent.push_back(o);
+    if (auto gone = only_theirs(i.theirs, sent); !gone.empty()) send_removal(gone);
+    if (how == kStored)
+      for (auto& [o, d] : pushed) target[o] = d;
+    co_await wait();
+    if (how == kRefused) {
+      ++refused;
+      reach.refused(i.head);
+    }
+    co_return how == kStored;
   }
 };
 
@@ -298,10 +322,27 @@ TEST(BackfillReach, ListAfter) {
   }
 }
 
+TEST(BackfillPush, OnlyTheirs) {
+  const hobject_t h = head(1);
+  const eversion_t v(3, 4);
+  const std::vector<std::pair<hobject_t, eversion_t>> theirs{
+      {clone_of(h, 1), v}, {clone_of(h, 2), v}, {clone_of(h, 3), v}, {h, v}};
+  EXPECT_TRUE(only_theirs({}, {}).empty());
+  EXPECT_TRUE(only_theirs({}, {h}).empty());
+  EXPECT_TRUE(only_theirs(theirs, {clone_of(h, 1), clone_of(h, 2), clone_of(h, 3), h}).empty());
+  EXPECT_EQ(only_theirs(theirs, {}), theirs);
+  EXPECT_EQ(only_theirs(theirs, {clone_of(h, 2), clone_of(h, 7), h}),
+            (std::vector<std::pair<hobject_t, eversion_t>>{theirs[0], theirs[2]}));
+}
+
 // Any ops of clients during a backfill, onto a target that has old objects,
-// some of them deleted meanwhile: it ends with what we have.
+// some of them deleted meanwhile: it ends with what we have. In a part of the
+// runs the target has all up to some object already (an earlier backfill was cut
+// off), or pushes are refused or ours cannot be read, until a later try. (Not
+// while snapshots are trimmed: the OSD does not start that on a PG that is not
+// clean.)
 TEST(Backfill, ClientsMatchModel) {
-  int removed = 0;
+  int removed = 0, refused = 0, unread = 0, later = 0;
   auto one = [&](rt::Reactor& r, int seed) -> rt::Task<void> {
     Model m(r);
     std::mt19937 rnd(seed);
@@ -315,6 +356,15 @@ TEST(Backfill, ClientsMatchModel) {
           (*s)[clone_of(head(i), c)] = {{0, int(rnd() % 50)}};
         (*s)[head(i)] = {{int(rnd() % 4), 1000 + int(rnd() % 50)}};
       }
+    if (rnd() % 3 == 0) {
+      m.told = head(rnd() % objects);
+      m.target.erase(m.target.begin(), m.target.upper_bound(m.told));
+      m.target.insert(m.ours.begin(), m.ours.upper_bound(m.told));
+      ++later;
+    }
+    const bool fails = rnd() % 2;
+    m.max_behind = 1 + rnd() % 8;
+    if (fails) m.outcome = [&] { return rnd() % 5 ? kStored : rnd() % 2 ? kRefused : kUnreadable; };
     m.wait = [&]() -> rt::Task<void> {
       if (int us = rnd() % 4 * 20) co_await m.pause(us);
     };
@@ -329,7 +379,10 @@ TEST(Backfill, ClientsMatchModel) {
           switch (rnd() % 6) {
             case 0: case 1: co_await m.remove(h); break;
             case 2: co_await m.write(h, rnd() % 4, ++snap); break;
-            case 3: co_await m.trim(h); break;
+            case 3:
+              if (fails) co_await m.write(h, rnd() % 4);
+              else co_await m.trim(h);
+              break;
             default: co_await m.write(h, rnd() % 4);
           }
           co_await m.pause(rnd() % 60);
@@ -343,6 +396,8 @@ TEST(Backfill, ClientsMatchModel) {
     co_await g.wait();
     EXPECT_TRUE(m.target == m.ours) << "seed " << seed;
     removed += m.removed;
+    refused += m.refused;
+    unread += m.unread;
   };
   for (int seed = 0; seed < 1200 && !::testing::Test::HasFailure(); seed += 60) {
     rt::Reactor r(rt::ReactorOptions{});
@@ -356,6 +411,9 @@ TEST(Backfill, ClientsMatchModel) {
     EXPECT_EQ(ended, 60);
   }
   EXPECT_GT(removed, 1000);
+  EXPECT_GT(refused, 100);
+  EXPECT_GT(unread, 100);
+  EXPECT_GT(later, 100);
 }
 
 }  // namespace
