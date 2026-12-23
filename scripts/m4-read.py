@@ -6,6 +6,8 @@
 #   m4-read.py POOL good NAME     this object is as it was written
 #   m4-read.py POOL eio NAME      a read of its damaged block is an error, never
 #                                 other bytes; another block can be read
+#   m4-read.py POOL order NAME    a write that has to read the damaged block, and
+#                                 later ones, are applied in the order they came
 #   m4-read.py POOL again NAME    it is written again, and can be read
 #   m4-read.py POOL fill LEFT CORES...
 #                                 fills the pool, which has one PG, until LEFT
@@ -71,7 +73,7 @@ if cmd == "write":
         io.execute(g + "-class", "rbd", "object_map_resize", struct.pack("<QB", 4 * SIZE, 1))
         maps[g] = object_map(g + "-class").hex()
         names.append((g, "class"))
-    for n in ("none", "oneold", "allold", "interval", "failsafe"):
+    for n in ("none", "oneold", "allold", "interval", "order", "failsafe"):
         io.write_full(n, data(n))
         names.append((n, None))
     large = data("large")
@@ -145,6 +147,23 @@ elif cmd == "eio":
             if getattr(e, "errno", None) != errno.EIO:
                 sys.exit("a read of an object without a good copy: %r, not EIO" % e)
     same("its other blocks", io.read(name, 4096, 0), data(name)[:4096])
+elif cmd == "order":
+    name, want, ops = sys.argv[3], data(sys.argv[3]), []
+    for i in range(20):
+        rec = b"%03d;" % i
+        with rados.WriteOpCtx() as op:
+            if i == 0:
+                op.cmpext(data(name)[DAMAGE:DAMAGE + 100], DAMAGE)
+            op.append(rec)
+            ops.append(io.operate_aio_write_op(op, name))
+        want += rec
+    for o in ops:
+        o.wait_for_complete()
+        if o.get_return_value() < 0:
+            sys.exit("a write: error %d" % o.get_return_value())
+    got = io.read(name, 2 * SIZE)
+    if got != want:
+        sys.exit("the writes are in the order %s" % got[SIZE:].decode())
 elif cmd == "again":
     io.write_full(sys.argv[3], data("again"))
     same("written again", io.read(sys.argv[3], SIZE), data("again"))
