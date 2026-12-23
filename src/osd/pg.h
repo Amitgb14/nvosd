@@ -344,8 +344,8 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // place, as the PG is by now: queue it at once. Only for kYes; the others leave
   // nothing (kCancelled: the PG changed, touch nothing). *pieces: those names, to
   // remove if t can be refused (remove_pieces).
-  // kNotNow: no room, or the object changed meanwhile.
-  enum class Stored { kYes, kTooLarge, kNotNow, kCancelled };
+  // kNotNow: no room. kChanged: the object changed meanwhile.
+  enum class Stored { kYes, kTooLarge, kNotNow, kChanged, kCancelled };
   bool owns(const hobject_t& o) const;
   rt::Task<Stored> apply_pushes(const std::vector<PushOp>& pushes, ObjectStore::Transaction& t,
                                 bool* absent = nullptr,

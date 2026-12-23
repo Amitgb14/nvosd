@@ -373,6 +373,7 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
       const Stored s = co_await apply_pushes(mine, t, &absent, &pieces);
       if (s == Stored::kCancelled) co_return -EAGAIN;
       // (Nor would it take another's.)
+      if (s == Stored::kChanged) co_return -ERESTART;
       if (s != Stored::kYes) co_return s == Stored::kNotNow ? -ENOSPC : -E2BIG;
     }
     if (absent || mine.empty()) co_return -ENOENT;

@@ -148,7 +148,7 @@ rt::Task<bool> PG::restore_own_copy(const hobject_t& o, int* why) {
       std::cerr << "pg " << pgid_ << ": restored " << o << " from osd." << s.osd << std::endl;
       co_return true;
     }
-    if (r == -E2BIG || r == -ENOSPC) {  // so it would be from any other
+    if (r == -E2BIG || r == -ENOSPC || r == -ERESTART) {  // so it would be from any other
       if (why) *why = r;
       break;
     }
@@ -178,6 +178,7 @@ rt::Task<bool> PG::repair_unreadable(hobject_t o, bool in_write) {
     if (*alive && !in_write) write_finished(o);
     if (!live()) co_return false;
     if (refused == -ENOSPC) why = "no space to write it again";
+    if (refused == -ERESTART) why = "it changed while it was written again";
     if (refused == -E2BIG) why = "too large to be written again in one transaction";
   }
   if (done) {
@@ -298,7 +299,7 @@ rt::Task<PG::Stored> PG::apply_pushes(const std::vector<PushOp>& pushes,
     } else if (r < 0) {
       std::cerr << "pg " << pgid << ": " << pushes.back().soid
                 << " changed while a copy of it was being stored: that copy is dropped" << std::endl;
-      co_return Stored::kNotNow;
+      co_return Stored::kChanged;
     }
   }
   if (why) {
@@ -493,7 +494,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
           const Stored s = co_await apply_pushes(pushes, t);
           if (s == Stored::kYes) co_return PullResult::kGot;
           if (s == Stored::kCancelled) co_return PullResult::kCancelled;
-          refusals_.refused(oid, whoami_.osd, ceph::mono_clock::now(), s == Stored::kNotNow);
+          refusals_.refused(oid, whoami_.osd, ceph::mono_clock::now(), s != Stored::kTooLarge);
           co_return PullResult::kNotStored;  // tried again later
         }
         const bool bad = unreadable(pushes);
@@ -637,7 +638,7 @@ rt::Task<void> PG::store_push(ceph::ref_t<MOSDPGPush> m) {
   if (s == Stored::kCancelled) co_return;
   if (s != Stored::kYes) {
     osd_.send_to_osd(m->from.osd,
-                     refusal(*m, whoami_, get_osdmap_epoch(), s == Stored::kNotNow));
+                     refusal(*m, whoami_, get_osdmap_epoch(), s != Stored::kTooLarge));
     co_return;
   }
   // (With no wait from here to the queue: our missing set and the object.)
