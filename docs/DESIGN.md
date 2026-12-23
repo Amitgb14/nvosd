@@ -19,7 +19,7 @@ in `bench/results/`.
 | Reads | Not specified | A data cache per core (its size follows `osd_memory_target`; `--cache-mb` fixes it), keyed by disk offset and dropped when blocks are freed: repeat reads need no I/O. Reads return the buffers the disk read into (no copy), from a pool of reused large buffers. |
 | Checksums | crc32c per 4K block, checked on every read | crc32c per data extent in the log record, checked at replay, and handed to the messenger with whole-extent reads so frames need no second pass. Checked on every read from the disk, 4K block by block; a bad read is repeated, then the object is repaired from a replica (see "The store"). Deep scrub reads every copy from the disk, checks it against these checksums and compares the replicas. |
 | Durability | PLP NVMe only, no flush | Three modes: PLP and lab (no flushes), flush (group `fdatasync`). |
-| Full device | Reserves for peering and deletes | The OSD reports its fullest core's region to the cluster, and drops client writes (not deletes that write nothing else) past `osd_failsafe_full_ratio`, as classic OSDs do; those the client would not send again get ENOSPC. It reports nearfull, backfillfull and full to the monitors (`MOSDFull`), so `ceph health` shows OSD_NEARFULL/OSD_FULL and pools are flagged full as with classic OSDs. The index takes its space from the same region as the data and counts as used. The store keeps some of the region (1/64, at most 16 MiB, or more when index entries are large) for checkpoints, and half of that for small commits: past it a commit gets -ENOSPC, and deletes are still taken. |
+| Full device | Reserves for peering and deletes | The OSD reports its fullest core's region to the cluster, and drops client writes (not deletes that write nothing else) past `osd_failsafe_full_ratio`, as classic OSDs do; those the client would not send again get ENOSPC. The same happens to a write that its store, or a replica's, has no room for, before the PG log has it. See "Full OSDs". It reports nearfull, backfillfull and full to the monitors (`MOSDFull`), so `ceph health` shows OSD_NEARFULL/OSD_FULL and pools are flagged full as with classic OSDs. The index takes its space from the same region as the data and counts as used, with what its next checkpoint needs. |
 | Network | msgr2 on io_uring sockets | Own msgr2 server on the reactor using Ceph's frame code; between OSDs, sessions that survive a connection reset (see "Connections between OSDs"); monitor traffic on Ceph's `MonClient` and `AsyncMessenger`. |
 | Replication | Primary-copy, replicas sent first | As designed: one `MOSDRepOp`, built once, sent to both replicas before the local commit; ack after all copies are durable. Up to 4 plain writes to one object commit at once (pipelined); readers, class calls and other ops wait for them. (Class calls were pipelined until 7ea4cc1, which left rbd object maps invalid under load.) |
 | Client fan-out (M5) | Replicas ack the client | Done: with our client, each replica acks the client directly, one network hop less per write. |
@@ -29,7 +29,7 @@ in `bench/results/`.
 | Client capabilities | cephx caps enforced as `ceph-osd` does | Every client op is checked against its key's osd caps with Ceph's `OSDCap` (`src/osd/op_caps.cc`); refused ops get EPERM, and caps that are missing or do not parse allow nothing. Stricter than `ceph-osd` here: a grant with an object prefix never allows a listing, whatever locator key the client sends; a client's id must be its ticket's; op codes that neither read nor write need a write cap; caps followed by other bytes count as broken. A connection keeps the caps it was opened with, as with classic OSDs. Whatever the caps, a client cannot reach a PG's own object (empty name), write at a snapshot or over a clone, answer a notify through another object, or use another client's id. Whether a message writes is decided by its ops, never by `CEPH_OSD_FLAG_WRITE`, also for duplicates, scrub and a full store. Classes must be in `osd_class_load_list`, read when the first class is called: a change needs a restart. |
 | Fencing | Blocklisted clients refused as `ceph-osd` does | Every client op is checked against the OSD map's blocklist (address and nonce, whole address, range) and refused with EBLOCKLISTED (`src/osd/fence.h`): when it comes, and once more just before its write gets its place in the PG log. Ops that wait in between (for a map, their PG, an object, a scrub) are marked when a map with the entry comes, and stay refused if the entry is removed or expires while they wait; `ceph-osd` would run them then. What was under way before is ordered before anything of the new owner, whose ops carry the epoch of the map with the entry and wait until the OSD has it. Listings are refused too. Blocklisted clients' watches are dropped. Clients are known by the address they give themselves (`IP:0/nonce`, the same after a reconnect), as in `ceph-osd`: in watches, locks, for object classes and in the blocklist. It is the client's word: one that lies can dodge the blocklist, or take a lock in another client's name, so that breaking the lock fences that one; with the address `IP:0/0` even every client on that IP, as such an entry stands for the whole address. Fencing stops clients that do not know they have lost their lock, not hostile ones: take away their key for that. Upgrading from a build without it: "Fencing after an upgrade". The capabilities' network check goes by the socket's address. |
 | Placement | CRUSH as classic OSDs | `crush_location` and `osd_crush_update_on_start` honoured at start, so a restarted OSD stays where it was put. |
-| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (19), msgr2 against misbehaving peers and its sessions (12), messages between OSDs while connections are cut (31), client capabilities and what no client may do (36), fencing (20), OSD placement and full state (8), heartbeats (8), booting (20), objects as recovery sends them (8), which reply answers which recovery or scrub request (20), which OSD an object is pulled from, and when again (16), a backfill while clients write, delete and make objects again (7), the order of ops that wait or start again (36), scrub's comparison and chunks (9) and store (82: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/caps-check.sh` (client capabilities), `scripts/fence-check.sh` (blocklisted clients), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
+| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (18), msgr2 against misbehaving peers and its sessions (12), messages between OSDs while connections are cut (31), client capabilities and what no client may do (34), OSD placement and full state (8), the room in replicas' stores (6), heartbeats (8), booting (20), objects as recovery sends them (8), which reply answers which recovery or scrub request (18), which OSD an object is pulled from, and when again (16), the order of ops that wait or start again (26), scrub's comparison (5) and store (82: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, stores filled to the end, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/caps-check.sh` (client capabilities), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
 | Memory allocator | Not specified | tcmalloc, as `ceph-osd` uses. |
 
 | Milestone | State |
@@ -269,6 +269,7 @@ nobody has yet run them from scratch on another machine.
 | Different logs | `scripts/small-log-check.sh OLD_NVOSD_OSD` | an object that one OSD's log cannot take: backfill, recovery and repair go on with the others. Needs a build from before the limits, and a cluster of `quickstart.sh --size 3 --cores 1` |
 | Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9 of one OSD and of all at once, scrub, a primary with unreadable copies, client reads of damaged copies, a recovery source without the object, resent writes, thrash (with `mon_osd_min_down_reporters` at 1 meanwhile, put back after); every object checked against a model. With `M4_CUT=100` the OSDs also cut the connections between them at random meanwhile |
 | PG log size | `scripts/pg-log-check.sh` (`quickstart.sh --size 2 --cores 8`) | logs of thousands of entries with names of 2 KiB, on the smallest store log: merged by a replica and by a primary, divergent, written while the OSD is killed; and a backfill that removes 9000 objects |
+| Full OSDs | `scripts/full-check.sh`, on a cluster of its own with small stores (`quickstart.sh --osds 3 --size 2`) | pools filled with omap (small, middle, large values), data, and all of it, until writes are refused: no OSD stops, also when one restarts, what was acked is there, and deletes give the space back; `recovery_toofull` and `backfill_toofull` |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
 | Cost of a change | `bench/write-cost.sh cpu\|iops BEFORE AFTER` | 4 KiB overwrites at QD1, 16 and 64 with two builds of `nvosd-osd` in turn: CPU time per write or IOPS, and how far off the difference can be. For single steps of a write without a cluster: `build/nvosd/tools/bench/nvosd-op-cost` |
 | Fan-out | `build/nvosd/tools/bench/nvosd-bench --pool nv3 --qd 1 --mode both` | with and without client fan-out |
@@ -469,7 +470,7 @@ else (B-tree, allocation, extent placement) is kept off this path.
   - *Tests* inject errors that pass or stay with `Store::inject_data_error`
     and `inject_index_error`; there is none, and no cost, unless asked for.
 - **Space**: reserves so peering and deletes can still run when the device
-  is full.
+  is full (see "Full OSDs").
 
 Open: whether checkpoint writes need their own NVMe queue to keep them away
 from the hot path.
@@ -480,7 +481,8 @@ from the hot path.
 
 - **Tree**: one per shard, in the data region next to the data. Pages are
   4 KiB (more when one entry is larger), written once to fresh blocks, each
-  named in its parent with its crc32c. Entries: an object (size, xattrs,
+  named in its parent with its crc32c. A checkpoint leaves a page with one large
+  entry as it is when only entries next to it change. Entries: an object (size, xattrs,
   small extent maps), a segment of a large extent map, one omap key, the
   counts of a group of blocks that clones share. A rename does not move the omap
   or extents.
@@ -600,10 +602,57 @@ Known limits:
   that serves the commits.
 - A store nearly full refuses a transaction whose changes to the index need
   more pages than are left, also a very large delete: delete in smaller ones.
-  With much omap that comes before `osd_failsafe_full_ratio` (at 60% of a 1 GiB
-  store written with 10 MiB values, 72% with 100-byte ones), and an OSD whose
-  store refuses a commit stops: nothing checks this before the write is sent to
-  the replicas yet.
+  What they need is counted for the worst case, every key in a leaf of its own:
+  a thousand new keys at once ask for some 30 MiB.
+
+### Full OSDs
+
+(`Store::Impl::have_room()`, `Store::admit()`, `Store::fullness()`,
+`Osd::room_for_write()`, `src/osd/peer_room.h`.)
+
+A checkpoint writes the changed pages of the index anew while the old ones are
+still in use, and must never fail for want of space. So a commit is refused
+(-ENOSPC) when its data, the pages all changes since the last checkpoint may
+take, and a reserve do not fit. The OSD stops when a commit fails: the PG log
+and the other replicas have the write by then. Hence:
+
+- **How full**: `Store::fullness()` is what statfs, `MOSDFull` and the failsafe
+  check go by. It counts the blocks in use, less what the next checkpoint
+  frees, and the changes in memory, the reserve (1/64 of the region, 256 KiB to
+  16 MiB) and as much again to spare. (BlueStore's statfs, too, counts its
+  omap; its RocksDB has room of its own to compact in.) A store of 1 GiB per
+  core or more says some 32 MiB per core more than it holds.
+- **Room for a write**: after a client op ran and before it gets its log entry,
+  the primary asks its store for room for exactly what the op changes (a clone
+  copies the omap), the log entry and the log's trim, with the spare part on
+  top. Commits not yet in the index count too, so many PGs of a core at once
+  do not get the same room. Mostly one comparison settles it. Else the op waits
+  for up to two checkpoints, and then is dropped (past the failsafe ratio, when
+  the client sends it again) or gets ENOSPC.
+- **Replicas**: each `MOSDRepOpReply` says how much more the replica takes from
+  that PG: a quarter of its room up to the failsafe ratio, over its PGs. The
+  primary keeps the bytes on their way within it, one write at a time if the
+  share is less than that, and refuses writes when a replica is full. The
+  number is in `result`; `ceph-osd` and older builds send 0, which means
+  nothing is known, and ignore it. After 2 s it counts as old, and the OSD
+  map's full bits say if the next write goes alone, to ask again. A write that
+  still finds no room on a replica waits there, and so do those of its PG
+  behind it: that PG stands still until something else frees space.
+- **Accepted all the same**: deletes, peering, the PG log, and repops may use
+  the spare part and the reserve. Near full a write trims 200 log entries at
+  most. An OSD that an older build filled until it stopped starts, says that it
+  is full, and takes deletes.
+- **After deletes**: removed omap is free at the next checkpoint. A store over
+  half full makes one after a quiet second, and over 85% one a second.
+- **Recovery and backfill**: a backfill is refused when the target's core
+  would pass the backfillfull ratio with the bytes it and others under way will
+  bring, and stops when it has passed it (`backfill_toofull`). Recovery stops
+  when the map has an OSD of the PG full (`recovery_toofull`). Objects that are
+  on their way wait for room.
+
+Not covered: new PGs beyond what a checkpoint's header holds
+(`colls_fit()`), and an OSD map larger than 16 KiB when only deletes still
+fit.
 
 ## Replication and peering
 
