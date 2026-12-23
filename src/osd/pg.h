@@ -337,6 +337,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
                     bool* absent = nullptr);
   void remove_with_clones(const hobject_t& head, ObjectStore::Transaction& t);
   void send_push_reply(ceph::ref_t<MOSDPGPush> m);
+  bool push_stored(const hobject_t& oid, pg_shard_t peer, const Message& reply);
   // Recovery and backfill coroutines stop at an interval change (gen) or
   // when the PG goes (alive).
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
@@ -345,7 +346,11 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   PendingReplies replies_;
   std::map<hobject_t, std::shared_ptr<rt::Event>> recovering_;
   ReadErrors read_errors_;  // logged in this interval
-  std::map<pg_shard_t, hobject_t> backfill_started_;  // per target: pushed up to
+  std::map<pg_shard_t, hobject_t> backfill_started_;  // per target: listed up to
+  // Of these, the heads that are not pushed yet, or that the target could not
+  // store: writes to them do not go there (a clone of an object that is not
+  // there would stop the target).
+  std::map<pg_shard_t, std::set<hobject_t>> backfill_pending_;
 
   // ---- scrub (scrub.cc)
   rt::Task<void> scrub_loop(bool deep, bool repair);

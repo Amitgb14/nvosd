@@ -395,6 +395,7 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
   osd->send_to_osd(bad.osd, m);
   auto reply = co_await req.reply();
   if (!live() || !reply) co_return -EAGAIN;
+  if (!push_stored(o, bad, *reply)) co_return -EFBIG;
   read_errors_.repaired(o, bad.osd);
   co_return 0;
 }
