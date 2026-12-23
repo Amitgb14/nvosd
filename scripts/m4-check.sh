@@ -12,6 +12,9 @@
 #   backfill  each OSD in turn: it missed more writes than the PG log keeps
 #   crash     SIGKILL of an OSD during writes; then SIGKILL of a recovery
 #             source while another OSD recovers from it
+#   outage    SIGKILL of all OSDs at once during writes: they come up again
+#             without help, and the writes go on; so does an OSD started
+#             while noup was set
 #   scrub     deep scrub finds damage made offline on replica copies (data,
 #             xattr, omap, a deleted copy, bytes changed on the disk under
 #             the store; nvosd-store), repair fixes it, a new deep scrub
@@ -24,7 +27,7 @@
 #             with no errors and every OSD checked alone
 # The OSDs run with a 20-entry PG log during the check (so backfill is
 # reachable) and are restarted with their usual settings at the end.
-#   scripts/m4-check.sh [recovery|backfill|crash|scrub|readerr|thrash|all]   (default all)
+#   scripts/m4-check.sh [recovery|backfill|crash|outage|scrub|readerr|thrash|all]   (default all)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
@@ -39,7 +42,12 @@ A=${OSDS[0]} B=${OSDS[1]} C3=${OSDS[2]}
 D() { timeout 1800 podman exec nvosd-mon python3 /tmp/m4-data.py $POOL /tmp/m4.json "$@"; }
 ok() { echo "ok   $*"; }
 fail() { echo "FAIL $*"; exit 1; }
-stop() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; }
+stop() {  # a clean stop: the map must have it down once it is gone
+  local dump
+  scripts/test-cluster.sh nvosd-stop "$1" >/dev/null
+  dump=$(c osd dump) || fail "ceph osd dump"
+  ! grep -q "^osd\.$1 up " <<<"$dump" || fail "osd.$1 is still up after a clean stop"
+}
 kill9() {  # SIGKILL, and wait until it is gone
   local pid
   pid=$(cat "build/osd$1.pid")
@@ -177,6 +185,43 @@ if [[ $WHAT == all || $WHAT == crash ]]; then
   verify_alone "$C3"
   verify_alone "$A"
   ok "SIGKILL of osd.$A while osd.$C3 recovers"
+fi
+
+if [[ $WHAT == all || $WHAT == outage ]]; then
+  # Nobody is left to report the others: the map still has all of them up.
+  for r in 1 2; do
+    rm -f build/outage-over  # writes go on until all is over
+    (while [[ ! -e build/outage-over ]]; do D mutate 300 >/dev/null || exit 1; done) &
+    w=$!
+    sleep 1.5
+    mapfile -t pids < <(for o in "${OSDS[@]}"; do cat "build/osd$o.pid"; done)
+    kill -9 "${pids[@]}"
+    for p in "${pids[@]}"; do while kill -0 "$p" 2>/dev/null; do sleep 0.1; done; done
+    # Round 2: one OSD comes back alone, and long before the others.
+    for o in "${OSDS[@]}"; do start_small "$o"; [[ $r == 2 && $o == "$A" ]] && sleep 8; done
+    for o in "${OSDS[@]}"; do
+      for _ in $(seq 60); do grep -q "^osd.$o is up in epoch" "build/osd$o.log" && break; sleep 1; done
+      grep -q "^osd.$o is up in epoch" "build/osd$o.log" || { kill "$w"; fail "osd.$o did not come up again"; }
+    done
+    sleep 2
+    touch build/outage-over
+    wait $w || fail "writes across the SIGKILL of all OSDs"
+    wait_clean || fail "not clean after the SIGKILL of all OSDs"
+    D verify >/dev/null || fail "data after the SIGKILL of all OSDs"
+  done
+  for v in "${OSDS[@]}"; do verify_alone "$v"; done
+  ok "SIGKILL of all OSDs at once"
+  # A boot that the monitors ignore (noup) is sent again.
+  c osd set noup >/dev/null 2>&1
+  stop "$B"
+  start_small "$B" &  # (waits until it is up)
+  w=$!
+  sleep 8
+  c osd dump | grep -q "^osd.$B down" || fail "osd.$B is up in spite of noup"
+  c osd unset noup >/dev/null 2>&1
+  wait $w || fail "osd.$B did not come up after noup"
+  wait_clean || fail "not clean after noup"
+  ok "a boot ignored for noup is sent again"
 fi
 
 if [[ $WHAT == all || $WHAT == scrub ]]; then
