@@ -479,8 +479,9 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
   trim_lower_bound_ = st.trim_lower_bound;
   std::map<spg_t, PeeringCtx> ctxs;
   for (auto& next : maps) {
+    const epoch_t prev = map_ ? map_->get_epoch() : 0;
     map_ = next;
-    accepted_.on_map(*next);
+    accepted_.on_map(*next, prev);
     maps_[next->get_epoch()] = next;
     while (maps_.size() > kMapsKept) maps_.erase(maps_.begin());
     for (auto& [id, pg] : pgs_) pg->advance_map(next, ctxs[id]);
@@ -1491,7 +1492,9 @@ void Osd::handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message>
     if (!err.empty())
       ldout(cct_, 1) << c->peer_entity() << " at " << c->peer_addr()
                      << " may run no ops: " << err << dendl;
-    c->fence = std::make_shared<ClientFence>(c->peer_ident_addrs());
+    c->fence = std::make_shared<ClientFence>(c->peer_ident_addrs(), [w = std::weak_ptr(c)] {
+      if (auto c = w.lock()) c->close();
+    });
   }
   int t = target_core(*m);
   if (t == int(shard_)) {
@@ -1643,7 +1646,7 @@ void Osd::handle_peering_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Messa
 
 void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
                       std::shared_ptr<AcceptedOp> accepted, uint64_t seq) {
-  if (stopping_ || c->closed()) return;
+  if (stopping_ || c->closed() || c->fence->dropped()) return;
   // Here, before the op is held or run: an error must not leave a task.
   if (std::string err; !finish_op_decode(*op, &err)) {
     ldout(cct_, 1) << "closing " << c->peer_entity() << " at " << c->peer_addr()
@@ -1822,6 +1825,11 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     else
       reply(d.rc, d.v, d.uv);
   };
+  // It may not start any more (fence.h).
+  auto stop = [&](const char* when) {
+    OPTRACE(op, (accepted->fenced ? "refused: blocklisted " : "dropped: a gap in the maps ") << when);
+    if (accepted->fenced) reply(-EBLOCKLISTED, eversion_t(), 0);
+  };
   const epoch_t interval = pg->ps().get_info().history.same_interval_since;
   auto& held = held_[spg];  // only until the first wait: the PG may go
   if (auto d = find_logged(pg)) {
@@ -1896,10 +1904,9 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   }
   // Fenced off while it waited. (Also for a write that turns out to be in the
   // log already: as ceph-osd, which looks at the blocklist first.)
-  if (accepted->fenced) {
+  if (accepted->stopped()) {
     unlock_obj(oid, l);
-    OPTRACE(op, "refused: blocklisted while it waited");
-    reply(-EBLOCKLISTED, eversion_t(), 0);
+    stop("while it waited");
     co_return;
   }
   // Again: the first copy of a resent write may have been waiting (for a
@@ -1958,10 +1965,9 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     co_return;
   }
   // The last time it waited before its write is in the log.
-  if (accepted->fenced) {
+  if (accepted->stopped()) {
     unlock_obj(oid, l);
-    OPTRACE(op, "refused: blocklisted while it ran");
-    reply(-EBLOCKLISTED, eversion_t(), 0);
+    stop("while it ran");
     co_return;
   }
   eversion_t v(epoch(), w.user_version);
@@ -2028,7 +2034,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   if (r >= 0 && w.ctx) {  // watch effects, after the reply (as Ceph orders them)
     if (w.info.existed && !w.ctx->exists) watches_->object_removed(oid);
     // Fenced off while its write committed: its watches are gone already.
-    if (!accepted->fenced) watches_->apply(*w.ctx, op->get_source(), c);
+    if (!accepted->stopped()) watches_->apply(*w.ctx, op->get_source(), c);
   }
   if (g_lat_enabled && w.writes)
     g_write_lat.total.add(

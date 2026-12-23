@@ -15,11 +15,14 @@
 // over all the same.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <boost/intrusive/list.hpp>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "msg/msg_types.h"
 #include "osd/OSDMap.h"
@@ -32,7 +35,9 @@ namespace nvosd::osd {
 // lost its lock and does not know, not one that lies.
 class ClientFence {
  public:
-  explicit ClientFence(entity_addrvec_t addrs) : addrs_(std::move(addrs)) {}
+  // close: closes the connection, from any core.
+  explicit ClientFence(entity_addrvec_t addrs, std::function<void()> close = nullptr)
+      : addrs_(std::move(addrs)), close_(std::move(close)) {}
 
   // Whether one of them is in m's blocklist: by address and nonce, whole
   // address, or range. Any core; the answer for the last map is kept, as a
@@ -46,8 +51,18 @@ class ClientFence {
     return r;
   }
 
+  // Whether the client was listed meanwhile cannot be known (a gap in the
+  // maps). End the connection, and none of its ops may start from now on, on
+  // any core: the client sends them again, in order and with a newer map.
+  void drop() const {
+    if (!dropped_.exchange(true) && close_) close_();
+  }
+  bool dropped() const { return dropped_.load(); }
+
  private:
   const entity_addrvec_t addrs_;
+  const std::function<void()> close_;
+  mutable std::atomic<bool> dropped_{false};
   mutable std::atomic<uint64_t> known_{~uint64_t(0)};  // epoch << 1 | listed
 };
 
@@ -58,6 +73,8 @@ struct AcceptedOp : boost::intrusive::list_base_hook<
   const std::shared_ptr<const ClientFence> client;
   const epoch_t sent;   // the client's map when it sent the op
   bool fenced = false;  // refuse it: listed in a map that came since
+  // It must not start: refuse it if fenced, else forget it.
+  bool stopped() const { return fenced || client->dropped(); }
 };
 
 // Those of one core.
@@ -70,10 +87,16 @@ class AcceptedOps {
   }
   // The core has a new map: before anything runs with it. Every map, in
   // order, as an entry may be gone in the next one. (Not one that the client
-  // had passed when it sent the op: it knew then.)
-  void on_map(const OSDMap& m) {
-    for (auto& op : ops_)
+  // had passed when it sent the op: it knew then.) prev: the epoch of the
+  // core's map before. If the monitors had trimmed some in between, an entry
+  // may have come and gone in one of these.
+  void on_map(const OSDMap& m, epoch_t prev) {
+    std::vector<std::shared_ptr<const ClientFence>> unsure;
+    for (auto& op : ops_) {
       if (!op.fenced && m.get_epoch() >= op.sent) op.fenced = op.client->listed(m);
+      if (!op.fenced && std::max(prev + 1, op.sent) < m.get_epoch()) unsure.push_back(op.client);
+    }
+    for (auto& c : unsure) c->drop();
   }
   bool empty() const { return ops_.empty(); }
 

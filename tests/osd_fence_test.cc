@@ -186,14 +186,19 @@ struct AcceptedTest : ::testing::Test {
   AcceptedOps ops;
   std::shared_ptr<const ClientFence> a = std::make_shared<ClientFence>(addrs("10.0.0.1:0/77")),
                                      b = std::make_shared<ClientFence>(addrs("10.0.0.1:0/78"));
+  epoch_t had = maps.m->get_epoch();  // the core's map
+  void on_map(const OSDMap& m) {
+    ops.on_map(m, had);
+    had = m.get_epoch();
+  }
 };
 
 TEST_F(AcceptedTest, TheWaitingOpsOfTheClientOnly) {
   const epoch_t e = maps.m->get_epoch();
   auto a1 = ops.add(a, e), a2 = ops.add(a, e - 1), b1 = ops.add(b, e);
-  ops.on_map(maps.other());
+  on_map(maps.other());
   EXPECT_FALSE(a1->fenced || a2->fenced || b1->fenced);
-  ops.on_map(maps.add("10.0.0.1:0/77"));
+  on_map(maps.add("10.0.0.1:0/77"));
   EXPECT_TRUE(a1->fenced && a2->fenced);
   EXPECT_FALSE(b1->fenced);
 }
@@ -201,12 +206,12 @@ TEST_F(AcceptedTest, TheWaitingOpsOfTheClientOnly) {
 // It waited longer than the entry lasted.
 TEST_F(AcceptedTest, StayFencedWhenTheEntryIsGone) {
   auto op = ops.add(a, maps.m->get_epoch());
-  ops.on_map(maps.add("10.0.0.1:0/77"));
-  ops.on_map(maps.rm("10.0.0.1:0/77"));
+  on_map(maps.add("10.0.0.1:0/77"));
+  on_map(maps.rm("10.0.0.1:0/77"));
   EXPECT_TRUE(op->fenced);
   // One that comes now is not.
   auto later = ops.add(a, maps.m->get_epoch());
-  ops.on_map(maps.other());
+  on_map(maps.other());
   EXPECT_FALSE(later->fenced);
 }
 
@@ -214,18 +219,18 @@ TEST_F(AcceptedTest, StayFencedWhenTheEntryIsGone) {
 TEST_F(AcceptedTest, NotForAnEntryTheClientHadPassed) {
   auto op = ops.add(a, maps.m->get_epoch() + 2);
   auto old = ops.add(a, maps.m->get_epoch());
-  ops.on_map(maps.add("10.0.0.1:0/77"));
-  ops.on_map(maps.rm("10.0.0.1:0/77"));
+  on_map(maps.add("10.0.0.1:0/77"));
+  on_map(maps.rm("10.0.0.1:0/77"));
   EXPECT_FALSE(op->fenced);
   EXPECT_TRUE(old->fenced);
-  ops.on_map(maps.add("10.0.0.1:0/77"));
+  on_map(maps.add("10.0.0.1:0/77"));
   EXPECT_TRUE(op->fenced);
 }
 
 // The map it waits for is the one with the entry.
 TEST_F(AcceptedTest, ListedInTheMapItWasSentWith) {
   auto op = ops.add(a, maps.m->get_epoch() + 1);
-  ops.on_map(maps.add("10.0.0.1:0/77"));
+  on_map(maps.add("10.0.0.1:0/77"));
   EXPECT_TRUE(op->fenced);
 }
 
@@ -237,11 +242,11 @@ TEST_F(AcceptedTest, FinishedOpsAreForgotten) {
   EXPECT_FALSE(ops.empty());
   copy.reset();
   EXPECT_TRUE(ops.empty());
-  ops.on_map(maps.add("10.0.0.1:0/77"));
+  on_map(maps.add("10.0.0.1:0/77"));
   std::vector<std::shared_ptr<AcceptedOp>> many;
   for (int i = 0; i < 1000; ++i) many.push_back(ops.add(i % 2 ? a : b, 1));
   std::erase_if(many, [n = 0](auto&) mutable { return n++ % 3 == 0; });
-  ops.on_map(maps.other());
+  on_map(maps.other());
   for (auto& o : many) EXPECT_EQ(o->fenced, o->client == a);
   many.clear();
   EXPECT_TRUE(ops.empty());
@@ -254,6 +259,56 @@ TEST_F(AcceptedTest, OpsMayOutliveTheCore) {
     op = gone.add(a, 1);
   }
   op.reset();
+}
+
+// The monitors had trimmed maps that we miss: an entry may have come and gone
+// in one. The client starts over, with all its ops.
+TEST_F(AcceptedTest, AGapInTheMaps) {
+  int closed = 0;
+  auto c = std::make_shared<ClientFence>(addrs("10.0.0.1:0/79"), [&] { ++closed; });
+  auto o1 = ops.add(c, had), o2 = ops.add(c, had), b1 = ops.add(b, had + 3);
+  on_map(maps.other());
+  EXPECT_FALSE(o1->stopped());
+  maps.add("10.0.0.1:0/79");
+  on_map(maps.rm("10.0.0.1:0/79"));
+  EXPECT_FALSE(o1->fenced);  // not known: it must not be told so
+  EXPECT_TRUE(o1->stopped() && o2->stopped());
+  EXPECT_EQ(closed, 1);
+  // Sent with the map after the gap: nothing in it was missed.
+  EXPECT_FALSE(b1->stopped());
+  // What the same connection had sent after it stops too: the order is kept.
+  EXPECT_TRUE(ops.add(c, had)->stopped());
+  auto again = std::make_shared<ClientFence>(addrs("10.0.0.1:0/79"));
+  auto o3 = ops.add(again, had);
+  on_map(maps.other());
+  EXPECT_FALSE(o3->stopped());
+}
+
+TEST_F(AcceptedTest, AGapThatTheClientHadPassedInPart) {
+  auto just = ops.add(a, had + 3), before = ops.add(b, had + 2);
+  maps.other();
+  maps.other();
+  on_map(maps.other());
+  EXPECT_FALSE(just->stopped());   // it knew all but the map that came now
+  EXPECT_TRUE(before->stopped());  // sent with a map that we never saw
+}
+
+TEST_F(AcceptedTest, AGapAndListedAfterIt) {
+  auto op = ops.add(a, had);
+  maps.other();
+  on_map(maps.add("10.0.0.1:0/77"));
+  EXPECT_TRUE(op->fenced);
+  EXPECT_FALSE(a->dropped());  // it is told
+}
+
+// Closing a connection may end its ops.
+TEST_F(AcceptedTest, OpsThatEndWithTheConnection) {
+  std::vector<std::shared_ptr<AcceptedOp>> held;
+  auto c = std::make_shared<ClientFence>(addrs("10.0.0.1:0/79"), [&] { held.clear(); });
+  for (int i = 0; i < 10; ++i) held.push_back(ops.add(c, had));
+  maps.other();
+  on_map(maps.other());
+  EXPECT_TRUE(held.empty() && ops.empty());
 }
 
 TEST(Fence, MapsThatMayListMore) {
