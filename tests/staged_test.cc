@@ -465,38 +465,42 @@ TEST_F(StagedTest, WhatOneRecordTakesIsNotRefused) {
 // this one. It made the PG again (0: with its guard; and objects of the list
 // were written since), or the PG went (1: also with such an object, of a PG
 // that came after it), or it only looked (2: the list still counts).
-class StagedOlderTest : public StagedTest, public ::testing::WithParamInterface<int> {};
-TEST_P(StagedOlderTest, ListOfAnotherTime) {
-  const int removals = 1200, what = GetParam();
-  auto listed = [](int i) { return obj("d" + long_name(i)); };
-  run([&]() -> rt::Task<void> {
-    auto s = co_await make(128 << 20);
-    for (int i = 0; i < removals;) {
+class StagedOlderTest : public StagedTest, public ::testing::WithParamInterface<int> {
+ protected:
+  static constexpr int removals = 1200;
+  const int what = GetParam();
+  static hobject_t listed(int i) { return obj("d" + long_name(i)); }
+  // The store after the crash and the older build, and meta's omap there.
+  Omap older() {
+    run([&]() -> rt::Task<void> {
+      auto s = co_await make(128 << 20);
+      for (int i = 0; i < removals;) {
+        Txn t;
+        for (int k = 0; k < 100 && i < removals; ++k) t.write(listed(i++), 0, bl("divergent"));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+      Txn t = log_txn(1500, 0, 0, "new");
+      for (int i = 0; i < removals; ++i) t.remove(listed(i));
+      Staged how = staged();
+      how.after_commit = [&] { return omap(*s, kMeta).count(std::string(info_key)) == 0; };  // the switch
+      EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), how), -ECANCELED);
+    });
+    Omap left;
+    run([&]() -> rt::Task<void> {  // the older build
+      auto s = co_await open();
+      EXPECT_EQ(omap(*s, kMeta).count(kGuard), 0u);
       Txn t;
-      for (int k = 0; k < 100 && i < removals; ++k) t.write(listed(i++), 0, bl("divergent"));
+      if (what == 0) t.omap_setkeys(kMeta, {{std::string(info_key), bl("again")}, {kGuard, bl("vagain")}});
+      if (what == 1) t.remove(kMeta);
+      if (what < 2) t.write(listed(7), 0, bl("acked"));
+      else t.touch(obj("w"));
       EXPECT_EQ(co_await s->commit(std::move(t)), 0);
-    }
-    Txn t = log_txn(1500, 0, 0, "new");
-    for (int i = 0; i < removals; ++i) t.remove(listed(i));
-    Staged how = staged();
-    how.after_commit = [&] { return omap(*s, kMeta).count(std::string(info_key)) == 0; };  // the switch
-    EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), how), -ECANCELED);
-  });
-  Omap left;
-  run([&]() -> rt::Task<void> {  // the older build
-    auto s = co_await open();
-    EXPECT_EQ(omap(*s, kMeta).count(kGuard), 0u);
-    Txn t;
-    if (what == 0) t.omap_setkeys(kMeta, {{std::string(info_key), bl("again")}, {kGuard, bl("vagain")}});
-    if (what == 1) t.remove(kMeta);
-    if (what < 2) t.write(listed(7), 0, bl("acked"));
-    else t.touch(obj("w"));
-    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
-    left = omap(*s, kMeta);
-  });
-  run([&]() -> rt::Task<void> {
-    auto s = co_await open();
-    EXPECT_EQ(co_await store::recover_staged(*s), 1);
+      left = omap(*s, kMeta);
+    });
+    return left;
+  }
+  rt::Task<void> right(Store& s_, const Omap& left) {
+    Store* s = &s_;
     int n = 0;
     for (int i = 0; i < removals; ++i) n += s->lookup(listed(i)) != nullptr;
     EXPECT_EQ(n, what < 2 ? removals : 0);
@@ -510,10 +514,47 @@ TEST_P(StagedOlderTest, ListOfAnotherTime) {
     }
     EXPECT_EQ(s->lookup(kMeta) != nullptr, what != 1);  // (not made again)
     EXPECT_EQ(leftovers(*s), 0);
+  }
+};
+TEST_P(StagedOlderTest, ListOfAnotherTime) {
+  const Omap left = older();
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_EQ(co_await store::recover_staged(*s), 1);
+    co_await right(*s, left);
     EXPECT_EQ(co_await store::recover_staged(*s), 0);
     co_await sound(*s);
     co_await s->close();
   });
+}
+// Killed as it decides about the list, or acts on that: the next start is right.
+TEST_P(StagedOlderTest, KilledAsItDecides) {
+  const Omap left = older();
+  const TempFile old;
+  std::filesystem::copy_file(path, old.path(), std::filesystem::copy_options::overwrite_existing);
+  for (int round = 0; round < 12 && !HasFailure(); ++round) {
+    std::filesystem::copy_file(old.path(), path, std::filesystem::copy_options::overwrite_existing);
+    pid_t p = fork();
+    if (p == 0) {
+      run([&]() -> rt::Task<void> {
+        auto s = co_await open();
+        rt::spawn_fn([&]() -> rt::Task<void> { co_await store::recover_staged(*s); });
+        co_await rt::Reactor::current().sleep_for(std::chrono::microseconds(round * round * 20));
+        kill(getpid(), SIGKILL);
+      });
+      _exit(1);
+    }
+    int st = 0;
+    waitpid(p, &st, 0);
+    EXPECT_TRUE(WIFSIGNALED(st));
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      EXPECT_GE(co_await store::recover_staged(*s), 0) << round;
+      co_await right(*s, left);
+      co_await sound(*s);
+      co_await s->close();
+    });
+  }
 }
 INSTANTIATE_TEST_SUITE_P(MadeAgainGoneSame, StagedOlderTest, ::testing::Values(0, 1, 2));
 
