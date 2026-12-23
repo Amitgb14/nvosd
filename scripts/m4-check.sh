@@ -393,6 +393,16 @@ if [[ $WHAT == all || $WHAT == readerr ]]; then
   sleep 6  # the next stats
   c pg ls-by-pool $POOL | awk -v p="$pg" '$1 == p' | grep -q degraded || fail "$pg lost its missing objects"
   grep -q "$pg.*recovery stalled" build/osd"$prim".log || fail "recovery of $pg did not stall"
+  # Recovery tries again, but does not fill the log with the same errors.
+  told() { grep -c "cannot read" build/osd"$prim".log || true; }
+  stalls() { grep -c "$pg.*recovery stalled.*trying again" build/osd"$prim".log || true; }
+  n=$(told) b=$(stalls)
+  for _ in $(seq 45); do
+    [[ $(stalls) -gt $b ]] && break
+    sleep 1
+  done
+  [[ $(stalls) -gt $b ]] || fail "recovery of $pg does not try again"
+  [[ $n -gt 0 && $(told) == "$n" ]] || fail "osd.$prim logged $n read errors, and $(told) after another try"
   start_small "$r2"
   wait_clean || fail "no recovery once osd.$r2 is back"
   scrub_pool repair || fail "repair did not finish"

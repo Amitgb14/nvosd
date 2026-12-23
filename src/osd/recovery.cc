@@ -57,6 +57,7 @@ void PG::cancel_recovery() {
   ++rec_gen_;
   replies_.cancel_all();
   backfill_started_.clear();
+  read_errors_.clear();
 }
 
 rt::Task<void> PG::commit(ObjectStore::Transaction t) {
@@ -79,7 +80,8 @@ rt::Task<PushOp> PG::build_push(const hobject_t& oid, eversion_t v) {
   auto alive = alive_;
   int err = 0;
   PushOp p = co_await read_push(osd_.store(), oid, v, &err);
-  if (err < 0 && *alive) {
+  // (Once: recovery comes back to it every 30 s.)
+  if (err < 0 && *alive && read_errors_.emplace(p.soid, whoami_.osd).second) {
     get_clog_error() << pgid_ << " cannot read " << p.soid << ": " << cpp_strerror(err);
     std::cerr << "pg " << pgid_ << ": cannot read " << p.soid << ": " << cpp_strerror(err)
               << std::endl;
@@ -370,10 +372,12 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
           apply_pushes(pushes, t);
           co_return PullResult::kGot;
         }
-        std::cerr << "pg " << pgid_ << ": osd." << from.osd
-                  << (unreadable(pushes) ? " cannot read " : " does not have ") << oid
-                  << " to recover" << std::endl;
-        co_return unreadable(pushes) ? PullResult::kReadError : PullResult::kNoCopy;
+        const bool bad = unreadable(pushes);
+        if (!bad || read_errors_.emplace(oid, from.osd).second)
+          std::cerr << "pg " << pgid_ << ": osd." << from.osd
+                    << (bad ? " cannot read " : " does not have ") << oid << " to recover"
+                    << std::endl;
+        co_return bad ? PullResult::kReadError : PullResult::kNoCopy;
       };
       // As Ceph's on_failed_pull: that OSD misses the object too. It is no
       // source any more, gets a copy below once we have one, and the object
