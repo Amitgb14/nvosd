@@ -48,6 +48,10 @@ for t in podman uuidgen cmake ninja g++; do
   command -v "$t" >/dev/null || die "$t not found (see docs/DESIGN.md, 'What a tester needs')"
 done
 (( osds >= 1 && cores >= 1 && size >= 2 )) || die "need --osds >= 1, --cores >= 1, --size >= 2"
+# What an OSD needs for each core (kMinLog in src/osd/write_limits.h): 128 MiB,
+# of what is left of the store after its first MiB and its last block.
+(( (size * 1024 - 2) / cores >= 128 )) ||
+  die "--size $size is too small for --cores $cores: an OSD needs more than 128 MiB for each core"
 if [[ ! -e $D/etc/ceph.conf ]] && podman container exists nvosd-mon 2>/dev/null; then
   die "the container nvosd-mon exists, of a cluster in another directory: remove that first ('$tc up' says where it is)"
 fi

@@ -478,6 +478,20 @@ t_other_checks_leave_reporters() {
   ! grep -Eq "ceph config (set|rm)" "$ST/calls" || no "touched the configuration"
 }
 
+# ---- quickstart ----
+t_quickstart_size_for_cores() {  # before it makes anything
+  local s
+  mkdir -p "$NVOSD_CLUSTER/etc"; touch "$NVOSD_CLUSTER/etc/ceph.conf"  # it stops at the next check
+  for s in "2 16" "2 17" "3 24" "4 32" "2 100000"; do
+    "$R/scripts/quickstart.sh" --no-build --size ${s% *} --cores ${s#* } >"$ST/out" 2>&1; rc=$?
+    expect 1 "size and cores $s"; says "128 MiB for each core"
+  done
+  for s in "2 1" "2 8" "2 15" "3 23" "4 16" "8 2"; do
+    "$R/scripts/quickstart.sh" --no-build --size ${s% *} --cores ${s#* } >"$ST/out" 2>&1; rc=$?
+    expect 1 "size and cores $s"; says "already exists"
+  done
+}
+
 run_case() {
   fresh "$1"
   "$1"
