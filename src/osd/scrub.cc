@@ -259,7 +259,16 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
                   << std::endl;
         get_clog_error() << pgid_ << " shard osd." << s.osd << " " << o << " : "
                          << diff(sig, sigs[auth]);
-        if (repair && good && co_await repair_copy(o, auth, s) == 0) ++fixed;
+        std::optional<uint64_t> version;
+        if (repair && good && s == whoami_ && only_data_bad(sig, sigs[auth])) {
+          co_await osd->store().warm(o);
+          if (!live()) {
+            if (*alive) finish(false);
+            co_return;
+          }
+          if (const auto on = osd->store().lookup(o)) version = on->version;
+        }
+        if (repair && good && co_await repair_copy(o, auth, s, version) == 0) ++fixed;
         if (!live()) {
           if (*alive) finish(false);
           co_return;

@@ -47,6 +47,16 @@ inline Signature sig_of(const ScrubMap& m, const hobject_t& o, bool deep) {
   return s;
 }
 
+// Whether a's data cannot be read, and all else of it is as in auth (attrs:
+// the version, too). Then its data is all that a repair has to replace.
+inline bool only_data_bad(const Signature& a, const Signature& auth) {
+  if (!a.exists || !a.deep || !a.read_error) return false;
+  Signature s = a;
+  s.read_error = false;
+  s.digest = auth.digest;
+  return s == auth;
+}
+
 // What differs, for the cluster log.
 inline std::string diff(const Signature& a, const Signature& auth) {
   if (!a.exists) return "missing";
