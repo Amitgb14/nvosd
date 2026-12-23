@@ -27,7 +27,7 @@ in `bench/results/`.
 | Peering, recovery | Ceph's `PeeringState` unchanged | As designed: peering, recovery, backfill, scrub and repair (M4), snapshots and snap trim. |
 | Object classes | Stock `libcls_rbd` and `libcls_lock` | As designed (M3): the object-class host loads the stock libraries; omap, xattrs and watch/notify work, so librbd runs on nvosd. |
 | Client capabilities | cephx caps enforced as `ceph-osd` does | Every client op is checked against its key's osd caps with Ceph's `OSDCap` (`src/osd/op_caps.cc`); refused ops get EPERM, and caps that are missing or do not parse allow nothing. Stricter than `ceph-osd` here: a grant with an object prefix never allows a listing, whatever locator key the client sends; a client's id must be its ticket's; op codes that neither read nor write need a write cap; caps followed by other bytes count as broken. A connection keeps the caps it was opened with, as with classic OSDs. Whatever the caps, a client cannot reach a PG's own object (empty name), write at a snapshot or over a clone, answer a notify through another object, or use another client's id. Whether a message writes is decided by its ops, never by `CEPH_OSD_FLAG_WRITE`, also for duplicates, scrub and a full store. Classes must be in `osd_class_load_list`, read when the first class is called: a change needs a restart. |
-| Fencing | Blocklisted clients refused as `ceph-osd` does | Every client op is checked against the OSD map's blocklist (address and nonce, whole address, range) and refused with EBLOCKLISTED (`src/osd/fence.h`): when it comes, and once more just before its write gets its place in the PG log. Ops that wait in between (for a map, their PG, an object, a scrub) are marked when a map with the entry comes, and stay refused if the entry is removed or expires while they wait; `ceph-osd` would run them then. What was under way before is ordered before anything of the new owner, whose ops carry the epoch of the map with the entry and wait until the OSD has it. Listings are refused too. Blocklisted clients' watches are dropped. Clients are known by the address they give themselves (`IP:0/nonce`, the same after a reconnect), as in `ceph-osd`: in watches, locks, for object classes and in the blocklist. It is the client's word: one that lies can dodge the blocklist, or take a lock in another client's name, so that breaking the lock fences that one. Fencing stops clients that do not know they have lost their lock, not hostile ones: take away their key for that. Upgrading from a build without it: "Fencing after an upgrade". The capabilities' network check goes by the socket's address. |
+| Fencing | Blocklisted clients refused as `ceph-osd` does | Every client op is checked against the OSD map's blocklist (address and nonce, whole address, range) and refused with EBLOCKLISTED (`src/osd/fence.h`): when it comes, and once more just before its write gets its place in the PG log. Ops that wait in between (for a map, their PG, an object, a scrub) are marked when a map with the entry comes, and stay refused if the entry is removed or expires while they wait; `ceph-osd` would run them then. What was under way before is ordered before anything of the new owner, whose ops carry the epoch of the map with the entry and wait until the OSD has it. Listings are refused too. Blocklisted clients' watches are dropped. Clients are known by the address they give themselves (`IP:0/nonce`, the same after a reconnect), as in `ceph-osd`: in watches, locks, for object classes and in the blocklist. It is the client's word: one that lies can dodge the blocklist, or take a lock in another client's name, so that breaking the lock fences that one; with the address `IP:0/0` even every client on that IP, as such an entry stands for the whole address. Fencing stops clients that do not know they have lost their lock, not hostile ones: take away their key for that. Upgrading from a build without it: "Fencing after an upgrade". The capabilities' network check goes by the socket's address. |
 | Placement | CRUSH as classic OSDs | `crush_location` and `osd_crush_update_on_start` honoured at start, so a restarted OSD stays where it was put. |
 | Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (19), msgr2 against misbehaving peers and its sessions (12), messages between OSDs while connections are cut (31), client capabilities and what no client may do (36), fencing (19), OSD placement and full state (8), heartbeats (8), booting (20), objects as recovery sends them (8), which reply answers which recovery or scrub request (20), which OSD an object is pulled from, and when again (16), a backfill while clients write, delete and make objects again (7), the order of ops that wait or start again (36), scrub's comparison and chunks (9) and store (82: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/caps-check.sh` (client capabilities), `scripts/fence-check.sh` (blocklisted clients), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
 | Memory allocator | Not specified | tcmalloc, as `ceph-osd` uses. |
@@ -857,9 +857,14 @@ rbd lock ls POOL/IMAGE         # Locker: client.4123, ID: "auto 1234...",
                                # Address: (unrecognized address family 0)/0
 ceph tell mon.\* sessions      # the one with "global_id": 4123: its "addrs",
                                # here "addr": "10.0.0.5:0", "nonce": 77
-ceph osd blocklist add 10.0.0.5:0/77
+ceph osd blocklist add 10.0.0.5:0/77 86400
 rbd lock rm --rbd-blocklist-on-break-lock=false POOL/IMAGE "auto 1234..." client.4123
 ```
+
+The entry ends after the time given (in seconds; without one, after an hour:
+`mon_osd_blocklist_default_expire`), and a client that was only frozen writes
+again from then on. End the old client, or its host, before that. If the nonce
+is 0, the entry is for all clients on that IP.
 
 A client that is not among the sessions may still live: the monitors forget one
 that is frozen or cut off after some minutes. The stored lock says on which host
@@ -870,7 +875,20 @@ rados -p POOL getxattr rbd_header.IMAGE_ID lock.rbd_lock > lock
 ceph-dencoder type rados::cls::lock::lock_info_t import lock decode dump_json
 ```
 
-The option of `rbd lock rm` says that it is to blocklist nobody. Locks that
+The option of `rbd lock rm` says that it is to blocklist nobody.
+
+rbd-mirror has such a lock too, for its leader, on the object
+`rbd_mirror_leader` of each mirrored pool. If the daemon that was the leader
+died before the upgrade, the others go on waiting and there is no new leader.
+Fence the old one as above, then remove its lock with `rados` (`rbd lock` is for
+images only); another daemon becomes the leader by itself:
+
+```
+rados -p POOL lock info rbd_mirror_leader rbd_lock     # "name": "client.4123", "cookie": "auto 1234..."
+rados -p POOL lock break rbd_mirror_leader rbd_lock client.4123 --lock-cookie "auto 1234..."
+```
+
+(The commands were tried on such a lock, rbd-mirror itself was not.) Locks that
 end by themselves (with a duration) do so as before.
 
 ## Testing correctness
