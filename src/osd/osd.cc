@@ -1310,7 +1310,8 @@ void Osd::pg_interval_change(spg_t pgid) {
   waiting_for_pg_.erase(pgid);
   // The clients watch at the new primary. What is left here would hold up
   // notifies, should the PG come back to us.
-  if (pg) watches_->discard(objects_of(*pg));
+  if (pg && WatchRegistry::moved_away(pg->ps().get_primary().osd, cfg_.whoami))
+    watches_->discard(objects_of(*pg));
 }
 
 void Osd::drop_blocklisted_watchers(const PG& pg) {

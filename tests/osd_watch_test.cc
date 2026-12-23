@@ -570,6 +570,14 @@ TEST_F(WatchTest, DiscardForgetsAPgsWatchesAndNotifies) {
     EXPECT_TRUE(!res.empty() && res[0].rc == 0 && res[0].missed.empty());
   });
 }
+TEST(WatchDiscard, OnlyForAnotherPrimary) {
+  EXPECT_TRUE(WatchRegistry::moved_away(0, 3));
+  EXPECT_TRUE(WatchRegistry::moved_away(4, 3));
+  EXPECT_FALSE(WatchRegistry::moved_away(3, 3));   // still, or again, us
+  EXPECT_FALSE(WatchRegistry::moved_away(0, 0));
+  EXPECT_FALSE(WatchRegistry::moved_away(-1, 3));  // no primary for now
+  EXPECT_FALSE(WatchRegistry::moved_away(pg_shard_t().osd, 0));  // as PeeringState says it
+}
 }  // namespace
 
 int main(int argc, char** argv) {

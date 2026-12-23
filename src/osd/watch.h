@@ -7,8 +7,9 @@
 // which has to register it again; librbd does.
 // A watch whose connection closed stays for its timeout, so that the
 // client can reconnect it; one that is not pinged for its timeout is
-// dropped, and so is a blocklisted client's. A notify waits for disconnected watches as well, and is sent to a
-// watch again on each new connection until it is acked.
+// dropped, and so is a blocklisted client's. A notify waits for
+// disconnected watches as well, and is sent to a watch again on each new
+// connection until it is acked.
 #pragma once
 
 #include <chrono>
@@ -62,6 +63,10 @@ class WatchRegistry {
   // We are no longer the PG's primary: forget its watches and notifies. No
   // answers: the notifiers' clients send them again to the new primary.
   void discard(const InPg& in_pg);
+  // Whether to, in a new interval with this primary (-1: none). With none,
+  // say while all of the PG's OSDs are marked down, nobody can have watched
+  // or unwatched elsewhere: the watches stay, for when it is us again.
+  static bool moved_away(int primary, int whoami) { return primary >= 0 && primary != whoami; }
   uint64_t next_notify_id() { return ++notify_seq_; }
 
  private:
