@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+# Client side of pg-log-check.sh: objects with the longest names there may be, no
+# data and one xattr. Runs where the test cluster's librados is.
+#   pg-log-check.py POOL make SET COUNT   creates COUNT objects
+#   pg-log-check.py POOL check SET COUNT  each is there, with its xattr
+#   pg-log-check.py POOL gone SET COUNT   none is there
+#   pg-log-check.py POOL drop SET COUNT   removes them
+import atexit
+import sys
+
+import rados
+
+pool, cmd, name, count = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+cluster = rados.Rados(conffile="/etc/ceph/ceph.conf", conf={"rados_osd_op_timeout": "60"})
+atexit.register(cluster.shutdown)
+cluster.connect()
+io = cluster.open_ioctx(pool)
+
+
+def key(i):
+    n = "%s-%d-" % (name, i)
+    return n + "n" * (2048 - len(n))
+
+
+if cmd in ("make", "drop"):
+    running = []
+    for i in range(count):
+        with rados.WriteOpCtx() as op:
+            if cmd == "make":
+                op.new(rados.LIBRADOS_CREATE_IDEMPOTENT)
+                op.set_xattr("i", str(i).encode())
+            else:
+                op.remove()
+            running.append(io.operate_aio_write_op(op, key(i)))
+        if len(running) == 64:
+            running.pop(0).wait_for_complete()
+    for c in running:
+        c.wait_for_complete()
+        if c.get_return_value() < 0:
+            sys.exit("a write failed: %d" % c.get_return_value())
+elif cmd in ("check", "gone"):
+    there = {o.key for o in io.list_objects()}
+    n = sum(key(i) in there for i in range(count))
+    if n != (count if cmd == "check" else 0):
+        sys.exit("%d of %d objects of %s are there" % (n, count, name))
+    if cmd == "check":
+        for i in range(0, count, max(count // 200, 1)):
+            if io.get_xattr(key(i), "i") != str(i).encode():
+                sys.exit("object %d has another's xattr" % i)
+else:
+    sys.exit("unknown command")
