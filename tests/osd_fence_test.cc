@@ -1,0 +1,286 @@
+// Fencing (osd/fence.h): which clients the OSD map's blocklist hits, and
+// which accepted ops are refused because of it. That Osd asks at the right
+// places is checked on a cluster: scripts/fence-check.sh.
+#include <gtest/gtest.h>
+
+#include <map>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "common/ceph_argparse.h"
+#include "common/Clock.h"
+#include "global/global_init.h"
+#include "osd/fence.h"
+
+using namespace nvosd::osd;
+
+namespace {
+boost::intrusive_ptr<CephContext> g_ctx;
+
+entity_addr_t addr(const std::string& s) {
+  entity_addr_t a;
+  EXPECT_TRUE(a.parse(s.c_str())) << s;
+  return a;
+}
+template <typename... S>
+entity_addrvec_t addrs(S... s) {
+  entity_addrvec_t v;
+  (v.v.push_back(addr(s)), ...);
+  return v;
+}
+template <typename... S>
+ClientFence client(S... s) {
+  return ClientFence(addrs(s...));
+}
+
+// Maps, one after the other, as the monitors make them.
+struct Maps {
+  std::unique_ptr<OSDMap> m = std::make_unique<OSDMap>();
+  uuid_d fsid;
+  Maps() {
+    m->build_simple(g_ctx.get(), 1, fsid, 1);
+    next([](auto& i) { i.new_require_osd_release = ceph_release_t::squid; });
+  }
+  template <typename F>
+  const OSDMap& next(F f) {
+    OSDMap::Incremental i(m->get_epoch() + 1);
+    i.fsid = fsid;
+    f(i);
+    auto n = std::make_unique<OSDMap>();
+    n->deepish_copy_from(*m);
+    EXPECT_EQ(n->apply_incremental(i), 0);
+    m = std::move(n);
+    return *m;
+  }
+  static entity_addr_t entry(const std::string& s) {
+    auto a = addr(s);
+    a.set_type(entity_addr_t::TYPE_ANY);
+    return a;
+  }
+  static entity_addr_t range(const std::string& s) {
+    entity_addr_t a;
+    EXPECT_TRUE(a.parse(s.substr(0, s.find('/')).c_str()));
+    a.set_type(entity_addr_t::TYPE_CIDR);
+    a.set_nonce(std::stoi(s.substr(s.find('/') + 1)));  // the prefix length
+    return a;
+  }
+  const OSDMap& add(const std::string& s) {
+    return next([&](auto& i) { i.new_blocklist[entry(s)] = ceph_clock_now() + utime_t(3600, 0); });
+  }
+  const OSDMap& rm(const std::string& s) {
+    return next([&](auto& i) { i.old_blocklist.push_back(entry(s)); });
+  }
+  const OSDMap& add_range(const std::string& s) {
+    return next([&](auto& i) { i.new_range_blocklist[range(s)] = ceph_clock_now() + utime_t(3600, 0); });
+  }
+  const OSDMap& rm_range(const std::string& s) {
+    return next([&](auto& i) { i.old_range_blocklist.push_back(range(s)); });
+  }
+  const OSDMap& other() {
+    return next([](auto&) {});
+  }
+};
+}  // namespace
+
+TEST(Fence, ByAddressAndNonce) {
+  Maps maps;
+  // Two clients on a host, or behind one NAT address: only the nonce differs.
+  auto a = client("10.0.0.1:0/77"), b = client("10.0.0.1:0/78"), other = client("10.0.0.2:0/77");
+  EXPECT_FALSE(a.listed(*maps.m));
+  auto& m = maps.add("10.0.0.1:0/77");
+  EXPECT_TRUE(a.listed(m));
+  EXPECT_FALSE(b.listed(m));
+  EXPECT_FALSE(other.listed(m));
+}
+
+TEST(Fence, WhicheverProtocolTheClientSpeaks) {
+  Maps maps;
+  auto& m = maps.add("10.0.0.1:0/77");
+  EXPECT_TRUE(client("v1:10.0.0.1:0/77").listed(m));
+  EXPECT_TRUE(client("v2:10.0.0.1:0/77").listed(m));
+  EXPECT_TRUE(client("any:10.0.0.1:0/77").listed(m));
+}
+
+TEST(Fence, ByWholeAddress) {
+  Maps maps;
+  auto& m = maps.add("10.0.0.1:0/0");
+  EXPECT_TRUE(client("10.0.0.1:0/77").listed(m));
+  EXPECT_TRUE(client("10.0.0.1:6800/78").listed(m));
+  EXPECT_FALSE(client("10.0.0.2:0/77").listed(m));
+}
+
+TEST(Fence, ByRange) {
+  Maps maps;
+  auto& m = maps.add_range("10.0.0.0/30");
+  EXPECT_TRUE(client("10.0.0.0:0/1").listed(m));
+  EXPECT_TRUE(client("10.0.0.3:0/1").listed(m));
+  EXPECT_FALSE(client("10.0.0.4:0/1").listed(m));
+  EXPECT_FALSE(client("[2001:db8::1]:0/1").listed(m));
+  auto& all = maps.add_range("10.1.0.7/32");
+  EXPECT_TRUE(client("10.1.0.7:0/1").listed(all));
+  EXPECT_FALSE(client("10.1.0.6:0/1").listed(all));
+  auto& six = maps.add_range("2001:db8::/64");
+  EXPECT_TRUE(client("[2001:db8::1]:0/1").listed(six));
+  EXPECT_FALSE(client("[2001:db8:0:1::1]:0/1").listed(six));
+  auto& gone = maps.rm_range("10.0.0.0/30");
+  EXPECT_FALSE(client("10.0.0.1:0/1").listed(gone));
+}
+
+TEST(Fence, AnyOfSeveralAddresses) {
+  Maps maps;
+  auto c = client("v2:10.0.0.1:0/77", "v1:192.168.0.1:0/77");
+  EXPECT_FALSE(c.listed(*maps.m));
+  EXPECT_TRUE(c.listed(maps.add("192.168.0.1:0/77")));
+  EXPECT_FALSE(c.listed(maps.rm("192.168.0.1:0/77")));
+  EXPECT_TRUE(c.listed(maps.add("10.0.0.1:0/77")));
+}
+
+TEST(Fence, WithoutAnAddress) {  // a connection we made; a client with a blank one
+  Maps maps;
+  maps.add_range("10.0.0.0/8");
+  auto& m = maps.add("10.0.0.1:0/0");
+  EXPECT_FALSE(client().listed(m));
+  entity_addr_t blank;
+  blank.set_nonce(5);
+  EXPECT_FALSE(ClientFence(entity_addrvec_t(blank)).listed(m));
+}
+
+// The answer kept is for one map only: entries come and go, and another core
+// may still be at an older map.
+TEST(Fence, FollowsTheMap) {
+  Maps maps;
+  auto c = client("10.0.0.1:0/77");
+  std::vector<std::unique_ptr<OSDMap>> all;
+  for (int i = 0; i < 3; ++i) {
+    maps.add("10.0.0.1:0/77");
+    all.push_back(std::make_unique<OSDMap>());
+    all.back()->deepish_copy_from(*maps.m);
+    maps.rm("10.0.0.1:0/77");
+    all.push_back(std::make_unique<OSDMap>());
+    all.back()->deepish_copy_from(*maps.m);
+  }
+  for (int round = 0; round < 3; ++round)
+    for (size_t i = 0; i < all.size(); ++i) EXPECT_EQ(c.listed(*all[i]), i % 2 == 0) << i;
+  std::vector<std::thread> t;
+  std::atomic<int> wrong{0};
+  for (size_t n = 0; n < 4; ++n)
+    t.emplace_back([&, n] {
+      for (int k = 0; k < 100000; ++k) {
+        const size_t i = (k / 7 + n) % all.size();
+        if (c.listed(*all[i]) != (i % 2 == 0)) ++wrong;
+      }
+    });
+  for (auto& x : t) x.join();
+  EXPECT_EQ(wrong, 0);
+}
+
+TEST(Fence, AMapWithoutEpochIsLookedUpToo) {  // the kept answer starts as none
+  OSDMap m;
+  EXPECT_FALSE(client("10.0.0.1:0/77").listed(m));
+}
+
+struct AcceptedTest : ::testing::Test {
+  Maps maps;
+  AcceptedOps ops;
+  std::shared_ptr<const ClientFence> a = std::make_shared<ClientFence>(addrs("10.0.0.1:0/77")),
+                                     b = std::make_shared<ClientFence>(addrs("10.0.0.1:0/78"));
+};
+
+TEST_F(AcceptedTest, TheWaitingOpsOfTheClientOnly) {
+  const epoch_t e = maps.m->get_epoch();
+  auto a1 = ops.add(a, e), a2 = ops.add(a, e - 1), b1 = ops.add(b, e);
+  ops.on_map(maps.other());
+  EXPECT_FALSE(a1->fenced || a2->fenced || b1->fenced);
+  ops.on_map(maps.add("10.0.0.1:0/77"));
+  EXPECT_TRUE(a1->fenced && a2->fenced);
+  EXPECT_FALSE(b1->fenced);
+}
+
+// It waited longer than the entry lasted.
+TEST_F(AcceptedTest, StayFencedWhenTheEntryIsGone) {
+  auto op = ops.add(a, maps.m->get_epoch());
+  ops.on_map(maps.add("10.0.0.1:0/77"));
+  ops.on_map(maps.rm("10.0.0.1:0/77"));
+  EXPECT_TRUE(op->fenced);
+  // One that comes now is not.
+  auto later = ops.add(a, maps.m->get_epoch());
+  ops.on_map(maps.other());
+  EXPECT_FALSE(later->fenced);
+}
+
+// Our map is behind the client's: it sent the op after its entry was gone.
+TEST_F(AcceptedTest, NotForAnEntryTheClientHadPassed) {
+  auto op = ops.add(a, maps.m->get_epoch() + 2);
+  auto old = ops.add(a, maps.m->get_epoch());
+  ops.on_map(maps.add("10.0.0.1:0/77"));
+  ops.on_map(maps.rm("10.0.0.1:0/77"));
+  EXPECT_FALSE(op->fenced);
+  EXPECT_TRUE(old->fenced);
+  ops.on_map(maps.add("10.0.0.1:0/77"));
+  EXPECT_TRUE(op->fenced);
+}
+
+// The map it waits for is the one with the entry.
+TEST_F(AcceptedTest, ListedInTheMapItWasSentWith) {
+  auto op = ops.add(a, maps.m->get_epoch() + 1);
+  ops.on_map(maps.add("10.0.0.1:0/77"));
+  EXPECT_TRUE(op->fenced);
+}
+
+TEST_F(AcceptedTest, FinishedOpsAreForgotten) {
+  EXPECT_TRUE(ops.empty());
+  auto op = ops.add(a, 1);
+  auto copy = op;  // held, then dispatched again
+  op.reset();
+  EXPECT_FALSE(ops.empty());
+  copy.reset();
+  EXPECT_TRUE(ops.empty());
+  ops.on_map(maps.add("10.0.0.1:0/77"));
+  std::vector<std::shared_ptr<AcceptedOp>> many;
+  for (int i = 0; i < 1000; ++i) many.push_back(ops.add(i % 2 ? a : b, 1));
+  std::erase_if(many, [n = 0](auto&) mutable { return n++ % 3 == 0; });
+  ops.on_map(maps.other());
+  for (auto& o : many) EXPECT_EQ(o->fenced, o->client == a);
+  many.clear();
+  EXPECT_TRUE(ops.empty());
+}
+
+TEST_F(AcceptedTest, OpsMayOutliveTheCore) {
+  std::shared_ptr<AcceptedOp> op;
+  {
+    AcceptedOps gone;
+    op = gone.add(a, 1);
+  }
+  op.reset();
+}
+
+TEST(Fence, MapsThatMayListMore) {
+  Maps maps;
+  const epoch_t e = maps.m->get_epoch();
+  EXPECT_FALSE(may_list_more(maps.other(), e));
+  EXPECT_TRUE(may_list_more(maps.add("10.0.0.1:0/77"), e + 1));
+  EXPECT_FALSE(may_list_more(maps.other(), e + 2));
+  EXPECT_FALSE(may_list_more(maps.rm("10.0.0.1:0/77"), e + 3));
+  EXPECT_TRUE(may_list_more(maps.add_range("10.0.0.0/8"), e + 4));
+  // Full, after a gap: the entry may have come in one we never saw.
+  ceph::bufferlist b;
+  maps.other().encode(b, CEPH_FEATURES_ALL | CEPH_FEATURE_RESERVED);
+  OSDMap full;
+  full.decode(b);
+  EXPECT_FALSE(full.check_new_blocklist_entries());
+  EXPECT_TRUE(may_list_more(full, e + 1));
+}
+
+int main(int argc, char** argv) {
+  ::testing::InitGoogleTest(&argc, argv);
+  std::vector<const char*> args;
+  std::map<std::string, std::string> defaults{
+      {"mon_host", "127.0.0.1:1"}, {"log_file", ""}, {"admin_socket", ""}};
+  g_ctx = global_init(&defaults, args, CEPH_ENTITY_TYPE_CLIENT, CODE_ENVIRONMENT_UTILITY,
+                      CINIT_FLAG_NO_DEFAULT_CONFIG_FILE | CINIT_FLAG_NO_MON_CONFIG |
+                          CINIT_FLAG_NO_DAEMON_ACTIONS);
+  common_init_finish(g_ctx.get());
+  return RUN_ALL_TESTS();
+}

@@ -32,6 +32,9 @@
 #include "rt/task.h"
 
 struct OSDCap;
+namespace nvosd::osd {
+class ClientFence;
+}
 
 namespace nvosd::net {
 
@@ -101,6 +104,8 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   // arrives. Set by the connection's own reactor before it passes that op to
   // another core, and never changed: any core may read it.
   std::shared_ptr<const OSDCap> osd_caps;
+  // The OSD's too, and set like osd_caps: is the client blocklisted?
+  std::shared_ptr<const osd::ClientFence> fence;
   rt::Reactor& reactor() const { return *r_; }
   const entity_name_t& peer_name() const { return peer_name_; }
   const EntityName& peer_entity() const { return peer_entity_; }

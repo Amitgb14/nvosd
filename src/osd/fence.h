@@ -1,0 +1,90 @@
+// Fencing: ops of clients that are in the OSD map's blocklist are refused.
+//
+// Whoever takes over from a client that may still be alive (librbd, when it
+// breaks an image's lock) has the monitors blocklist it, waits until it has
+// the OSD map with the entry itself, and only then goes on. Its ops carry that
+// map's epoch, and an OSD does not run them before it has the map too. So all
+// that is left for the OSD is: no op of a listed client may start once the OSD
+// has the map. What started before is ordered before anything of the new owner
+// by the object's lock.
+//
+// "Start" is when a write gets its place in the PG log. An op may have waited
+// long before that: for a map, its PG, an object, a scrub, a read. Hence
+// AcceptedOps, which marks all of a client's ops when the entry comes. The
+// mark stays when the entry expires or is removed: the new owner has taken
+// over all the same.
+#pragma once
+
+#include <atomic>
+#include <boost/intrusive/list.hpp>
+#include <cstdint>
+#include <memory>
+#include <utility>
+
+#include "msg/msg_types.h"
+#include "osd/OSDMap.h"
+
+namespace nvosd::osd {
+
+// A client connection's addresses, as the client gives them: these are what
+// the blocklist holds (its socket's port changes with each connection). They
+// are the client's word, also for ceph-osd: the blocklist stops one that has
+// lost its lock and does not know, not one that lies.
+class ClientFence {
+ public:
+  explicit ClientFence(entity_addrvec_t addrs) : addrs_(std::move(addrs)) {}
+
+  // Whether one of them is in m's blocklist: by address and nonce, whole
+  // address, or range. Any core; the answer for the last map is kept, as a
+  // lookup copies and hashes each address twice and tries every range.
+  bool listed(const OSDMap& m) const {
+    const uint64_t e = uint64_t(m.get_epoch()) << 1;
+    const uint64_t k = known_.load(std::memory_order_relaxed);
+    if ((k & ~uint64_t(1)) == e) return k & 1;
+    const bool r = m.is_blocklisted(addrs_);
+    known_.store(e | r, std::memory_order_relaxed);
+    return r;
+  }
+
+ private:
+  const entity_addrvec_t addrs_;
+  mutable std::atomic<uint64_t> known_{~uint64_t(0)};  // epoch << 1 | listed
+};
+
+// A client op, from when a core accepts it until it is done with it.
+struct AcceptedOp : boost::intrusive::list_base_hook<
+                        boost::intrusive::link_mode<boost::intrusive::auto_unlink>> {
+  AcceptedOp(std::shared_ptr<const ClientFence> c, epoch_t e) : client(std::move(c)), sent(e) {}
+  const std::shared_ptr<const ClientFence> client;
+  const epoch_t sent;   // the client's map when it sent the op
+  bool fenced = false;  // refuse it: listed in a map that came since
+};
+
+// Those of one core.
+class AcceptedOps {
+ public:
+  std::shared_ptr<AcceptedOp> add(std::shared_ptr<const ClientFence> c, epoch_t sent) {
+    auto op = std::make_shared<AcceptedOp>(std::move(c), sent);
+    ops_.push_back(*op);
+    return op;
+  }
+  // The core has a new map: before anything runs with it. Every map, in
+  // order, as an entry may be gone in the next one. (Not one that the client
+  // had passed when it sent the op: it knew then.)
+  void on_map(const OSDMap& m) {
+    for (auto& op : ops_)
+      if (!op.fenced && m.get_epoch() >= op.sent) op.fenced = op.client->listed(m);
+  }
+  bool empty() const { return ops_.empty(); }
+
+ private:
+  boost::intrusive::list<AcceptedOp, boost::intrusive::constant_time_size<false>> ops_;
+};
+
+// Whether next, which follows the map with epoch prev, may list clients that
+// it did not: for watches. A full map (after a gap) does not say.
+inline bool may_list_more(const OSDMap& next, epoch_t prev) {
+  return next.check_new_blocklist_entries() || next.get_epoch() != prev + 1;
+}
+
+}  // namespace nvosd::osd

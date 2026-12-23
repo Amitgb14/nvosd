@@ -227,7 +227,7 @@ void PG::advance_map(OSDMapRef next, PeeringCtx& ctx) {
   int up_primary, acting_primary;
   next->pg_to_up_acting_osds(pgid_.pgid, &up, &up_primary, &acting, &acting_primary);
   // (PeeringState asks only the last of the maps we go through.)
-  new_blocklist_ |= next->check_new_blocklist_entries();
+  new_blocklist_ |= may_list_more(*next, ps_.get_osdmap_epoch());
   ps_.advance_map(next, ps_.get_osdmap(), up, up_primary, acting, acting_primary, ctx);
   // Snapshots the monitor has pruned from the removed-snaps queue: stop
   // reporting them as purged (the monitor takes a still-reported, already

@@ -33,6 +33,7 @@
 #include "osd/boot_state.h"
 #include "osd/OSDMap.h"
 #include "osd/boot_retry.h"
+#include "osd/fence.h"
 #include "osd/held.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/mon_session.h"
@@ -285,12 +286,14 @@ class Osd {
   int target_core(Message& m) const;
   void place_conn(int fd, const entity_addr_t& peer);
   bool from_peer_osd(const net::Msgr2Conn& c, const Message& m) const;
-  // seq: from the first time, when it is dispatched again.
-  void dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op, uint64_t seq = 0);
+  // accepted, seq: null and 0 when the op comes, and what it got then each time
+  // it is dispatched again, or waits.
+  void dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
+                   std::shared_ptr<AcceptedOp> accepted = nullptr, uint64_t seq = 0);
   // The flags of an object class's method (op_caps.h).
   int method_flags(const std::string& cls, const std::string& method, bool* allowed);
   rt::Task<void> execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
-                         uint64_t seq);
+                         std::shared_ptr<AcceptedOp> accepted, uint64_t seq);
   // What do_ops leaves for submit_write: the object transaction, how it
   // changes the object, and the object's user version (for reads).
   struct WriteOut {
@@ -336,6 +339,7 @@ class Osd {
 
   std::map<spg_t, std::unique_ptr<PG>> pgs_;
   std::multimap<epoch_t, std::function<void()>> waiting_for_map_;
+  AcceptedOps accepted_;
   std::map<pg_t, std::vector<int>> pg_temp_wanted_;
   bool pg_temp_dirty_ = false;
 
@@ -345,6 +349,7 @@ class Osd {
     uint64_t seq;
     std::shared_ptr<net::Msgr2Conn> conn;
     ceph::ref_t<MOSDOp> op;
+    std::shared_ptr<AcceptedOp> accepted;
   };
   uint64_t last_op_seq_ = 0;
   std::map<spg_t, HeldOps<hobject_t, HeldOp>> held_;

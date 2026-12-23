@@ -480,6 +480,7 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
   std::map<spg_t, PeeringCtx> ctxs;
   for (auto& next : maps) {
     map_ = next;
+    accepted_.on_map(*next);
     maps_[next->get_epoch()] = next;
     while (maps_.size() > kMapsKept) maps_.erase(maps_.begin());
     for (auto& [id, pg] : pgs_) pg->advance_map(next, ctxs[id]);
@@ -1410,7 +1411,8 @@ template <typename Take>
 void Osd::run_held(spg_t pgid, Take take) {
   auto it = held_.find(pgid);
   if (it == held_.end()) return;
-  for (auto& h : take(it->second)) dispatch_op(std::move(h.conn), std::move(h.op), h.seq);
+  for (auto& h : take(it->second))
+    dispatch_op(std::move(h.conn), std::move(h.op), std::move(h.accepted), h.seq);
 }
 
 rt::Task<void> Osd::recover_held(spg_t pgid, hobject_t oid) {
@@ -1489,6 +1491,7 @@ void Osd::handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message>
     if (!err.empty())
       ldout(cct_, 1) << c->peer_entity() << " at " << c->peer_addr()
                      << " may run no ops: " << err << dendl;
+    c->fence = std::make_shared<ClientFence>(c->peer_ident_addrs());
   }
   int t = target_core(*m);
   if (t == int(shard_)) {
@@ -1638,7 +1641,8 @@ void Osd::handle_peering_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Messa
   run_pg_event(pm->get_spg(), std::move(evt));
 }
 
-void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op, uint64_t seq) {
+void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
+                      std::shared_ptr<AcceptedOp> accepted, uint64_t seq) {
   if (stopping_ || c->closed()) return;
   // Here, before the op is held or run: an error must not leave a task.
   if (std::string err; !finish_op_decode(*op, &err)) {
@@ -1647,19 +1651,21 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
     c->close();
     return;
   }
-  // A client that may do nothing is told so now: none of its ops are held.
-  if (!c->osd_caps || c->osd_caps->grants.empty()) {
+  auto refuse = [&](int r, const char* why) {
     ++stats_.ops;
     ++stats_.errors;
-    OPTRACE(op, "refused: no caps");
-    c->send(ceph::make_message<MOSDOpReply>(op.get(), -EPERM, epoch(),
+    OPTRACE(op, "refused: " << why);
+    ldout(cct_, 10) << "refused " << *op << " from " << c->peer_entity() << ": " << why << dendl;
+    c->send(ceph::make_message<MOSDOpReply>(op.get(), r, epoch(),
                                             CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, true));
-    return;
-  }
+  };
+  // A client that may do nothing is told so now: none of its ops are held.
+  if (!c->osd_caps || c->osd_caps->grants.empty()) return refuse(-EPERM, "no caps");
+  if (!accepted) accepted = accepted_.add(c->fence, op->get_map_epoch());
   OPTRACE(op, "dispatch (our e" << epoch() << ")");
   if (!map_ || op->get_map_epoch() > map_->get_epoch()) {
     ++stats_.waited_for_map;
-    wait_for_map(op->get_map_epoch(), [this, c, op] { dispatch_op(c, op); });
+    wait_for_map(op->get_map_epoch(), [this, c, op, accepted] { dispatch_op(c, op, accepted); });
     return;
   }
   // Are we the primary of this PG in our map? If not, drop the op: the
@@ -1680,6 +1686,9 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
                     << pg->ps().get_info().history.same_primary_since);
     return;
   }
+  // Fenced off (fence.h): before it is held, and again when it gets to run.
+  // While it waits after that, on_map() sees to it.
+  if (accepted->fenced || accepted->client->listed(*map_)) return refuse(-EBLOCKLISTED, "blocklisted");
   if (!seq) seq = ++last_op_seq_;  // its place among the ops, for good
   const bool serves = pg && pg->ps().is_active() && !pg->ps().state_test(PG_STATE_WAIT) &&
                       !pg->ps().state_test(PG_STATE_LAGGY);
@@ -1687,10 +1696,10 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
   if (!serves || (held != held_.end() && held->second.must_wait_for_pg(serves))) {
     ++stats_.waited_for_pg;
     OPTRACE(op, "held: pg " << (pg ? pg_state_string(pg->ps().get_state()) : "missing"));
-    held_[spg].hold({seq, std::move(c), std::move(op)});
+    held_[spg].hold({seq, std::move(c), std::move(op), std::move(accepted)});
     return;
   }
-  rt::spawn(execute(std::move(c), std::move(op), seq));
+  rt::spawn(execute(std::move(c), std::move(op), std::move(accepted), seq));
 }
 
 int Osd::method_flags(const std::string& cls, const std::string& method, bool* allowed) {
@@ -1701,7 +1710,7 @@ int Osd::method_flags(const std::string& cls, const std::string& method, bool* a
 }
 
 rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
-                            uint64_t seq) {
+                            std::shared_ptr<AcceptedOp> accepted, uint64_t seq) {
   auto arrived = ceph::mono_clock::now();
   spg_t spg = op->get_spg();
   PG* pg = find_pg(spg);
@@ -1786,7 +1795,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   auto again = [&] {
     began.end();
     op->set_snapid(asked_snap);
-    dispatch_op(std::move(c), std::move(op), seq);
+    dispatch_op(std::move(c), std::move(op), std::move(accepted), seq);
   };
 
   // A resent write we already have in the PG log: answer from the log
@@ -1839,7 +1848,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     OPTRACE(op, "held: " << oid << (missing ? " is missing" : scrubbed ? " is being scrubbed"
                                                               : " has older ops waiting"));
     op->set_snapid(asked_snap);  // as it came: it runs from the start again
-    if (held.hold(oid, {seq, std::move(c), std::move(op)}) && missing)
+    if (held.hold(oid, {seq, std::move(c), std::move(op), std::move(accepted)}) && missing)
       rt::spawn(recover_held(spg, oid));
     co_return;
   }
@@ -1883,6 +1892,14 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   if (!same_interval(pg)) {
     unlock_obj(oid, l);
     again();
+    co_return;
+  }
+  // Fenced off while it waited. (Also for a write that turns out to be in the
+  // log already: as ceph-osd, which looks at the blocklist first.)
+  if (accepted->fenced) {
+    unlock_obj(oid, l);
+    OPTRACE(op, "refused: blocklisted while it waited");
+    reply(-EBLOCKLISTED, eversion_t(), 0);
     co_return;
   }
   // Again: the first copy of a resent write may have been waiting (for a
@@ -1938,6 +1955,13 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   if (!co_await run_repairing(run, repair, &r)) {
     unlock_obj(oid, l);
     again();
+    co_return;
+  }
+  // The last time it waited before its write is in the log.
+  if (accepted->fenced) {
+    unlock_obj(oid, l);
+    OPTRACE(op, "refused: blocklisted while it ran");
+    reply(-EBLOCKLISTED, eversion_t(), 0);
     co_return;
   }
   eversion_t v(epoch(), w.user_version);
@@ -2003,7 +2027,8 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   else ++stats_.ops;
   if (r >= 0 && w.ctx) {  // watch effects, after the reply (as Ceph orders them)
     if (w.info.existed && !w.ctx->exists) watches_->object_removed(oid);
-    watches_->apply(*w.ctx, op->get_source(), c);
+    // Fenced off while its write committed: its watches are gone already.
+    if (!accepted->fenced) watches_->apply(*w.ctx, op->get_source(), c);
   }
   if (g_lat_enabled && w.writes)
     g_write_lat.total.add(
