@@ -296,6 +296,7 @@ class Txn {
 
  private:
   friend class Store;
+  friend class StagedCommit;
   enum Kind : uint8_t {
     kTouch = 1, kWrite, kTruncate, kRemove, kSetAttr, kRmAttr, kVersion,
     kRmAttrs, kOmapSet, kOmapRm, kOmapRmRange, kOmapClear, kOmapHeader, kClone,
