@@ -1270,17 +1270,24 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
                  on_commit, refused = std::move(refused)]() mutable -> rt::Task<void> {
     auto t0 = ceph::mono_clock::now();
     int r;
+    const uint64_t bytes = large ? txn.record_bound() : 0;  // (only a large one gets -E2BIG)
     if (large) {
-      bool several = false;
+      // Once it is in the store's index, the PG's next ones come after it.
+      bool several = false, done = false;
+      txn.on_applied = [&, then = std::move(txn.on_applied)] {
+        if (then) then();
+        done = true;
+        pg_commits_.large_done(pgid);
+      };
       store::Staged how{meta, std::string(infover_key)};
-      how.begins = [&, bytes = txn.record_bound()] {
+      how.begins = [&] {
         several = true;
         std::cout << "pg " + stringify(pgid) + ": a PG log of up to " + std::to_string(bytes >> 20) +
                          " MiB, written in several transactions\n" << std::flush;
       };
       r = co_await store::commit_staged(*store_, std::move(txn), how);
       if (r == 0 && several) std::cout << "pg " + stringify(pgid) + ": the PG log in several transactions: done\n" << std::flush;
-      pg_commits_.large_done(pgid);
+      if (!done) pg_commits_.large_done(pgid);
     } else {
       r = co_await store_->commit(std::move(txn));
     }
@@ -1298,7 +1305,11 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
       co_return;
     }
     if (r < 0) {
-      std::cerr << "pg " << pgid << ": store commit failed: " << cpp_strerror(r) << std::endl;
+      std::cerr << "pg " << pgid << ": store commit failed: " << cpp_strerror(r);
+      if (r == -E2BIG)
+        std::cerr << ": a transaction of up to " << bytes << " bytes, of which one record of this store's log takes "
+                  << store_->max_record();
+      std::cerr << std::endl;
       ceph_abort_msg("store commit failed");
     }
     for (Context* c : {on_applied_sync, on_applied, on_commit})
