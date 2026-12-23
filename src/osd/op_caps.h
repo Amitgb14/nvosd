@@ -39,8 +39,15 @@ struct OpNeeds {
 int op_needs(const std::vector<OSDOp>& ops, const MethodFlagsFn& method_flags, OpNeeds* needs);
 
 // 0: caps (null: none) allow m, which must be fully decoded, sent from addr.
-// -EPERM: they do not. Another -errno: m is refused whatever the caps.
+// -EPERM: they do not. Another -errno: m is refused whatever the caps, also
+// because it would reach what is not the client's: the PG's own object (the
+// one with an empty name), or a clone, by writing at a snapshot.
 int check_op_caps(const OSDCap* caps, const OSDMap& map, const MOSDOp& m,
                   const entity_addr_t& addr, const MethodFlagsFn& method_flags);
+
+// Is m's object in the PG m is sent to? If not, m is dropped, as ceph-osd
+// does: name and hash both come from the client, or its map is old (the PG
+// has split since) and it sends m again.
+bool op_in_pg(const OSDMap& map, const MOSDOp& m);
 
 }  // namespace nvosd::osd

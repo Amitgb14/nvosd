@@ -1,5 +1,6 @@
 #include "osd/op_caps.h"
 
+#include <algorithm>
 #include <sstream>
 
 #include "include/rados/objclass.h"
@@ -76,11 +77,28 @@ int check_op_caps(const OSDCap* caps, const OSDMap& map, const MOSDOp& m,
   // would list the whole pool.)
   static const std::string every;
   const std::string& name = needs.pg_op ? every : o.get_key().empty() ? o.oid.name : o.get_key();
-  return caps->is_capable(map.get_pool_name(m.get_pg().pool()), o.nspace,
-                          pool->application_metadata, name, needs.read, needs.write,
-                          needs.classes, addr)
-             ? 0
-             : -EPERM;
+  if (!caps->is_capable(map.get_pool_name(m.get_pg().pool()), o.nspace,
+                        pool->application_metadata, name, needs.read, needs.write,
+                        needs.classes, addr))
+    return -EPERM;
+  if (needs.pg_op) {
+    // Nothing beside them: such a message may come without a name.
+    for (const auto& op : m.ops)
+      if (!ceph_osd_op_type_pg(op.op.op)) return -EINVAL;
+    return 0;
+  }
+  if (o.oid.name.empty()) return -EINVAL;
+  // By the ops: the client may leave CEPH_OSD_FLAG_WRITE out.
+  const bool writes = needs.write || std::any_of(needs.classes.begin(), needs.classes.end(),
+                                                 [](const auto& c) { return c.write; });
+  if (writes && m.get_snapid() != CEPH_NOSNAP) return -EINVAL;
+  return 0;
+}
+
+bool op_in_pg(const OSDMap& map, const MOSDOp& m) {
+  const pg_t pg = m.get_pg();
+  const pg_pool_t* pool = map.get_pg_pool(pg.pool());
+  return pool && pg.contains(pg.get_split_bits(pool->get_pg_num()), m.get_hobj().get_head());
 }
 
 }  // namespace nvosd::osd
