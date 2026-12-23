@@ -1573,6 +1573,15 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op)
     c->close();
     return;
   }
+  // A client that may do nothing is told so now: none of its ops are held.
+  if (!c->osd_caps || c->osd_caps->grants.empty()) {
+    ++stats_.ops;
+    ++stats_.errors;
+    OPTRACE(op, "refused: no caps");
+    c->send(ceph::make_message<MOSDOpReply>(op.get(), -EPERM, epoch(),
+                                            CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, true));
+    return;
+  }
   OPTRACE(op, "dispatch (our e" << epoch() << ")");
   if (!map_ || op->get_map_epoch() > map_->get_epoch()) {
     ++stats_.waited_for_map;
