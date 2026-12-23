@@ -245,7 +245,7 @@ nobody has yet run them from scratch on another machine.
 | Unit tests | `rt_test`, `store_test` | runtime and store, including crash and replay |
 | Placement | `scripts/m0-check.sh` | CRUSH placement matches Ceph's |
 | RBD | `scripts/m3-check.sh` (pools `nvrbd`, `nvsnap`) | librbd, locks, watch/notify, snapshots |
-| Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9 of one OSD and of all at once, scrub, a primary with unreadable copies, thrash; every object checked against a model |
+| Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9 of one OSD and of all at once, scrub, a primary with unreadable copies, resent writes, thrash; every object checked against a model |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
 | Fan-out | `build/nvosd/tools/bench/nvosd-bench --pool nv3 --qd 1 --mode both` | with and without client fan-out |
 | Load | `rados bench`, `rbd bench` | throughput; deep-scrub the pool afterwards |

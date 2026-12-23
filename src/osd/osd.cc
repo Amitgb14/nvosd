@@ -1504,7 +1504,8 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // Ops address the head; a read at a snapshot is pointed at its clone
   // (or the head) once the object is locked. The snapdir (list-snaps) is
   // the head.
-  snapid_t snap = op->get_snapid();
+  const snapid_t asked_snap = op->get_snapid();
+  snapid_t snap = asked_snap;
   if (snap != CEPH_NOSNAP) op->set_snapid(CEPH_NOSNAP);
   if (snap == CEPH_SNAPDIR) snap = CEPH_NOSNAP;
   hobject_t oid = op->get_hobj();
@@ -1583,6 +1584,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     if (!pg) co_return;
     if (rr < 0) {
       ++stats_.waited_for_pg;
+      op->set_snapid(asked_snap);  // as it came: it runs from the start again
       waiting_for_pg_[spg].emplace_back(std::move(c), std::move(op));
       co_return;
     }
@@ -1613,17 +1615,26 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     unlock_obj(oid, l);
     co_return;
   }
+  // The PG changed while the op waited: from the start again, when it is
+  // active. Until then its log may lack a write that another primary took
+  // meanwhile, or hold one that peering rolls back, and its objects may be
+  // older than what clients have seen.
+  auto same_interval = [&](PG* p) {
+    return p && p->ps().is_active() &&
+           p->ps().get_info().history.same_interval_since == interval;
+  };
+  if (!same_interval(pg)) {
+    unlock_obj(oid, l);
+    op->set_snapid(asked_snap);
+    dispatch_op(std::move(c), std::move(op));
+    co_return;
+  }
   // Again: the first copy of a resent write may have been waiting (for a
   // recovery, a scrub or this lock) when we looked above, and has logged
   // its write since. No later copy can get past here before this one logs
   // its own: that happens under the lock.
   if (auto d = find_logged(pg)) {
     unlock_obj(oid, l);
-    if (pg->ps().get_info().history.same_interval_since != interval) {
-      // Peering may yet roll that entry back: look again when it is done.
-      dispatch_op(std::move(c), std::move(op));
-      co_return;
-    }
     co_await answer_logged(pg, *d);
     co_return;
   }
@@ -1671,7 +1682,10 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     if (g_lat_enabled)
       g_write_lat.queue.add(std::chrono::duration<double, std::micro>(
                                 ceph::mono_clock::now() - arrived).count());
-    pg = find_pg(spg);  // do_ops may have waited on a read
+    // do_ops may have waited on a read: what it read, and that the log did
+    // not have this request, holds only for the interval it began in.
+    pg = find_pg(spg);
+    if (!same_interval(pg)) pg = nullptr;  // as cancelled: run it again
     // Fan-out: the client's map gives the acting set it expects acks from:
     // only in the current interval, and with no backfill or recovery
     // targets beyond it.
