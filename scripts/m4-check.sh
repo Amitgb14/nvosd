@@ -27,6 +27,10 @@
 #   thrash    random stops and SIGKILLs of one or two OSDs at a time during
 #             writes (THRASH rounds, default 12); then every PG deep-scrubbed
 #             with no errors and every OSD checked alone
+#             While it runs, mon_osd_min_down_reporters is 1 for the monitors:
+#             with two of three OSDs away, one is left to report a killed one,
+#             and the default of 2 would leave it up in the map for ever. The
+#             cluster's own setting is put back, also after a failure.
 # The OSDs run with a 20-entry PG log during the check (so backfill is
 # reachable) and are restarted with their usual settings at the end.
 #   scripts/m4-check.sh [recovery|backfill|crash|outage|scrub|readerr|resend|thrash|all]   (default all)
@@ -89,13 +93,20 @@ verify_alone() {
   for o in "${OSDS[@]}"; do [[ $o == "$v" ]] || start_small "$o"; done
   wait_clean || fail "not clean after verify on osd.$v"
 }
+# PGs backfilled, by the logs of the OSDs given (each log starts with its OSD).
+backfills() {
+  local o
+  for o; do cat "build/osd$o.log"; done | grep -c "backfill done" || true
+}
 # Take osd.$1 away, change data while it is away, bring it back while
 # $3 more changes run, then check it alone. $5: "backfill" if backfill must
 # have run (the primaries' logs say so; checked before verify_alone
 # restarts them).
 round() {
-  local v=$1 n=$2 during=$3 snap=$4 want=${5:-} t0
+  local v=$1 n=$2 during=$3 snap=$4 want=${5:-} t0 o others=() old
+  for o in "${OSDS[@]}"; do [[ $o == "$v" ]] || others+=("$o"); done
   stop "$v"
+  old=$(backfills "${others[@]}")  # of earlier rounds
   D mutate "$n" "$snap" >/dev/null || fail "writes while osd.$v down"
   t0=$(date +%s)
   start_small "$v"
@@ -104,7 +115,7 @@ round() {
   echo "     osd.$v back to clean in $(($(date +%s) - t0)) s"
   if [[ $want == backfill ]]; then
     local b
-    b=$(cat build/osd*.log | grep -c "backfill done" || true)
+    b=$(($(backfills "${OSDS[@]}") - old))
     [[ $b -gt 0 ]] || fail "no backfill ran for osd.$v"
     echo "     $b PGs backfilled"
   fi
@@ -134,6 +145,29 @@ scrub_errors() {
 import json,sys
 d=json.load(sys.stdin); d=d.get("pg_stats",d)
 print(sum(p["stat_sum"]["num_scrub_errors"] for p in d), sum(1 for p in d if "inconsistent" in p["state"]))'
+}
+
+# mon_osd_min_down_reporters=1 for the thrash, unless it is that already.
+REPORTERS=mon_osd_min_down_reporters
+one_reporter() {
+  local now
+  now=$(c config get mon.a $REPORTERS) || fail "cannot read $REPORTERS"
+  ((now > 1)) || return 0
+  own_reporters=$(c config dump -f json | python3 -I -c '
+import json, sys
+print(*[o["value"] for o in json.load(sys.stdin)
+        if (o["section"], o["name"], o.get("mask", "")) == ("mon", sys.argv[1], "")])' $REPORTERS) ||
+    fail "cannot read the cluster's configuration"
+  trap put_reporters_back EXIT
+  c config set mon $REPORTERS 1 || fail "cannot set $REPORTERS"
+  now=$(c config get mon.a $REPORTERS) || fail "cannot read $REPORTERS"
+  ((now <= 1)) || fail "$REPORTERS is $now for mon.a in spite of 1 for all monitors: thrash needs 1"
+}
+put_reporters_back() {
+  [[ -v own_reporters ]] || return 0
+  if [[ $own_reporters ]]; then c config set mon $REPORTERS "$own_reporters"; else c config rm mon $REPORTERS; fi ||
+    echo "note: could not put $REPORTERS back (it was ${own_reporters:-not set} for mon)" >&2
+  unset own_reporters
 }
 
 podman cp scripts/m4-data.py nvosd-mon:/tmp/m4-data.py
@@ -389,6 +423,7 @@ if [[ $WHAT == all || $WHAT == resend ]]; then
   for o in $(seq "$n"); do podman exec nvosd-mon rados -p $POOL rm "resend-$o"; done
 fi
 if [[ $WHAT == all || $WHAT == thrash ]]; then
+  one_reporter
   RANDOM=${SEED:-42}
   for r in $(seq "${THRASH:-12}"); do
     down=("${OSDS[RANDOM % 3]}")
@@ -412,6 +447,7 @@ if [[ $WHAT == all || $WHAT == thrash ]]; then
   read -r e i < <(scrub_errors)
   [[ $e == 0 && $i == 0 ]] || fail "deep scrub after thrashing: $e errors"
   for v in "${OSDS[@]}"; do verify_alone "$v"; done
+  put_reporters_back
   ok "thrash: ${THRASH:-12} rounds, data and copies consistent"
 fi
 
