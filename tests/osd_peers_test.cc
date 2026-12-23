@@ -658,7 +658,11 @@ TEST_F(PeersTest, PeerDownAndUpWhileWeConnect) {
       up(1);
       tell(0);
       // As in an OSD: heartbeats go on, and the PGs may have nothing to send yet.
-      a().peers->send(1, ceph::make_message<MOSDPing>(), osd::Peers::kHeartbeat);
+      a().peers->send(1,
+                      ceph::make_message<MOSDPing>(fsid, map->get_epoch(), MOSDPing::PING, utime_t(),
+                                                   ceph::signedspan(), ceph::signedspan(), 0, 0,
+                                                   std::nullopt),
+                      osd::Peers::kHeartbeat);
     };
     for (int i = 0; i < 400 && !HasFailure(); ++i) {
       send(0, 1, ++n);
