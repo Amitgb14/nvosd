@@ -32,6 +32,9 @@ inline bool carries_object(const std::vector<PushOp>& pushes) {
   return !pushes.empty() && !is_absent(pushes.back()) && !unreadable(pushes);
 }
 
+// Whether the object pushed is at this (user) version, as the store keeps it.
+bool is_at_version(const PushOp& p, uint64_t version);
+
 // oid as a push at version v. Its data comes from the disk and is checked
 // against its stored checksums: the receiver stores what it gets with new
 // ones, so damage sent on would look like good data there. *err: why the

@@ -206,6 +206,27 @@ TEST_F(PushTest, FailedReadIsAReadError) {
   });
 }
 
+// A repair takes only a copy at the version of the one it replaces.
+TEST_F(PushTest, VersionOfAPush) {
+  run([&](Store& s) -> rt::Task<void> {
+    const auto o = obj("v");
+    Txn t;
+    t.write(o, 0, bl("data"));
+    t.set_version(o, 7);
+    EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+    int err = 1;
+    PushOp p = co_await read_push(s, o, eversion_t(3, 4), &err);
+    EXPECT_TRUE(is_at_version(p, 7));
+    EXPECT_FALSE(is_at_version(p, 6));
+    EXPECT_FALSE(is_at_version(p, 8));
+    p.attrset[store::kVersionAttr] = bl("short");
+    EXPECT_FALSE(is_at_version(p, 7));
+    p.attrset.erase(store::kVersionAttr);
+    EXPECT_FALSE(is_at_version(p, 0));
+    EXPECT_FALSE(is_at_version(co_await read_push(s, obj("none"), eversion_t(), &err), 0));
+  });
+}
+
 TEST(Pushes, OneBadCloneMakesThemAllUnusable) {
   PushOp good, absent, bad;
   absent.attrset[kAbsentAttr];

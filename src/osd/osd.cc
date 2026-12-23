@@ -32,6 +32,7 @@
 #include "osd/objclass.h"
 #include "osd/op_caps.h"
 #include "osd/op_ctx.h"
+#include "osd/read_repair.h"
 #include "osd/watch.h"
 #include "osd/osd_perf_counters.h"
 #include "osd/mixed_pg.h"
@@ -772,6 +773,7 @@ rt::Task<void> Osd::report_loop() {
 rt::Task<void> Osd::stats_loop() {
   uint64_t seq = 0;
   double used = 0;
+  uint64_t reread_told = 0;
   unsigned full_sent = 0;  // the state last sent, and when
   rt::Clock::time_point full_sent_at{};
   while (!stopping_) {
@@ -788,22 +790,31 @@ rt::Task<void> Osd::stats_loop() {
       // (A store's index takes space along with its data.)
       std::lock_guard l(sh_.report_lock);
       double free_frac = 1;
+      uint64_t reread = 0;
       for (auto& r : sh_.reports) {
         if (!r.valid) continue;
         for (auto& [pgid, st] : r.pg_stat) m->pg_stat[pgid] = st;
         os.statfs.total += r.store.data_bytes_total;
         os.statfs.data_stored += r.store.data_bytes_used;
         os.num_pgs += r.pgs;
+        reread += r.store.reread_ok;
         free_frac = std::min(free_frac, 1 - r.store.used_ratio());
       }
       os.statfs.available = uint64_t(free_frac * os.statfs.total);
       os.statfs.allocated = os.statfs.total - os.statfs.available;
       used = 1 - free_frac;
+      if (reread > reread_told) {  // a device to look at
+        std::cerr << "osd." << cfg_.whoami << ": " << reread - reread_told
+                  << " reads of the disk failed, and were good when repeated (" << reread
+                  << " since the start)" << std::endl;
+        reread_told = reread;
+      }
     }
     send_full_state(used, &full_sent, &full_sent_at);
     os.up_from = up_epoch_;
     os.seq = (uint64_t(up_epoch_) << 32) | seq;
     os.num_osds = 1;
+    os.num_shards_repaired = sh_.reads_repaired;  // (many: OSD_TOO_MANY_REPAIRS)
     mon_->set_stats(std::move(m));
   }
 }
@@ -1822,7 +1833,33 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     }
   }
   WriteOut w;
-  int r = co_await do_ops(*pg, *op, c, &w);
+  int r = 0;
+  auto run = [&](bool* unreadable) -> rt::Task<int> {
+    w = WriteOut();
+    for (auto& o : op->ops) {  // (of the run before)
+      o.outdata.clear();
+      o.rval = 0;
+    }
+    const int res = co_await do_ops(*pg, *op, c, &w);
+    *unreadable = w.ctx && w.ctx->read_error;
+    co_return res;
+  };
+  auto repair = [&]() -> rt::Task<Repair> {
+    OPTRACE(op, "cannot read " << op->get_hobj());
+    pg = find_pg(spg);
+    if (!same_interval(pg)) co_return Repair::kMoved;
+    const bool done = co_await pg->repair_unreadable(op->get_hobj(), is_write);
+    pg = find_pg(spg);
+    if (!same_interval(pg)) co_return Repair::kMoved;
+    if (done) ++sh_.reads_repaired;
+    co_return done ? Repair::kDone : Repair::kNoCopy;
+  };
+  if (!co_await run_repairing(run, repair, &r)) {
+    unlock_obj(oid, l);
+    op->set_snapid(asked_snap);
+    dispatch_op(std::move(c), std::move(op));
+    co_return;
+  }
   eversion_t v(epoch(), w.user_version);
   version_t uv = w.user_version;
   if (r >= 0 && w.writes) {
@@ -1926,6 +1963,7 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           if (on) {
             uint64_t len = x.length ? x.length : UINT64_MAX;
             r = co_await store_->read(oid, x.offset, len, &d);
+            ctx.read_error |= r == -EIO;
             if (r < 0) break;
           }
           x.length = d.length();
@@ -1944,6 +1982,7 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           ceph::bufferlist d;
           if (on && o.indata.length()) {
             r = co_await store_->read(oid, x.offset, o.indata.length(), &d);
+            ctx.read_error |= r == -EIO;
             if (r < 0) break;
           }
           std::string want = o.indata.to_str(), have = d.to_str();

@@ -123,6 +123,7 @@ struct OsdShared {
   std::shared_ptr<net::Msgr2Conn> client_conn(uint64_t global_id);
   std::mutex clients_lock;
   std::unordered_map<uint64_t, std::weak_ptr<net::Msgr2Conn>> clients;
+  std::atomic<uint64_t> reads_repaired{0};  // objects written again for a client's read
   std::atomic<uint64_t> clog_seq{0};  // of our entries in the cluster log
 };
 

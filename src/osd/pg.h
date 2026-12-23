@@ -155,6 +155,10 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // change, PG gone, or it cannot be recovered now). Once it is recovered, by
   // this call or later, Osd::object_readable is called.
   rt::Task<int> recover_object(const hobject_t& oid);
+  // Our copy of o (a head or a clone) cannot be read, for a client's op that
+  // holds the lock of its head: write it again from another shard's. True when
+  // that is done. in_write: the op is counted by write_started().
+  rt::Task<bool> repair_unreadable(hobject_t o, bool in_write);
   // Messages from peers (the map epoch already reached).
   void handle_push(ceph::ref_t<MOSDPGPush> m);
   void handle_push_reply(ceph::ref_t<MOSDPGPushReply> m);
@@ -332,12 +336,15 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   PendingReplies replies_;
   std::map<hobject_t, std::shared_ptr<rt::Event>> recovering_;
   std::set<std::pair<hobject_t, int>> read_errors_;  // of which OSD; logged in this interval
+  std::set<hobject_t> unrepaired_;  // that repair_unreadable() could not; logged in this interval
   std::map<pg_shard_t, hobject_t> backfill_started_;  // per target: pushed up to
 
   // ---- scrub (scrub.cc)
   rt::Task<void> scrub_loop(bool deep, bool repair);
   rt::Task<ScrubMap> build_scrub_map(hobject_t start, hobject_t end, bool deep);
-  rt::Task<int> repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t bad);
+  // version: what auth's copy must be at, if given (only when ours is bad).
+  rt::Task<int> repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t bad,
+                            std::optional<uint64_t> version = std::nullopt);
   bool scrub_active_ = false;
   bool scrub_queued_ = false, scrub_deep_queued_ = false, scrub_repair_queued_ = false;
   hobject_t scrub_begin_, scrub_end_;               // the chunk writes wait for

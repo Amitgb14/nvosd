@@ -17,6 +17,7 @@
 #include "common/dout.h"
 #include "common/errno.h"
 #include "include/Context.h"
+#include "osd/full_state.h"
 #include "osd/op_ctx.h"
 #include "osd/osd.h"
 #include "osd/pg.h"
@@ -58,6 +59,7 @@ void PG::cancel_recovery() {
   replies_.cancel_all();
   backfill_started_.clear();
   read_errors_.clear();
+  unrepaired_.clear();
 }
 
 rt::Task<void> PG::commit(ObjectStore::Transaction t) {
@@ -120,8 +122,15 @@ rt::Task<bool> PG::restore_own_copy(const hobject_t& o) {
     if (pm == ps_.get_peer_missing().end() || pm->second.is_missing(head_of(o))) continue;
     from.push_back(s);
   }
+  // Ours is bad in its data only: what else it says holds (the index has
+  // checksums of its own), so another copy that is not at its version is no
+  // copy of it.
+  co_await osd_.store().warm(o);
+  if (!*alive || gen != rec_gen_) co_return false;
+  std::optional<uint64_t> version;
+  if (const auto on = osd_.store().lookup(o)) version = on->version;
   for (auto& s : from) {
-    int r = co_await repair_copy(o, s, whoami_);
+    int r = co_await repair_copy(o, s, whoami_, version);
     if (!*alive || gen != rec_gen_) co_return false;
     if (r == 0) {
       std::cerr << "pg " << pgid_ << ": restored " << o << " from osd." << s.osd << std::endl;
@@ -129,6 +138,38 @@ rt::Task<bool> PG::restore_own_copy(const hobject_t& o) {
     }
   }
   co_return false;
+}
+
+rt::Task<bool> PG::repair_unreadable(hobject_t o, bool in_write) {
+  auto alive = alive_;
+  const uint64_t gen = rec_gen_;
+  auto live = [&] { return *alive && gen == rec_gen_; };
+  // Scrub compares the object as it is: as a write does, wait until it is
+  // done with it. (For an op that writes, it waits already.)
+  while (!in_write && scrub_blocks(o)) {
+    co_await wait_scrub_range();
+    if (!live()) co_return false;
+  }
+  const char* why = "no other OSD has a good copy";
+  bool done = false;
+  // A commit that finds no space would stop the OSD.
+  if (osd_.store().used_ratio() >= failsafe_ratio(osd_.cct()->_conf->osd_failsafe_full_ratio)) {
+    why = "the OSD is too full to write it again";
+  } else {
+    if (!in_write) write_started(o);
+    done = co_await restore_own_copy(o);
+    if (*alive && !in_write) write_finished(o);
+    if (!live()) co_return false;
+  }
+  if (done) {
+    unrepaired_.erase(o);
+    get_clog_error() << pgid_ << " osd." << whoami_.osd << " could not read " << o
+                     << " for a client: repaired from another copy";
+  } else if (unrepaired_.insert(o).second) {  // (clients may go on trying)
+    get_clog_error() << pgid_ << " osd." << whoami_.osd << " cannot read " << o << " for a client: " << why;
+    std::cerr << "pg " << pgid_ << ": cannot read " << o << " for a client: " << why << std::endl;
+  }
+  co_return done;
 }
 
 rt::Task<std::vector<PushOp>> PG::build_good_pushes(const hobject_t& oid, eversion_t v,

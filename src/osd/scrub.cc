@@ -314,7 +314,8 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
 }
 
 // Replace bad's copy of o with auth's: 0 when done.
-rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t bad) {
+rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t bad,
+                              std::optional<uint64_t> version) {
   auto alive = alive_;
   uint64_t gen = rec_gen_;
   auto live = [&] { return *alive && gen == rec_gen_; };
@@ -344,7 +345,12 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
     for (auto& p : pushes)
       if (p.soid == o) mine.push_back(p);
     apply_pushes(mine, t, &absent);
-    if (absent) co_return -ENOENT;
+    if (absent || mine.empty()) co_return -ENOENT;
+    if (version && !is_at_version(mine.back(), *version)) {
+      std::cerr << "pg " << pgid_ << ": osd." << auth.osd << " has another version of " << o
+                << ": not taken" << std::endl;
+      co_return -ESTALE;
+    }
     co_await commit(std::move(t));
     co_return live() ? 0 : -EAGAIN;
   }

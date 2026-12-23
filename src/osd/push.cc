@@ -5,6 +5,19 @@
 
 namespace nvosd::osd {
 
+bool is_at_version(const PushOp& p, uint64_t version) {
+  auto it = p.attrset.find(store::kVersionAttr);
+  if (it == p.attrset.end()) return false;
+  try {
+    uint64_t v;
+    auto q = it->second.cbegin();
+    ceph::decode(v, q);
+    return v == version;
+  } catch (const ceph::buffer::error&) {
+    return false;
+  }
+}
+
 rt::Task<PushOp> read_push(store::Store& store, hobject_t oid, eversion_t v, int* err) {
   *err = 0;
   PushOp p;
