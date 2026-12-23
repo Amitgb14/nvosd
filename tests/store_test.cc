@@ -5307,8 +5307,7 @@ TEST_P(FullStoreTest, MatchesModel) {
             }
             if (data) datas[to] = *data; else datas.erase(to);
             if (omap) omaps[to] = *omap; else omaps.erase(to);
-            std::shared_ptr<void> held;
-            if (need.clones) held = s->hold(need);
+            t.need = need;
             EXPECT_EQ(co_await s->commit(std::move(t)), 0) << (del ? "a delete" : "a write") << " of " << to
                                                             << " at " << s->fullness();
             ++(del ? deleted : written);
@@ -5321,6 +5320,7 @@ TEST_P(FullStoreTest, MatchesModel) {
           busy.erase(n);
           busy.erase(to);
           fullest = std::max(fullest, s->fullness());
+          EXPECT_EQ(s->stats().ckpt_over, 0u);
           if (::testing::Test::HasFailure()) co_return;
         }
       };
@@ -5406,6 +5406,170 @@ TEST_F(StoreTest, FullnessCountsWhatTheIndexNeeds) {
       co_await s->close();
     });
   }
+}
+
+// Writes of many omap keys are refused near the end only, as few large ones:
+// keys that go into one leaf count as one. At two blocks a key, a store a third
+// full refused 40000 of them. And what is kept for a checkpoint is enough, also
+// for keys all over an omap that the checkpoint before has just parted.
+class ManyKeysTest : public StoreTest, public ::testing::WithParamInterface<std::tuple<int, bool>> {};
+INSTANTIATE_TEST_SUITE_P(Omap, ManyKeysTest,
+                         ::testing::Combine(::testing::Values(7, 8, 1000, 10000, 40000), ::testing::Bool()));
+TEST_P(ManyKeysTest, AreRefusedNearTheEndOnly) {
+  const auto [keys, scattered] = GetParam();
+  run([&, keys = keys, scattered = scattered]() -> rt::Task<void> {
+    opts.idle_ckpt_ms = 0;
+    opts.log_size = 32 << 20;
+    EXPECT_EQ(co_await Store::mkfs(path, keys < 100 ? 80 << 20 : 160 << 20, opts), 0);
+    auto s = co_await open();
+    std::mt19937 rng(keys);
+    std::map<std::string, std::string> model;  // of "hot"
+    double at = 0;
+    for (int i = 0; i < 200000; ++i) {
+      // New objects, or keys all over one.
+      const std::string o = scattered && i % 2 ? "hot" : "o" + std::to_string(i);
+      std::map<std::string, ceph::bufferlist> kv;
+      for (int k = 0; k < keys; ++k) {
+        const std::string key = "k" + std::to_string(o == "hot" ? rng() % (keys < 100 ? 3000 : 60000) : k);
+        const std::string v(keys < 100 ? 2000 : 100, char('a' + rng() % 26));
+        kv[key] = bl(v);
+      }
+      Txn t;
+      t.omap_setkeys(obj(o), kv);
+      int rc = 0;
+      store::Need n;
+      for (;;) {
+        n = co_await s->need(t);
+        if (s->has_room(n) || (rc = co_await s->admit(n)) != 0) break;
+      }
+      if (rc != 0) {
+        EXPECT_EQ(rc, -ENOSPC);
+        EXPECT_TRUE(s->could_fit(n));
+        at = s->fullness();
+        break;
+      }
+      t.need = n;
+      if (o == "hot")
+        for (auto& [k, v] : kv) model[k] = v.to_str();
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      EXPECT_EQ(s->stats().ckpt_over, 0u);
+      if (::testing::Test::HasFailure()) co_return;
+      if (i % 7 == 3) rt::spawn_fn([&s]() -> rt::Task<void> { co_await s->checkpoint(); });
+    }
+    std::cout << keys << (scattered ? " scattered" : "") << " keys: refused at " << at << std::endl;
+    EXPECT_GT(at, 0.75);
+    if (scattered) EXPECT_TRUE(omap_of(*s, obj("hot")) == model);
+    co_await s->checkpoint();
+    EXPECT_EQ(s->stats().ckpt_over, 0u);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+TEST_F(StoreTest, WriteLargerThanTheStoreDoesNotFit) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    store::Need n;
+    EXPECT_TRUE(s->could_fit(n));
+    n.blocks = 1024;
+    EXPECT_TRUE(s->could_fit(n));
+    n.blocks = 16384;
+    EXPECT_FALSE(s->could_fit(n));
+    n.blocks = 0;
+    n.bytes = 60 << 20;
+    EXPECT_FALSE(s->could_fit(n));
+    co_await s->close();
+  });
+}
+
+// What a clone was let in with counts from the moment it is committed, while it
+// still reads what it copies, and only until it is in the index: many at once,
+// with the index out of memory, get in while there is room, and none fails.
+TEST_F(StoreTest, ClonesAtOnceDoNotGetTheSameRoom) {
+  run([&]() -> rt::Task<void> {
+    opts.idle_ckpt_ms = 0;
+    opts.log_size = 32 << 20;
+    opts.index_memory = 2 << 20;
+    EXPECT_EQ(co_await Store::mkfs(path, 160 << 20, opts), 0);
+    auto s = co_await open();
+    for (int i = 0; i < 10; ++i) {
+      Txn t;
+      t.omap_setkeys(obj("o"), {{"k" + std::to_string(i), bl(std::string(1 << 20, 'v'))}});
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    co_await s->checkpoint();
+    int in = 0, out = 0;
+    rt::WaitGroup wg;
+    wg.add(24);
+    for (int i = 0; i < 24; ++i)
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        Txn t;
+        t.clone(obj("o"), obj("c" + std::to_string(i)));
+        const store::Need n = co_await s->need(t);
+        EXPECT_TRUE(n.clones);
+        if (co_await s->admit(n) == 0 && s->has_room(n)) {
+          ++in;
+          t.need = n;
+          const int rc = co_await s->commit(std::move(t));
+          EXPECT_EQ(rc, 0) << i;
+        } else {
+          ++out;
+        }
+        wg.done();
+      });
+    co_await wg.wait();
+    EXPECT_GE(in, 3);
+    EXPECT_GT(out, 0);
+    // Nothing is held any more: one that fits by itself gets in.
+    co_await s->checkpoint();
+    co_await s->checkpoint();
+    for (int i = 0; i < 24; ++i) {
+      Txn t;
+      t.remove(obj("c" + std::to_string(i)));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    Txn t;
+    t.clone(obj("o"), obj("again"));
+    EXPECT_EQ(co_await s->admit(co_await s->need(t)), 0);
+    co_await s->close();
+  });
+}
+
+// close() while others wait in admit(): they get -ESHUTDOWN, and it ends.
+TEST_F(StoreTest, AdmitEndsWhenTheStoreCloses) {
+  run([&]() -> rt::Task<void> {
+    opts.idle_ckpt_ms = 0;
+    opts.log_size = 16 << 20;
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    for (int i = 0;; ++i) {
+      Txn t;
+      t.omap_setkeys(obj("o" + std::to_string(i)), {{"k", bl(std::string(1 << 20, 'v'))}});
+      if (co_await s->commit(std::move(t)) != 0) break;
+    }
+    // A commit that waits for room keeps the queue from getting empty.
+    int left = 6;
+    rt::WaitGroup wg;
+    wg.add(left);
+    for (int i = 0; i < 6; ++i)
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        store::Need n;
+        n.keys = i < 3 ? 1 << 20 : 1;  // (no room for so many, ever)
+        n.removes = i % 2;
+        n.blocks = i % 2 ? 0 : 100000;
+        for (int rc = 0; rc != -ESHUTDOWN;) {
+          rc = co_await s->admit(n);
+          EXPECT_TRUE(rc == 0 || rc == -ENOSPC || rc == -ESHUTDOWN) << rc;
+          if (rc != -ESHUTDOWN) co_await rt::Reactor::current().sleep_for(std::chrono::microseconds(200));
+        }
+        --left;
+        wg.done();
+      });
+    co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(20));
+    co_await s->close();
+    co_await wg.wait();
+    EXPECT_EQ(left, 0);
+  });
 }
 
 // A clone copies the omap: that takes room too. It was counted as one entry,
@@ -5533,7 +5697,7 @@ TEST_F(StoreTest, StoreAlreadyFullCanBeEmptied) {
     w.blocks = 1;
     w.keys = 2;
     EXPECT_FALSE(s->has_room(w));
-    EXPECT_FALSE(s->has_room_for_any(1));
+    EXPECT_FALSE(s->has_room(w));
     EXPECT_EQ(co_await s->admit(w), -ENOSPC);
     for (int i = 0; i < n; ++i) {
       Txn t;

@@ -157,4 +157,40 @@ bool fits_in_record(ceph::os::Transaction& t, uint64_t max) {
   return from_ceph(t, &txn, nullptr) == 0 && txn.record_bound() <= max;
 }
 
+Need need_at_most(ceph::os::Transaction& t) {
+  using T = ceph::os::Transaction;
+  Need n;
+  uint64_t data = 0;
+  bool omap = false;
+  for (auto i = t.begin(); i.have_op();) {
+    const T::Op* op = i.decode_op();
+    ++n.keys;
+    switch (op->op) {
+      case T::OP_WRITE: case T::OP_ZERO:
+        n.blocks += op->len / 4096 + 2;
+        if (op->op == T::OP_WRITE) data += op->len;
+        break;
+      case T::OP_CLONE: case T::OP_CLONERANGE2:
+        n.clones = true;
+        n.blocks = UINT64_MAX / 8192;
+        return n;
+      case T::OP_REMOVE:
+        n.removes = true;
+        break;
+      case T::OP_OMAP_RMKEYS: case T::OP_OMAP_RMKEYRANGE:
+        n.removes = true;
+        [[fallthrough]];
+      case T::OP_OMAP_SETKEYS:
+        omap = true;
+        break;
+      default:
+        break;
+    }
+  }
+  const uint64_t all = t.get_num_bytes(), rest = all - std::min(all, data);
+  if (omap) n.keys += rest / 8;  // each key has two lengths in it, at least
+  n.bytes = rest + data / 1024;  // (with the checksums)
+  return n;
+}
+
 }  // namespace nvosd::store

@@ -198,8 +198,40 @@ uint64_t Index::blocks_for(uint64_t keys, uint64_t bytes) const {
   return std::min(2 * keys + 2 * above, 2 * root_.blocks) + bytes / (kPageBlock / 2) + 16;
 }
 uint64_t Index::blocks_needed(uint64_t more_keys, uint64_t more_bytes) const {
-  return blocks_for(live_.keys + more_keys, live_.bytes + more_bytes) +
-         (frozen_ ? blocks_for(frozen_->keys, frozen_->bytes) : 0);
+  // (The merge under way may part leaves that the live layer changes too.)
+  return blocks_for(live_.leaves_changed(frozen_ ? leaves_out(*frozen_) : 0) + more_keys, live_.tree_bytes() + more_bytes) +
+         (frozen_ ? blocks_for(frozen_->leaves_changed(), frozen_->tree_bytes()) : 0);
+}
+// Less what an omap entry takes in memory only: in a page it has some 20 bytes
+// besides its key and value.
+uint64_t Index::Layer::tree_bytes() const { return bytes - std::min(bytes, pairs * (kOmapMemory - 40)); }
+
+uint64_t Index::LeafWalk::leaf(std::string_view k) {
+  const std::string key = omap_key(nid_, k);
+  if (known_ && (last_ || (!end_.empty() && key < end_))) return id_;
+  known_ = true;
+  if (!ix_.root_.page) {
+    last_ = true;
+    return id_ = 0;
+  }
+  PageRef r = ix_.root_.page;
+  uint8_t level = 1;  // of the page r is in
+  end_.clear();
+  last_ = true;       // (of the whole tree)
+  // The root may be the only leaf.
+  PagePtr p = ix_.fetch(r, nullptr, 0);
+  if (p->level() == 0) return id_ = r.id;
+  do {
+    level = p->level();
+    const uint32_t i = p->child_for(key);
+    if (i + 1 < p->size()) {
+      end_ = p->key(i + 1);
+      last_ = false;
+    }
+    r = p->child(i);
+    if (level > 1) p = ix_.fetch(r, nullptr, 0);
+  } while (level > 1);
+  return id_ = r.id;
 }
 
 // ------------------------------------------------------------------ pages
@@ -705,13 +737,18 @@ Index::OmapChanges& Index::omap_changes(Onode& on) {
   }
   return it->second;
 }
-void Index::omap_set(Onode& on, const std::string& key, std::string value) {
+void Index::omap_set(Onode& on, const std::string& key, std::string value, LeafWalk* leaves) {
   auto& ch = omap_changes(on);
   on.has_omap = true;
   auto [it, added] = ch.kv.try_emplace(key);
   if (added) {
     live_.bytes += kOmapMemory + key.size();
+    ++live_.pairs;
     ++live_.keys;
+    if (leaves) {
+      ++live_.walked;
+      live_.leaves.insert(leaves->leaf(key));
+    }
   } else if (it->second) {
     live_.bytes -= std::min<uint64_t>(live_.bytes, it->second->size());
   }
@@ -719,7 +756,7 @@ void Index::omap_set(Onode& on, const std::string& key, std::string value) {
   it->second = std::move(value);
   changed();
 }
-void Index::omap_rm(Onode& on, const std::string& key) {
+void Index::omap_rm(Onode& on, const std::string& key, LeafWalk* leaves) {
   if (!on.has_omap) return;
   auto& ch = omap_changes(on);
   auto it = ch.kv.find(key);
@@ -727,13 +764,19 @@ void Index::omap_rm(Onode& on, const std::string& key) {
   if (ch.cleared || ch.hole(key)) {
     if (it == ch.kv.end()) return;
     live_.bytes -= std::min<uint64_t>(live_.bytes, kOmapMemory + key.size());
+    --live_.pairs;
     ch.kv.erase(it);
     return;
   }
   if (it == ch.kv.end()) {
     ch.kv.emplace(key, std::nullopt);
     live_.bytes += kOmapMemory + key.size();
+    ++live_.pairs;
     ++live_.keys;
+    if (leaves) {
+      ++live_.walked;
+      live_.leaves.insert(leaves->leaf(key));
+    }
     changed();
   } else {
     it->second.reset();
@@ -744,7 +787,7 @@ void Index::omap_rm_range(Onode& on, const std::string& first, const std::string
   if (first >= last || !on.has_omap) return;
   auto& ch = omap_changes(on);
   auto b = ch.kv.lower_bound(first), e = ch.kv.lower_bound(last);
-  for (auto it = b; it != e; ++it)
+  for (auto it = b; it != e; ++it, --live_.pairs)
     live_.bytes -= std::min<uint64_t>(live_.bytes, kOmapMemory + it->first.size() + (it->second ? it->second->size() : 0));
   ch.kv.erase(b, e);
   if (ch.cleared) return;
@@ -767,6 +810,7 @@ void Index::omap_clear(Onode& on) {
   auto& ch = omap_changes(on);
   for (auto& [k, v] : ch.kv)
     live_.bytes -= std::min<uint64_t>(live_.bytes, kOmapMemory + k.size() + (v ? v->size() : 0));
+  live_.pairs -= ch.kv.size();
   ch.kv.clear();
   ch.holes.clear();
   ch.cleared = true;
@@ -836,7 +880,8 @@ void Index::freeze() {
   frozen_ = std::make_unique<Layer>(std::move(live_));
   live_ = Layer();
   live_.first_nid = next_nid_;
-  merge_done_ = 0;
+  merge_done_ = merge_blocks_ = 0;
+  merge_most_ = blocks_for(frozen_->leaves_changed(), frozen_->tree_bytes());
   last_ = live_.objects.end();
   merged_ = root_;
   obsolete_.clear();
@@ -1153,6 +1198,7 @@ class Merger {
       return r;
     }
     ix_.merged_.blocks += r.blocks();
+    ix_.merge_blocks_ += r.blocks();
     ix_.merged_.largest = std::max(ix_.merged_.largest, r.blocks());
     io_.write_page(r, bytes);
     if (cache) ix_.pages_.put(Page::parse(std::move(bytes), r.id));
@@ -1402,6 +1448,8 @@ rt::Task<int> Index::merge() {
 }
 
 std::vector<PageRef> Index::switch_to_merged() {
+  live_.moved += leaves_out(*frozen_);
+  if (merge_blocks_ > merge_most_) merge_over_ = std::max(merge_over_, merge_blocks_ - merge_most_);
   root_ = merged_;
   for (auto& r : obsolete_) pages_.erase(r.id);
   obsolete_blocks_ = 0;
