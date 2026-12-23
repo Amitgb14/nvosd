@@ -147,7 +147,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void handle_repop_reply(ceph::ref_t<MOSDRepOpReply> m);
   // Before submit_write: may a write that needs so many bytes (Need::size()) go
   // to the replicas, or is one's store full? (Not for deletes: they free space.)
-  PeerRoom<pg_shard_t>::Go peers_have_room(const hobject_t& oid, uint64_t size) const;
+  PeerRoom<pg_shard_t>::Go peers_have_room(const hobject_t& oid, uint64_t size, bool dropped) const;
   rt::Task<void> wait_for_peers();  // for an ack, a while, or until the writes are cancelled
   // How many log entries the next write trims.
   uint64_t log_to_trim() const;

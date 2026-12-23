@@ -79,7 +79,7 @@ class PeerRoom {
   enum class Go {
     kYes,
     kWait,    // a little, or for an answer to one of those in flight
-    kNoRoom,  // the OSD map says so too: clients hear when that is over
+    kNoRoom,
   };
 
   void sent(const Peer& p, uint64_t size) {
@@ -102,15 +102,17 @@ class PeerRoom {
   // The interval is over: nothing is in flight, and all may be different.
   void clear() { peers_.clear(); }
 
-  // May a write of `size` bytes go to p? full: in the OSD map.
-  Go check(const Peer& p, uint64_t size, bool full, Time now) const {
+  // May a write of `size` bytes go to p? full: in the OSD map. dropped: without
+  // room the client gets no answer. That has to wait until the map says so too:
+  // from it the client hears when to send the write again.
+  Go check(const Peer& p, uint64_t size, bool full, bool dropped, Time now) const {
     auto it = peers_.find(p);
     static const State none;
     const State& s = it == peers_.end() ? none : it->second;
     if (s.heard && !s.says) return Go::kYes;
     const bool known = s.heard && now - s.at <= (s.room ? kFresh : kFull);
     if (full && (!known || !s.room) && size > kSmall) return Go::kNoRoom;
-    if (known && !s.room && !full) return Go::kWait;  // (for the map)
+    if (known && !s.room && !full) return dropped ? Go::kWait : Go::kNoRoom;
     return s.n == 0 || (known && s.inflight + size <= s.room) ? Go::kYes : Go::kWait;
   }
   bool idle() const {

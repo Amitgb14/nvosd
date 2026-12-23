@@ -790,14 +790,14 @@ void PG::cancel_repops() {
   if (auto e = std::move(repop_acked_)) e->set();
 }
 
-PeerRoom<pg_shard_t>::Go PG::peers_have_room(const hobject_t& oid, uint64_t size) const {
+PeerRoom<pg_shard_t>::Go PG::peers_have_room(const hobject_t& oid, uint64_t size, bool dropped) const {
   using Go = PeerRoom<pg_shard_t>::Go;
   auto go = Go::kYes;
   const auto now = std::chrono::steady_clock::now();
   const auto& map = ps_.get_osdmap();
   for (auto& s : ps_.get_acting_recovery_backfill()) {
     if (s == whoami_ || !should_send_op(s, oid)) continue;  // (such gets a log entry only)
-    const auto r = peer_room_.check(s, size, map->exists(s.osd) && (map->get_state(s.osd) & CEPH_OSD_FULL), now);
+    const auto r = peer_room_.check(s, size, map->exists(s.osd) && (map->get_state(s.osd) & CEPH_OSD_FULL), dropped, now);
     if (r == Go::kNoRoom) return r;
     if (r == Go::kWait) go = r;
   }

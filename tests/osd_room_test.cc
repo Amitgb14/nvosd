@@ -64,16 +64,16 @@ TEST(PeerRoom, Share) {
 TEST(PeerRoom, NothingKnownOneAtATime) {
   Room r;
   for (const bool full : {false, true}) {
-    EXPECT_EQ(r.check(1, Room::kSmall, full, t0), Go::kYes);
-    EXPECT_EQ(r.check(1, 100 * kMiB, full, t0), full ? Go::kNoRoom : Go::kYes);
+    EXPECT_EQ(r.check(1, Room::kSmall, full, true, t0), Go::kYes);
+    EXPECT_EQ(r.check(1, 100 * kMiB, full, true, t0), full ? Go::kNoRoom : Go::kYes);
   }
   r.sent(1, 1);
   EXPECT_FALSE(r.idle());
-  EXPECT_EQ(r.check(1, 1, false, t0), Go::kWait);
-  EXPECT_EQ(r.check(2, 1, false, t0), Go::kYes);  // (another peer)
+  EXPECT_EQ(r.check(1, 1, false, true, t0), Go::kWait);
+  EXPECT_EQ(r.check(2, 1, false, true, t0), Go::kYes);  // (another peer)
   // One that says nothing (ceph-osd) looks after itself.
   r.told(1, 0, t0);
-  for (const bool full : {false, true}) EXPECT_EQ(r.check(1, 100 * kMiB, full, t0 + fresh * 9), Go::kYes);
+  for (const bool full : {false, true}) EXPECT_EQ(r.check(1, 100 * kMiB, full, true, t0 + fresh * 9), Go::kYes);
   r.acked(1, 1);
   EXPECT_TRUE(r.idle());
 }
@@ -81,28 +81,28 @@ TEST(PeerRoom, NothingKnownOneAtATime) {
 TEST(PeerRoom, WritesStayWithinTheRoom) {
   Room r;
   r.told(1, room_to_result(10 * kMiB), t0);
-  EXPECT_EQ(r.check(1, 4 * kMiB, false, t0), Go::kYes);
+  EXPECT_EQ(r.check(1, 4 * kMiB, false, true, t0), Go::kYes);
   r.sent(1, 4 * kMiB);
-  EXPECT_EQ(r.check(1, 6 * kMiB, false, t0), Go::kYes);
-  EXPECT_EQ(r.check(1, 6 * kMiB, true, t0), Go::kYes);  // (what it said is newer than the map)
-  EXPECT_EQ(r.check(1, 6 * kMiB + 1, false, t0), Go::kWait);
+  EXPECT_EQ(r.check(1, 6 * kMiB, false, true, t0), Go::kYes);
+  EXPECT_EQ(r.check(1, 6 * kMiB, true, true, t0), Go::kYes);  // (what it said is newer than the map)
+  EXPECT_EQ(r.check(1, 6 * kMiB + 1, false, true, t0), Go::kWait);
   // It is old: only one at a time, whatever it was.
-  EXPECT_EQ(r.check(1, 1, false, t0 + fresh), Go::kYes);
-  EXPECT_EQ(r.check(1, 1, false, t0 + fresh * 2), Go::kWait);
+  EXPECT_EQ(r.check(1, 1, false, true, t0 + fresh), Go::kYes);
+  EXPECT_EQ(r.check(1, 1, false, true, t0 + fresh * 2), Go::kWait);
   r.acked(1, 4 * kMiB);
-  EXPECT_EQ(r.check(1, 1, false, t0 + fresh * 2), Go::kYes);
-  EXPECT_EQ(r.check(1, 30 * kMiB, false, t0), Go::kYes);  // larger than all: alone
+  EXPECT_EQ(r.check(1, 1, false, true, t0 + fresh * 2), Go::kYes);
+  EXPECT_EQ(r.check(1, 30 * kMiB, false, true, t0), Go::kYes);  // larger than all: alone
   r.sent(1, 30 * kMiB);
-  EXPECT_EQ(r.check(1, 0, false, t0), Go::kWait);
+  EXPECT_EQ(r.check(1, 0, false, true, t0), Go::kWait);
   // Acks too many, or of a peer we know nothing of, do no harm.
   r.acked(1, 30 * kMiB);
   r.acked(1, 30 * kMiB);
   r.acked(7, 1);
-  EXPECT_EQ(r.check(1, 10 * kMiB, false, t0), Go::kYes);
+  EXPECT_EQ(r.check(1, 10 * kMiB, false, true, t0), Go::kYes);
   r.sent(1, 1);
   r.clear();  // another interval: nothing is known
   EXPECT_TRUE(r.idle());
-  EXPECT_EQ(r.check(1, 1, false, t0), Go::kYes);
+  EXPECT_EQ(r.check(1, 1, false, true, t0), Go::kYes);
 }
 
 TEST(PeerRoom, FullWaitsForTheMapThenClientsDo) {
@@ -110,17 +110,20 @@ TEST(PeerRoom, FullWaitsForTheMapThenClientsDo) {
   r.told(1, room_to_result(0), t0);
   // The map does not say it yet: a client that is told to go away now might
   // never hear when to come back.
-  EXPECT_EQ(r.check(1, 1, false, t0), Go::kWait);
-  EXPECT_EQ(r.check(1, 1, false, t0 + Room::kFull), Go::kWait);
-  EXPECT_EQ(r.check(1, 4 * kMiB, true, t0), Go::kNoRoom);
-  EXPECT_EQ(r.check(1, Room::kSmall, true, t0), Go::kYes);  // asks
+  EXPECT_EQ(r.check(1, 1, false, true, t0), Go::kWait);
+  EXPECT_EQ(r.check(1, 1, false, true, t0 + Room::kFull), Go::kWait);
+  // One that gets an answer (FULL_TRY) has it at once, but only if it is full.
+  EXPECT_EQ(r.check(1, 1, false, false, t0), Go::kNoRoom);
+  EXPECT_EQ(r.check(2, 4 * kMiB, false, false, t0), Go::kYes);
+  EXPECT_EQ(r.check(1, 4 * kMiB, true, true, t0), Go::kNoRoom);
+  EXPECT_EQ(r.check(1, Room::kSmall, true, true, t0), Go::kYes);  // asks
   // The map never says it: one asks again, in the end.
   const auto later = t0 + Room::kFull + std::chrono::milliseconds(1);
-  EXPECT_EQ(r.check(1, 4 * kMiB, false, later), Go::kYes);
+  EXPECT_EQ(r.check(1, 4 * kMiB, false, true, later), Go::kYes);
   r.sent(1, 4 * kMiB);
-  EXPECT_EQ(r.check(1, 1, false, later), Go::kWait);
+  EXPECT_EQ(r.check(1, 1, false, true, later), Go::kWait);
   r.told(1, room_to_result(8 * kMiB), later);
-  EXPECT_EQ(r.check(1, 4 * kMiB, true, later), Go::kYes);
+  EXPECT_EQ(r.check(1, 4 * kMiB, true, true, later), Go::kYes);
 }
 
 // What becomes of a write without room, and who says that it is full.
@@ -225,7 +228,7 @@ TEST_P(ReplicaTest, TakesAllItsPrimariesSend) {
         store::Txn t;
         const std::string n = make(&t);
         const store::Need need = co_await s->need(t);  // (the primary's store has the same)
-        for (Go go; !stop && (go = room->check(0, need.size(), full, now)) != Go::kYes;) {
+        for (Go go; !stop && (go = room->check(0, need.size(), full, true, now)) != Go::kYes;) {
           ++(go == Go::kWait ? held : refused);
           now += microseconds(500);
           co_await r.sleep_for(microseconds(200));

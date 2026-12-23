@@ -317,9 +317,10 @@ class Osd {
   };
   // Waits for what checkpoints free, and for the writes on their way to the
   // replicas. *need: for submit_write().
+  // dropped: what becomes of it without room (PeerRoom::check()).
   enum class Room { kYes, kNoneHere, kNoPeer };
   rt::Task<Room> room_for_write(spg_t spg, epoch_t interval, hobject_t oid, ObjectStore::Transaction& t,
-                                store::Need* need);
+                                bool dropped, store::Need* need);
   rt::Task<int> do_ops(PG& pg, MOSDOp& op, std::shared_ptr<net::Msgr2Conn> conn, WriteOut* out);
 
   OsdShared& sh_;

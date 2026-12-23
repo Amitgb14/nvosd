@@ -1984,7 +1984,9 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // on every one of them must commit it. No wait from there to submit_write.
   store::Need need;
   if (r >= 0 && w.writes) {
-    const Room got = co_await room_for_write(spg, interval, oid, w.t, &need);
+    const bool dropped = no_room(false, true, cct_->_conf->osd_failsafe_full_ratio, op->get_flags()).action ==
+                         nvosd::FullAction::kDrop;
+    const Room got = co_await room_for_write(spg, interval, oid, w.t, dropped, &need);
     // The last time it waited before its write is in the log.
     if (accepted->stopped()) {
       unlock_obj(oid, l);
@@ -2092,7 +2094,7 @@ bool Osd::backfill_full(uint64_t more) const {
 
 // (kYes also when the PG has changed: what follows looks at that.)
 rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t oid, ObjectStore::Transaction& t,
-                                        store::Need* need) {
+                                        bool dropped, store::Need* need) {
   using Go = PeerRoom<pg_shard_t>::Go;
   auto find = [&]() -> PG* {
     PG* pg = find_pg(spg);
@@ -2103,7 +2105,7 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
   *need = store::need_at_most(t);
   need->set_log(pg->log_to_trim());
   // Nearly always: plenty.
-  if (store_->has_room(*need) && (need->frees() || pg->peers_have_room(oid, need->size()) == Go::kYes))
+  if (store_->has_room(*need) && (need->frees() || pg->peers_have_room(oid, need->size(), dropped) == Go::kYes))
     co_return Room::kYes;
   store::Txn txn;
   std::string err;
@@ -2112,7 +2114,7 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
     *need = co_await store_->need(txn);  // (again after each wait: the tree changes)
     if (!(pg = find())) co_return Room::kYes;
     need->set_log(pg->log_to_trim());
-    const Go go = need->frees() ? Go::kYes : pg->peers_have_room(oid, need->size());
+    const Go go = need->frees() ? Go::kYes : pg->peers_have_room(oid, need->size(), dropped);
     if (go == Go::kNoRoom) co_return Room::kNoPeer;
     if (go == Go::kWait) {
       co_await pg->wait_for_peers();
