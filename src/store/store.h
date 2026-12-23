@@ -400,6 +400,10 @@ class Store {
   void inject_data_error(const hobject_t& o, ReadFault fault, int64_t times = -1) {
     inject_data_error(ghobject_t(o), fault, times);
   }
+  // What needs o's metadata is to fail, until o is removed. For callers that can
+  // say so (NvStore): they ask has_mdata_error(), as they would lookup().
+  void inject_mdata_error(const ghobject_t& o);
+  bool has_mdata_error(const ghobject_t& o) const;
   void inject_index_error(ReadFault fault, int64_t times);
   // [off, off + len) of o into *out without I/O, when every piece of it
   // is in the data cache (holes read as zeros; nothing past the end):

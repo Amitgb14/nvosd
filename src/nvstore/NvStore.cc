@@ -517,6 +517,27 @@ int NvStore::collection_list(CollectionHandle& ch, const ghobject_t& start, cons
 
 // Objects
 
+// The OSD's admin commands injectdataerr and injectmdataerr: reads of the
+// object's data, or of its size and attrs, fail until it is removed. As in
+// BlueStore, only with bluestore_debug_inject_read_err set. (They do not say
+// which collection the object is in: every shard is told.)
+void NvStore::inject_data_error(const ghobject_t& oid) {
+  if (!cct->_conf->bluestore_debug_inject_read_err) return;
+  for (auto& s : shards_)
+    call_on(*s, [&] {
+      s->store->inject_data_error(oid, nvosd::store::Store::ReadFault::kError);
+      return 0;
+    });
+}
+void NvStore::inject_mdata_error(const ghobject_t& oid) {
+  if (!cct->_conf->bluestore_debug_inject_read_err) return;
+  for (auto& s : shards_)
+    call_on(*s, [&] {
+      s->store->inject_mdata_error(oid);
+      return 0;
+    });
+}
+
 bool NvStore::exists(CollectionHandle& ch, const ghobject_t& oid) {
   Shard& s = *coll(ch)->shard;
   return in_index(s, [&] { return s.store->lookup(oid) != nullptr; });
@@ -527,6 +548,7 @@ int NvStore::stat(CollectionHandle& ch, const ghobject_t& oid, struct stat* st, 
   return in_index(s, [&] {
     auto on = s.store->lookup(oid);
     if (!on) return -ENOENT;
+    if (s.store->has_mdata_error(oid)) return -EIO;
     memset(st, 0, sizeof(*st));
     st->st_size = on->size;
     st->st_blksize = 4096;
@@ -632,6 +654,7 @@ int NvStore::getattr(CollectionHandle& ch, const ghobject_t& oid, const char* na
   return in_index(s, [&] {
     auto on = s.store->lookup(oid);
     if (!on) return -ENOENT;
+    if (s.store->has_mdata_error(oid)) return -EIO;
     auto it = on->xattrs.find(std::string_view(name));
     if (it == on->xattrs.end()) return -ENODATA;
     ceph::bufferlist b = it->second;  // a copy: c_str() may rebuild it
@@ -647,6 +670,7 @@ int NvStore::getattrs(CollectionHandle& ch, const ghobject_t& oid,
     aset.clear();
     auto on = s.store->lookup(oid);
     if (!on) return -ENOENT;
+    if (s.store->has_mdata_error(oid)) return -EIO;
     for (auto& [k, v] : on->xattrs) {
       ceph::bufferlist b = v;  // a copy: c_str() may rebuild it
       aset[k] = ceph::buffer::copy(b.c_str(), b.length());

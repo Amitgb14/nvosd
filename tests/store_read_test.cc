@@ -471,6 +471,23 @@ TEST_F(StoreReadTest, UnverifiedReads) {
   });
 }
 
+// Errors in an object's metadata: only that object, and gone when it is removed.
+TEST_F(StoreReadTest, MetadataErrorUntilRemoved) {
+  with_new([&](Store& s) -> rt::Task<void> {
+    const auto a = obj("a"), b = obj("b");
+    EXPECT_FALSE(s.has_mdata_error(ghobject_t(a)));
+    co_await write(s, a, 0, "data");
+    co_await write(s, b, 0, "data");
+    s.inject_mdata_error(ghobject_t(a));
+    EXPECT_TRUE(s.has_mdata_error(ghobject_t(a)));
+    EXPECT_FALSE(s.has_mdata_error(ghobject_t(b)));
+    Txn t;
+    t.remove(a);
+    EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+    EXPECT_FALSE(s.has_mdata_error(ghobject_t(a)));
+  });
+}
+
 // A bad read when a checkpoint moves inline data must not become bad data on
 // the disk; one that stays must not stop the checkpoint.
 TEST_F(StoreReadTest, InlineDataMovedDuringAnError) {

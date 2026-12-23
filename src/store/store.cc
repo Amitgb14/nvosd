@@ -764,6 +764,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     int64_t left;
   };
   std::map<ghobject_t, Fault> data_faults;
+  std::set<ghobject_t> mdata_faults;
   // For the index, whose pages are read on other threads too.
   mutable std::atomic<int64_t> index_faults{0};
   std::atomic<ReadFault> index_fault{ReadFault::kBadData};
@@ -1900,6 +1901,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     index.remove(oid);
     inline_objects.erase(oid);
     if (!data_faults.empty()) data_faults.erase(oid);  // (its data was the bad one)
+    if (!mdata_faults.empty()) mdata_faults.erase(oid);
   }
   // A whole object, as older stores keep them.
   void put_object(const ghobject_t& oid, Onode st, const std::map<std::string, ceph::bufferlist>& omap) {
@@ -4418,6 +4420,13 @@ void Store::inject_data_error(const ghobject_t& o, ReadFault fault, int64_t time
       const auto u = blocks_used(e);
       impl_->cache.drop(e.alloc + u.first * kBlock, e.alloc + u.end() * kBlock);
     }
+}
+void Store::inject_mdata_error(const ghobject_t& o) {
+  auto l = impl_->lock_index();
+  impl_->mdata_faults.insert(o);
+}
+bool Store::has_mdata_error(const ghobject_t& o) const {
+  return !impl_->mdata_faults.empty() && impl_->mdata_faults.count(o);
 }
 void Store::inject_index_error(ReadFault fault, int64_t times) {
   impl_->index_fault = fault;

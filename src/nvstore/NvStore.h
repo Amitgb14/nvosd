@@ -115,6 +115,9 @@ class NvStore : public ObjectStore {
                          TrackedOpRef op = TrackedOpRef(),
                          ThreadPool::TPHandle* handle = nullptr) override;
 
+  void inject_data_error(const ghobject_t& oid) override;
+  void inject_mdata_error(const ghobject_t& oid) override;
+
   void set_fsid(uuid_d u) override { fsid_ = u; }
   uuid_d get_fsid() override { return fsid_; }
   uint64_t estimate_objects_overhead(uint64_t num_objects) override { return num_objects * 512; }
