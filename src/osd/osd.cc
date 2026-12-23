@@ -1408,8 +1408,10 @@ int Osd::target_core(Message& m) const {
   }
 }
 
-// On the connection's core: run m on its PG's core. Messages for one PG
-// from one connection keep their order (they all take the same path).
+// On the connection's core: run m on its PG's core, at once if that is this
+// one, else with post(). Messages for one PG from one sender keep their order,
+// also when their session moves between cores: docs/DESIGN.md, "Connections
+// between OSDs".
 void Osd::handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
   // A client's connection, once: findable for fan-out acks.
   if (!c->fanout_registered && m->get_source().is_client()) {
@@ -1434,9 +1436,12 @@ void Osd::handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message>
     auto r = ceph::ref_cast<MOSDPGRemove>(m);
     for (auto& pgid : r->pg_list) {
       Osd* o = &core(sh_.shard_of(pgid));
-      o->post([o, pgid, from = int(m->get_source().num()), e = r->get_epoch()] {
+      auto remove = [o, pgid, from = int(m->get_source().num()), e = r->get_epoch()] {
         o->handle_pg_remove(pgid, from, e);
-      });
+      };
+      // (Posted to ourselves, it would come after the next message.)
+      if (o == this) remove();
+      else o->post(remove);
     }
     return;
   }
