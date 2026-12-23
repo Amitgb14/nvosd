@@ -8,7 +8,7 @@
 # one whose PG log no longer has it, a snapshot and a scrub. About two minutes.
 #   scripts/limits-check.sh
 # Makes and deletes the pool nvlimits. The log per core is smallest with many
-# cores on a small store (quickstart.sh --size 3 --cores 8).
+# cores on a small store (quickstart.sh --size 6 --cores 16).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 POOL=nvlimits

@@ -24,9 +24,12 @@ read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
 [[ ${#OSDS[@]} == 3 ]] || fail "need exactly 3 nvosd OSDs (found: ${OSDS[*]:-none})"
 running=()
 stop() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; for i in "${!running[@]}"; do [[ ${running[i]} != "$1" ]] || unset "running[i]"; done; }
-start() { NVOSD_OSD=$2 scripts/test-cluster.sh nvosd-start "$1" >/dev/null || fail "osd.$1 did not start"; running+=("$1"); }
+start() { NVOSD_OSD=$2 scripts/test-cluster.sh nvosd-start "$1" "${@:3}" >/dev/null || fail "osd.$1 did not start"; running+=("$1"); }
 all_up() { for o in "${running[@]}"; do kill -0 "$(cat "build/osd$o.pid")" 2>/dev/null || fail "$1: osd.$o stopped"; done; }
-bigs() { for o in $A $B; do stop $o; done; for o in $A $B; do start $o "$1"; done; }
+# Both with the large log, on build $1, with options.
+bigs() { for o in $A $B; do stop $o; done; for o in $A $B; do start $o "$@"; done; }
+# A PG log too short for an empty OSD, which is then backfilled.
+SHORT=(--osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1)
 until_() {  # until_ SECONDS WHAT COMMAND...
   local n=$1 what=$2; shift 2
   for ((; n > 0; n--)); do "$@" && return 0; all_up "$what"; sleep 1; done
@@ -53,14 +56,14 @@ affinity "$A"
 podman cp scripts/limits-check.py nvosd-mon:/tmp/limits-check.py
 empty_store() {  # empty_store CORES: 1 for a large log, 8 for the smallest
   rm -f "$D/osd/$X/block"
-  "$NEW" --osd-data "$D/osd/$X" --mkfs --size 3 --cores "$1" >/dev/null || fail "mkfs"
+  "$NEW" --osd-data "$D/osd/$X" --mkfs --size 2 --cores "$1" >/dev/null || fail "mkfs"
 }
 empty_small_store() { empty_store 8; }
 echo "     osd.$X gets the smallest log; osd.$A and osd.$B keep theirs"
 
 # ---- backfill
 stop "$X"; empty_small_store
-bigs "$OLD"
+bigs "$OLD" "${SHORT[@]}"
 py fill || fail "small writes"  # 400 objects
 py huge big || fail "the old build does not take the value"
 start "$X" "$NEW"
@@ -68,10 +71,11 @@ until_ 60 "backfill by the old build" log_has "$X" "cannot store .*big"
 sleep 3; all_up "backfill by the old build"
 ! clean "$A" || fail "the old build took the refusal for a copy"
 ok "an old primary: osd.$X is not taken for complete, nobody stopped"
-bigs "$NEW"
-until_ 60 "backfill" log_has "$A" "backfill of osd.$X stalled, 400 objects pushed, 1 not"
+bigs "$NEW" "${SHORT[@]}"
+# (It goes on from where the old build got to.)
+until_ 60 "backfill" log_has "$A" "backfill of osd.$X stalled, [1-9][0-9]* objects pushed, 1 not"
 t0=$SECONDS
-ok "backfill: the other 400 objects are on osd.$X"
+ok "backfill: goes on past that object"
 for o in f1 big new; do py op $o || fail "a write to $o during it"; done
 until_ 60 "the next look" eval '(( $(grep -c "backfill of osd.$X stalled" build/osd$A.log) >= 2 ))'
 (( SECONDS - t0 >= 25 )) || fail "looked again after $((SECONDS - t0)) s"
@@ -82,9 +86,10 @@ ok "backfill: writes to that object and to others are done; it ends once the val
 # The same with a snapshot: a write to the object makes a clone of what osd.$X
 # does not have. Then a larger store for osd.$X.
 stop "$X"; empty_small_store
-bigs "$OLD"; py huge big || fail "the value"
-bigs "$NEW"; start "$X" "$NEW"
-until_ 60 "backfill again" log_has "$A" "backfill of osd.$X stalled, 400 objects pushed, 1 not"
+bigs "$OLD" "${SHORT[@]}"; py huge big || fail "the value"
+bigs "$NEW" "${SHORT[@]}"; start "$X" "$NEW"
+until_ 60 "backfill again" log_has "$A" "backfill of osd.$X stalled, 401 objects pushed, 1 not"
+ok "backfill from nothing: all the other objects are on osd.$X"
 podman exec nvosd-mon rados -p $POOL mksnap s1 >/dev/null
 for o in f1 big; do py op $o || fail "a write to $o with a clone"; done
 sleep 2; all_up "writes that make clones"
