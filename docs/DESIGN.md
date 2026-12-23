@@ -19,7 +19,7 @@ in `bench/results/`.
 | Reads | Not specified | A data cache per core (its size follows `osd_memory_target`; `--cache-mb` fixes it), keyed by disk offset and dropped when blocks are freed: repeat reads need no I/O. Reads return the buffers the disk read into (no copy), from a pool of reused large buffers. |
 | Checksums | crc32c per 4K block, checked on every read | crc32c per data extent in the log record, checked at replay, and handed to the messenger with whole-extent reads so frames need no second pass. Checked on every read from the disk, 4K block by block; a bad read is repeated, then the object is repaired from a replica (see "The store"). Deep scrub reads every copy from the disk, checks it against these checksums and compares the replicas. |
 | Durability | PLP NVMe only, no flush | Three modes: PLP and lab (no flushes), flush (group `fdatasync`). |
-| Full device | Reserves for peering and deletes | The OSD reports its fullest core's region to the cluster, and drops client writes (not deletes) past `osd_failsafe_full_ratio`, as classic OSDs do; those the client would not send again get ENOSPC. It reports nearfull, backfillfull and full to the monitors (`MOSDFull`), so `ceph health` shows OSD_NEARFULL/OSD_FULL and pools are flagged full as with classic OSDs. The index takes its space from the same region as the data and counts as used. The store keeps some of the region (1/64, at most 16 MiB, or more when index entries are large) for checkpoints, and half of that for small commits: past it a commit gets -ENOSPC, and deletes are still taken. |
+| Full device | Reserves for peering and deletes | The OSD reports its fullest core's region to the cluster, and drops client writes (not deletes that write nothing else) past `osd_failsafe_full_ratio`, as classic OSDs do; those the client would not send again get ENOSPC. It reports nearfull, backfillfull and full to the monitors (`MOSDFull`), so `ceph health` shows OSD_NEARFULL/OSD_FULL and pools are flagged full as with classic OSDs. The index takes its space from the same region as the data and counts as used. The store keeps some of the region (1/64, at most 16 MiB, or more when index entries are large) for checkpoints, and half of that for small commits: past it a commit gets -ENOSPC, and deletes are still taken. |
 | Network | msgr2 on io_uring sockets | Own msgr2 server on the reactor using Ceph's frame code; between OSDs, sessions that survive a connection reset (see "Connections between OSDs"); monitor traffic on Ceph's `MonClient` and `AsyncMessenger`. |
 | Replication | Primary-copy, replicas sent first | As designed: one `MOSDRepOp`, built once, sent to both replicas before the local commit; ack after all copies are durable. Up to 4 plain writes to one object commit at once (pipelined); readers, class calls and other ops wait for them. (Class calls were pipelined until 7ea4cc1, which left rbd object maps invalid under load.) |
 | Client fan-out (M5) | Replicas ack the client | Done: with our client, each replica acks the client directly, one network hop less per write. |
@@ -262,6 +262,7 @@ nobody has yet run them from scratch on another machine.
 | Placement | `scripts/m0-check.sh` | CRUSH placement matches Ceph's |
 | Client capabilities | `scripts/caps-check.sh` | with real cephx keys (read-only, one pool, namespace, object prefix, class methods, pool tag, `profile rbd`): what a key allows works, the rest gets EPERM; and `nvosd-bad-client` sends what no Ceph client would (messages cut short, a PG's own object, another client's id, a write over a clone) |
 | RBD | `scripts/m3-check.sh` (pools `nvrbd`, `nvsnap`) | librbd, locks, watch/notify, snapshots |
+| Write limits | `scripts/limits-check.sh` | writes that no store's log takes are refused, every OSD stays up; an object with more omap than a log record is recovered, backfilled and scrubbed. Smallest log per core: `quickstart.sh --size 3 --cores 8` |
 | Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9 of one OSD and of all at once, scrub, a primary with unreadable copies, client reads of damaged copies, a recovery source without the object, resent writes, thrash (with `mon_osd_min_down_reporters` at 1 meanwhile, put back after); every object checked against a model. With `M4_CUT=100` the OSDs also cut the connections between them at random meanwhile |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
 | Fan-out | `build/nvosd/tools/bench/nvosd-bench --pool nv3 --qd 1 --mode both` | with and without client fan-out |
@@ -584,6 +585,26 @@ Known limits:
   interval change cancels, which start again: each keeps its number, and later
   ones wait for it (`osd/held.h`). One exception, a bug (#101): a write that
   waits for a scrub of its object can run after one that came later.
+- **Client writes have limits** (`osd/write_limits.h`), checked before the PG
+  log or a replica sees the write. Those of `ceph-osd`, with its error codes:
+  `osd_max_write_size` (EMSGSIZE), `osd_max_object_size` (EFBIG),
+  `osd_max_attr_size` (EFBIG), `osd_max_attr_name_len`, and the lengths of
+  object names and namespaces (ENAMETOOLONG). And one of ours: a transaction
+  is one record in the store's log, at most a quarter of it, and an OSD that
+  cannot commit has to stop. So the omap, xattrs, names and extents that a
+  message writes, also through class methods, may take 12 MiB of log
+  (EMSGSIZE). It is worked out for the worst case, a log entry for each block
+  of data. A clone's entry only names its source. For this to hold on every
+  replica no OSD runs with a log below 64 MiB per core: mkfs makes none, and an
+  OSD with an older, smaller store does not start (one with less than 256 MiB
+  per core; make it again).
+- **An object can be larger than that**, as clients write its omap bit by bit.
+  Recovery and backfill then store it under a temporary name in several
+  transactions, and the last one puts it in place of the old copy (and marks it
+  recovered). Pieces that a crash left are removed when the OSD starts. A single
+  omap value or xattr that the log cannot take (written before there were
+  limits, on an OSD with a larger log) is not stored: the object stays degraded
+  and the cluster log says so.
 - Ack only after **all** replicas in the acting set are durable (Ceph's
   rule). No quorum acks: they break the PG log guarantees.
 - Later (M5), without changing the on-disk format:

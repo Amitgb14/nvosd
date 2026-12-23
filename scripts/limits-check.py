@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+# Client writes at and past the limits, for limits-check.sh (runs in the test
+# cluster's mon container):
+#   limits-check.py POOL refuse         writes that no OSD's log takes: refused
+#   limits-check.py POOL grow OBJECT    OBJECT's omap larger than one log record
+#   limits-check.py POOL verify OBJECT  ... is as `grow` (and `touch`) left it
+#   limits-check.py POOL touch OBJECT   one more key
+#   limits-check.py POOL fill           many small writes (more than a short PG log keeps)
+import struct, sys
+import rados
+
+MIB = 1 << 20
+EFBIG, ENAMETOOLONG, EMSGSIZE = 27, 36, 90
+pool, what = sys.argv[1:3]
+c = rados.Rados(conffile="/etc/ceph/ceph.conf", conf={"rados_osd_op_timeout": "60"})
+c.connect()
+io = c.open_ioctx(pool)
+failed = 0
+
+
+def check(name, want, f):
+    """f() gives 0 (or None), or raises; want: 0 or an errno."""
+    global failed
+    try:
+        f()
+        got = 0
+    except rados.Error as e:
+        got = abs(e.errno or 0) or -1
+    failed += got != want
+    print("%s %s: %d%s" % ("ok  " if got == want else "FAIL", name, got, "" if got == want else ", not %d" % want), flush=True)
+
+
+def omap(obj, kv):
+    with rados.WriteOpCtx() as op:
+        io.set_omap(op, tuple(kv), tuple(kv.values()))
+        io.operate_write_op(op, obj)
+
+
+def many(obj, n, size):
+    with rados.WriteOpCtx() as op:
+        for i in range(n):
+            io.set_omap(op, ("k%06d" % i,), (b"v" * size,))
+        io.operate_write_op(op, obj)
+
+
+def metadata(obj, size):  # cls_rbd's metadata_set: a class method that writes omap
+    key, val = b"k", b"m" * size
+    io.execute(obj, "rbd", "metadata_set",
+               struct.pack("<II", 1, len(key)) + key + struct.pack("<I", len(val)) + val)
+
+
+def value(i):
+    return struct.pack("<I", i) * (MIB // 4)
+
+
+GROWN = 40  # MiB, in messages of 8: each fine by itself
+if what == "refuse":
+    check("a small omap write", 0, lambda: omap("o", {"k": b"v"}))
+    check("omap, 10 MiB (what an MDS may write)", 0, lambda: omap("o", {"k%d" % i: b"v" * MIB for i in range(10)}))
+    check("omap, 30 MiB", EMSGSIZE, lambda: omap("o", {"k%d" % i: b"w" * MIB for i in range(30)}))
+    check("the same to a new object", EMSGSIZE, lambda: omap("o-new", {"k": b"w" * (30 * MIB)}))
+    check("one message, 300 ops of 100 KiB", EMSGSIZE, lambda: many("o", 300, 100 << 10))
+    check("a class method, 30 MiB", EMSGSIZE, lambda: metadata("o", 30 * MIB))
+    check("a class method, 1 MiB", 0, lambda: metadata("o", MIB))
+    check("an xattr of 30 MiB", EMSGSIZE, lambda: io.set_xattr("o", "x", b"x" * (30 * MIB)))
+    check("an xattr name of 100 bytes", 0, lambda: io.set_xattr("o", "n" * 100, b"x"))
+    check("an xattr name of 101 bytes", ENAMETOOLONG, lambda: io.set_xattr("o", "n" * 101, b"x"))
+    check("an object name of 2049 bytes", ENAMETOOLONG, lambda: io.write("n" * 2049, b"x"))
+    check("data, 91 MiB", EMSGSIZE, lambda: io.write("o", b"d" * (91 * MIB)))
+    check("data, 64 MiB", 0, lambda: io.write("o", b"d" * (64 * MIB)))
+    check("a write past the largest object", EFBIG, lambda: io.write("o", b"d", 128 * MIB))
+    check("a write near 2^64", EFBIG, lambda: io.write("o", b"d", 2**64 - 1))
+    check("truncate to 2^63", EFBIG, lambda: io.trunc("o", 2**63))
+    check("writesame, 1 byte 2^31 - 1 times", EFBIG, lambda: io.writesame("o", b"s", 2**31 - 1, 0))
+    check("writesame, 1 byte 100 Mi times", EMSGSIZE, lambda: io.writesame("o", b"s", 100 * MIB, 0))
+    check("writesame, 1 byte 1 Mi times", 0, lambda: io.writesame("o", b"s", MIB, 0))
+    if io.read("o", MIB + 1) != b"s" * MIB + b"d":
+        failed += 1
+        print("FAIL the data is not what the writes let through say")
+    with rados.ReadOpCtx() as op:
+        it, _ = io.get_omap_vals(op, "", "", 100)
+        io.operate_read_op(op, "o")
+        got = {k: v for k, v in it}
+    want = {"k": b"v", **{"k%d" % i: b"v" * MIB for i in range(10)}, "metadata_k": b"m" * MIB}
+    if got != want:
+        failed += 1
+        print("FAIL the omap is not what the writes let through say:", {k: len(v) for k, v in got.items()})
+    check("the refused object does not exist", 2, lambda: io.stat("o-new"))
+    io.remove_object("o")
+elif what == "grow":
+    io.write_full(sys.argv[3], b"data" * 5000)
+    for i in range(0, GROWN, 8):
+        omap(sys.argv[3], {"k%04d" % j: value(j) for j in range(i, i + 8)})
+elif what == "touch":
+    omap(sys.argv[3], {"touched": b"1"})
+elif what == "fill":
+    done = [io.aio_write_full("f%d" % i, b"f") for i in range(400)]
+    for d in done:
+        d.wait_for_complete()
+        failed += d.get_return_value() < 0
+elif what == "verify":
+    got, after = {}, ""
+    while True:
+        with rados.ReadOpCtx() as op:
+            it, _ = io.get_omap_vals(op, after, "", 8)
+            io.operate_read_op(op, sys.argv[3])
+            part = {k: v for k, v in it}
+        if not part:
+            break
+        got.update(part)
+        after = max(part)
+    want = {"k%04d" % j: value(j) for j in range(GROWN)}
+    want["touched"] = b"1"
+    if got != want or io.read(sys.argv[3], 1 << 20) != b"data" * 5000:
+        failed += 1
+        print("FAIL %s: %d of %d keys" % (sys.argv[3], len(got), len(want)))
+sys.exit(1 if failed else 0)
