@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+# Fills a pool until its OSDs take no more. Runs in the test
+# cluster's mon container (podman cp it there first).
+#   full-fill.py POOL fill KIND SECONDS   writes, 32 at a time, until they get
+#                                         ENOSPC or wait for 5 s, or for SECONDS.
+#                                         KIND: tiny (omap, 1000 keys of 100
+#                                         bytes an op), mid (omap, 4 of 64 KiB),
+#                                         large (omap, one of 2 MiB), data (4 MiB
+#                                         writes), small (4 KiB writes) or mix
+#   full-fill.py POOL churn SECONDS       on the full pool, with FULL_TRY:
+#                                         writes the same again, and new objects
+#   full-fill.py POOL delete PERCENT      deletes that part of the objects
+#   full-fill.py POOL verify              what was acked is there, and nothing else
+# The state (what was acked) is /tmp/full-POOL.json. Exit 2: no op was refused.
+import atexit, errno, hashlib, json, os, random, sys, threading, time
+import rados
+
+pool, cmd = sys.argv[1], sys.argv[2]
+path = f"/tmp/full-{pool}.json"
+c = rados.Rados(conffile="/etc/ceph/ceph.conf")
+atexit.register(c.shutdown)
+c.conf_set("rados_osd_op_timeout", "5")
+c.connect()
+io = c.open_ioctx(pool)
+atexit.register(io.close)
+# objects: name -> [kind, seed, state]. state: "ok" (acked), "maybe" (an op on it
+# had no answer: its content is one or the other), "gone".
+st = json.load(open(path)) if os.path.exists(path) else {"n": 0, "objs": {}}
+FULL_TRY = getattr(rados, "LIBRADOS_OPERATION_FULL_TRY", 64)
+KINDS = {"tiny": (1000, 100), "mid": (4, 65536), "large": (1, 2 << 20)}
+lock = threading.Lock()
+
+
+def omap(kind, seed):
+    n, size = KINDS[kind]
+    r = random.Random(seed)
+    return [f"{seed:08x}-{i:05d}" for i in range(n)], [r.randbytes(size) for _ in range(n)]
+
+
+def data(kind, seed):
+    return random.Random(seed).randbytes((4 << 20) if kind == "data" else 4096)
+
+
+def write(name, kind, seed, done, flags=0):
+    op = io.create_write_op()
+    if kind in KINDS:
+        io.set_omap(op, *(tuple(x) for x in omap(kind, seed)))
+    else:
+        op.write_full(data(kind, seed))
+    comp = io.operate_aio_write_op(op, name, oncomplete=lambda x: done(x.get_return_value()), flags=flags)
+    op.release()
+    return comp
+
+
+def many(jobs, width=32):
+    """jobs yields (name, kind, seed, flags); counts by result, until jobs ends."""
+    sem, res = threading.Semaphore(width), {}
+    for name, kind, seed, flags in jobs:
+        sem.acquire()
+
+        def done(rc, name=name, kind=kind, seed=seed):
+            with lock:
+                res[rc] = res.get(rc, 0) + 1
+                if rc == 0:
+                    st["objs"][name] = [kind, seed, "ok"]
+                elif rc not in (-errno.ENOSPC, -errno.EDQUOT):
+                    st["objs"][name] = [kind, seed, "maybe"]
+            sem.release()
+
+        write(name, kind, seed, done, flags)
+        yield res
+    for _ in range(width):
+        sem.acquire()
+    yield res
+
+
+def save():
+    json.dump(st, open(path, "w"))
+
+
+def says(res):
+    return ", ".join(f"{n} {'ok' if not rc else errno.errorcode.get(-rc, rc)}" for rc, n in sorted(res.items()))
+
+
+if cmd == "fill":
+    kind, end = sys.argv[3], time.time() + float(sys.argv[4])
+    refused, res = False, {}
+
+    def jobs():
+        while time.time() < end and not refused:
+            st["n"] += 1
+            k = kind if kind != "mix" else random.Random(st["n"]).choice(["tiny", "mid", "large", "data", "small"])
+            yield f"{k}-{st['n']}", k, st["n"], 0
+
+    for res in many(jobs()):
+        refused = any(rc for rc in res)
+    save()
+    print(f"fill {kind}: {says(res)}")
+    sys.exit(0 if refused else 2)
+elif cmd == "churn":
+    end, rng = time.time() + float(sys.argv[3]), random.Random(st["n"])
+    names = [n for n, o in st["objs"].items() if o[2] == "ok"]
+    rng.shuffle(names)
+
+    def jobs():
+        while time.time() < end:
+            st["n"] += 1
+            if names and rng.random() < 0.3:  # an object of its own per op: no two race
+                n = names.pop()
+                yield n, st["objs"][n][0], st["objs"][n][1], FULL_TRY  # the same again
+            else:
+                k = rng.choice(list(KINDS) + ["data", "small"])
+                yield f"{k}-{st['n']}", k, st["n"], FULL_TRY
+
+    res = {}
+    for res in many(jobs()):
+        pass
+    save()
+    print(f"churn: {says(res)}")
+elif cmd == "delete":
+    names = sorted(st["objs"])
+    names = names[: len(names) * int(sys.argv[3]) // 100]
+    t0, slow = time.time(), 0
+    for n in names:
+        op = io.create_write_op()
+        op.remove()
+        for attempt in range(12):
+            t = time.time()
+            try:
+                io.operate_write_op(op, n, flags=FULL_TRY)
+                break
+            except rados.ObjectNotFound:
+                break
+            except rados.TimedOut:
+                slow += 1
+        else:
+            sys.exit(f"FAIL the delete of {n} gets no answer")
+        op.release()
+        del st["objs"][n]
+    save()
+    print(f"deleted {len(names)} in {time.time() - t0:.1f} s ({slow} timed out and sent again)")
+elif cmd == "verify":
+    bad, there = 0, {o.key for o in io.list_objects()}
+    for n, (kind, seed, state) in st["objs"].items():
+        if n not in there:
+            bad += state == "ok"
+            continue
+        if kind in KINDS:
+            with rados.ReadOpCtx() as op:
+                it, _ = io.get_omap_vals(op, "", "", 10000)
+                io.operate_read_op(op, n)
+                got = dict(it)
+            ok = got == dict(zip(*omap(kind, seed)))
+        else:
+            ok = io.read(n, 8 << 20) == data(kind, seed)
+        if not ok:
+            print(f"differs: {n} ({state})")
+            bad += 1
+    extra = there - set(st["objs"])
+    if bad or extra:
+        sys.exit(f"FAIL {bad} acked objects missing or different, {len(extra)} that should not be there")
+    print(f"verify: {len(st['objs'])} objects")
