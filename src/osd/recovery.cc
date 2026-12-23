@@ -260,16 +260,13 @@ rt::Task<PG::Stored> PG::apply_pushes(const std::vector<PushOp>& pushes,
     // What the pushes are to replace. The primary holds the objects' locks, so
     // nothing should change it; if something does, they are too old.
     auto now = [&] {
-      std::vector<std::pair<eversion_t, std::string>> v;
+      std::vector<eversion_t> need;
       const auto& missing = ps_.get_pg_log().get_missing().get_items();
       for (auto* p : good) {
-        auto& [need, version] = v.emplace_back();
-        if (auto it = missing.find(p->soid); it != missing.end()) need = it->second.need;
-        if (auto on = osd.store().lookup(p->soid))
-          if (auto it = on->xattrs.find(store::kVersionAttr); it != on->xattrs.end())
-            version = it->second.to_str();
+        auto it = missing.find(p->soid);
+        need.push_back(it == missing.end() ? eversion_t() : it->second.need);
       }
-      return v;
+      return std::pair(std::move(need), stored_versions(osd.store(), good));
     };
     const auto then = now();
     auto same_pg = [&] { return *alive && gen == rec_gen_; };
@@ -295,10 +292,11 @@ rt::Task<PG::Stored> PG::apply_pushes(const std::vector<PushOp>& pushes,
     if (!same_pg() || r == -ESHUTDOWN) co_return Stored::kCancelled;
     if (r == -ENOSPC) {
       why = "there is no room for it beside the old copy";
-      result = Stored::kNoRoom;
+      result = Stored::kNotNow;
     } else if (r < 0) {
-      why = "it changed meanwhile";
-      result = Stored::kNoRoom;  // (tried again soon)
+      std::cerr << "pg " << pgid << ": " << pushes.back().soid
+                << " changed while a copy of it was being stored: that copy is dropped" << std::endl;
+      co_return Stored::kNotNow;
     }
   }
   if (why) {
@@ -493,7 +491,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
           const Stored s = co_await apply_pushes(pushes, t);
           if (s == Stored::kYes) co_return PullResult::kGot;
           if (s == Stored::kCancelled) co_return PullResult::kCancelled;
-          refusals_.refused(oid, whoami_.osd, ceph::mono_clock::now(), s == Stored::kNoRoom);
+          refusals_.refused(oid, whoami_.osd, ceph::mono_clock::now(), s == Stored::kNotNow);
           co_return PullResult::kNotStored;  // tried again later
         }
         const bool bad = unreadable(pushes);
@@ -599,11 +597,12 @@ void PG::send_push_reply(ceph::ref_t<MOSDPGPush> m) {
 // Whether peer has stored the object we pushed, by its reply.
 bool PG::push_stored(const hobject_t& oid, pg_shard_t peer, const Message& reply) {
   if (!push_refused(static_cast<const MOSDPGPushReply&>(reply))) return true;
-  refusals_.refused(oid, peer.osd, ceph::mono_clock::now(),
-                    refused_for_room(static_cast<const MOSDPGPushReply&>(reply)));
+  const bool for_now = refused_for_now(static_cast<const MOSDPGPushReply&>(reply));
+  refusals_.refused(oid, peer.osd, ceph::mono_clock::now(), for_now);
   // (Once: we come back to it. The peer tells the cluster log.)
   if (read_errors_.emplace(oid, peer.osd).second)
-    std::cerr << "pg " << pgid_ << ": osd." << peer.osd << " cannot store " << oid << std::endl;
+    std::cerr << "pg " << pgid_ << ": osd." << peer.osd << " cannot store " << oid
+              << (for_now ? " now" : "") << std::endl;
   return false;
 }
 
@@ -634,7 +633,7 @@ rt::Task<void> PG::store_push(ceph::ref_t<MOSDPGPush> m) {
   if (s == Stored::kCancelled) co_return;
   if (s != Stored::kYes) {
     osd_.send_to_osd(m->from.osd,
-                     refusal(*m, whoami_, get_osdmap_epoch(), s == Stored::kNoRoom));
+                     refusal(*m, whoami_, get_osdmap_epoch(), s == Stored::kNotNow));
     co_return;
   }
   // (With no wait from here to the queue: our missing set and the object.)

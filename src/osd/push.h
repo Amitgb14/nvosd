@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <optional>
 #include <vector>
 
 #include "os/Transaction.h"
@@ -74,6 +75,11 @@ bool place_pushes(const std::vector<const PushOp*>& pushes, const coll_t& c, sha
 // would fit one by one leave each other no space.
 rt::Task<int> store_pieces(store::Store& store, std::vector<ceph::os::Transaction> before,
                            std::vector<hobject_t> temps, std::function<bool()> live);
+
+// What the store has of the pushed objects: the version of each, none if it is not
+// there. If this changes while the pieces are committed, the pushes are too old.
+std::vector<std::optional<uint64_t>> stored_versions(
+    const store::Store& store, const std::vector<const PushOp*>& pushes);
 
 // Removes what a crash left between *before and *t: at the start, when no
 // recovery runs. How many, or -errno.

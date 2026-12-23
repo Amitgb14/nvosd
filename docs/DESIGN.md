@@ -601,10 +601,11 @@ Known limits:
   (EMSGSIZE). Also ours: WRITESAME and ZERO, whose data the client does not
   send, make at most `osd_max_object_size` bytes together in a message, and one
   WRITESAME at most `osd_max_write_size` (EMSGSIZE). The room in the log is
-  worked out for the worst case, a log entry for each block of data. A clone's entry only names its source. For this to hold on every
-  replica no OSD runs with a log below 64 MiB per core: mkfs makes none, and an
-  OSD with an older, smaller store does not start (one of 256 MiB per core or
-  less; make it again). And a write trims at most 10000 entries of the PG log,
+  worked out for the worst case, a log entry for each block of data. A clone's
+  entry only names its source. For this to hold on every replica no OSD runs
+  with a log below 64 MiB per core: mkfs makes none, and an OSD with an older,
+  smaller store does not start (one of 256 MiB per core or less; make it
+  again). And a write trims at most 10000 entries of the PG log,
   also with a larger `osd_pg_log_trim_max`: the next ones trim the rest.
 - **An object can be larger than that**, as clients write its omap bit by bit.
   Recovery and backfill then store it under a temporary name in several
@@ -619,16 +620,17 @@ Known limits:
 - **An object that an OSD cannot store** has a single omap value or xattr that
   its log does not take, written before there were limits on OSDs with larger
   logs; or it is larger than a record and the OSD has no room for it beside the
-  old copy. The OSD says so in the cluster log and to the primary (a push reply that
-  older builds do not take for one: they wait, as before, until the PG's OSDs
-  change). The primary goes on with the other objects and tries this one again
-  every 30 s if there was no room; else after 30 s, then after twice as long each
-  time, up to 8 minutes; at once in a new interval, and within 30 s after a write
-  to the object. In a recovery, client ops on it wait, as for an unfound object. In a backfill they run, and the target gets their log entries only, as for
-  any object that it does not have yet; it is not taken for complete before it
-  has all. A repair leaves the error. The way out is a larger store for that
-  OSD, or, during a backfill, to remove the value; not if a clone has it, too:
-  snapshots are trimmed only once the PG is clean.
+  old copy. The OSD says so in the cluster log and to the primary (a push reply
+  that older builds do not take for one: they wait, as before, until the PG's
+  OSDs change). The primary goes on with the other objects and tries this one
+  again every 30 s if there was no room; else after 30 s, then after twice as
+  long each time, up to 8 minutes; at once in a new interval, and within 30 s
+  after a write to the object. In a recovery, client ops on it wait, as for an
+  unfound object. In a backfill they run, and the target gets their log entries
+  only, as for any object that it does not have yet; it is not taken for
+  complete before it has all. A repair leaves the error. The way out is a
+  larger store for that OSD, or, during a backfill, to remove the value; not if
+  a clone has it, too: snapshots are trimmed only once the PG is clean.
 - Ack only after **all** replicas in the acting set are durable (Ceph's
   rule). No quorum acks: they break the PG log guarantees.
 - Later (M5), without changing the on-disk format:

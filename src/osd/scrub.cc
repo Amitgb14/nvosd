@@ -360,7 +360,7 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
       const Stored s = co_await apply_pushes(mine, t, &absent);
       if (s == Stored::kCancelled) co_return -EAGAIN;
       // (Nor would it take another's.)
-      if (s != Stored::kYes) co_return s == Stored::kNoRoom ? -ENOSPC : -E2BIG;
+      if (s != Stored::kYes) co_return s == Stored::kNotNow ? -ENOSPC : -E2BIG;
     }
     if (absent || mine.empty()) co_return -ENOENT;
     if (version && !is_at_version(mine.back(), *version)) {

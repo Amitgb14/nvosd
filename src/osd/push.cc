@@ -226,6 +226,16 @@ rt::Task<int> store_pieces(store::Store& store, std::vector<T> before,
   co_return removed == -ENOSPC ? -EIO : removed < 0 ? removed : r;
 }
 
+std::vector<std::optional<uint64_t>> stored_versions(const store::Store& store,
+                                                     const std::vector<const PushOp*>& pushes) {
+  std::vector<std::optional<uint64_t>> v;
+  for (auto* p : pushes) {
+    auto& version = v.emplace_back();
+    if (auto on = store.lookup(p->soid)) version = on->version;
+  }
+  return v;
+}
+
 rt::Task<int> remove_recovery_temps(store::Store& store) {
   // Temp pools come before all others: pool n's is -2 - n.
   hobject_t next = hobject_t(object_t(), "", 0, 0, INT64_MIN, "");
