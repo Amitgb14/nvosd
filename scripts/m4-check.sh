@@ -16,12 +16,14 @@
 #             xattr, omap, a deleted copy, bytes changed on the disk under
 #             the store; nvosd-store), repair fixes it, a new deep scrub
 #             finds nothing
+#   resend    writes that librados sends again after a reconnect, while a
+#             replica is stalled, are applied once
 #   thrash    random stops and SIGKILLs of one or two OSDs at a time during
 #             writes (THRASH rounds, default 12); then every PG deep-scrubbed
 #             with no errors and every OSD checked alone
 # The OSDs run with a 20-entry PG log during the check (so backfill is
 # reachable) and are restarted with their usual settings at the end.
-#   scripts/m4-check.sh [recovery|backfill|crash|scrub|thrash|all]   (default all)
+#   scripts/m4-check.sh [recovery|backfill|crash|scrub|resend|thrash|all]   (default all)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
@@ -210,6 +212,39 @@ if [[ $WHAT == all || $WHAT == scrub ]]; then
   [[ $e == 0 && $i == 0 ]] || fail "after repair: $e errors, $i inconsistent PGs"
   verify_alone "$rep"
   ok "repair"
+fi
+if [[ $WHAT == all || $WHAT == resend ]]; then
+  # A replica of the object's PG is stalled, and the client's connections are
+  # cut meanwhile, so librados sends every write in flight again.
+  podman cp scripts/m4-resend.py nvosd-mon:/tmp/m4-resend.py
+  n=0
+  for how in reconnect reconnect interval; do  # interval: the stalled OSD is marked down too
+    for kind in append check mixed; do
+      n=$((n + 1))
+      o="resend-$n"
+      rep=$(c osd map $POOL "$o" | sed 's/.*acting (\[[0-9]*,\([0-9]*\).*/\1/')
+      pid=$(cat "build/osd$rep.pid")
+      podman exec nvosd-mon sh -c "printf 'start;' | rados -p $POOL put $o -" || fail "write of $o"
+      kill -STOP "$pid"
+      timeout 100 podman exec nvosd-mon python3 /tmp/m4-resend.py $POOL "$o" $kind &
+      w=$!
+      sleep 3
+      [[ $how == interval ]] && { c osd down "$rep" >/dev/null 2>&1 || fail "osd down $rep"; }
+      sleep 2
+      kill -CONT "$pid"
+      wait $w || fail "$kind writes resent ($how)"
+      if [[ $how == interval ]]; then
+        for _ in $(seq 20); do
+          grep -q "osd.$rep marked down" "build/osd$rep.log" && break
+          sleep 1
+        done
+        grep -q "osd.$rep marked down" "build/osd$rep.log" || fail "osd.$rep was not marked down"
+      fi
+      wait_clean 60 || fail "not clean after stalling osd.$rep"
+      ok "$kind writes resent, osd.$rep stalled ($how): each applied once, in order"
+    done
+  done
+  for o in $(seq "$n"); do podman exec nvosd-mon rados -p $POOL rm "resend-$o"; done
 fi
 if [[ $WHAT == all || $WHAT == thrash ]]; then
   RANDOM=${SEED:-42}
