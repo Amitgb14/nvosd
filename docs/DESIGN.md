@@ -677,14 +677,21 @@ keep that rule, and do it in several (`src/store/staged.h`):
   other PGs go on.
 - *Formats*: none changes. An older build reads the log, old or new. It ignores
   a half made one, which takes space until a newer build starts. Only when an OSD
-  is killed while it works off a list, and an older build is started then, does
-  that build refuse the PG ("incomplete PG info"): start the newer one once.
+  is killed while it works off a list is there no way back at once: an older
+  build does not load the PG ("incomplete PG info"), then fails to make it again,
+  and its OSD stops, at each start. Start the newer build once, then go back.
+  A store from before collections were kept lets the older build make the PG
+  again; the list then no longer counts, and the newer build drops it.
+- *What fits in one record* still goes in one: only the store knows how large it
+  is, so it is asked first. (`Txn::record_bound()` is a bound, and high for large
+  writes to an object with a long name.)
 
 Other transactions that are no client's: backfill removes what the primary does
 not have, in batches of 1000 objects (that was any number, and stopped an OSD
 in the same way); the removal of a PG or a pool takes 1000 at most, whatever
 `osd_target_transaction_size` says; snap trim is one object with its clones. An
-OSD map is one value: one of more than 16 MiB would not fit in the smallest log.
+OSD map is one value: one of more than 16 MiB does not fit in the smallest log and
+stops the OSD (noted on #11).
 
 ### Connections between OSDs
 
