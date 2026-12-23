@@ -576,6 +576,56 @@ TEST_F(PushTest, StopsWhenThePgChanges) {
   }, 64 * kMiB);
 }
 
+// Somebody writes to the object, makes it or removes it between two pieces: what
+// is there by then stays. (A write to another one changes nothing.)
+TEST_F(PushTest, StopsWhenTheObjectChanges) {
+  run([&](Store& s) -> rt::Task<void> {
+    enum { kWrite, kMake, kRemove, kOther };
+    for (int what : {kWrite, kMake, kRemove, kOther}) {
+      rt::Mutex turn;
+      const auto o = obj("o" + std::to_string(what));
+      auto put = [&](const hobject_t& o, const char* data, uint64_t version) {
+        Txn t;
+        t.write(o, 0, bl(data));
+        t.set_version(o, version);
+        return t;
+      };
+      if (what != kMake) EXPECT_EQ(co_await s.commit(put(o, "old", 76)), 0);
+      const PushOp p = large(o, 40, 0);
+      const std::vector<const PushOp*> ps{&p};
+      const auto then = stored_versions(s, ps);
+      EXPECT_EQ(then[0], what == kMake ? std::nullopt : std::optional<uint64_t>(76));
+      int asked = 0;
+      rt::WaitGroup g;
+      const int r = co_await store_large(s, turn, p, [&] {
+        if (++asked == 1) {
+          g.add();
+          rt::spawn_fn([&]() -> rt::Task<void> {
+            Txn t;
+            if (what == kRemove) t.remove(o);
+            else t = put(what == kOther ? obj("other") : o, "new", 77);
+            EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+            g.done();
+          });
+        }
+        return stored_versions(s, ps) == then;
+      });
+      co_await g.wait();
+      EXPECT_EQ(co_await remove_recovery_temps(s), 0);
+      if (what == kOther) {
+        EXPECT_EQ(r, 0);
+        continue;
+      }
+      EXPECT_EQ(r, -ERESTART) << what;
+      EXPECT_EQ(bool(s.lookup(o)), what != kRemove);
+      if (what == kRemove) continue;
+      ceph::bufferlist out;
+      EXPECT_EQ(co_await s.read(o, 0, UINT64_MAX, &out), 0);
+      EXPECT_EQ(out.to_str(), "new");
+    }
+  }, 64 * kMiB);
+}
+
 // The store closes in the middle: no error of the store, and the next start
 // finds the old object and removes the rest.
 TEST_F(PushTest, StoreClosesInTheMiddle) {

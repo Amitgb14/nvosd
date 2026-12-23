@@ -474,7 +474,8 @@ std::pair<ghobject_t, bool> PG::do_delete_work(ObjectStore::Transaction& t, ghob
   bool only_meta = objs.size() <= 1 && (objs.empty() || objs[0] == pgmeta_oid_.hobj);
   if (only_meta && placing_) {
     // The collection must be empty: until the pieces of a push are removed.
-    osd->queue_pg_event(pgid, std::make_shared<PGPeeringEvent>(e, e, PeeringState::DeleteSome()), 0.1);
+    osd->queue_pg_event(
+        pgid, std::make_shared<PGPeeringEvent>(e, e, PeeringState::DeleteSome()), 0.1);
     return {ghobject_t(), true};
   }
   if (only_meta) {
