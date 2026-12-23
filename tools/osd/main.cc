@@ -134,7 +134,7 @@ int main(int argc, const char** argv) {
     reactor.run();
     if (r < 0) {
       std::cerr << "mkfs " << cfg.store_path << ": " << strerror(-r);
-      if (r == -ENOSPC) std::cerr << " (each core needs " << (2 * nvosd::osd::kMinLog >> 20) << " MiB or more)";
+      if (r == -ENOSPC) std::cerr << " (each core needs more than " << (2 * nvosd::osd::kMinLog >> 20) << " MiB)";
       std::cerr << "\n";
       return 1;
     }
