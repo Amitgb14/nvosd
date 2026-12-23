@@ -30,6 +30,8 @@
 #include "net/tcp.h"
 #include "rt/task.h"
 
+struct OSDCap;
+
 namespace nvosd::net {
 
 class Msgr2Server;
@@ -90,6 +92,10 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   // The OSD's: this client connection is in its fan-out table (only the
   // connection's own reactor touches it).
   bool fanout_registered = false;
+  // The OSD's: what peer_caps() allows the client, parsed when its first op
+  // arrives. Set by the connection's own reactor before it passes that op to
+  // another core, and never changed: any core may read it.
+  std::shared_ptr<const OSDCap> osd_caps;
   rt::Reactor& reactor() const { return *r_; }
   const entity_name_t& peer_name() const { return peer_name_; }
   const EntityName& peer_entity() const { return peer_entity_; }

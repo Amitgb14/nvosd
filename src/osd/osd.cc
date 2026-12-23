@@ -30,6 +30,7 @@
 #include "osd/crush_update.h"
 #include "osd/full_state.h"
 #include "osd/objclass.h"
+#include "osd/op_caps.h"
 #include "osd/op_ctx.h"
 #include "osd/watch.h"
 #include "osd/osd_perf_counters.h"
@@ -1385,6 +1386,14 @@ void Osd::handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message>
     c->fanout_registered = true;
     sh_.register_client(c);
   }
+  // Before another core may run an op of its.
+  if (!c->osd_caps && m->get_type() == CEPH_MSG_OSD_OP) {
+    std::string err;
+    c->osd_caps = parse_caps(c->peer_caps(), &err);
+    if (!err.empty())
+      ldout(cct_, 1) << c->peer_entity() << " at " << c->peer_addr()
+                     << " may run no ops: " << err << dendl;
+  }
   int t = target_core(*m);
   if (t == int(shard_)) {
     handle_local(std::move(c), std::move(m));
@@ -1566,6 +1575,13 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op)
   rt::spawn(execute(std::move(c), std::move(op)));
 }
 
+int Osd::method_flags(const std::string& cls, const std::string& method, bool* allowed) {
+  int r = sh_.classes->method_flags(cls, method, allowed);
+  if (r == -EOPNOTSUPP && cls == "lock" && !sh_.classes->loaded(cls))
+    r = cls_lock_method_flags(method);  // the built-in class: see do_ops
+  return r;
+}
+
 rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op) {
   auto arrived = ceph::mono_clock::now();
   op->finish_decode();
@@ -1581,6 +1597,27 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   PG* pg = find_pg(spg);
   if (!pg) {
     OPTRACE(op, "no pg at execute");
+    co_return;
+  }
+  auto reply = [&](int r, eversion_t v, version_t uv) {
+    ++stats_.ops;
+    if (r == -ENOENT) ++stats_.not_found;  // an answer, not a fault
+    else if (r < 0) ++stats_.errors;
+    auto m = ceph::make_message<MOSDOpReply>(op.get(), r, epoch(),
+                                            CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, r < 0);
+    m->set_reply_versions(v, uv);
+    c->send(std::move(m));
+  };
+  // May the client do this? Before anything it could learn from or change.
+  if (int r = check_op_caps(c->osd_caps.get(), *map_, *op, c->peer_addr(),
+                            [this](const std::string& cls, const std::string& method, bool* allowed) {
+                              return method_flags(cls, method, allowed);
+                            });
+      r < 0) {
+    ldout(cct_, 10) << "refused " << *op << " from " << c->peer_entity() << ": "
+                    << cpp_strerror(r) << dendl;
+    OPTRACE(op, "refused: " << r);
+    reply(r, eversion_t(), 0);
     co_return;
   }
   // Failsafe full (as classic OSDs: osd_failsafe_full_ratio). The
@@ -1599,15 +1636,6 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // Answered the fan-out way (net/fanout.h): no usual reply. (A usual
   // reply, ACK | ONDISK, completes a fan-out request too.)
   bool fanout = false;
-  auto reply = [&](int r, eversion_t v, version_t uv) {
-    ++stats_.ops;
-    if (r == -ENOENT) ++stats_.not_found;  // an answer, not a fault
-    else if (r < 0) ++stats_.errors;
-    auto m = ceph::make_message<MOSDOpReply>(op.get(), r, epoch(),
-                                            CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, r < 0);
-    m->set_reply_versions(v, uv);
-    c->send(std::move(m));
-  };
 
   // A resent write we already have in the PG log: answer from the log
   // (after it is on disk everywhere), never apply it twice.
@@ -2269,6 +2297,7 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
               int n = 0;
               store_->omap_scan(*on, "", false, [&](std::string_view, std::string_view) { return ++n < 64; });
             });
+          const bool wrote = std::exchange(ctx.writes, false);
           r = sh_.classes->call(ctx, cls, method, cin, &o.outdata, &is_write);
           if (r == -EOPNOTSUPP && cls == "lock" && !sh_.classes->loaded(cls)) {
             // libcls_lock.so not found: the built-in lock class.
@@ -2287,8 +2316,18 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
               return names;
             };
             co.remove = [&] { if (exists) ctx.remove(); };
+            is_write = cls_lock_method_flags(method) & CLS_METHOD_WR;
             r = cls_lock_call(method, cin, &o.outdata, co);
           }
+          // The client's caps were checked for what the method says it does.
+          // Nothing of the message is applied, FAILOK or not.
+          if (ctx.writes && !is_write) {
+            ldout(cct_, 0) << "method " << cls << "." << method
+                           << " tried to update an object but is not marked WR" << dendl;
+            o.rval = -EIO;
+            co_return -EIO;
+          }
+          ctx.writes |= wrote;
           if (r > 0) r = 0;  // a method's positive result is not an op result
           break;
         }
