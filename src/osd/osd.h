@@ -127,6 +127,10 @@ struct OsdShared {
   std::unordered_map<uint64_t, std::weak_ptr<net::Msgr2Conn>> clients;
   std::atomic<uint64_t> reads_repaired{0};  // objects written again for a client's read
   std::atomic<uint64_t> clog_seq{0};  // of our entries in the cluster log
+  // A core dropped a write, or told a primary to send none, for want of room:
+  // the clients wait for the full flag to come and go, so the monitors must
+  // hear of it, also if there is room again by the next report.
+  std::atomic<bool> was_full{false};
 };
 
 class Osd {
@@ -173,6 +177,11 @@ class Osd {
   void set_hb_peers(uint64_t owner, std::set<int> peers);
   store::Store& store() { return *store_; }
   rt::Mutex& pieces_turn() { return pieces_turn_; }  // for store_pieces()
+  // The room this core's store has for one PG's writes, for a repop's reply.
+  int32_t room_result();
+  // With `more` bytes, and what the backfills that have a reservation will
+  // bring, is this core's store past the map's backfillfull ratio?
+  bool backfill_full(uint64_t more) const;
   void send_to_osd(int osd, ceph::ref_t<Message> m);
   // A replica's fan-out ack of a write to its client (any core). False if
   // the client has no connection to us.
@@ -255,7 +264,7 @@ class Osd {
   rt::Task<void> beacon_loop();
   rt::Task<void> pg_summary_loop();
   rt::Task<void> stats_loop();      // core 0: the OSD's
-  void send_full_state(double used, unsigned* sent, rt::Clock::time_point* at);
+  void send_full_state(double used, bool was_full, unsigned* sent, rt::Clock::time_point* at);
   rt::Task<void> memory_loop();
   rt::Task<void> report_loop();     // every core: its CoreReport
   rt::Task<void> purge_pool(int64_t pool);
@@ -304,6 +313,11 @@ class Osd {
     OSDMapRef map;              // the map ctx was made with
     std::unique_ptr<OpCtx> ctx; // the object view, and the message's watch effects
   };
+  // Waits for what checkpoints free, and for the writes on their way to the
+  // replicas. *room keeps it, where that is needed, until the write is done.
+  enum class Room { kYes, kNoneHere, kNoPeer };
+  rt::Task<Room> room_for_write(spg_t spg, epoch_t interval, hobject_t oid, ObjectStore::Transaction& t,
+                                std::shared_ptr<void>* room);
   rt::Task<int> do_ops(PG& pg, MOSDOp& op, std::shared_ptr<net::Msgr2Conn> conn, WriteOut* out);
 
   OsdShared& sh_;

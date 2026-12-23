@@ -807,7 +807,8 @@ rt::Task<void> Osd::stats_loop() {
       // as full as its fullest core. Report the space that way, so the
       // cluster's full ratios (nearfull, backfillfull, full) stop writes
       // before any core's region fills, not only the device as a whole.
-      // (A store's index takes space along with its data.)
+      // (Full for new writes: a store's index takes space along with its
+      // data, and more when it is written anew.)
       std::lock_guard l(sh_.report_lock);
       double free_frac = 1;
       uint64_t reread = 0;
@@ -818,7 +819,7 @@ rt::Task<void> Osd::stats_loop() {
         os.statfs.data_stored += r.store.data_bytes_used;
         os.num_pgs += r.pgs;
         reread += r.store.reread_ok;
-        free_frac = std::min(free_frac, 1 - r.store.used_ratio());
+        free_frac = std::min(free_frac, 1 - r.store.fullness);
       }
       os.statfs.available = uint64_t(free_frac * os.statfs.total);
       os.statfs.allocated = os.statfs.total - os.statfs.available;
@@ -830,7 +831,7 @@ rt::Task<void> Osd::stats_loop() {
         reread_told = reread;
       }
     }
-    send_full_state(used, &full_sent, &full_sent_at);
+    send_full_state(used, sh_.was_full.exchange(false), &full_sent, &full_sent_at);
     os.up_from = up_epoch_;
     os.seq = (uint64_t(up_epoch_) << 32) | seq;
     os.num_osds = 1;
@@ -845,11 +846,12 @@ rt::Task<void> Osd::stats_loop() {
 // clients' writes with an answer (without them, writes past the failsafe
 // ratio are dropped and the clients only wait). Sent while the map still
 // differs, at most every 2 s, in case a message is lost.
-void Osd::send_full_state(double used, unsigned* sent, rt::Clock::time_point* at) {
+void Osd::send_full_state(double used, bool was_full, unsigned* sent, rt::Clock::time_point* at) {
   if (!map_ || !map_->exists(cfg_.whoami)) return;
   unsigned want = nvosd::full_state(used, map_->get_nearfull_ratio(), map_->get_backfillfull_ratio(),
                                     map_->get_full_ratio(),
                                     cct_->_conf->osd_failsafe_full_ratio);
+  if (was_full) want = CEPH_OSD_FULL;
   unsigned have = nvosd::full_bits(map_->get_state(cfg_.whoami));
   auto now = rt::Clock::now();
   if (want != *sent) {
@@ -1762,10 +1764,11 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // cluster's full flag takes seconds to reach clients, and a fast writer
   // fills a core's region before that: see full_action().
   const auto full = nvosd::full_action(
-      store_->used_ratio(), cct_->_conf->osd_failsafe_full_ratio, is_write,
+      store_->fullness(), cct_->_conf->osd_failsafe_full_ratio, is_write,
       nvosd::only_deletes(op->ops), op->get_flags());
   if (full == nvosd::FullAction::kDrop) {
     ++stats_.failsafe_drops;
+    sh_.was_full = true;
     OPTRACE(op, "dropped: store failsafe full");
     co_return;
   }
@@ -1968,11 +1971,35 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     again();
     co_return;
   }
-  // The last time it waited before its write is in the log.
+  // The last time it waited, if it needs no room.
   if (accepted->stopped()) {
     unlock_obj(oid, l);
     stop("while it ran");
     co_return;
+  }
+  // Room for it, here and on the replicas, before the PG log has it: from then
+  // on every one of them must commit it. No wait from there to submit_write.
+  std::shared_ptr<void> room;
+  if (r >= 0 && w.writes) {
+    const Room got = co_await room_for_write(spg, interval, oid, w.t, &room);
+    // The last time it waited before its write is in the log.
+    if (accepted->stopped()) {
+      unlock_obj(oid, l);
+      stop("while it ran");
+      co_return;
+    }
+    if (got == Room::kNoPeer || got == Room::kNoneHere) {
+      const double used = got == Room::kNoPeer ? 1 : store_->fullness();
+      if (nvosd::full_action(used, cct_->_conf->osd_failsafe_full_ratio, true, false, op->get_flags()) ==
+          nvosd::FullAction::kDrop) {
+        ++stats_.failsafe_drops;
+        sh_.was_full = true;
+        OPTRACE(op, "dropped: no room");
+        unlock_obj(oid, l);
+        co_return;
+      }
+      r = -ENOSPC;
+    }
   }
   eversion_t v(epoch(), w.user_version);
   version_t uv = w.user_version;
@@ -2010,9 +2037,10 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
       unlock_obj(oid, l);
     };
     if (pipelined) w.t.register_on_applied_sync(new LambdaContext([release](int) { release(); }));
+    const uint64_t size = w.t.get_num_bytes();
     int wr = pg ? co_await pg->submit_write(oid, op->get_reqid(), op->get_mtime(),
                                             std::move(w.t), w.info, &v, &uv,
-                                            fo.on_local ? &fo : nullptr)
+                                            fo.on_local ? &fo : nullptr, size)
                 : PG::kCancelled;
     if (pipelined) {
       release();  // no-op if the store already applied it
@@ -2043,6 +2071,58 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   if (g_lat_enabled && w.writes)
     g_write_lat.total.add(
         std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - arrived).count());
+}
+
+int32_t Osd::room_result() {
+  const uint64_t room = room_share(store_->fullness(), nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio),
+                                   store_->data_size(), pgs_.size());
+  if (room == 0) sh_.was_full = true;
+  return room_to_result(room);
+}
+
+bool Osd::backfill_full(uint64_t more) const {
+  for (auto& [id, pg] : pgs_) more += pg->backfill_to_come();
+  const double used = store_->fullness() + double(more) / double(std::max<uint64_t>(1, store_->data_size()));
+  const unsigned s = nvosd::full_state(used, map_->get_nearfull_ratio(), map_->get_backfillfull_ratio(),
+                                       map_->get_full_ratio(), cct_->_conf->osd_failsafe_full_ratio);
+  return s == CEPH_OSD_BACKFILLFULL || s == CEPH_OSD_FULL;
+}
+
+// (kYes also when the PG has changed: what follows looks at that.)
+rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t oid, ObjectStore::Transaction& t,
+                                        std::shared_ptr<void>* room) {
+  using Go = PeerRoom<pg_shard_t>::Go;
+  auto find = [&]() -> PG* {
+    PG* pg = find_pg(spg);
+    return pg && pg->ps().is_active() && pg->ps().get_info().history.same_interval_since == interval ? pg : nullptr;
+  };
+  PG* pg = find();
+  if (!pg) co_return Room::kYes;
+  const uint64_t size = t.get_num_bytes();
+  // Nearly always: plenty.
+  if (store_->has_room_for_any(size + 4096 + 256 * pg->log_to_trim()) && pg->peers_have_room(oid, size) == Go::kYes)
+    co_return Room::kYes;
+  store::Txn txn;
+  std::string err;
+  if (store::from_ceph(t, &txn, &err) < 0) co_return Room::kYes;  // queue_transaction() says so
+  store::Need need = co_await store_->need(txn);
+  while ((pg = find())) {
+    if (!need.frees()) {
+      const Go go = pg->peers_have_room(oid, size);
+      if (go == Go::kFull) co_return Room::kNoPeer;
+      if (go == Go::kWait) {
+        auto acked = pg->next_repop_ack();
+        co_await acked->wait();
+        continue;
+      }
+    }
+    need.set_log(pg->log_to_trim());
+    if (store_->has_room(need)) break;
+    if (int r = co_await store_->admit(need); r == -ENOSPC) co_return Room::kNoneHere;
+    else if (r < 0) break;  // the commit will say it
+  }
+  if (need.clones) *room = store_->hold(need);
+  co_return Room::kYes;
 }
 
 rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> conn,

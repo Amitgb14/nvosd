@@ -56,6 +56,7 @@ void PG::cancel_recovery() {
   refusals_.clear();
   read_errors_.clear();
   unrepaired_.clear();
+  deferring_recovery_ = recovery_runs_ = false;
 }
 
 rt::Task<void> PG::commit(ObjectStore::Transaction t) {
@@ -364,10 +365,13 @@ std::vector<hobject_t> PG::recoverable_objects() const {
 rt::Task<void> PG::recovery_loop() {
   auto alive = alive_;
   uint64_t gen = rec_gen_;
-  auto live = [&] { return *alive && gen == rec_gen_; };
+  recovery_runs_ = true;
+  auto live = [&] { return *alive && gen == rec_gen_ && !deferring_recovery_; };
   auto round = [&](const std::vector<hobject_t>& todo) -> rt::Task<size_t> {
     size_t recovered = 0;
     for (size_t i = 0; i < todo.size();) {
+      stop_recovery_if_full();
+      if (!live()) break;
       size_t n = std::min(kRecoveryParallel, todo.size() - i);
       rt::WaitGroup wg;
       wg.add(n);
@@ -390,8 +394,9 @@ rt::Task<void> PG::recovery_loop() {
               << kReadErrorRetry.count() << " s" << std::endl;
     co_await osd_.reactor().sleep_for(kReadErrorRetry);
   };
-  if (!co_await recover_in_rounds([this] { return recoverable_objects(); }, round, pause, live))
-    co_return;
+  const bool done = co_await recover_in_rounds([this] { return recoverable_objects(); }, round, pause, live);
+  if (!done || !live()) co_return;
+  recovery_runs_ = false;
   epoch_t e = get_osdmap_epoch();
   if (ps_.needs_recovery()) {
     std::cerr << "pg " << pgid_ << ": recovery stalled, " << ps_.get_num_unfound()
@@ -414,6 +419,10 @@ rt::Task<void> PG::recovery_loop() {
 // PeeringState leaves Recovering for want of a source. One that turned up
 // since recovery_loop ended was ignored: start again.
 void PG::on_recovery_cancelled() {
+  if (deferring_recovery_) {  // (DeferRecovery starts it again)
+    cancel_recovery();
+    return;
+  }
   if (recoverable_objects().empty()) return;
   epoch_t e = get_osdmap_epoch();
   queue_event(std::make_shared<PGPeeringEvent>(e, e, PeeringState::DoRecovery()));
@@ -707,6 +716,46 @@ void PG::on_backfill_reserved() {
   });
 }
 
+// Without the reservation there is no backfill: stop. (It begins again from the
+// target's last_backfill.)
+void PG::on_backfill_suspended() { cancel_recovery(); }
+
+// Out of Recovering, and in again: there PeeringState sees that an OSD is full,
+// says recovery_toofull, and tries again every osd_recovery_retry_interval.
+void PG::stop_recovery_if_full() {
+  if (!recovery_runs_ || deferring_recovery_ || osd_.cct()->_conf->osd_debug_skip_full_check_in_recovery ||
+      !ps_.get_osdmap()->check_full(ps_.get_acting_recovery_backfill()))
+    return;
+  std::cerr << "pg " << pgid_ << ": recovery stops: an OSD of it is full" << std::endl;
+  deferring_recovery_ = true;
+  epoch_t e = get_osdmap_epoch();
+  queue_event(std::make_shared<PGPeeringEvent>(e, e, DeferRecovery(0)));
+}
+
+// A backfill of primary_bytes is to replace the local_bytes we have.
+bool PG::try_reserve_recovery_space(int64_t primary_bytes, int64_t local_bytes) {
+  const uint64_t more = std::max<int64_t>(0, primary_bytes - std::max<int64_t>(0, local_bytes));
+  if (!osd_.cct()->_conf->osd_debug_skip_full_check_in_backfill_reservation && osd_.backfill_full(more)) {
+    std::cerr << "pg " << pgid_ << ": no backfill here: too full" << std::endl;
+    return false;
+  }
+  backfill_bytes_ = std::max<int64_t>(0, primary_bytes);
+  return true;
+}
+
+uint64_t PG::backfill_to_come() const {
+  if (!backfill_bytes_) return 0;
+  return *backfill_bytes_ - std::min<uint64_t>(*backfill_bytes_, std::max<int64_t>(0, ps_.get_info().stats.stats.sum.num_bytes));
+}
+
+void PG::backfill_too_full() {
+  if (!backfill_bytes_) return;
+  std::cerr << "pg " << pgid_ << ": backfill stops: too full" << std::endl;
+  backfill_bytes_.reset();  // (once: the event is for a target that has its reservation)
+  epoch_t e = get_osdmap_epoch();
+  queue_event(std::make_shared<PGPeeringEvent>(e, e, PeeringState::BackfillTooFull()));
+}
+
 rt::Task<void> PG::backfill_loop() {
   auto alive = alive_;
   uint64_t gen = rec_gen_;
@@ -901,6 +950,10 @@ void PG::handle_scan(ceph::ref_t<MOSDPGScan> m) {
   if (deleted_ || m->map_epoch < ps_.get_info().history.same_interval_since) return;
   if (m->op == MOSDPGScan::OP_SCAN_DIGEST) {
     deliver(m);
+    return;
+  }
+  if (backfill_bytes_ && osd_.backfill_full(0)) {  // as Ceph: before each batch
+    backfill_too_full();
     return;
   }
   auto alive = alive_;
