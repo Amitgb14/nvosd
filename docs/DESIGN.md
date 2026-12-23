@@ -732,12 +732,11 @@ fit.
   touch nothing but the temporary object: if one finds no space, or the PG
   changes meanwhile, that object is removed and the old copy stays. After a crash
   the next start removes it. This takes room for both copies for a while: an OSD
-  without it refuses the object. The last, small transaction and ordinary client
-  writes are not covered: without space their commit still stops the OSD (#98).
+  without it refuses the object. The last, small transaction
+  may use what the store keeps back (see "Full OSDs").
 - **An object that an OSD cannot store** has a single omap value or xattr that
   its log does not take, written before there were limits on OSDs with larger
-  logs; or it is larger than a record and the OSD has no room for it beside the
-  old copy. The OSD says so in the cluster log and to the primary (a push reply
+  logs; or the OSD has no room for it beside the old copy (of any size). The OSD says so in the cluster log and to the primary (a push reply
   that older builds do not take for one: they wait, as before, until the PG's
   OSDs change). The primary goes on with the other objects and tries this one
   again every 30 s if there was no room; else after 30 s, then after twice as
