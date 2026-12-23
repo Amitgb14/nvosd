@@ -48,7 +48,10 @@ for t in podman uuidgen cmake ninja g++; do
   command -v "$t" >/dev/null || die "$t not found (see docs/DESIGN.md, 'What a tester needs')"
 done
 (( osds >= 1 && cores >= 1 && size >= 2 )) || die "need --osds >= 1, --cores >= 1, --size >= 2"
-if [[ -e $D/etc/ceph.conf ]] || podman container exists nvosd-mon 2>/dev/null; then
+if [[ ! -e $D/etc/ceph.conf ]] && podman container exists nvosd-mon 2>/dev/null; then
+  die "the container nvosd-mon exists, of a cluster in another directory: remove that first ('$tc up' says where it is)"
+fi
+if [[ -e $D/etc/ceph.conf ]]; then
   die "a test cluster already exists ($D). Remove it first: $tc nvosd-stop ID for each nvosd OSD; $tc down; $tc purge"
 fi
 need=$(( osds * size + bs * bs_size + 2 ))

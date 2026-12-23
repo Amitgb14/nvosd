@@ -165,8 +165,10 @@ print(*[o["value"] for o in json.load(sys.stdin)
 }
 put_reporters_back() {
   [[ -v own_reporters ]] || return 0
-  if [[ $own_reporters ]]; then c config set mon $REPORTERS "$own_reporters"; else c config rm mon $REPORTERS; fi ||
-    echo "note: could not put $REPORTERS back (it was ${own_reporters:-not set} for mon)" >&2
+  if [[ $own_reporters ]]; then c config set mon $REPORTERS "$own_reporters"; else c config rm mon $REPORTERS; fi || {
+    echo "could not put $REPORTERS back (it was ${own_reporters:-not set} for mon)" >&2
+    return 1  # and it is tried again at the exit
+  }
   unset own_reporters
 }
 
@@ -447,7 +449,7 @@ if [[ $WHAT == all || $WHAT == thrash ]]; then
   read -r e i < <(scrub_errors)
   [[ $e == 0 && $i == 0 ]] || fail "deep scrub after thrashing: $e errors"
   for v in "${OSDS[@]}"; do verify_alone "$v"; done
-  put_reporters_back
+  put_reporters_back || fail "$REPORTERS is still 1 for mon"
   ok "thrash: ${THRASH:-12} rounds, data and copies consistent"
 fi
 

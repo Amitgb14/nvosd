@@ -217,7 +217,10 @@ under `build/cluster`, monitor port 13300) and nvosd OSDs as processes.
 It shares the 6800-7300 port range with any other Ceph cluster on the
 machine, so run only one at a time. To remove it: stop each OSD
 (`nvosd-stop ID`, `bluestore-stop ID`), then `down`, then `purge`, which
-deletes the stores and refuses while an OSD still uses one.
+deletes the stores and refuses while an OSD still uses one. The container
+names are the same for every cluster on the machine: `up` refuses, and
+`down` and `purge` leave the containers alone, if they belong to a cluster
+in another directory.
 
 ```
 scripts/test-cluster.sh up
