@@ -360,6 +360,37 @@ TEST(ReplyMessages, PushAndItsReply) {
   EXPECT_FALSE(tag_of(*ceph::make_message<MOSDPGPushReply>()));
 }
 
+// A push that was not stored: the request ends too, and is not taken for done.
+TEST(ReplyMessages, PushAndItsRefusal) {
+  for (const char* name : {"a", ""}) {
+    auto q = ceph::make_message<MOSDPGPush>();
+    q->from = primary;
+    q->pgid = pgid;
+    q->map_epoch = kAsked;
+    q->min_epoch = kInterval;
+    PushOp clone, head;
+    clone.soid = head.soid = obj(name);
+    clone.soid.snap = 3;
+    q->pushes = {clone, head};
+    for (bool for_now : {false, true}) {
+      auto r = refusal(*sent(q, 0), me, kNow, for_now);
+      expect_answers(r, {ReplyKind::kPush, 1, obj(name)}, kInterval);
+      EXPECT_TRUE(push_refused(*sent(r, 1)));
+      EXPECT_EQ(refused_for_now(*sent(r, 1)), for_now);
+      EXPECT_TRUE(r->replies.back().soid.is_max());
+    }
+    EXPECT_FALSE(refused_for_now(*answer(*sent(q, 0), me, kNow)));
+    auto no = refusal(*sent(q, 0), me, kNow, false);
+    expect_answers(no, {ReplyKind::kPush, 1, obj(name)}, kInterval);
+    EXPECT_TRUE(push_refused(*no));
+    EXPECT_TRUE(push_refused(*sent(no, 1)));  // also when it comes over the wire
+    EXPECT_FALSE(push_refused(*answer(*sent(q, 0), me, kNow)));
+    // What an older build goes by: an object that nobody pushes.
+    EXPECT_TRUE(no->replies.back().soid.is_max());
+  }
+  EXPECT_FALSE(push_refused(*ceph::make_message<MOSDPGPushReply>()));
+}
+
 TEST(ReplyMessages, DeleteAndItsReply) {
   auto q = ceph::make_message<MOSDPGRecoveryDelete>(primary, pgid, kAsked, kInterval);
   q->objects.push_back({obj("a"), eversion_t(5, 9)});

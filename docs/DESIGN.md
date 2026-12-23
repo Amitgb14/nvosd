@@ -19,7 +19,7 @@ in `bench/results/`.
 | Reads | Not specified | A data cache per core (its size follows `osd_memory_target`; `--cache-mb` fixes it), keyed by disk offset and dropped when blocks are freed: repeat reads need no I/O. Reads return the buffers the disk read into (no copy), from a pool of reused large buffers. |
 | Checksums | crc32c per 4K block, checked on every read | crc32c per data extent in the log record, checked at replay, and handed to the messenger with whole-extent reads so frames need no second pass. Checked on every read from the disk, 4K block by block; a bad read is repeated, then the object is repaired from a replica (see "The store"). Deep scrub reads every copy from the disk, checks it against these checksums and compares the replicas. |
 | Durability | PLP NVMe only, no flush | Three modes: PLP and lab (no flushes), flush (group `fdatasync`). |
-| Full device | Reserves for peering and deletes | The OSD reports its fullest core's region to the cluster, and drops client writes (not deletes) past `osd_failsafe_full_ratio`, as classic OSDs do; those the client would not send again get ENOSPC. It reports nearfull, backfillfull and full to the monitors (`MOSDFull`), so `ceph health` shows OSD_NEARFULL/OSD_FULL and pools are flagged full as with classic OSDs. The index takes its space from the same region as the data and counts as used. The store keeps some of the region (1/64, at most 16 MiB, or more when index entries are large) for checkpoints, and half of that for small commits: past it a commit gets -ENOSPC, and deletes are still taken. |
+| Full device | Reserves for peering and deletes | The OSD reports its fullest core's region to the cluster, and drops client writes (not deletes that write nothing else) past `osd_failsafe_full_ratio`, as classic OSDs do; those the client would not send again get ENOSPC. It reports nearfull, backfillfull and full to the monitors (`MOSDFull`), so `ceph health` shows OSD_NEARFULL/OSD_FULL and pools are flagged full as with classic OSDs. The index takes its space from the same region as the data and counts as used. The store keeps some of the region (1/64, at most 16 MiB, or more when index entries are large) for checkpoints, and half of that for small commits: past it a commit gets -ENOSPC, and deletes are still taken. |
 | Network | msgr2 on io_uring sockets | Own msgr2 server on the reactor using Ceph's frame code; between OSDs, sessions that survive a connection reset (see "Connections between OSDs"); monitor traffic on Ceph's `MonClient` and `AsyncMessenger`. |
 | Replication | Primary-copy, replicas sent first | As designed: one `MOSDRepOp`, built once, sent to both replicas before the local commit; ack after all copies are durable. Up to 4 plain writes to one object commit at once (pipelined); readers, class calls and other ops wait for them. (Class calls were pipelined until 7ea4cc1, which left rbd object maps invalid under load.) |
 | Client fan-out (M5) | Replicas ack the client | Done: with our client, each replica acks the client directly, one network hop less per write. |
@@ -262,6 +262,8 @@ nobody has yet run them from scratch on another machine.
 | Placement | `scripts/m0-check.sh` | CRUSH placement matches Ceph's |
 | Client capabilities | `scripts/caps-check.sh` | with real cephx keys (read-only, one pool, namespace, object prefix, class methods, pool tag, `profile rbd`): what a key allows works, the rest gets EPERM; and `nvosd-bad-client` sends what no Ceph client would (messages cut short, a PG's own object, another client's id, a write over a clone) |
 | RBD | `scripts/m3-check.sh` (pools `nvrbd`, `nvsnap`) | librbd, locks, watch/notify, snapshots |
+| Write limits | `scripts/limits-check.sh` | writes that no store's log takes are refused, every OSD stays up; an object with more omap than a log record is recovered, backfilled and scrubbed. Smallest log per core, with room for that object twice: `quickstart.sh --size 6 --cores 16` |
+| Different logs | `scripts/small-log-check.sh OLD_NVOSD_OSD` | an object that one OSD's log cannot take: backfill, recovery and repair go on with the others. Needs a build from before the limits, and a cluster of `quickstart.sh --size 3 --cores 1` |
 | Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9 of one OSD and of all at once, scrub, a primary with unreadable copies, client reads of damaged copies, a recovery source without the object, resent writes, thrash (with `mon_osd_min_down_reporters` at 1 meanwhile, put back after); every object checked against a model. With `M4_CUT=100` the OSDs also cut the connections between them at random meanwhile |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
 | Fan-out | `build/nvosd/tools/bench/nvosd-bench --pool nv3 --qd 1 --mode both` | with and without client fan-out |
@@ -562,6 +564,10 @@ Known limits:
   that serves the commits.
 - A store nearly full refuses a transaction whose changes to the index need
   more pages than are left, also a very large delete: delete in smaller ones.
+  With much omap that comes before `osd_failsafe_full_ratio` (at 60% of a 1 GiB
+  store written with 10 MiB values, 72% with 100-byte ones), and an OSD whose
+  store refuses a commit stops: nothing checks this before the write is sent to
+  the replicas yet.
 
 ## Replication and peering
 
@@ -584,6 +590,47 @@ Known limits:
   interval change cancels, which start again: each keeps its number, and later
   ones wait for it (`osd/held.h`). One exception, a bug (#101): a write that
   waits for a scrub of its object can run after one that came later.
+- **Client writes have limits** (`osd/write_limits.h`), checked before the PG
+  log or a replica sees the write. Those of `ceph-osd`, with its error codes:
+  `osd_max_write_size` (EMSGSIZE), `osd_max_object_size` (EFBIG),
+  `osd_max_attr_size` (EFBIG), `osd_max_attr_name_len`, and the lengths of
+  object names and namespaces (ENAMETOOLONG). And one of ours: a transaction
+  is one record in the store's log, at most a quarter of it, and an OSD that
+  cannot commit has to stop. So the omap, xattrs, names and extents that a
+  message writes, also through class methods, may take 12 MiB of log
+  (EMSGSIZE). Also ours: WRITESAME and ZERO, whose data the client does not
+  send, make at most `osd_max_object_size` bytes together in a message, and one
+  WRITESAME at most `osd_max_write_size` (EMSGSIZE). The room in the log is
+  worked out for the worst case, a log entry for each block of data. A clone's
+  entry only names its source. For this to hold on every replica no OSD runs
+  with a log below 64 MiB per core: mkfs makes none, and an OSD with an older,
+  smaller store does not start (one of 256 MiB per core or less; make it
+  again). And a write trims at most 10000 entries of the PG log,
+  also with a larger `osd_pg_log_trim_max`: the next ones trim the rest.
+- **An object can be larger than that**, as clients write its omap bit by bit.
+  Recovery and backfill then store it under a temporary name in several
+  transactions, and the last one puts it in place of the old copy (and marks it
+  recovered). The pieces are committed one after another, for one push at a time
+  on each core, while the PG goes on with client writes to other objects. They
+  touch nothing but the temporary object: if one finds no space, or the PG
+  changes meanwhile, that object is removed and the old copy stays. After a crash
+  the next start removes it. This takes room for both copies for a while: an OSD
+  without it refuses the object. The last, small transaction and ordinary client
+  writes are not covered: without space their commit still stops the OSD (#98).
+- **An object that an OSD cannot store** has a single omap value or xattr that
+  its log does not take, written before there were limits on OSDs with larger
+  logs; or it is larger than a record and the OSD has no room for it beside the
+  old copy. The OSD says so in the cluster log and to the primary (a push reply
+  that older builds do not take for one: they wait, as before, until the PG's
+  OSDs change). The primary goes on with the other objects and tries this one
+  again every 30 s if there was no room; else after 30 s, then after twice as
+  long each time, up to 8 minutes; at once in a new interval, and within 30 s
+  after a write to the object. In a recovery, client ops on it wait, as for an
+  unfound object. In a backfill they run, and the target gets their log entries
+  only, as for any object that it does not have yet; it is not taken for
+  complete before it has all. A repair leaves the error. The way out is a
+  larger store for that OSD, or, during a backfill, to remove the value; not if
+  a clone has it, too: snapshots are trimmed only once the PG is clean.
 - Ack only after **all** replicas in the acting set are durable (Ceph's
   rule). No quorum acks: they break the PG log guarantees.
 - Later (M5), without changing the on-disk format:

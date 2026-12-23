@@ -52,9 +52,18 @@ inline std::optional<ReplyTag> tag_of(const MOSDPGPush& m) {
   if (m.pushes.empty()) return std::nullopt;
   return ReplyTag{{ReplyKind::kPull, m.from.osd, m.pushes.back().soid}, m.min_epoch};
 }
+// (See refusal() for what comes after the object.)
+inline bool push_refused(const MOSDPGPushReply& m) {
+  return m.replies.size() >= 2 && m.replies.back().soid.is_max();
+}
+// ... for now: there is no room, or the object changed. Else for its size.
+inline bool refused_for_now(const MOSDPGPushReply& m) {
+  return push_refused(m) && m.replies.size() == 3;
+}
 inline std::optional<ReplyTag> tag_of(const MOSDPGPushReply& m) {
   if (m.replies.empty()) return std::nullopt;
-  return ReplyTag{{ReplyKind::kPush, m.from.osd, m.replies.back().soid}, m.min_epoch};
+  const auto& r = push_refused(m) ? m.replies.front() : m.replies.back();
+  return ReplyTag{{ReplyKind::kPush, m.from.osd, r.soid}, m.min_epoch};
 }
 inline std::optional<ReplyTag> tag_of(const MOSDPGRecoveryDeleteReply& m) {
   if (m.objects.empty()) return std::nullopt;
@@ -91,6 +100,19 @@ inline ceph::ref_t<MOSDPGPushReply> answer(const MOSDPGPush& q, pg_shard_t me, e
   PushReplyOp op;
   op.soid = q.pushes.back().soid;
   r->replies.push_back(op);
+  return r;
+}
+// The answer to a push that we cannot store, so that the primary does not wait
+// for one for ever. After the object it names one that does not exist, twice if
+// a later try may do (no room now), as opposed to a value too large for the log.
+// Builds that do not know this look at the last one only, for which nobody
+// waits: they never take it for "stored".
+inline ceph::ref_t<MOSDPGPushReply> refusal(const MOSDPGPush& q, pg_shard_t me, epoch_t now,
+                                            bool for_now) {
+  auto r = answer(q, me, now);
+  PushReplyOp none;
+  none.soid = hobject_t::get_max();
+  r->replies.insert(r->replies.end(), for_now ? 2 : 1, none);
   return r;
 }
 inline ceph::ref_t<MOSDPGRecoveryDeleteReply> answer(const MOSDPGRecoveryDelete& q, pg_shard_t me,

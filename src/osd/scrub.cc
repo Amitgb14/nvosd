@@ -354,9 +354,14 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
     std::vector<PushOp> mine;
     for (auto& p : pushes)
       if (p.soid == o) mine.push_back(p);
-    if (version && !mine.empty() && !is_absent(mine.back()))
+    if (version && !mine.empty() && !is_absent(mine.back())) {
       replace_data(mine.back(), coll_t(pgid_), ghobject_t(o, ghobject_t::NO_GEN, pgid_.shard), t);
-    else apply_pushes(mine, t, &absent);
+    } else {
+      const Stored s = co_await apply_pushes(mine, t, &absent);
+      if (s == Stored::kCancelled) co_return -EAGAIN;
+      // (Nor would it take another's.)
+      if (s != Stored::kYes) co_return s == Stored::kNotNow ? -ENOSPC : -E2BIG;
+    }
     if (absent || mine.empty()) co_return -ENOENT;
     if (version && !is_at_version(mine.back(), *version)) {
       std::cerr << "pg " << pgid_ << ": osd." << auth.osd << " has another version of " << o
@@ -394,6 +399,7 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
   osd->send_to_osd(bad.osd, m);
   auto reply = co_await req.reply();
   if (!live() || !reply) co_return -EAGAIN;
+  if (!push_stored(o, bad, *reply)) co_return -EFBIG;
   read_errors_.repaired(o, bad.osd);
   co_return 0;
 }

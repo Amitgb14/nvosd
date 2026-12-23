@@ -447,7 +447,7 @@ if [[ $WHAT == all || $WHAT == readerr ]]; then
   grep -q "$pg.*recovery stalled" build/osd"$prim".log || fail "recovery of $pg did not stall"
   # Recovery tries again, but does not fill the log with the same errors.
   told() { grep -c "cannot read" build/osd"$prim".log || true; }
-  stalls() { grep -c "$pg.*recovery stalled.*trying again" build/osd"$prim".log || true; }
+  stalls() { grep -c "$pg.*recovery stalled.*looking again" build/osd"$prim".log || true; }
   n=$(told) b=$(stalls)
   for _ in $(seq 45); do
     [[ $(stalls) -gt $b ]] && break

@@ -3,6 +3,8 @@
 #pragma once
 
 #include <algorithm>
+#include <functional>
+#include <optional>
 #include <vector>
 
 #include "os/Transaction.h"
@@ -46,5 +48,41 @@ void replace_data(const PushOp& p, const coll_t& c, const ghobject_t& o, ceph::o
 // ones, so damage sent on would look like good data there. *err: why the
 // object could not be read, else 0.
 rt::Task<PushOp> read_push(store::Store& store, hobject_t oid, eversion_t v, int* err);
+
+// Where a pushed object is put together that does not fit in one record of the
+// store's log (its omap can be of any size: clients write it bit by bit). The
+// name is short, and as long for every object: it counts in what a value takes.
+// serial: another one for each try.
+hobject_t recovery_temp(const hobject_t& oid, uint64_t serial);
+
+// The changes that put the pushed objects in place of ours, all at once: into
+// *t. If that is more than `piece` bytes of log (store::fits_in_record), then
+// *before has transactions of up to `piece` each, to commit first and in
+// order (store_pieces), which make them under names of their own, *temps, and
+// *t only gives them the right ones. `max` is what the store takes: a single attr or
+// omap value of more than `piece` gets a transaction for itself. False, and
+// nothing in *before or *t, if one is over `max`: it cannot be stored here.
+// (From an OSD with a larger log, and written before there were limits.)
+bool place_pushes(const std::vector<const PushOp*>& pushes, const coll_t& c, shard_id_t shard,
+                  uint64_t piece, uint64_t max, std::vector<ceph::os::Transaction>* before,
+                  std::vector<hobject_t>* temps, ceph::os::Transaction* t);
+
+// Commits `before`, one after another. They change only `temps`, so when one
+// finds no space nothing is lost: these are removed again. live() is asked after
+// each; false: the same. 0; -ENOSPC or -ERESTART (not live), with no temp left;
+// -ESHUTDOWN: the store closes, the next start removes them; or another error
+// of the store. One caller at a time for a store, or many large objects that
+// would fit one by one leave each other no space.
+rt::Task<int> store_pieces(store::Store& store, std::vector<ceph::os::Transaction> before,
+                           std::vector<hobject_t> temps, std::function<bool()> live);
+
+// What the store has of the pushed objects: the version of each, none if it is not
+// there. If this changes while the pieces are committed, the pushes are too old.
+std::vector<std::optional<uint64_t>> stored_versions(
+    const store::Store& store, const std::vector<const PushOp*>& pushes);
+
+// Removes what a crash left between *before and *t: at the start, when no
+// recovery runs. How many, or -errno.
+rt::Task<int> remove_recovery_temps(store::Store& store);
 
 }  // namespace nvosd::osd

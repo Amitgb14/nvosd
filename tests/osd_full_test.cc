@@ -1,6 +1,8 @@
 // The full state an OSD reports to the monitors: as ceph-osd works it out.
 #include <gtest/gtest.h>
 
+#include <vector>
+
 #include "osd/full_state.h"
 
 using nvosd::full_bits;
@@ -50,6 +52,28 @@ TEST(FullState, WritesPastTheFailsafeRatio) {
       EXPECT_EQ(full_action(0.98, conf, true, false, f), FullAction::kDrop) << f;
     for (unsigned f : {0u, r, w | tr, w | force, rw | tr, tr})
       EXPECT_EQ(full_action(0.98, conf, true, false, f), FullAction::kEnospc) << f;
+  }
+}
+
+// A write next to a DELETE used to go through with it, and find no space.
+TEST(FullState, OnlyDeletesFreeSpace) {
+  using nvosd::only_deletes;
+  struct Op {
+    struct { int op; } op;
+  };
+  using Ops = std::vector<Op>;
+  const Op del{{CEPH_OSD_OP_DELETE}};
+  EXPECT_FALSE(only_deletes(Ops{}));
+  EXPECT_TRUE(only_deletes(Ops{del}));
+  EXPECT_TRUE(only_deletes(Ops{del, del}));
+  EXPECT_TRUE(only_deletes(Ops{{{CEPH_OSD_OP_STAT}}, {{CEPH_OSD_OP_ASSERT_VER}}, del}));
+  EXPECT_FALSE(only_deletes(Ops{{{CEPH_OSD_OP_STAT}}}));
+  for (int w : {CEPH_OSD_OP_WRITE, CEPH_OSD_OP_WRITEFULL, CEPH_OSD_OP_WRITESAME, CEPH_OSD_OP_APPEND,
+                CEPH_OSD_OP_ZERO, CEPH_OSD_OP_CREATE, CEPH_OSD_OP_SETXATTR, CEPH_OSD_OP_OMAPSETVALS,
+                CEPH_OSD_OP_OMAPSETHEADER, CEPH_OSD_OP_ROLLBACK, CEPH_OSD_OP_CALL}) {
+    EXPECT_FALSE(only_deletes(Ops{del, {{w}}})) << ceph_osd_op_name(w);
+    EXPECT_FALSE(only_deletes(Ops{{{w}}, del})) << ceph_osd_op_name(w);
+    EXPECT_FALSE(only_deletes(Ops{{{w}}})) << ceph_osd_op_name(w);
   }
 }
 

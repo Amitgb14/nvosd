@@ -22,6 +22,8 @@
 #include "osd/OSDMap.h"
 #include "osd/osd_types.h"
 #include "osd/pg.h"
+#include "osd/write_limits.h"
+#include "store/ceph_txn.h"
 #include "store/store.h"
 
 namespace nvosd::osd {
@@ -107,6 +109,7 @@ class OpCtx {
   std::shared_ptr<net::Msgr2Conn> conn;
   const hobject_t oid;
   const store::OnodeRef on;  // before the message
+  const WriteLimits limits{cct->_conf};
 
   bool exists = false;
   uint64_t size = 0;
@@ -151,7 +154,8 @@ class OpCtx {
     return t;
   }
 
-  // ---- changes
+  // ---- changes (those that return a result refuse what is over a limit, with
+  // nothing changed; for class methods too)
   void touch() {
     if (!exists) t_.touch(c_, g_);
     if (whiteout_) {
@@ -165,10 +169,12 @@ class OpCtx {
     touch();
     return 0;
   }
-  void setattr(const std::string& n, ceph::bufferlist v) {
+  int setattr(const std::string& n, ceph::bufferlist v) {  // a user_attr()
+    if (int r = limits.check_attr(n.size() - 1, v.length()); r < 0) return r;
     touch();
     t_.setattr(c_, g_, n, v);
     attr_changes_[n] = std::move(v);
+    return 0;
   }
   void rmattr(const std::string& n) {
     t_.rmattr(c_, g_, n);
@@ -188,8 +194,9 @@ class OpCtx {
     // the object again, the new head must know the clones.
     snapset_dirty_ = true;
   }
-  void write(uint64_t off, ceph::bufferlist d) {
+  int write(uint64_t off, ceph::bufferlist d) {
     uint64_t len = d.length();
+    if (int r = limits.check_extent(off, len); r < 0) return r;
     touch();
     if (len) {
       t_.write(c_, g_, off, len, d);
@@ -199,29 +206,57 @@ class OpCtx {
     exists = writes = true;
     wi.bytes_written += len;
     ++data_writes;
+    return 0;
   }
-  void write_full(ceph::bufferlist d) {
+  // len bytes, data over and over (len: a multiple of its length).
+  int write_same(uint64_t off, uint64_t len, const ceph::bufferlist& data) {
+    if (int r = limits.check_extent(off, len); r < 0) return r;
+    if (limits.message && len > limits.message) return -OSD_WRITETOOBIG;
+    if (int r = limits.check_made(len, made_); r < 0) return r;
+    made_ += len;
+    // In one buffer: a list of `data` over and over takes far more than len.
+    ceph::bufferptr p = ceph::buffer::create_page_aligned(len);
+    // Once, then what is there again and again: a unit can be one byte.
+    uint64_t done = std::min<uint64_t>(len, data.length());
+    data.begin().copy(done, p.c_str());
+    for (uint64_t n; done < len; done += n) {
+      n = std::min(done, len - done);
+      memcpy(p.c_str() + done, p.c_str(), n);
+    }
+    ceph::bufferlist d;
+    d.append(std::move(p));
+    return write(off, std::move(d));
+  }
+  int write_full(ceph::bufferlist d) {
+    if (int r = limits.check_extent(0, d.length()); r < 0) return r;
     if (exists) {
       t_.truncate(c_, g_, 0);
       modified(0, size);
     }
     size = 0;
-    write(0, std::move(d));
+    return write(0, std::move(d));
   }
-  void truncate(uint64_t s) {
+  int truncate(uint64_t s) {
+    if (int r = limits.check_extent(s, 0); r < 0) return r;
     if (s < size) modified(s, size - s);
     t_.truncate(c_, g_, s);
     size = s;
     writes = true;
+    return 0;
   }
-  void zero(uint64_t off, uint64_t len) {
-    if (off >= size) return;
+  int zero(uint64_t off, uint64_t len) {
+    if (int r = limits.check_extent(off, len); r < 0) return r;
+    if (off >= size) return 0;
+    len = std::min(len, size - off);
+    if (int r = limits.check_made(len, made_); r < 0) return r;
+    made_ += len;
     ceph::bufferlist z;
-    z.append_zero(std::min<uint64_t>(len, size - off));
+    z.append_zero(len);
     wi.bytes_written += z.length();
     modified(off, z.length());
     t_.write(c_, g_, off, z.length(), z);
     writes = true;
+    return 0;
   }
 
   // ---- data reads (state before the message)
@@ -367,6 +402,13 @@ class OpCtx {
     }
   }
 
+  // After finish_snaps, for all that the ops, class methods and snapshots made
+  // of it: can every OSD commit it? The last moment to say no: next, the PG log
+  // and the replicas get it (see write_limits.h).
+  int check_record() {
+    return writes && !store::fits_in_record(t_, kMaxClientRecord) ? -OSD_WRITETOOBIG : 0;
+  }
+
   PG::WriteInfo& wi;
 
  private:
@@ -379,6 +421,7 @@ class OpCtx {
   bool whiteout_ = false;
   bool snapset_dirty_ = false;
   interval_set<uint64_t> modified_;
+  uint64_t made_ = 0;  // data written that the client did not send
   ObjectStore::Transaction& t_;
   coll_t c_;
   ghobject_t g_;

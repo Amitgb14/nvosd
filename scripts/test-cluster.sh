@@ -17,6 +17,7 @@
 #        scripts/test-cluster.sh bluestore-start ID [nosync]
 #        scripts/test-cluster.sh bluestore-stop ID
 #        scripts/test-cluster.sh nvosd-start ID [nvosd-osd options...]
+#                                 (NVOSD_OSD: the program, if another build's)
 #        scripts/test-cluster.sh nvosd-stop ID   (SIGTERM, waits for exit)
 #   nosync: LD_PRELOAD shim making fsync/fdatasync no-ops (lab mode, for
 #   comparing with nvosd --durability lab; never for data you want).
@@ -213,7 +214,7 @@ nvosd_start() {
   if [[ -f $pidf ]] && kill -0 "$(cat "$pidf")" 2>/dev/null; then
     echo "osd.$id already running (pid $(cat "$pidf"))" >&2; return 1
   fi
-  nohup "$root/build/nvosd/tools/osd/nvosd-osd" --osd-data "$D/osd/$id" -c "$D/etc/ceph.conf" "$@" \
+  nohup "${NVOSD_OSD:-$root/build/nvosd/tools/osd/nvosd-osd}" --osd-data "$D/osd/$id" -c "$D/etc/ceph.conf" "$@" \
     >"$log" 2>&1 &
   echo $! >"$pidf"
   for _ in $(seq 60); do
@@ -341,5 +342,5 @@ case ${1:-} in
   bluestore-start) shift; bluestore_start "$@" ;;
   bluestore-stop) refuse_theirs "nvosd-osd$2"; "$RT" stop -t 30 "nvosd-osd$2" >/dev/null; "$RT" rm -f "nvosd-osd$2" >/dev/null ;;
   env) echo "export CEPH_CONF=$D/etc/ceph.conf CEPH_KEYRING=$D/etc/ceph.client.admin.keyring" ;;
-  *) sed -n '2,22p' "$0"; exit 2 ;;
+  *) sed -n '2,23p' "$0"; exit 2 ;;
 esac

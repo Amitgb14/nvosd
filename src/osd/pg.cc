@@ -1,4 +1,5 @@
 #include "osd/pg.h"
+#include "osd/write_limits.h"
 
 #include "net/fanout.h"
 
@@ -471,6 +472,12 @@ std::pair<ghobject_t, bool> PG::do_delete_work(ObjectStore::Transaction& t, ghob
   spg_t pgid = pgid_;
   epoch_t e = get_osdmap_epoch();
   bool only_meta = objs.size() <= 1 && (objs.empty() || objs[0] == pgmeta_oid_.hobj);
+  if (only_meta && placing_) {
+    // The collection must be empty: until the pieces of a push are removed.
+    osd->queue_pg_event(
+        pgid, std::make_shared<PGPeeringEvent>(e, e, PeeringState::DeleteSome()), 0.1);
+    return {ghobject_t(), true};
+  }
   if (only_meta) {
     t.remove(cid, pgmeta_oid_);
     t.remove_collection(cid);
@@ -623,6 +630,7 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   // replicated pool): its payload is encoded once, by the first send (the
   // MOSDRepOp payload does not depend on the connection's features beyond
   // Octopus); each send frames it with that connection's sequence number.
+  refusals_.changed(oid);
   ceph::ref_t<MOSDRepOp> rep;
   for (auto& s : ps_.get_acting_recovery_backfill()) {
     r->waiting.insert(s);
@@ -687,11 +695,9 @@ eversion_t PG::calc_trim_to() {
   auto* cct = osd_.cct();
   eversion_t limit = std::min({pglog.get_head(), pglog.get_can_rollback_to(),
                                ps_.get_pg_committed_to()});
-  if (limit == eversion_t() || log.size() <= target) return trim_to_;
-  uint64_t num = std::min<uint64_t>(log.size() - target, cct->_conf->osd_pg_log_trim_max);
-  if (num < cct->_conf->osd_pg_log_trim_min &&
-      cct->_conf->osd_pg_log_trim_max >= cct->_conf->osd_pg_log_trim_min)
-    return trim_to_;
+  const uint64_t num = log_trim(log.size(), target, cct->_conf->osd_pg_log_trim_min,
+                                cct->_conf->osd_pg_log_trim_max);
+  if (limit == eversion_t() || num == 0) return trim_to_;
   auto it = log.begin();
   std::advance(it, num - 1);
   trim_to_ = std::max(trim_to_, std::min(it->version, limit));
