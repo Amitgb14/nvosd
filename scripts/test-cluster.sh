@@ -5,6 +5,10 @@
 # use the 6800-7300 port range for mgr and OSDs).
 #
 # Usage: scripts/test-cluster.sh up | down | purge | status
+#                                 (purge deletes all data; it refuses while
+#                                 an OSD runs on it: stop the OSDs first)
+#                                 (up, down and purge leave the containers of
+#                                 a cluster in another directory alone)
 #        scripts/test-cluster.sh ceph ARGS...          (any ceph command)
 #        scripts/test-cluster.sh create-osd            (prints the new id)
 #        scripts/test-cluster.sh env                   (CEPH_CONF, CEPH_KEYRING)
@@ -17,6 +21,7 @@
 #   nosync: LD_PRELOAD shim making fsync/fdatasync no-ops (lab mode, for
 #   comparing with nvosd --durability lab; never for data you want).
 set -euo pipefail
+shopt -s inherit_errexit  # a failure in $(...) counts, too
 root=$(cd "$(dirname "$0")/.." && pwd)
 D=${NVOSD_CLUSTER:-$root/build/cluster}
 IMAGE=${IMAGE:-quay.io/ceph/ceph:v21.2.0}
@@ -24,9 +29,44 @@ RT=${RT:-podman}
 MON_PORT=${MON_PORT:-13300}
 IP=127.0.0.1
 
+die() { echo "test-cluster: $*" >&2; exit 1; }
 vols=(-v "$D/etc:/etc/ceph:z" -v "$D/mon:/var/lib/ceph/mon:z" -v "$D/mgr:/var/lib/ceph/mgr:z")
 ctool() { local p=$1; shift; "$RT" run --rm -i --net=host "${vols[@]}" --entrypoint "$p" "$IMAGE" "$@"; }
 running() { "$RT" container inspect -f '{{.State.Running}}' "$1" 2>/dev/null | grep -q true; }
+# The container names are the same for every cluster on this host, whichever
+# directory it is in. All of them that exist, "NAME STATE" a line:
+containers() {
+  "$RT" ps -a --format '{{.Names}} {{.State}}' | awk '$1 ~ /^nvosd-(mon|mgr|osd[0-9]+)$/'
+}
+# Whether container $1 is of the cluster in $D; its data is in $theirs if not.
+ours() {
+  theirs=$("$RT" container inspect -f '{{range .Mounts}}{{if eq .Destination "/etc/ceph"}}{{.Source}}{{end}}{{end}}' "$1") ||
+    die "cannot tell whose container $1 is; nothing done"
+  [[ $theirs && $(realpath -m "$theirs") == "$(realpath -m "$D/etc")" ]] && return 0
+  theirs=${theirs%/etc}
+  return 1
+}
+# Before a container of that name is used, replaced or removed.
+refuse_theirs() {
+  local all n
+  all=$(containers) || die "cannot list the containers; nothing done"
+  for n; do
+    if grep -q "^$n " <<<"$all" && ! ours "$n"; then
+      die "the container $n is of another cluster, in ${theirs:-?}; nothing done.
+To remove its containers (its data stays): NVOSD_CLUSTER=${theirs:-DIR} $0 down"
+    fi
+  done
+}
+# Removes our containers among the names on stdin; tells of the others.
+remove_ours() {
+  local n _ mine=()
+  while read -r n _; do
+    [[ $n ]] || continue
+    if ours "$n"; then mine+=("$n"); else echo "left $n alone: it is of another cluster, in ${theirs:-?}" >&2; fi
+  done
+  [[ ${#mine[@]} == 0 ]] || "$RT" rm -f "${mine[@]}" >/dev/null 2>&1 || true
+  for n in "${mine[@]}"; do ! running "$n" || die "cannot stop $n; nothing deleted"; done
+}
 start() {  # start NAME PROG ARGS...
   local name=$1 prog=$2; shift 2
   "$RT" rm -f "$name" >/dev/null 2>&1 || true
@@ -71,18 +111,38 @@ CONF
 }
 
 up() {
+  refuse_theirs nvosd-mon nvosd-mgr
   [[ -f $D/etc/ceph.conf ]] || create
   running nvosd-mon || start nvosd-mon ceph-mon -i a --public-addrv "[v2:$IP:$MON_PORT]"
-  for _ in $(seq 30); do ceph_cmd -s >/dev/null 2>&1 && break; sleep 1; done
-  if [[ ! -f $D/mgr/ceph-x/keyring ]]; then
+  local ok="" key=$D/mgr/ceph-x/keyring old=-1
+  for _ in $(seq 30); do
+    ceph_cmd -s >/dev/null 2>&1 && { ok=1; break; }
+    running nvosd-mon || die "the monitor exited; see $RT logs nvosd-mon"
+    sleep 1
+  done
+  [[ $ok ]] || die "the monitor does not answer; see $RT logs nvosd-mon"
+  if [[ ! -s $key ]]; then  # (a failed "up" of an older script left an empty one)
     mkdir -p "$D/mgr/ceph-x"
     ceph_cmd auth get-or-create mgr.x mon 'allow profile mgr' osd 'allow *' mds 'allow *' \
-      >"$D/mgr/ceph-x/keyring"
+      >"$key.new" && [[ -s $key.new ]] || { rm -f "$key.new" "$key"; die "cannot create the manager's key"; }
+    mv "$key.new" "$key"
   fi
-  running nvosd-mgr || start nvosd-mgr ceph-mgr -i x
-  for _ in $(seq 60); do ceph_cmd mgr stat -f json 2>/dev/null | grep -q '"available": *true' && break; sleep 1; done
+  if ! running nvosd-mgr; then
+    # The monitor's map may still have the last manager as available: wait
+    # for a newer one.
+    old=$(mgr_stat epoch) || die "cannot read the manager's state"
+    start nvosd-mgr ceph-mgr -i x
+  fi
+  ok=""
+  for _ in $(seq 60); do
+    [[ $(mgr_stat available || true) == True ]] && (( $(mgr_stat epoch || echo -1) > old )) && { ok=1; break; }
+    running nvosd-mgr || die "the manager exited; see $RT logs nvosd-mgr"
+    sleep 1
+  done
+  [[ $ok ]] || die "the manager did not become available; see $RT logs nvosd-mgr"
   status
 }
+mgr_stat() { ceph_cmd mgr stat -f json 2>/dev/null | python3 -I -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1" 2>/dev/null; }
 
 create_osd() {
   local uuid id dir
@@ -114,13 +174,22 @@ bluestore_create() {
   ceph_cmd osd crush set-device-class bluestore "$id" >/dev/null
   echo "$id"
 }
+# The epoch in which osd.$1 last came up; empty if it is down.
+up_from() {
+  ceph_cmd osd dump -f json 2>/dev/null | python3 -I -c '
+import json, sys
+print(*[o["up_from"] for o in json.load(sys.stdin)["osds"] if o["osd"] == int(sys.argv[1]) and o["up"]])' "$1" 2>/dev/null
+}
 bluestore_start() {
-  local id=$1 env=()
+  local id=$1 env=() before now
+  refuse_theirs nvosd-mon "nvosd-osd$id"
   [[ ${2:-} == nosync ]] && env=(-e LD_PRELOAD=/nvosd-build/nosync.so)
   if [[ ${2:-} == nosync && ! -f $root/build/nosync.so ]]; then
     printf 'int fsync(int fd){return 0;}\nint fdatasync(int fd){return 0;}\n' |
       gcc -x c -shared -fPIC -nostdlib -O2 -o "$root/build/nosync.so" -
   fi
+  # After a crash the map can have it up from before: wait for a newer epoch.
+  before=$(up_from "$id") || die "cannot read the OSD map"
   "$RT" rm -f "nvosd-osd$id" >/dev/null 2>&1 || true
   # shellcheck disable=SC2046
   "$RT" run -d --name "nvosd-osd$id" --label nvosd=1 --net=host "${env[@]}" "${vols[@]}" \
@@ -129,10 +198,12 @@ bluestore_start() {
     --osd-class-update-on-start=false --osd-crush-update-on-start=false \
     --default-log-to-file=false --default-log-to-stderr=true >/dev/null
   for _ in $(seq 60); do
-    ceph_cmd osd dump -f json 2>/dev/null | python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if any(o['osd']==$id and o['up'] for o in d['osds']) else 1)" && break
+    now=$(up_from "$id" || true)
+    [[ $now && $now != "$before" ]] && { ceph_cmd osd tree; return 0; }
+    running "nvosd-osd$id" || die "osd.$id exited; see $RT logs nvosd-osd$id"
     sleep 1
   done
-  ceph_cmd osd tree
+  die "osd.$id did not come up; see $RT logs nvosd-osd$id"
 }
 
 # Our OSD, on the host. Log: build/osdID.log, pid: build/osdID.pid.
@@ -168,10 +239,99 @@ nvosd_stop() {
 
 status() { ceph_cmd -s; }
 
+# What uses the stores in $D, one a line: containers of BlueStore OSDs that
+# are not stopped, and processes that were given a store as --osd-data or
+# have a file in one open (not the pid files: those can be missing or old).
+store_users() {
+  local all n state
+  all=$(containers) || return 1
+  while read -r n state; do
+    [[ $n == nvosd-osd* ]] && ours "$n" || continue
+    [[ ${state,,} =~ ^(exited|stopped|created|configured|initialized|dead)$ ]] || echo "container $n"
+  done <<<"$all"
+  python3 -I - "$D/osd" <<'PY'
+import os, sys
+
+# Where the stores are: a real path, and the id of the OSD. An OSD's directory
+# or a file in it (block) can be a link to another disk.
+root = os.path.realpath(sys.argv[1])
+places = {}
+for osd in os.listdir(root) if os.path.isdir(root) else []:
+    d = os.path.join(root, osd)
+    places[d] = places[os.path.realpath(d)] = osd
+    try:
+        places.update((os.path.realpath(os.path.join(d, f)), osd) for f in os.listdir(d))
+    except OSError:  # not a directory, or not ours to read
+        pass
+
+
+def osd_of(path):
+    if path.startswith(root + "/"):  # even if it was deleted already
+        return path[len(root) + 1:].split("/")[0]
+    while path not in places and len(path) > 1:
+        path = os.path.dirname(path)
+    return places.get(path)
+
+
+def link(path):
+    try:
+        return os.readlink(path)
+    except OSError:  # it ended, or it is another user's
+        return ""
+
+
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    proc = "/proc/" + pid
+    try:
+        with open(proc + "/cmdline", "rb") as f:
+            args = os.fsdecode(f.read()).split("\0")
+    except OSError:
+        continue
+    used = set()
+    for i, a in enumerate(args):
+        opt, eq, val = a.partition("=")
+        if opt.replace("_", "-") == "--osd-data":
+            val = val if eq else args[i + 1] if i + 1 < len(args) else ""
+            used.add(os.path.realpath(os.path.join(link(proc + "/cwd"), val)))
+    try:
+        used.update(link(proc + "/fd/" + fd) for fd in os.listdir(proc + "/fd"))
+    except OSError:
+        pass
+    for i in sorted({osd_of(u) for u in used if u.startswith("/")} - {None}):
+        print("osd.%s: pid %s (%s)" % (i, pid, os.path.basename(args[0]) or "?"))
+PY
+}
+# Never under a running OSD: it would go on without its files, keep their disk
+# space, and block a new OSD with its id.
+refuse_if_used() {
+  local users
+  users=$(store_users) || die "purge: cannot tell whether an OSD is running; nothing deleted"
+  [[ -z $users ]] || die "purge: the OSD stores in $D are in use; nothing deleted:
+$users
+Stop the OSDs first: $0 nvosd-stop ID (bluestore-stop ID for a container)"
+}
+purge() {
+  refuse_if_used  # before the monitor goes: a clean stop needs it
+  local all links
+  all=$(containers) || die "purge: cannot list the containers; nothing deleted"
+  remove_ours < <(grep -E '^nvosd-(mon|mgr) ' <<<"$all")
+  refuse_if_used  # one started meanwhile
+  links=$(find "$D/osd/" -maxdepth 2 -type l -printf '%l\n' 2>/dev/null || true)
+  "$RT" unshare rm -rf "$D"
+  echo "removed $D"
+  [[ -z $links ]] || printf 'its links pointed to these, which are still there:\n%s\n' "$links"
+}
+down() {
+  local all
+  all=$(containers) || die "cannot list the containers; nothing done"
+  remove_ours <<<"$all"
+  echo "stopped (data kept in $D)"
+}
+
 case ${1:-} in
   up) up ;;
-  down) "$RT" ps -aq --filter label=nvosd=1 | xargs -r "$RT" rm -f >/dev/null 2>&1 || true; "$RT" rm -f nvosd-mgr nvosd-mon >/dev/null 2>&1 || true; echo "stopped (data kept in $D)" ;;
-  purge) "$RT" rm -f nvosd-mgr nvosd-mon >/dev/null 2>&1 || true; "$RT" unshare rm -rf "$D"; echo "removed $D" ;;
+  down) down ;;
+  purge) purge ;;
   status) status ;;
   ceph) shift; ceph_cmd "$@" ;;
   create-osd) create_osd ;;
@@ -179,7 +339,7 @@ case ${1:-} in
   nvosd-stop) nvosd_stop "$2" ;;
   bluestore-create) shift; bluestore_create "$@" ;;
   bluestore-start) shift; bluestore_start "$@" ;;
-  bluestore-stop) "$RT" stop -t 30 "nvosd-osd$2" >/dev/null; "$RT" rm -f "nvosd-osd$2" >/dev/null ;;
+  bluestore-stop) refuse_theirs "nvosd-osd$2"; "$RT" stop -t 30 "nvosd-osd$2" >/dev/null; "$RT" rm -f "nvosd-osd$2" >/dev/null ;;
   env) echo "export CEPH_CONF=$D/etc/ceph.conf CEPH_KEYRING=$D/etc/ceph.client.admin.keyring" ;;
-  *) sed -n '2,20p' "$0"; exit 2 ;;
+  *) sed -n '2,22p' "$0"; exit 2 ;;
 esac

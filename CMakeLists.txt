@@ -139,3 +139,5 @@ add_executable(osd_mixed_test tests/osd_mixed_test.cc)
 target_include_directories(osd_mixed_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(osd_mixed_test PRIVATE ceph_osd_reuse GTest::gtest_main)
 add_test(NAME osd_mixed_test COMMAND osd_mixed_test)
+# The test cluster's scripts, against stubs of podman and ceph.
+add_test(NAME scripts_test COMMAND ${CMAKE_SOURCE_DIR}/tests/scripts_test.sh)
