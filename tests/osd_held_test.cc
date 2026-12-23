@@ -62,6 +62,11 @@ struct Pg {
       timers.erase(next);
     }
   }
+  // At most 20 s: a timer is always left then, and the clock would go on.
+  rt::Task<void> until(std::function<bool()> done) {
+    for (int i = 0; i < 1000 && !done(); ++i) co_await sleep(20ms);
+    EXPECT_TRUE(done()) << "an op never ran";
+  }
   std::chrono::microseconds now{0};
   std::multimap<std::chrono::microseconds, std::shared_ptr<rt::Event>> timers;
 
@@ -396,7 +401,7 @@ TEST(Held, ManyOnOneObjectReadsAmongWrites) {
       all.push_back(i);
     }
     EXPECT_EQ(pg.held.size(), size_t(kOps));
-    while (pg.ran["a"].size() < all.size()) co_await pg.sleep(1ms);
+    co_await pg.until([&] { return pg.ran["a"].size() == all.size(); });
     EXPECT_EQ(pg.ran["a"], all);  // each once, in order
     EXPECT_EQ(pg.recoveries, 1);
   });
@@ -568,7 +573,7 @@ TEST(Cancelled, ManyComeBackAmongNewOnes) {
       send();
       co_await r.yield();
     }
-    while (pg.answered.size() < all.size() + other.size()) co_await pg.sleep(1ms);
+    co_await pg.until([&] { return pg.answered.size() == all.size() + other.size(); });
     EXPECT_EQ(pg.ran["a"], all);
     EXPECT_EQ(pg.ran["b"], other);
   });
@@ -598,7 +603,6 @@ TEST(Cancelled, ActiveBeforeTheyGetTheLock) {
   });
 }
 
-// The same with the object missing in the new interval.
 // One is back while another still waits for the lock, whose owner reads from
 // the disk: the later op waits for both.
 TEST(Cancelled, TheyComeBackAtDifferentTimes) {
@@ -628,6 +632,7 @@ TEST(Cancelled, TheyComeBackAtDifferentTimes) {
   });
 }
 
+// As ActiveBeforeTheyGetTheLock, with the object missing in the new interval.
 TEST(Cancelled, ObjectMissingInTheNewInterval) {
   for (bool unfound : {false, true})
     run([&](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
@@ -813,7 +818,7 @@ TEST(HeldModel, RandomSteps) {
       for (auto& o : names) co_await pg.recover(o);
       size_t n = 0;
       for (auto& o : names) n += sent[o].size();
-      for (int i = 0; i < 1000 && pg.answered.size() < n; ++i) co_await pg.sleep(20ms);
+      co_await pg.until([&] { return pg.answered.size() >= n; });
       EXPECT_EQ(pg.answered.size(), n);  // each once
       for (auto& o : names) {
         const auto [a, b] = std::mismatch(pg.ran[o].begin(), pg.ran[o].end(), sent[o].begin(), sent[o].end());
