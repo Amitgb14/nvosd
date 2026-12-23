@@ -100,6 +100,9 @@ struct StoreOptions {
   // index (applying a commit, moving inline data at a checkpoint). Off:
   // only the store's thread reads the index, with no lock.
   bool shared_index = false;
+  // mkfs and open refuse a store whose log is smaller (0: any): the log says
+  // how large a transaction can be (Store::max_record()).
+  uint64_t min_log = 0;
 };
 
 // A piece of an object's data: len bytes at byte skip of an allocation
@@ -273,6 +276,23 @@ class Txn {
   void omap_setheader(const hobject_t& o, ceph::bufferlist h) { omap_setheader(ghobject_t(o), std::move(h)); }
   bool empty() const { return ops_.empty(); }
   size_t size() const { return ops_.size(); }
+
+  // The most the transaction can take in the log, wherever its data goes: a
+  // store commits it when this is at most Store::max_record(). Data goes to
+  // the data region, but a write takes a log entry for each of its blocks when
+  // no two free ones are next to each other. A clone takes little: its entry
+  // names the source.
+  uint64_t record_bound() const;
+  // Its parts: a record with no ops; an op on o, less the attr names, values
+  // and omap pairs it has (kPairBytes more for each pair); a write to o.
+  static constexpr uint64_t kRecordBase = 80 << 10;
+  static constexpr uint64_t kPairBytes = 8;
+  static uint64_t op_bytes(const ghobject_t& o) {
+    return 128 + o.hobj.oid.name.size() + o.hobj.get_key().size() + o.hobj.nspace.size();
+  }
+  static uint64_t write_bytes(const ghobject_t& o, uint64_t len) {
+    return (len / 4096 + 1) * (op_bytes(o) + 4);
+  }
 
  private:
   friend class Store;
@@ -491,6 +511,9 @@ class Store {
   // device.
   rt::Task<void> close();
   StoreStats stats() const;
+  // The largest Txn::record_bound() that commit() takes for sure; for more it
+  // may return -E2BIG.
+  uint64_t max_record() const;
   // How full the store is, 0..1: the share of the data region that data and
   // index take (cheap: for every write).
   double used_ratio() const;

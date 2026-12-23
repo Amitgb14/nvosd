@@ -2809,6 +2809,9 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   };
   static constexpr uint64_t kGroupWrite = 256 << 10;  // the most data in one write
   std::shared_ptr<Group> open_group;  // takes more commits; its record has no place in the log yet
+  // At most a quarter of the log in one record: there is room for it, and for
+  // what a record leaves unused at the end of the log, once a checkpoint is done.
+  uint64_t max_record() const { return sb.log_size / 4 - std::min(kBlock, sb.log_size / 4); }
   uint64_t group_room(uint64_t rec_len) const {
     return std::max(rec_len, std::min<uint64_t>(64 << 10, sb.log_size / 4));
   }
@@ -3124,7 +3127,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
 
     const uint64_t data_at = rt::align_up(Group::payload_at(ops.length()));
     const uint64_t rec_len = data_at + inline_bytes;
-    if (rec_len + kBlock > sb.log_size / 4) {
+    if (rec_len > max_record()) {
       undo();
       co_return -E2BIG;
     }
@@ -4207,9 +4210,10 @@ rt::Task<int> Store::mkfs(const std::string& path, uint64_t size, StoreOptions o
     table.dev_size = size;
     uint64_t log = opts.log_size ? opts.log_size : size / 8;
     o.log_size = std::min(std::max<uint64_t>(log / shards, 64 << 20), table.region / 4);
+    if (o.log_size < opts.min_log) o.log_size = std::min(opts.min_log, table.region / 2);
   }
   auto sb = layout(shards > 1 ? table.region : size, o);
-  if (!sb) {  // a store that is there stays
+  if (!sb || sb->log_size < opts.min_log) {  // a store that is there stays
     ::close(fd);
     co_return -ENOSPC;
   }
@@ -4318,6 +4322,11 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
     co_return nullptr;
   }
   m.sb = *found.sb;
+  if (m.sb.log_size < opts.min_log) {
+    *err = path + ": its log of " + std::to_string(m.sb.log_size >> 20) + " MiB per core is too small (at least " +
+           std::to_string(opts.min_log >> 20) + " MiB): make the store again, larger or for fewer cores";
+    co_return nullptr;
+  }
 
   // Newest valid checkpoint.
   // (One that cannot be read is read again: the older one is not as good, the
@@ -4627,6 +4636,23 @@ rt::Task<void> Store::close() {
     impl_->ckpt_lock.unlock();
   }
   impl_->shut();
+}
+
+uint64_t Store::max_record() const { return impl_->max_record(); }
+
+uint64_t Txn::record_bound() const {
+  static_assert(kRecordBase >= sizeof(RecHdr) + sizeof(uint32_t) + kBlock + kInlinePerRecord);
+  uint64_t n = kRecordBase;
+  for (auto& op : ops_) {
+    if (is_coll_op(op.kind)) {
+      n += 64 + op.cid.encoded_size() + op.cid2.encoded_size();
+      continue;
+    }
+    n += op_bytes(op.oid) + op_bytes(op.oid2) + op.name.size() + op.name2.size();
+    n += op.kind == kWrite ? write_bytes(op.oid, op.data.length()) : op.data.length();
+    for (auto& [k, v] : op.kv) n += kPairBytes + k.size() + v.length();
+  }
+  return n;
 }
 
 double Store::used_ratio() const {
