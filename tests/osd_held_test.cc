@@ -41,6 +41,30 @@ using Ids = std::vector<int>;
 struct Pg {
   explicit Pg(rt::Reactor& r) : r(r) {}
 
+  // Time as the model has it: it goes on when nothing else is left to do. A
+  // busy machine changes nothing, and a seed gives the same run each time.
+  rt::Task<void> sleep(std::chrono::microseconds d) {
+    auto due = std::make_shared<rt::Event>();
+    timers.emplace(now + d, due);
+    co_await due->wait();
+  }
+  rt::Task<void> clock(const bool& finished) {
+    for (;;) {
+      // (Several times: a posted function may post another.)
+      for (int i = 0; i < 4; ++i) co_await r.yield_idle(1h);
+      if (timers.empty()) {
+        EXPECT_TRUE(finished) << "the test waits for something that never comes";
+        co_return;
+      }
+      auto next = timers.begin();
+      now = next->first;
+      next->second->set();
+      timers.erase(next);
+    }
+  }
+  std::chrono::microseconds now{0};
+  std::multimap<std::chrono::microseconds, std::shared_ptr<rt::Event>> timers;
+
   // ---- as osd.cc
   void dispatch(Op op) {
     if (op.conn->closed || (op.epoch && op.epoch < primary_since)) {
@@ -120,12 +144,12 @@ struct Pg {
     ran[oid].push_back(op.id);
     bool ok = true;
     if (op.read) {
-      co_await r.sleep_for(10us);
+      co_await sleep(10us);
     } else if (replicas != 0us) {
       auto w = in_flight[op.id] = std::make_shared<Write>(oid);
       if (pipelined) lock.unlock();
       rt::spawn_fn([this, id = op.id, w]() -> rt::Task<void> {
-        co_await r.sleep_for(replicas);
+        co_await sleep(replicas);
         if (!w->cancelled) in_flight.erase(id);
         w->done.set();
       });
@@ -162,10 +186,10 @@ struct Pg {
     const int began = interval;
     if (!missing.count(oid) || unfound.count(oid)) co_return;
     co_await locks[oid].lock();
-    co_await r.sleep_for(pull);
+    co_await sleep(pull);
     if (began == interval && missing.erase(oid)) {
       at("commit");
-      co_await r.sleep_for(commit);
+      co_await sleep(commit);
       if (began == interval) {
         object_readable(oid);
         at("released");
@@ -235,7 +259,12 @@ struct Pg {
 void run(std::function<rt::Task<void>(rt::Reactor&, Pg&)> test) {
   rt::Reactor r(rt::ReactorOptions{});
   Pg pg(r);
-  rt::spawn_fn([&]() -> rt::Task<void> { co_await test(r, pg); });
+  bool finished = false;
+  rt::spawn_fn([&]() -> rt::Task<void> {
+    co_await test(r, pg);
+    finished = true;
+  });
+  rt::spawn(pg.clock(finished));
   r.run();
   EXPECT_TRUE(pg.held.empty());
   EXPECT_EQ(pg.held.size(), 0u);
@@ -247,7 +276,7 @@ TEST(Held, NothingWaits) {
     pg.pg_readable();
     pg.dispatch({1, "a"});
     EXPECT_EQ(pg.ran["a"], Ids({1}));  // at once
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.recoveries, 0);
   });
 }
@@ -259,7 +288,7 @@ TEST(Held, OneOpOnAMissingObject) {
     EXPECT_EQ(pg.held.size(), 1u);
     pg.dispatch({2, "b"});  // another object does not wait
     EXPECT_EQ(pg.ran["b"], Ids({2}));
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.ran["a"], Ids({1}));
     EXPECT_EQ(pg.recoveries, 1);
   });
@@ -272,13 +301,13 @@ void later_op_at(const std::string& step) {
     pg.missing = pg.unfound = {"a"};
     pg.dispatch({1, "a"});
     pg.dispatch({2, "a"});
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.ran["a"], Ids());
     bool sent = false;
     pg.when[step] = [&] { sent = true; pg.dispatch({3, "a"}); };
     pg.unfound.clear();
     co_await pg.recover("a");  // as recovery_loop
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_TRUE(sent);
     EXPECT_EQ(pg.ran["a"], Ids({1, 2, 3}));
   });
@@ -298,9 +327,9 @@ TEST(Held, OpThatRecoversTheObject) {
       pg.missing = {"a"};
       pg.when[step] = [&] { pg.dispatch({3, "a"}); };
       pg.dispatch({1, "a"});
-      co_await r.sleep_for(10us);
+      co_await pg.sleep(10us);
       pg.dispatch({2, "a"});  // during the pull
-      co_await r.sleep_for(1ms);
+      co_await pg.sleep(1ms);
       EXPECT_EQ(pg.ran["a"], Ids({1, 2, 3}));
       EXPECT_EQ(pg.recoveries, 1);
     });
@@ -315,14 +344,14 @@ TEST(Held, AnotherObjectIsReleased) {
     pg.when["released"] = [&] { pg.dispatch({3, "a"}); };
     pg.dispatch({1, "a"});
     pg.dispatch({2, "b"});
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.ran["b"], Ids({2}));
     EXPECT_EQ(pg.held.size(), 2u);
     EXPECT_EQ(pg.recoveries, 2);  // not again for those left
     pg.dispatch({4, "a"});
     pg.unfound.clear();
     co_await pg.recover("a");
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.ran["a"], Ids({1, 3, 4}));
   });
 }
@@ -334,7 +363,7 @@ TEST(Held, MissingAgainAtTheRelease) {
     pg.when["released"] = [&] { pg.missing = {"a"}; pg.dispatch({3, "a"}); };
     pg.dispatch({1, "a"});
     pg.dispatch({2, "a"});
-    co_await r.sleep_for(2ms);
+    co_await pg.sleep(2ms);
     EXPECT_EQ(pg.ran["a"], Ids({1, 2, 3}));
     EXPECT_EQ(pg.recoveries, 2);
   });
@@ -347,12 +376,12 @@ TEST(Held, ManyOnOneObjectReadsAmongWrites) {
     pg.commit = 2ms;
     Ids all;
     for (int i = 0; i < kOps; ++i) {
-      if (i == kOps / 2) co_await r.sleep_for(1ms);  // half of them during the commit
+      if (i == kOps / 2) co_await pg.sleep(1ms);  // half of them during the commit
       pg.dispatch({i, "a", i % 3 == 0});
       all.push_back(i);
     }
     EXPECT_EQ(pg.held.size(), size_t(kOps));
-    while (pg.ran["a"].size() < all.size()) co_await r.sleep_for(1ms);
+    while (pg.ran["a"].size() < all.size()) co_await pg.sleep(1ms);
     EXPECT_EQ(pg.ran["a"], all);  // each once, in order
     EXPECT_EQ(pg.recoveries, 1);
   });
@@ -368,12 +397,12 @@ TEST(Held, IntervalChangeStillPrimary) {
     pg.dispatch({2, "a"});
     pg.dispatch({3, "b"});
     pg.object_readable("a");  // late, from before: must not run it now
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.held.size(), 3u);
     pg.unfound.clear();
     pg.when["active"] = [&] { pg.dispatch({4, "a"}); pg.dispatch({5, "b"}); };
     pg.activate();
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.ran["a"], Ids({1, 2, 4}));
     EXPECT_EQ(pg.ran["b"], Ids({3, 5}));
   });
@@ -389,12 +418,12 @@ TEST(Held, IntervalChangeDuringRecovery) {
       run([&](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
         pg.missing = {"a"};
         pg.dispatch({1, "a"});
-        co_await r.sleep_for(wait);
+        co_await pg.sleep(wait);
         pg.new_interval(true);
         pg.dispatch({2, "a"});
-        co_await r.sleep_for(peering);
+        co_await pg.sleep(peering);
         pg.activate();
-        co_await r.sleep_for(2ms);
+        co_await pg.sleep(2ms);
         EXPECT_EQ(pg.ran["a"], Ids({1, 2}));
       });
     }
@@ -409,12 +438,12 @@ TEST(Held, IntervalChangeNoLongerPrimary) {
     pg.object_readable("a");  // posted, then the list goes
     pg.new_interval(false);
     EXPECT_TRUE(pg.held.empty());
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     pg.missing.clear();
     pg.new_interval(true);
     pg.activate();  // it comes back
     pg.dispatch({1, "a"});
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.ran["a"], Ids({1}));
   });
 }
@@ -433,7 +462,7 @@ TEST(Held, ConnectionClosed) {
     pg.dispatch({3, "a", true, two});
     pg.unfound.clear();
     co_await pg.recover("a");
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.ran["a"], Ids({2, 1, 3}));
     EXPECT_EQ(pg.dropped, Ids({1, 3}));
   });
@@ -447,9 +476,9 @@ TEST(Held, EveryConnectionClosed) {
     pg.missing = {"a"};
     pg.dispatch({1, "a", false, one});
     one->closed = true;
-    co_await r.sleep_for(10us);
+    co_await pg.sleep(10us);
     pg.dispatch({2, "a"});
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.ran["a"], Ids({2}));
   });
 }
@@ -485,13 +514,13 @@ TEST(Cancelled, LaterOpInTheStepOfTheNewMap) {
         pg.replicas = 100ms;
         pg.pipelined = pipelined;
         for (int i = 0; i < 3; ++i) pg.dispatch({i, "a"});
-        co_await r.sleep_for(1ms);
+        co_await pg.sleep(1ms);
         pg.when["map"] = [&] { pg.dispatch({3, "a"}); };
         pg.replicas = 0us;
         pg.new_interval(true, keep);
-        co_await r.sleep_for(1ms);
+        co_await pg.sleep(1ms);
         pg.activate();
-        co_await r.sleep_for(1ms);
+        co_await pg.sleep(1ms);
         EXPECT_EQ(pg.ran["a"], Ids({0, 1, 2, 3}));
         auto a = pg.answered;
         std::sort(a.begin(), a.end());
@@ -515,7 +544,7 @@ TEST(Cancelled, ManyComeBackAmongNewOnes) {
       pg.dispatch({i + 2 * kOps, "b", i % 3 == 1});
     };
     for (int i = 0; i < kOps; ++i) send();
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     pg.replicas = 0us;
     pg.when["map"] = pg.when["active"] = send;
     pg.new_interval(true);
@@ -524,7 +553,7 @@ TEST(Cancelled, ManyComeBackAmongNewOnes) {
       send();
       co_await r.yield();
     }
-    while (pg.answered.size() < all.size() + other.size()) co_await r.sleep_for(1ms);
+    while (pg.answered.size() < all.size() + other.size()) co_await pg.sleep(1ms);
     EXPECT_EQ(pg.ran["a"], all);
     EXPECT_EQ(pg.ran["b"], other);
   });
@@ -540,16 +569,16 @@ TEST(Cancelled, ActiveBeforeTheyGetTheLock) {
     pg.new_interval(true);
     pg.dispatch({3, "a"});
     pg.activate();
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     pg.dispatch({4, "a", true});
     pg.dispatch({5, "a"});
     pg.dispatch({6, "b"});
     EXPECT_EQ(pg.ran["b"], Ids({6}));  // no reason to wait
     pg.object_readable("a");           // nor to let the later ones go
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.held.size(), 3u);
     pg.locks["a"].unlock();
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.ran["a"], Ids({1, 2, 3, 4, 5}));
   });
 }
@@ -566,14 +595,14 @@ TEST(Cancelled, ObjectMissingInTheNewInterval) {
       if (unfound) pg.unfound = {"a"};
       pg.dispatch({3, "a"});
       pg.activate();
-      co_await r.sleep_for(1ms);
+      co_await pg.sleep(1ms);
       pg.locks["a"].unlock();
-      co_await r.sleep_for(1ms);
+      co_await pg.sleep(1ms);
       if (unfound) {
         EXPECT_EQ(pg.held.size(), 3u);
         pg.unfound.clear();
         co_await pg.recover("a");
-        co_await r.sleep_for(1ms);
+        co_await pg.sleep(1ms);
       }
       EXPECT_EQ(pg.ran["a"], Ids({1, 2, 3}));
     });
@@ -592,17 +621,17 @@ TEST(Cancelled, TwoIntervalChanges) {
         if (active_between) pg.activate();
         pg.replicas = 10ms;  // cancelled again while they wait for replicas
         if (lock_between) pg.locks["a"].unlock();
-        co_await r.sleep_for(1ms);
+        co_await pg.sleep(1ms);
         pg.dispatch({4, "a"});
         pg.when["map"] = [&] { pg.dispatch({5, "a"}); };
         pg.new_interval(true);
         pg.replicas = 0us;
         pg.activate();
         if (!lock_between) {
-          co_await r.sleep_for(1ms);
+          co_await pg.sleep(1ms);
           pg.locks["a"].unlock();
         }
-        co_await r.sleep_for(1ms);
+        co_await pg.sleep(1ms);
         EXPECT_EQ(pg.ran["a"], Ids({1, 2, 3, 4, 5}));
       });
     }
@@ -618,13 +647,13 @@ TEST(Cancelled, NoLongerPrimary) {
     pg.new_interval(false);
     pg.new_interval(true);
     pg.activate();
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     pg.dispatch({1, "a"});
     pg.dispatch({2, "a"});
     pg.dispatch({3, "a"});
     EXPECT_EQ(pg.held.size(), 0u);
     pg.locks["a"].unlock();
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.dropped, Ids({1, 2}));
     EXPECT_EQ(pg.ran["a"], Ids({1, 2, 3}));
   });
@@ -642,12 +671,12 @@ TEST(Cancelled, ConnectionClosed) {
     pg.new_interval(true);
     pg.dispatch({4, "a"});
     pg.activate();
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     one->closed = true;
     pg.dispatch({1, "a"});
     pg.dispatch({3, "a"});
     pg.locks["a"].unlock();
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.dropped, Ids({1, 3}));
     EXPECT_EQ(pg.ran["a"], Ids({2, 4, 1, 3}));
   });
@@ -662,14 +691,14 @@ TEST(Cancelled, AnsweredFromTheLog) {
       auto one = std::make_shared<Conn>();
       pg.replicas = 10ms;
       pg.dispatch({1, "a", false, one});
-      co_await r.sleep_for(1ms);
+      co_await pg.sleep(1ms);
       one->closed = true;
       pg.dispatch({1, "a"});  // waits for the first one's replicas
       pg.when["map"] = [&] { pg.dispatch({2, "a"}); };
       pg.replicas = 0us;
       pg.new_interval(true, keep);
       pg.activate();  // before either has found out
-      co_await r.sleep_for(1ms);
+      co_await pg.sleep(1ms);
       EXPECT_EQ(pg.ran["a"], Ids({1, 2}));  // once
       EXPECT_EQ(pg.answered, Ids({1, 2}));
       EXPECT_EQ(pg.dropped, Ids({1}));
@@ -711,7 +740,7 @@ TEST(HeldModel, RandomSteps) {
         sent[o].push_back(3 * sent[o].size() + (o[0] - 'a'));
         pg.dispatch({sent[o].back(), o, rng() % 3 == 0});
       };
-      for (int step = 0; step < 1000; ++step) {
+      for (int step = 0; step < 5000; ++step) {
         const auto o = names[rng() % names.size()];
         for (auto s : {"commit", "released", "unlocked", "active", "map"})
           if (rng() % 2) pg.when[s] = [&, o] { send(o); };
@@ -722,7 +751,7 @@ TEST(HeldModel, RandomSteps) {
           case 3: pg.unfound.erase(o); rt::spawn(pg.recover(o)); break;
           case 4: pg.laggy = true; break;
           case 5: if (!pg.active || pg.laggy) pg.activate(); break;
-          case 6: co_await r.sleep_for(std::chrono::microseconds(rng() % 300)); break;
+          case 6: co_await pg.sleep(std::chrono::microseconds(rng() % 300)); break;
           case 7: pg.new_interval(true, rng() % 4); break;
           default: send(o);
         }
@@ -733,7 +762,7 @@ TEST(HeldModel, RandomSteps) {
       for (auto& o : names) co_await pg.recover(o);
       size_t n = 0;
       for (auto& o : names) n += sent[o].size();
-      for (int i = 0; i < 1000 && pg.answered.size() < n; ++i) co_await r.sleep_for(1ms);
+      for (int i = 0; i < 1000 && pg.answered.size() < n; ++i) co_await pg.sleep(1ms);
       EXPECT_EQ(pg.answered.size(), n);  // each once
       for (auto& o : names) {
         const auto [a, b] = std::mismatch(pg.ran[o].begin(), pg.ran[o].end(), sent[o].begin(), sent[o].end());
