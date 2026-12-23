@@ -263,6 +263,7 @@ nobody has yet run them from scratch on another machine.
 | Client capabilities | `scripts/caps-check.sh` | with real cephx keys (read-only, one pool, namespace, object prefix, class methods, pool tag, `profile rbd`): what a key allows works, the rest gets EPERM; and `nvosd-bad-client` sends what no Ceph client would (messages cut short, a PG's own object, another client's id, a write over a clone) |
 | RBD | `scripts/m3-check.sh` (pools `nvrbd`, `nvsnap`) | librbd, locks, watch/notify, snapshots |
 | Write limits | `scripts/limits-check.sh` | writes that no store's log takes are refused, every OSD stays up; an object with more omap than a log record is recovered, backfilled and scrubbed. Smallest log per core: `quickstart.sh --size 3 --cores 8` |
+| Different logs | `scripts/small-log-check.sh OLD_NVOSD_OSD` | an object that one OSD's log cannot take: backfill, recovery and repair go on with the others. Needs a build from before the limits, and a cluster of `quickstart.sh --size 3 --cores 1` |
 | Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9 of one OSD and of all at once, scrub, a primary with unreadable copies, client reads of damaged copies, a recovery source without the object, resent writes, thrash (with `mon_osd_min_down_reporters` at 1 meanwhile, put back after); every object checked against a model. With `M4_CUT=100` the OSDs also cut the connections between them at random meanwhile |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
 | Fan-out | `build/nvosd/tools/bench/nvosd-bench --pool nv3 --qd 1 --mode both` | with and without client fan-out |
@@ -597,18 +598,28 @@ Known limits:
   is one record in the store's log, at most a quarter of it, and an OSD that
   cannot commit has to stop. So the omap, xattrs, names and extents that a
   message writes, also through class methods, may take 12 MiB of log
-  (EMSGSIZE). It is worked out for the worst case, a log entry for each block
-  of data. A clone's entry only names its source. For this to hold on every
+  (EMSGSIZE). Also ours: WRITESAME and ZERO, whose data the client does not
+  send, make at most `osd_max_object_size` bytes together in a message, and one
+  WRITESAME at most `osd_max_write_size` (EMSGSIZE). The room in the log is
+  worked out for the worst case, a log entry for each block of data. A clone's entry only names its source. For this to hold on every
   replica no OSD runs with a log below 64 MiB per core: mkfs makes none, and an
-  OSD with an older, smaller store does not start (one with less than 256 MiB
-  per core; make it again).
+  OSD with an older, smaller store does not start (one of 256 MiB per core or
+  less; make it again). And a write trims at most 10000 entries of the PG log,
+  also with a larger `osd_pg_log_trim_max`: the next ones trim the rest.
 - **An object can be larger than that**, as clients write its omap bit by bit.
   Recovery and backfill then store it under a temporary name in several
   transactions, and the last one puts it in place of the old copy (and marks it
-  recovered). Pieces that a crash left are removed when the OSD starts. A single
-  omap value or xattr that the log cannot take (written before there were
-  limits, on an OSD with a larger log) is not stored: the object stays degraded
-  and the cluster log says so.
+  recovered). Pieces that a crash left are removed when the OSD starts.
+- **An object that an OSD cannot store** has a single omap value or xattr that
+  its log does not take, written before there were limits on OSDs with larger
+  logs. The OSD says so in the cluster log and to the primary (a push reply that
+  older builds do not take for one: they wait, as before, until the PG's OSDs
+  change). The primary goes on with the other objects and tries this one again
+  every 30 s. In a recovery, client ops on it wait, as for an unfound object. In
+  a backfill they run, and the target gets their log entries only, as for
+  any object that it does not have yet; it is not taken for complete before it
+  has all. A repair leaves the error. The way out is a larger store for that
+  OSD, or, during a backfill, to remove the value (and its clones).
 - Ack only after **all** replicas in the acting set are durable (Ceph's
   rule). No quorum acks: they break the PG log guarantees.
 - Later (M5), without changing the on-disk format:
