@@ -329,9 +329,11 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // store refused it.
   rt::Task<bool> restore_own_copy(const hobject_t& o, int* why = nullptr);
   // Write pushed objects (replacing ours) into t; *absent if the source
-  // did not have the object.
+  // did not have the object. What is too large for one transaction is queued
+  // here (place_pushes): queue t next, with nothing in between. False, with
+  // nothing done, if our store cannot take the object.
   bool owns(const hobject_t& o) const;
-  void apply_pushes(const std::vector<PushOp>& pushes, ObjectStore::Transaction& t,
+  bool apply_pushes(const std::vector<PushOp>& pushes, ObjectStore::Transaction& t,
                     bool* absent = nullptr);
   void remove_with_clones(const hobject_t& head, ObjectStore::Transaction& t);
   void send_push_reply(ceph::ref_t<MOSDPGPush> m);

@@ -350,4 +350,143 @@ TEST(Pushes, OneBadCloneMakesThemAllUnusable) {
   EXPECT_FALSE(unreadable({absent, good}));
 }
 
+// ---- pushes into a store
+
+constexpr uint64_t kMiB = 1 << 20;
+const coll_t kColl{spg_t(pg_t(1, 7))};
+
+PushOp push_of(const hobject_t& o, const std::string& data, std::map<std::string, ceph::bufferlist> omap) {
+  PushOp p;
+  p.soid = o;
+  p.recovery_info.size = data.size();
+  if (!data.empty()) p.data_included.insert(0, data.size());
+  p.data = bl(data);
+  p.attrset["_x"] = bl("new");
+  p.omap_header = bl("header");
+  p.omap_entries = std::move(omap);
+  return p;
+}
+
+rt::Task<void> commit_all(Store& s, std::vector<ceph::os::Transaction>& ts) {
+  for (auto& t : ts) {
+    Txn txn;
+    EXPECT_EQ(store::from_ceph(t, &txn, nullptr), 0);
+    EXPECT_LE(txn.record_bound(), s.max_record());
+    EXPECT_EQ(co_await s.commit(std::move(txn)), 0);
+  }
+}
+
+// An object larger than one record of the log: in pieces, in place of the old
+// one only at the end.
+TEST_F(PushTest, PlacesWhatIsLargerThanARecord) {
+  run([&](Store& s) -> rt::Task<void> {
+    const auto head = obj("o"), other = obj("small");
+    const uint64_t max = s.max_record(), piece = max / 2;
+    Txn old;
+    old.write(head, 0, bl("old"));
+    old.setattr(head, "_gone", bl("1"));
+    old.omap_setkeys(head, {{"gone", bl("1")}});
+    // What an earlier try left.
+    old.omap_setkeys(recovery_temp(head), {{"stale", bl("1")}});
+    EXPECT_EQ(co_await s.commit(std::move(old)), 0);
+
+    std::map<std::string, ceph::bufferlist> kv;
+    for (int i = 0; i < 100; ++i) kv["k" + std::to_string(i)] = bl(std::string(50000, char('a' + i % 26)));
+    kv["alone"] = bl(std::string(piece + 1000, 'A'));  // more than a piece, less than the most
+    std::string data;
+    for (int i = 0; data.size() < 5 * kMiB + 123; ++i) data += std::to_string(i) + ",";
+    std::vector<PushOp> pushes{push_of(other, "tiny", {}), push_of(head, data, kv)};
+    std::vector<const PushOp*> ps{&pushes[0], &pushes[1]};
+    std::vector<ceph::os::Transaction> before, last(1);
+    EXPECT_TRUE(place_pushes(ps, kColl, shard_id_t::NO_SHARD, piece, max, &before, &last[0]));
+    EXPECT_GT(before.size(), 5u);
+    co_await commit_all(s, before);
+    ceph::bufferlist out;
+    EXPECT_EQ(co_await s.read(head, 0, UINT64_MAX, &out), 0);
+    EXPECT_EQ(out.to_str(), "old");  // until the last one
+    EXPECT_FALSE(s.lookup(other));
+    co_await commit_all(s, last);
+    int err = 1;
+    PushOp got = co_await read_push(s, head, eversion_t(), &err);
+    EXPECT_EQ(err, 0);
+    EXPECT_EQ(got.data.to_str(), data);
+    EXPECT_EQ(got.omap_header.to_str(), "header");
+    EXPECT_EQ(got.attrset.count("_gone"), 0u);
+    EXPECT_EQ(got.attrset.at("_x").to_str(), "new");
+    EXPECT_EQ(got.omap_entries.size(), kv.size());
+    EXPECT_TRUE(got.omap_entries == kv);
+    got = co_await read_push(s, other, eversion_t(), &err);
+    EXPECT_EQ(got.data.to_str(), "tiny");
+    EXPECT_EQ(co_await remove_recovery_temps(s), 0);  // nothing is left
+    EXPECT_EQ((co_await s.fsck(true)).crc_errors, 0u);
+  });
+}
+
+TEST_F(PushTest, PlacesASmallOneAtOnce) {
+  run([&](Store& s) -> rt::Task<void> {
+    for (uint64_t n : {uint64_t(0), uint64_t(1), kB, 2 * kMiB}) {
+      PushOp p = push_of(obj("s"), std::string(n, 'd'), {{"k", bl("v")}});
+      std::vector<ceph::os::Transaction> before, last(1);
+      EXPECT_TRUE(place_pushes({&p}, kColl, shard_id_t::NO_SHARD, s.max_record(), s.max_record(), &before, &last[0]));
+      EXPECT_TRUE(before.empty()) << n;
+      co_await commit_all(s, last);
+      int err = 1;
+      PushOp got = co_await read_push(s, p.soid, eversion_t(), &err);
+      EXPECT_EQ(got.data.to_str(), std::string(n, 'd'));
+      EXPECT_TRUE(got.omap_entries == p.omap_entries);
+    }
+  });
+}
+
+// A value that no transaction can hold: refused, and nothing is changed.
+TEST_F(PushTest, RefusesAValueTheLogCannotTake) {
+  run([&](Store& s) -> rt::Task<void> {
+    const uint64_t max = s.max_record();
+    for (int what = 0; what < 3; ++what) {
+      PushOp p = push_of(obj("v"), "d", {});
+      const auto v = bl(std::string(max, 'v'));
+      if (what == 0) p.omap_entries["k"] = v;
+      if (what == 1) p.attrset["_big"] = v;
+      if (what == 2) p.omap_header = v;
+      std::vector<ceph::os::Transaction> before;
+      ceph::os::Transaction last;
+      EXPECT_FALSE(place_pushes({&p}, kColl, shard_id_t::NO_SHARD, max / 2, max, &before, &last)) << what;
+      EXPECT_TRUE(before.empty());
+      EXPECT_TRUE(last.empty());
+    }
+    co_return;
+  });
+}
+
+// A crash before the last transaction leaves the old object, and pieces that
+// the next start removes. Other objects, of any pool, stay.
+TEST_F(PushTest, RemovesWhatACrashLeft) {
+  run([&](Store& s) -> rt::Task<void> {
+    std::vector<hobject_t> stay{obj("o"), hobject_t(object_t("maps"), "", CEPH_NOSNAP, 0, -1, ""),
+                                hobject_t(object_t("z"), "", 5, 9, 0, "ns")};
+    Txn t;
+    for (auto& o : stay) t.write(o, 0, bl("old"));
+    for (int i = 0; i < 600; ++i)  // several batches, and pools
+      t.touch(recovery_temp(hobject_t(object_t("o" + std::to_string(i)), "", CEPH_NOSNAP, i * 7919, i % 3, "")));
+    EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+    EXPECT_EQ(co_await remove_recovery_temps(s), 600);
+    EXPECT_EQ(s.stats().objects, stay.size());
+    for (auto& o : stay) EXPECT_TRUE(s.lookup(o));
+    EXPECT_EQ(co_await remove_recovery_temps(s), 0);
+  });
+}
+
+// (Clones and heads, namespaces and keys: none may share a name.)
+TEST(RecoveryTemp, NamesAreApart) {
+  std::set<hobject_t> names;
+  for (snapid_t snap : {snapid_t(CEPH_NOSNAP), snapid_t(1), snapid_t(2)})
+    for (const char* key : {"", "k"})
+      for (const char* ns : {"", "n"}) {
+        const hobject_t o(object_t("o"), key, snap, 5, 7, ns), t = recovery_temp(o);
+        EXPECT_TRUE(t.is_temp());
+        EXPECT_EQ(t.get_hash(), o.get_hash());  // in the PG's collection
+        EXPECT_TRUE(names.insert(t).second) << o;
+      }
+}
+
 }  // namespace
