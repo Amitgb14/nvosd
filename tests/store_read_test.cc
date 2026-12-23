@@ -42,9 +42,12 @@ std::string pattern(size_t n, unsigned seed = 1) {
   return s;
 }
 
-class StoreReadTest : public ::testing::Test {
+// Each test twice: without StoreOptions::shared_index (nvosd-osd) and with it
+// (nvstore), where check() reads with read_here() too.
+class StoreReadTest : public ::testing::TestWithParam<bool> {
  protected:
   void SetUp() override {
+    opts.shared_index = GetParam();
     ASSERT_FALSE(path.empty());
   }
 
@@ -92,14 +95,31 @@ class StoreReadTest : public ::testing::Test {
     EXPECT_EQ(::fsync(fd), 0);
     ::close(fd);
   }
-  // Reads [off, off + len) both ways: `want`, or -EIO and nothing in *out.
+  // Reads [off, off + len) every way: `want`, or -EIO and nothing in *out.
+  // read_here() may also leave it to read() (-EAGAIN), as it does for
+  // data in the log, an object with an error injected, and data whose
+  // write failed (with shared_index; always without).
   static rt::Task<void> check(Store& s, const hobject_t& o, uint64_t off, uint64_t len,
                                const std::string* want, const std::string& what) {
-    ceph::bufferlist a, b;
+    ceph::bufferlist a, b, c;
     const int ra = co_await s.read(o, off, len, &a);
     const int rb = s.read_now(o, off, len, &b);
+    const int rc = s.read_here(o, off, len, &c);
     EXPECT_EQ(ra, want ? 0 : -EIO) << what << ": read " << off << "~" << len;
     EXPECT_EQ(rb, want ? 0 : -EIO) << what << ": read_now " << off << "~" << len;
+    if (rc == -EAGAIN) {
+      ++here_left;
+      EXPECT_EQ(c.length(), 0u) << what << ": read_here";
+    } else if (want) {
+      ++here_read;
+      EXPECT_EQ(rc, int(want->substr(std::min<uint64_t>(off, want->size()), len).size()))
+          << what << ": read_here " << off << "~" << len;
+      EXPECT_TRUE(c.to_str() == want->substr(std::min<uint64_t>(off, want->size()), len)) << what << ": read_here";
+    } else {
+      ++here_read;
+      EXPECT_EQ(rc, -EIO) << what << ": read_here " << off << "~" << len;
+      EXPECT_EQ(c.length(), 0u) << what << ": read_here";
+    }
     if (want) {
       EXPECT_TRUE(a.to_str() == want->substr(std::min<uint64_t>(off, want->size()), len)) << what << ": read";
       EXPECT_TRUE(b.to_str() == want->substr(std::min<uint64_t>(off, want->size()), len)) << what << ": read_now";
@@ -117,6 +137,8 @@ class StoreReadTest : public ::testing::Test {
   TempFile file;
   const std::string path = file.path();
   StoreOptions opts{.durability = store::Durability::kLab, .log_size = 4 << 20};
+  // check()'s reads by read_here(): done, and left to read().
+  static inline uint64_t here_read = 0, here_left = 0;
 };
 
 // ------------------------------------------------------- damage on the disk
@@ -124,7 +146,7 @@ class StoreReadTest : public ::testing::Test {
 // Every size around a block, with the damage in the first byte, the last one,
 // and what pads the last block (never returned, but the block is not what was
 // written).
-TEST_F(StoreReadTest, DamageAnywhereFailsTheRead) {
+TEST_P(StoreReadTest, DamageAnywhereFailsTheRead) {
   with_new([&](Store& s) -> rt::Task<void> {
     for (uint64_t n : {uint64_t(1), kB - 1, kB, kB + 1, 16 * kB, 256 * kB, 256 * kB + 1}) {
       const auto o = obj("s" + std::to_string(n));
@@ -144,7 +166,7 @@ TEST_F(StoreReadTest, DamageAnywhereFailsTheRead) {
 
 // Reads of a part: those that take the bad block from the disk fail, however
 // little of it they want; those beside it do not.
-TEST_F(StoreReadTest, PartialReadsAroundADamagedBlock) {
+TEST_P(StoreReadTest, PartialReadsAroundADamagedBlock) {
   opts.cache_bytes = 0;
   with_new([&](Store& s) -> rt::Task<void> {
     const auto o = obj("o");
@@ -163,7 +185,7 @@ TEST_F(StoreReadTest, PartialReadsAroundADamagedBlock) {
 }
 
 // An object of several pieces with a hole: small overwrites, unaligned.
-TEST_F(StoreReadTest, PiecesAndHoles) {
+TEST_P(StoreReadTest, PiecesAndHoles) {
   opts.cache_bytes = 0;
   with_new([&](Store& s) -> rt::Task<void> {
     const auto o = obj("o");
@@ -198,7 +220,7 @@ TEST_F(StoreReadTest, PiecesAndHoles) {
 
 // Clones, whole and ranges, share the bad block; one that is written again has
 // good data and the others do not.
-TEST_F(StoreReadTest, ClonesShareTheDamage) {
+TEST_P(StoreReadTest, ClonesShareTheDamage) {
   opts.cache_bytes = 0;
   with_new([&](Store& s) -> rt::Task<void> {
     const std::string data = pattern(16 * kB);
@@ -227,7 +249,7 @@ TEST_F(StoreReadTest, ClonesShareTheDamage) {
 // Inline data: in the log, then moved to the data region by a checkpoint. A
 // bad copy stays bad when it is moved (it does not get a new checksum), and it
 // does not stop the checkpoint, on which all other objects depend.
-TEST_F(StoreReadTest, InlineDataInTheLog) {
+TEST_P(StoreReadTest, InlineDataInTheLog) {
   opts.inline_max = 8192;
   opts.cache_bytes = 0;
   with_new([&](Store& s) -> rt::Task<void> {
@@ -249,7 +271,7 @@ TEST_F(StoreReadTest, InlineDataInTheLog) {
 
 // Pieces of a write from before format 5 have one crc32c for all their blocks:
 // a read of some checks them all.
-TEST_F(StoreReadTest, PartialReadsOfAnOldFormat) {
+TEST_P(StoreReadTest, PartialReadsOfAnOldFormat) {
   ASSERT_EQ(system(("xz -dc " NVOSD_TEST_DATA "/store-v4.img.xz > " + path).c_str()), 0);
   opts.cache_bytes = 0;
   run([&]() -> rt::Task<void> {
@@ -270,7 +292,7 @@ TEST_F(StoreReadTest, PartialReadsOfAnOldFormat) {
 
 // Many pieces left of such a write: each read takes it from the disk once, not
 // once for each piece, whoever reads.
-TEST_F(StoreReadTest, ManyPiecesOfAnOldFormat) {
+TEST_P(StoreReadTest, ManyPiecesOfAnOldFormat) {
   ASSERT_EQ(system(("xz -dc " NVOSD_TEST_DATA "/store-v4.img.xz > " + path).c_str()), 0);
   for (uint64_t cache : {0, 8 << 20}) {
     opts.cache_bytes = cache;
@@ -318,7 +340,7 @@ TEST_F(StoreReadTest, ManyPiecesOfAnOldFormat) {
 
 // More than one read has under way at once: just below, at and above it, with a
 // hole; and damage in the last part, when the first ones are read already.
-TEST_F(StoreReadTest, MoreThanIsReadAtOnce) {
+TEST_P(StoreReadTest, MoreThanIsReadAtOnce) {
   opts.cache_bytes = 0;
   run([&]() -> rt::Task<void> {
     EXPECT_EQ(co_await Store::mkfs(path, 256 << 20, opts), 0);
@@ -346,7 +368,7 @@ TEST_F(StoreReadTest, MoreThanIsReadAtOnce) {
 
 // Scrub and recovery leave room for others in the device's queue: at most 32 disk
 // reads at once, just below, at and above that many pieces, and for many.
-TEST_F(StoreReadTest, VerifyReadsAFewAtOnce) {
+TEST_P(StoreReadTest, VerifyReadsAFewAtOnce) {
   opts.cache_bytes = 0;
   for (uint64_t blocks : {31, 32, 33, 1000})
     with_new([&](Store& s) -> rt::Task<void> {
@@ -367,7 +389,7 @@ TEST_F(StoreReadTest, VerifyReadsAFewAtOnce) {
 
 // The cache takes good data only, and nothing of a read that failed; what it
 // has already is still served.
-TEST_F(StoreReadTest, NothingBadGetsIntoTheCache) {
+TEST_P(StoreReadTest, NothingBadGetsIntoTheCache) {
   with_new([&](Store& s) -> rt::Task<void> {
     const auto o = obj("o");
     const std::string data = pattern(64 * kB);
@@ -392,7 +414,7 @@ TEST_F(StoreReadTest, NothingBadGetsIntoTheCache) {
 }
 
 // The disk returns less than asked for.
-TEST_F(StoreReadTest, AShortReadIsAnError) {
+TEST_P(StoreReadTest, AShortReadIsAnError) {
   with_new([&](Store& s) -> rt::Task<void> {
     const auto o = obj("o");
     co_await write(s, o, 0, pattern(4 * kB));
@@ -406,7 +428,7 @@ TEST_F(StoreReadTest, AShortReadIsAnError) {
 // Reads at the same time as writes, clones and checkpoints of the same
 // objects, with one object damaged: each read gives one of the states its
 // object had, or an error for the damaged one, never anything else.
-TEST_F(StoreReadTest, ReadsDuringWritesGiveAStateThatWas) {
+TEST_P(StoreReadTest, ReadsDuringWritesGiveAStateThatWas) {
   opts.cache_bytes = 256 << 10;
   opts.log_size = 1 << 20;
   with_new([&](Store& s) -> rt::Task<void> {
@@ -463,7 +485,7 @@ constexpr auto kErr = Store::ReadFault::kError;
 
 // An error that passes within read_retries more reads is never seen; one more
 // is. Both kinds, in each way to read.
-TEST_F(StoreReadTest, AnErrorThatPassesIsNotSeen) {
+TEST_P(StoreReadTest, AnErrorThatPassesIsNotSeen) {
   with_new([&](Store& s) -> rt::Task<void> {
     const auto o = obj("o"), other = obj("other");
     const std::string data = pattern(3 * kB + 5);
@@ -511,7 +533,7 @@ TEST_F(StoreReadTest, AnErrorThatPassesIsNotSeen) {
 
 // One that stays, until the object is written again as a repair does it. Also
 // for data that was in the cache.
-TEST_F(StoreReadTest, AnErrorThatStays) {
+TEST_P(StoreReadTest, AnErrorThatStays) {
   with_new([&](Store& s) -> rt::Task<void> {
     const auto o = obj("o");
     const std::string data = pattern(300 * kB);
@@ -529,7 +551,7 @@ TEST_F(StoreReadTest, AnErrorThatStays) {
   });
 }
 
-TEST_F(StoreReadTest, RetriesAsConfigured) {
+TEST_P(StoreReadTest, RetriesAsConfigured) {
   for (uint32_t n : {0u, 1u, 20u}) {
     opts.read_retries = n;
     with_new([&](Store& s) -> rt::Task<void> {
@@ -552,7 +574,7 @@ TEST_F(StoreReadTest, RetriesAsConfigured) {
 }
 
 // With verify_reads off an error of the disk is one, bad data is not known.
-TEST_F(StoreReadTest, UnverifiedReads) {
+TEST_P(StoreReadTest, UnverifiedReads) {
   opts.verify_reads = false;
   with_new([&](Store& s) -> rt::Task<void> {
     const auto o = obj("o");
@@ -570,7 +592,7 @@ TEST_F(StoreReadTest, UnverifiedReads) {
 // The write of some data fails while other commits, whose writes succeed, are
 // under way. The index has the data already; what is on the disk there is
 // something else, and no read may give it, checked or not.
-TEST_F(StoreReadTest, DataWhoseWriteFailedIsNeverRead) {
+TEST_P(StoreReadTest, DataWhoseWriteFailedIsNeverRead) {
   opts.inline_max = kB;
   const std::string kept = pattern(16 * kB), lost = pattern(16 * kB, 2), small = "in the log";
   for (bool verify : {true, false}) {
@@ -629,7 +651,7 @@ TEST_F(StoreReadTest, DataWhoseWriteFailedIsNeverRead) {
 }
 
 // Errors in an object's metadata: only that object, and gone when it is removed.
-TEST_F(StoreReadTest, MetadataErrorUntilRemoved) {
+TEST_P(StoreReadTest, MetadataErrorUntilRemoved) {
   with_new([&](Store& s) -> rt::Task<void> {
     const auto a = obj("a"), b = obj("b");
     EXPECT_FALSE(s.has_mdata_error(ghobject_t(a)));
@@ -647,7 +669,7 @@ TEST_F(StoreReadTest, MetadataErrorUntilRemoved) {
 
 // A bad read when a checkpoint moves inline data must not become bad data on
 // the disk; one that stays must not stop the checkpoint.
-TEST_F(StoreReadTest, InlineDataMovedDuringAnError) {
+TEST_P(StoreReadTest, InlineDataMovedDuringAnError) {
   opts.inline_max = kB;
   for (auto fault : {kBad, kErr})
     with_new([&](Store& s) -> rt::Task<void> {
@@ -667,7 +689,7 @@ TEST_F(StoreReadTest, InlineDataMovedDuringAnError) {
 
 // With no check on reads, nobody would see that what a checkpoint could not read
 // moved: it fails, and the store with it. What was acked is in the log.
-TEST_F(StoreReadTest, InlineDataNotReadAndNotChecked) {
+TEST_P(StoreReadTest, InlineDataNotReadAndNotChecked) {
   opts.inline_max = kB;
   opts.verify_reads = false;
   const std::string data = pattern(1000);
@@ -727,7 +749,7 @@ class StoreIndexReadTest : public StoreReadTest {
   }
 };
 
-TEST_F(StoreIndexReadTest, AnErrorThatPassesIsNotSeen) {
+TEST_P(StoreIndexReadTest, AnErrorThatPassesIsNotSeen) {
   fill();
   for (auto fault : {kBad, kErr})
     run([&]() -> rt::Task<void> {
@@ -758,7 +780,7 @@ TEST_F(StoreIndexReadTest, AnErrorThatPassesIsNotSeen) {
 
 // Nothing true can be said about any object then: the process ends, with a
 // message, and does not take objects for missing.
-TEST_F(StoreIndexReadTest, AnErrorThatStaysIsFatal) {
+TEST_P(StoreIndexReadTest, AnErrorThatStaysIsFatal) {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
   fill();
   for (auto fault : {kBad, kErr})
@@ -776,7 +798,7 @@ TEST_F(StoreIndexReadTest, AnErrorThatStaysIsFatal) {
 // Any one read of a mount returns bad data, once: the checkpoint's header, the
 // bitmap, the index's root, each part of the log's records and the data they
 // name. The mount finds all that was acknowledged.
-TEST_F(StoreReadTest, ABadReadDuringAMountLosesNothing) {
+TEST_P(StoreReadTest, ABadReadDuringAMountLosesNothing) {
   opts.inline_max = 1024;
   const std::string image = path;
   with_new([&](Store& s) -> rt::Task<void> { co_await write(s, obj("old"), 0, pattern(9000, 50)); });
@@ -808,7 +830,7 @@ TEST_F(StoreReadTest, ABadReadDuringAMountLosesNothing) {
 
 // Random operations against a model, with errors that pass injected in objects
 // and in the index all the time: nobody notices.
-TEST_F(StoreReadTest, ErrorsThatPassMatchModel) {
+TEST_P(StoreReadTest, ErrorsThatPassMatchModel) {
   std::map<std::string, std::string> model;
   std::mt19937 rng(5);
   opts.index_memory = 128 << 10;
@@ -861,6 +883,13 @@ TEST_F(StoreReadTest, ErrorsThatPassMatchModel) {
         // spread over them, and never more than three for one.
         EXPECT_EQ(co_await s->read(obj(name), at, len, &b), 0) << name;
         EXPECT_TRUE(b.to_str() == want.substr(at, len)) << name;
+        ceph::bufferlist h;  // the same on this thread, or left to read()
+        const int rh = s->read_here(obj(name), at, len, &h);
+        if (rh != -EAGAIN) {
+          EXPECT_EQ(rh, int(want.substr(at, len).size())) << name << ": read_here";
+          EXPECT_TRUE(h.to_str() == want.substr(at, len)) << name << ": read_here";
+          ++here_read;
+        }
         if (i % 100 == 0) co_await s->checkpoint();
       }
       s->inject_index_error(kErr, 0);
@@ -871,5 +900,66 @@ TEST_F(StoreReadTest, ErrorsThatPassMatchModel) {
     });
   EXPECT_GT(passed, 100u);
 }
+
+// read_here() reads again blocks that are not what was written, as read()
+// does: bad once and then good, it gives the data; bad for good, -EIO after
+// 1 + read_retries reads. Its counts are the store's.
+TEST_P(StoreReadTest, ReadHereReadsAgain) {
+  if (!GetParam()) GTEST_SKIP() << "read_here() needs shared_index";
+  opts.cache_bytes = 0;
+  const std::string data = pattern(64 * kB);
+  int64_t at = -1;
+  int reads = 0;
+  bool mend = true;
+  opts.read_here_hook = [&] {
+    if (++reads == 2 && mend) flip(at);  // put back before the second read
+  };
+  with_new([&](Store& s) -> rt::Task<void> {
+    co_await write(s, obj("o"), 0, data);
+    at = s.disk_offset(obj("o"), 100);
+    flip(at);
+    ceph::bufferlist b;
+    EXPECT_EQ(s.read_here(obj("o"), 0, UINT64_MAX, &b), int(data.size()));
+    EXPECT_TRUE(b.to_str() == data);
+    EXPECT_EQ(reads, 2);
+    EXPECT_EQ(s.stats().reread_ok, 1u);
+    EXPECT_EQ(s.stats().read_crc_errors, 0u);
+    flip(at);
+    mend = false;
+    reads = 0;
+    ceph::bufferlist c;
+    EXPECT_EQ(s.read_here(obj("o"), 0, UINT64_MAX, &c), -EIO);
+    EXPECT_EQ(c.length(), 0u);
+    EXPECT_EQ(reads, 1 + int(opts.read_retries));
+    EXPECT_EQ(s.stats().read_crc_errors, 1u);
+    EXPECT_EQ(s.stats().reread_ok, 1u);
+  });
+}
+
+// An object with an error injected is read by read(), which has the table
+// of them: read_here() leaves it (-EAGAIN), and reads it again once the
+// error is gone.
+TEST_P(StoreReadTest, ReadHereLeavesInjectedErrorsToRead) {
+  if (!GetParam()) GTEST_SKIP() << "read_here() needs shared_index";
+  opts.cache_bytes = 0;
+  const std::string data = pattern(16 * kB);
+  with_new([&](Store& s) -> rt::Task<void> {
+    co_await write(s, obj("o"), 0, data);
+    co_await write(s, obj("other"), 0, data);
+    s.inject_data_error(obj("o"), kErr, -1);
+    ceph::bufferlist b;
+    EXPECT_EQ(s.read_here(obj("o"), 0, UINT64_MAX, &b), -EAGAIN);
+    EXPECT_EQ(co_await s.read(obj("o"), 0, UINT64_MAX, &b), -EIO);
+    EXPECT_EQ(b.length(), 0u);
+    s.inject_data_error(obj("o"), kErr, 0);
+    EXPECT_EQ(s.read_here(obj("o"), 0, UINT64_MAX, &b), int(data.size()));
+    EXPECT_TRUE(b.to_str() == data);
+  });
+}
+
+INSTANTIATE_TEST_SUITE_P(, StoreReadTest, ::testing::Bool(),
+                         [](const auto& p) { return p.param ? "SharedIndex" : "OwnIndex"; });
+INSTANTIATE_TEST_SUITE_P(, StoreIndexReadTest, ::testing::Bool(),
+                         [](const auto& p) { return p.param ? "SharedIndex" : "OwnIndex"; });
 
 }  // namespace
