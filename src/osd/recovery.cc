@@ -8,7 +8,8 @@
 //   range (scan), removes the ones we no longer have, pushes ours, then
 //   moves the target's last_backfill.
 // An object travels whole in one PushOp (its data extents, attrs, omap):
-// fine for RBD's 4 MiB objects; chunking is for later. A head travels with
+// fine for RBD's 4 MiB objects; chunking is for later. One that is too large
+// for a transaction is stored in several (push.h). A head travels with
 // its clones in log-based recovery: the PG log records writes to heads
 // only (a clone is made by its head's write).
 #include <algorithm>
@@ -232,10 +233,12 @@ bool PG::owns(const hobject_t& o) const {
   return false;
 }
 
-void PG::apply_pushes(const std::vector<PushOp>& pushes, ObjectStore::Transaction& t,
+bool PG::apply_pushes(const std::vector<PushOp>& pushes, ObjectStore::Transaction& t,
                       bool* absent) {
   coll_t c(pgid_);
   auto g = [&](const hobject_t& o) { return ghobject_t(o, ghobject_t::NO_GEN, pgid_.shard); };
+  std::vector<const PushOp*> good;
+  ObjectStore::Transaction last;
   for (auto& p : pushes) {
     if (!owns(p.soid)) continue;
     if (is_absent(p)) {
@@ -254,26 +257,26 @@ void PG::apply_pushes(const std::vector<PushOp>& pushes, ObjectStore::Transactio
         if (std::find(theirs.clones.begin(), theirs.clones.end(), cid) == theirs.clones.end()) {
           hobject_t co = p.soid;
           co.snap = cid;
-          t.remove(c, g(co));
+          last.remove(c, g(co));
         }
     }
-    t.remove(c, g(p.soid));
-    t.touch(c, g(p.soid));
-    uint64_t pos = 0;
-    for (auto i = p.data_included.begin(); i != p.data_included.end(); ++i) {
-      ceph::bufferlist bl;
-      bl.substr_of(p.data, pos, i.get_len());
-      pos += i.get_len();
-      t.write(c, g(p.soid), i.get_start(), i.get_len(), bl);
-    }
-    t.truncate(c, g(p.soid), p.recovery_info.size);
-    for (auto& [k, v] : p.attrset) {
-      ceph::bufferlist bl = v;
-      t.setattr(c, g(p.soid), k, bl);
-    }
-    if (p.omap_header.length()) t.omap_setheader(c, g(p.soid), p.omap_header);
-    if (!p.omap_entries.empty()) t.omap_setkeys(c, g(p.soid), p.omap_entries);
+    good.push_back(&p);
   }
+  std::vector<ObjectStore::Transaction> before;
+  const uint64_t max = osd_.store().max_record() - kRecordRoom;  // (at least kMaxClientRecord)
+  if (!place_pushes(good, c, pgid_.shard, kMaxClientRecord, max, &before, &last)) {
+    // (Once: recovery comes back to it.)
+    if (read_errors_.emplace(pushes.back().soid, whoami_.osd).second) {
+      get_clog_error() << pgid_ << " osd." << whoami_.osd << " cannot store " << pushes.back().soid
+                       << ": an omap value or xattr of it is larger than its log takes";
+      std::cerr << "pg " << pgid_ << ": cannot store " << pushes.back().soid
+                << ": an omap value or xattr of it is larger than our log takes" << std::endl;
+    }
+    return false;
+  }
+  for (auto& b : before) osd_.queue_transaction(*this, std::move(b));
+  t.append(last);
+  return true;
 }
 
 // ------------------------------------------------------------ log-based recovery
@@ -432,8 +435,8 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
         if (!live() || !reply) co_return PullResult::kCancelled;
         const auto& pushes = static_cast<MOSDPGPush*>(reply.get())->pushes;
         if (carries_object(pushes)) {
-          apply_pushes(pushes, t);
-          co_return PullResult::kGot;
+          // (Not stored: as with a read error, tried again later.)
+          co_return apply_pushes(pushes, t) ? PullResult::kGot : PullResult::kReadError;
         }
         const bool bad = unreadable(pushes);
         if (!bad || read_errors_.emplace(oid, from.osd).second)
@@ -544,7 +547,7 @@ void PG::handle_push(ceph::ref_t<MOSDPGPush> m) {
     return;
   }
   ObjectStore::Transaction t;
-  apply_pushes(m->pushes, t);
+  if (!apply_pushes(m->pushes, t)) return;  // not recovered, and not said to be
   const PushOp& head = m->pushes.back();
   if (ps_.get_pg_log().get_missing().is_missing(head.soid))
     ps_.recover_got(head.soid, head.version, false, t);
@@ -804,8 +807,17 @@ void PG::handle_backfill_remove(ceph::ref_t<MOSDPGBackfillRemove> m) {
   if (deleted_ || m->map_epoch < ps_.get_info().history.same_interval_since) return;
   ObjectStore::Transaction t;
   coll_t c(pgid_);
-  for (auto& [o, v] : m->ls)
-    if (owns(o)) t.remove(c, ghobject_t(o, ghobject_t::NO_GEN, pgid_.shard));
+  uint64_t bytes = store::Txn::kRecordBase;
+  for (auto& [o, v] : m->ls) {
+    if (!owns(o)) continue;
+    const ghobject_t g(o, ghobject_t::NO_GEN, pgid_.shard);
+    // There is no limit to how many the target has where we have a few.
+    if (bytes += store::Txn::op_bytes(g); bytes > kMaxClientRecord) {
+      osd_.queue_transaction(*this, std::exchange(t, ObjectStore::Transaction()));
+      bytes = store::Txn::kRecordBase + store::Txn::op_bytes(g);
+    }
+    t.remove(c, g);
+  }
   osd_.queue_transaction(*this, std::move(t));
 }
 

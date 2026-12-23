@@ -47,4 +47,24 @@ void replace_data(const PushOp& p, const coll_t& c, const ghobject_t& o, ceph::o
 // object could not be read, else 0.
 rt::Task<PushOp> read_push(store::Store& store, hobject_t oid, eversion_t v, int* err);
 
+// Where a pushed object is put together that does not fit in one record of the
+// store's log (its omap can be of any size: clients write it bit by bit).
+hobject_t recovery_temp(const hobject_t& oid);
+
+// The changes that put the pushed objects in place of ours, all at once: into
+// *t. If that is more than `piece` bytes of log (store::fits_in_record), then
+// *before has transactions of up to `piece` each, to commit first and in
+// order, which make them under names of their own (recovery_temp), and *t only
+// gives them the right ones. `max` is what the store takes: a single attr or
+// omap value of more than `piece` gets a transaction for itself. False, and
+// nothing in *before or *t, if one is over `max`: it cannot be stored here.
+// (From an OSD with a larger log, and written before there were limits.)
+bool place_pushes(const std::vector<const PushOp*>& pushes, const coll_t& c, shard_id_t shard,
+                  uint64_t piece, uint64_t max, std::vector<ceph::os::Transaction>* before,
+                  ceph::os::Transaction* t);
+
+// Removes what a crash left between *before and *t: at the start, when no
+// recovery runs. How many, or -errno.
+rt::Task<int> remove_recovery_temps(store::Store& store);
+
 }  // namespace nvosd::osd

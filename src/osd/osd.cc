@@ -37,6 +37,7 @@
 #include "osd/osd_perf_counters.h"
 #include "osd/mixed_pg.h"
 #include "osd/pg.h"
+#include "osd/push.h"
 #include "store/ceph_txn.h"
 
 #define dout_subsys ceph_subsys_osd
@@ -134,6 +135,14 @@ Osd::~Osd() {
 rt::Task<int> Osd::mount(std::string* err) {
   store_ = co_await store::Store::open(cfg_.store_path, cfg_.store_opts, err, shard_);
   if (!store_) co_return -EIO;
+  if (int r = co_await remove_recovery_temps(*store_); r != 0) {
+    std::cerr << "objects half recovered when the OSD stopped: "
+              << (r < 0 ? "cannot remove them: " + cpp_strerror(r) : std::to_string(r) + " removed") << std::endl;
+    if (r < 0) {
+      *err = "cannot remove half recovered objects: " + cpp_strerror(r);
+      co_return r;
+    }
+  }
   if (shard_ == 0) {
     std::map<std::string, ceph::bufferlist> stored;
     co_await store_->read_index([&] {

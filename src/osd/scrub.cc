@@ -356,7 +356,8 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
       if (p.soid == o) mine.push_back(p);
     if (version && !mine.empty() && !is_absent(mine.back()))
       replace_data(mine.back(), coll_t(pgid_), ghobject_t(o, ghobject_t::NO_GEN, pgid_.shard), t);
-    else apply_pushes(mine, t, &absent);
+    else if (!apply_pushes(mine, t, &absent))
+      co_return -E2BIG;  // (nor would it take another's)
     if (absent || mine.empty()) co_return -ENOENT;
     if (version && !is_at_version(mine.back(), *version)) {
       std::cerr << "pg " << pgid_ << ": osd." << auth.osd << " has another version of " << o
