@@ -271,6 +271,82 @@ TEST_F(StoreReadTest, PartialReadsOfAnOldFormat) {
   });
 }
 
+// Many pieces left of such a write: each read takes it from the disk once, not
+// once for each piece, whoever reads.
+TEST_F(StoreReadTest, ManyPiecesOfAnOldFormat) {
+  ASSERT_EQ(system(("xz -dc " NVOSD_TEST_DATA "/store-v4.img.xz > " + path).c_str()), 0);
+  for (uint64_t cache : {0, 8 << 20}) {
+    opts.cache_bytes = cache;
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      if (!s) co_return;
+      const auto o = obj("b2", 0x21);
+      std::string data(20000, 'b');
+      uint64_t writes = 0;
+      for (uint64_t at = 50; at < data.size(); at += 100, ++writes) {
+        co_await write(*s, o, at, "x");
+        data[at] = 'x';
+      }
+      const uint64_t once = 5 * kB + writes * kB;  // the old write, and each new one's block
+      auto took = [&, last = s->stats().data_read]() mutable {
+        const uint64_t now = s->stats().data_read;
+        return now - std::exchange(last, now);
+      };
+      ceph::bufferlist b;
+      EXPECT_EQ(s->read_now(o, 0, UINT64_MAX, &b), 0);
+      EXPECT_TRUE(b.to_str() == data);
+      EXPECT_EQ(took(), once) << "read_now";
+      b.clear();
+      EXPECT_EQ(co_await s->read_verify(obj("b2", 0x21), &b), 0);
+      EXPECT_TRUE(b.to_str() == data);
+      EXPECT_EQ(took(), once) << "read_verify";
+      b.clear();
+      EXPECT_EQ(co_await s->read(o, 0, UINT64_MAX, &b), 0);
+      EXPECT_TRUE(b.to_str() == data);
+      EXPECT_EQ(took(), once) << "read";
+      co_await check(*s, o, 49, 3, &data, "around one of them");
+      co_await check(*s, o, 4090, 2000, &data, "some");
+      // Bad in one place: all its pieces are.
+      if (!cache) {
+        const int64_t bad = s->disk_offset(o, 10000);
+        flip(bad);
+        co_await check(*s, o, 0, 10, nullptr, "a piece of a bad write");
+        co_await check(*s, o, 50, 1, &data, "a new write within it");
+        flip(bad);
+      }
+      co_await s->close();
+    });
+  }
+}
+
+// More than one read has under way at once: just below, at and above it, with a
+// hole; and damage in the last part, when the first ones are read already.
+TEST_F(StoreReadTest, MoreThanIsReadAtOnce) {
+  opts.cache_bytes = 0;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 256 << 20, opts), 0);
+    auto s = co_await open();
+    if (!s) co_return;
+    constexpr uint64_t kLimit = 32 << 20, kPart = 8 << 20;
+    const auto o = obj("large");
+    std::string data = pattern(kLimit + 3 * kB);
+    data.replace(kPart, kB, std::string(kB, '\0'));  // never written
+    for (uint64_t at = 0; at < data.size(); at += kPart) {
+      const uint64_t from = at == kPart ? at + kB : at;
+      co_await write(*s, o, from, data.substr(from, at + kPart - from));
+    }
+    for (uint64_t len : {kLimit, kLimit + kB, kLimit + 2 * kB, kLimit + 3 * kB})
+      co_await check(*s, o, 0, len, &data, "large");
+    flip(s->disk_offset(o, kLimit + 2 * kB));
+    co_await check(*s, o, 0, kLimit + 2 * kB, &data, "before the damage");
+    co_await check(*s, o, 0, UINT64_MAX, nullptr, "with it");
+    ceph::bufferlist b;
+    EXPECT_EQ(co_await s->read_verify(o, &b), -EIO);
+    EXPECT_EQ(b.length(), 0u);
+    co_await s->close();
+  });
+}
+
 // The cache takes good data only, and nothing of a read that failed; what it
 // has already is still served.
 TEST_F(StoreReadTest, NothingBadGetsIntoTheCache) {
@@ -569,6 +645,39 @@ TEST_F(StoreReadTest, InlineDataMovedDuringAnError) {
       co_await write(s, obj("stays"), 0, data);
       co_await check(s, obj("stays"), 0, UINT64_MAX, &data, "written again");
     });
+}
+
+// With no check on reads, nobody would see that what a checkpoint could not read
+// moved: it fails, and the store with it. What was acked is in the log.
+TEST_F(StoreReadTest, InlineDataNotReadAndNotChecked) {
+  opts.inline_max = kB;
+  opts.verify_reads = false;
+  const std::string data = pattern(1000);
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    co_await write(*s, obj("a"), 0, data);
+    s->inject_data_error(obj("a"), kErr, 2);  // passes: no harm
+    uint64_t done = s->stats().checkpoints;
+    co_await s->checkpoint();
+    EXPECT_EQ(s->stats().checkpoints, done + 1);
+    co_await check(*s, obj("a"), 0, UINT64_MAX, &data, "passes");
+    co_await write(*s, obj("b"), 0, data);
+    s->inject_data_error(obj("b"), kErr);
+    done = s->stats().checkpoints;
+    co_await s->checkpoint();
+    EXPECT_EQ(s->stats().checkpoints, done);
+    s->inject_data_error(obj("b"), kErr, 0);
+    ceph::bufferlist b;
+    const int rc = co_await s->read(obj("b"), 0, UINT64_MAX, &b);
+    EXPECT_TRUE(rc < 0 || b.to_str() == data) << rc;
+    co_await s->close();
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    for (auto name : {"a", "b"}) co_await check(*s, obj(name), 0, UINT64_MAX, &data, name);
+    co_await s->close();
+  });
 }
 
 // Pages of the index: omap, xattrs, objects. Read by the store's thread as it
