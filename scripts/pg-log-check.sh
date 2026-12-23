@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# PG logs too large for one transaction, on a test cluster whose three nvosd OSDs
+# have the smallest log there is (64 MiB per core), with the default options and
+# object names of 2 KiB (docs/DESIGN.md, "PG logs of any size"):
+#   behind     an OSD that missed 7000 writes merges their log entries, and has all
+#              the objects missing; twice as much as a transaction takes
+#   primary    it is the primary, and gets the log from another OSD
+#   divergent  8000 objects that only a lost OSD had: when it is back they go, with
+#              their log entries
+#   killed     SIGKILL of the OSD again and again while it writes such a log
+#   strays     backfill of an OSD that has 9000 objects deleted since (with a PG
+#              log of 20 entries): it removes them, more than fit in a transaction
+# At the end every copy is the same (deep scrub). About six minutes.
+#   scripts/pg-log-check.sh [behind|primary|divergent|killed|strays|all]   (default all)
+# For a cluster of quickstart.sh --size 2 --cores 4.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+WHAT=${1:-all}
+[[ $WHAT =~ ^(behind|primary|divergent|killed|strays|all)$ ]] || { sed -n '2,17p' "$0"; exit 2; }
+POOL=nvpglog
+FAST=(--osd-heartbeat-interval 1 --osd-heartbeat-grace 6)
+c() { timeout 60 podman exec nvosd-mon ceph "$@"; }
+fail() { echo "FAIL $*"; exit 1; }
+ok() { echo "ok   $*"; }
+py() { timeout 280 podman exec nvosd-mon python3 -I /tmp/pg-log-check.py $POOL "$@"; }
+read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
+[[ ${#OSDS[@]} == 3 ]] || fail "need exactly 3 nvosd OSDs (found: ${OSDS[*]:-none})"
+start() { scripts/test-cluster.sh nvosd-start "$1" "${FAST[@]}" "${@:2}" >/dev/null || fail "osd.$1 did not start"; }
+stop() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; }
+alive() { kill -0 "$(cat "build/osd$1.pid" 2>/dev/null)" 2>/dev/null; }
+all_up() { for o in "${OSDS[@]}"; do alive "$o" || fail "$1: osd.$o stopped: $(grep -m1 'commit failed' "build/osd$o.log")"; done; }
+logged() { grep -c 'in several transactions' "build/osd$1.log" || true; }
+large() {  # osd.$1 did what this is about
+  (($(logged "$1") > 0)) || fail "$2: osd.$1 wrote no large PG log"
+}
+state() { c pg ls-by-pool $POOL -f json 2>/dev/null | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["pg_stats"][0]["state"])'; }
+wait_clean() {
+  local s=
+  for _ in $(seq 120); do
+    all_up "$1"
+    s=$(state || true)
+    # As reported since the last OSD came up.
+    [[ $s == active+clean ]] && (($(c osd dump -f json | python3 -I -c 'import json,sys; print(sum(o["up"] for o in json.load(sys.stdin)["osds"]))') == 3)) && { sleep 2; [[ $(state) == active+clean ]] && return; }
+    sleep 1
+  done
+  fail "$1: not clean in time: $s"
+}
+wait_active() {
+  for _ in $(seq 60); do [[ $(state || true) == active* ]] && return; sleep 1; done
+  fail "$1: not active"
+}
+scrub() {
+  local before s
+  before=$(c pg "$PG" query -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["info"]["stats"]["last_deep_scrub_stamp"])')
+  c pg deep-scrub "$PG" >/dev/null 2>&1
+  for _ in $(seq 60); do
+    s=$(c pg ls-by-pool $POOL -f json | python3 -I -c 'import json,sys; p=json.load(sys.stdin)["pg_stats"][0]; print(p["last_deep_scrub_stamp"], p["state"], p["stat_sum"]["num_scrub_errors"])')
+    [[ $s == "$before "* ]] || { [[ $s == *" active+clean 0" ]] && return; fail "$1: deep scrub: $s"; }
+    sleep 1
+  done
+  fail "$1: no deep scrub in time"
+}
+affinity() { for o in "${OSDS[@]}"; do c osd primary-affinity "$o" "$([[ $o == "$1" ]] && echo 1 || echo 0)" >/dev/null 2>&1; done; }
+own_reporters=$(c config get mon mon_osd_min_down_reporters)
+clean_up() {
+  c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1 || true
+  c config set mon mon_osd_min_down_reporters "$own_reporters" >/dev/null 2>&1 || true
+  for o in "${OSDS[@]}"; do c osd primary-affinity "$o" 1 >/dev/null 2>&1 || true; done
+}
+trap clean_up EXIT
+c config set mon mon_osd_min_down_reporters 1
+for o in "${OSDS[@]}"; do stop "$o"; done
+for o in "${OSDS[@]}"; do start "$o"; done
+c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1 || true
+c osd pool create $POOL 1 1 replicated nv --autoscale-mode=off >/dev/null 2>&1
+c osd pool set $POOL size 3 >/dev/null 2>&1; c osd pool set $POOL min_size 1 >/dev/null 2>&1
+podman cp scripts/pg-log-check.py nvosd-mon:/tmp/pg-log-check.py
+read -r A B X <<<"$(c osd map $POOL x -f json | python3 -I -c 'import json,sys; print(*json.load(sys.stdin)["up"])')"
+PG=$(c osd map $POOL x -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["pgid"])')
+affinity "$A"
+wait_clean "a new pool"
+
+if [[ $WHAT == all || $WHAT == behind ]]; then
+  stop "$X"
+  py make behind 7000 || fail "writes"
+  start "$X"
+  wait_clean behind; large "$X" behind
+  scrub behind
+  py check behind 7000 || fail "behind: objects"
+  ok "an OSD that missed 7000 writes"
+fi
+if [[ $WHAT == all || $WHAT == primary ]]; then
+  stop "$X"
+  py make primary 7000 || fail "writes"
+  affinity "$X"
+  start "$X"
+  wait_clean primary; large "$X" primary
+  scrub primary
+  py check primary 7000 || fail "primary: objects"
+  ok "a primary that missed 7000 writes"
+  affinity "$A"
+  wait_clean "back to osd.$A"
+fi
+if [[ $WHAT == all || $WHAT == divergent ]]; then
+  stop "$A"; stop "$B"  # osd.$X alone takes writes that nobody will have
+  wait_active "osd.$X alone"
+  py make lost 8000 || fail "writes to osd.$X alone"
+  stop "$X"
+  start "$A"; start "$B"
+  c osd lost "$X" --yes-i-really-mean-it >/dev/null 2>&1
+  wait_active "without osd.$X"
+  py make kept 100 || fail "writes without osd.$X"
+  start "$X"
+  wait_clean divergent; large "$X" divergent
+  scrub divergent
+  py check kept 100 || fail "divergent: objects"
+  py gone lost 8000 || fail "divergent: objects that are to be gone"
+  ok "8000 divergent objects"
+fi
+if [[ $WHAT == all || $WHAT == killed ]]; then
+  stop "$X"
+  py make killed 7000 || fail "writes"
+  cut=0
+  for i in $(seq 12); do
+    start "$X"
+    # From when it gets the log on, a little later each time.
+    for _ in $(seq 100); do (($(logged "$X"))) && break; sleep 0.05; done
+    sleep "0.0$((i % 10))"
+    kill -9 "$(cat "build/osd$X.pid")"
+    while alive "$X"; do sleep 0.05; done
+    grep -q 'transactions: done' "build/osd$X.log" || cut=$((cut + $(logged "$X")))
+  done
+  ((cut > 0)) || fail "killed: never while it wrote a log"
+  start "$X"
+  wait_clean killed
+  scrub killed
+  py check killed 7000 || fail "killed: objects"
+  ok "SIGKILL while a log is written ($cut of 12)"
+fi
+if [[ $WHAT == all || $WHAT == strays ]]; then
+  short=(--osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1)
+  for o in "${OSDS[@]}"; do stop "$o"; done
+  for o in "${OSDS[@]}"; do start "$o" "${short[@]}"; done
+  wait_clean "a short log"
+  py make strays 9000 || fail "writes"
+  stop "$X"
+  py drop strays 9000 || fail "deletes"
+  py make after 100 || fail "writes"
+  start "$X" "${short[@]}"
+  wait_clean strays
+  grep -h "backfill done" build/osd*.log | grep -Eq ', (9[0-9]{3}|[0-9]{5,}) removed' || fail "strays: not removed by a backfill"
+  scrub strays
+  py check after 100 || fail "strays: objects"
+  py gone strays 9000 || fail "strays: objects that are to be gone"
+  ok "9000 objects that a backfill removes"
+fi
+echo "PG log check passed"
