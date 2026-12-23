@@ -6,7 +6,7 @@
 # recovery (push and pull) and repair of the PG must go on with the other
 # objects and come back to that one without a hurry; client ops on it are done
 # or wait, and are answered after an interval change; no OSD stops. And the old
-# build as the primary does not take the refusal for "stored". Four minutes.
+# build as the primary does not take the refusal for "stored". Five minutes.
 #   scripts/small-log-check.sh OLD_NVOSD_OSD
 # For a cluster of quickstart.sh --size 3 --cores 1: it deletes one OSD's store.
 set -euo pipefail
@@ -51,10 +51,11 @@ read -r A B X <<<"$(c osd map $POOL x -f json | python3 -I -c 'import json,sys; 
 PG=$(c osd map $POOL x -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["pgid"])')
 affinity "$A"
 podman cp scripts/limits-check.py nvosd-mon:/tmp/limits-check.py
-empty_small_store() {
+empty_store() {  # empty_store CORES: 1 for a large log, 8 for the smallest
   rm -f "$D/osd/$X/block"
-  "$NEW" --osd-data "$D/osd/$X" --mkfs --size 3 --cores 8 >/dev/null || fail "mkfs"
+  "$NEW" --osd-data "$D/osd/$X" --mkfs --size 3 --cores "$1" >/dev/null || fail "mkfs"
 }
+empty_small_store() { empty_store 8; }
 echo "     osd.$X gets the smallest log; osd.$A and osd.$B keep theirs"
 
 # ---- backfill
@@ -71,16 +72,30 @@ bigs "$NEW"
 until_ 60 "backfill" log_has "$A" "backfill of osd.$X stalled, 400 objects pushed, 1 not"
 t0=$SECONDS
 ok "backfill: the other 400 objects are on osd.$X"
+for o in f1 big new; do py op $o || fail "a write to $o during it"; done
+until_ 60 "the next look" eval '(( $(grep -c "backfill of osd.$X stalled" build/osd$A.log) >= 2 ))'
+(( SECONDS - t0 >= 25 )) || fail "looked again after $((SECONDS - t0)) s"
+py small big || fail "removing the value"
+until_ 60 "backfill without the value" clean "$A"
+ok "backfill: writes to that object and to others are done; it ends once the value is gone"
+
+# The same with a snapshot: a write to the object makes a clone of what osd.$X
+# does not have. Then a larger store for osd.$X.
+stop "$X"; empty_small_store
+bigs "$OLD"; py huge big || fail "the value"
+bigs "$NEW"; start "$X" "$NEW"
+until_ 60 "backfill again" log_has "$A" "backfill of osd.$X stalled, 400 objects pushed, 1 not"
 podman exec nvosd-mon rados -p $POOL mksnap s1 >/dev/null
-for o in f1 big new; do py op $o || fail "a write to $o during it"; done  # (of big, and f1, with a clone)
-all_up "writes during backfill"
-ok "backfill: writes to that object, with a clone, and to others are done"
-until_ 60 "the next try" eval '(( $(grep -c "backfill of osd.$X stalled" build/osd$A.log) >= 2 ))'
-(( SECONDS - t0 >= 25 )) || fail "tried again after $((SECONDS - t0)) s"
+for o in f1 big; do py op $o || fail "a write to $o with a clone"; done
+sleep 2; all_up "writes that make clones"
+stop "$X"; empty_store 1; start "$X" "$NEW"
+until_ 60 "backfill to a larger store" clean "$A"
+ok "backfill: writes that make clones are done; it ends with a larger store"
 py small big || fail "removing the value"
 podman exec nvosd-mon rados -p $POOL rmsnap s1 >/dev/null
-until_ 90 "backfill without the value" clean "$A"
-ok "backfill: done once the value and its clone are gone"
+until_ 60 "trimming the clone" eval '[[ $(podman exec nvosd-mon rados -p $POOL listsnaps big | grep -Ec "^[0-9]") == 0 ]]'
+stop "$X"; empty_small_store; start "$X" "$NEW"
+until_ 60 "backfill to the small store" clean "$A"
 
 # ---- recovery
 stop "$X"; bigs "$OLD"

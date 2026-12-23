@@ -615,11 +615,13 @@ Known limits:
   logs. The OSD says so in the cluster log and to the primary (a push reply that
   older builds do not take for one: they wait, as before, until the PG's OSDs
   change). The primary goes on with the other objects and tries this one again
-  every 30 s. In a recovery, client ops on it wait, as for an unfound object. In
+  after 30 s, then after twice as long each time, up to 8 minutes; at once in a
+  new interval, and within 30 s after a write to the object. In a recovery, client ops on it wait, as for an unfound object. In
   a backfill they run, and the target gets their log entries only, as for
   any object that it does not have yet; it is not taken for complete before it
   has all. A repair leaves the error. The way out is a larger store for that
-  OSD, or, during a backfill, to remove the value (and its clones).
+  OSD, or, during a backfill, to remove the value; not if a clone has it, too:
+  snapshots are trimmed only once the PG is clean.
 - Ack only after **all** replicas in the acting set are durable (Ceph's
   rule). No quorum acks: they break the PG log guarantees.
 - Later (M5), without changing the on-disk format:
