@@ -226,16 +226,14 @@ int cls_cxx_write2(cls_method_context_t h, int ofs, int len, ceph::bufferlist* i
   if (inbl->length() < unsigned(len)) return -EINVAL;
   ceph::bufferlist d;
   d.substr_of(*inbl, 0, len);
-  ctx_of(h).write(ofs, std::move(d));
-  return 0;
+  return ctx_of(h).write(ofs, std::move(d));
 }
 int cls_cxx_write(cls_method_context_t h, int ofs, int len, ceph::bufferlist* inbl) {
   return cls_cxx_write2(h, ofs, len, inbl, 0);
 }
 
 int cls_cxx_write_full(cls_method_context_t h, ceph::bufferlist* inbl) {
-  ctx_of(h).write_full(*inbl);
-  return 0;
+  return ctx_of(h).write_full(*inbl);
 }
 
 int cls_cxx_replace(cls_method_context_t h, int ofs, int len, ceph::bufferlist* inbl) {
@@ -248,15 +246,13 @@ int cls_cxx_replace(cls_method_context_t h, int ofs, int len, ceph::bufferlist* 
 int cls_cxx_truncate(cls_method_context_t h, int ofs) {
   OpCtx& c = ctx_of(h);
   c.touch();
-  c.truncate(ofs);
-  return 0;
+  return c.truncate(ofs);
 }
 
 int cls_cxx_write_zero(cls_method_context_t h, int ofs, int len) {
   OpCtx& c = ctx_of(h);
   if (!c.exists) return -ENOENT;
-  c.zero(ofs, len);
-  return 0;
+  return c.zero(ofs, len);
 }
 
 int cls_cxx_getxattr(cls_method_context_t h, const char* name, ceph::bufferlist* outbl) {
@@ -286,8 +282,7 @@ int cls_cxx_getxattrs(cls_method_context_t h, std::map<std::string, ceph::buffer
 }
 
 int cls_cxx_setxattr(cls_method_context_t h, const char* name, ceph::bufferlist* inbl) {
-  ctx_of(h).setattr(nvosd::osd::user_attr(name), *inbl);
-  return 0;
+  return ctx_of(h).setattr(nvosd::osd::user_attr(name), *inbl);
 }
 
 int cls_setxattr(cls_method_context_t h, const char* name, const char* value, int val_len) {

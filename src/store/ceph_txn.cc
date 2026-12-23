@@ -138,4 +138,23 @@ int from_ceph(ceph::os::Transaction& t, Txn* out, std::string* err) {
   return 0;
 }
 
+bool fits_in_record(ceph::os::Transaction& t, uint64_t max) {
+  using T = ceph::os::Transaction;
+  // Too high, from what the transaction says of itself: as if each op were on
+  // the object with the longest name, and part of the written data in the log.
+  uint64_t longest = Txn::op_bytes(ghobject_t());
+  for (auto& [o, n] : t.get_object_index()) longest = std::max(longest, Txn::op_bytes(o));
+  uint64_t bound = Txn::kRecordBase + t.get_encoded_bytes() + 2 * longest * t.get_num_ops();
+  bool known = true;
+  for (auto i = t.begin(); i.have_op() && known && bound <= max;) {
+    const T::Op* op = i.decode_op();
+    if (op->op == T::OP_WRITE || op->op == T::OP_ZERO)
+      bound += (op->len / 4096 + 1) * (longest + 4);
+    known = op->op != T::OP_SETATTRS;  // an entry for each attr
+  }
+  if (known && bound <= max) return true;
+  Txn txn;
+  return from_ceph(t, &txn, nullptr) == 0 && txn.record_bound() <= max;
+}
+
 }  // namespace nvosd::store

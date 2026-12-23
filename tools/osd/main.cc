@@ -42,6 +42,7 @@
 #include "global/global_init.h"
 #include "net/tcp.h"
 #include "osd/osd.h"
+#include "osd/write_limits.h"
 
 namespace fs = std::filesystem;
 
@@ -120,6 +121,9 @@ int main(int argc, const char** argv) {
     return 2;
   }
 
+  // A client's write must fit in the log of every OSD that gets it.
+  cfg.store_opts.min_log = nvosd::osd::kMinLog;
+
   if (mkfs) {
     nvosd::rt::Reactor reactor;
     int r = -1;
@@ -129,7 +133,9 @@ int main(int argc, const char** argv) {
     });
     reactor.run();
     if (r < 0) {
-      std::cerr << "mkfs " << cfg.store_path << ": " << strerror(-r) << "\n";
+      std::cerr << "mkfs " << cfg.store_path << ": " << strerror(-r);
+      if (r == -ENOSPC) std::cerr << " (each core needs " << (2 * nvosd::osd::kMinLog >> 20) << " MiB or more)";
+      std::cerr << "\n";
       return 1;
     }
     std::cout << "formatted " << cfg.store_path << " (" << size_gib << " GiB, " << mkfs_cores
