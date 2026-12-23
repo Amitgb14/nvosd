@@ -97,7 +97,11 @@ int Client::refresh_map(std::string* err) {
 void Client::shutdown() {
   if (!started_) return;
   started_ = false;
+  // This ends a map refresh waiting for the monitors (its command fails), so
+  // the thread can be joined. It uses monc_, the reactor and, for that
+  // failure, poolctx_: all still there.
   monc_.shutdown();
+  if (refresh_.joinable()) refresh_.join();
   msgr_->shutdown();
   msgr_->wait();
   poolctx_.stop();
@@ -307,12 +311,13 @@ rt::Task<void> Client::resend_loop() {
     if (!stale) continue;
     // Maybe the map moved on: fetch it (on a helper thread) first.
     rt::Event got;
-    std::thread([this, &got] {
+    refresh_ = std::thread([this, &got] {
       std::string err;
       if (refresh_map(&err) < 0) ldout(cct_, 1) << err << dendl;
       reactor_.post([&got] { got.set(); });
-    }).detach();
+    });
     co_await got.wait();
+    refresh_.join();  // done, or about to be. (Never resumed: shutdown() joins it.)
     now = ceph::mono_clock::now();
     for (auto& [tid, p] : pending_)
       if (now - p->sent > std::chrono::seconds(2)) {
