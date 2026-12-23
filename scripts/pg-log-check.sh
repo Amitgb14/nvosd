@@ -51,7 +51,7 @@ wait_active() {
 }
 scrub() {
   local before s
-  before=$(c pg "$PG" query -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["info"]["stats"]["last_deep_scrub_stamp"])')
+  before=$(c pg ls-by-pool $POOL -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["pg_stats"][0]["last_deep_scrub_stamp"])')
   c pg deep-scrub "$PG" >/dev/null 2>&1
   for _ in $(seq 60); do
     s=$(c pg ls-by-pool $POOL -f json | python3 -I -c 'import json,sys; p=json.load(sys.stdin)["pg_stats"][0]; print(p["last_deep_scrub_stamp"], p["state"], p["stat_sum"]["num_scrub_errors"])')
