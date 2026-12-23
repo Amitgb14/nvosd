@@ -18,7 +18,6 @@
 #include "common/dout.h"
 #include "common/errno.h"
 #include "include/Context.h"
-#include "osd/backfill.h"
 #include "osd/full_state.h"
 #include "osd/op_ctx.h"
 #include "osd/osd.h"
@@ -38,12 +37,6 @@ constexpr uint32_t kBackfillBatch = 64;
 constexpr auto kReadErrorRetry = std::chrono::seconds(30);
 
 bool is_pgmeta(const hobject_t& o) { return o.pool >= 0 && o.oid.name.empty(); }
-
-hobject_t head_of(const hobject_t& o) {
-  hobject_t h = o;
-  h.snap = CEPH_NOSNAP;
-  return h;
-}
 }  // namespace
 
 // ------------------------------------------------------------ plumbing
@@ -59,8 +52,8 @@ void PG::deliver(ceph::ref_t<M> m) {
 void PG::cancel_recovery() {
   ++rec_gen_;
   replies_.cancel_all();
-  backfill_started_.clear();
-  backfill_pending_.clear();
+  backfill_reach_.clear();
+  refusals_.clear();
   read_errors_.clear();
   unrepaired_.clear();
 }
@@ -89,11 +82,10 @@ rt::Task<int> PG::try_commit(ObjectStore::Transaction t) {
 
 bool PG::should_send_op(pg_shard_t peer, const hobject_t& oid) const {
   if (peer == whoami_ || !ps_.get_backfill_targets().count(peer)) return true;
-  if (auto it = backfill_started_.find(peer); it != backfill_started_.end() && oid <= it->second) {
-    auto pending = backfill_pending_.find(peer);
-    return pending == backfill_pending_.end() || !pending->second.count(head_of(oid));
-  }
-  return oid <= ps_.get_peer_info(peer).last_backfill;
+  const hobject_t& last_backfill = ps_.get_peer_info(peer).last_backfill;
+  auto it = backfill_reach_.find(peer);
+  return it == backfill_reach_.end() ? oid <= last_backfill
+                                     : it->second.gets_writes(oid, last_backfill);
 }
 
 // ------------------------------------------------------------ objects as pushes
@@ -423,6 +415,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
     if (del) {
       remove_with_clones(oid, t);
     } else {
+      if (refusals_.wait(oid, whoami_.osd, ceph::mono_clock::now())) co_return -EFBIG;
       // A source may not have the object, or fail to read it: try them all.
       auto ask = [&](pg_shard_t from) -> rt::Task<PullResult> {
         auto m = ceph::make_message<MOSDPGPull>();
@@ -442,8 +435,10 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
         if (!live() || !reply) co_return PullResult::kCancelled;
         const auto& pushes = static_cast<MOSDPGPush*>(reply.get())->pushes;
         if (carries_object(pushes)) {
-          // (Not stored: as with a read error, tried again later.)
-          co_return apply_pushes(pushes, t) ? PullResult::kGot : PullResult::kReadError;
+          if (apply_pushes(pushes, t)) co_return PullResult::kGot;
+          // As with a read error: tried again later.
+          refusals_.refused(oid, whoami_.osd, ceph::mono_clock::now());
+          co_return PullResult::kReadError;
         }
         const bool bad = unreadable(pushes);
         if (!bad || read_errors_.is_new(oid, from.osd))
@@ -490,6 +485,9 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
       auto req = replies_.request({ReplyKind::kDelete, peer.osd, oid}, m->min_epoch);
       osd->send_to_osd(peer.osd, m);
       reply = co_await req.reply();
+    } else if (refusals_.wait(oid, peer.osd, ceph::mono_clock::now())) {
+      refused = true;
+      continue;
     } else {
       auto pushes = co_await build_good_pushes(oid, item.need, true);
       if (!live()) co_return kCancelled;
@@ -546,7 +544,8 @@ void PG::send_push_reply(ceph::ref_t<MOSDPGPush> m) {
 // Whether peer has stored the object we pushed, by its reply.
 bool PG::push_stored(const hobject_t& oid, pg_shard_t peer, const Message& reply) {
   if (!push_refused(static_cast<const MOSDPGPushReply&>(reply))) return true;
-  // (Once: we come back to it every 30 s. The peer tells the cluster log.)
+  refusals_.refused(oid, peer.osd, ceph::mono_clock::now());
+  // (Once: we come back to it. The peer tells the cluster log.)
   if (read_errors_.is_new(oid, peer.osd))
     std::cerr << "pg " << pgid_ << ": osd." << peer.osd << " cannot store " << oid << std::endl;
   return false;
@@ -651,6 +650,7 @@ rt::Task<void> PG::backfill_loop() {
   };
   for (auto peer : targets) {
     spg_t tpg(pgid_.pgid, peer.shard);
+    BackfillReach& reach = backfill_reach_[peer];  // (use it only while live())
     // The target has everything up to last_backfill (inclusive).
     hobject_t done = ps_.get_peer_info(peer).last_backfill;
     hobject_t from = done.is_min() ? pg_begin : done;  // list from (inclusive)
@@ -663,20 +663,9 @@ rt::Task<void> PG::backfill_loop() {
       batch.last = next == pg_end;
       // Ours, by head: each head with its clones as they are when pushed
       // (under the head's lock). A write since we listed the batch may
-      // have made a clone the listing does not have; it travels too.
-      for (auto& o : raw) {
-        if (o == done || is_pgmeta(o)) continue;
-        const hobject_t h = head_of(o);
-        if (batch.items.empty() || batch.items.back().head != h) batch.items.push_back({h, {}});
-      }
-      // From here, writes in the batch's range reach the target: to a new
-      // object in full, to one of these once it is pushed. The push carries
-      // the object as it is after any write before it.
-      // (Through the head of the batch's last object: its head is pushed
-      // with it, even when the listing stopped among its clones.)
-      backfill_started_[peer] =
-          batch.last || raw.empty() ? hobject_t::get_max() : head_of(raw.back());
-      for (auto& i : batch.items) backfill_pending_[peer].insert(i.head);
+      // have made a clone the listing does not have; it travels too, as
+      // does any write to the object before that.
+      for (auto& h : reach.listed(raw, done, batch.last)) batch.items.push_back({h, {}});
       // Theirs in the same range: remove what we do not have.
       auto sm = ceph::make_message<MOSDPGScan>(MOSDPGScan::OP_SCAN_GET_DIGEST, whoami_,
                                                get_osdmap_epoch(), get_osdmap_epoch(), tpg, from,
@@ -717,7 +706,7 @@ rt::Task<void> PG::backfill_loop() {
       auto pushes = co_await build_good_pushes(h, eversion_t(), false);
       if (!live()) co_return false;
       if (unreadable(pushes)) co_return false;  // leave theirs alone
-      backfill_pending_[peer].erase(h);         // the next write follows what we send now
+      reach.sent(h);
       if (is_absent(pushes.back())) {
         // Deleted since we listed it: theirs goes, clones too.
         auto rm = ceph::make_message<MOSDPGBackfillRemove>(tpg, get_osdmap_epoch());
@@ -739,13 +728,12 @@ rt::Task<void> PG::backfill_loop() {
       auto reply = co_await req.reply();
       if (!live() || !reply) co_return false;
       if (!push_stored(h, peer, *reply)) {
-        backfill_pending_[peer].insert(h);
+        reach.refused(h);
         co_return false;
       }
       pushed += count;
       co_return true;
     };
-    size_t behind = 0;  // for pause()
     auto push_all = [&](std::vector<Item> items) -> rt::Task<std::vector<Item>> {
       std::vector<Item> failed;
       for (size_t i = 0; i < items.size() && live();) {
@@ -755,6 +743,11 @@ rt::Task<void> PG::backfill_loop() {
         for (size_t j = 0; j < n; ++j)
           rt::spawn_fn([&, osd, item = &items[i + j]]() -> rt::Task<void> {
             const hobject_t h = item->head;
+            if (refusals_.wait(h, peer.osd, ceph::mono_clock::now())) {
+              failed.push_back(std::move(*item));
+              wg.done();
+              co_return;
+            }
             co_await osd->lock_object(h);
             if (live() && !co_await push(*item)) failed.push_back(std::move(*item));
             osd->unlock_object(h);
@@ -763,7 +756,6 @@ rt::Task<void> PG::backfill_loop() {
         co_await wg.wait();
         i += n;
       }
-      behind = failed.size();
       co_return failed;
     };
     auto tried = ceph::mono_clock::now();
@@ -772,7 +764,7 @@ rt::Task<void> PG::backfill_loop() {
       tried = ceph::mono_clock::now();
       return true;
     };
-    auto pause = [&]() -> rt::Task<void> {
+    auto pause = [&](size_t behind) -> rt::Task<void> {
       std::cerr << "pg " << pgid_ << ": backfill of osd." << peer.osd << " stalled, " << pushed
                 << " objects pushed, " << behind
                 << " not readable or not storable; trying again in " << kReadErrorRetry.count()
