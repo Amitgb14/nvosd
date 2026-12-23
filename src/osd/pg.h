@@ -182,10 +182,13 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   bool scrubbing() const { return scrub_active_; }
   // A write to oid that has not begun must wait for the chunk being scrubbed.
   bool scrub_blocks(const hobject_t& oid) const;
-  // The same for one that scrub does not wait for (read repair, which has the
-  // object's lock): not while scrub still waits for writes, as these can be
-  // waiting for that lock.
-  bool scrub_reads(const hobject_t& oid) const { return !scrub_draining_ && scrub_blocks(oid); }
+  // The same for a read repair, which has the object's lock: it goes ahead if
+  // scrub still waits for a write to the object, as that one can be waiting for
+  // the lock. Only then: no write can join these any more, but reads that come
+  // upon a bad copy again and again would keep scrub from ever starting.
+  bool repair_must_wait(const hobject_t& oid) const {
+    return scrub_blocks(oid) && !(scrub_draining_ && writes_inflight_.count(oid.get_head()));
+  }
   rt::Task<void> wait_scrub_range();
   // Client writes that have begun (scrub waits for those in its chunk).
   void write_started(const hobject_t& oid);

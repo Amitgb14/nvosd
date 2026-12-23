@@ -570,6 +570,42 @@ TEST_F(WatchTest, DiscardForgetsAPgsWatchesAndNotifies) {
     EXPECT_TRUE(!res.empty() && res[0].rc == 0 && res[0].missed.empty());
   });
 }
+// What goes ahead of ops held for a scrub.
+TEST_F(WatchTest, MayOvertake) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await session();
+    auto op = [](int code, int watch_op = 0, uint64_t cookie = kCookie) {
+      OSDOp o;
+      o.op.op = code;
+      if (code == CEPH_OSD_OP_WATCH) {
+        o.op.watch.op = watch_op;
+        o.op.watch.cookie = cookie;
+      }
+      return o;
+    };
+    const auto ack = op(CEPH_OSD_OP_NOTIFY_ACK), ping = op(CEPH_OSD_OP_WATCH, CEPH_OSD_WATCH_OP_PING);
+    auto may = [&](std::vector<OSDOp> ops, uint32_t flags = 0) {
+      return reg.may_overtake(oid, w1, ops, flags);
+    };
+    EXPECT_TRUE(may({ack}));
+    EXPECT_FALSE(may({ping}));  // no such watch: its WATCH may be held
+    watch(w1, *s);
+    EXPECT_TRUE(may({ping}));
+    EXPECT_TRUE(may({ack, ping, ack}));
+    EXPECT_FALSE(may({op(CEPH_OSD_OP_WATCH, CEPH_OSD_WATCH_OP_PING, kCookie + 1)}));
+    EXPECT_FALSE(reg.may_overtake(oid, w2, {ping}, 0));
+    EXPECT_FALSE(reg.may_overtake(obj("other"), w1, {ping}, 0));
+    EXPECT_FALSE(may({ack}, CEPH_OSD_FLAG_RWORDERED));
+    EXPECT_FALSE(may({}));
+    for (int w : {CEPH_OSD_WATCH_OP_WATCH, CEPH_OSD_WATCH_OP_RECONNECT, CEPH_OSD_WATCH_OP_UNWATCH})
+      EXPECT_FALSE(may({op(CEPH_OSD_OP_WATCH, w)}));
+    for (int c : {CEPH_OSD_OP_READ, CEPH_OSD_OP_STAT, CEPH_OSD_OP_NOTIFY, CEPH_OSD_OP_WRITE})
+      EXPECT_FALSE(may({ack, op(c)}));
+    s->osd->close();  // it has to reconnect, and that may be held
+    EXPECT_FALSE(may({ping}));
+    EXPECT_TRUE(may({ack}));
+  });
+}
 TEST(WatchDiscard, OnlyForAnotherPrimary) {
   EXPECT_TRUE(WatchRegistry::moved_away(0, 3));
   EXPECT_TRUE(WatchRegistry::moved_away(4, 3));

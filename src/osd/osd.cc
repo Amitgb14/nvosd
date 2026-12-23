@@ -1799,8 +1799,11 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // lock nothing may wait: that is what keeps the order of those let go.
   const bool missing = pg->is_missing_anywhere(oid);
   // A write to the chunk being scrubbed waits for the end of the chunk.
-  const bool scrubbed = is_write && pg->scrub_blocks(oid);
-  if (held.must_wait_for(oid, missing || scrubbed)) {
+  const bool in_scrub = pg->scrub_blocks(oid);
+  const bool scrubbed = is_write && in_scrub;
+  const bool passes = in_scrub && !missing &&
+                      watches_->may_overtake(oid, op->get_source(), op->ops, op->get_flags());
+  if (!passes && held.must_wait_for(oid, missing || scrubbed)) {
     if (missing || !scrubbed) ++stats_.recovery_waits;
     OPTRACE(op, "held: " << oid << (missing ? " is missing" : scrubbed ? " is being scrubbed"
                                                               : " has older ops waiting"));

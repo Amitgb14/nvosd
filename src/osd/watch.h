@@ -37,6 +37,13 @@ class WatchRegistry {
   // Checks for WATCH ops before the message runs: the result of the op.
   int check(const hobject_t& oid, const entity_name_t& who, const ceph_osd_op& op) const;
 
+  // Whether the message has only notify acks and pings of watches that are
+  // connected: these touch no object, and somebody waits for them, so they go
+  // ahead of ops that are held for a scrub. (Not a ping that would fail: a held
+  // op may be the client's reconnect.) Unless the client asks for the order.
+  bool may_overtake(const hobject_t& oid, const entity_name_t& who, const std::vector<OSDOp>& ops,
+                    uint32_t flags) const;
+
   // After a message succeeded: its watch, unwatch, notify and ack effects.
   void apply(const OpCtx& ctx, const entity_name_t& who, std::shared_ptr<net::Msgr2Conn> conn);
 

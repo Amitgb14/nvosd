@@ -22,6 +22,18 @@ int WatchRegistry::check(const hobject_t& oid, const entity_name_t& who,
   }
 }
 
+bool WatchRegistry::may_overtake(const hobject_t& oid, const entity_name_t& who,
+                                 const std::vector<OSDOp>& ops, uint32_t flags) const {
+  if (ops.empty() || (flags & CEPH_OSD_FLAG_RWORDERED)) return false;
+  for (auto& o : ops) {
+    if (o.op.op == CEPH_OSD_OP_NOTIFY_ACK) continue;
+    if (o.op.op != CEPH_OSD_OP_WATCH || o.op.watch.op != CEPH_OSD_WATCH_OP_PING ||
+        check(oid, who, o.op) != 0)
+      return false;
+  }
+  return true;
+}
+
 void WatchRegistry::apply(const OpCtx& ctx, const entity_name_t& who,
                           std::shared_ptr<net::Msgr2Conn> conn) {
   for (auto cookie : ctx.unwatches) unwatch(ctx.oid, who, cookie);
