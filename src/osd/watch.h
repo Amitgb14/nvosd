@@ -6,7 +6,8 @@
 // -ENOTCONN) and register it again, which librados does by itself.
 // A watch whose connection closed stays for its timeout, so that the
 // client can reconnect it; one that is not pinged for its timeout is
-// dropped.
+// dropped. A notify waits for disconnected watches as well, and is sent to a
+// watch again on each new connection until it is acked.
 #pragma once
 
 #include <chrono>
@@ -63,6 +64,9 @@ class WatchRegistry {
       auto c = conn.lock();
       return c && !c->closed();
     }
+    bool stale(Clock::time_point now) const {
+      return now - last_seen > std::chrono::seconds(timeout);
+    }
   };
   using Key = std::pair<uint64_t, entity_name_t>;  // cookie, client
   struct Notify {
@@ -72,10 +76,12 @@ class WatchRegistry {
     uint64_t version = 0;
     uint64_t notifier_gid = 0;
     hobject_t oid;
-    std::set<Key> pending;
+    ceph::bufferlist payload;
+    std::set<Key> pending;  // not acked yet, connected or not
     std::map<std::pair<uint64_t, uint64_t>, ceph::bufferlist> replies;  // (gid, cookie)
     bool done = false;
   };
+  void send_notify(net::Msgr2Conn& conn, const Key& k, const Notify& n);
   void complete(Notify& n, bool timed_out);
   void watcher_gone(const hobject_t& oid, const Key& k);
 
