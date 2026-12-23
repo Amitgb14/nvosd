@@ -216,7 +216,13 @@ class OpCtx {
     made_ += len;
     // In one buffer: a list of `data` over and over takes far more than len.
     ceph::bufferptr p = ceph::buffer::create_page_aligned(len);
-    for (uint64_t at = 0; at < len; at += data.length()) data.begin().copy(data.length(), p.c_str() + at);
+    // Once, then what is there again and again: a unit can be one byte.
+    uint64_t done = std::min<uint64_t>(len, data.length());
+    data.begin().copy(done, p.c_str());
+    for (uint64_t n; done < len; done += n) {
+      n = std::min(done, len - done);
+      memcpy(p.c_str() + done, p.c_str(), n);
+    }
     ceph::bufferlist d;
     d.append(std::move(p));
     return write(off, std::move(d));
