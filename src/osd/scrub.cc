@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <iostream>
 
+#include "common/errno.h"
 #include "include/Context.h"
 #include "osd/op_ctx.h"
 #include "osd/osd.h"
@@ -344,15 +345,20 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
     std::vector<PushOp> mine;
     for (auto& p : pushes)
       if (p.soid == o) mine.push_back(p);
-    apply_pushes(mine, t, &absent);
+    if (version && !mine.empty() && !is_absent(mine.back()))
+      replace_data(mine.back(), coll_t(pgid_), ghobject_t(o, ghobject_t::NO_GEN, pgid_.shard), t);
+    else apply_pushes(mine, t, &absent);
     if (absent || mine.empty()) co_return -ENOENT;
     if (version && !is_at_version(mine.back(), *version)) {
       std::cerr << "pg " << pgid_ << ": osd." << auth.osd << " has another version of " << o
                 << ": not taken" << std::endl;
       co_return -ESTALE;
     }
-    co_await commit(std::move(t));
-    co_return live() ? 0 : -EAGAIN;
+    const int r = co_await try_commit(std::move(t));
+    if (!live()) co_return -EAGAIN;
+    if (r < 0)
+      std::cerr << "pg " << pgid_ << ": cannot write " << o << " again: " << cpp_strerror(r) << std::endl;
+    co_return r;
   }
   if (auth != whoami_) co_return -EOPNOTSUPP;  // fix ours first (the next repair)
   std::vector<PushOp> pushes;

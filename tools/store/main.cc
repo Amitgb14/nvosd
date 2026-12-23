@@ -31,6 +31,9 @@
 //                                                to damage it by hand (ask before the
 //                                                OSD starts; the place stays the same
 //                                                until the object is written again)
+//   nvosd-store PATH setversion POOL NAME VERSION
+//                                                its user version, as if this copy
+//                                                had missed a write
 //   nvosd-store PATH rm POOL NAME [SNAP]         remove the object (this copy)
 //   nvosd-store PATH setattr POOL NAME KEY VAL   set a user xattr (this copy)
 //   nvosd-store PATH setomap POOL NAME KEY VAL   set an omap value (this copy)
@@ -61,6 +64,7 @@ int usage() {
                "       nvosd-store PATH fsck [deep] [repair]\n"
                "       nvosd-store PATH corrupt|rot|rm POOL NAME [SNAP]\n"
                "       nvosd-store PATH where POOL NAME [SNAP|head [OFFSET]]\n"
+               "       nvosd-store PATH setversion POOL NAME VERSION\n"
                "       nvosd-store PATH setattr|setomap POOL NAME KEY VAL\n";
   return 2;
 }
@@ -215,6 +219,8 @@ int main(int argc, char** argv) {
       ceph::bufferlist bl;
       bl.append(a[5]);
       t.omap_setkeys(*target, {{a[4], std::move(bl)}});
+    } else if (cmd == "setversion" && a.size() == 5) {
+      t.set_version(*target, std::stoull(a[4]));
     } else {
       rc = usage();
       co_await close_all();

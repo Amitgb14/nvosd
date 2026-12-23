@@ -1223,7 +1223,7 @@ PG* Osd::create_pg(const PGCreateInfo& ci) {
   return raw;
 }
 
-void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t) {
+void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<void(int)> refused) {
   Context* on_applied_sync = t.get_on_applied_sync();
   Context* on_applied = t.get_on_applied();
   Context* on_commit = t.get_on_commit();
@@ -1245,8 +1245,8 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t) {
   // lets a caller order the next transaction on the object after it.
   if (on_applied_sync)
     txn.on_applied = [c = std::exchange(on_applied_sync, nullptr)] { c->complete(0); };
-  rt::spawn_fn([this, pgid, txn = std::move(txn), on_applied_sync, on_applied,
-                on_commit]() mutable -> rt::Task<void> {
+  rt::spawn_fn([this, pgid, txn = std::move(txn), on_applied_sync, on_applied, on_commit,
+                refused = std::move(refused)]() mutable -> rt::Task<void> {
     auto t0 = ceph::mono_clock::now();
     int r = co_await store_->commit(std::move(txn));
     if (g_lat_enabled)
@@ -1254,6 +1254,12 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t) {
           std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - t0).count());
     if (r == -ESHUTDOWN && stopping_) {  // too late: nothing was changed, and nobody is told
       for (Context* c : {on_applied_sync, on_applied, on_commit}) delete c;
+      co_return;
+    }
+    if (refused && (r == -E2BIG || r == -ENOSPC)) {
+      for (Context* c : {on_applied_sync, on_applied, on_commit}) delete c;
+      if (auto it = pgs_.find(pgid); it != pgs_.end()) it->second->commit_finished();
+      refused(r);
       co_return;
     }
     if (r < 0) {

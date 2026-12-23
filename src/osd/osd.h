@@ -179,7 +179,10 @@ class Osd {
   // carries create info. Waits for our map to reach the event's epoch.
   void queue_pg_event(spg_t pgid, PGPeeringEventRef evt, float delay = 0);
   // Commit a PG's transaction; runs its on-commit callbacks when durable.
-  void queue_transaction(PG& pg, ObjectStore::Transaction&& t);
+  // refused: called, instead of an abort, when the store does not take t for its
+  // size (-E2BIG) or for want of space (-ENOSPC). It says so before it changes
+  // anything. Only for a transaction that nothing else depends on.
+  void queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<void(int)> refused = {});
   void want_pg_temp(pg_t pgid, const std::vector<int>& acting);
   void clear_want_pg_temp(pg_t pgid);
   void remove_pg(spg_t pgid);

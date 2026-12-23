@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <vector>
 
+#include "os/Transaction.h"
 #include "osd/osd_types.h"
 #include "rt/task.h"
 #include "store/store.h"
@@ -34,6 +35,11 @@ inline bool carries_object(const std::vector<PushOp>& pushes) {
 
 // Whether the object pushed is at this (user) version, as the store keeps it.
 bool is_at_version(const PushOp& p, uint64_t version);
+
+// Into t: the object's data as in p, which is at the same version as ours. The
+// rest of ours is good, and stays: its omap may be larger than what one
+// transaction can hold.
+void replace_data(const PushOp& p, const coll_t& c, const ghobject_t& o, ceph::os::Transaction& t);
 
 // oid as a push at version v. Its data comes from the disk and is checked
 // against its stored checksums: the receiver stores what it gets with new

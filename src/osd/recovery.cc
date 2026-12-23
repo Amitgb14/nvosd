@@ -69,6 +69,21 @@ rt::Task<void> PG::commit(ObjectStore::Transaction t) {
   co_await ev->wait();
 }
 
+rt::Task<int> PG::try_commit(ObjectStore::Transaction t) {
+  struct State {
+    rt::Event done;
+    int r = 0;
+  };
+  auto s = std::make_shared<State>();
+  t.register_on_commit(new LambdaContext([s](int) { s->done.set(); }));
+  osd_.queue_transaction(*this, std::move(t), [s](int r) {
+    s->r = r;
+    s->done.set();
+  });
+  co_await s->done.wait();
+  co_return s->r;
+}
+
 bool PG::should_send_op(pg_shard_t peer, const hobject_t& oid) const {
   if (peer == whoami_ || !ps_.get_backfill_targets().count(peer)) return true;
   if (auto it = backfill_started_.find(peer); it != backfill_started_.end() && oid <= it->second)
@@ -112,7 +127,7 @@ rt::Task<std::vector<PushOp>> PG::build_pushes(const hobject_t& oid, eversion_t 
   co_return out;
 }
 
-rt::Task<bool> PG::restore_own_copy(const hobject_t& o) {
+rt::Task<bool> PG::restore_own_copy(const hobject_t& o, int* why) {
   auto alive = alive_;
   uint64_t gen = rec_gen_;
   std::vector<pg_shard_t> from;
@@ -136,6 +151,10 @@ rt::Task<bool> PG::restore_own_copy(const hobject_t& o) {
       std::cerr << "pg " << pgid_ << ": restored " << o << " from osd." << s.osd << std::endl;
       co_return true;
     }
+    if (r == -E2BIG || r == -ENOSPC) {  // so it would be from any other
+      if (why) *why = r;
+      break;
+    }
   }
   co_return false;
 }
@@ -152,14 +171,17 @@ rt::Task<bool> PG::repair_unreadable(hobject_t o, bool in_write) {
   }
   const char* why = "no other OSD has a good copy";
   bool done = false;
-  // A commit that finds no space would stop the OSD.
+  // As a client's write: what is left is for deletes.
   if (osd_.store().used_ratio() >= failsafe_ratio(osd_.cct()->_conf->osd_failsafe_full_ratio)) {
     why = "the OSD is too full to write it again";
   } else {
     if (!in_write) write_started(o);
-    done = co_await restore_own_copy(o);
+    int refused = 0;
+    done = co_await restore_own_copy(o, &refused);
     if (*alive && !in_write) write_finished(o);
     if (!live()) co_return false;
+    if (refused == -ENOSPC) why = "no space to write it again";
+    if (refused == -E2BIG) why = "too large to be written again in one transaction";
   }
   if (done) {
     unrepaired_.erase(o);

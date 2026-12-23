@@ -78,6 +78,19 @@ TEST(ReadRepair, AnErrorThatTheOpsSwallowed) {
   EXPECT_EQ(c.calls, "rfr");
   EXPECT_EQ(c.result, 0);
 }
+// What a method made of data it did not get counts for nothing.
+TEST(ReadRepair, ASwallowedErrorWithNoOtherCopy) {
+  Case c{.swallowed = true, .repair = Repair::kNoCopy};
+  EXPECT_TRUE(c.go());
+  EXPECT_EQ(c.calls, "rf");
+  EXPECT_EQ(c.result, -EIO);
+}
+TEST(ReadRepair, ASwallowedErrorThatStays) {
+  Case c{.stays_bad = true, .swallowed = true};
+  EXPECT_TRUE(c.go());
+  EXPECT_EQ(c.calls, "rfr");
+  EXPECT_EQ(c.result, -EIO);
+}
 TEST(ReadRepair, ThePgMoved) {
   Case c{.repair = Repair::kMoved};
   EXPECT_FALSE(c.go());

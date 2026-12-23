@@ -2,6 +2,8 @@
 // from the OSD so that it can be tested by itself.
 #pragma once
 
+#include <errno.h>
+
 #include <utility>
 
 #include "rt/task.h"
@@ -18,7 +20,9 @@ enum class Repair {
 // the object and runs them again from the start: what they did before that is
 // dropped, as a class method may have gone on without the data. Once is
 // enough: data that cannot be read right after it was written stays an error,
-// and no client waits for ever.
+// and no client waits for ever. If the data cannot be read to the end, the
+// result is -EIO whatever the ops made of it, and with that nothing they wrote
+// counts.
 //   run(bool* unreadable)  Task<int>: the result
 //   repair()               Task<Repair>
 // False: the PG moved, *result says nothing.
@@ -29,7 +33,11 @@ rt::Task<bool> run_repairing(Run run, RepairFn repair, int* result) {
   if (!unreadable) co_return true;
   const Repair r = co_await repair();
   if (r == Repair::kMoved) co_return false;
-  if (r == Repair::kDone) *result = co_await run(&unreadable);
+  if (r == Repair::kDone) {
+    unreadable = false;
+    *result = co_await run(&unreadable);
+  }
+  if (unreadable) *result = -EIO;
   co_return true;
 }
 

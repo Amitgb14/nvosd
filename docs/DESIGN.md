@@ -420,8 +420,9 @@ else (B-tree, allocation, extent placement) is kept off this path.
     class method), the primary writes its copy again from another OSD's that
     is at the same version, and runs the message's ops again from the start.
     The client gets `EIO` when no other copy is good, or when the store is
-    past `osd_failsafe_full_ratio` (a commit without space would stop the
-    OSD). Blocks that a read does not need are not looked at. A repaired
+    past `osd_failsafe_full_ratio` or does not take the repair (no space);
+    this never stops the OSD, and the cluster log says why. Only the data is
+    replaced: xattrs and omap have checksums of their own. Blocks that a read does not need are not looked at. A repaired
     clone no longer shares blocks with its head. Repairs are in the cluster
     log and in the OSD's `num_shards_repaired`, for which the monitors warn
     (`OSD_TOO_MANY_REPAIRS`). Recovery and scrub repair the same way.

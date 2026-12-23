@@ -18,6 +18,18 @@ bool is_at_version(const PushOp& p, uint64_t version) {
   }
 }
 
+void replace_data(const PushOp& p, const coll_t& c, const ghobject_t& o, ceph::os::Transaction& t) {
+  t.truncate(c, o, 0);
+  uint64_t pos = 0;
+  for (auto i = p.data_included.begin(); i != p.data_included.end(); ++i) {
+    ceph::bufferlist bl;
+    bl.substr_of(p.data, pos, i.get_len());
+    pos += i.get_len();
+    t.write(c, o, i.get_start(), i.get_len(), bl);
+  }
+  t.truncate(c, o, p.recovery_info.size);
+}
+
 rt::Task<PushOp> read_push(store::Store& store, hobject_t oid, eversion_t v, int* err) {
   *err = 0;
   PushOp p;
