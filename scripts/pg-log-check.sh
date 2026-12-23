@@ -5,7 +5,7 @@
 #   behind     an OSD that missed 7000 writes merges their log entries, and has all
 #              the objects missing; twice as much as a transaction takes
 #   primary    it is the primary, and gets the log from another OSD
-#   divergent  8000 objects of which a lost OSD has versions that nobody else has:
+#   divergent  9000 objects of which a lost OSD has versions that nobody else has:
 #              when it is back they go, with their log entries, and it gets the others'
 #              (Not objects that only it had: recovery does not get done with those,
 #              however few: submit_write() logs another prior version than Ceph's.)
@@ -18,15 +18,17 @@
 # At the end every copy is the same (deep scrub). About six minutes.
 #   scripts/pg-log-check.sh [behind|primary|divergent|killed|strays|older|all] [OLD_NVOSD_OSD]
 # (default all; without an older build: all but that)
-# For a cluster of quickstart.sh --size 2 --cores 4.
+# For a cluster of quickstart.sh --size 2 --cores 8: with fewer cores the log is
+# larger, and what is to be too large for a record fits.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
-[[ $WHAT =~ ^(behind|primary|divergent|killed|strays|older|all)$ ]] || { sed -n '2,23p' "$0"; exit 2; }
+[[ $WHAT =~ ^(behind|primary|divergent|killed|strays|older|all)$ ]] || { sed -n '2,24p' "$0"; exit 2; }
 OLD=${2:-}
 [[ $WHAT != older || -x $OLD ]] || { echo "older needs the older build's nvosd-osd"; exit 2; }
 D=${NVOSD_CLUSTER:-build/cluster}
 POOL=nvpglog
+EXTRA=()  # options for a step
 FAST=(--osd-heartbeat-interval 1 --osd-heartbeat-grace 6)
 c() { timeout 60 podman exec nvosd-mon ceph "$@"; }
 fail() { echo "FAIL $*"; exit 1; }
@@ -34,13 +36,13 @@ ok() { echo "ok   $*"; }
 py() { timeout 280 podman exec nvosd-mon python3 -I /tmp/pg-log-check.py $POOL "$@"; }
 read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
 [[ ${#OSDS[@]} == 3 ]] || fail "need exactly 3 nvosd OSDs (found: ${OSDS[*]:-none})"
-start() { scripts/test-cluster.sh nvosd-start "$1" "${FAST[@]}" "${@:2}" >/dev/null || fail "osd.$1 did not start"; }
+start() { scripts/test-cluster.sh nvosd-start "$1" "${FAST[@]}" "${EXTRA[@]}" >/dev/null || fail "osd.$1 did not start"; }
 stop() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; }
 # Starts osd.$1 and returns as soon as its process runs, before it is up: peering
 # writes a log within some tenths of a second from then. Then: kill_it.
 launch() {
   rm -f "build/osd$1.log" "build/osd$1.pid"
-  scripts/test-cluster.sh nvosd-start "$1" "${FAST[@]}" >/dev/null 2>&1 &
+  scripts/test-cluster.sh nvosd-start "$1" "${FAST[@]}" "${EXTRA[@]}" >/dev/null 2>&1 &
   starter=$!
   for _ in $(seq 500); do alive "$1" && [[ -f build/osd$1.log ]] && return; sleep 0.01; done
   fail "osd.$1 did not start"
@@ -96,6 +98,10 @@ trap clean_up EXIT
 c config set mon mon_osd_min_down_reporters 1
 for o in "${OSDS[@]}"; do stop "$o"; done
 for o in "${OSDS[@]}"; do start "$o"; done
+for o in "${OSDS[@]}"; do
+  cores=$(grep -oE '[0-9]+ cores' "build/osd$o.log" | head -1 | cut -d' ' -f1)
+  (($(stat -c %s "$D/osd/$o/block") / cores <= 256 << 20)) || fail "osd.$o has not the smallest log: --size 2 --cores 8"
+done
 podman cp scripts/pg-log-check.py nvosd-mon:/tmp/pg-log-check.py
 new_pool() {
   c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1 || true
@@ -107,6 +113,15 @@ new_pool() {
   wait_clean "a new pool"
 }
 new_pool
+
+restart_with() {
+  EXTRA=("$@")
+  for o in "${OSDS[@]}"; do stop "$o"; done
+  for o in "${OSDS[@]}"; do start "$o"; done
+  wait_clean "a restart"
+}
+# As many entries as the default allows at most; with many PGs it keeps fewer.
+LONG=(--osd-min-pg-log-entries 10000 --osd-max-pg-log-entries 10000)
 
 if [[ $WHAT == all || $WHAT == behind ]]; then
   stop "$X"
@@ -130,10 +145,11 @@ if [[ $WHAT == all || $WHAT == primary ]]; then
   wait_clean "back to osd.$A"
 fi
 if [[ $WHAT == all || $WHAT == divergent ]]; then
-  py make lost 8000 || fail "writes"
+  restart_with "${LONG[@]}"
+  py make lost 9000 || fail "writes"
   stop "$A"; stop "$B"  # osd.$X alone takes writes that nobody will have
   wait_active "osd.$X alone"
-  py again lost 8000 || fail "writes to osd.$X alone"
+  py again lost 9000 || fail "writes to osd.$X alone"
   stop "$X"
   start "$A"; start "$B"
   c osd lost "$X" --yes-i-really-mean-it >/dev/null 2>&1
@@ -143,10 +159,11 @@ if [[ $WHAT == all || $WHAT == divergent ]]; then
   wait_clean divergent; large "$X" divergent
   scrub divergent
   py check kept 100 || fail "divergent: objects"
-  py check lost 8000 || fail "divergent: objects written by osd.$X alone"
-  ok "8000 divergent objects"
+  py check lost 9000 || fail "divergent: objects written by osd.$X alone"
+  ok "9000 divergent objects"
 fi
 if [[ $WHAT == all || $WHAT == killed ]]; then
+  restart_with
   stop "$X"
   py make killed 7000 || fail "writes"
   cut=0
@@ -166,9 +183,7 @@ if [[ $WHAT == all || $WHAT == killed ]]; then
   ok "SIGKILL while a log is written ($cut of 12)"
 fi
 if [[ $WHAT == all || $WHAT == strays ]]; then
-  short=(--osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1)
-  for o in "${OSDS[@]}"; do stop "$o"; done
-  for o in "${OSDS[@]}"; do start "$o" "${short[@]}"; done
+  restart_with --osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1
   # Few others in the PG: backfill goes by ranges of 64 of the primary's objects,
   # and all of these are to be in one.
   new_pool
@@ -176,7 +191,7 @@ if [[ $WHAT == all || $WHAT == strays ]]; then
   stop "$X"
   py drop strays 9000 || fail "deletes"
   py make after 10 || fail "writes"
-  start "$X" "${short[@]}"
+  start "$X"
   wait_clean strays
   grep -h "backfill done" build/osd*.log | grep -Eq ', (9[0-9]{3}|[0-9]{5,}) removed' || fail "strays: not removed by a backfill"
   scrub strays
@@ -185,13 +200,12 @@ if [[ $WHAT == all || $WHAT == strays ]]; then
   ok "9000 objects that a backfill removes"
 fi
 if [[ -n $OLD && ( $WHAT == all || $WHAT == older ) ]]; then
-  for o in "${OSDS[@]}"; do stop "$o"; done
-  for o in "${OSDS[@]}"; do start "$o"; done
-  wait_clean "the default log"
-  py make older 8000 || fail "writes"
+  restart_with "${LONG[@]}"
+  new_pool
+  py make older 9000 || fail "writes"
   stop "$A"; stop "$B"
   wait_active "osd.$X alone"
-  py again older 8000 || fail "writes to osd.$X alone"
+  py again older 9000 || fail "writes to osd.$X alone"
   stop "$X"
   cp --sparse=always "$D/osd/$X/block" "$D/osd/$X/block.before"
   start "$A"; start "$B"
@@ -244,7 +258,7 @@ if [[ -n $OLD && ( $WHAT == all || $WHAT == older ) ]]; then
   wait_clean older
   scrub older
   py check kept2 100 || fail "older: objects"
-  py check older 8000 || fail "older: objects written by osd.$X alone"
+  py check older 9000 || fail "older: objects written by osd.$X alone"
   ok "an older build in between (try $hit); it stopped: $(grep -m1 'commit failed' build/osd-older.log | cut -c1-100)"
 fi
 echo "PG log check passed"
