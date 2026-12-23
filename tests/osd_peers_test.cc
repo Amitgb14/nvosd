@@ -37,7 +37,10 @@ class Proxy {
   };
 
   Proxy(rt::Reactor& r, int to) : r_(r), in_(r, "127.0.0.1", 0), to_(to) {}
-  ~Proxy() { cut_all(); }
+  ~Proxy() {
+    cut_all();
+    for (int fd : kept_) ::close(fd);
+  }
   int port() const { return in_.port(); }
   void start() { rt::spawn(serve()); }
   void cut_all() {
@@ -53,6 +56,7 @@ class Proxy {
   // The bytes that go through before a new link is cut, in each direction.
   std::function<std::pair<int64_t, int64_t>()> budget = [] { return std::pair(kNever, kNever); };
   bool refuse = false;
+  bool keep_far = false;  // a cut is noticed only by the one that connected
   int links = 0, cuts = 0;
 
  private:
@@ -60,6 +64,11 @@ class Proxy {
     if (std::exchange(l.cut, true)) return;
     ++cuts;
     for (int fd : l.fd) {
+      if (fd == l.fd[1] && keep_far) {
+        kept_.push_back(fd);
+        r_.unwatch(fd);
+        continue;
+      }
       linger lg{1, 0};
       setsockopt(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
       r_.unwatch(fd);
@@ -138,6 +147,7 @@ class Proxy {
   net::TcpListener in_;
   const int to_;
   std::vector<std::shared_ptr<Link>> links_;
+  std::vector<int> kept_;
 };
 
 AuthAuthorizer* authorizer(const std::string& name) {
@@ -296,12 +306,12 @@ TEST_F(PeersTest, ArriveInOrderAndAreLetGo) {
 // handshake, the messages and the ACK.
 TEST_F(PeersTest, CutAtEveryByte) {
   run([&]() -> rt::Task<void> {
-    // How much an uncut connection takes, with 3 messages and their ACK.
-    auto whole = std::make_shared<std::pair<int64_t, int64_t>>(4000, 2000);
+    // More than an uncut connection takes, with 3 messages and their ACK.
+    const int64_t whole[] = {4000, 2000};
     uint64_t n = 0;
-    int before_ident = 0, uncut = 0;
+    int before_ident = 0, uncut[2] = {};
     for (int way = 0; way < 2; ++way) {
-      for (int64_t at = 0; at < (way ? whole->second : whole->first); at += at < 700 ? 1 : 7) {
+      for (int64_t at = 0; at < whole[way]; ++at) {
         down(1);  // a new session each time
         tell(0);
         up(1);
@@ -322,12 +332,12 @@ TEST_F(PeersTest, CutAtEveryByte) {
         EXPECT_TRUE(co_await until([&] { return b().got[0].size() >= 4; })) << way << " " << at;
         EXPECT_EQ(b().got[0], upto(n, n - 3)) << way << " " << at;
         before_ident += b().proxy.links > links + 1;
-        uncut += b().proxy.cuts <= cuts + 1;  // (the last round's connection)
+        uncut[way] += b().proxy.cuts <= cuts + 1;  // (the last round's connection)
         if (::testing::Test::HasFailure()) co_return;
       }
     }
     EXPECT_GT(before_ident, 500);
-    EXPECT_GT(uncut, 0);  // it went through all of it
+    for (int n : uncut) EXPECT_GT(n, 0);  // it went through all of it
     EXPECT_EQ(a().lost[1], 0);
   });
 }
@@ -636,52 +646,120 @@ TEST_F(PeersTest, ShutdownAtAnyPoint) {
   });
 }
 
-// The receiver's cores share the sessions: each new connection may be served
-// by another core than the last, and still nothing overtakes.
-TEST_F(PeersTest, ConnectionsMoveBetweenCores) {
-  constexpr int kCores = 3;
+// ------------------------------------------------------------ the receiver's cores
+
+// osd.1 with several cores, that share the sessions. All messages are for a PG
+// on core 0: the other cores post them to it, as Osd::handle_message does.
+class CoresTest : public PeersTest {
+ protected:
+  static constexpr int kCores = 3;
   struct Core {
     std::thread thread;
     std::unique_ptr<rt::Reactor> reactor;
     std::unique_ptr<net::Msgr2Server> srv;
   } cores[kCores];
   net::InSessions sessions;
-  std::vector<uint64_t> got;  // on core 0, "the PG's"
+  std::vector<uint64_t> got;  // by the PG, on core 0
   std::atomic<size_t> count{0};
-  std::atomic<int> ready{0}, served[kCores] = {};
-  for (int i = 0; i < kCores; ++i)
-    cores[i].thread = std::thread([&, i] {
-      cores[i].reactor = std::make_unique<rt::Reactor>();
-      cores[i].reactor->keep_alive(true);
-      cores[i].srv = std::make_unique<net::Msgr2Server>(
-          g_ctx.get(), &b().keys, entity_name_t::OSD(1), entity_addrvec_t(b().addr),
-          [&, i](std::shared_ptr<net::Msgr2Conn>, ceph::ref_t<Message> m) {
-            auto run = [&, n = m->get_tid()] {
-              got.push_back(n);
-              ++count;
-            };
-            ++served[i];
-            if (i == 0) run();
-            else cores[0].reactor->post(run);
-          });
-      cores[i].srv->set_sessions(&sessions);
-      ++ready;
-      cores[i].reactor->run();
-      cores[i].srv.reset();
+  std::atomic<int> served[kCores] = {};
+  std::function<int()> route;                         // the core for the next connection
+  std::function<void(int core, uint64_t n)> handler;  // on each message, with its session locked
+  net::TcpListener listener{r, "127.0.0.1", 0};
+  Proxy proxy{r, listener.port()};
+
+  CoresTest() {
+    std::atomic<int> ready{0};
+    for (int i = 0; i < kCores; ++i)
+      cores[i].thread = std::thread([&, i] {
+        cores[i].reactor = std::make_unique<rt::Reactor>();
+        cores[i].reactor->keep_alive(true);
+        ++ready;
+        cores[i].reactor->run();
+        cores[i].srv.reset();
+      });
+    while (ready < kCores) std::this_thread::yield();
+    proxy.start();
+    b().addr.set_port(proxy.port());
+    for (int i = 0; i < kCores; ++i)
+      on(i, [this, i] {
+        cores[i].srv = std::make_unique<net::Msgr2Server>(
+            g_ctx.get(), &b().keys, entity_name_t::OSD(1), entity_addrvec_t(b().addr),
+            [this, i](std::shared_ptr<net::Msgr2Conn>, ceph::ref_t<Message> m) {
+              const uint64_t n = m->get_tid();
+              ++served[i];
+              if (handler) handler(i, n);
+              auto pg = [this, n] {
+                got.push_back(n);
+                ++count;
+              };
+              if (i == 0) pg();
+              else cores[0].reactor->post(pg);
+            });
+        cores[i].srv->set_sessions(&sessions);
+      });
+    up(1);
+    tell(0);
+    rt::spawn(b().srv->serve(listener, [this](int fd, const entity_addr_t& peer) {
+      auto& c = cores[route()];
+      c.reactor->post([&c, fd, peer] { c.srv->adopt(fd, peer); });
+    }));
+  }
+  ~CoresTest() override {
+    for (auto& c : cores) {
+      c.reactor->post([&c] { c.reactor->stop(); });
+      c.thread.join();
+    }
+  }
+  // Run f there, and wait for it.
+  void on(int core, std::function<void()> f) {
+    std::atomic<bool> done{false};
+    cores[core].reactor->post([&] {
+      f();
+      done = true;
     });
-  while (ready < kCores) std::this_thread::yield();
-  net::TcpListener listener(r, "127.0.0.1", 0);
-  Proxy proxy(r, listener.port());
-  proxy.start();
-  b().addr.set_port(proxy.port());
-  for (auto& c : cores) c.srv->set_myaddrs(entity_addrvec_t(b().addr));
-  up(1);
-  tell(0);
-  int next = 0;
-  rt::spawn(b().srv->serve(listener, [&](int fd, const entity_addr_t& peer) {
-    auto& c = cores[next++ % kCores];
-    c.reactor->post([&c, fd, peer] { c.srv->adopt(fd, peer); });
-  }));
+    while (!done) std::this_thread::yield();
+  }
+  // Messages in pairs: while old_core has the first in hand, with the session
+  // locked, the connection is cut and the next ones go to the cores in then,
+  // one shortly after the other; the last of them gets the second message.
+  void takeovers(int pairs, const std::function<int(int)>& old_core, std::vector<int> then) {
+    std::atomic<uint64_t> in_hand{0};
+    int to = 0;
+    route = [&] { return to; };
+    handler = [&](int, uint64_t n) {
+      in_hand = n;
+      if (n % 2) usleep(6000);
+    };
+    std::minstd_rand rng(5);
+    run([&]() -> rt::Task<void> {
+      uint64_t n = 0;
+      for (int i = 0; i < pairs; ++i) {
+        to = old_core(i);
+        proxy.cut_all();
+        send(0, 1, ++n);
+        EXPECT_TRUE(co_await until([&] { return in_hand == n; }));
+        for (int core : then) {
+          to = core;
+          proxy.cut_all();
+          if (core != then.back()) co_await r.sleep_for(std::chrono::microseconds(rng() % 2500));
+        }
+        send(0, 1, ++n);
+        EXPECT_TRUE(co_await until([&] { return count >= n; })) << i;
+        if (HasFailure()) break;
+      }
+      a().peers->shutdown();
+      proxy.cut_all();
+      co_await r.sleep_for(50ms);
+    });
+    on(0, [&] { EXPECT_EQ(got, upto(2 * pairs)); });
+    EXPECT_EQ(sessions.size(), 1u);
+  }
+};
+
+// Each new connection may be served by another core than the last, and still
+// nothing overtakes.
+TEST_F(CoresTest, ConnectionsMoveBetweenCores) {
+  route = [next = 0]() mutable { return next++ % kCores; };
   std::minstd_rand rng(7);
   run([&]() -> rt::Task<void> {
     uint64_t n = 0;
@@ -704,12 +782,107 @@ TEST_F(PeersTest, ConnectionsMoveBetweenCores) {
     EXPECT_EQ(sessions.size(), 1u);
     for (auto& s : served) EXPECT_GT(s, 0);
   });
-  for (auto& c : cores) {
-    c.reactor->post([&c] { c.reactor->stop(); });
-    c.thread.join();
-  }
-  EXPECT_EQ(got, upto(got.size()));
+  on(0, [&] { EXPECT_EQ(got, upto(got.size())); });
 }
+
+// The PG's core takes over: what the old core posted to it comes first, not
+// what it reads itself. (Without that, about one in ten goes wrong.)
+TEST_F(CoresTest, ThePgsCoreTakesOver) {
+  takeovers(400, [](int i) { return 1 + i % 2; }, {0});
+}
+// Neither is the PG's: both post to it.
+TEST_F(CoresTest, AThirdCoreTakesOver) {
+  takeovers(100, [](int) { return 1; }, {2});
+}
+// The PG's core had it, and runs the message itself.
+TEST_F(CoresTest, AnotherCoreTakesOverFromThePgs) {
+  takeovers(100, [](int) { return 0; }, {1});
+}
+// The first to take over may still wait for the session when the next comes.
+TEST_F(CoresTest, TwoTakeoversInARow) { takeovers(50, [](int) { return 1; }, {2, 0}); }
+TEST_F(CoresTest, TwoTakeoversInARowToAThirdCore) { takeovers(50, [](int) { return 1; }, {0, 2}); }
+
+// Not only a resumed session: a new one (we came up again, say) comes after
+// what the last one's connection still had in hand.
+TEST_F(CoresTest, ANewSessionComesAfterTheLast) {
+  int to = 0;
+  std::atomic<uint64_t> in_hand{0};
+  route = [&] { return to; };
+  handler = [&](int, uint64_t n) {
+    in_hand = n;
+    if (n % 2) usleep(6000);
+  };
+  run([&]() -> rt::Task<void> {
+    uint64_t n = 0;
+    for (int i = 0; i < 400 && !HasFailure(); ++i) {
+      to = 1;
+      proxy.cut_all();
+      send(0, 1, ++n);
+      EXPECT_TRUE(co_await until([&] { return in_hand == n; }));
+      to = 0;
+      down(1);
+      tell(0);
+      up(1);
+      tell(0);
+      send(0, 1, ++n);
+      EXPECT_TRUE(co_await until([&] { return count >= n; })) << i;
+    }
+  });
+  on(0, [&] { EXPECT_EQ(got, upto(800)); });
+}
+
+// A connection that lost its session, but has not heard of it, still has the
+// peer's next message in its buffer: it must not count. Its core is made to
+// read it between the takeover and the close.
+class LateReaderTest : public CoresTest, public ::testing::WithParamInterface<bool> {};
+TEST_P(LateReaderTest, AddsNothing) {
+  const bool new_session = GetParam();
+  int to = 1;
+  route = [&] { return to; };
+  proxy.keep_far = true;  // the receiver notices nothing
+  run([&]() -> rt::Task<void> {
+    send(0, 1, 1);
+    EXPECT_TRUE(co_await until([&] { return !a().peers->held(1); }));
+    // Core 1 is busy while the message arrives. In its next pass it finds the
+    // socket readable, and before it reads is busy again: with block[1].
+    std::atomic<bool> in[2] = {}, go[2] = {};
+    auto block = [&](int i) {
+      cores[1].reactor->post([&, i] {
+        in[i] = true;
+        while (!go[i]) std::this_thread::yield();
+      });
+    };
+    block(0);
+    EXPECT_TRUE(co_await until([&] { return in[0].load(); }));
+    send(0, 1, 2);
+    co_await r.sleep_for(30ms);
+    block(1);
+    go[0] = true;
+    EXPECT_TRUE(co_await until([&] { return in[1].load(); }));
+    to = 2;
+    proxy.cut_all();
+    if (new_session) {
+      down(1);
+      tell(0);
+      up(1);
+      tell(0);
+    }
+    send(0, 1, 3);
+    const size_t before_late = new_session ? 2 : 3;
+    EXPECT_TRUE(co_await until([&] { return count >= before_late; }));
+    const int links = proxy.links;
+    go[1] = true;
+    co_await r.sleep_for(50ms);
+    send(0, 1, 4);
+    EXPECT_TRUE(co_await until([&] { return count > before_late && !a().peers->held(1); }));
+    co_await r.sleep_for(20ms);
+    EXPECT_EQ(proxy.links, links);  // and does not disturb the one that has it
+    EXPECT_EQ(served[1], 1);
+  });
+  on(0, [&] { EXPECT_EQ(got, new_session ? std::vector<uint64_t>({1, 3, 4}) : upto(4)); });
+}
+INSTANTIATE_TEST_SUITE_P(Session, LateReaderTest, ::testing::Bool(),
+                         [](auto& i) { return i.param ? "New" : "Resumed"; });
 
 // ------------------------------------------------------------ InSessions
 

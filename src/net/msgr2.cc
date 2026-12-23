@@ -427,6 +427,7 @@ rt::Task<void> Msgr2Conn::handshake() {
               {osd, ident.addrs().front(), ident.cookie(), ident.global_seq()}, features_,
               shared_from_this());
           if (g.result != InSessions::Result::kOk) protocol_error("the peer has connected again since");
+          co_await run_posted_first();
           in_ = std::move(g.session);
           lossless_ = true;
           flags = kSessionFlag;
@@ -458,14 +459,13 @@ rt::Task<void> Msgr2Conn::handshake() {
           co_await write_frame(reset);
           break;  // it begins a new one
         }
+        co_await run_posted_first();
         in_ = std::move(g.session);
         in_seq_ = g.in_seq;
         lossless_ = true;
         peer_ident_addrs_ = rec.addrs();
         peer_name_ = entity_name_t::OSD(osd);
         features_ = g.features;
-        // (What the last connection passed to this core with post() runs before
-        // anything we read here: the peer sends nothing before this answer.)
         auto ok = ReconnectOkFrame::Encode(g.in_seq);
         co_await write_frame(ok);
         ldout(cct, 5) << "session of osd." << osd << " goes on after message " << g.in_seq << dendl;
@@ -835,6 +835,24 @@ int Msgr2Conn::peer_osd() const {
   const std::string& s = peer_entity_.get_id();
   auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), id);
   return ec == std::errc() && end == s.data() + s.size() ? id : -1;
+}
+
+// Another core may have served the peer's last connection, and have post()ed
+// its messages to this one. We have the session now, so no more of them come;
+// but they run later in the reactor's pass than what we would read right away.
+// So wait until those posted before now have run. (yield() is too short: it
+// comes back in the same pass.) What this core in turn posts to a third one
+// goes behind theirs in any case.
+rt::Task<void> Msgr2Conn::run_posted_first() {
+  struct Posted {
+    rt::Reactor& r;
+    bool await_ready() const noexcept { return false; }
+    void await_suspend(std::coroutine_handle<> h) {
+      r.post([h] { h.resume(); });
+    }
+    void await_resume() const noexcept {}
+  };
+  co_await Posted{*r_};
 }
 
 void Msgr2Conn::ack_later(uint64_t bytes) {

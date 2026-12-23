@@ -143,6 +143,7 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   // Sessions, accepting (in_). The peer's OSD number, if it is one and has
   // proved it, else -1.
   int peer_osd() const;
+  rt::Task<void> run_posted_first();
   void ack_later(uint64_t bytes);
   void send_ack();
   // Fault injection: true if the connection was cut now.
