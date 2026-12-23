@@ -14,7 +14,8 @@
 #
 # Uses scripts/test-cluster.sh: a monitor and a manager in podman (data in
 # build/cluster, monitor port 13300), nvosd OSDs as processes. Refuses to
-# run if a test cluster already exists; remove it first with
+# run if a test cluster already exists; remove it first: stop each nvosd OSD
+# (scripts/test-cluster.sh nvosd-stop ID), then
 #   scripts/test-cluster.sh down; scripts/test-cluster.sh purge
 # Lab use only: stores are image files, OSDs run without flushes.
 set -euo pipefail
@@ -33,7 +34,7 @@ while [[ $# -gt 0 ]]; do
     --bs-size) bs_size=$2; shift 2 ;;
     --no-pin) pin=0; shift ;;
     --no-build) build=0; shift ;;
-    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -48,7 +49,7 @@ for t in podman uuidgen cmake ninja g++; do
 done
 (( osds >= 1 && cores >= 1 && size >= 2 )) || die "need --osds >= 1, --cores >= 1, --size >= 2"
 if [[ -e $D/etc/ceph.conf ]] || podman container exists nvosd-mon 2>/dev/null; then
-  die "a test cluster already exists ($D). Remove it first: $tc down; $tc purge"
+  die "a test cluster already exists ($D). Remove it first: $tc nvosd-stop ID for each nvosd OSD; $tc down; $tc purge"
 fi
 need=$(( osds * size + bs * bs_size + 2 ))
 free=$(df -BG --output=avail "$root/build" 2>/dev/null | tail -1 | tr -dc 0-9 || echo 0)

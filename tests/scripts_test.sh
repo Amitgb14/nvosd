@@ -1,0 +1,392 @@
+#!/usr/bin/env bash
+# scripts/test-cluster.sh and scripts/m4-check.sh against stubs of podman, of
+# the ceph command and of nvosd-osd: no cluster, no container, no root.
+#   tests/scripts_test.sh [CASE...]     (default: every case)
+# Each case runs copies of the scripts in a directory of its own. SCRIPTS=DIR
+# takes them from there instead of this tree.
+set -uo pipefail
+src=$(cd "$(dirname "$0")/.." && pwd)
+SCRIPTS=${SCRIPTS:-$src/scripts}
+top=$(mktemp -d)
+trap 'for f in "$top"/*/root/build/osd*.pid "$top"/*/st/procs; do [[ -f $f ]] && kill -9 $(<"$f"); done 2>/dev/null; rm -rf "$top"' EXIT
+
+# ---- Stubs. Their state is the files in $ST. ----
+mkdir "$top/bin"
+cat >"$top/bin/sleep" <<'STUB'
+#!/bin/bash
+exec /usr/bin/sleep 0.005
+STUB
+cat >"$top/bin/podman" <<'STUB'
+#!/bin/bash
+# ST/ctr/NAME: a container; it holds its state. ST/dies: names that exit at once.
+echo "podman $*" >>"$ST/calls"
+cmd=$1; shift
+case $cmd in
+  run)
+    name= detach= entry= args=("$@")
+    while [[ $# -gt 0 ]]; do
+      case $1 in
+        -d) detach=1 ;;
+        --name) name=$2; shift ;;
+        --entrypoint) entry=$2; shift ;;
+        --create-keyring) echo "key" >"$NVOSD_CLUSTER/etc/$(basename "$2")"; shift ;;
+      esac
+      shift
+    done
+    [[ $detach ]] || exit 0
+    if grep -qx "$name" "$ST/dies" 2>/dev/null; then echo exited >"$ST/ctr/$name"; exit 0; fi
+    echo running >"$ST/ctr/$name"
+    [[ $name == nvosd-mgr && ! -f $ST/mgr_never ]] && echo $(($(<"$ST/mgr_epoch") + 1)) >"$ST/mgr_epoch" && echo true >"$ST/mgr_available"
+    [[ $name == nvosd-osd* && ! -f $ST/osd_never ]] && echo "$((RANDOM + 100))" >"$ST/up/${name#nvosd-osd}"
+    exit 0 ;;
+  container)
+    [[ $1 == exists ]] && { [[ -f $ST/ctr/$2 ]]; exit; }
+    f=$ST/ctr/${*: -1}  # inspect -f {{.State.Running}} NAME
+    [[ -f $f ]] || exit 125
+    [[ $(<"$f") == running ]] && echo true || echo false ;;
+  rm) for n in "$@"; do [[ $n == -* ]] || grep -qx "$n" "$ST/cannot_rm" 2>/dev/null || rm -f "$ST/ctr/$n"; done ;;
+  stop) echo exited >"$ST/ctr/${*: -1}" ;;
+  ps)
+    [[ -f $ST/ps_fails ]] && exit 125
+    for f in "$ST"/ctr/*; do
+      [[ -f $f ]] || continue
+      s=$(<"$f")
+      if [[ " $* " == *" -aq "* ]]; then basename "$f"
+      elif [[ " $* " == *" -a "* ]]; then echo "$(basename "$f") $s"
+      elif [[ $s == running ]]; then basename "$f"; fi
+    done ;;
+  unshare) exec "$@" ;;
+  cp) ;;
+  exec)
+    [[ $1 == -i ]] && shift
+    shift  # nvosd-mon
+    prog=$1; shift
+    case $prog in
+      ceph) [[ $1 == --connect-timeout ]] && shift 2; exec "$STUBS/ceph" "$@" ;;
+      python3) exec "$STUBS/m4-data" "$@" ;;
+    esac ;;
+esac
+STUB
+cat >"$top/bin/ceph" <<'STUB'
+#!/bin/bash
+# ST/config: "SECTION NAME VALUE" lines. ST/up/ID: an OSD that is up, its up_from.
+echo "ceph $*" >>"$ST/calls"
+[[ -f $ST/mon_never ]] && exit 1
+opt=mon_osd_min_down_reporters
+get() { awk -v s="$1" -v n="$opt" '$1 == s && $2 == n {print $3}' "$ST/config"; }
+case "$*" in
+  "mgr stat -f json") echo "{\"epoch\": $(<"$ST/mgr_epoch"), \"available\": $(<"$ST/mgr_available"), \"active_name\": \"x\"}" ;;
+  "auth get-or-create "*)
+    [[ -f $ST/auth_fails ]] && exit 13
+    [[ -f $ST/auth_empty ]] || printf '[x]\nkey = abc\n' ;;
+  "osd new "*) [[ -f $ST/new_fails ]] && exit 1; echo 0 ;;
+  "osd dump -f json"*)
+    sep=; echo -n '{"osds": ['
+    for i in 0 1 2 3; do
+      if [[ -f $ST/up/$i ]]; then u="1, \"up_from\": $(<"$ST/up/$i")"; else u='0, "up_from": 7'; fi
+      echo -n "$sep{\"osd\": $i, \"up\": $u}"; sep=,
+    done
+    echo ']}' ;;
+  "osd dump") for i in 0 1 2; do [[ -f $ST/up/$i ]] && echo "osd.$i up   in" || echo "osd.$i down in"; done ;;
+  "osd crush class ls-osd nvosd") printf '0\n1\n2\n' ;;
+  "pg stat") echo "8 pgs: 8 active+clean; 0 B data" ;;
+  "pg ls-by-pool "*" -f json") echo '{"pg_stats": []}' ;;
+  "config dump -f json")
+    [[ -f $ST/config_fails ]] && exit 1
+    awk 'BEGIN {printf "["} {printf "%s{\"section\": \"%s\", \"name\": \"%s\", \"value\": \"%s\", \"mask\": \"\"}", (NR > 1 ? "," : ""), $1, $2, $3} END {print "]"}' "$ST/config" ;;
+  "config get mon.a $opt")
+    [[ -f $ST/config_fails ]] && exit 1
+    for s in mon.a mon global; do v=$(get $s); [[ $v ]] && { echo "$v"; exit 0; }; done
+    echo 2 ;;
+  "config set "*) sed -i "/^$3 $4 /d" "$ST/config"; echo "$3 $4 $5" >>"$ST/config" ;;
+  "config rm "*) sed -i "/^$3 $4 /d" "$ST/config" ;;
+esac
+exit 0
+STUB
+cat >"$top/bin/m4-data" <<'STUB'
+#!/bin/bash
+# m4-data.py POOL STATE CMD ...: notes what the setting is during each change.
+[[ $4 == mutate ]] && "$STUBS/ceph" config get mon.a mon_osd_min_down_reporters >>"$ST/during"
+if [[ $4 == mutate && -f $ST/signal_m4 ]]; then kill -"$(<"$ST/signal_m4")" "$(<"$ST/m4.pid")"; /usr/bin/sleep 0.3; fi
+[[ $4 == mutate && -f $ST/mutate_fails ]] && exit 1
+exit 0
+STUB
+# For m4-check.sh, in place of test-cluster.sh. ST/backfill: who logs one.
+cat >"$top/bin/fake-cluster" <<'STUB'
+#!/bin/bash
+cd "$(dirname "$0")/.."
+id=$2
+case $1 in
+  nvosd-stop)
+    kill -9 "$(cat "build/osd$id.pid" 2>/dev/null)" 2>/dev/null
+    rm -f "$ST/up/$id" "build/osd$id.pid" ;;
+  nvosd-start)
+    /usr/bin/sleep 300 >/dev/null 2>&1 &
+    echo $! >"build/osd$id.pid"; echo $! >>"$ST/procs"
+    echo "osd.$id is up in epoch 9" >"build/osd$id.log"
+    echo x >>"$ST/starts"
+    case $(cat "$ST/backfill" 2>/dev/null) in
+      others) for o in "$ST"/up/*; do [[ -f $o ]] && echo "1.0 backfill done" >>"build/osd${o##*/}.log"; done ;;
+      self) echo "1.0 backfill done" >>"build/osd$id.log" ;;
+      before) (($(wc -l <"$ST/starts") <= 3)) && echo "1.0 backfill done" >>"build/osd$id.log" ;;
+    esac
+    echo 9 >"$ST/up/$id" ;;
+esac
+exit 0
+STUB
+cat >"$top/bin/nvosd-osd" <<'STUB'
+#!/usr/bin/python3 -I
+import os, signal, sys
+data = sys.argv[sys.argv.index("--osd-data") + 1]
+if not os.path.exists(os.environ["ST"] + "/no_open"):
+    f = open(data + "/block", "a")
+print("osd.%s is up in epoch 5" % os.path.basename(data), flush=True)
+signal.pause()
+STUB
+chmod +x "$top"/bin/*
+
+# ---- Helpers ----
+bad=0 cases=0
+no() { echo "     FAIL $*"; bad=$((bad + 1)); }
+expect() { local want=$1; shift; [[ $rc == "$want" ]] || no "$* (exit $rc, want $want): $(tail -3 "$ST/out")"; }
+says() { grep -q -- "$1" "$ST/out" || no "does not say '$1': $(tail -3 "$ST/out")"; }
+fresh() {  # a new root, with an empty stub cluster
+  export R=$top/$1/root ST=$top/$1/st STUBS=$top/bin
+  export NVOSD_CLUSTER=$R/build/cluster
+  mkdir -p "$R/build/nvosd/tools/osd" "$ST"/{ctr,up}
+  cp -r "$SCRIPTS" "$R/scripts"
+  cp "$top/bin/nvosd-osd" "$R/build/nvosd/tools/osd/"
+  echo 1 >"$ST/mgr_epoch"; echo false >"$ST/mgr_available"; : >"$ST/config"; : >"$ST/calls"
+}
+export PATH=$top/bin:$PATH
+unset RT IMAGE MON_PORT M4_OSDS THRASH SEED
+tc() { timeout 60 "$R/scripts/test-cluster.sh" "$@" >"$ST/out" 2>&1; rc=$?; }
+m4() {
+  { (echo "$BASHPID" >"$ST/m4.pid"; exec "$R/scripts/m4-check.sh" "$@") >"$ST/out" 2>&1; } 2>/dev/null  # ("Terminated")
+  rc=$?
+}
+use_fake_cluster() { cp "$top/bin/fake-cluster" "$R/scripts/test-cluster.sh"; }
+KEYRING() { echo "$NVOSD_CLUSTER/mgr/ceph-x/keyring"; }
+reporters() { grep -E '^(mon|global|mon\.a) ' "$ST/config" | sort | tr '\n' ';'; }
+
+# ---- up ----
+t_up() {
+  tc up; expect 0 "up"
+  [[ -s $(KEYRING) ]] || no "no key for the manager"
+  tc up; expect 0 "up of a running cluster"
+  [[ $(grep -c "run -d" "$ST/calls") == 2 ]] || no "started them again"
+  tc down; expect 0 "down"
+  tc up; expect 0 "up after down"
+}
+t_up_mgr_never_available() {
+  touch "$ST/mgr_never"
+  tc up; expect 1 "up without a manager"; says manager
+}
+t_up_mgr_exits() {
+  echo nvosd-mgr >"$ST/dies"
+  tc up; expect 1 "up with a manager that exits"; says manager
+}
+# The monitor remembers the last manager: "available" says nothing yet.
+t_up_mgr_available_is_old() {
+  tc up; expect 0 "up"; tc down
+  touch "$ST/mgr_never"
+  tc up; expect 1 "up, the map still has the old manager"; says manager
+}
+t_up_mon_never_answers() {
+  touch "$ST/mon_never"
+  tc up; expect 1 "up without a monitor"; says monitor
+  [[ ! -e $(KEYRING) ]] || no "left a keyring"
+}
+t_up_key_fails_then_works() {
+  local how
+  for how in auth_fails auth_empty; do
+    touch "$ST/$how"
+    tc up; expect 1 "up without the manager's key ($how)"
+    [[ -z $(ls "$NVOSD_CLUSTER/mgr/ceph-x" 2>/dev/null) ]] || no "$how left $(ls "$NVOSD_CLUSTER/mgr/ceph-x")"
+    tc up; expect 1 "a second up ($how)"
+    [[ ! -e $ST/ctr/nvosd-mgr ]] || no "started a manager without a key"
+    rm "$ST/$how"
+  done
+  tc up; expect 0 "up once the key can be made"
+  [[ -s $(KEYRING) ]] || no "no key for the manager"
+}
+# As an older version of the script left it.
+t_up_replaces_an_empty_keyring() {
+  mkdir -p "$NVOSD_CLUSTER/mgr/ceph-x"; : >"$(KEYRING)"
+  tc up; expect 0 "up"
+  [[ -s $(KEYRING) ]] || no "used the empty keyring"
+}
+
+# ---- bluestore-create, bluestore-start ----
+t_bluestore_start() {
+  tc bluestore-create 1; expect 0 "create"
+  tc bluestore-start 0; expect 0 "start"
+}
+t_bluestore_start_never_up() {
+  touch "$ST/osd_never"
+  tc bluestore-start 0; expect 1 "an OSD that never comes up"; says "osd.0"
+}
+t_bluestore_start_exits() {
+  echo nvosd-osd0 >"$ST/dies"
+  tc bluestore-start 0; expect 1 "an OSD that exits"; says "osd.0"
+}
+# Killed and started again: the map has it up from before.
+t_bluestore_start_up_is_old() {
+  tc bluestore-start 0; expect 0 "start"
+  touch "$ST/osd_never"
+  tc bluestore-start 0; expect 1 "an OSD only up from its last life"; says "osd.0"
+  rm "$ST/osd_never"
+  tc bluestore-start 0; expect 0 "start again"
+}
+t_bluestore_start_mon_never_answers() {
+  touch "$ST/mon_never"
+  tc bluestore-start 0; expect 1 "no monitor"
+}
+t_bluestore_create_without_an_id() {
+  touch "$ST/new_fails"
+  tc bluestore-create 1; expect 1 "no id"
+  ! grep -q -- --mkfs "$ST/calls" || no "made a store without an id"
+}
+
+# ---- purge ----
+stores() { local i; for i; do mkdir -p "$NVOSD_CLUSTER/osd/$i"; echo data >"$NVOSD_CLUSTER/osd/$i/fsid"; done; }
+kept() {
+  [[ -s $NVOSD_CLUSTER/osd/0/fsid ]] || no "$1: deleted the store"
+  [[ -f $ST/ctr/nvosd-mon ]] || no "$1: removed the monitor, which the OSDs need to stop"
+}
+t_purge() {
+  tc up; stores 0
+  tc purge; expect 0 "purge"
+  [[ ! -e $NVOSD_CLUSTER ]] || no "left the data"
+  [[ -z $(ls "$ST/ctr") ]] || no "left $(ls "$ST/ctr")"
+  tc purge; expect 0 "purge of nothing"
+}
+t_purge_with_nvosd_running() {
+  tc up; stores 0 1
+  tc nvosd-start 0; expect 0 "start osd.0"; tc nvosd-start 1; expect 0 "start osd.1"
+  tc purge; expect 1 "purge with two OSDs"; says "osd.0"; says "osd.1"; kept "two OSDs"
+  tc nvosd-stop 1
+  mv "$R/build/osd0.pid" "$ST/procs"  # a lost pid file
+  tc purge; expect 1 "purge without the pid file"; says "$(<"$ST/procs")"; kept "no pid file"
+  mv "$ST/procs" "$R/build/osd0.pid"
+  tc nvosd-stop 0
+  tc purge; expect 0 "purge once they are stopped"
+  [[ ! -e $NVOSD_CLUSTER ]] || no "left the data"
+}
+t_purge_with_an_osd_still_starting() {  # its store is not open yet
+  tc up; stores 0; touch "$ST/no_open"
+  tc nvosd-start 0; expect 0 "start"
+  tc purge; expect 1 "purge"; kept "starting"
+}
+t_purge_through_a_symlink() {
+  tc up; stores 0; tc nvosd-start 0; expect 0 "start"
+  ln -s "$NVOSD_CLUSTER" "$ST/link"
+  NVOSD_CLUSTER=$ST/link tc purge; expect 1 "purge of a link to it"; kept "a link"
+  NVOSD_CLUSTER=$NVOSD_CLUSTER/ tc purge; expect 1 "purge with a / at the end"; kept "a /"
+}
+t_purge_with_a_stale_pid_file() {  # its pid is now someone else's
+  tc up; stores 0; echo $$ >"$ST/pid"; cp "$ST/pid" "$R/build/osd0.pid"
+  tc purge; expect 0 "purge"
+  rm "$R/build/osd0.pid"
+}
+t_purge_with_another_clusters_osd() {
+  tc up; stores 0
+  mkdir -p "$ST/other/osd/0"
+  NVOSD_CLUSTER=$ST/other tc nvosd-start 0; expect 0 "start"
+  tc purge; expect 0 "purge"
+  [[ -e $ST/other/osd/0/block ]] || no "deleted the other cluster"
+}
+t_purge_with_bluestore() {
+  tc up; stores 0; tc bluestore-start 0; expect 0 "start"
+  tc purge; expect 1 "purge with a BlueStore OSD"; says "nvosd-osd0"; kept bluestore
+  echo paused >"$ST/ctr/nvosd-osd0"
+  tc purge; expect 1 "purge with a paused one"; kept paused
+  tc bluestore-stop 0
+  echo exited >"$ST/ctr/nvosd-osd5"  # stopped: in nobody's way, and it stays
+  tc purge; expect 0 "purge once it is stopped"
+  [[ -f $ST/ctr/nvosd-osd5 ]] || no "removed a stopped container"
+}
+t_purge_cannot_tell() {
+  tc up; stores 0; touch "$ST/ps_fails"
+  tc purge; expect 1 "purge, podman does not answer"; kept "podman fails"
+}
+t_purge_cannot_stop_the_monitor() {
+  tc up; stores 0; echo nvosd-mon >"$ST/cannot_rm"
+  tc purge; expect 1 "purge, the monitor stays"; kept "monitor stays"
+}
+
+# ---- m4-check.sh ----
+t_backfill_seen() {
+  use_fake_cluster
+  local who
+  for who in others self; do
+    echo $who >"$ST/backfill"
+    m4 backfill; expect 0 "backfill logged by $who"; says "backfill of osd.2"; says "M4 check passed"
+  done
+}
+t_backfill_not_seen() {
+  use_fake_cluster
+  m4 backfill; expect 1 "no backfill at all"; says "no backfill ran for osd.0"
+  echo "1.0 backfill done" >"$R/build/osd7.log"
+  m4 backfill; expect 1 "only an OSD that is not under test"; says "no backfill ran for osd.0"
+  rm -f "$ST/starts"; echo before >"$ST/backfill"
+  m4 backfill; expect 1 "only before the round"; says "no backfill ran for osd.0"
+}
+one_all_along() { [[ $(sort -u "$ST/during") == 1 ]] || no "$1: mon_osd_min_down_reporters was $(sort -u "$ST/during" | xargs) in the thrash"; }
+t_thrash_reporters() {
+  use_fake_cluster; export THRASH=2
+  local before
+  for before in "" "mon X 3;" "global X 2;" "global X 4;mon X 3;" "mon other 5;" "mon X 1;" "global X 1;" "mon X 0;"; do
+    before=${before//X/mon_osd_min_down_reporters}
+    tr ';' '\n' <<<"$before" | sed '/^$/d' >"$ST/config"; : >"$ST/calls"; rm -f "$ST/during"
+    m4 thrash; expect 0 "thrash ('$before')"
+    [[ $(reporters) == "$before" ]] || no "setting was '$before', is '$(reporters)'"
+    case $before in
+      *" 1;" | *" 0;") ! grep -Eq "ceph config (set|rm)" "$ST/calls" || no "touched '$before'" ;;
+      *) one_all_along "'$before'" ;;
+    esac
+  done
+}
+t_thrash_reporters_after_a_failure() {
+  use_fake_cluster; export THRASH=1
+  echo "mon mon_osd_min_down_reporters 3" >"$ST/config"
+  touch "$ST/mutate_fails"
+  m4 thrash; expect 1 "thrash that fails"; one_all_along failure
+  [[ $(reporters) == "mon mon_osd_min_down_reporters 3;" ]] || no "left '$(reporters)'"
+  rm "$ST/mutate_fails"
+  local s
+  for s in TERM HUP; do
+    echo $s >"$ST/signal_m4"
+    m4 thrash; [[ $rc != 0 ]] || no "passed in spite of SIG$s"
+    [[ $(reporters) == "mon mon_osd_min_down_reporters 3;" ]] || no "SIG$s left '$(reporters)'"
+  done
+}
+# Set for the monitor by name, it wins over ours: say so, do not stall.
+t_thrash_reporters_overridden() {
+  use_fake_cluster; export THRASH=1
+  echo "mon.a mon_osd_min_down_reporters 2" >"$ST/config"
+  m4 thrash; expect 1 "thrash"; says mon_osd_min_down_reporters
+  [[ $(reporters) == "mon.a mon_osd_min_down_reporters 2;" ]] || no "left '$(reporters)'"
+  : >"$ST/config"; touch "$ST/config_fails"
+  m4 thrash; expect 1 "thrash, the setting cannot be read"
+  [[ -z $(reporters) ]] || no "changed what it could not read"
+}
+t_other_checks_leave_reporters() {
+  use_fake_cluster
+  m4 recovery; expect 0 recovery
+  ! grep -Eq "ceph config (set|rm)" "$ST/calls" || no "touched the configuration"
+}
+
+for t in "${@:-$(compgen -A function t_)}"; do
+  for f in $t; do
+    f=t_${f#t_}
+    before=$bad
+    fresh "$f"
+    "$f"
+    unset THRASH
+    cases=$((cases + 1))
+    [[ $bad == "$before" ]] && echo "ok   ${f#t_}" || echo "FAIL ${f#t_}"
+  done
+done
+echo "$cases cases, $bad failures"
+[[ $bad == 0 && $cases -gt 0 ]]

@@ -215,7 +215,9 @@ build/nvosd/rt_test && build/nvosd/store_test
 `scripts/test-cluster.sh` runs a monitor and a manager in podman (data
 under `build/cluster`, monitor port 13300) and nvosd OSDs as processes.
 It shares the 6800-7300 port range with any other Ceph cluster on the
-machine, so run only one at a time.
+machine, so run only one at a time. To remove it: stop each OSD
+(`nvosd-stop ID`, `bluestore-stop ID`), then `down`, then `purge`, which
+deletes the stores and refuses while an OSD still uses one.
 
 ```
 scripts/test-cluster.sh up
@@ -252,9 +254,10 @@ nobody has yet run them from scratch on another machine.
 | --- | --- | --- |
 | Mixed clusters | `scripts/mixed-check.sh` | a pool moved between nvosd and BlueStore OSDs waits, nothing crashes, and it comes back with its data |
 | Unit tests | `rt_test`, `store_test` | runtime and store, including crash and replay |
+| Scripts | `tests/scripts_test.sh` (in `ctest`) | `test-cluster.sh` and `m4-check.sh` report failures and never delete a running OSD's store; against stubs, no cluster needed |
 | Placement | `scripts/m0-check.sh` | CRUSH placement matches Ceph's |
 | RBD | `scripts/m3-check.sh` (pools `nvrbd`, `nvsnap`) | librbd, locks, watch/notify, snapshots |
-| Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9 of one OSD and of all at once, scrub, a primary with unreadable copies, resent writes, thrash; every object checked against a model |
+| Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9 of one OSD and of all at once, scrub, a primary with unreadable copies, resent writes, thrash (with `mon_osd_min_down_reporters` at 1 meanwhile, put back after); every object checked against a model |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
 | Fan-out | `build/nvosd/tools/bench/nvosd-bench --pool nv3 --qd 1 --mode both` | with and without client fan-out |
 | Load | `rados bench`, `rbd bench` | throughput; deep-scrub the pool afterwards |
