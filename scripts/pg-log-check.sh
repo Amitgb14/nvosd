@@ -111,28 +111,46 @@ new_pool() {
   PG=$(c osd map $POOL x -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["pgid"])')
   affinity "$A"
   wait_clean "a new pool"
-  # The old one's objects go in the background, and these stores are small.
-  for _ in $(seq 60); do ! in_use && return; sleep 1; done
-  fail "the objects of the pool before are still there"
 }
-# Whether an OSD (it reports its fullest core) has more in use than at the start,
-# and 10% of its space.
-in_use() {
-  c osd df -f json | python3 -I -c '
-import json, sys
-sys.exit(not max(n["utilization"] for n in json.load(sys.stdin)["nodes"]) > '"${EMPTY:-101}"')'
-}
-new_pool
-EMPTY=$(c osd df -f json | python3 -I -c 'import json,sys; print(max(n["utilization"] for n in json.load(sys.stdin)["nodes"]) + 10)')
-
 restart_with() {
   EXTRA=("$@")
   for o in "${OSDS[@]}"; do stop "$o"; done
   for o in "${OSDS[@]}"; do start "$o"; done
-  wait_clean "a restart"
+}
+# How many PGs the OSDs have (as each says itself: `osd df` counts what the map
+# gives it) more than the pools there are give them.
+pgs_too_many() {
+  c pg dump -f json 2>/dev/null | python3 -I -c '
+import json, sys
+m = json.load(sys.stdin)["pg_map"]
+if any(p["pgid"].startswith(sys.argv[1] + ".") for p in m["pg_stats"]):
+    print("all")  # the pool is still in the map
+else:
+    print(max(0, sum(o["num_pgs"] for o in m["osd_stats"]) - sum(len(p["acting"]) for p in m["pg_stats"])))' "${PG%%.*}"
+}
+# A step's own pool, on OSDs started with these options: these stores are small.
+# All of the pool before has to go, within a minute, also what a large PG log
+# left behind. (Not by the space in use: objects without data free only the
+# index's, and the store gives that back with its next checkpoint.)
+fresh() {
+  local n
+  c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1
+  for _ in $(seq 60); do
+    n=$(pgs_too_many)
+    [[ $n == 0 ]] && break
+    sleep 1
+  done
+  [[ $n == 0 ]] || fail "the PG of the pool before is still on OSDs: $n"
+  restart_with "$@"
+  for o in "${OSDS[@]}"; do
+    n=$(grep -oE 'mounted: [0-9]+ objects' "build/osd$o.log" | grep -oE '[0-9]+' | sort -n | tail -1)
+    ((n < 100)) || fail "osd.$o: $n objects of the pool before are still there"
+  done
+  new_pool
 }
 # All of a step's entries, whatever the number of PGs makes of the default.
 LONG=(--osd-min-pg-log-entries 8000 --osd-max-pg-log-entries 8000)
+new_pool
 
 if [[ $WHAT == all || $WHAT == behind ]]; then
   stop "$X"
@@ -156,8 +174,7 @@ if [[ $WHAT == all || $WHAT == primary ]]; then
   wait_clean "back to osd.$A"
 fi
 if [[ $WHAT == all || $WHAT == divergent ]]; then
-  restart_with "${LONG[@]}"
-  new_pool
+  fresh "${LONG[@]}"
   py make lost 7600 || fail "writes"
   stop "$A"; stop "$B"  # osd.$X alone takes writes that nobody will have
   wait_active "osd.$X alone"
@@ -175,8 +192,7 @@ if [[ $WHAT == all || $WHAT == divergent ]]; then
   ok "7600 divergent objects"
 fi
 if [[ $WHAT == all || $WHAT == killed ]]; then
-  restart_with
-  new_pool
+  fresh
   stop "$X"
   py make killed 7000 || fail "writes"
   cut=0
@@ -196,10 +212,9 @@ if [[ $WHAT == all || $WHAT == killed ]]; then
   ok "SIGKILL while a log is written ($cut of 12)"
 fi
 if [[ $WHAT == all || $WHAT == strays ]]; then
-  restart_with --osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1
   # Few others in the PG: backfill goes by ranges of 64 of the primary's objects,
   # and all of these are to be in one.
-  new_pool
+  fresh --osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1
   py make strays 9000 || fail "writes"
   stop "$X"
   py drop strays 9000 || fail "deletes"
@@ -213,8 +228,7 @@ if [[ $WHAT == all || $WHAT == strays ]]; then
   ok "9000 objects that a backfill removes"
 fi
 if [[ -n $OLD && ( $WHAT == all || $WHAT == older ) ]]; then
-  restart_with "${LONG[@]}"
-  new_pool
+  fresh "${LONG[@]}"
   py make older 7600 || fail "writes"
   stop "$A"; stop "$B"
   wait_active "osd.$X alone"
