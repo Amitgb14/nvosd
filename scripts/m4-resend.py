@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Resent writes, for m4-check.sh (runs in the test cluster's mon container):
-#   m4-resend.py POOL OBJECT append|check|mixed
+#   m4-resend.py POOL OBJECT append|check|mixed|stream
 # Queues writes on one object while one of its replicas is stalled, cuts
 # this client's connections to the OSDs twice, so that librados sends them
 # all again, and checks that each was applied exactly once, in order.
@@ -8,15 +8,21 @@
 #   check   appends that first compare the object's start: they read, so each
 #           waits for the one before, most of them for the object's lock
 #   mixed   both in turn
-import atexit, json, os, socket, sys, time
+#   stream  both in turn, for 6 s without a break, and no connection is cut:
+#           for an interval change meanwhile. The client asks for the newest map
+#           all the time, so that it has the new one before the OSD does
+import atexit, json, os, socket, sys, threading, time
 import rados
 
 pool, name, kind = sys.argv[1:4]
-N = 40  # more than the OSD lets commit at once on one object
+STREAM = kind == "stream"
+N = 100000 if STREAM else 40  # more than the OSD lets commit at once on one object
 c = rados.Rados(conffile="/etc/ceph/ceph.conf")
 # On every way out, before the process takes its memory down: librados' threads
 # read its options, and one that finds them gone ends us with an exception.
 atexit.register(c.shutdown)
+if STREAM:
+    c.conf_set("objecter_inflight_ops", "1000000")  # do not wait for the first ones
 c.connect()
 io = c.open_ioctx(pool)
 atexit.register(io.close)
@@ -47,14 +53,31 @@ def cut(ports):
     return n
 
 
+stop = threading.Event()
+
+
+def newest_map():
+    while not stop.is_set():
+        c.wait_for_latest_osdmap()
+        time.sleep(0.0005)
+
+
 ports = osd_ports()
+if STREAM:
+    t = threading.Thread(target=newest_map, daemon=True)
+    t.start()
+    atexit.register(lambda: (stop.set(), t.join()))  # before the shutdown above
 t0 = time.time()
 START = b"start;"  # the caller has written it
 ops, want = [], START
 for i in range(N):
-    rec = b"%04d;" % i
+    if STREAM:
+        if time.time() > t0 + 6:
+            break
+        time.sleep(0.0005)
+    rec = b"%06d;" % i
     want += rec
-    if kind == "append" or (kind == "mixed" and i % 2 == 0):
+    if kind == "append" or (kind in ("mixed", "stream") and i % 2 == 0):
         ops.append(io.aio_append(name, rec))
     else:
         with rados.WriteOpCtx() as op:
@@ -62,14 +85,15 @@ for i in range(N):
             op.append(rec)
             ops.append(io.operate_aio_write_op(op, name))
 cuts = 0
-for _ in range(2):
+for _ in range(0 if STREAM else 2):
     time.sleep(0.5)
     cuts += cut(ports)
 waiting = sum(not o.is_complete() for o in ops)
 errs = []
-if not cuts:
+N = len(ops)
+if not cuts and not STREAM:
     errs.append("no connection to cut")
-if not waiting:
+if not waiting and not STREAM:
     errs.append("no write was waiting: nothing was resent")
 for i, o in enumerate(ops):
     end = time.time() + 60
@@ -79,7 +103,7 @@ for i, o in enumerate(ops):
         sys.exit("FAIL write %d did not finish" % i)
     if o.get_return_value() < 0:
         errs.append("write %d: error %d" % (i, o.get_return_value()))
-got = io.read(name, 1 << 20)
+got = io.read(name, 1 << 22)
 if got != want:
     recs = got.split(b";")[1:-1]
     errs.append("%d records in the object, want %d; more than once: %d; %s" %
