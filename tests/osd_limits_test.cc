@@ -417,6 +417,23 @@ TEST_F(LimitsTest, WriteSameRepeatsTheUnit) {
   });
 }
 
+// A write trims no more of the PG log than kRecordRoom has room for.
+TEST(LogTrim, Options) {
+  EXPECT_EQ(log_trim(0, 0, 100, 10000), 0u);
+  EXPECT_EQ(log_trim(3000, 3000, 100, 10000), 0u);
+  EXPECT_EQ(log_trim(3099, 3000, 100, 10000), 0u);
+  EXPECT_EQ(log_trim(3100, 3000, 100, 10000), 100u);
+  EXPECT_EQ(log_trim(3001, 3000, 0, 10000), 1u);
+  EXPECT_EQ(log_trim(13000, 3000, 100, 10000), 10000u);
+  EXPECT_EQ(log_trim(13001, 3000, 100, 10000), 10000u);
+  EXPECT_EQ(log_trim(500000, 3000, 100, 200000), kMaxLogTrim);
+  EXPECT_EQ(log_trim(UINT64_MAX, 0, 100, UINT64_MAX), kMaxLogTrim);
+  EXPECT_EQ(log_trim(500000, 3000, UINT64_MAX, UINT64_MAX), 0u);
+  EXPECT_EQ(log_trim(500000, 3000, 100, 50), 50u);  // they contradict each other: the most wins
+  EXPECT_EQ(log_trim(500000, 3000, 100, 0), 0u);
+  EXPECT_EQ(log_trim(500000, 3000, 20000, 200000), kMaxLogTrim);
+}
+
 TEST_F(LimitsTest, OffsetsAndClassMethods) {
   run([&]() -> rt::Task<void> {
     const uint64_t object = 128 * kMiB;

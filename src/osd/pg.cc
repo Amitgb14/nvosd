@@ -1,4 +1,5 @@
 #include "osd/pg.h"
+#include "osd/write_limits.h"
 
 #include "net/fanout.h"
 
@@ -687,11 +688,9 @@ eversion_t PG::calc_trim_to() {
   auto* cct = osd_.cct();
   eversion_t limit = std::min({pglog.get_head(), pglog.get_can_rollback_to(),
                                ps_.get_pg_committed_to()});
-  if (limit == eversion_t() || log.size() <= target) return trim_to_;
-  uint64_t num = std::min<uint64_t>(log.size() - target, cct->_conf->osd_pg_log_trim_max);
-  if (num < cct->_conf->osd_pg_log_trim_min &&
-      cct->_conf->osd_pg_log_trim_max >= cct->_conf->osd_pg_log_trim_min)
-    return trim_to_;
+  const uint64_t num = log_trim(log.size(), target, cct->_conf->osd_pg_log_trim_min,
+                                cct->_conf->osd_pg_log_trim_max);
+  if (limit == eversion_t() || num == 0) return trim_to_;
   auto it = log.begin();
   std::advance(it, num - 1);
   trim_to_ = std::max(trim_to_, std::min(it->version, limit));
