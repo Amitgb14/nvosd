@@ -1,0 +1,505 @@
+// How large a client's write may be (osd/write_limits.h), as the ops and class
+// methods meet it in OpCtx: on a real store with the smallest log an OSD has.
+#include <gtest/gtest.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <random>
+
+#include "global/global_init.h"
+#include "global/global_context.h"
+#include "objclass/objclass.h"
+#include "osd/objclass.h"
+#include "osd/op_ctx.h"
+#include "rt/reactor.h"
+#include "store/ceph_txn.h"
+
+using namespace nvosd;
+using namespace nvosd::osd;
+using store::Store;
+using store::Txn;
+
+namespace {
+
+boost::intrusive_ptr<CephContext> g_ctx;
+constexpr uint64_t kMiB = 1 << 20;
+
+ceph::bufferlist data(uint64_t n, char c = 'd') {
+  ceph::bufferlist b;
+  b.append(std::string(n, c));
+  return b;
+}
+
+class Conf {  // options for one test
+ public:
+  Conf(const std::string& k, const std::string& v) : k_(k) {
+    EXPECT_EQ(g_ctx->_conf.get_val(k, &old_), 0);
+    EXPECT_EQ(g_ctx->_conf.set_val(k, v), 0) << k << "=" << v;
+    g_ctx->_conf.apply_changes(nullptr);
+  }
+  ~Conf() {
+    g_ctx->_conf.set_val(k_, old_);
+    g_ctx->_conf.apply_changes(nullptr);
+  }
+
+ private:
+  std::string k_, old_;
+};
+
+WriteLimits limits() { return WriteLimits(g_ctx->_conf); }
+
+TEST(WriteLimits, Extents) {
+  const uint64_t max = 128 * kMiB;  // osd_max_object_size's default
+  const auto l = limits();
+  ASSERT_EQ(l.object_size, max);
+  EXPECT_EQ(l.check_extent(0, 0), 0);
+  EXPECT_EQ(l.check_extent(0, max - 1), 0);
+  EXPECT_EQ(l.check_extent(0, max), 0);
+  EXPECT_EQ(l.check_extent(0, max + 1), -EFBIG);
+  EXPECT_EQ(l.check_extent(max - 1, 1), 0);
+  EXPECT_EQ(l.check_extent(max - 1, 2), -EFBIG);
+  EXPECT_EQ(l.check_extent(max, 0), -EFBIG);  // as in Ceph
+  // Near 2^64, where the sum is small again.
+  EXPECT_EQ(l.check_extent(UINT64_MAX, 0), -EFBIG);
+  EXPECT_EQ(l.check_extent(UINT64_MAX, 1), -EFBIG);
+  EXPECT_EQ(l.check_extent(UINT64_MAX, UINT64_MAX), -EFBIG);
+  EXPECT_EQ(l.check_extent(4096, UINT64_MAX - 4095), -EFBIG);
+  EXPECT_EQ(l.check_extent(UINT64_MAX - 4095, 4096), -EFBIG);
+  EXPECT_EQ(l.check_extent(1, UINT64_MAX), -EFBIG);
+  // Data made here: one object's worth in a message.
+  EXPECT_EQ(l.check_made(max, 0), 0);
+  EXPECT_EQ(l.check_made(max, 1), -EMSGSIZE);
+  EXPECT_EQ(l.check_made(1, max - 1), 0);
+  EXPECT_EQ(l.check_made(1, max), -EMSGSIZE);
+  EXPECT_EQ(l.check_made(UINT64_MAX, 1), -EMSGSIZE);
+}
+
+TEST(WriteLimits, MessagesAndNames) {
+  const auto l = limits();
+  auto o = [](size_t name, size_t key, size_t ns) {
+    return hobject_t(object_t(std::string(name, 'n')), std::string(key, 'k'), CEPH_NOSNAP, 0, 1, std::string(ns, 's'));
+  };
+  const uint64_t max = 90 * kMiB;
+  EXPECT_EQ(l.check_message(o(1, 0, 0), 0, true), 0);
+  EXPECT_EQ(l.check_message(o(1, 0, 0), max - 1, true), 0);
+  EXPECT_EQ(l.check_message(o(1, 0, 0), max, true), 0);
+  EXPECT_EQ(l.check_message(o(1, 0, 0), max + 1, true), -EMSGSIZE);
+  EXPECT_EQ(l.check_message(o(1, 0, 0), max + 1, false), 0);  // reads
+  EXPECT_EQ(l.check_message(o(2048, 2047, 256), 0, true), 0);
+  EXPECT_EQ(l.check_message(o(2049, 0, 0), 0, true), -ENAMETOOLONG);
+  EXPECT_EQ(l.check_message(o(1, 2049, 0), 0, false), -ENAMETOOLONG);
+  EXPECT_EQ(l.check_message(o(1, 0, 257), 0, true), -ENAMETOOLONG);
+}
+
+TEST(WriteLimits, Options) {
+  const hobject_t o(object_t("o"), "", CEPH_NOSNAP, 0, 1, "");
+  const std::string largest = "9223372036854775807";
+  EXPECT_LT(g_ctx->_conf.set_val("osd_max_write_size", "0"), 0);  // Ceph takes 4 (MiB) and more
+  auto any = limits();
+  any.message = 0;
+  EXPECT_EQ(any.check_message(o, UINT64_MAX, true), 0);
+  {
+    Conf c("osd_max_write_size", "4");
+    EXPECT_EQ(limits().check_message(o, 4 * kMiB, true), 0);
+    EXPECT_EQ(limits().check_message(o, 4 * kMiB + 1, true), -EMSGSIZE);
+  }
+  {
+    Conf c("osd_max_write_size", largest);  // not a small number when it is made bytes
+    EXPECT_EQ(limits().check_message(o, 1ull << 40, true), 0);
+  }
+  {
+    Conf c("osd_max_object_size", "0");  // ceph-osd then takes no write at all, too
+    EXPECT_EQ(limits().check_extent(0, 0), -EFBIG);
+  }
+  {
+    Conf c("osd_max_object_size", largest);  // extents have 32 bits
+    EXPECT_EQ(limits().check_extent(0, UINT32_MAX), 0);
+    EXPECT_EQ(limits().check_extent(1, UINT32_MAX), -EFBIG);
+    EXPECT_EQ(limits().check_extent(UINT64_MAX, 2), -EFBIG);
+  }
+  {
+    Conf c("osd_max_object_name_len", largest);
+    EXPECT_EQ(limits().object_name, 64u << 10);
+  }
+  EXPECT_EQ(limits().check_attr(100, UINT64_MAX), 0);  // osd_max_attr_size: 0, any
+  EXPECT_EQ(limits().check_attr(101, 0), -ENAMETOOLONG);
+  Conf a("osd_max_attr_size", "10"), n("osd_max_attr_name_len", "1000");
+  EXPECT_EQ(limits().check_attr(256, 10), 0);
+  EXPECT_EQ(limits().check_attr(256, 11), -EFBIG);
+  EXPECT_EQ(limits().check_attr(257, 10), -ENAMETOOLONG);  // BlueStore's
+  EXPECT_LT(g_ctx->_conf.set_val("osd_max_attr_size", "-1"), 0);
+  EXPECT_LT(g_ctx->_conf.set_val("osd_max_attr_size", "many"), 0);
+}
+
+class LimitsTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    char p[] = "/var/tmp/nvosd-limits-XXXXXX";
+    int fd = mkstemp(p);
+    ASSERT_GE(fd, 0);
+    close(fd);
+    path = p;
+  }
+  void TearDown() override { unlink(path.c_str()); }
+
+  template <typename F>
+  void run(F&& f) {
+    rt::Reactor r(rt::ReactorOptions{});
+    bool done = false;
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      EXPECT_EQ(co_await Store::mkfs(path, 512 * kMiB, opts), 0);
+      std::string err;
+      st = co_await Store::open(path, opts, &err);
+      EXPECT_TRUE(st) << err;
+      if (st) {
+        co_await f();
+        co_await st->close();
+      }
+      st.reset();
+      done = true;
+    });
+    r.run();
+    ASSERT_TRUE(done);
+  }
+
+  // A client's message, whose ops the test runs by itself.
+  struct Msg {
+    ceph::ref_t<MOSDOp> m;
+    ObjectStore::Transaction t;
+    PG::WriteInfo wi;
+    std::unique_ptr<OpCtx> ctx;
+    OpCtx* operator->() { return ctx.get(); }
+  };
+  std::unique_ptr<Msg> msg(const std::string& name = "o") {
+    auto x = std::make_unique<Msg>();
+    spg_t pg(pg_t(0, 1));
+    x->m = ceph::make_message<MOSDOp>(0, 1, hobject_t(object_t(name), "", CEPH_NOSNAP, 0, 1, ""), pg, 1,
+                                      CEPH_OSD_FLAG_WRITE, 0);
+    x->ctx = std::make_unique<OpCtx>(*st, g_ctx.get(), map, pg, *x->m, nullptr, x->t, x->wi);
+    return x;
+  }
+  // Commits it, as each OSD does, with all else that it adds.
+  rt::Task<int> commit(Msg& x) {
+    Txn t;
+    EXPECT_EQ(store::from_ceph(x.t, &t, nullptr), 0);
+    // The PG's own part, at its largest.
+    std::map<std::string, ceph::bufferlist> log{{"entry", data(8 << 10)}};
+    for (int i = 0; i < 10000; ++i) log["dup_" + std::to_string(i)] = data(180);
+    std::vector<std::string> trimmed;
+    for (int i = 0; i < 10000; ++i) trimmed.push_back("0000000001.00000000000000" + std::to_string(i));
+    const hobject_t meta(object_t(""), "", CEPH_NOSNAP, 0, 1, "");
+    t.omap_setkeys(meta, log);
+    t.omap_rmkeys(meta, trimmed);
+    co_return co_await st->commit(std::move(t));
+  }
+
+  OSDMap map;
+  std::string path;
+  std::unique_ptr<Store> st;
+  store::StoreOptions opts{.durability = store::Durability::kLab, .log_size = kMinLog, .min_log = kMinLog};
+};
+
+// The most omap a message may write: one byte more is refused, and what is let
+// through commits on the smallest log.
+TEST_F(LimitsTest, OmapAroundTheLimit) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(st->max_record(), kMinMaxRecord);
+    auto fits = [&](uint64_t n) {
+      auto x = msg();
+      (*x)->omap_set({{"k", data(n)}});
+      return (*x)->check_record();
+    };
+    uint64_t lo = 0, hi = 2 * kMaxClientRecord;  // lo fits, hi does not
+    EXPECT_EQ(fits(hi), -EMSGSIZE);
+    while (hi - lo > 1) (fits((lo + hi) / 2) == 0 ? lo : hi) = (lo + hi) / 2;
+    EXPECT_GT(lo, 11 * kMiB);  // what an MDS writes at once, and more
+    EXPECT_LT(lo, kMaxClientRecord);
+    for (uint64_t n : {lo - 1, lo}) {
+      auto x = msg();
+      (*x)->omap_set({{"k", data(n)}});
+      EXPECT_EQ((*x)->check_record(), 0);
+      EXPECT_EQ(co_await commit(*x), 0) << n;
+    }
+  });
+}
+
+// Each kind of change counts, in one op or in many small ones.
+TEST_F(LimitsTest, EverythingCounts) {
+  run([&]() -> rt::Task<void> {
+    const std::string longname(2048, 'n');
+    using F = std::function<void(OpCtx&, int)>;
+    struct Case {
+      const char* what;
+      std::string name;
+      int few, many;  // so many ops are let through, so many not
+      F op;
+    };
+    const std::vector<Case> cases{
+        {"omap values", "o", 100, 130, [](OpCtx& c, int i) { c.omap_set({{std::to_string(i), data(100 << 10)}}); }},
+        {"omap keys", "o", 100, 130, [](OpCtx& c, int i) { c.omap_set({{std::to_string(i) + std::string(100 << 10, 'k'), {}}}); }},
+        {"many keys in an op", "o", 1, 12, [](OpCtx& c, int i) {
+           std::map<std::string, ceph::bufferlist> kv;
+           for (int k = 0; k < 60000; ++k) kv[std::to_string(i) + "." + std::to_string(k)] = data(8);
+           c.omap_set(kv);
+         }},
+        {"removed keys", "o", 100, 130, [](OpCtx& c, int i) { c.omap_rm({std::to_string(i) + std::string(100 << 10, 'k')}); }},
+        {"key ranges", "o", 50, 65, [](OpCtx& c, int) { c.omap_rm_range(std::string(100 << 10, 'a'), std::string(100 << 10, 'b')); }},
+        {"omap headers", "o", 100, 130, [](OpCtx& c, int) { c.omap_set_header(data(100 << 10)); }},
+        {"xattrs", "o", 100, 130, [](OpCtx& c, int i) { EXPECT_EQ(c.setattr(user_attr(std::to_string(i)), data(100 << 10)), 0); }},
+        {"removed xattrs", "o", 10000, 100000, [](OpCtx& c, int) { c.rmattr(user_attr(std::string(100, 'x'))); }},
+        {"small writes", "o", 1000, 60000, [](OpCtx& c, int i) { EXPECT_EQ(c.write(uint64_t(i) * 8, data(1)), 0); }},
+        {"the object's name", longname, 1000, 6000, [](OpCtx& c, int) { c.setattr(user_attr("a"), data(1)); }},
+        {"the blocks of a large write", longname, 1, 5, [](OpCtx& c, int i) { EXPECT_EQ(c.write(i * 8 * kMiB, data(8 * kMiB)), 0); }},
+        {"class method, omap", "o", 100, 130, [](OpCtx& c, int i) {
+           std::map<std::string, ceph::bufferlist> kv{{std::to_string(i), data(100 << 10)}};
+           EXPECT_EQ(cls_cxx_map_set_vals(&c, &kv), 0);
+         }},
+        {"class method, a value at a time", "o", 100, 130, [](OpCtx& c, int i) {
+           auto v = data(100 << 10);
+           EXPECT_EQ(cls_cxx_map_set_val(&c, std::to_string(i), &v), 0);
+         }},
+    };
+    for (auto& k : cases)
+      for (int n : {k.few, k.many}) {
+        auto x = msg(k.name);
+        for (int i = 0; i < n; ++i) k.op(*x->ctx, i);
+        (*x)->finish_snaps(SnapContext());
+        EXPECT_EQ((*x)->check_record(), n == k.few ? 0 : -EMSGSIZE) << k.what << ", " << n;
+        if (n == k.few) EXPECT_EQ(co_await commit(*x), 0) << k.what;
+      }
+    // A usual large write is far from it, whatever its alignment.
+    for (uint64_t off : {uint64_t(0), uint64_t(1), uint64_t(4095)}) {
+      auto x = msg();
+      EXPECT_EQ((*x)->write(off, data(90 * kMiB)), 0);
+      EXPECT_EQ((*x)->check_record(), 0) << off;
+    }
+    auto x = msg();  // nothing written, nothing refused
+    EXPECT_EQ((*x)->check_record(), 0);
+  });
+}
+
+// cls_rbd's own method, loaded as the OSD does.
+TEST_F(LimitsTest, ARealClassMethod) {
+  ClassHost host(g_ctx.get(), NVOSD_CLASS_DIR, {});
+  run([&]() -> rt::Task<void> {
+    for (uint64_t n : {kMiB, 11 * kMiB, 13 * kMiB, 30 * kMiB}) {
+      auto x = msg();
+      ceph::bufferlist in, out;
+      encode(std::map<std::string, ceph::bufferlist>{{"k", data(n)}}, in);
+      bool wr = false;
+      EXPECT_EQ(host.call(*x->ctx, "rbd", "metadata_set", in, &out, &wr), 0);
+      EXPECT_TRUE((*x)->writes);
+      EXPECT_EQ((*x)->check_record(), n < kMaxClientRecord ? 0 : -EMSGSIZE) << n;
+      if (n < kMaxClientRecord) EXPECT_EQ(co_await commit(*x), 0);
+    }
+  });
+}
+
+// A snapshot's clone takes little of the log, however much the object has. The
+// SnapSet, which is as long as the client's list of snapshots, does count.
+TEST_F(LimitsTest, ClonesAndSnapSets) {
+  run([&]() -> rt::Task<void> {
+    for (int i = 0; i < 5; ++i) {
+      auto x = msg();
+      (*x)->omap_set({{"k" + std::to_string(i), data(10 * kMiB)}});
+      EXPECT_EQ((*x)->setattr(user_attr("a" + std::to_string(i)), data(kMiB)), 0);
+      EXPECT_EQ((*x)->check_record(), 0);
+      EXPECT_EQ(co_await commit(*x), 0);
+    }
+    {
+      auto x = msg();
+      EXPECT_EQ((*x)->write(0, data(1)), 0);
+      (*x)->finish_snaps(SnapContext(5, {5}));
+      EXPECT_EQ((*x)->check_record(), 0);
+      EXPECT_EQ(co_await commit(*x), 0);
+      hobject_t clone = (*x)->oid;
+      clone.snap = 5;
+      const auto on = st->lookup(clone);
+      EXPECT_TRUE(on);
+      if (on) EXPECT_EQ(st->omap_all(*on).size(), 5u);
+    }
+    {  // back to it: again the clone's all, with no room taken
+      auto x = msg();
+      EXPECT_EQ((*x)->rollback(5), 0);
+      EXPECT_EQ((*x)->check_record(), 0);
+    }
+    for (auto [n, want] : {std::pair(1000, 0), {2000000, -EMSGSIZE}}) {
+      std::vector<snapid_t> snaps;
+      for (int i = n + 5; i > 5; --i) snaps.push_back(i);
+      auto x = msg();
+      EXPECT_EQ((*x)->write(0, data(1)), 0);
+      (*x)->finish_snaps(SnapContext(n + 5, snaps));
+      EXPECT_EQ((*x)->check_record(), want) << n;
+    }
+  });
+}
+
+// WRITESAME and ZERO: sizes are looked at before anything is built.
+TEST_F(LimitsTest, DataMadeFromALength) {
+  run([&]() -> rt::Task<void> {
+    const uint64_t object = 128 * kMiB, message = 90 * kMiB;
+    auto same = [&](uint64_t off, uint64_t len, uint64_t unit) {
+      auto x = msg();
+      const int r = (*x)->write_same(off, len, data(unit));
+      if (r < 0) {
+        EXPECT_TRUE(x->t.empty());
+        EXPECT_FALSE((*x)->writes);
+        EXPECT_FALSE((*x)->exists);
+      } else {
+        EXPECT_EQ((*x)->size, off + len);
+      }
+      return r;
+    };
+    EXPECT_EQ(same(0, 1, 1), 0);
+    EXPECT_EQ(same(0, message, 1), 0);
+    EXPECT_EQ(same(0, message + 1, 1), -EMSGSIZE);
+    EXPECT_EQ(same(object - 4096, 4096, 512), 0);
+    EXPECT_EQ(same(object - 4096, 4608, 512), -EFBIG);
+    for (uint64_t len : {object + 1, uint64_t(1) << 32, uint64_t(1) << 40, UINT64_MAX}) {
+      EXPECT_EQ(same(0, len, 1), -EFBIG) << len;
+      EXPECT_EQ(same(UINT64_MAX - len + 1, len, 1), -EFBIG) << len;  // their sum is 0
+    }
+    {  // what it writes, in one buffer
+      auto x = msg("s");
+      ceph::bufferlist abc;
+      abc.append("a");
+      abc.append(std::string("bc"));
+      EXPECT_EQ((*x)->write_same(1, 3000, abc), 0);
+      EXPECT_EQ(co_await commit(*x), 0);
+      ceph::bufferlist out;
+      EXPECT_EQ(co_await st->read((*x)->oid, 0, UINT64_MAX, &out), 0);
+      std::string want(1, '\0');
+      for (int i = 0; i < 1000; ++i) want += "abc";
+      EXPECT_EQ(out.to_str(), want);
+    }
+    {  // many in one message
+      auto x = msg();
+      EXPECT_EQ((*x)->write_same(0, 64 * kMiB, data(1)), 0);
+      EXPECT_EQ((*x)->write_same(0, 64 * kMiB, data(1)), 0);
+      EXPECT_EQ((*x)->write_same(0, 1, data(1)), -EMSGSIZE);
+      EXPECT_EQ((*x)->zero(0, 1), -EMSGSIZE);
+    }
+    {
+      auto x = msg();
+      EXPECT_EQ((*x)->write(0, data(1000)), 0);
+      EXPECT_EQ((*x)->zero(0, object), 0);  // only up to the object's end
+      EXPECT_EQ(x->wi.bytes_written, 2000u);
+      EXPECT_EQ((*x)->zero(1000, 1), 0);
+      EXPECT_EQ((*x)->size, 1000u);
+      EXPECT_EQ((*x)->zero(0, object + 1), -EFBIG);
+      EXPECT_EQ((*x)->zero(500, UINT64_MAX - 100), -EFBIG);
+      EXPECT_EQ((*x)->zero(UINT64_MAX, 1), -EFBIG);
+    }
+  });
+}
+
+TEST_F(LimitsTest, OffsetsAndClassMethods) {
+  run([&]() -> rt::Task<void> {
+    const uint64_t object = 128 * kMiB;
+    auto x = msg();
+    auto& c = *x->ctx;
+    auto one = data(1);
+    EXPECT_EQ(c.write(object, one), -EFBIG);
+    EXPECT_EQ(c.write(UINT64_MAX, one), -EFBIG);
+    EXPECT_EQ(cls_cxx_write(&c, -1, 1, &one), -EFBIG);  // 2^64 - 1
+    EXPECT_EQ(cls_cxx_setxattr(&c, std::string(101, 'n').c_str(), &one), -ENAMETOOLONG);
+    EXPECT_FALSE(c.writes);  // nothing was changed
+    EXPECT_FALSE(c.exists);
+    EXPECT_TRUE(x->t.empty());
+
+    EXPECT_EQ(c.write(object - 1, one), 0);
+    EXPECT_EQ(c.write(c.size, one), -EFBIG);  // an append to a full object
+    EXPECT_EQ(c.truncate(object - 1), 0);
+    EXPECT_EQ(c.truncate(object), -EFBIG);
+    EXPECT_EQ(c.truncate(UINT64_MAX), -EFBIG);
+    EXPECT_EQ(cls_cxx_truncate(&c, -1), -EFBIG);
+    EXPECT_EQ(cls_cxx_write_zero(&c, 0, -1), -EFBIG);
+    EXPECT_EQ(c.size, object - 1);
+    EXPECT_EQ(cls_cxx_setxattr(&c, std::string(100, 'n').c_str(), &one), 0);
+    Conf small("osd_max_object_size", "1000");
+    auto y = msg();
+    EXPECT_EQ((*y)->write_full(data(1000)), 0);
+    EXPECT_EQ((*y)->write_full(data(1001)), -EFBIG);
+    EXPECT_EQ((*y)->size, 1000u);  // still the first one's
+    co_return;
+  });
+}
+
+// Reads whose offset and length are fields, too: cut to what there is.
+TEST_F(LimitsTest, ReadsPastTheEnd) {
+  run([&]() -> rt::Task<void> {
+    auto x = msg();
+    EXPECT_EQ((*x)->write(0, data(5000)), 0);
+    EXPECT_EQ(co_await commit(*x), 0);
+    auto y = msg();
+    const hobject_t o = (*y)->oid;
+    for (auto [off, len, want] : std::vector<std::array<uint64_t, 3>>{
+             {0, UINT64_MAX, 5000}, {4999, UINT64_MAX, 1}, {5000, 1, 0}, {5000, UINT64_MAX, 0},
+             {UINT64_MAX, 1, 0}, {UINT64_MAX, UINT64_MAX, 0}, {UINT64_MAX - 10, 20, 0}, {1, UINT64_MAX - 1, 4999}}) {
+      ceph::bufferlist a, b;
+      EXPECT_EQ(co_await st->read(o, off, len, &a), 0) << off << " " << len;
+      EXPECT_EQ(a.length(), want) << off << " " << len;
+      EXPECT_EQ((*y)->read_now(off, len, &b), 0);
+      EXPECT_EQ(b.length(), want) << off << " " << len;
+    }
+  });
+}
+
+// fits_in_record's quick answer is never yes where the bound says no, and
+// never wrong otherwise, for transactions of any make.
+TEST(FitsInRecord, AsTheBound) {
+  std::mt19937 rng(7);
+  auto rnd = [&](uint64_t n) { return rng() % n; };
+  const coll_t c{spg_t(pg_t(1, 7))};
+  for (int round = 0; round < 3000; ++round) {
+    ceph::os::Transaction t;
+    std::vector<ghobject_t> os;
+    for (int i = 0; i < 3; ++i)
+      os.emplace_back(hobject_t(object_t(std::string(1 + rnd(round % 2 ? 2000 : 20), 'a' + i)), "", CEPH_NOSNAP, 1, 7, ""));
+    for (uint64_t n = rnd(12); n > 0; --n) {
+      const auto& o = os[rnd(3)];
+      auto v = data(rnd(3000));
+      switch (rnd(9)) {
+        case 0: t.write(c, o, rnd(100000), v.length(), v); break;
+        case 1: t.zero(c, o, rnd(100000), rnd(100000)); break;
+        case 2: t.setattr(c, o, "a", v); break;
+        case 3: {
+          std::map<std::string, ceph::bufferlist, std::less<>> kv;
+          for (uint64_t k = rnd(50); k > 0; --k) kv["x" + std::to_string(k)] = data(rnd(4));
+          t.setattrs(c, o, kv);
+          break;
+        }
+        case 4: {
+          std::map<std::string, ceph::bufferlist> kv;
+          for (uint64_t k = rnd(50); k > 0; --k) kv["x" + std::to_string(k)] = data(rnd(40));
+          t.omap_setkeys(c, o, kv);
+          break;
+        }
+        case 5: t.clone(c, o, os[rnd(3)]); break;
+        case 6: t.omap_rmkeyrange(c, o, std::string(rnd(3000), 'a'), "b"); break;
+        case 7: t.remove(c, o); break;
+        case 8: t.truncate(c, o, rnd(1000)); break;
+      }
+    }
+    Txn txn;
+    ASSERT_EQ(store::from_ceph(t, &txn, nullptr), 0);
+    const uint64_t bound = txn.record_bound();
+    EXPECT_FALSE(store::fits_in_record(t, bound - 1));
+    EXPECT_TRUE(store::fits_in_record(t, bound));
+    EXPECT_TRUE(store::fits_in_record(t, bound + rnd(1 << 20)));
+  }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  ::testing::InitGoogleTest(&argc, argv);
+  std::vector<const char*> args;
+  std::map<std::string, std::string> defaults{
+      {"mon_host", "127.0.0.1:1"}, {"log_file", ""}, {"admin_socket", ""}};
+  g_ctx = global_init(&defaults, args, CEPH_ENTITY_TYPE_OSD, CODE_ENVIRONMENT_UTILITY,
+                      CINIT_FLAG_NO_DEFAULT_CONFIG_FILE | CINIT_FLAG_NO_MON_CONFIG |
+                          CINIT_FLAG_NO_DAEMON_ACTIONS);
+  common_init_finish(g_ctx.get());
+  return RUN_ALL_TESTS();
+}

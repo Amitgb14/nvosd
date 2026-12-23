@@ -1717,6 +1717,14 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // reply, ACK | ONDISK, completes a fan-out request too.)
   bool fanout = false;
 
+  // Names, and the data in all, before anything is done with them.
+  if (int r = WriteLimits(cct_->_conf).check_message(oid, op->get_data_len(), is_write); r < 0) {
+    ldout(cct_, 0) << "refused an op of " << op->get_source() << " on " << oid.oid.name.substr(0, 100)
+                   << " with " << op->get_data_len() << " bytes of data: " << cpp_strerror(r) << dendl;
+    reply(r, eversion_t(), 0);
+    co_return;
+  }
+
   // From begin() on, later ops on the object wait for this one if the
   // interval changes, until it ends or starts again (held.h).
   struct Began {
@@ -2318,37 +2326,36 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           if (o.indata.length() < x.length) { r = -EINVAL; break; }
           ceph::bufferlist d;
           in.copy(x.length, d);
-          ctx.write(x.offset, std::move(d));
+          r = ctx.write(x.offset, std::move(d));
           break;
         }
         case CEPH_OSD_OP_WRITESAME: {
           auto& ws = o.op.writesame;
+          if (!ws.length) break;  // nothing to do, as in Ceph
           if (!ws.data_length || ws.length % ws.data_length || o.indata.length() != ws.data_length) {
             r = -EINVAL;
             break;
           }
-          ceph::bufferlist d;
-          for (uint64_t k = 0; k < ws.length / ws.data_length; ++k) d.append(o.indata);
-          ctx.write(ws.offset, std::move(d));
+          r = ctx.write_same(ws.offset, ws.length, o.indata);
           break;
         }
         case CEPH_OSD_OP_APPEND: {
           if (o.indata.length() < x.length) { r = -EINVAL; break; }
           ceph::bufferlist d;
           in.copy(x.length, d);
-          ctx.write(size, std::move(d));
+          r = ctx.write(size, std::move(d));
           break;
         }
         case CEPH_OSD_OP_WRITEFULL:
-          ctx.write_full(o.indata);
+          r = ctx.write_full(o.indata);
           break;
         case CEPH_OSD_OP_TRUNCATE:
           if (!exists) { r = -ENOENT; break; }
-          ctx.truncate(x.offset);
+          r = ctx.truncate(x.offset);
           break;
         case CEPH_OSD_OP_ZERO:
-          if (!exists) { r = -ENOENT; break; }
-          ctx.zero(x.offset, x.length);
+          r = ctx.limits.check_extent(x.offset, x.length);
+          if (r == 0) r = exists ? ctx.zero(x.offset, x.length) : -ENOENT;
           break;
         case CEPH_OSD_OP_DELETE:
           if (!exists) { r = -ENOENT; break; }
@@ -2359,7 +2366,7 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           in.copy(o.op.xattr.name_len, name);
           ceph::bufferlist v;
           in.copy(o.op.xattr.value_len, v);
-          ctx.setattr(user_attr(name), std::move(v));
+          r = ctx.setattr(user_attr(name), std::move(v));
           break;
         }
         case CEPH_OSD_OP_RMXATTR: {
@@ -2423,8 +2430,9 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
             co.client = m.get_source();
             co.client_addr = conn ? conn->peer_addr() : entity_addr_t();
             co.getxattr = [&](const std::string& n) { return ctx.getattr(user_attr(n)); };
+            int refused = 0;  // a lock too large, or with too long a name
             co.setxattr = [&](const std::string& n, ceph::bufferlist v) {
-              ctx.setattr(user_attr(n), std::move(v));
+              if (int e = ctx.setattr(user_attr(n), std::move(v)); e < 0) refused = e;
             };
             co.rmxattr = [&](const std::string& n) { ctx.rmattr(user_attr(n)); };
             co.xattr_names = [&] {
@@ -2435,7 +2443,8 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
             co.remove = [&] { if (exists) ctx.remove(); };
             const int flags = cls_lock_method_flags(method);
             *is_write = flags > 0 && (flags & CLS_METHOD_WR);
-            return cls_lock_call(method, cin, &o.outdata, co);
+            const int lr = cls_lock_call(method, cin, &o.outdata, co);
+            return lr >= 0 && refused ? refused : lr;
           }, &unmarked_write);
           // The client's caps were checked for what the method says it does.
           // Nothing of the message is applied, FAILOK or not.
@@ -2463,6 +2472,12 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
   }
 
   ctx.finish_snaps(snapc);
+  if (int r = ctx.check_record(); r < 0) {
+    ldout(cct_, 0) << "refused a write of " << m.get_source() << " on " << oid
+                   << ": its omap, xattrs and extents are more than an OSD's log takes at once ("
+                   << kMaxClientRecord << " bytes)" << dendl;
+    co_return r;
+  }
   out->writes = ctx.writes;
   stats_.writes += ctx.data_writes;
   out->info.exists = exists;

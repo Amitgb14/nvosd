@@ -25,4 +25,8 @@ inline constexpr const char* kVersionAttr = "@version";
 // something we do not implement; out is then incomplete.
 int from_ceph(ceph::os::Transaction& t, Txn* out, std::string* err);
 
+// Whether t, translated, takes at most `max` bytes of a store's log
+// (Txn::record_bound()). Cheap for the usual small one.
+bool fits_in_record(ceph::os::Transaction& t, uint64_t max);
+
 }  // namespace nvosd::store
