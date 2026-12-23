@@ -22,7 +22,7 @@ enum class FullAction { kRun, kDrop, kEnospc };
 // others get -ENOSPC, or they would wait for ever: FULL_TRY and FULL_FORCE,
 // and class methods that write but are sent as reads (librados' exec()).
 // (ceph-osd lets FULL_TRY through here, and drops the rest.) Deletes run: they
-// free space.
+// free space (see only_deletes()).
 // writes, deletes: what the ops do, whatever op_flags say.
 inline FullAction full_action(double used, float failsafe_conf, bool writes, bool deletes,
                               unsigned op_flags) {
@@ -31,6 +31,18 @@ inline FullAction full_action(double used, float failsafe_conf, bool writes, boo
   const bool resent = (op_flags & (CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_RWORDERED)) &&
                       !(op_flags & (CEPH_OSD_FLAG_FULL_TRY | CEPH_OSD_FLAG_FULL_FORCE));
   return resent ? FullAction::kDrop : FullAction::kEnospc;
+}
+
+// Whether a message's ops free space and write nothing: `deletes` above. One
+// that writes next to its DELETE could find no space. A class method may write.
+template <typename Ops>
+bool only_deletes(const Ops& ops) {
+  bool deletes = false;
+  for (auto& o : ops) {
+    if (o.op.op == CEPH_OSD_OP_DELETE) deletes = true;
+    else if ((o.op.op & CEPH_OSD_OP_MODE_WR) || o.op.op == CEPH_OSD_OP_CALL) return false;
+  }
+  return deletes;
 }
 
 // The OSD map state bit for a used fraction `ratio` (0..1), given the map's
