@@ -184,6 +184,10 @@ class Index : public PageFetcher {
   // The most blocks the pages of the checkpoints to come can take, for the
   // changes there are and `keys` more, of `bytes` in all.
   uint64_t blocks_needed(uint64_t keys = 0, uint64_t bytes = 0) const;
+  // The same with no changes but those: as after a checkpoint.
+  uint64_t blocks_for(uint64_t keys, uint64_t bytes) const;
+  // Blocks of obsolete(): they are free once the checkpoint is done.
+  uint64_t obsolete_blocks() const { return obsolete_blocks_; }
 
   // Every page of the tree: its blocks to `mark`; what is wrong to `problem`.
   rt::Task<void> check_pages(std::function<void(const PageRef&)> mark,
@@ -278,6 +282,7 @@ class Index : public PageFetcher {
   uint64_t limit_ = 256ull << 20, balanced_at_ = 0;
   Root root_, merged_;
   std::vector<PageRef> obsolete_;
+  uint64_t obsolete_blocks_ = 0;
   Layer live_;
   std::unique_ptr<Layer> frozen_, retired_;
   uint64_t next_nid_ = 1, objects_ = 0;

@@ -186,16 +186,20 @@ void Index::grow(Onode& on, int64_t bytes) {
   changed();
 }
 
+uint64_t Index::blocks_for(uint64_t keys, uint64_t bytes) const {
+  if (keys == 0) return 0;
+  // Each changed entry can rewrite a leaf as two, and the pages above it; new
+  // entries fill pages half at least. At most every page of the tree is
+  // written again, as two. A leaf that is rewritten takes one block: those
+  // that take more hold one large entry, and a merge keeps them (merge_leaf).
+  // A page above can be larger: a large page in many runs has a long reference.
+  static_assert(Page::kTarget == kPageBlock);
+  const uint64_t above = std::min(3 * keys, root_.blocks / 16 + 4) * (1 + root_.largest / 512);
+  return std::min(2 * keys + 2 * above, 2 * root_.blocks) + bytes / (kPageBlock / 2) + 16;
+}
 uint64_t Index::blocks_needed(uint64_t more_keys, uint64_t more_bytes) const {
-  auto of = [&](uint64_t keys, uint64_t bytes) -> uint64_t {
-    if (keys == 0) return 0;
-    // Each changed entry can rewrite a leaf as two, and the pages above it;
-    // new entries fill pages half at least. At most every page of the tree
-    // is written again, as two.
-    const uint64_t above = std::min(3 * keys, root_.blocks / 16 + 4);
-    return std::min(2 * keys * root_.largest + 2 * above, 2 * root_.blocks) + bytes / (kPageBlock / 2) + 16;
-  };
-  return of(live_.keys + more_keys, live_.bytes + more_bytes) + (frozen_ ? of(frozen_->keys, frozen_->bytes) : 0);
+  return blocks_for(live_.keys + more_keys, live_.bytes + more_bytes) +
+         (frozen_ ? blocks_for(frozen_->keys, frozen_->bytes) : 0);
 }
 
 // ------------------------------------------------------------------ pages
@@ -836,6 +840,7 @@ void Index::freeze() {
   last_ = live_.objects.end();
   merged_ = root_;
   obsolete_.clear();
+  obsolete_blocks_ = 0;
   changed();
 }
 
@@ -1031,6 +1036,7 @@ class Merger {
     bool open = false;
     bool cache = false;  // its pages go in the cache: they replace some that were
     std::vector<Child> pages;
+    std::string kept;  // the entry of the last page, if that is one of the old tree
 
     // Pages from here on hold keys from lo.
     void begin(const std::string& lo) {
@@ -1039,6 +1045,10 @@ class Merger {
       cache = level > 0;
     }
     void add(std::string k, std::string v) {
+      if (e.empty() && !kept.empty()) {
+        first = parting(kept, k);
+        kept.clear();
+      }
       e.emplace_back(std::move(k), std::move(v));
       bytes += Page::entry_size(e.back());
       // Entries that share a long prefix take less: see what fits. If all do
@@ -1046,6 +1056,25 @@ class Merger {
       // key of the next page from it.
       if (bytes > 6 * Page::kTarget || size(uint32_t(e.size())) > 2 * Page::kTarget)
         if (const uint32_t n = fit(); n < e.size()) cut(n);
+    }
+    // A leaf of the old tree that holds one entry, k, becomes a page of this
+    // one as it is.
+    void keep(const std::string& k, PageRef r) {
+      if (!e.empty()) {
+        const std::string lo = parting(e.back().first, k);
+        flush();
+        first = lo;
+      } else if (!kept.empty()) {
+        first = parting(kept, k);
+      }
+      pages.push_back({first, std::move(r)});
+      kept = k;
+    }
+    // The shortest key that parts a from z, which is higher.
+    static std::string parting(const std::string& a, const std::string& z) {
+      size_t i = 0;
+      while (i < a.size() && a[i] == z[i]) ++i;
+      return z.substr(0, i + 1);
     }
     // The size of a page of the first n.
     uint64_t size(uint32_t n) const {
@@ -1080,19 +1109,15 @@ class Merger {
       if (n < e.size()) {
         // The shortest key that parts this page from the next. (Above the
         // leaves the whole one: the last child here has keys past its own.)
-        const std::string &a = e[n - 1].first, &z = e[n].first;
-        size_t i = 0;
-        while (i < a.size() && a[i] == z[i]) ++i;
-        first = level ? z : z.substr(0, i + 1);
+        first = level ? e[n].first : parting(e[n - 1].first, e[n].first);
       }
       c.ref = m.write(level, e.data(), n, cache);
       for (uint32_t i = 0; i < n; ++i) bytes -= Page::entry_size(e[i]);
       e.erase(e.begin(), e.begin() + n);
       pages.push_back(std::move(c));
     }
-    // No more for now: all to pages, which go to *out. Two pages' worth is
-    // halved, so that both have room.
-    void end(std::vector<Child>* out) {
+    // All to pages. Two pages' worth is halved, so that both have room.
+    void flush() {
       while (!e.empty()) {
         uint32_t n = fit();
         if (n < e.size()) {
@@ -1106,8 +1131,13 @@ class Merger {
         }
         cut(n);
       }
+    }
+    // No more for now: they go to *out.
+    void end(std::vector<Child>* out) {
+      flush();
       for (auto& p : pages) out->push_back(std::move(p));
       pages.clear();
+      kept.clear();
       open = false;
     }
   };
@@ -1130,6 +1160,7 @@ class Merger {
   }
   void drop(const PageRef& r) {
     ix_.merged_.blocks -= r.blocks();
+    ix_.obsolete_blocks_ += r.blocks();
     ix_.obsolete_.push_back(r);
   }
   static void add_child(Builder& b, Child& c) {
@@ -1241,7 +1272,13 @@ class Merger {
     PagePtr p = co_await load(r);
     if (p->level() != b->level) fatal("page " + std::to_string(r.id) + " is of another level");
     if (p->level() == 0) {
-      if (int rc = co_await merge_leaf(p.get(), hi, b); rc < 0) co_return rc;
+      bool kept = false;
+      if (int rc = co_await merge_leaf(p.get(), hi, b, &r, &kept); rc < 0) co_return rc;
+      if (kept) {
+        if (!ok_) co_return -ENOSPC;
+        if (io_.due()) co_return co_await io_.pause();
+        co_return 0;
+      }
     } else {
       Builder kids(*this, p->level() - 1);
       std::vector<Child> out;
@@ -1287,8 +1324,12 @@ class Merger {
     co_return 0;
   }
 
-  // A leaf's entries (null: none) and the changes below hi.
-  rt::Task<int> merge_leaf(const Page* p, const std::string* hi, Builder* b) {
+  // A leaf's entries (null: none) and the changes below hi. A leaf of more than
+  // a block has one entry; when that does not change, the leaf (ref) stays and
+  // *kept is set: a small change next to a large value does not write the value
+  // again, and needs no room for it.
+  rt::Task<int> merge_leaf(const Page* p, const std::string* hi, Builder* b, const PageRef* ref = nullptr,
+                           bool* kept = nullptr) {
     using Change = ChangeStream::Change;
     uint32_t i = 0, n = p ? p->size() : 0, steps = 0;
     std::string key;
@@ -1297,7 +1338,14 @@ class Merger {
       const Change* c = ch_.peek();
       if (c && hi && c->key >= *hi) c = nullptr;
       if (i < n && (!c || key < c->key)) {
-        if (!removed(key)) b->add(std::move(key), std::string(p->value(i)));
+        if (!removed(key)) {
+          if (ref && n == 1 && ref->blocks() > 1) {
+            b->keep(key, *ref);
+            *kept = true;
+          } else {
+            b->add(std::move(key), std::string(p->value(i)));
+          }
+        }
         if (++i < n) key = p->key(i);
         continue;
       }
@@ -1356,6 +1404,7 @@ rt::Task<int> Index::merge() {
 std::vector<PageRef> Index::switch_to_merged() {
   root_ = merged_;
   for (auto& r : obsolete_) pages_.erase(r.id);
+  obsolete_blocks_ = 0;
   retired_ = std::move(frozen_);
   changed();
   return std::exchange(obsolete_, {});
