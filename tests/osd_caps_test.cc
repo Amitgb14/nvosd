@@ -1,5 +1,5 @@
-// Client capabilities against ops (src/osd/op_caps.h), and what the class
-// host says of class methods.
+// Client capabilities against ops (src/osd/op_caps.h), what the class host
+// says of class methods, and what a message may do besides its caps.
 #include <gtest/gtest.h>
 
 #include <thread>
@@ -10,6 +10,9 @@
 #include "osd/cls_lock.h"
 #include "osd/objclass.h"
 #include "osd/op_caps.h"
+#include "osd/op_ctx.h"
+#include "rt/reactor.h"
+#include "store/store.h"
 
 using namespace nvosd::osd;
 
@@ -436,6 +439,121 @@ TEST(ClassHostTest, Lists) {
   EXPECT_EQ(with("", "rbd", &allowed), -EPERM);
   EXPECT_EQ(with("rbdx lock", "", &allowed), -EPERM);
   EXPECT_FALSE(allowed);
+}
+
+// ---- a message's view of its object
+
+using namespace nvosd;
+
+class OpTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    char p[] = "/var/tmp/nvosd-caps-XXXXXX";
+    int fd = mkstemp(p);
+    ASSERT_GE(fd, 0);
+    ::close(fd);
+    path = p;
+  }
+  void TearDown() override { ::unlink(path.c_str()); }
+  // Run f with an empty store.
+  template <typename F>
+  void run(F f) {
+    rt::Reactor r;
+    reactor = &r;
+    bool done = false;
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      store::StoreOptions o{.durability = store::Durability::kLab, .log_size = 4 << 20};
+      EXPECT_EQ(co_await store::Store::mkfs(path, 64 << 20, o), 0);
+      std::string err;
+      st = co_await store::Store::open(path, o, &err);
+      EXPECT_TRUE(st) << err;
+      if (st) {
+        co_await f();
+        co_await st->close();
+        st.reset();
+      }
+      done = true;
+    });
+    r.run();
+    EXPECT_TRUE(done);
+  }
+  struct Msg {
+    ceph::ref_t<MOSDOp> m;
+    ObjectStore::Transaction t;
+    PG::WriteInfo wi;
+    std::unique_ptr<OpCtx> ctx;
+  };
+  std::unique_ptr<Msg> msg(const std::string& name, int64_t pool = 1) {
+    auto x = std::make_unique<Msg>();
+    spg_t pg(pg_t(0, pool));
+    x->m = ceph::make_message<MOSDOp>(0, 1, hobject_t(object_t(name), "", CEPH_NOSNAP, 0, pool, ""), pg,
+                                      1, 0, 0);
+    x->ctx = std::make_unique<OpCtx>(*st, g_ctx.get(), map, x->m->get_spg(), *x->m, nullptr, x->t, x->wi);
+    return x;
+  }
+  static ceph::bufferlist data(const std::string& s) {
+    ceph::bufferlist b;
+    b.append(s);
+    return b;
+  }
+  std::string path;
+  OSDMap map;
+  rt::Reactor* reactor = nullptr;
+  std::unique_ptr<store::Store> st;
+};
+
+// As cls_rbd's trash_list on a value that is no trash entry: the message's
+// earlier write was forgotten, and answered as done.
+TEST_F(OpTest, MethodThatThrows) {
+  run([&]() -> rt::Task<void> {
+    auto throws = [](bool* wr) -> int {
+      *wr = false;
+      std::string s;
+      ceph::bufferlist none;
+      auto p = none.cbegin();
+      ceph::decode(s, p);
+      return 0;
+    };
+    bool unmarked = true;
+    auto x = msg("a");
+    x->ctx->write(0, data("x"));
+    EXPECT_EQ(run_method(*x->ctx, throws, &unmarked), -EINVAL);
+    EXPECT_TRUE(x->ctx->writes);
+    EXPECT_FALSE(unmarked);
+    // Nothing written before: nothing after.
+    auto y = msg("a");
+    EXPECT_EQ(run_method(*y->ctx, throws, &unmarked), -EINVAL);
+    EXPECT_FALSE(y->ctx->writes);
+    EXPECT_FALSE(unmarked);
+    // It wrote, then threw: that shows.
+    auto z = msg("a");
+    EXPECT_EQ(run_method(*z->ctx, [&](bool* wr) {
+      z->ctx->write(0, data("x"));
+      return throws(wr);
+    }, &unmarked), -EINVAL);
+    EXPECT_TRUE(unmarked);
+    co_return;
+  });
+}
+
+TEST_F(OpTest, MethodThatWrites) {
+  run([&]() -> rt::Task<void> {
+    for (bool before : {false, true})
+      for (bool writes : {false, true})
+        for (bool marked : {false, true}) {
+          auto x = msg("a");
+          if (before) x->ctx->write(0, data("x"));
+          bool unmarked = false;
+          EXPECT_EQ(run_method(*x->ctx, [&](bool* wr) {
+            *wr = marked;
+            if (writes) x->ctx->setattr("_k", data("v"));
+            return 7;
+          }, &unmarked), 7);
+          EXPECT_EQ(unmarked, writes && !marked);
+          EXPECT_EQ(x->ctx->writes, before || writes);
+        }
+    co_return;
+  });
 }
 
 }  // namespace

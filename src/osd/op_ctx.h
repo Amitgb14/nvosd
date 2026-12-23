@@ -85,11 +85,11 @@ struct NotifyAck {
 
 class OpCtx {
  public:
-  OpCtx(store::Store& store, CephContext* cct, const OSDMap& map, PG& pg, MOSDOp& m,
+  OpCtx(store::Store& store, CephContext* cct, const OSDMap& map, spg_t pgid, MOSDOp& m,
         std::shared_ptr<net::Msgr2Conn> conn, ObjectStore::Transaction& t, PG::WriteInfo& wi)
       : store(store), cct(cct), map(map), m(m), conn(std::move(conn)), oid(m.get_hobj()),
-        on(store.lookup(oid)), t_(t), c_(pg.pgid()),
-        g_(oid, ghobject_t::NO_GEN, pg.pgid().shard), wi(wi) {
+        on(store.lookup(oid)), t_(t), c_(pgid),
+        g_(oid, ghobject_t::NO_GEN, pgid.shard), wi(wi) {
     snapset = load_snapset(on);
     whiteout_ = is_whiteout(on);
     exists = on != nullptr && !whiteout_;
@@ -380,5 +380,24 @@ class OpCtx {
   bool omap_cleared_ = false;
   std::map<std::string, std::optional<ceph::bufferlist>> attr_changes_;  // store names
 };
+
+// Runs a class method on ctx: call(&marked_wr) returns its result, and says
+// first whether the method is marked as writing. *unmarked_write: it changed
+// the object though it is not. That, and ctx.writes for the message's earlier
+// ops, hold also when the method throws on data it cannot decode (-EINVAL).
+template <typename F>
+int run_method(OpCtx& ctx, F&& call, bool* unmarked_write) {
+  const bool wrote = std::exchange(ctx.writes, false);
+  bool marked_wr = false;
+  int r;
+  try {
+    r = call(&marked_wr);
+  } catch (const ceph::buffer::error&) {
+    r = -EINVAL;
+  }
+  *unmarked_write = ctx.writes && !marked_wr;
+  ctx.writes |= wrote;
+  return r;
+}
 
 }  // namespace nvosd::osd
