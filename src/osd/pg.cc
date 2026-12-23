@@ -576,7 +576,7 @@ ceph::ref_t<MOSDRepOp> PG::make_repop(const Repop& r, pg_shard_t to) {
 
 rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, utime_t mtime,
                                ObjectStore::Transaction t, const WriteInfo& w, eversion_t* v,
-                               version_t* uv, FanOut* fo, uint64_t size) {
+                               version_t* uv, const store::Need& need, FanOut* fo) {
   if (deleted_ || !ps_.is_primary() || !ps_.is_active()) co_return kCancelled;
   const pg_info_t& info = ps_.get_info();
   coll_t coll(pgid_);
@@ -587,7 +587,7 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   r->oid = oid;
   r->reqid = reqid;
   r->fo = fo;
-  r->size = size;
+  r->size = need.size();
   r->v = eversion_t(get_osdmap_epoch(), info.last_update.version + 1);
   r->lc = info.last_complete;
   r->epoch = get_osdmap_epoch();
@@ -639,7 +639,7 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   for (auto& s : ps_.get_acting_recovery_backfill()) {
     r->waiting.insert(s);
     if (s != whoami_) {
-      peer_room_.sent(s, size);
+      peer_room_.sent(s, r->size);
       if (!should_send_op(s, oid)) {
         osd_.send_to_osd(s.osd, make_repop(*r, s));
       } else {
@@ -670,7 +670,7 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   }));
   repops_[r->tid] = r;
   mark();
-  osd_.queue_transaction(*this, std::move(t));
+  osd_.queue_transaction(*this, std::move(t), {}, &need);
   mark();
   if (g_lat_enabled) {
     auto us = [&](int i) {
@@ -791,26 +791,26 @@ void PG::cancel_repops() {
 }
 
 PeerRoom<pg_shard_t>::Go PG::peers_have_room(const hobject_t& oid, uint64_t size) const {
-  using Room = PeerRoom<pg_shard_t>;
-  auto go = Room::Go::kYes;
+  using Go = PeerRoom<pg_shard_t>::Go;
+  auto go = Go::kYes;
   const auto now = std::chrono::steady_clock::now();
   const auto& map = ps_.get_osdmap();
   for (auto& s : ps_.get_acting_recovery_backfill()) {
     if (s == whoami_ || !should_send_op(s, oid)) continue;  // (such gets a log entry only)
-    const unsigned bits = map->exists(s.osd) ? full_bits(map->get_state(s.osd)) : 0;
-    const auto r = peer_room_.check(s, size,
-                                    bits == CEPH_OSD_FULL ? Room::Map::kFull
-                                    : bits                ? Room::Map::kNearfull
-                                                          : Room::Map::kFine,
-                                    now);
-    if (r == Room::Go::kFull) return r;
-    if (r == Room::Go::kWait) go = r;
+    const auto r = peer_room_.check(s, size, map->exists(s.osd) && (map->get_state(s.osd) & CEPH_OSD_FULL), now);
+    if (r == Go::kNoRoom) return r;
+    if (r == Go::kWait) go = r;
   }
   return go;
 }
-std::shared_ptr<rt::Event> PG::next_repop_ack() {
+rt::Task<void> PG::wait_for_peers() {
+  if (peer_room_.idle()) {
+    co_await osd_.reactor().sleep_for(std::chrono::milliseconds(50));
+    co_return;
+  }
   if (!repop_acked_) repop_acked_ = std::make_shared<rt::Event>();
-  return repop_acked_;
+  auto acked = repop_acked_;
+  co_await acked->wait();
 }
 
 rt::Task<int> PG::wait_for_write(eversion_t v) {
@@ -853,69 +853,13 @@ void PG::reply_repop(const ceph::ref_t<MOSDRepOp>& m, eversion_t lc, bool client
       m.get(), whoami_, 0, get_osdmap_epoch(), m->get_min_epoch(),
       CEPH_OSD_FLAG_ONDISK | (client_acked ? net::kRepAckClient : 0));
   r->set_last_complete_ondisk(lc);
-  r->result = held_repops_.empty() ? osd_.room_result() : room_to_result(0);
+  r->result = osd_.room_result();
   r->set_priority(CEPH_MSG_PRIO_HIGH);
   osd_.send_to_osd(m->get_source().num(), std::move(r));
 }
 
+// It is in the primary's log: our store takes it now, from its reserve if need be.
 void PG::handle_repop(ceph::ref_t<MOSDRepOp> m) {
-  if (!held_repops_.empty()) {
-    held_repops_.push_back(std::move(m));
-    return;
-  }
-  do_repop(std::move(m), false);
-}
-
-// The held repops go in order, each once there is room. Until then their
-// primary waits, and so do its clients, as on a full OSD.
-rt::Task<void> PG::run_held_repops() {
-  auto alive = alive_;
-  Osd* osd = &osd_;
-  store::Store& store = osd->store();
-  bool said = false;
-  while (!held_repops_.empty()) {
-    auto m = held_repops_.front();
-    m->finish_decode();
-    auto old = [&] { return deleted_ || m->map_epoch < ps_.get_info().history.same_interval_since; };
-    store::Txn txn;
-    std::string err;
-    bool good = !old();
-    if (good) try {
-        ObjectStore::Transaction t;
-        auto p = const_cast<ceph::bufferlist&>(m->get_middle()).cbegin();
-        auto d = const_cast<ceph::bufferlist&>(m->get_data()).cbegin();
-        t.decode(m->get_middle().length() != 0 ? p : d, d);
-        good = store::from_ceph(t, &txn, &err) == 0;
-      } catch (const ceph::buffer::error&) {
-        good = false;  // do_repop() says so
-      }
-    std::shared_ptr<void> room;
-    if (good) {
-      store::Need need = co_await store.need(txn);
-      need.accepted = true;
-      while (*alive && !old()) {
-        const auto tail = ps_.get_pg_log().get_tail().version;
-        need.set_log(m->pg_trim_to.version > tail ? m->pg_trim_to.version - tail : 0);
-        if (store.has_room(need)) break;
-        const int r = co_await store.admit(need);
-        if (r == 0 || !*alive) continue;
-        if (r != -ENOSPC) break;  // the commit will say it
-        if (!std::exchange(said, true))
-          std::cerr << "pg " << pgid_ << ": no room for a write of osd." << m->get_source().num() << " to "
-                    << m->poid << ": it waits, and those after it" << std::endl;
-        co_await osd->reactor().sleep_for(std::chrono::milliseconds(100));
-      }
-      if (!*alive) co_return;
-      if (need.clones) room = store.hold(need);
-    }
-    do_repop(m, true);  // (those that come meanwhile see that they must wait)
-    held_repops_.pop_front();
-  }
-  if (said) std::cerr << "pg " << pgid_ << ": no more writes wait for room" << std::endl;
-}
-
-// room: there is.
-void PG::do_repop(ceph::ref_t<MOSDRepOp> m, bool room) {
   m->finish_decode();
   if (deleted_ || m->map_epoch < ps_.get_info().history.same_interval_since) return;  // old interval
   int primary = m->get_source().num();
@@ -925,17 +869,6 @@ void PG::do_repop(ceph::ref_t<MOSDRepOp> m, bool room) {
   if (m->version <= ps_.get_info().last_update) {
     if (!replica_inflight_.count(m->version)) reply_repop(m, ps_.get_info().last_complete);
     return;
-  }
-
-  if (!room) {
-    const uint64_t log = m->logbl.length() + 4096 +
-                         256 * std::max<int64_t>(0, int64_t(m->pg_trim_to.version) -
-                                                        int64_t(ps_.get_pg_log().get_tail().version));
-    if (!osd_.store().has_room_for_any(m->get_middle().length() + m->get_data().length() + log)) {
-      held_repops_.push_back(std::move(m));
-      rt::spawn(run_held_repops());
-      return;
-    }
   }
 
   auto ts0 = ceph::mono_clock::now();

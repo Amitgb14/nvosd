@@ -730,7 +730,8 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
         osd_reqid_t reqid(entity_name_t::OSD(cfg_.whoami), 0, ++trim_tid_ * sh_.nshards + shard_);
         eversion_t v;
         version_t uv;
-        r = co_await pg->submit_write(head, reqid, mtime, std::move(t), w, &v, &uv);
+        const store::Need need = store::need_at_most(t);  // (no clone)
+        r = co_await pg->submit_write(head, reqid, mtime, std::move(t), w, &v, &uv, need);
       }
     }
     if (PG* p = find_pg(pgid)) p->write_finished(head);
@@ -1245,7 +1246,8 @@ PG* Osd::create_pg(const PGCreateInfo& ci) {
   return raw;
 }
 
-void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<void(int)> refused) {
+void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<void(int)> refused,
+                            const store::Need* need) {
   Context* on_applied_sync = t.get_on_applied_sync();
   Context* on_applied = t.get_on_applied();
   Context* on_commit = t.get_on_commit();
@@ -1260,6 +1262,7 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
     std::cerr << "pg " << pg.pgid() << ": " << err << std::endl;
     ceph_abort_msg("PG transaction not supported by the store");
   }
+  if (need) txn.need = *need;
   pg.commit_started();
   spg_t pgid = pg.pgid();
   auto ss0 = ceph::mono_clock::now();
@@ -1979,21 +1982,21 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   }
   // Room for it, here and on the replicas, before the PG log has it: from then
   // on every one of them must commit it. No wait from there to submit_write.
-  std::shared_ptr<void> room;
+  store::Need need;
   if (r >= 0 && w.writes) {
-    const Room got = co_await room_for_write(spg, interval, oid, w.t, &room);
+    const Room got = co_await room_for_write(spg, interval, oid, w.t, &need);
     // The last time it waited before its write is in the log.
     if (accepted->stopped()) {
       unlock_obj(oid, l);
       stop("while it ran");
       co_return;
     }
-    if (got == Room::kNoPeer || got == Room::kNoneHere) {
-      const double used = got == Room::kNoPeer ? 1 : store_->fullness();
-      if (nvosd::full_action(used, cct_->_conf->osd_failsafe_full_ratio, true, false, op->get_flags()) ==
-          nvosd::FullAction::kDrop) {
+    if (got != Room::kYes) {
+      const NoRoom no = no_room(got == Room::kNoneHere, store_->could_fit(need), cct_->_conf->osd_failsafe_full_ratio,
+                                op->get_flags());
+      if (no.say_full) sh_.was_full = true;
+      if (no.action == nvosd::FullAction::kDrop) {
         ++stats_.failsafe_drops;
-        sh_.was_full = true;
         OPTRACE(op, "dropped: no room");
         unlock_obj(oid, l);
         co_return;
@@ -2037,10 +2040,9 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
       unlock_obj(oid, l);
     };
     if (pipelined) w.t.register_on_applied_sync(new LambdaContext([release](int) { release(); }));
-    const uint64_t size = w.t.get_num_bytes();
     int wr = pg ? co_await pg->submit_write(oid, op->get_reqid(), op->get_mtime(),
-                                            std::move(w.t), w.info, &v, &uv,
-                                            fo.on_local ? &fo : nullptr, size)
+                                            std::move(w.t), w.info, &v, &uv, need,
+                                            fo.on_local ? &fo : nullptr)
                 : PG::kCancelled;
     if (pipelined) {
       release();  // no-op if the store already applied it
@@ -2075,7 +2077,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
 
 int32_t Osd::room_result() {
   const uint64_t room = room_share(store_->fullness(), nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio),
-                                   store_->data_size(), pgs_.size());
+                                   store_->data_size(), store_->slack(), pgs_.size());
   if (room == 0) sh_.was_full = true;
   return room_to_result(room);
 }
@@ -2090,7 +2092,7 @@ bool Osd::backfill_full(uint64_t more) const {
 
 // (kYes also when the PG has changed: what follows looks at that.)
 rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t oid, ObjectStore::Transaction& t,
-                                        std::shared_ptr<void>* room) {
+                                        store::Need* need) {
   using Go = PeerRoom<pg_shard_t>::Go;
   auto find = [&]() -> PG* {
     PG* pg = find_pg(spg);
@@ -2098,31 +2100,29 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
   };
   PG* pg = find();
   if (!pg) co_return Room::kYes;
-  const uint64_t size = t.get_num_bytes();
+  *need = store::need_at_most(t);
+  need->set_log(pg->log_to_trim());
   // Nearly always: plenty.
-  if (store_->has_room_for_any(size + 4096 + 256 * pg->log_to_trim()) && pg->peers_have_room(oid, size) == Go::kYes)
+  if (store_->has_room(*need) && (need->frees() || pg->peers_have_room(oid, need->size()) == Go::kYes))
     co_return Room::kYes;
   store::Txn txn;
   std::string err;
   if (store::from_ceph(t, &txn, &err) < 0) co_return Room::kYes;  // queue_transaction() says so
-  store::Need need = co_await store_->need(txn);
-  while ((pg = find())) {
-    if (!need.frees()) {
-      const Go go = pg->peers_have_room(oid, size);
-      if (go == Go::kFull) co_return Room::kNoPeer;
-      if (go == Go::kWait) {
-        auto acked = pg->next_repop_ack();
-        co_await acked->wait();
-        continue;
-      }
+  for (;;) {
+    *need = co_await store_->need(txn);  // (again after each wait: the tree changes)
+    if (!(pg = find())) co_return Room::kYes;
+    need->set_log(pg->log_to_trim());
+    const Go go = need->frees() ? Go::kYes : pg->peers_have_room(oid, need->size());
+    if (go == Go::kNoRoom) co_return Room::kNoPeer;
+    if (go == Go::kWait) {
+      co_await pg->wait_for_peers();
+      continue;
     }
-    need.set_log(pg->log_to_trim());
-    if (store_->has_room(need)) break;
-    if (int r = co_await store_->admit(need); r == -ENOSPC) co_return Room::kNoneHere;
-    else if (r < 0) break;  // the commit will say it
+    if (store_->has_room(*need)) co_return Room::kYes;
+    const int r = co_await store_->admit(*need);
+    if (r == -ENOSPC) co_return Room::kNoneHere;
+    if (r < 0) co_return Room::kYes;  // the commit will say it
   }
-  if (need.clones) *room = store_->hold(need);
-  co_return Room::kYes;
 }
 
 rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> conn,

@@ -31,6 +31,7 @@
 #include "osd/backfill.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/peer_room.h"
+#include "store/store.h"
 #include "osd/PeeringState.h"
 #include "osd/pull.h"
 #include "osd/replies.h"
@@ -139,15 +140,15 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   };
   rt::Task<int> submit_write(const hobject_t& oid, const osd_reqid_t& reqid, utime_t mtime,
                              ObjectStore::Transaction t, const WriteInfo& w, eversion_t* v,
-                             version_t* uv, FanOut* fo = nullptr, uint64_t size = 0);
+                             version_t* uv, const store::Need& need, FanOut* fo = nullptr);
   // A client op resent with a reqid in our log: wait until that write is
   // on disk everywhere (0), or kCancelled.
   rt::Task<int> wait_for_write(eversion_t v);
   void handle_repop_reply(ceph::ref_t<MOSDRepOpReply> m);
-  // Before submit_write: may a write of so many bytes go to the replicas, or
-  // is one's store full? (Not for deletes: they free space.)
+  // Before submit_write: may a write that needs so many bytes (Need::size()) go
+  // to the replicas, or is one's store full? (Not for deletes: they free space.)
   PeerRoom<pg_shard_t>::Go peers_have_room(const hobject_t& oid, uint64_t size) const;
-  std::shared_ptr<rt::Event> next_repop_ack();  // set at one, and when the writes are cancelled
+  rt::Task<void> wait_for_peers();  // for an ack, a while, or until the writes are cancelled
   // How many log entries the next write trims.
   uint64_t log_to_trim() const;
   // As a backfill target: what the primary has more than we.
@@ -420,11 +421,6 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   std::set<eversion_t> replica_inflight_;  // repops being committed here
   PeerRoom<pg_shard_t> peer_room_;
   std::shared_ptr<rt::Event> repop_acked_;
-  // Repops our store has no room for, and those behind them, in order. (The
-  // primary sees to it that this does not happen, but it can be told too late.)
-  std::deque<ceph::ref_t<MOSDRepOp>> held_repops_;
-  rt::Task<void> run_held_repops();
-  void do_repop(ceph::ref_t<MOSDRepOp> m, bool room);
   std::string last_state_;
 };
 

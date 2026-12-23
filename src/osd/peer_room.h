@@ -1,11 +1,15 @@
-// What a PG's primary knows of the room in its peers' stores, so that it sends
-// no write that a replica cannot commit: the replica's log has the write by
-// then, and nobody can take it back.
+// The room for a client's write in the stores of its PG, before the PG log has
+// it. From then on every one of them must take it: a replica commits what its
+// primary has logged at once, from what its store keeps back for that
+// (Store::slack()), and nobody waits for room with a write in the log.
 //
-// A replica says in every MOSDRepOpReply how much more it takes from this PG:
-// its room up to the failsafe ratio, shared among the PGs it is a replica of.
-// It goes in `result`, which ceph-osd and older builds send as 0 and do not
-// look at (they are not asked for room: a ceph-osd that is full stops itself).
+// So a primary sends no more than a replica has room for. The replica says in
+// every MOSDRepOpReply how much more it takes from this PG: a share of its room
+// up to the failsafe ratio. It goes in `result`, which ceph-osd and older builds
+// send as 0 and do not look at (they are not asked for room: a ceph-osd that is
+// full stops itself). A PG whose primary knows nothing, or nothing new, has one
+// write on its way at most; the replica says that it is full early enough for
+// one more from every PG.
 #pragma once
 
 #include <algorithm>
@@ -13,6 +17,8 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+
+#include "osd/full_state.h"
 
 namespace nvosd::osd {
 
@@ -27,30 +33,54 @@ inline bool room_from_result(int32_t result, uint64_t* bytes) {
   *bytes = result == 1 ? 0 : std::max<uint64_t>(uint64_t(result - 2) << 16, 1);
   return true;
 }
-// The share of one PG, of a store of `size` bytes that is `fullness` full. All
-// shares are a quarter of what is left: a PG goes by what it heard last, when
-// there was more, and the others have used theirs since.
-inline uint64_t room_share(double fullness, double failsafe, uint64_t size, size_t pgs) {
-  const double left = std::min(failsafe, 1.0) - fullness;
-  return left <= 0 ? 0 : uint64_t(left * double(size)) / (4 * std::max<size_t>(1, pgs));
+// A write that comes from every PG at once must still fit, up to this size:
+// RBD's, CephFS's and RGW's objects are written in pieces no larger.
+inline constexpr uint64_t kPeerWrite = 4 << 20;
+// The share of one of `pgs` PGs, of a store of `size` bytes that is `fullness`
+// full and takes `slack` more in commits that nobody can refuse. All shares are
+// a quarter of what is left: a PG goes by what it heard last, when there was
+// more, and the others have used theirs since.
+inline uint64_t room_share(double fullness, double failsafe, uint64_t size, uint64_t slack, size_t pgs) {
+  double end = std::min(failsafe, 1.0);
+  pgs = std::max<size_t>(1, pgs);
+  const double most = double(pgs * kPeerWrite), kept = (1 - end) * double(size) + double(slack);
+  // (Not much earlier on a small store with very many PGs: it would hold nothing.)
+  if (most > kept) end -= std::min((most - kept) / double(size), end / 5);
+  const double left = (end - fullness) * double(size);
+  return left <= 0 ? 0 : uint64_t(left) / (4 * pgs);
+}
+
+// A write there is no room for: dropped if the client sends it again when the
+// full flags change, as past the failsafe ratio (full_state.h). The OSD whose
+// store it is tells the monitors that it is full, also if its store is far from
+// it and only this write needs more: they set the flags, and clear them again.
+struct NoRoom {
+  FullAction action;
+  bool say_full;  // this OSD is to report itself full
+};
+// here: our own store has none, else a replica's. could_fit: it would have some
+// if it were empty.
+inline NoRoom no_room(bool here, bool could_fit, float failsafe, unsigned op_flags) {
+  const auto a = could_fit ? full_action(1, failsafe, true, false, op_flags) : FullAction::kEnospc;
+  return {a, here && a == FullAction::kDrop};
 }
 
 template <typename Peer>
 class PeerRoom {
  public:
   using Time = std::chrono::steady_clock::time_point;
-  // What a peer said counts for so long; then others may have filled its store.
-  static constexpr auto kFresh = std::chrono::seconds(2);
-  // A write this small may go to a peer that was full, to hear how it is now.
-  static constexpr uint64_t kSmall = 64 << 10;
+  // What a peer said counts for so long; then others may have filled its store,
+  // or, if it was full, made room.
+  static constexpr auto kFresh = std::chrono::seconds(2), kFull = std::chrono::seconds(10);
+  // A write this small may go to a peer that is full in the OSD map, to hear how
+  // it is now.
+  static constexpr uint64_t kSmall = 256 << 10;
 
   enum class Go {
     kYes,
-    kWait,  // for an answer to one of those in flight
-    kFull,
+    kWait,    // a little, or for an answer to one of those in flight
+    kNoRoom,  // the OSD map says so too: clients hear when that is over
   };
-  // The peer's state in the OSD map.
-  enum class Map { kFine, kNearfull, kFull };
 
   void sent(const Peer& p, uint64_t size) {
     auto& s = peers_[p];
@@ -72,22 +102,19 @@ class PeerRoom {
   // The interval is over: nothing is in flight, and all may be different.
   void clear() { peers_.clear(); }
 
-  // May a write of `size` bytes go to p?
-  Go check(const Peer& p, uint64_t size, Map map, Time now) const {
+  // May a write of `size` bytes go to p? full: in the OSD map.
+  Go check(const Peer& p, uint64_t size, bool full, Time now) const {
     auto it = peers_.find(p);
     static const State none;
     const State& s = it == peers_.end() ? none : it->second;
     if (s.heard && !s.says) return Go::kYes;
-    if (!s.heard || now - s.at > kFresh) {
-      if (map == Map::kFine && (!s.heard || s.room > 0)) return Go::kYes;
-      // One at a time, until we know.
-      if (map == Map::kFull && size > kSmall) return Go::kFull;
-      return s.n == 0 ? Go::kYes : Go::kWait;
-    }
-    if (s.room == 0) return Go::kFull;
-    // (One goes if it is larger than the share: what the shares leave out is
-    // for that.)
-    return s.n == 0 || s.inflight + size <= s.room ? Go::kYes : Go::kWait;
+    const bool known = s.heard && now - s.at <= (s.room ? kFresh : kFull);
+    if (full && (!known || !s.room) && size > kSmall) return Go::kNoRoom;
+    if (known && !s.room && !full) return Go::kWait;  // (for the map)
+    return s.n == 0 || (known && s.inflight + size <= s.room) ? Go::kYes : Go::kWait;
+  }
+  bool idle() const {
+    return std::all_of(peers_.begin(), peers_.end(), [](auto& p) { return p.second.n == 0; });
   }
 
  private:

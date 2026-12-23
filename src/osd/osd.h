@@ -195,7 +195,9 @@ class Osd {
   // refused: called, instead of an abort, when the store does not take t for its
   // size (-E2BIG) or for want of space (-ENOSPC). It says so before it changes
   // anything. Only for a transaction that nothing else depends on.
-  void queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<void(int)> refused = {});
+  // need: what room_for_write() found it needs, if it was asked.
+  void queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<void(int)> refused = {},
+                         const store::Need* need = nullptr);
   void want_pg_temp(pg_t pgid, const std::vector<int>& acting);
   void clear_want_pg_temp(pg_t pgid);
   void remove_pg(spg_t pgid);
@@ -314,10 +316,10 @@ class Osd {
     std::unique_ptr<OpCtx> ctx; // the object view, and the message's watch effects
   };
   // Waits for what checkpoints free, and for the writes on their way to the
-  // replicas. *room keeps it, where that is needed, until the write is done.
+  // replicas. *need: for submit_write().
   enum class Room { kYes, kNoneHere, kNoPeer };
   rt::Task<Room> room_for_write(spg_t spg, epoch_t interval, hobject_t oid, ObjectStore::Transaction& t,
-                                std::shared_ptr<void>* room);
+                                store::Need* need);
   rt::Task<int> do_ops(PG& pg, MOSDOp& op, std::shared_ptr<net::Msgr2Conn> conn, WriteOut* out);
 
   OsdShared& sh_;
