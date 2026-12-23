@@ -444,6 +444,31 @@ TEST_F(CapsTest, SnapContext) {
   EXPECT_FALSE(write_snapc(nullptr, *m).is_valid());
 }
 
+// Duplicates, scrub and a full store go by this answer.
+TEST_F(CapsTest, WritesByTheOps) {
+  auto writes = [&](std::vector<OSDOp> ops, uint32_t flags, const char* cap = "allow *") {
+    spg_t pg(pg_t(0, a));
+    auto m = ceph::make_message<MOSDOp>(0, 1, hobject_t(object_t("o"), "", CEPH_NOSNAP, 0, a, ""), pg,
+                                        map.get_epoch(), flags, 0);
+    m->ops = std::move(ops);
+    bool w = true;
+    const int r = check_op_caps(caps(cap).get(), map, *m, addr("10.1.2.3"), flags_of, &w);
+    return r < 0 ? r : int(w);
+  };
+  for (uint32_t flags : {0u, unsigned(CEPH_OSD_FLAG_READ), unsigned(CEPH_OSD_FLAG_WRITE)}) {
+    for (auto& ops : std::vector<std::vector<OSDOp>>{
+             kWrite, {op(CEPH_OSD_OP_DELETE)}, {op(CEPH_OSD_OP_OMAPSETVALS)}, {call("rbd", "set")},
+             {call("rbd", "put")}, {call("rbd", "get"), call("rbd", "put")},
+             {op(CEPH_OSD_OP_READ), op(CEPH_OSD_OP_WRITE)}, {watch(CEPH_OSD_WATCH_OP_WATCH)}})
+      EXPECT_EQ(writes(ops, flags), 1);
+    for (auto& ops : std::vector<std::vector<OSDOp>>{
+             kRead, kList, {call("rbd", "get")}, {op(CEPH_OSD_OP_NOTIFY)},
+             {watch(CEPH_OSD_WATCH_OP_PING)}})
+      EXPECT_EQ(writes(ops, flags), 0);
+    EXPECT_EQ(writes(kWrite, flags, "allow r"), -EPERM);
+  }
+}
+
 TEST_F(CapsTest, ObjectNotInThePg) {
   auto in = [&](uint32_t ps, uint32_t hash, int64_t pool, snapid_t snap = CEPH_NOSNAP) {
     spg_t pg(pg_t(ps, pool));

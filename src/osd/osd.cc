@@ -1622,10 +1622,12 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     co_return;
   }
   // May the client do this? Before anything it could learn from or change.
+  bool is_write = false;  // by the ops, not the message's flags
   if (int r = check_op_caps(c->osd_caps.get(), *map_, *op, c->peer_addr(),
                             [this](const std::string& cls, const std::string& method, bool* allowed) {
                               return method_flags(cls, method, allowed);
-                            });
+                            },
+                            &is_write);
       r < 0) {
     ldout(cct_, 10) << "refused " << *op << " from " << c->peer_entity() << ": "
                     << cpp_strerror(r) << dendl;
@@ -1645,7 +1647,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // cluster's full flag takes seconds to reach clients, and a fast writer
   // fills a core's region before that: see full_action().
   const auto full = nvosd::full_action(
-      store_->used_ratio(), cct_->_conf->osd_failsafe_full_ratio,
+      store_->used_ratio(), cct_->_conf->osd_failsafe_full_ratio, is_write,
       std::any_of(op->ops.begin(), op->ops.end(),
                   [](const OSDOp& o) { return o.op.op == CEPH_OSD_OP_DELETE; }),
       op->get_flags());
@@ -1665,10 +1667,10 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     version_t uv = 0;
     int rc = 0;
   };
-  auto find_logged = [&op](PG* p) -> std::optional<Logged> {
+  auto find_logged = [&op, is_write](PG* p) -> std::optional<Logged> {
     Logged d;
     std::vector<pg_log_op_return_item_t> rets;
-    if (!(op->get_flags() & CEPH_OSD_FLAG_WRITE) ||
+    if (!is_write ||
         !p->ps().get_pg_log().get_log().get_request(op->get_reqid(), &d.v, &d.uv, &d.rc, &rets))
       return std::nullopt;
     return d;
@@ -1707,7 +1709,6 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     }
   }
 
-  const bool is_write = op->get_flags() & CEPH_OSD_FLAG_WRITE;
   // A pure write pipelines behind the writes still committing on the
   // object; anything that reads its data waits for them (see ObjLock), as
   // their data may not be on disk yet. Judged by the ops, not the message's
@@ -1715,8 +1716,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // come with neither READ nor EXEC set, and read blocks still being written.
   const bool reads = std::any_of(op->ops.begin(), op->ops.end(),
                                  [](const OSDOp& o) { return o.op.op & CEPH_OSD_OP_MODE_RD; });
-  const bool pipelined = is_write && snap == CEPH_NOSNAP && !reads &&
-                         !(op->get_flags() & (CEPH_OSD_FLAG_READ | CEPH_OSD_FLAG_EXEC));
+  const bool pipelined = is_write && !reads;
   if (pipelined) ++stats_.pipelined;
   else if (is_write) { ++stats_.unpipelined_writes; stats_.last_unpipelined_flags = op->get_flags(); }
   ObjLock* l = co_await lock_obj(oid, !pipelined);
@@ -1767,15 +1767,10 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     }
   } inflight{this, spg, oid, is_write};
   if (is_write) pg->write_started(oid);
-  if (snap != CEPH_NOSNAP) {
-    int sr = 0;
+  if (snap != CEPH_NOSNAP) {  // a read: check_op_caps refuses writes at a snapshot
     snapid_t target = CEPH_NOSNAP;
-    if (op->get_flags() & CEPH_OSD_FLAG_WRITE) {
-      sr = -EINVAL;  // writes go to the head
-    } else {
-      const store::OnodeRef head = store_->lookup(oid);
-      sr = resolve_snap(load_snapset(head), head && !is_whiteout(head), snap, &target);
-    }
+    const store::OnodeRef head = store_->lookup(oid);
+    const int sr = resolve_snap(load_snapset(head), head && !is_whiteout(head), snap, &target);
     if (sr < 0) {
       unlock_obj(oid, l);
       reply(sr, eversion_t(), 0);

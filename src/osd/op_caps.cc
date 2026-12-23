@@ -65,7 +65,8 @@ int op_needs(const std::vector<OSDOp>& ops, const MethodFlagsFn& method_flags, O
 }
 
 int check_op_caps(const OSDCap* caps, const OSDMap& map, const MOSDOp& m,
-                  const entity_addr_t& addr, const MethodFlagsFn& method_flags) {
+                  const entity_addr_t& addr, const MethodFlagsFn& method_flags, bool* may_write) {
+  if (may_write) *may_write = false;
   OpNeeds needs;
   if (int r = op_needs(m.ops, method_flags, &needs); r < 0) return r;
   const pg_pool_t* pool = map.get_pg_pool(m.get_pg().pool());
@@ -88,12 +89,12 @@ int check_op_caps(const OSDCap* caps, const OSDMap& map, const MOSDOp& m,
     return 0;
   }
   if (o.oid.name.empty()) return -EINVAL;
-  // By the ops: the client may leave CEPH_OSD_FLAG_WRITE out.
   const bool writes = needs.write || std::any_of(needs.classes.begin(), needs.classes.end(),
                                                  [](const auto& c) { return c.write; });
   if (writes && m.get_snapid() != CEPH_NOSNAP) return -EINVAL;
   // Its head would be cloned to seq, over an older clone if snaps are newer.
   if (writes && !write_snapc(pool, m).is_valid()) return -EINVAL;
+  if (may_write) *may_write = writes;
   return 0;
 }
 

@@ -43,8 +43,12 @@ int op_needs(const std::vector<OSDOp>& ops, const MethodFlagsFn& method_flags, O
 // because it would reach what is not the client's: the PG's own object (the
 // one with an empty name), or a clone, by writing at a snapshot or with a snap
 // context that is not valid.
+// *writes (if 0 is returned): m may change its object, by what its ops do.
+// Go by this, not by CEPH_OSD_FLAG_WRITE: a client may leave that out, and
+// librados does for a class method called with exec().
 int check_op_caps(const OSDCap* caps, const OSDMap& map, const MOSDOp& m,
-                  const entity_addr_t& addr, const MethodFlagsFn& method_flags);
+                  const entity_addr_t& addr, const MethodFlagsFn& method_flags,
+                  bool* writes = nullptr);
 
 // The snap context m's writes are done with: a pool with pool snapshots has its
 // own, whatever the client sent; else the client's.
