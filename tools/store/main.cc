@@ -8,6 +8,11 @@
 //                                                Exits with 1 if errors are left.
 //                                                (Objects in no collection are named,
 //                                                but are no error: an OSD's maps are)
+//   nvosd-store PATH restore                     write the first block again from a copy
+//                                                when that no longer shows whose it
+//                                                was (zeros, unreadable), so that a
+//                                                mount refuses the device. Only if
+//                                                nothing else has used it since
 //   nvosd-store PATH corrupt POOL NAME [SNAP]    overwrite the first 16 bytes
 //                                                (a write: its checksum matches)
 //   nvosd-store PATH rot POOL NAME [SNAP]        change 16 bytes on the disk under
@@ -38,6 +43,7 @@ namespace {
 
 int usage() {
   std::cerr << "usage: nvosd-store PATH list [POOL]\n"
+               "       nvosd-store PATH restore\n"
                "       nvosd-store PATH fsck [deep] [repair]\n"
                "       nvosd-store PATH corrupt|rot|rm POOL NAME [SNAP]\n"
                "       nvosd-store PATH setattr|setomap POOL NAME KEY VAL\n";
@@ -68,6 +74,16 @@ int main(int argc, char** argv) {
       else if (a[i] == "repair") repair = true;
       else return usage();
     }
+  if (cmd == "restore") {
+    if (a.size() > 2) return usage();
+    std::vector<std::string> done;
+    std::string err;
+    const int r = store::Store::restore_first(path, &done, &err);
+    for (auto& d : done) std::cout << "wrote " << d << "\n";
+    if (r < 0) std::cerr << "restore: " << err << "\n";
+    else if (done.empty()) std::cout << "nothing to restore\n";
+    return r < 0 ? 1 : 0;
+  }
   int rc = 0;
   rt::Reactor reactor;
   rt::spawn_fn([&]() -> rt::Task<void> {

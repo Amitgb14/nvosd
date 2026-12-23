@@ -469,26 +469,46 @@ here the superblock says where everything is, so leaving room is enough.)
 - **They never change** after mkfs, so there is no newest one to look for:
   a copy that differs is damaged, or from another mkfs.
 - **Which one counts**: the first, if it is good, whatever the others say.
-  If not, the one 1 MiB in, then the last, and of these only one whose store
-  is there: a checkpoint has the superblock's store id, or (for a table) a
-  shard has a superblock with the table's device id, and such a checkpoint.
-  Every mkfs makes new ids.
+  If not, a mount takes the one 1 MiB in, or the last, only when all of this
+  holds: the first block still has our magic number and *that copy's* id (the
+  store's, or for a table the device's: every mkfs makes new ones), so it is
+  plainly the same block, damaged; both checkpoint slots are that store's; and
+  the rest of the first MiB, which mkfs leaves empty and nothing of ours
+  writes to, is still empty. All of it is read before anything is written (a
+  mount writes: it replays the log and makes a checkpoint).
+- **Why so strict**: copies further in outlive the store. An older build's
+  mkfs does not know them, and mkswap writes one block. Without this rule a
+  mount after either brought the replaced store back and wrote over the live
+  data. Zeros, a block that cannot be read, or one we do not know may be
+  damage or may be another owner, and the disk does not say which (a
+  GPT disk with an unreadable first block can have the whole gap empty). So
+  the device is refused, as it was before there were copies. A list of other
+  formats, ours or libblkid's, cannot be complete and only gives a better
+  message; libblkid also looks at the end of the device, where client data
+  that resembles something would stop a good store.
+- **When the operator knows** that nothing else has used the device:
+  `nvosd-store PATH restore` writes the first blocks again from a copy. It
+  does without the id in the first block, and still refuses, writing nothing,
+  if that block names another nvosd store or a format we know, or if the slots or
+  the empty part are not as the store left them.
+- **A good first block is not always enough** either: sfdisk keeps the first 446
+  bytes and mdadm begins 4 KiB in. A store with copies is refused if its first
+  block has the mark of a format we know, or if more than one block of the
+  empty part is written to. (One alone may be damage, in a place nothing reads.)
 - **A mount** with a copy damaged says so on stderr and changes none.
   `nvosd-store PATH fsck repair` (and nvstore's repair) writes the bad ones
   again, one at a time. Shard 0 looks after the table.
-- **mkfs** first clears all copies, also the last one of an older store of
-  another size, then writes the store, then the copies, each step on the disk
-  before the next. A crash leaves the new store or none.
-- **Another format** in the first block (BlueStore, LVM, a partition table,
-  LUKS, XFS, ext): refused, though copies further in may still be good.
-  A device whose start was only zeroed may still open from its last
-  copy, if a checkpoint is left too: to retire a device, clear its last block
-  as well.
+- **mkfs** first clears the first MiB (of each shard's region too) and all
+  copies, also the last one of an older store of another size, then writes the
+  store, then the copies, each step on the disk before the next. A crash
+  leaves the new store or none.
+- **Not noticed**: a new owner that leaves the first 24 bytes, the rest of the
+  first MiB and the start of both slots as they were, and that we do not know.
 - **Older stores** open as before and have the first copy only: the other
   places are in use there, so repair does not add any. A new mkfs does.
   **Older builds** open and write new stores: the format is still 8, and they
-  skip the fields they do not know. They do not use the copies, so with
-  the first one damaged they find no store until fsck has repaired it.
+  skip the fields they do not know. They do not use the copies: with the first
+  one damaged they find no store until this build has written it again.
 - **Space**: up to 1 MiB + 4 KiB per shard, and with several shards the same for
   the device. The smallest device is larger by this too.
 
