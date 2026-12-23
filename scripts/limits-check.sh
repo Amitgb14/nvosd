@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Writes a store's log cannot take, on the test cluster's nvosd OSDs (three, in
+# CRUSH class nvosd): large omap and xattr writes, many ops in one message, a
+# class method that writes a large omap, sizes and offsets past every limit,
+# and WRITESAME with a very large length. Each is refused with the error
+# ceph-osd gives, and every OSD stays up. Then an object whose omap is larger
+# than a log record: recovery to an OSD that missed a write to it, backfill to
+# one whose PG log no longer has it, a snapshot and a scrub. About two minutes.
+#   scripts/limits-check.sh
+# Makes and deletes the pool nvlimits. The log per core is smallest with many
+# cores on a small store (quickstart.sh --size 3 --cores 8).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+POOL=nvlimits
+SMALL=(--osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1)
+c() { timeout 120 podman exec nvosd-mon ceph "$@"; }
+fail() { echo "FAIL $*"; exit 1; }
+py() { timeout 600 podman exec nvosd-mon python3 -I /tmp/limits-check.py "$@"; }
+r() { timeout 120 podman exec nvosd-mon rados -p $POOL "$@"; }
+read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
+[[ ${#OSDS[@]} == 3 ]] || fail "need exactly 3 nvosd OSDs (found: ${OSDS[*]:-none})"
+# The same processes, all in the map: none stopped, also none that came back.
+pids() { for o in "${OSDS[@]}"; do cat "build/osd$o.pid"; done; }
+all_up() {
+  local p
+  for p in $(pids); do kill -0 "$p" 2>/dev/null || fail "$1: an OSD stopped (pid $p); see build/osd*.log"; done
+  echo "ok   $1: every OSD is up"
+}
+wait_clean() {
+  local s
+  for _ in $(seq 180); do
+    s=$(c pg stat 2>/dev/null || true)
+    [[ $s =~ ^([0-9]+)\ pgs:\ ([0-9]+)\ active\+clean\; && ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]] && return 0
+    all_up "waiting for clean" >/dev/null || exit 1
+    sleep 1
+  done
+  fail "PGs not clean: $s"
+}
+restart() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; scripts/test-cluster.sh nvosd-start "$1" "${@:2}" >/dev/null || fail "osd.$1 did not start"; }
+clean_up() { c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1 || true; }
+trap clean_up EXIT
+clean_up
+c osd pool create $POOL 4 4 replicated "$(c osd pool get nv3 crush_rule | awk '{print $2}')" --autoscale-mode=off >/dev/null 2>&1
+c osd pool set $POOL size 3 >/dev/null 2>&1
+c osd pool set $POOL min_size 1 >/dev/null 2>&1
+wait_clean
+podman cp scripts/limits-check.py nvosd-mon:/tmp/limits-check.py
+
+bad=0
+py $POOL refuse || bad=1
+all_up "refused writes"
+(( bad == 0 )) || fail "limits"
+
+py $POOL grow big || fail "grow"
+r mksnap s1 >/dev/null
+all_up "an omap larger than a log record"
+# Away: a replica (the object is pushed to it), then the primary (it pulls).
+acting=$(c osd map $POOL big -f json | python3 -I -c 'import json,sys; print(*json.load(sys.stdin)["acting"][:2])')
+read -r primary replica <<<"$acting"
+for o in "$replica" "$primary"; do
+  scripts/test-cluster.sh nvosd-stop "$o" >/dev/null
+  py $POOL touch big || fail "a write with osd.$o away"
+  scripts/test-cluster.sh nvosd-start "$o" >/dev/null || fail "osd.$o did not start"
+  wait_clean
+  all_up "log recovery of it to osd.$o"
+done
+py $POOL verify big || fail "after recovery"
+
+for o in "${OSDS[@]}"; do restart "$o" "${SMALL[@]}"; done
+wait_clean
+for o in "$replica" "$primary"; do
+  scripts/test-cluster.sh nvosd-stop "$o" >/dev/null
+  py $POOL touch big || fail "a write with osd.$o away"
+  py $POOL fill || fail "writes with osd.$o away"
+  scripts/test-cluster.sh nvosd-start "$o" "${SMALL[@]}" >/dev/null || fail "osd.$o did not start"
+  wait_clean
+  all_up "backfill of it to osd.$o"
+done
+grep -h "backfill done" build/osd*.log >/dev/null || fail "there was no backfill"
+py $POOL verify big || fail "after backfill"
+
+# Every copy, read from the disk and compared.
+pgs() { c pg ls-by-pool $POOL -f json | python3 -I -c 'import json,sys; [print(p["pgid"], p["last_deep_scrub_stamp"], p["state"]) for p in json.load(sys.stdin)["pg_stats"]]'; }
+before=$(pgs | awk '{print $1, $2}')
+while read -r pg _; do c pg deep-scrub "$pg" >/dev/null 2>&1; done <<<"$before"
+for _ in $(seq 60); do
+  now=$(pgs)
+  [[ -z $(comm -12 <(sort <<<"$before") <(awk '{print $1, $2}' <<<"$now" | sort)) ]] && scrubbed=1 && break
+  sleep 1
+done
+[[ ${scrubbed:-} ]] || fail "not deep-scrubbed after a minute: $now"
+! grep -q inconsistent <<<"$now" || fail "scrub errors: $now"
+r rm big
+all_up "scrub and delete"
+for o in "${OSDS[@]}"; do restart "$o"; done
+wait_clean
+echo "limits-check: all passed"
