@@ -51,16 +51,27 @@ clean() {
   s=$(c pg stat 2>/dev/null || true)
   [[ $s =~ $re && ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]]
 }
+# The pool's PGs take writes: not at once when an OSD went away (its read lease
+# must run out first).
+writable() { ! c pg ls-by-pool "$1" 2>/dev/null | awk 'NR > 1 && $1 ~ /^[0-9]+\./' | grep -qE "peering|wait|unknown|inactive|stale"; }
+away() {  # POOL: after an OSD was stopped
+  sleep 2
+  until_ 60 "pool $1 without osd.$v" writable "$1"
+}
 pgs_say() { [[ $(c pg dump pgs_brief 2>/dev/null) == *"$1"* ]]; }
 pool() {  # NAME PGS
   c osd pool create "$1" "$2" "$2" replicated "${RULE:-nv}" --autoscale-mode=off >/dev/null 2>&1 || fail "pool $1"
+  c osd pool set "$1" size 3 >/dev/null 2>&1 && c osd pool set "$1" min_size 2 >/dev/null 2>&1 || fail "size of pool $1"
+  [[ $(c osd pool get "$1" size) == "size: 3" ]] || fail "pool $1 has no three copies"
   c osd pool application enable "$1" check >/dev/null 2>&1 || true
 }
 drop_pool() { c osd pool rm "$1" "$1" --yes-i-really-really-mean-it >/dev/null 2>&1 || fail "removing pool $1"; }
 below() { (($(used) < $1)); }
 
 podman cp scripts/full-fill.py nvosd-mon:/tmp/full-fill.py
-restore() { c osd set-full-ratio 0.95; c osd set-backfillfull-ratio 0.90; } >/dev/null 2>&1
+# Each ratio counts as no lower than the one before it.
+ratios() { c osd set-nearfull-ratio "$1" && c osd set-backfillfull-ratio "$2" && c osd set-full-ratio "$3"; } >/dev/null 2>&1
+restore() { ratios 0.85 0.90 0.95; }
 trap restore EXIT
 
 fill() {
@@ -91,20 +102,21 @@ toofull() {
   for o in "${OSDS[@]}"; do restart "$o" "${SMALL[@]}"; done
   pool toofull 1
   until_ 60 "clean" clean
-  F 60 toofull fill small 4 || [[ $? == 2 ]] || fail "writes"
+  F 60 toofull fill small 2 && fail "writes were refused" || [[ $? == 2 ]] || fail "writes"
   # Recovery: what osd.$v missed is in the log. (All OSDs are past a ratio of
   # 1%: a store counts what it keeps for itself.)
   restart "$v" --osd-min-pg-log-entries 100000 --osd-max-pg-log-entries 100000
   for o in "${OSDS[@]:0:2}"; do restart "$o" --osd-min-pg-log-entries 100000 --osd-max-pg-log-entries 100000; done
   until_ 60 "clean" clean
   scripts/test-cluster.sh nvosd-stop "$v" >/dev/null
-  F 60 toofull fill mid 3 || [[ $? == 2 ]] || fail "writes with osd.$v away"
-  c osd set-full-ratio 0.01 >/dev/null 2>&1
+  away toofull
+  F 60 toofull fill mid 1 || [[ $? == 2 ]] || fail "writes with osd.$v away"
+  ratios 0.01 0.01 0.01
   until_ 30 "the OSDs are full" full
   scripts/test-cluster.sh nvosd-start "$v" "${RETRY[@]}" >/dev/null || fail "start of osd.$v"
   until_ 40 "recovery_toofull" pgs_say recovery_toofull
   alive "recovery to a full OSD"
-  c osd set-full-ratio 0.95 >/dev/null 2>&1
+  restore
   until_ 90 "clean once there is room" clean
   F 100 toofull verify || fail "data after the recovery"
   ok "recovery to a full OSD waits as recovery_toofull"
@@ -112,20 +124,21 @@ toofull() {
   for o in "${OSDS[@]}"; do restart "$o" "${SMALL[@]}"; done
   until_ 60 "clean" clean
   scripts/test-cluster.sh nvosd-stop "$v" >/dev/null
-  F 60 toofull fill small 3 || [[ $? == 2 ]] || fail "writes with osd.$v away"
-  c osd set-backfillfull-ratio 0.01 >/dev/null 2>&1
+  away toofull
+  F 60 toofull fill small 2 || [[ $? == 2 ]] || fail "writes with osd.$v away"
+  ratios 0.01 0.01 0.95
   scripts/test-cluster.sh nvosd-start "$v" "${RETRY[@]}" "${SMALL[@]}" >/dev/null || fail "start of osd.$v"
   until_ 40 "backfill_toofull" pgs_say backfill_toofull
   alive "backfill to a full OSD"
   # And while it runs: room again, and gone once some of it is done.
-  c osd set-backfillfull-ratio 0.90 >/dev/null 2>&1
+  restore
   for _ in $(seq 100); do pgs_say backfilling && break; sleep 0.1; done
-  c osd set-backfillfull-ratio 0.01 >/dev/null 2>&1
+  ratios 0.01 0.01 0.95
   for _ in $(seq 20); do { clean || pgs_say backfill_toofull; } && break; sleep 0.5; done
   if grep -q "backfill stops: too full" "build/osd$v.log"; then ok "a backfill under way stops as backfill_toofull"
   else echo "     (the backfill was over before the ratio changed)"; fi
   alive "a backfill under way"
-  c osd set-backfillfull-ratio 0.90 >/dev/null 2>&1
+  restore
   until_ 90 "clean once there is room" clean
   F 100 toofull verify || fail "data after the backfill"
   drop_pool toofull
