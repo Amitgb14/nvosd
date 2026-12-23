@@ -3192,6 +3192,38 @@ TEST_F(StoreCopiesTest, ToolRepairsThem) {
   }
 }
 
+// A copy that cannot be read is as a damaged one; one that cannot be written
+// again is not counted as repaired, and the store goes on.
+TEST_F(StoreCopiesTest, CopyThatCannotBeReadOrWritten) {
+  constexpr uint64_t kSize = 64 << 20;
+  format(kSize);
+  write("data");
+  const std::string good = raw(0);
+  ASSERT_EQ(::truncate(path.c_str(), kSize - kB), 0);  // the last block is not there
+  std::string said;
+  EXPECT_EQ(read(0, &said), "data");
+  EXPECT_NE(said.find("superblock at " + std::to_string(kSize - kB) + " cannot be read"), std::string::npos) << said;
+
+  ::signal(SIGXFSZ, SIG_IGN);
+  struct rlimit was, low;
+  ASSERT_EQ(::getrlimit(RLIMIT_FSIZE, &was), 0);
+  low = was;
+  low.rlim_cur = kSize - kB;  // nor can it be written
+  ASSERT_EQ(::setrlimit(RLIMIT_FSIZE, &low), 0);
+  auto r = fsck(true);
+  EXPECT_EQ(::setrlimit(RLIMIT_FSIZE, &was), 0);
+  ::signal(SIGXFSZ, SIG_DFL);
+  EXPECT_EQ(r.bad_copies, 1u);
+  EXPECT_EQ(r.repaired, 0u);
+  EXPECT_NE(r.problems.at(0).find("cannot be written"), std::string::npos) << r.problems[0];
+  EXPECT_EQ(file_size(), kSize - kB);
+  EXPECT_EQ(read(), "data");
+
+  EXPECT_EQ(fsck(true).repaired, 1u);
+  EXPECT_TRUE(raw(kSize - kB) == good);
+  EXPECT_EQ(fsck(false).bad_copies, 0u);
+}
+
 // Nothing the store does reaches the copies, also when it is full.
 TEST_F(StoreCopiesTest, NothingElseIsWrittenThere) {
   for (unsigned shards : {1, 2}) {
