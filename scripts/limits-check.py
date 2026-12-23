@@ -5,6 +5,9 @@
 #   limits-check.py POOL grow OBJECT    OBJECT's omap larger than one log record
 #   limits-check.py POOL verify OBJECT  ... is as `grow` (and `touch`) left it
 #   limits-check.py POOL touch OBJECT   one more key
+#   limits-check.py POOL huge OBJECT    one omap value of 20 MiB (an older OSD takes it)
+#   limits-check.py POOL small OBJECT   ... which goes again
+#   limits-check.py POOL op OBJECT [S]  a write and a read of it, done in S seconds (10)
 #   limits-check.py POOL fill           many small writes (more than a short PG log keeps)
 import struct, sys
 import rados
@@ -12,7 +15,7 @@ import rados
 MIB = 1 << 20
 EFBIG, ENAMETOOLONG, EMSGSIZE = 27, 36, 90
 pool, what = sys.argv[1:3]
-c = rados.Rados(conffile="/etc/ceph/ceph.conf", conf={"rados_osd_op_timeout": "60"})
+c = rados.Rados(conffile="/etc/ceph/ceph.conf", conf={"rados_osd_op_timeout": sys.argv[4] if sys.argv[4:] else "10" if what == "op" else "60"})
 c.connect()
 io = c.open_ioctx(pool)
 failed = 0
@@ -91,6 +94,22 @@ elif what == "grow":
     io.write_full(sys.argv[3], b"data" * 5000)
     for i in range(0, GROWN, 8):
         omap(sys.argv[3], {"k%04d" % j: value(j) for j in range(i, i + 8)})
+elif what == "huge":
+    omap(sys.argv[3], {"huge": b"h" * (20 * MIB)})
+elif what == "small":
+    with rados.WriteOpCtx() as op:
+        io.remove_omap_keys(op, ("huge",))
+        io.operate_write_op(op, sys.argv[3])
+elif what == "op":
+    try:
+        omap(sys.argv[3], {"op": b"1"})
+        with rados.ReadOpCtx() as op:
+            it, _ = io.get_omap_vals_by_keys(op, ("op",))
+            io.operate_read_op(op, sys.argv[3])
+            failed = dict(it) != {"op": b"1"}
+    except rados.Error as e:
+        print(abs(e.errno or 0))
+        failed = 1
 elif what == "touch":
     omap(sys.argv[3], {"touched": b"1"})
 elif what == "fill":
