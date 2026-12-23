@@ -88,7 +88,8 @@ target_compile_definitions(ceph_osd_reuse PUBLIC
 target_compile_options(ceph_osd_reuse PRIVATE -w)
 
 # The store, and the translation from Ceph transactions.
-add_library(nvosd_store STATIC src/store/btree.cc src/store/index.cc src/store/store.cc src/store/ceph_txn.cc)
+add_library(nvosd_store STATIC src/store/btree.cc src/store/index.cc src/store/store.cc src/store/ceph_txn.cc
+  src/store/staged.cc)
 target_link_libraries(nvosd_store PUBLIC nvosd_rt ceph_deps ceph_osd_reuse)
 
 add_subdirectory(tools/probe)
@@ -137,6 +138,10 @@ add_test(NAME osd_scrub_test COMMAND osd_scrub_test)
 add_executable(osd_push_test tests/osd_push_test.cc src/osd/push.cc)
 target_link_libraries(osd_push_test PRIVATE nvosd_store GTest::gtest_main)
 add_test(NAME osd_push_test COMMAND osd_push_test)
+add_executable(staged_test tests/staged_test.cc)
+target_include_directories(staged_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(staged_test PRIVATE nvosd_store GTest::gtest_main)
+add_test(NAME staged_test COMMAND staged_test)
 add_executable(osd_replies_test tests/osd_replies_test.cc)
 target_link_libraries(osd_replies_test PRIVATE nvosd_rt ceph_osd_reuse GTest::gtest_main)
 add_test(NAME osd_replies_test COMMAND osd_replies_test)
