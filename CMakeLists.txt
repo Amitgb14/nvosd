@@ -52,7 +52,7 @@ target_include_directories(nvosd_rt PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(nvosd_rt PUBLIC aio)
 
 # Network: TCP and the msgr2 server on the reactor (uses Ceph's frame code).
-add_library(nvosd_net STATIC src/net/tcp.cc src/net/msgr2.cc)
+add_library(nvosd_net STATIC src/net/tcp.cc src/net/msgr2.cc src/net/session.cc)
 target_link_libraries(nvosd_net PUBLIC nvosd_rt ceph_deps)
 
 # The OSD: monitor session, OSDMap, boot, client op handling.

@@ -1,8 +1,8 @@
 // msgr2 (protocol revision 1, with fallback to 0) on the per-core reactor:
 // the server side (client and peer-OSD connections), and the client side
-// for connections to peer OSDs. All sessions are lossy (no reconnect): when
-// a connection fails, what was queued on it is lost and the owner (the OSD)
-// resends what must be resent on a new connection.
+// for connections to peer OSDs. A connection is lossy (when it fails, what was
+// queued on it is lost, and its owner resends what must be resent), unless it
+// carries a session between two OSDs (net/session.h).
 //
 // Reuses Ceph's frame assembler and frame types (msg/async/frames_v2), its
 // on-wire crypto and compression handlers, and cephx authorizer
@@ -27,6 +27,7 @@
 #include "msg/async/crypto_onwire.h"
 #include "msg/async/frames_v2.h"
 #include "msg/msg_types.h"
+#include "net/session.h"
 #include "net/tcp.h"
 #include "rt/task.h"
 
@@ -68,8 +69,10 @@ class CephConnection : public Connection {
 class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
  public:
   // client: we connected (to peer_type at peer_socket_addr); else accepted.
+  // out: the session it is for, if any.
   Msgr2Conn(Msgr2Server& srv, int fd, const entity_addr_t& peer_socket_addr,
-            bool client = false, int peer_type = -1);
+            bool client = false, int peer_type = -1, std::shared_ptr<OutSession> out = nullptr,
+            uint64_t global_seq = 0);
   ~Msgr2Conn();
 
   // Server side: handshake, then read messages until the connection fails
@@ -88,6 +91,8 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   void send(ceph::ref_t<Message> m);
   void close();  // any thread, like send
 
+  // It carries a session: what is sent through its OutSession is not lost with it.
+  bool lossless() const { return lossless_; }
   bool closed() const { return closed_.load(std::memory_order_relaxed); }
   // The OSD's: this client connection is in its fan-out table (only the
   // connection's own reactor touches it).
@@ -133,7 +138,17 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   rt::Task<void> client_read();
   void handle_message(ceph::msgr::v2::segment_bls_t& segments);
   rt::Task<void> flush();
+  void transmit(Message* m, uint64_t seq);
 
+  // Sessions, accepting (in_). The peer's OSD number, if it is one and has
+  // proved it, else -1.
+  int peer_osd() const;
+  void ack_later(uint64_t bytes);
+  void send_ack();
+  // Fault injection: true if the connection was cut now.
+  bool cut_now();
+
+  friend class OutSession;
   friend struct Msgr2ConnTest;  // tests/net_test.cc: sends broken frames
 
   Msgr2Server& srv_;
@@ -162,6 +177,13 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   uint64_t features_ = 0;
 
   uint64_t in_seq_ = 0, out_seq_ = 0;
+  const uint64_t global_seq_;  // of our attempt to connect
+  bool lossless_ = false;
+  std::shared_ptr<OutSession> out_;
+  std::shared_ptr<InSession> in_;
+  // Received in in_, and not acknowledged yet.
+  uint64_t unacked_ = 0, unacked_bytes_ = 0;
+  bool ack_timer_ = false;
   ceph::bufferlist outq_;
   bool writing_ = false;
   void kick();
@@ -198,9 +220,20 @@ class Msgr2Server {
 
   // Connect to a peer (an OSD) and finish the handshake. Throws NetError.
   // Messages it receives go to the handler, like accepted connections'.
-  // port_mod/port_rem: see tcp_connect.
+  // port_mod/port_rem: see tcp_connect. session: begin or go on with it, if the
+  // peer can; the caller then attaches the connection to it.
   rt::Task<std::shared_ptr<Msgr2Conn>> connect(const entity_addr_t& addr, int peer_type,
-                                               unsigned port_mod = 0, unsigned port_rem = 0);
+                                               unsigned port_mod = 0, unsigned port_rem = 0,
+                                               std::shared_ptr<OutSession> session = nullptr);
+
+  // Where the sessions of OSDs that connect to us are kept (shared by the
+  // servers of all cores). Without it, we grant none.
+  void set_sessions(InSessions* s) { sessions_ = s; }
+
+  // Fault injection, for tests: cut a connection to or from an OSD, on
+  // average, at every n-th frame read or write of frames, also in the
+  // handshake (as Ceph's ms_inject_socket_failures). 0: never.
+  void set_cut_one_in(uint32_t n) { cut_one_in_ = n; }
 
   CephContext* cct() const { return cct_; }
   const entity_name_t& myname() const { return myname_; }
@@ -218,6 +251,8 @@ class Msgr2Server {
   AuthRegistry auth_registry_;
   uint64_t global_seq_ = 0;
   uint64_t features_supported_;
+  InSessions* sessions_ = nullptr;
+  uint32_t cut_one_in_ = 0;
 };
 
 }  // namespace nvosd::net

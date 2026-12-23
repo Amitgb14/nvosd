@@ -1,8 +1,10 @@
 #include "net/msgr2.h"
 
+#include <charconv>
 #include <chrono>
 #include <cstring>
 #include <iostream>
+#include <random>
 
 #include "auth/AuthAuthorizeHandler.h"
 #include "common/ceph_strings.h"
@@ -10,6 +12,7 @@
 #include "compressor/Compressor.h"
 #include "include/ceph_features.h"
 #include "include/msgr.h"
+#include "include/stringify.h"
 #include "msg/Message.h"
 
 #define dout_subsys ceph_subsys_ms
@@ -30,6 +33,12 @@ inline double us_since(std::chrono::steady_clock::time_point t) {
 [[noreturn]] void protocol_error(const std::string& what) {
   throw NetError("protocol error: " + what);
 }
+
+// A session's receiver acknowledges this many messages or bytes at once, or
+// after kAckDelay what there is: an ACK frame per message would cost a write of
+// a replica more than it is worth. The sender keeps what is not acknowledged.
+constexpr uint64_t kAckMessages = 64, kAckBytes = 1 << 20;
+constexpr auto kAckDelay = std::chrono::milliseconds(100);
 
 // What a peer may send us before it has authenticated, in all: we keep it
 // for the signatures. (Tickets and authorizers are a few KB.)
@@ -136,10 +145,15 @@ void Msgr2Server::adopt(int fd, const entity_addr_t& peer) {
 
 rt::Task<std::shared_ptr<Msgr2Conn>> Msgr2Server::connect(const entity_addr_t& addr,
                                                          int peer_type, unsigned port_mod,
-                                                         unsigned port_rem) {
+                                                         unsigned port_rem,
+                                                         std::shared_ptr<OutSession> session) {
+  // Now, not when we identify ourselves: an attempt that was given up, but
+  // whose handshake is still under way, must not pass for a later one.
+  const uint64_t global_seq = ++global_seq_;
   int fd = co_await tcp_connect(rt::Reactor::current(), addr.get_sockaddr(),
                                 addr.get_sockaddr_len(), port_mod, port_rem);
-  auto conn = std::make_shared<Msgr2Conn>(*this, fd, addr, true, peer_type);
+  auto conn = std::make_shared<Msgr2Conn>(*this, fd, addr, true, peer_type, std::move(session),
+                                          global_seq);
   try {
     co_await conn->client_handshake();
   } catch (...) {
@@ -150,13 +164,15 @@ rt::Task<std::shared_ptr<Msgr2Conn>> Msgr2Server::connect(const entity_addr_t& a
 }
 
 Msgr2Conn::Msgr2Conn(Msgr2Server& srv, int fd, const entity_addr_t& peer, bool client,
-                     int peer_type)
+                     int peer_type, std::shared_ptr<OutSession> out, uint64_t global_seq)
     : srv_(srv),
       stream_(rt::Reactor::current(), fd),
       peer_socket_addr_(peer),
       tx_asm_(&crypto_, false, srv.cct_->_conf->ms_crc_data, &compression_),
       rx_asm_(&crypto_, false, srv.cct_->_conf->ms_crc_data, &compression_),
       peer_type_(peer_type),
+      global_seq_(global_seq),
+      out_(std::move(out)),
       r_(&rt::Reactor::current()),
       client_(client) {
   compression_.rx = std::make_unique<ceph::compression::onwire::RxHandler>(
@@ -186,6 +202,7 @@ rt::Task<ceph::bufferptr> Msgr2Conn::read_bytes(size_t n, unsigned align) {
 }
 
 rt::Task<void> Msgr2Conn::write_bl(ceph::bufferlist bl) {
+  if (cut_now()) throw NetError("cut (injected)");
   if (pre_auth_) pre_auth_tx_.append(bl);
   co_await stream_.write_all(bl);
 }
@@ -197,6 +214,7 @@ rt::Task<void> Msgr2Conn::write_frame(F& frame) {
 
 rt::Task<Msgr2Conn::RxFrame> Msgr2Conn::read_frame() {
   for (;;) {
+    if (cut_now()) throw NetError("cut (injected)");
     ceph::bufferlist preamble;
     preamble.push_back(co_await read_bytes(rx_asm_.get_preamble_onwire_len()));
     Tag tag = rx_asm_.disassemble_preamble(preamble);
@@ -396,19 +414,63 @@ rt::Task<void> Msgr2Conn::handshake() {
           protocol_error("client misses required features");
         }
         features_ = ident.supported_features() & srv_.features_supported_;
-        // Clients are lossy: no session cookie, no reconnect.
+        // Clients are lossy: no session cookie, no reconnect. So are OSDs
+        // that do not ask for a session of our kind.
+        uint64_t flags = CEPH_MSG_CONNECT_LOSSY, cookie = 0;
+        if (const int osd = peer_osd();
+            (ident.flags() & kSessionFlag) && ident.cookie() && osd >= 0 && osd == ident.gid()) {
+          // What it sends is for the OSD that was at this address, not for the
+          // one that has started there since.
+          if (!srv_.myaddrs_.contains(ident.target_addr()))
+            protocol_error("session for " + stringify(ident.target_addr()) + ", not us");
+          auto g = srv_.sessions_->open(
+              {osd, ident.addrs().front(), ident.cookie(), ident.global_seq()}, features_,
+              shared_from_this());
+          if (g.result != InSessions::Result::kOk) protocol_error("the peer has connected again since");
+          in_ = std::move(g.session);
+          lossless_ = true;
+          flags = kSessionFlag;
+          cookie = g.my_cookie;
+        }
         auto server_ident = ServerIdentFrame::Encode(
             srv_.myaddrs_, srv_.myname_.num(), ++srv_.global_seq_,
-            srv_.features_supported_, msgr2_required,
-            (uint64_t)CEPH_MSG_CONNECT_LOSSY, (uint64_t)0);
+            srv_.features_supported_, msgr2_required, flags, cookie);
         co_await write_frame(server_ident);
         ldout(cct, 5) << "ready: " << peer_name_ << " " << peer_entity_
                       << " mode " << ceph_con_mode_name(auth_meta_.con_mode)
                       << dendl;
         co_return;
       }
-      case Tag::SESSION_RECONNECT:
-        protocol_error("reconnect on a lossy server connection");
+      case Tag::SESSION_RECONNECT: {
+        if (state != SESSION) protocol_error("unexpected SESSION_RECONNECT");
+        const int osd = peer_osd();
+        if (osd < 0) protocol_error("reconnect on a lossy server connection");
+        auto rec = ReconnectFrame::Decode(payload);
+        if (rec.addrs().empty()) protocol_error("reconnect without address");
+        auto g = srv_.sessions_->resume(
+            {osd, rec.addrs().front(), rec.client_cookie(), rec.global_seq()}, rec.server_cookie(),
+            shared_from_this());
+        if (g.result == InSessions::Result::kStale)
+          protocol_error("the peer has connected again since");
+        if (g.result == InSessions::Result::kUnknown) {
+          ldout(cct, 1) << "osd." << osd << " goes on with a session we do not have" << dendl;
+          auto reset = ResetFrame::Encode(true);
+          co_await write_frame(reset);
+          break;  // it begins a new one
+        }
+        in_ = std::move(g.session);
+        in_seq_ = g.in_seq;
+        lossless_ = true;
+        peer_ident_addrs_ = rec.addrs();
+        peer_name_ = entity_name_t::OSD(osd);
+        features_ = g.features;
+        // (What the last connection passed to this core with post() runs before
+        // anything we read here: the peer sends nothing before this answer.)
+        auto ok = ReconnectOkFrame::Encode(g.in_seq);
+        co_await write_frame(ok);
+        ldout(cct, 5) << "session of osd." << osd << " goes on after message " << g.in_seq << dendl;
+        co_return;
+      }
       default:
         protocol_error("unexpected frame in handshake: " +
                        std::to_string(static_cast<int>(f.tag)));
@@ -489,11 +551,34 @@ rt::Task<void> Msgr2Conn::client_handshake() {
     f = co_await read_frame();
     if (f.tag != Tag::COMPRESSION_DONE) protocol_error("expected COMPRESSION_DONE");
   }
+  if (out_ && out_->peer_cookie_) {  // go on with the session
+    auto rec = ReconnectFrame::Encode(srv_.myaddrs_, out_->cookie_, out_->peer_cookie_, global_seq_,
+                                      (uint64_t)0, (uint64_t)0);
+    co_await write_frame(rec);
+    f = co_await read_frame();
+    if (f.tag == Tag::SESSION_RECONNECT_OK) {
+      const uint64_t got = ReconnectOkFrame::Decode(f.segments.back()).msg_seq();
+      if (got + 1 < out_->first() || !out_->acked(got)) protocol_error("bad sequence in RECONNECT_OK");
+      peer_name_ = out_->peer_name_;
+      features_ = out_->features_;
+      lossless_ = ready_ = true;
+      ldout(cct, 5) << "connected to " << peer_name_ << " again, " << out_->held()
+                    << " messages to send again" << dendl;
+      co_return;
+    }
+    if (f.tag != Tag::SESSION_RESET) protocol_error("expected SESSION_RECONNECT_OK");
+    ldout(cct, 1) << "the peer does not know our session, " << out_->held() << " messages dropped"
+                  << dendl;
+    out_->renew();
+    if (out_->on_lost) out_->on_lost();
+  }
+  const bool offer = out_ && out_->offer_;
   {
     auto ident = ClientIdentFrame::Encode(
-        srv_.myaddrs_, peer_socket_addr_, srv_.myname_.num(), ++srv_.global_seq_,
-        srv_.features_supported_, msgr2_required, (uint64_t)CEPH_MSG_CONNECT_LOSSY,
-        (uint64_t)0);
+        srv_.myaddrs_, peer_socket_addr_, srv_.myname_.num(), global_seq_,
+        srv_.features_supported_, msgr2_required,
+        (uint64_t)CEPH_MSG_CONNECT_LOSSY | (offer ? kSessionFlag : 0),
+        offer ? out_->cookie_ : (uint64_t)0);
     co_await write_frame(ident);
   }
   f = co_await read_frame();
@@ -502,6 +587,12 @@ rt::Task<void> Msgr2Conn::client_handshake() {
   auto sident = ServerIdentFrame::Decode(f.segments.back());
   peer_name_ = entity_name_t(peer_type_, sident.gid());
   features_ = sident.supported_features() & srv_.features_supported_;
+  if (offer && (sident.flags() & kSessionFlag) && sident.cookie()) {
+    out_->peer_cookie_ = sident.cookie();
+    out_->peer_name_ = peer_name_;
+    out_->features_ = features_;
+    lossless_ = true;
+  }
   ready_ = true;
   ldout(cct, 5) << "connected to " << peer_name_ << " mode "
                 << ceph_con_mode_name(auth_meta_.con_mode) << dendl;
@@ -579,9 +670,27 @@ void Msgr2Conn::handle_message(segment_bls_t& segments) {
   }
   t0 = std::chrono::steady_clock::now();
   if (stall_us) c0 = cpu_now();
-  if (!raw) protocol_error("cannot decode message type " + std::to_string(h2.type));
   auto m = ceph::ref_t<Message>(raw, false);
-  if (m->get_seq() <= in_seq_) return;  // old message, drop
+  if (!m && !in_) protocol_error("cannot decode message type " + std::to_string(h2.type));
+  if (h2.seq <= in_seq_) return;  // old message, drop
+  // A session: held until the handler has it, so that a later connection's
+  // messages, on another core maybe, come after it.
+  std::unique_lock<std::mutex> turn;
+  if (in_) {
+    turn = std::unique_lock(in_->m);
+    if (in_->owner != this) throw NetError("the peer has connected again since");
+    if (h2.seq != in_->in_seq + 1)
+      protocol_error("message " + std::to_string(h2.seq) + " after " + std::to_string(in_->in_seq));
+    in_->in_seq = in_seq_ = h2.seq;
+    if (!m) {
+      // It would be the same the next time, and hold up all that follow.
+      lderr(srv_.cct_) << "dropped a message of type " << h2.type << " from " << peer_name_
+                       << " that does not decode" << dendl;
+      turn.unlock();
+      ack_later(0);
+      return;
+    }
+  }
   if (!ceph_con_) {
     ceph_con_ = ceph::make_ref<CephConnection>(srv_.cct_, weak_from_this());
     ceph_con_->set_peer_type(peer_name_.type());
@@ -592,9 +701,14 @@ void Msgr2Conn::handle_message(segment_bls_t& segments) {
   }
   m->set_connection(ceph_con_);
   m->set_recv_stamp(recv_stamp);
-  in_seq_ = m->get_seq();
+  in_seq_ = h2.seq;
+  const uint64_t bytes = frame.front_len() + frame.middle_len() + frame.data_len();
   auto th = std::chrono::steady_clock::now();
   srv_.handler_(shared_from_this(), std::move(m));
+  if (in_) {
+    turn.unlock();
+    ack_later(bytes);
+  }
   if (g_send_stats_on) g_send_stats.handle_us += us_since(th);
   note("handle");
 }
@@ -614,8 +728,12 @@ rt::Task<void> Msgr2Conn::read_loop() {
         break;
       }
       case Tag::ACK:
+        // (Lossy: nothing to retransmit.)
+        if (out_ && lossless_ && !out_->acked(AckFrame::Decode(f.segments.back()).seq()))
+          protocol_error("ACK of a message that was not sent");
+        break;
       case Tag::KEEPALIVE2_ACK:
-        break;  // lossy: nothing to retransmit
+        break;
       default:
         protocol_error("unexpected frame: " + std::to_string(static_cast<int>(f.tag)));
     }
@@ -641,8 +759,12 @@ void Msgr2Conn::send(ceph::ref_t<Message> m) {
     r_->post([self = shared_from_this(), m = std::move(m)]() mutable { self->send(std::move(m)); });
     return;
   }
+  transmit(m.get(), ++out_seq_);
+}
+
+void Msgr2Conn::transmit(Message* m, uint64_t seq) {
   auto t0 = std::chrono::steady_clock::now();
-  m->set_seq(++out_seq_);
+  m->set_seq(seq);
   m->encode(features_, 0);
   if (g_send_stats_on) {
     g_send_stats.n++;
@@ -669,6 +791,10 @@ void Msgr2Conn::send(ceph::ref_t<Message> m) {
 // (the usual case), else by the flush task once it is writable again.
 void Msgr2Conn::kick() {
   if (writing_ || closed_) return;
+  if (cut_now()) {
+    close();
+    return;
+  }
   try {
     if (g_send_stats_on) g_send_stats.writes++;
     if (stream_.try_write(outq_)) return;
@@ -685,6 +811,10 @@ rt::Task<void> Msgr2Conn::flush() {
   writing_ = true;
   try {
     while (outq_.length() && !closed_) {
+      if (cut_now()) {
+        close();
+        break;
+      }
       ceph::bufferlist bl;
       bl.swap(outq_);
       if (g_send_stats_on) g_send_stats.writes++;
@@ -695,6 +825,61 @@ rt::Task<void> Msgr2Conn::flush() {
     close();
   }
   writing_ = false;
+}
+
+// -------------------------------------------------------------- sessions
+
+int Msgr2Conn::peer_osd() const {
+  if (!srv_.sessions_ || peer_type_ != CEPH_ENTITY_TYPE_OSD || !peer_entity_.is_osd()) return -1;
+  int id = -1;
+  const std::string& s = peer_entity_.get_id();
+  auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), id);
+  return ec == std::errc() && end == s.data() + s.size() ? id : -1;
+}
+
+void Msgr2Conn::ack_later(uint64_t bytes) {
+  ++unacked_;
+  unacked_bytes_ += bytes;
+  if (unacked_ >= kAckMessages || unacked_bytes_ >= kAckBytes) {
+    send_ack();
+    return;
+  }
+  if (std::exchange(ack_timer_, true)) return;
+  rt::spawn([](std::weak_ptr<Msgr2Conn> w, rt::Reactor& r) -> rt::Task<void> {
+    co_await r.sleep_for(kAckDelay);
+    if (auto c = w.lock()) {
+      c->ack_timer_ = false;
+      if (c->unacked_) c->send_ack();
+    }
+  }(weak_from_this(), *r_));
+}
+
+void Msgr2Conn::send_ack() {
+  unacked_ = unacked_bytes_ = 0;
+  if (closed_) return;
+  auto ack = AckFrame::Encode(in_seq_);
+  outq_.claim_append(ack.get_buffer(tx_asm_));
+  kick();
+}
+
+// Cut in the middle of a frame half of the time, and always with a reset, so
+// that what the sockets still hold is lost too.
+bool Msgr2Conn::cut_now() {
+  if (!srv_.cut_one_in_ || peer_type_ != CEPH_ENTITY_TYPE_OSD || closed_) return false;
+  static thread_local std::minstd_rand rng(std::random_device{}());
+  if (rng() % srv_.cut_one_in_) return false;
+  if (ready_ && !writing_ && outq_.length() > 1 && rng() % 2) {
+    ceph::bufferlist part;
+    outq_.splice(0, 1 + rng() % (outq_.length() - 1), &part);
+    try {
+      stream_.try_write(part);
+    } catch (const std::exception&) {
+    }
+  }
+  std::cerr << "cut the connection " << (client_ ? "to " : "from ") << peer_name_ << " at "
+            << peer_socket_addr_ << (ready_ ? "" : ", in its handshake") << " (injected)" << std::endl;
+  stream_.abort();
+  return true;
 }
 
 }  // namespace nvosd::net

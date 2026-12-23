@@ -41,6 +41,13 @@ void TcpStream::close() {
   }
 }
 
+void TcpStream::abort() {
+  if (fd_ < 0) return;
+  linger l{1, 0};
+  setsockopt(fd_, SOL_SOCKET, SO_LINGER, &l, sizeof l);
+  close();
+}
+
 rt::Task<void> TcpStream::fill() {
   if (rstart_ == rend_) rstart_ = rend_ = 0;
   for (;;) {
