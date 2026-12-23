@@ -757,6 +757,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   std::atomic<uint64_t> shared_cache_hits{0};  // by read_cached(), on other threads
   uint64_t read_crc_errors = 0, read_io_errors = 0, reread_ok = 0;  // (StoreStats)
   uint64_t data_read = 0;  // bytes, of data blocks
+  uint64_t most_reads = 0;
 
   // Errors that tests inject (Store::inject_data_error): how many reads are
   // still to fail, or -1 for all.
@@ -3507,13 +3508,16 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     g->done();
   }
 
-  // The most bytes one read has under way at once (or one unit, if larger).
+  // The most one read has under way at once: bytes (or one unit, if larger),
+  // and disk reads for scrub and recovery. The device takes a limited number,
+  // first come first served: clients' reads wait behind them.
   static constexpr uint64_t kReadAtOnce = 32 << 20;
+  static constexpr size_t kVerifyAtOnce = 32;
 
   // The len bytes of the pieces, holes as zeros, into *out: from the data cache
   // (if it is to be used) or the disk. On an error nothing is added to *out.
   rt::Task<int> read_pieces(const ghobject_t& o, std::vector<Piece> pieces, uint64_t len, bool use_cache, bool check,
-                            ceph::bufferlist* out) {
+                            ceph::bufferlist* out, size_t at_once = SIZE_MAX) {
     Reading guard(this);  // the blocks stay as they are until we finish
     std::vector<ceph::bufferptr> bufs(pieces.size());
     auto units = by_blocks(pieces);
@@ -3542,11 +3546,12 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       size_t j = i;
       for (uint64_t bytes = 0; j < miss.size(); ++j) {
         const Piece& pc = pieces[miss[j]->front()];
-        if (j > i && bytes + pc.span() > kReadAtOnce) break;
+        if (j > i && (bytes + pc.span() > kReadAtOnce || j - i == at_once)) break;
         bytes += pc.span();
         wg.add();
         rt::spawn(read_unit(this, &o, &pc, check, &got[j - i], &wg, &err));
       }
+      most_reads = std::max<uint64_t>(most_reads, j - i);
       co_await wg.wait();
       if (err) co_return err;
       for (size_t k = i; k < j; ++k) {
@@ -3658,7 +3663,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     if (!found) co_return -ENOENT;
     if (lost(name)) co_return -EIO;
     const uint64_t size = found->size;
-    co_return co_await read_pieces(name, pieces_of(*found, 0, size, true), size, false, true, out);
+    co_return co_await read_pieces(name, pieces_of(*found, 0, size, true), size, false, true, out,
+                                   kVerifyAtOnce);
   }
 
 };
@@ -4645,6 +4651,7 @@ StoreStats Store::stats() const {
   s.read_crc_errors = m.read_crc_errors;
   s.read_io_errors = m.read_io_errors;
   s.data_read = m.data_read;
+  s.most_reads = m.most_reads;
   s.reread_ok = m.reread_ok + m.index.reread_ok();
   s.cache_misses = m.cache_misses;
   s.cache_bytes = m.cache.bytes();

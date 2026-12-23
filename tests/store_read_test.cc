@@ -347,6 +347,27 @@ TEST_F(StoreReadTest, MoreThanIsReadAtOnce) {
   });
 }
 
+// Scrub and recovery leave room for others in the device's queue: at most 32 disk
+// reads at once, just below, at and above that many pieces, and for many.
+TEST_F(StoreReadTest, VerifyReadsAFewAtOnce) {
+  opts.cache_bytes = 0;
+  for (uint64_t blocks : {31, 32, 33, 1000})
+    with_new([&](Store& s) -> rt::Task<void> {
+      std::string data = pattern(blocks * kB);
+      co_await write(s, obj("o"), 0, data);
+      for (uint64_t k = 0; k < blocks; k += 2) {  // a piece for each block
+        data.replace(k * kB, 1, "x");
+        co_await write(s, obj("o"), k * kB, data.substr(k * kB, kB));
+      }
+      ceph::bufferlist b;
+      EXPECT_EQ(co_await s.read_verify(obj("o"), &b), 0);
+      EXPECT_TRUE(b.to_str() == data);
+      EXPECT_EQ(s.stats().most_reads, std::min<uint64_t>(blocks, 32));
+      co_await check(s, obj("o"), 0, UINT64_MAX, &data, "read");  // a client's: all at once
+      EXPECT_EQ(s.stats().most_reads, blocks);
+    });
+}
+
 // The cache takes good data only, and nothing of a read that failed; what it
 // has already is still served.
 TEST_F(StoreReadTest, NothingBadGetsIntoTheCache) {

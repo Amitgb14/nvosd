@@ -325,6 +325,7 @@ struct StoreStats {
   uint64_t read_buf_allocs = 0;   // large read buffers allocated (not reused)
   uint64_t cache_hits = 0, cache_misses = 0;  // read pieces served from memory, or from disk
   uint64_t data_read = 0;        // bytes of data asked of the disk by reads, also again
+  uint64_t most_reads = 0;       // the most disk reads that one read had under way at once
   uint64_t read_crc_errors = 0;  // data that did not match its checksum, however often it was read
   uint64_t read_io_errors = 0;   // data the disk did not return, however often it was asked
   uint64_t reread_ok = 0;        // reads, of data and index pages, that were good when repeated
