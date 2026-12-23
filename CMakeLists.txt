@@ -57,7 +57,7 @@ target_link_libraries(nvosd_net PUBLIC nvosd_rt ceph_deps)
 
 # The OSD: monitor session, OSDMap, boot, client op handling.
 add_library(nvosd_osd STATIC src/osd/mon_session.cc src/osd/osd.cc src/osd/cls_lock.cc
-  src/osd/crush_update.cc
+  src/osd/crush_update.cc src/osd/op_caps.cc
   src/osd/peers.cc src/osd/pg.cc src/osd/watch.cc
   src/osd/recovery.cc src/osd/push.cc
   src/osd/scrub.cc)
@@ -78,7 +78,8 @@ target_link_libraries(nvosd_osd PUBLIC nvosd_net nvosd_store ceph_osd_reuse)
 set(_cs ${CEPH_SRC}/src)
 add_library(ceph_osd_reuse STATIC
   ${_cs}/os/Transaction.cc ${_cs}/osd/PGLog.cc ${_cs}/osd/PeeringState.cc
-  ${_cs}/osd/MissingLoc.cc ${_cs}/osd/PGStateUtils.cc ${_cs}/osd/osd_perf_counters.cc)
+  ${_cs}/osd/MissingLoc.cc ${_cs}/osd/PGStateUtils.cc ${_cs}/osd/osd_perf_counters.cc
+  ${_cs}/osd/OSDCap.cc)
 target_link_libraries(ceph_osd_reuse PUBLIC ceph_deps)
 # PeeringState's reaction lists exceed Boost.MPL's default size (Ceph does
 # the same).
@@ -146,6 +147,11 @@ add_executable(osd_heartbeat_test tests/osd_heartbeat_test.cc src/osd/peers.cc)
 target_include_directories(osd_heartbeat_test BEFORE PRIVATE ${CMAKE_SOURCE_DIR}/tests/fake)
 target_link_libraries(osd_heartbeat_test PRIVATE nvosd_net ceph_osd_reuse GTest::gtest_main)
 add_test(NAME osd_heartbeat_test COMMAND osd_heartbeat_test)
+add_executable(osd_caps_test tests/osd_caps_test.cc)
+target_link_libraries(osd_caps_test PRIVATE nvosd_osd nvosd_objclass GTest::gtest)
+set_target_properties(osd_caps_test PROPERTIES ENABLE_EXPORTS ON)  # for class plugins
+target_compile_definitions(osd_caps_test PRIVATE NVOSD_CLASS_DIR="${CEPH_BUILD}/lib")
+add_test(NAME osd_caps_test COMMAND osd_caps_test)
 add_executable(osd_mixed_test tests/osd_mixed_test.cc)
 target_include_directories(osd_mixed_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(osd_mixed_test PRIVATE ceph_osd_reuse GTest::gtest_main)
