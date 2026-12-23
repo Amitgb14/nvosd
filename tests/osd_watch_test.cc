@@ -541,6 +541,35 @@ TEST_F(WatchTest, BlocklistedWatchersAreDropped) {
   });
 }
 
+// The PG has another primary: nothing is left of its watches and notifies,
+// nobody is answered, and other PGs' stay.
+TEST_F(WatchTest, DiscardForgetsAPgsWatchesAndNotifies) {
+  run([&]() -> rt::Task<void> {
+    auto a = co_await session(), n = co_await session(), n2 = co_await session();
+    const auto other = obj("other");
+    watch(w1, *a);
+    reg.connect(other, w1, {kCookie, 30, true}, a->osd);
+    auto id = notify(*n);
+    NotifyReq q;
+    q.notify_id = reg.next_notify_id();
+    q.timeout = 5;
+    reg.notify(other, notifier, q, 1, n2->osd);
+    reg.discard([&](const hobject_t& o) { return o == oid; });
+    EXPECT_EQ(watchers(oid), 0u);
+    EXPECT_EQ(watchers(other), 1u);
+    ack(w1, id);
+    time_out();
+    co_await settle();
+    EXPECT_TRUE(results(*n).empty());
+    EXPECT_EQ(results(*n2).size(), 1u);
+    // The PG is back: the watcher has gone meanwhile, and is not waited for.
+    notify(*n);
+    co_await settle();
+    auto res = results(*n);
+    EXPECT_EQ(res.size(), 1u);
+    EXPECT_TRUE(!res.empty() && res[0].rc == 0 && res[0].missed.empty());
+  });
+}
 }  // namespace
 
 int main(int argc, char** argv) {

@@ -1,9 +1,10 @@
 // Watch/notify (CEPH_OSD_OP_WATCH, NOTIFY, NOTIFY_ACK, LIST_WATCHERS), as
 // Ceph's src/osd/Watch.cc does it on the wire.
 //
-// Watches are kept in memory only: after an OSD restart, or a primary
-// change, clients find their watch gone (ping or reconnect answers
-// -ENOTCONN) and register it again, which librados does by itself.
+// Watches are kept in memory only (Ceph also keeps them in the object):
+// after an OSD restart, or a primary change, clients find their watch gone
+// (ping or reconnect answers -ENOTCONN). librados only tells the application,
+// which has to register it again; librbd does.
 // A watch whose connection closed stays for its timeout, so that the
 // client can reconnect it; one that is not pinged for its timeout is
 // dropped, and so is a blocklisted client's. A notify waits for disconnected watches as well, and is sent to a
@@ -58,6 +59,9 @@ class WatchRegistry {
   // The map has new blocklist entries: drop the watches of those clients
   // (they cannot come back, so no notify may wait for them).
   void drop_blocklisted(const OSDMap& map, const InPg& in_pg);
+  // We are no longer the PG's primary: forget its watches and notifies. No
+  // answers: the notifiers' clients send them again to the new primary.
+  void discard(const InPg& in_pg);
   uint64_t next_notify_id() { return ++notify_seq_; }
 
  private:

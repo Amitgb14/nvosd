@@ -1308,6 +1308,9 @@ void Osd::pg_interval_change(spg_t pgid) {
     if (auto it = waiting_for_pg_.find(pgid); it != waiting_for_pg_.end())
       for (auto& [c, op] : it->second) OPTRACE(op, "dropped: no longer primary");
   waiting_for_pg_.erase(pgid);
+  // The clients watch at the new primary. What is left here would hold up
+  // notifies, should the PG come back to us.
+  if (pg) watches_->discard(objects_of(*pg));
 }
 
 void Osd::drop_blocklisted_watchers(const PG& pg) {

@@ -209,4 +209,9 @@ void WatchRegistry::drop_blocklisted(const OSDMap& map, const InPg& in_pg) {
   for (auto& [oid, k] : gone) unwatch(oid, k.second, k.first);
 }
 
+void WatchRegistry::discard(const InPg& in_pg) {
+  std::erase_if(watches_, [&](auto& kv) { return in_pg(kv.first); });
+  std::erase_if(notifies_, [&](auto& kv) { return in_pg(kv.second->oid); });  // and its timer's
+}
+
 }  // namespace nvosd::osd
