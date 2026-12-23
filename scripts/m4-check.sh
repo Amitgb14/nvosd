@@ -184,7 +184,7 @@ import json, sys
 print(*[o["value"] for o in json.load(sys.stdin)
         if (o["section"], o["name"], o.get("mask", "")) == ("mon", sys.argv[1], "")])' $REPORTERS) ||
     fail "cannot read the cluster's configuration"
-  trap put_reporters_back EXIT
+  trap put_back EXIT
   c config set mon $REPORTERS 1 || fail "cannot set $REPORTERS"
   now=$(c config get mon.a $REPORTERS) || fail "cannot read $REPORTERS"
   ((now <= 1)) || fail "$REPORTERS is $now for mon.a in spite of 1 for all monitors: thrash needs 1"
@@ -196,6 +196,36 @@ put_reporters_back() {
     return 1  # and it is tried again at the exit
   }
   unset own_reporters
+}
+
+# What the cluster had before: at the end of a check, or the script's.
+put_back() {
+  put_ratios_back || true
+  put_reporters_back
+}
+# The full ratios, raised to fill the OSDs. $FILLED, the pool that filled them,
+# goes first: with the usual ratios a full cluster takes no writes.
+raise_ratios() {
+  own_ratios=$(c osd dump -f json | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+print(*[round(d[k], 6) for k in ("nearfull_ratio", "backfillfull_ratio", "full_ratio")])') || fail "cannot read the full ratios"
+  FILLED=$POOL
+  trap put_back EXIT
+  { c osd set-full-ratio 0.996 && c osd set-backfillfull-ratio 0.995 && c osd set-nearfull-ratio 0.994; } >/dev/null 2>&1 ||
+    fail "cannot set the full ratios"
+}
+put_ratios_back() {
+  [[ -v own_ratios ]] || return 0
+  local near backfill full
+  read -r near backfill full <<<"$own_ratios"
+  c osd pool rm "$FILLED" "$FILLED" --yes-i-really-really-mean-it >/dev/null 2>&1 &&
+    c osd set-nearfull-ratio "$near" >/dev/null 2>&1 && c osd set-backfillfull-ratio "$backfill" >/dev/null 2>&1 &&
+    c osd set-full-ratio "$full" >/dev/null 2>&1 || {
+    echo "could not remove the pool $FILLED and put the full ratios back (they were $own_ratios)" >&2
+    return 1
+  }
+  unset own_ratios
 }
 
 # Until osd.$1 serves PG $pg with osd.$2 (or alone; as it says itself: the
@@ -496,10 +526,6 @@ if [[ $WHAT == all || $WHAT == read ]]; then
   wait_clean || fail "not clean after osd.${others[0]} hung"
   ok "an interval change during a repair"
   n=$(grep -c ": restored " "build/osd$prim.log" || true)
-  # Those left for later are still damaged.
-  scrub_pool || fail "deep scrub did not finish"
-  read -r e i < <(scrub_errors)
-  [[ $e == 2 && $i == 1 ]] || fail "after the reads: $e errors in $i PGs (want 2 in 1: failsafe and large)"
   for _ in $(seq 20); do  # the next stats
     told=$(c pg dump osds -f json 2>/dev/null | python3 -I -c '
 import json, sys
@@ -509,7 +535,7 @@ print(sum(o["num_shards_repaired"] for o in d.get("osd_stats", d)))')
     sleep 1
   done
   [[ $told -ge $n ]] || fail "$told repairs in the OSDs' stats (want $n)"
-  ok "the $n copies are repaired"
+  ok "$n copies restored, and counted in the OSDs' stats"
   # No repair on a store that is too full by osd_failsafe_full_ratio.
   stop "$prim"
   start_small "$prim" --osd-failsafe-full-ratio 0.0001
@@ -529,11 +555,13 @@ print(max(o["statfs"]["total"] for o in d.get("osd_stats", d)))')
   if ((total > 4 << 30)); then
     echo "     skipped: a repair without space (stores over 4 GiB take long to fill)"
   else
-    c osd set-full-ratio 0.996 >/dev/null 2>&1
-    c osd set-backfillfull-ratio 0.995 >/dev/null 2>&1
-    c osd set-nearfull-ratio 0.994 >/dev/null 2>&1
+    raise_ratios
+    cores=()  # by OSD id; 1 for those that are not ours
+    for ((o = 0; o <= $(printf '%s\n' "${OSDS[@]}" | sort -n | tail -1); ++o)); do
+      cores+=("$(sed -n 's/^osd\..* listening on .*, \([0-9]*\) cores\{0,1\}$/\1/p' "build/osd$o.log" 2>/dev/null | grep . || echo 1)")
+    done
     pid=$(cat "build/osd$prim.pid")
-    RD fill $((44 << 20)) | sed 's/^/     filled: /' || fail "cannot fill the OSDs"
+    RD fill $((44 << 20)) "${cores[@]}" | sed 's/^/     filled: /' || fail "cannot fill the OSDs"
     RD eio large || fail "a read of 64 MiB that there is no space to write again"
     kill -0 "$pid" 2>/dev/null || fail "osd.$prim ended"
     tells "cannot read .*:large:head for a client: no space to write it again"
@@ -541,12 +569,15 @@ print(max(o["statfs"]["total"] for o in d.get("osd_stats", d)))')
     sleep 3
     RD good large || fail "a read once there is space again"
     kill -0 "$pid" 2>/dev/null || fail "osd.$prim ended"
-    c osd set-nearfull-ratio 0.85 >/dev/null 2>&1
-    c osd set-backfillfull-ratio 0.9 >/dev/null 2>&1
-    c osd set-full-ratio 0.95 >/dev/null 2>&1
     ok "a repair without space is an error, and no more"
   fi
-  c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1
+  RD good large || fail "a large object"
+  scrub_pool || fail "deep scrub did not finish"  # (all that was damaged was read since)
+  read -r e i < <(scrub_errors)
+  [[ $e == 0 && $i == 0 ]] || fail "after the reads: $e errors, $i inconsistent PGs"
+  put_ratios_back || fail "the full ratios are still raised"
+  ok "every copy is repaired"
+  c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1 || true
   POOL=$main
 fi
 

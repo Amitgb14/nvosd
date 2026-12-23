@@ -7,8 +7,10 @@
 #   m4-read.py POOL eio NAME      a read of its damaged block is an error, never
 #                                 other bytes; another block can be read
 #   m4-read.py POOL again NAME    it is written again, and can be read
-#   m4-read.py POOL fill LEFT     fills the pool until the fullest OSD has LEFT
-#                                 bytes free, or a little more
+#   m4-read.py POOL fill LEFT CORES...
+#                                 fills the pool, which has one PG, until LEFT
+#                                 bytes, or a little more, are free on the fullest
+#                                 core of an OSD. CORES: of osd.0, osd.1, ...
 #   m4-read.py POOL drain         removes what fill wrote
 # The check damages the byte at DAMAGE of each object between write and check.
 import errno, json, random, struct, sys, time
@@ -32,10 +34,12 @@ def omap(name):
     return {"k%04d" % i: random.Random(name + str(i)).randbytes(1000) for i in range(1000)}
 
 
-def free():  # bytes, of the fullest OSD
+# Bytes free for the PG where it has the least. An OSD says how full its fullest
+# core is, as a share of all it has: a core has its part of that.
+def free(cores):
     _, out, _ = c.mgr_command(json.dumps({"prefix": "pg dump", "dumpcontents": ["osds"], "format": "json"}), b"")
     d = json.loads(out)
-    return min(o["statfs"]["available"] for o in d.get("osd_stats", d))
+    return min(o["statfs"]["available"] // cores[o["osd"]] for o in d.get("osd_stats", d))
 
 
 def same(what, got, want):
@@ -145,13 +149,13 @@ elif cmd == "again":
     io.write_full(sys.argv[3], data("again"))
     same("written again", io.read(sys.argv[3], SIZE), data("again"))
 elif cmd == "fill":
-    left, i = int(sys.argv[3]), 0
-    while (more := free() - left) > FILL:
+    left, cores, i = int(sys.argv[3]), [int(n) for n in sys.argv[4:]], 0
+    while (more := free(cores) - left) > FILL:
         for _ in range(max(1, int(more * 0.8) // FILL)):
             io.write_full("fill-%d" % i, bytes(FILL))
             i += 1
         time.sleep(3)  # the next stats
-    print(i, "objects,", free() >> 20, "MiB free")
+    print(i, "objects,", free(cores) >> 20, "MiB free")
 elif cmd == "drain":
     for o in [o.key for o in io.list_objects() if o.key.startswith("fill-")]:
         io.remove_object(o)
