@@ -42,6 +42,11 @@ class Event {
     for (auto h : waiters_) Reactor::current().schedule(h);
     waiters_.clear();
   }
+  // The same in a destructor that can also run once the reactors have stopped,
+  // on another thread: nothing runs any more then, and nobody is woken.
+  void set_if_on_reactor() {
+    if (Reactor::current_or_null()) set();
+  }
   bool is_set() const { return set_; }
   auto wait() {
     struct A {

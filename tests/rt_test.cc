@@ -16,6 +16,7 @@
 
 #include "rt/aligned.h"
 #include "rt/reactor.h"
+#include "rt/sync.h"
 #include "rt/task.h"
 
 using namespace nvosd::rt;
@@ -40,6 +41,27 @@ TEST(Task, ChainsValuesWithoutTheReactor) {
   spawn_fn([&]() -> Task<void> { got = co_await chain(1000); });
   r.run();
   EXPECT_EQ(got, 1000 * 999 / 2 + 1000);
+}
+
+TEST(Event, SetIfOnReactor) {
+  auto ev = std::make_shared<Event>(), late = std::make_shared<Event>();
+  int woken = 0;
+  auto wait = [&woken](std::shared_ptr<Event> e) -> Task<void> {
+    co_await e->wait();
+    ++woken;
+  };
+  {
+    Reactor r;
+    spawn(wait(ev));
+    spawn(wait(ev));
+    spawn(wait(late));
+    r.post([ev] { ev->set_if_on_reactor(); });
+    r.run();
+    EXPECT_EQ(woken, 2);
+  }
+  EXPECT_THROW(late->set(), std::exception);
+  late->set_if_on_reactor();  // no reactor any more: nothing happens
+  EXPECT_EQ(woken, 2);
 }
 
 // A task waiting on an fd that is unwatched resumes, so that it can end: it
