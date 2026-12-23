@@ -239,11 +239,15 @@ void Osd::place_conn(int fd, const entity_addr_t& peer) {
 }
 
 rt::Task<void> Osd::mark_down() {
-  if (up_ && map_ && mon_) {
+  if (!mon_) co_return;
+  const auto timeout = std::chrono::duration_cast<rt::Clock::duration>(
+      std::chrono::duration<double>(cct_->_conf->osd_mon_shutdown_timeout));
+  bool done = co_await boot_.leave(reactor_, timeout, [this] {
     mon_->send(new MOSDMarkMeDown(mon_->fsid(), cfg_.whoami, cfg_.public_addrs,
-                                  map_->get_epoch(), false));
-    co_await reactor_.sleep_for(std::chrono::milliseconds(500));
-  }
+                                  map_->get_epoch(), true /* answer */));
+  });
+  if (!done)
+    std::cerr << "osd." << cfg_.whoami << ": the monitors did not mark us down in time" << std::endl;
 }
 
 rt::Task<void> Osd::stop() {
@@ -309,6 +313,9 @@ void Osd::handle_mon_message(ceph::ref_t<Message> m) {
         map_busy_ = true;
         rt::spawn(process_maps());
       }
+      break;
+    case MSG_OSD_MARK_ME_DOWN:
+      boot_.mark_down_answered();
       break;
     case MSG_OSD_PG_CREATE2:
       handle_pg_create(ceph::ref_cast<MOSDPGCreate2>(m));
@@ -441,24 +448,24 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
 void Osd::update_up(const OSDMap& m) {
   epoch_t e = m.get_epoch();
   bool now_up = m.is_up(cfg_.whoami) && m.get_addrs(cfg_.whoami).legacy_equals(cfg_.public_addrs);
-  if (now_up && !up_) {
+  const auto change = boot_.on_map(now_up);
+  if (change == BootState::Change::kUp) {
     up_ = true;
     up_epoch_ = e;
     std::cout << "osd." << cfg_.whoami << " is up in epoch " << e << " at "
               << m.get_addrs(cfg_.whoami) << std::endl;
     mon_->subscribe_pg_creates(last_pg_create_epoch_);
-  } else if (!now_up && up_) {
+  } else if (change == BootState::Change::kDown) {
     up_ = false;
-    boot_sent_ = false;
-    std::cout << "osd." << cfg_.whoami << " marked down in epoch " << e << ", booting again"
-              << std::endl;
+    std::cout << "osd." << cfg_.whoami << " marked down in epoch " << e
+              << (boot_.leaving() ? "" : ", booting again") << std::endl;
   }
 }
 
 // Core 0, after its PGs saw the new maps.
 void Osd::after_map_core0() {
   epoch_t e = map_->get_epoch();
-  if (!up_ && !boot_sent_) send_boot();
+  if (boot_.should_boot()) send_boot();
   if (pg_temp_dirty_) send_pg_temp();
   // Not recorded yet: ask again (the monitors may have dropped it).
   if (up_ && map_->get_up_thru(cfg_.whoami) < up_thru_wanted_)
@@ -518,7 +525,7 @@ void Osd::send_boot() {
       {"ceph_release", "umbrella"},
   };
   mon_->send(boot);
-  boot_sent_ = true;
+  boot_.boot_sent();
 }
 
 // Snapshot trimming: once a snapshot is in the pool's removed-snaps queue,

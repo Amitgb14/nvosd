@@ -36,7 +36,12 @@ A=${OSDS[0]} B=${OSDS[1]} C3=${OSDS[2]}
 D() { timeout 1800 podman exec nvosd-mon python3 /tmp/m4-data.py $POOL /tmp/m4.json "$@"; }
 ok() { echo "ok   $*"; }
 fail() { echo "FAIL $*"; exit 1; }
-stop() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; }
+stop() {  # a clean stop: the map must have it down once it is gone
+  local dump
+  scripts/test-cluster.sh nvosd-stop "$1" >/dev/null
+  dump=$(c osd dump) || fail "ceph osd dump"
+  ! grep -q "^osd\.$1 up " <<<"$dump" || fail "osd.$1 is still up after a clean stop"
+}
 kill9() {  # SIGKILL, and wait until it is gone
   local pid
   pid=$(cat "build/osd$1.pid")
