@@ -95,8 +95,8 @@ class CapsTest : public ::testing::Test {
     std::string name = "obj", ns, key;
   };
   int check(const OSDCap* c, int64_t pool, const Obj& o, std::vector<OSDOp> ops, uint32_t flags = 0,
-            const std::string& from = "10.1.2.3") {
-    hobject_t h(object_t(o.name), o.key, CEPH_NOSNAP, 0, pool, o.ns);
+            const std::string& from = "10.1.2.3", snapid_t snap = CEPH_NOSNAP) {
+    hobject_t h(object_t(o.name), o.key, snap, 0, pool, o.ns);
     spg_t pg(pg_t(0, pool));
     auto m = ceph::make_message<MOSDOp>(0, 1, h, pg, map.get_epoch(), flags, 0);
     m->ops = std::move(ops);
@@ -353,6 +353,62 @@ TEST_F(CapsTest, ProfileRbdReadOnly) {
   EXPECT_EQ(check(c, a, {"rbd_header.1"}, {call("rbd", "child_attach")}), 0);
   EXPECT_EQ(check(c, a, {"rbd_data.1"}, {call("rbd", "child_attach")}), -EPERM);
   EXPECT_EQ(check(c, b, {"rbd_data.1"}, kRead), -EPERM);
+}
+
+// ---- what no caps allow
+
+// The object with no name is the PG's own: its info and log.
+TEST_F(CapsTest, EmptyName) {
+  const std::vector<std::vector<OSDOp>> all{
+      kRead, kWrite, {op(CEPH_OSD_OP_OMAPGETVALS)}, {op(CEPH_OSD_OP_OMAPCLEAR)},
+      {op(CEPH_OSD_OP_DELETE)}, {call("rbd", "get")}, {watch(CEPH_OSD_WATCH_OP_WATCH)}};
+  for (auto& ops : all) {
+    EXPECT_EQ(check("allow *", a, {""}, ops), -EINVAL);
+    EXPECT_EQ(check("allow *", a, {"", "ns"}, ops), -EINVAL);
+    EXPECT_EQ(check("allow *", a, {"", "", "key"}, ops), -EINVAL);
+    EXPECT_EQ(check("allow rwx pool b", a, {""}, ops), -EPERM);  // first of all
+  }
+  // Nor beside a listing, which comes without a name.
+  EXPECT_EQ(check("allow *", a, {""}, kList), 0);
+  for (auto& ops : all) {
+    auto list_first = ops, list_last = ops;
+    list_first.insert(list_first.begin(), op(CEPH_OSD_OP_PGNLS));
+    list_last.push_back(op(CEPH_OSD_OP_PGNLS));
+    EXPECT_EQ(check("allow *", a, {""}, list_first), -EINVAL);
+    EXPECT_EQ(check("allow *", a, {""}, list_last), -EINVAL);
+  }
+}
+
+// Whatever the message's flags say.
+TEST_F(CapsTest, WriteAtSnapshot) {
+  auto c = caps("allow *");
+  for (snapid_t snap : {snapid_t(1), snapid_t(CEPH_SNAPDIR)})
+    for (uint32_t flags : {0u, unsigned(CEPH_OSD_FLAG_WRITE)}) {
+      EXPECT_EQ(check(c.get(), a, {}, kWrite, flags, "10.1.2.3", snap), -EINVAL);
+      EXPECT_EQ(check(c.get(), a, {}, {call("rbd", "set")}, flags, "10.1.2.3", snap), -EINVAL);
+      EXPECT_EQ(check(c.get(), a, {}, kRead, flags, "10.1.2.3", snap), 0);
+      EXPECT_EQ(check(c.get(), a, {}, {call("rbd", "get")}, flags, "10.1.2.3", snap), 0);
+    }
+}
+
+TEST_F(CapsTest, ObjectNotInThePg) {
+  auto in = [&](uint32_t ps, uint32_t hash, int64_t pool, snapid_t snap = CEPH_NOSNAP) {
+    spg_t pg(pg_t(ps, pool));
+    auto m = ceph::make_message<MOSDOp>(0, 1, hobject_t(object_t("o"), "", snap, hash, pool, ""), pg,
+                                        map.get_epoch(), 0, 0);
+    return op_in_pg(map, *m);
+  };
+  const uint32_t pgs = map.get_pg_pool(a)->get_pg_num();
+  ASSERT_EQ(pgs, 8u);
+  EXPECT_TRUE(in(3, 3, a));
+  EXPECT_TRUE(in(3, 3 + pgs, a));
+  EXPECT_TRUE(in(3, 0xffffff03, a));
+  EXPECT_TRUE(in(3, 3, a, 5));
+  EXPECT_FALSE(in(3, 2, a));
+  EXPECT_FALSE(in(3, 3 + pgs - 1, a));
+  EXPECT_FALSE(in(0, 0xffffffff, a));
+  EXPECT_FALSE(in(3, 3, b + 1));  // no such pool
+  EXPECT_FALSE(in(3, 3, -1));     // the store's own
 }
 
 // ---- what each op needs: at least what Ceph's own OpInfo says

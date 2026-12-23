@@ -1612,14 +1612,6 @@ int Osd::method_flags(const std::string& cls, const std::string& method, bool* a
 rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op) {
   auto arrived = ceph::mono_clock::now();
   op->finish_decode();
-  // Ops address the head; a read at a snapshot is pointed at its clone
-  // (or the head) once the object is locked. The snapdir (list-snaps) is
-  // the head.
-  const snapid_t asked_snap = op->get_snapid();
-  snapid_t snap = asked_snap;
-  if (snap != CEPH_NOSNAP) op->set_snapid(CEPH_NOSNAP);
-  if (snap == CEPH_SNAPDIR) snap = CEPH_NOSNAP;
-  hobject_t oid = op->get_hobj();
   spg_t spg = op->get_spg();
   PG* pg = find_pg(spg);
   if (!pg) {
@@ -1635,6 +1627,12 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     m->set_reply_versions(v, uv);
     c->send(std::move(m));
   };
+  if (!op_in_pg(*map_, *op)) {
+    ++stats_.misdirected;
+    ldout(cct_, 1) << "dropped " << *op << " from " << c->peer_entity()
+                   << ": the object is not in the PG" << dendl;
+    co_return;
+  }
   // May the client do this? Before anything it could learn from or change.
   if (int r = check_op_caps(c->osd_caps.get(), *map_, *op, c->peer_addr(),
                             [this](const std::string& cls, const std::string& method, bool* allowed) {
@@ -1647,6 +1645,14 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     reply(r, eversion_t(), 0);
     co_return;
   }
+  // Ops address the head; a read at a snapshot is pointed at its clone
+  // (or the head) once the object is locked. The snapdir (list-snaps) is
+  // the head.
+  const snapid_t asked_snap = op->get_snapid();
+  snapid_t snap = asked_snap;
+  if (snap != CEPH_NOSNAP) op->set_snapid(CEPH_NOSNAP);
+  if (snap == CEPH_SNAPDIR) snap = CEPH_NOSNAP;
+  hobject_t oid = op->get_hobj();
   // Failsafe full (as classic OSDs: osd_failsafe_full_ratio). The
   // cluster's full flag takes seconds to reach clients, and a fast writer
   // fills a core's region before that: see full_action().
