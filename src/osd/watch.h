@@ -35,6 +35,15 @@ class WatchRegistry {
   // After a message succeeded: its watch, unwatch, notify and ack effects.
   void apply(const OpCtx& ctx, const entity_name_t& who, std::shared_ptr<net::Msgr2Conn> conn);
 
+  // apply()'s steps, one effect each.
+  void unwatch(const hobject_t& oid, const entity_name_t& who, uint64_t cookie);
+  void connect(const hobject_t& oid, const entity_name_t& who, const WatchConnect& wc,
+               std::shared_ptr<net::Msgr2Conn> conn);
+  void seen(const hobject_t& oid, const entity_name_t& who, uint64_t cookie);
+  void notify(const hobject_t& oid, const entity_name_t& who, const NotifyReq& nr,
+              uint64_t version, std::shared_ptr<net::Msgr2Conn> conn);
+  void ack(const entity_name_t& who, const NotifyAck& a);
+
   void list(const hobject_t& oid, obj_list_watch_response_t* out) const;
   // Drop watches past their timeout (called periodically).
   void sweep();
