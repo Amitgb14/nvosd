@@ -86,6 +86,7 @@ PG::~PG() {
   *alive_ = false;
   cancel_recovery();
   for (auto& [oid, ev] : recovering_) ev->set();
+  if (scrub_range_done_) scrub_range_done_->set();  // (the held ops go with their list)
 }
 
 std::ostream& PG::gen_prefix(std::ostream& out) const {

@@ -180,12 +180,17 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // osd_deep_scrub_interval); true if one started.
   bool maybe_start_scrub(utime_t now);
   bool scrubbing() const { return scrub_active_; }
-  // A write to oid must wait for the chunk being scrubbed.
+  // A write to oid that has not begun must wait for the chunk being scrubbed.
   bool scrub_blocks(const hobject_t& oid) const;
+  // The same for one that scrub does not wait for (read repair, which has the
+  // object's lock): not while scrub still waits for writes, as these can be
+  // waiting for that lock.
+  bool scrub_reads(const hobject_t& oid) const { return !scrub_draining_ && scrub_blocks(oid); }
   rt::Task<void> wait_scrub_range();
-  // Client writes in flight (scrub waits for those in its chunk).
+  // Client writes that have begun (scrub waits for those in its chunk).
   void write_started(const hobject_t& oid);
   void write_finished(const hobject_t& oid);
+  std::shared_ptr<bool> alive() const { return alive_; }  // false once the PG is gone
   void handle_rep_scrub(ceph::ref_t<MOSDRepScrub> m);
   void handle_rep_scrub_map(ceph::ref_t<MOSDRepScrubMap> m);
 
@@ -357,6 +362,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
 
   // ---- scrub (scrub.cc)
   rt::Task<void> scrub_loop(bool deep, bool repair);
+  void end_scrub_range();  // let the ops go that wait for it
   rt::Task<ScrubMap> build_scrub_map(hobject_t start, hobject_t end, bool deep);
   // version: given when only the data of our copy is bad. auth's must be at
   // it, and only the data is taken.
@@ -366,6 +372,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   bool scrub_queued_ = false, scrub_deep_queued_ = false, scrub_repair_queued_ = false;
   hobject_t scrub_begin_, scrub_end_;               // the chunk writes wait for
   std::shared_ptr<rt::Event> scrub_range_done_;     // set: the chunk is done
+  bool scrub_draining_ = false;                     // still waiting for the chunk's writes
   uint32_t scrub_requests_ = 0;                     // sent so far (for their tids)
   std::multiset<hobject_t> writes_inflight_;
   void repop_ack(ceph_tid_t tid, pg_shard_t from, eversion_t lcod, bool client_acked = true);

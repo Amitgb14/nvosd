@@ -1369,6 +1369,12 @@ void Osd::object_readable(spg_t pgid, const hobject_t& oid) {
   });
 }
 
+void Osd::chunk_scrubbed(spg_t pgid, const hobject_t& begin, const hobject_t& end) {
+  auto it = held_.find(pgid);
+  if (it == held_.end()) return;
+  for (auto& o : it->second.any_in(begin, end)) object_readable(pgid, o);
+}
+
 template <typename Take>
 void Osd::run_held(spg_t pgid, Take take) {
   auto it = held_.find(pgid);
@@ -1792,15 +1798,28 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // order, all that come for the object meanwhile. From here to the object's
   // lock nothing may wait: that is what keeps the order of those let go.
   const bool missing = pg->is_missing_anywhere(oid);
-  if (held.must_wait_for(oid, missing)) {
-    ++stats_.recovery_waits;
-    OPTRACE(op, "held: " << oid << (missing ? " is missing" : " has older ops waiting"));
+  // A write to the chunk being scrubbed waits for the end of the chunk.
+  const bool scrubbed = is_write && pg->scrub_blocks(oid);
+  if (held.must_wait_for(oid, missing || scrubbed)) {
+    if (missing || !scrubbed) ++stats_.recovery_waits;
+    OPTRACE(op, "held: " << oid << (missing ? " is missing" : scrubbed ? " is being scrubbed"
+                                                              : " has older ops waiting"));
     op->set_snapid(asked_snap);  // as it came: it runs from the start again
     if (held.hold(oid, {seq, std::move(c), std::move(op)}) && missing)
       rt::spawn(recover_held(spg, oid));
     co_return;
   }
   held.begin(began.r);
+  // From this step on, scrub waits for the writes in its chunk.
+  struct Inflight {
+    PG* pg;
+    std::shared_ptr<bool> alive;
+    const hobject_t& oid;
+    ~Inflight() {
+      if (alive && *alive) pg->write_finished(oid);
+    }
+  } inflight{pg, is_write ? pg->alive() : nullptr, oid};
+  if (is_write) pg->write_started(oid);
 
   // A pure write pipelines behind the writes still committing on the
   // object; anything that reads its data waits for them (see ObjLock), as
@@ -1814,12 +1833,6 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   else if (is_write) { ++stats_.unpipelined_writes; stats_.last_unpipelined_flags = op->get_flags(); }
   ObjLock* l = co_await lock_obj(oid, !pipelined);
   co_await store_->warm(oid);  // into memory, for the lookups from here on
-  // A write to the chunk being scrubbed waits for it (lock released).
-  while (is_write && (pg = find_pg(spg)) && pg->scrub_blocks(oid)) {
-    unlock_obj(oid, l);
-    co_await pg->wait_scrub_range();
-    l = co_await lock_obj(oid, !pipelined);  // the old one may be gone
-  }
   pg = find_pg(spg);
   if (!pg) {
     unlock_obj(oid, l);
@@ -1847,18 +1860,6 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     co_await answer_logged(pg, *d);
     co_return;
   }
-  // Scrub waits for the writes in flight in its chunk.
-  struct Inflight {
-    Osd* osd;
-    spg_t spg;
-    hobject_t oid;
-    bool on;
-    ~Inflight() {
-      if (on)
-        if (PG* p = osd->find_pg(spg)) p->write_finished(oid);
-    }
-  } inflight{this, spg, oid, is_write};
-  if (is_write) pg->write_started(oid);
   if (snap != CEPH_NOSNAP) {  // a read: check_op_caps refuses writes at a snapshot
     snapid_t target = CEPH_NOSNAP;
     const store::OnodeRef head = store_->lookup(oid);

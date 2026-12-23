@@ -16,7 +16,9 @@
 namespace nvosd::osd {
 
 // Ops wait for the PG (it is not active, or must not serve reads now), or for
-// one object (a shard misses it: recovery first). They run in the order they
+// one object (a shard misses it: recovery first; or it is being scrubbed, and
+// the op writes). They only wait here, before they begin: one that runs never
+// lets the object's lock go to wait for something. They run in the order they
 // came, per object: an op is held whenever older ones on its object are, also
 // when what those waited for is over and they are only about to run.
 //
@@ -88,8 +90,9 @@ class HeldOps {
     pg_.emplace(seq, std::move(op));
   }
 
-  // One that need not wait for the PG. missing: some shard misses the object.
-  bool must_wait_for(const Object& o, bool missing) const { return missing || objects_.count(o); }
+  // One that need not wait for the PG. blocked: some shard misses the object,
+  // or a scrub reads it and the op writes.
+  bool must_wait_for(const Object& o, bool blocked) const { return blocked || objects_.count(o); }
   // True for the first one: if the object is missing, recover it now. Nobody
   // else has to.
   bool hold(const Object& o, Op op) {
@@ -99,7 +102,7 @@ class HeldOps {
     return held.size() == 1;
   }
 
-  // The ops held for o, to run now: it is recovered, or end() said so. None
+  // The ops held for o, to run now: it is recovered or scrubbed, or end() said so. None
   // while others wait for the PG, as these can be older (all are taken
   // together then), or while a cancelled one has yet to come back.
   std::vector<Op> take(const Object& o) {
@@ -133,6 +136,12 @@ class HeldOps {
   bool any_for(const Object& o) const {  // held for the object
     auto it = objects_.find(o);
     return it != objects_.end() && !it->second.held.empty();
+  }
+  std::vector<Object> any_in(const Object& begin, const Object& end) const {  // not end
+    std::vector<Object> v;
+    for (auto it = objects_.lower_bound(begin); it != objects_.end() && it->first < end; ++it)
+      if (!it->second.held.empty()) v.push_back(it->first);
+    return v;
   }
   template <typename F>
   void for_each(F f) const {

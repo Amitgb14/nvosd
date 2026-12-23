@@ -66,6 +66,13 @@ rt::Task<void> PG::wait_scrub_range() {
   if (auto ev = scrub_range_done_) co_await ev->wait();
 }
 
+void PG::end_scrub_range() {
+  auto ev = std::exchange(scrub_range_done_, nullptr);
+  if (!ev) return;
+  ev->set();
+  osd_.chunk_scrubbed(pgid_, scrub_begin_, scrub_end_);
+}
+
 void PG::write_started(const hobject_t& oid) { writes_inflight_.insert(oid); }
 void PG::write_finished(const hobject_t& oid) {
   if (auto it = writes_inflight_.find(oid); it != writes_inflight_.end()) writes_inflight_.erase(it);
@@ -172,7 +179,7 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
   publish_stats_to_osd();
   auto finish = [&](bool done) {
     scrub_active_ = false;
-    if (auto ev = std::exchange(scrub_range_done_, nullptr)) ev->set();
+    end_scrub_range();
     ps_.state_clear(PG_STATE_SCRUBBING | PG_STATE_DEEP_SCRUB | PG_STATE_REPAIR);
     if (!done) publish_stats_to_osd();
   };
@@ -190,10 +197,11 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
       if (*alive) finish(false);
       co_return;
     }
-    // Block writes to [start, end), then wait for those in flight.
+    // Hold new writes to [start, end), and wait for those that have begun.
     scrub_begin_ = start;
     scrub_end_ = end;
     scrub_range_done_ = std::make_shared<rt::Event>();
+    scrub_draining_ = true;
     for (;;) {
       auto it = writes_inflight_.lower_bound(start);
       if (it == writes_inflight_.end() || !(*it < end)) break;
@@ -204,6 +212,7 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
       if (*alive) finish(false);
       co_return;
     }
+    scrub_draining_ = false;
     // Every copy's map of the chunk.
     std::map<pg_shard_t, PendingReplies::Request> requests;
     for (auto& s : shards) {
@@ -276,7 +285,7 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
       }
     }
     // Let the chunk's writes go.
-    if (auto ev = std::exchange(scrub_range_done_, nullptr)) ev->set();
+    end_scrub_range();
     start = end;
   }
 
