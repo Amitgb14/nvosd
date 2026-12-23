@@ -517,11 +517,6 @@ class Store {
   // How full the store is, 0..1: the share of the data region that data and
   // index take (cheap: for every write).
   double used_ratio() const;
-  // Whether there is room for `data` bytes in up to `extents` pieces, and `keys`
-  // omap entries and xattrs of `bytes` in all, in one transaction or in several
-  // in a row. No also when only a checkpoint would make room: it is started, so
-  // that the answer can be another one later.
-  bool has_room(uint64_t data, uint64_t extents, uint64_t keys, uint64_t bytes);
   // Changes StoreOptions::cache_bytes and index_memory.
   void set_memory(uint64_t data_cache, uint64_t index);
 

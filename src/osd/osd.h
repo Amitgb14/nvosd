@@ -170,6 +170,7 @@ class Osd {
   // Heartbeat peers for owner (a PG): kept by core 0.
   void set_hb_peers(uint64_t owner, std::set<int> peers);
   store::Store& store() { return *store_; }
+  rt::Mutex& pieces_turn() { return pieces_turn_; }  // for store_pieces()
   void send_to_osd(int osd, ceph::ref_t<Message> m);
   // A replica's fan-out ack of a write to its client (any core). False if
   // the client has no connection to us.
@@ -306,6 +307,7 @@ class Osd {
   MonSession* mon_ = nullptr;  // sh_.mon
   std::unique_ptr<net::Msgr2Server> server_;
   std::unique_ptr<store::Store> store_;
+  rt::Mutex pieces_turn_;
   std::unique_ptr<Peers> peers_;
   OSDMapRef map_;
   std::map<epoch_t, OSDMapRef> maps_;  // recent maps (also kept in the store)

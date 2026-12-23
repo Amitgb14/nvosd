@@ -7,6 +7,7 @@
 #include "osd/push.h"
 #include "osd/write_limits.h"
 #include "rt/reactor.h"
+#include "rt/sync.h"
 #include "store/ceph_txn.h"
 
 using namespace nvosd;
@@ -388,8 +389,6 @@ TEST_F(PushTest, PlacesWhatIsLargerThanARecord) {
     old.write(head, 0, bl("old"));
     old.setattr(head, "_gone", bl("1"));
     old.omap_setkeys(head, {{"gone", bl("1")}});
-    // What an earlier try left.
-    old.omap_setkeys(recovery_temp(head), {{"stale", bl("1")}});
     EXPECT_EQ(co_await s.commit(std::move(old)), 0);
 
     std::map<std::string, ceph::bufferlist> kv;
@@ -400,7 +399,8 @@ TEST_F(PushTest, PlacesWhatIsLargerThanARecord) {
     std::vector<PushOp> pushes{push_of(other, "tiny", {}), push_of(head, data, kv)};
     std::vector<const PushOp*> ps{&pushes[0], &pushes[1]};
     std::vector<ceph::os::Transaction> before, last(1);
-    EXPECT_TRUE(place_pushes(ps, kColl, shard_id_t::NO_SHARD, piece, max, &before, &last[0]));
+    std::vector<hobject_t> temps;
+    EXPECT_TRUE(place_pushes(ps, kColl, shard_id_t::NO_SHARD, piece, max, &before, &temps, &last[0]));
     EXPECT_GT(before.size(), 5u);
     co_await commit_all(s, before);
     ceph::bufferlist out;
@@ -429,7 +429,8 @@ TEST_F(PushTest, PlacesASmallOneAtOnce) {
     for (uint64_t n : {uint64_t(0), uint64_t(1), kB, 2 * kMiB}) {
       PushOp p = push_of(obj("s"), std::string(n, 'd'), {{"k", bl("v")}});
       std::vector<ceph::os::Transaction> before, last(1);
-      EXPECT_TRUE(place_pushes({&p}, kColl, shard_id_t::NO_SHARD, s.max_record(), s.max_record(), &before, &last[0]));
+      std::vector<hobject_t> temps;
+      EXPECT_TRUE(place_pushes({&p}, kColl, shard_id_t::NO_SHARD, s.max_record(), s.max_record(), &before, &temps, &last[0]));
       EXPECT_TRUE(before.empty()) << n;
       co_await commit_all(s, last);
       int err = 1;
@@ -440,45 +441,172 @@ TEST_F(PushTest, PlacesASmallOneAtOnce) {
   });
 }
 
-// Stores of any fill: where there is room for a large object beside the old one,
-// every one of its transactions is committed; where not, nobody tries.
-TEST_F(PushTest, RoomBesideTheOldOne) {
-  int yes = 0, no = 0;
-  for (int fill = 0; fill <= 440; fill += 20)
-    run([&](Store& s) -> rt::Task<void> {
-      const auto o = obj("o");
-      std::map<std::string, ceph::bufferlist> kv;
-      for (int i = 0; i < 40; ++i) kv["k" + std::to_string(i)] = bl(std::string(kMiB, char('a' + i % 26)));
-      PushOp p = push_of(o, std::string(3 * kMiB, 'd'), kv);
-      for (int i = 0; i < 40; i += 8) {  // what is there now: as large
-        Txn t;
-        for (int j = i; j < i + 8; ++j) t.omap_setkeys(o, {{"k" + std::to_string(j), bl(std::string(kMiB, 'z'))}});
-        EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+// A large object as apply_pushes stores it: 0, or why not.
+rt::Task<int> store_large(Store& s, rt::Mutex& turn, const PushOp& p, std::function<bool()> live) {
+  std::vector<ceph::os::Transaction> before;
+  std::vector<hobject_t> temps;
+  ceph::os::Transaction last;
+  EXPECT_TRUE(place_pushes({&p}, kColl, shard_id_t::NO_SHARD, kMaxClientRecord, s.max_record(), &before, &temps, &last));
+  EXPECT_FALSE(before.empty());
+  co_await turn.lock();
+  int r = co_await store_pieces(s, std::move(before), std::move(temps), std::move(live));
+  turn.unlock();
+  if (r < 0) co_return r;
+  Txn t;
+  EXPECT_EQ(store::from_ceph(last, &t, nullptr), 0);
+  EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+  co_return 0;
+}
+
+PushOp large(const hobject_t& o, int mib, int round) {
+  std::map<std::string, ceph::bufferlist> kv;
+  for (int i = 0; i < mib; ++i) kv["k" + std::to_string(i)] = bl(std::string(kMiB, char('a' + (i + round) % 26)));
+  return push_of(o, "data", std::move(kv));
+}
+
+// A store that fills up by 4 MiB at a time, with `n` pushes at once at every
+// step and client writes in between: each push is stored whole or refused with
+// the old object as it was, and nothing else is left. With space again, all are
+// stored.
+class PushFillTest : public PushTest, public ::testing::WithParamInterface<int> {};
+
+TEST_P(PushFillTest, StoredOrRefused) {
+  const int n = GetParam(), mib = n == 1 ? 40 : n == 2 ? 20 : 14;
+  run([&](Store& s) -> rt::Task<void> {
+    rt::Mutex turn;
+    std::vector<int> round(n, 0);  // what each object has
+    int stored = 0, refused = 0, writes = 0, fills = 0;
+    auto step = [&](int now) -> rt::Task<int> {
+      rt::WaitGroup g, w;
+      bool done = false;
+      int bad = 0;
+      g.add(n);
+      for (int i = 0; i < n; ++i)
+        rt::spawn_fn([&, i]() -> rt::Task<void> {
+          const PushOp p = large(obj("o" + std::to_string(i)), mib, now);
+          const int r = co_await store_large(s, turn, p, [] { return true; });
+          EXPECT_TRUE(r == 0 || r == -ENOSPC) << r;
+          if (r == 0) round[i] = now;
+          ++(r == 0 ? stored : refused);
+          bad += r != 0;
+          g.done();
+        });
+      w.add();
+      rt::spawn_fn([&]() -> rt::Task<void> {
+        while (!done) {  // (without space, see #98, they fail)
+          Txn t;
+          t.write(obj("client"), 0, bl(std::string(64 << 10, 'c')));
+          t.omap_setkeys(obj("log"), {{"e" + std::to_string(writes % 100), bl(std::string(200, 'l'))}});
+          const int r = co_await s.commit(std::move(t));
+          EXPECT_TRUE(r == 0 || r == -ENOSPC) << r;
+          ++writes;
+          co_await rt::Reactor::current().sleep_for(std::chrono::microseconds(500));
+        }
+        w.done();
+      });
+      co_await g.wait();
+      done = true;
+      co_await w.wait();
+      for (int i = 0; i < n; ++i) {
+        auto on = s.lookup(obj("o" + std::to_string(i)));
+        EXPECT_TRUE(on);
+        if (!on) continue;
+        auto kv = s.omap_all(*on);
+        EXPECT_EQ(int(kv.size()), mib);
+        EXPECT_EQ(kv["k0"].to_str(), std::string(kMiB, char('a' + round[i] % 26)));
       }
-      for (int i = 0, r = 0; i < fill && r == 0; i += 4) {  // (or to the brim)
-        Txn t;
-        t.write(obj("f" + std::to_string(i)), 0, bl(std::string(4 * kMiB, 'f')));
-        r = co_await s.commit(std::move(t));
+      co_return bad;
+    };
+    EXPECT_EQ(co_await step(1), 0);
+    const auto objects = s.stats().objects;
+    int now = 1;
+    for (bool full = false; !full && !::testing::Test::HasFailure();) {
+      Txn t;
+      t.write(obj("f" + std::to_string(fills)), 0, bl(std::string(4 * kMiB, 'f')));
+      const int r = co_await s.commit(std::move(t));
+      full = r != 0;
+      fills += r == 0;
+      if (fills >= 40) co_await step(++now);  // (there is room for sure before)
+      EXPECT_EQ(s.stats().objects, objects + fills);
+      EXPECT_EQ(co_await remove_recovery_temps(s), 0);
+    }
+    std::cout << n << " at once: " << stored << " stored, " << refused << " refused, " << fills << " fills, " << writes
+              << " client writes" << std::endl;
+    EXPECT_GT(stored, 5 * n);
+    EXPECT_GT(refused, n);
+    for (int i = 0; i < fills; ++i) {
+      Txn t;
+      t.remove(obj("f" + std::to_string(i)));
+      EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+    }
+    EXPECT_EQ(co_await step(++now), 0);
+    EXPECT_EQ((co_await s.fsck(true)).crc_errors, 0u);
+  }, 64 * kMiB);
+}
+INSTANTIATE_TEST_SUITE_P(AtOnce, PushFillTest, ::testing::Values(1, 2, 8));
+
+// The PG changes after any piece: the old object stays, and nothing else.
+TEST_F(PushTest, StopsWhenThePgChanges) {
+  run([&](Store& s) -> rt::Task<void> {
+    rt::Mutex turn;
+    co_await write(s, obj("o"), 0, "old");
+    const PushOp p = large(obj("o"), 40, 0);
+    int pieces = 0;
+    for (int stop = 1;; ++stop) {
+      int asked = 0;
+      const int r = co_await store_large(s, turn, p, [&] { return ++asked < stop; });
+      if (r == 0) {
+        pieces = asked;
+        EXPECT_EQ(stop, pieces + 1);  // not before
+        break;
       }
-      bool room = room_beside(s, {&p});
-      if (!room) {  // or after the checkpoint that it started
-        co_await s.checkpoint();
-        room = room_beside(s, {&p});
+      EXPECT_EQ(r, -ERESTART);
+      EXPECT_EQ(asked, stop);
+      EXPECT_EQ(s.stats().objects, 1u);
+      ceph::bufferlist out;
+      EXPECT_EQ(co_await s.read(obj("o"), 0, UINT64_MAX, &out), 0);
+      EXPECT_EQ(out.to_str(), "old");
+      if (stop > 100) break;
+    }
+    EXPECT_GE(pieces, 4);
+    EXPECT_EQ(s.stats().objects, 1u);
+    int err = 1;
+    PushOp got = co_await read_push(s, obj("o"), eversion_t(), &err);
+    EXPECT_TRUE(got.omap_entries == p.omap_entries);
+  }, 64 * kMiB);
+}
+
+// The store closes in the middle: no error of the store, and the next start
+// finds the old object and removes the rest.
+TEST_F(PushTest, StoreClosesInTheMiddle) {
+  int left = 0;
+  run([&](Store& s) -> rt::Task<void> {
+    rt::Mutex turn;
+    co_await write(s, obj("o"), 0, "old");
+    rt::WaitGroup g;
+    int asked = 0;
+    const PushOp p = large(obj("o"), 40, 0);
+    const int r = co_await store_large(s, turn, p, [&] {
+      if (++asked == 2) {
+        g.add();
+        rt::spawn_fn([&]() -> rt::Task<void> {
+          co_await s.close();
+          g.done();
+        });
       }
-      ++(room ? yes : no);
-      if (!room) co_return;
-      std::vector<ceph::os::Transaction> before, last(1);
-      EXPECT_TRUE(place_pushes({&p}, kColl, shard_id_t::NO_SHARD, kMaxClientRecord, s.max_record(), &before, &last[0]));
-      EXPECT_FALSE(before.empty());
-      co_await commit_all(s, before);
-      co_await commit_all(s, last);
-      EXPECT_FALSE(::testing::Test::HasFailure()) << fill;
-      int err = 1;
-      PushOp got = co_await read_push(s, o, eversion_t(), &err);
-      EXPECT_TRUE(got.omap_entries == kv);
-    }, 64 * kMiB);
-  EXPECT_GE(yes, 3);
-  EXPECT_GE(no, 2);
+      return true;
+    });
+    EXPECT_EQ(r, -ESHUTDOWN);
+    co_await g.wait();
+    std::string err;
+    auto again = co_await Store::open(path, opts, &err);
+    EXPECT_TRUE(again) << err;
+    if (!again) co_return;
+    left = co_await remove_recovery_temps(*again);
+    EXPECT_EQ(again->stats().objects, 1u);
+    co_await again->close();
+  }, 64 * kMiB);
+  EXPECT_EQ(left, 1);
 }
 
 // A value that no transaction can hold: refused, and nothing is changed.
@@ -492,8 +620,9 @@ TEST_F(PushTest, RefusesAValueTheLogCannotTake) {
       if (what == 1) p.attrset["_big"] = v;
       if (what == 2) p.omap_header = v;
       std::vector<ceph::os::Transaction> before;
+      std::vector<hobject_t> temps;
       ceph::os::Transaction last;
-      EXPECT_FALSE(place_pushes({&p}, kColl, shard_id_t::NO_SHARD, max / 2, max, &before, &last)) << what;
+      EXPECT_FALSE(place_pushes({&p}, kColl, shard_id_t::NO_SHARD, max / 2, max, &before, &temps, &last)) << what;
       EXPECT_TRUE(before.empty());
       EXPECT_TRUE(last.empty());
     }
@@ -534,9 +663,10 @@ TEST_F(PushTest, PlacesTheLargestAcceptedValue) {
         if (kind == 1) p.omap_header = v;
         if (kind == 2) p.attrset["_v"] = v;
         std::vector<ceph::os::Transaction> before, last(1);
+        std::vector<hobject_t> temps;
         // (Even with no more room than the client's write had.)
         EXPECT_TRUE(place_pushes({&p}, kColl, shard_id_t::NO_SHARD, kMaxClientRecord,
-                                 kMaxClientRecord, &before, &last[0])) << kind << " " << o;
+                                 kMaxClientRecord, &before, &temps, &last[0])) << kind << " " << o;
         co_await commit_all(s, before);
         co_await commit_all(s, last);
         int err = 1;
@@ -561,7 +691,7 @@ TEST_F(PushTest, RemovesWhatACrashLeft) {
     Txn t;
     for (auto& o : stay) t.write(o, 0, bl("old"));
     for (int i = 0; i < 600; ++i)  // several batches, and pools
-      t.touch(recovery_temp(hobject_t(object_t("o" + std::to_string(i)), "", CEPH_NOSNAP, i * 7919, i % 3, "")));
+      t.touch(recovery_temp(hobject_t(object_t("o" + std::to_string(i)), "", CEPH_NOSNAP, i * 7919, i % 3, ""), i % 2));
     EXPECT_EQ(co_await s.commit(std::move(t)), 0);
     EXPECT_EQ(co_await remove_recovery_temps(s), 600);
     EXPECT_EQ(s.stats().objects, stay.size());
@@ -576,7 +706,7 @@ TEST(RecoveryTemp, NamesAreApart) {
   for (snapid_t snap : {snapid_t(CEPH_NOSNAP), snapid_t(1), snapid_t(2)})
     for (const char* key : {"", "k"})
       for (const char* ns : {"", "n"}) {
-        const hobject_t o(object_t("o"), key, snap, 5, 7, ns), t = recovery_temp(o);
+        const hobject_t o(object_t("o"), key, snap, 5, 7, ns), t = recovery_temp(o, UINT64_MAX);
         EXPECT_TRUE(t.is_temp());
         EXPECT_EQ(t.get_hash(), o.get_hash());  // in the PG's collection
         EXPECT_TRUE(names.insert(t).second) << o;

@@ -201,6 +201,15 @@ TEST(Pull, ReadErrorThenAnotherSource) {
   EXPECT_FALSE(pg.peer_missing[A].is_missing(pg.oid));
 }
 
+// We cannot store it: nobody else is asked for the same, and all stay sources.
+TEST(Pull, NotStored) {
+  Pg pg({A, B});
+  auto o = pull(pg, [](pg_shard_t) { return PullResult::kNotStored; });
+  EXPECT_EQ(o.result, PullResult::kNotStored);
+  EXPECT_EQ(o.asked, Shards({A}));
+  EXPECT_EQ(pg.loc.get_locations(pg.oid), std::set<pg_shard_t>({A, B}));
+}
+
 // One lacks the object, one cannot read it, in either order: not unfound.
 TEST(Pull, ReadErrorAndNoCopy) {
   for (pg_shard_t bad : {A, B}) {
@@ -679,22 +688,30 @@ TEST(Refusals, WaitLongerEachTime) {
   using std::chrono::seconds;
   EXPECT_FALSE(r.wait(a, 1, now));
   for (int s : {30, 60, 120, 240, 480, 480, 480}) {
-    r.refused(a, 1, now);
+    r.refused(a, 1, now, false);
     EXPECT_TRUE(r.wait(a, 1, now));
     EXPECT_TRUE(r.wait(a, 1, now + seconds(s) - std::chrono::milliseconds(1)));
     EXPECT_FALSE(r.wait(a, 1, now + seconds(s)));
     now += seconds(s);
   }
-  r.refused(a, 1, now);
-  r.refused(a, 2, now);
-  r.refused(b, 1, now);
+  r.refused(a, 1, now, false);
+  r.refused(a, 2, now, false);
+  r.refused(b, 1, now, false);
   EXPECT_FALSE(r.wait(b, 2, now));  // each OSD, each object by itself
   r.changed(a);                     // a write: at once, and from the start
   EXPECT_FALSE(r.wait(a, 1, now));
   EXPECT_FALSE(r.wait(a, 2, now));
   EXPECT_TRUE(r.wait(b, 1, now));
-  r.refused(a, 1, now);
+  r.refused(a, 1, now, false);
   EXPECT_FALSE(r.wait(a, 1, now + seconds(30)));
+  // For want of room: the same wait each time, also after longer ones.
+  r.refused(a, 1, now, false);
+  r.refused(a, 1, now, false);
+  for (int i = 0; i < 3; ++i) {
+    r.refused(a, 1, now, true);
+    EXPECT_TRUE(r.wait(a, 1, now + seconds(29)));
+    EXPECT_FALSE(r.wait(a, 1, now + seconds(30)));
+  }
   r.clear();  // a new interval
   EXPECT_FALSE(r.wait(b, 1, now));
   r.changed(a);

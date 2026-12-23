@@ -87,9 +87,9 @@ rt::Task<PushOp> read_push(store::Store& store, hobject_t oid, eversion_t v, int
   co_return p;
 }
 
-hobject_t recovery_temp(const hobject_t& oid) {
+hobject_t recovery_temp(const hobject_t& oid, uint64_t serial) {
   ceph::bufferlist name;
-  name.append(oid.to_str());
+  name.append(oid.to_str() + " " + std::to_string(serial));
   return oid.make_temp_hobject(ceph::crypto::digest<ceph::crypto::SHA1>(name).to_str());
 }
 
@@ -177,7 +177,8 @@ class Pieces {
 }  // namespace
 
 bool place_pushes(const std::vector<const PushOp*>& pushes, const coll_t& c, shard_id_t shard,
-                  uint64_t piece, uint64_t max, std::vector<T>* before, T* t) {
+                  uint64_t piece, uint64_t max, std::vector<T>* before,
+                  std::vector<hobject_t>* temps, T* t) {
   auto g = [&](const hobject_t& o) { return ghobject_t(o, ghobject_t::NO_GEN, shard); };
   // All in one, the usual case (with no limit to a piece there is just one).
   std::vector<T> parts;
@@ -190,28 +191,39 @@ bool place_pushes(const std::vector<const PushOp*>& pushes, const coll_t& c, sha
     return true;
   }
   parts.clear();
-  for (auto* p : pushes)
-    if (!Pieces(c, g(recovery_temp(p->soid)), piece, max, &parts).write(*p)) return false;
-  for (auto& x : parts) before->push_back(std::move(x));
+  thread_local uint64_t serial = 0;
+  std::vector<hobject_t> names;
   for (auto* p : pushes) {
-    t->remove(c, g(p->soid));
-    t->collection_move_rename(c, g(recovery_temp(p->soid)), c, g(p->soid));
+    names.push_back(recovery_temp(p->soid, ++serial));
+    if (!Pieces(c, g(names.back()), piece, max, &parts).write(*p)) return false;
   }
+  for (auto& x : parts) before->push_back(std::move(x));
+  for (size_t i = 0; i < pushes.size(); ++i) {
+    t->remove(c, g(pushes[i]->soid));
+    t->collection_move_rename(c, g(names[i]), c, g(pushes[i]->soid));
+  }
+  *temps = std::move(names);
   return true;
 }
 
-bool room_beside(store::Store& store, const std::vector<const PushOp*>& pushes) {
-  uint64_t data = 0, extents = 0, keys = 0, bytes = 0;
-  for (auto* p : pushes) {
-    data += p->data.length();
-    // (Cut in pieces of 1024 blocks or fewer, see Pieces::write.)
-    extents += p->data_included.num_intervals() + p->data.length() / (256 << 10);
-    keys += 1 + p->attrset.size() + p->omap_entries.size();
-    bytes += p->omap_header.length();
-    for (auto& [k, v] : p->attrset) bytes += k.size() + v.length();
-    for (auto& [k, v] : p->omap_entries) bytes += k.size() + v.length();
+rt::Task<int> store_pieces(store::Store& store, std::vector<T> before,
+                           std::vector<hobject_t> temps, std::function<bool()> live) {
+  int r = 0;
+  for (auto& b : before) {
+    Txn t;
+    r = store::from_ceph(b, &t, nullptr);
+    b = T();  // (its data is in t now)
+    if (r == 0) r = co_await store.commit(std::move(t));
+    if (r == 0 && !live()) r = -ERESTART;
+    if (r < 0) break;
   }
-  return store.has_room(data, extents, keys, bytes);
+  if (r == 0 || r == -ESHUTDOWN) co_return r;
+  Txn rm;
+  for (auto& o : temps) rm.remove(o);
+  const int removed = co_await store.commit(std::move(rm));
+  // (There is always room to remove something, see Store::Impl::have_room. If not,
+  // the caller must not take it for a push without room.)
+  co_return removed == -ENOSPC ? -EIO : removed < 0 ? removed : r;
 }
 
 rt::Task<int> remove_recovery_temps(store::Store& store) {

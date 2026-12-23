@@ -229,8 +229,8 @@ bool PG::owns(const hobject_t& o) const {
   return false;
 }
 
-bool PG::apply_pushes(const std::vector<PushOp>& pushes, ObjectStore::Transaction& t,
-                      bool* absent) {
+rt::Task<PG::Stored> PG::apply_pushes(const std::vector<PushOp>& pushes,
+                                      ObjectStore::Transaction& t, bool* absent) {
   coll_t c(pgid_);
   auto g = [&](const hobject_t& o) { return ghobject_t(o, ghobject_t::NO_GEN, pgid_.shard); };
   std::vector<const PushOp*> good;
@@ -241,31 +241,66 @@ bool PG::apply_pushes(const std::vector<PushOp>& pushes, ObjectStore::Transactio
       if (absent) *absent = true;
       continue;
     }
-    if (p.soid.snap == CEPH_NOSNAP) {
-      // Our clones of this head that its new SnapSet no longer lists
-      // (trimmed while we were away).
-      SnapSet mine = load_snapset(osd_.store().lookup(p.soid)), theirs;
-      if (auto it = p.attrset.find(kSnapsetAttr); it != p.attrset.end()) {
-        auto q = it->second.cbegin();
-        theirs.decode(q);
-      }
-      for (auto cid : mine.clones)
-        if (std::find(theirs.clones.begin(), theirs.clones.end(), cid) == theirs.clones.end()) {
-          hobject_t co = p.soid;
-          co.snap = cid;
-          last.remove(c, g(co));
-        }
-    }
     good.push_back(&p);
   }
   std::vector<ObjectStore::Transaction> before;
+  std::vector<hobject_t> temps;
   // (Those in `before` are ours alone: no room for a PG log entry in them.)
   const char* why = nullptr;
+  Stored result = Stored::kYes;
   if (!place_pushes(good, c, pgid_.shard, kMaxClientRecord, osd_.store().max_record(), &before,
-                    &last))
+                    &temps, &last)) {
     why = "an omap value or xattr of it is larger than its log takes";
-  else if (!before.empty() && !room_beside(osd_.store(), good))
-    why = "there is no room for it beside the old copy";
+    result = Stored::kTooLarge;
+  } else if (!before.empty()) {
+    auto alive = alive_;
+    const uint64_t gen = rec_gen_;
+    Osd& osd = osd_;
+    const spg_t pgid = pgid_;
+    // What the pushes are to replace. The primary holds the objects' locks, so
+    // nothing should change it; if something does, they are too old.
+    auto now = [&] {
+      std::vector<std::pair<eversion_t, std::string>> v;
+      const auto& missing = ps_.get_pg_log().get_missing().get_items();
+      for (auto* p : good) {
+        auto& [need, version] = v.emplace_back();
+        if (auto it = missing.find(p->soid); it != missing.end()) need = it->second.need;
+        if (auto on = osd.store().lookup(p->soid))
+          if (auto it = on->xattrs.find(store::kVersionAttr); it != on->xattrs.end())
+            version = it->second.to_str();
+      }
+      return v;
+    };
+    const auto then = now();
+    auto same_pg = [&] { return *alive && gen == rec_gen_; };
+    auto live = [&] { return same_pg() && now() == then; };
+    co_await osd.pieces_turn().lock();
+    int r = -ERESTART;
+    if (live()) {
+      // A new interval waits for these, as for any commit, and so does the
+      // removal of the PG.
+      commit_started();
+      ++placing_;
+      r = co_await store_pieces(osd.store(), std::move(before), std::move(temps), live);
+      if (*alive) {
+        --placing_;
+        commit_finished();
+      }
+    }
+    osd.pieces_turn().unlock();
+    if (r < 0 && r != -ENOSPC && r != -ERESTART && r != -ESHUTDOWN) {
+      std::cerr << "pg " << pgid << ": store commit failed: " << cpp_strerror(r) << std::endl;
+      ceph_abort_msg("store commit failed");
+    }
+    if (!same_pg() || r == -ESHUTDOWN) co_return Stored::kCancelled;
+    if (r == -ENOSPC) {
+      why = "there is no room for it beside the old copy";
+      result = Stored::kNoRoom;
+    } else if (r < 0) {
+      why = "it changed meanwhile";
+      result = Stored::kNoRoom;  // (tried again soon)
+    }
+  }
   if (why) {
     // (Once: recovery comes back to it.)
     if (read_errors_.is_new(pushes.back().soid, whoami_.osd)) {
@@ -274,11 +309,26 @@ bool PG::apply_pushes(const std::vector<PushOp>& pushes, ObjectStore::Transactio
       std::cerr << "pg " << pgid_ << ": cannot store " << pushes.back().soid
                 << ": " << why << std::endl;
     }
-    return false;
+    co_return result;
   }
-  for (auto& b : before) osd_.queue_transaction(*this, std::move(b));
+  // Our clones of a head that its new SnapSet no longer lists (trimmed while we
+  // were away).
+  for (auto* p : good) {
+    if (p->soid.snap != CEPH_NOSNAP) continue;
+    SnapSet mine = load_snapset(osd_.store().lookup(p->soid)), theirs;
+    if (auto it = p->attrset.find(kSnapsetAttr); it != p->attrset.end()) {
+      auto q = it->second.cbegin();
+      theirs.decode(q);
+    }
+    for (auto cid : mine.clones)
+      if (std::find(theirs.clones.begin(), theirs.clones.end(), cid) == theirs.clones.end()) {
+        hobject_t co = p->soid;
+        co.snap = cid;
+        t.remove(c, g(co));
+      }
+  }
   t.append(last);
-  return true;
+  co_return Stored::kYes;
 }
 
 // ------------------------------------------------------------ log-based recovery
@@ -335,7 +385,7 @@ rt::Task<void> PG::recovery_loop() {
   // that misses it cannot store it.
   auto pause = [&]() -> rt::Task<void> {
     std::cerr << "pg " << pgid_ << ": recovery stalled, " << ps_.get_num_unfound() << " unfound, "
-              << recoverable_objects().size() << " not readable or not storable; trying again in "
+              << recoverable_objects().size() << " not readable or not storable; looking again in "
               << kReadErrorRetry.count() << " s" << std::endl;
     co_await osd_.reactor().sleep_for(kReadErrorRetry);
   };
@@ -440,10 +490,11 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
         if (!live() || !reply) co_return PullResult::kCancelled;
         const auto& pushes = static_cast<MOSDPGPush*>(reply.get())->pushes;
         if (carries_object(pushes)) {
-          if (apply_pushes(pushes, t)) co_return PullResult::kGot;
-          // As with a read error: tried again later.
-          refusals_.refused(oid, whoami_.osd, ceph::mono_clock::now());
-          co_return PullResult::kReadError;
+          const Stored s = co_await apply_pushes(pushes, t);
+          if (s == Stored::kYes) co_return PullResult::kGot;
+          if (s == Stored::kCancelled) co_return PullResult::kCancelled;
+          refusals_.refused(oid, whoami_.osd, ceph::mono_clock::now(), s == Stored::kNoRoom);
+          co_return PullResult::kNotStored;  // tried again later
         }
         const bool bad = unreadable(pushes);
         if (!bad || read_errors_.is_new(oid, from.osd))
@@ -549,7 +600,8 @@ void PG::send_push_reply(ceph::ref_t<MOSDPGPush> m) {
 // Whether peer has stored the object we pushed, by its reply.
 bool PG::push_stored(const hobject_t& oid, pg_shard_t peer, const Message& reply) {
   if (!push_refused(static_cast<const MOSDPGPushReply&>(reply))) return true;
-  refusals_.refused(oid, peer.osd, ceph::mono_clock::now());
+  refusals_.refused(oid, peer.osd, ceph::mono_clock::now(),
+                    refused_for_room(static_cast<const MOSDPGPushReply&>(reply)));
   // (Once: we come back to it. The peer tells the cluster log.)
   if (read_errors_.is_new(oid, peer.osd))
     std::cerr << "pg " << pgid_ << ": osd." << peer.osd << " cannot store " << oid << std::endl;
@@ -574,11 +626,19 @@ void PG::handle_push(ceph::ref_t<MOSDPGPush> m) {
               << m->pushes.back().soid << ": not recovered" << std::endl;
     return;
   }
+  rt::spawn(store_push(std::move(m)));  // (with no wait, as a rule)
+}
+
+rt::Task<void> PG::store_push(ceph::ref_t<MOSDPGPush> m) {
   ObjectStore::Transaction t;
-  if (!apply_pushes(m->pushes, t)) {
-    osd_.send_to_osd(m->from.osd, refusal(*m, whoami_, get_osdmap_epoch()));
-    return;
+  const Stored s = co_await apply_pushes(m->pushes, t);
+  if (s == Stored::kCancelled) co_return;
+  if (s != Stored::kYes) {
+    osd_.send_to_osd(m->from.osd,
+                     refusal(*m, whoami_, get_osdmap_epoch(), s == Stored::kNoRoom));
+    co_return;
   }
+  // (With no wait from here to the queue: our missing set and the object.)
   const PushOp& head = m->pushes.back();
   if (ps_.get_pg_log().get_missing().is_missing(head.soid))
     ps_.recover_got(head.soid, head.version, false, t);
@@ -772,7 +832,7 @@ rt::Task<void> PG::backfill_loop() {
     auto pause = [&](size_t behind) -> rt::Task<void> {
       std::cerr << "pg " << pgid_ << ": backfill of osd." << peer.osd << " stalled, " << pushed
                 << " objects pushed, " << behind
-                << " not readable or not storable; trying again in " << kReadErrorRetry.count()
+                << " not readable or not storable; looking again in " << kReadErrorRetry.count()
                 << " s" << std::endl;
       co_await osd->reactor().sleep_for(kReadErrorRetry);
     };

@@ -66,17 +66,17 @@ class BackfillReach {
   std::set<hobject_t> pending_;  // heads up to there that the target does not have
 };
 
-// Objects that an OSD refused, as too large for its log or for the room it has.
-// That does not pass by itself as a rule, and each try sends the object again: wait longer after each.
+// Objects that an OSD refused. That it has no room (now) may pass at any time.
+// That a value is too large for its log does not pass by itself, and each try sends the object again: wait longer after each.
 class Refusals {
  public:
   using Clock = ceph::mono_clock;
   static constexpr auto kFirst = std::chrono::seconds(30), kMost = std::chrono::seconds(480);
 
-  void refused(const hobject_t& o, int osd, Clock::time_point now) {
+  void refused(const hobject_t& o, int osd, Clock::time_point now, bool no_room) {
     auto [it, first] = waits_.try_emplace({o, osd});
     Wait& w = it->second;
-    w.length = first ? kFirst : std::min(2 * w.length, kMost);
+    w.length = first || no_room ? kFirst : std::min(2 * w.length, kMost);
     w.until = now + w.length;
   }
   bool wait(const hobject_t& o, int osd, Clock::time_point now) const {
