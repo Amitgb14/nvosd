@@ -207,6 +207,8 @@ class Osd {
   // Run fn on the reactor after delay seconds (unless we stop).
   void after(float delay, std::function<void()> fn);
   void pg_interval_change(spg_t pgid);
+  // The PG's map has new blocklist entries: their watches go.
+  void drop_blocklisted_watchers(const PG& pg);
   void pg_readable(spg_t pgid);
   // Ask the monitors to raise our up_thru to want (MOSDAlive).
   void send_alive(epoch_t want);

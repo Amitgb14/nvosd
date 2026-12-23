@@ -7,8 +7,11 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
+#include <thread>
+#include <utility>
 
 #include "common/async/context_pool.h"
 #include "messages/MOSDMap.h"
@@ -34,7 +37,7 @@ class Client : public Dispatcher {
 
   // Blocking, before the reactor runs: authenticate, subscribe to maps.
   int start(double timeout, std::string* err);
-  void shutdown();  // after the reactor stopped
+  void shutdown();  // after the reactor stopped; no thread of ours is left
 
   // On the reactor.
   rt::Task<void> wait_for_map();
@@ -53,7 +56,12 @@ class Client : public Dispatcher {
   void ms_handle_remote_reset(Connection*) override {}
   bool ms_handle_refused(Connection*) override { return false; }
 
+ protected:
+  virtual int refresh_map(std::string* err);  // virtual for tests
+
  private:
+  friend struct ClientTester;  // tests/client_test.cc: runs without a monitor
+
   struct Pending {
     int64_t pool;
     std::string oid;
@@ -63,8 +71,8 @@ class Client : public Dispatcher {
     epoch_t epoch = 0;   // sent at
     int primary = -1;
     std::set<int> replicas;  // fan-out acks expected (acting set at epoch)
-    std::set<int> acked;
-    bool early = false;  // the primary's fan-out reply
+    std::set<std::pair<int, eversion_t>> acked;  // by whom, which write
+    std::optional<eversion_t> early;  // the write in the primary's fan-out reply
     int result = 0;
     int attempts = 0;
     ceph::mono_time sent;
@@ -75,8 +83,8 @@ class Client : public Dispatcher {
     std::shared_ptr<rt::Event> connecting;  // set when the attempt ends
   };
 
+  int init(std::string* err);  // start()'s first part: needs no monitor
   void handle_map(ceph::ref_t<MOSDMap> m);
-  int refresh_map(std::string* err);
   void handle_reply(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m);
   void send_op(ceph_tid_t tid, Pending& p);
   rt::Task<std::shared_ptr<net::Msgr2Conn>> conn(int osd);
@@ -98,6 +106,7 @@ class Client : public Dispatcher {
   ceph_tid_t last_tid_ = 0;
   bool stopping_ = false;
   bool resend_running_ = false;
+  std::thread refresh_;  // resend_loop()'s refresh_map()
   ClientStats stats_;
 };
 

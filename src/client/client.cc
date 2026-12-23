@@ -34,7 +34,7 @@ Client::Client(CephContext* cct, rt::Reactor& reactor)
 
 Client::~Client() { shutdown(); }
 
-int Client::start(double timeout, std::string* err) {
+int Client::init(std::string* err) {
   if (int r = monc_.build_initial_monmap(); r < 0) {
     *err = "cannot build monmap: " + cpp_strerror(r);
     return r;
@@ -48,6 +48,11 @@ int Client::start(double timeout, std::string* err) {
     *err = "monclient init: " + cpp_strerror(r);
     return r;
   }
+  return 0;
+}
+
+int Client::start(double timeout, std::string* err) {
+  if (int r = init(err); r < 0) return r;
   if (int r = monc_.authenticate(timeout); r < 0) {
     *err = "authentication with the monitors failed: " + cpp_strerror(r);
     return r;
@@ -92,7 +97,11 @@ int Client::refresh_map(std::string* err) {
 void Client::shutdown() {
   if (!started_) return;
   started_ = false;
+  // This ends a map refresh waiting for the monitors (its command fails), so
+  // the thread can be joined. It uses monc_, the reactor and, for that
+  // failure, poolctx_: all still there.
   monc_.shutdown();
+  if (refresh_.joinable()) refresh_.join();
   msgr_->shutdown();
   msgr_->wait();
   poolctx_.stop();
@@ -200,7 +209,7 @@ void Client::send_op(ceph_tid_t tid, Pending& p) {
   p.primary = primary;
   p.replicas.clear();
   p.acked.clear();
-  p.early = false;
+  p.early.reset();
   for (int o : acting)
     if (o != primary && o >= 0) p.replicas.insert(o);
   p.sent = ceph::mono_clock::now();
@@ -209,8 +218,8 @@ void Client::send_op(ceph_tid_t tid, Pending& p) {
   spg_t spg(pgid);
   hobject_t h(oid, "", CEPH_NOSNAP, raw.ps(), p.pool, "");
   int flags = CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_ONDISK | (p.fanout ? int(net::kOpFanout) : 0);
-  if (p.attempts > 1) flags |= CEPH_OSD_FLAG_RETRY;
   auto m = ceph::make_message<MOSDOp>(0, tid, h, spg, p.epoch, flags, CEPH_FEATURES_SUPPORTED_DEFAULT);
+  m->set_retry_attempt(p.attempts - 1);  // the primary's replies repeat it
   OSDOp op;
   op.op.op = CEPH_OSD_OP_WRITE;
   op.op.extent.offset = p.off;
@@ -262,22 +271,32 @@ void Client::handle_reply(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message
   Pending& p = *it->second;
   int from = c->peer_name().num();
   uint32_t flags = r->get_flags();
-  if (from == p.primary && (flags & CEPH_OSD_FLAG_ONDISK)) {  // the usual reply
+  const bool ack = flags & CEPH_OSD_FLAG_ACK, ondisk = flags & CEPH_OSD_FLAG_ONDISK;
+  // The usual reply: on every OSD's disk. (ONDISK alone is a replica's own
+  // ack, maybe from before it became the primary.)
+  if (from == p.primary && ack && ondisk) {
     if (r->get_result() == -EAGAIN) return;  // the resend loop retries
     ++stats_.usual;
     finish(r->get_tid(), r->get_result());
     return;
   }
   if (!(flags & net::kOpFanout)) return;
-  if (from == p.primary) {
-    p.early = true;  // ACK only: on the primary's disk; replicas ack us
-  } else if (p.replicas.count(from)) {
-    p.acked.insert(from);
+  // The primary's reply to the latest attempt names the write (its log
+  // version); a replica's ack counts when it is for that same write. One left
+  // from an earlier attempt or interval has another version: that write may
+  // have been rolled back since.
+  const eversion_t v = r->get_replay_version();
+  if (from == p.primary && ack) {  // on the primary's disk; replicas ack us
+    if (r->get_retry_attempt() != p.attempts - 1) return;
+    p.early = v;
+  } else if (p.replicas.count(from) && ondisk && !ack) {
+    p.acked.emplace(from, v);  // may come before the primary's
   }
-  if (p.early && p.acked.size() == p.replicas.size()) {
-    ++stats_.fanout;
-    finish(r->get_tid(), 0);
-  }
+  if (!p.early) return;
+  for (int o : p.replicas)
+    if (!p.acked.count({o, *p.early})) return;
+  ++stats_.fanout;
+  finish(r->get_tid(), 0);
 }
 
 // Ops unanswered for a while (a lost reply or ack, a new primary, a map we
@@ -292,12 +311,13 @@ rt::Task<void> Client::resend_loop() {
     if (!stale) continue;
     // Maybe the map moved on: fetch it (on a helper thread) first.
     rt::Event got;
-    std::thread([this, &got] {
+    refresh_ = std::thread([this, &got] {
       std::string err;
       if (refresh_map(&err) < 0) ldout(cct_, 1) << err << dendl;
       reactor_.post([&got] { got.set(); });
-    }).detach();
+    });
     co_await got.wait();
+    refresh_.join();  // done, or about to be. (Never resumed: shutdown() joins it.)
     now = ceph::mono_clock::now();
     for (auto& [tid, p] : pending_)
       if (now - p->sent > std::chrono::seconds(2)) {

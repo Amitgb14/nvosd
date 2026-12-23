@@ -1,15 +1,19 @@
 // Watch/notify (CEPH_OSD_OP_WATCH, NOTIFY, NOTIFY_ACK, LIST_WATCHERS), as
 // Ceph's src/osd/Watch.cc does it on the wire.
 //
-// Watches are kept in memory only: after an OSD restart, or a primary
-// change, clients find their watch gone (ping or reconnect answers
-// -ENOTCONN) and register it again, which librados does by itself.
+// Watches are kept in memory only (Ceph also keeps them in the object):
+// after an OSD restart, or a primary change, clients find their watch gone
+// (ping or reconnect answers -ENOTCONN). librados only tells the application,
+// which has to register it again; librbd does.
 // A watch whose connection closed stays for its timeout, so that the
 // client can reconnect it; one that is not pinged for its timeout is
-// dropped.
+// dropped, and so is a blocklisted client's. A notify waits for
+// disconnected watches as well, and is sent to a watch again on each new
+// connection until it is acked.
 #pragma once
 
 #include <chrono>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -18,6 +22,7 @@
 #include "msg/msg_types.h"
 #include "net/msgr2.h"
 #include "osd/op_ctx.h"
+#include "osd/OSDMap.h"
 #include "osd/osd_types.h"
 
 namespace nvosd::osd {
@@ -35,24 +40,50 @@ class WatchRegistry {
   // After a message succeeded: its watch, unwatch, notify and ack effects.
   void apply(const OpCtx& ctx, const entity_name_t& who, std::shared_ptr<net::Msgr2Conn> conn);
 
+  // apply()'s steps, one effect each.
+  void unwatch(const hobject_t& oid, const entity_name_t& who, uint64_t cookie);
+  void connect(const hobject_t& oid, const entity_name_t& who, const WatchConnect& wc,
+               std::shared_ptr<net::Msgr2Conn> conn);
+  void seen(const hobject_t& oid, const entity_name_t& who, uint64_t cookie);
+  void notify(const hobject_t& oid, const entity_name_t& who, const NotifyReq& nr,
+              uint64_t version, std::shared_ptr<net::Msgr2Conn> conn);
+  void ack(const entity_name_t& who, const NotifyAck& a);
+
   void list(const hobject_t& oid, obj_list_watch_response_t* out) const;
   // Drop watches past their timeout (called periodically).
   void sweep();
   // The object is gone: watchers get nothing more (Ceph sends them an
   // error event; librados then re-watches and finds ENOENT).
   void object_removed(const hobject_t& oid);
+  // Which objects a call is about: one PG's.
+  using InPg = std::function<bool(const hobject_t&)>;
+  // The map has new blocklist entries: drop the watches of those clients
+  // (they cannot come back, so no notify may wait for them).
+  void drop_blocklisted(const OSDMap& map, const InPg& in_pg);
+  // We are no longer the PG's primary: forget its watches and notifies. No
+  // answers: the notifiers' clients send them again to the new primary.
+  void discard(const InPg& in_pg);
+  // Whether to, in a new interval with this primary (-1: none). With none,
+  // say while all of the PG's OSDs are marked down, nobody can have watched
+  // or unwatched elsewhere: the watches stay, for when it is us again.
+  static bool moved_away(int primary, int whoami) { return primary >= 0 && primary != whoami; }
   uint64_t next_notify_id() { return ++notify_seq_; }
 
  private:
   struct Watcher {
     std::weak_ptr<net::Msgr2Conn> conn;
     uint32_t timeout = 30;
-    entity_addr_t addr;
+    entity_addr_t addr;         // its socket's, as listed to clients
+    entity_addrvec_t own_addrs; // the client's own
     Clock::time_point last_seen;
     bool will_ping = false;
+    bool closed_seen = false;  // sweep() found it disconnected
     bool connected() const {
       auto c = conn.lock();
       return c && !c->closed();
+    }
+    bool stale(Clock::time_point now) const {
+      return now - last_seen > std::chrono::seconds(timeout);
     }
   };
   using Key = std::pair<uint64_t, entity_name_t>;  // cookie, client
@@ -63,10 +94,12 @@ class WatchRegistry {
     uint64_t version = 0;
     uint64_t notifier_gid = 0;
     hobject_t oid;
-    std::set<Key> pending;
+    ceph::bufferlist payload;
+    std::set<Key> pending;  // not acked yet, connected or not
     std::map<std::pair<uint64_t, uint64_t>, ceph::bufferlist> replies;  // (gid, cookie)
     bool done = false;
   };
+  void send_notify(net::Msgr2Conn& conn, const Key& k, const Notify& n);
   void complete(Notify& n, bool timed_out);
   void watcher_gone(const hobject_t& oid, const Key& k);
 

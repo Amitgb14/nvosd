@@ -98,6 +98,9 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   uint64_t features() const { return features_; }
   int con_mode() const { return auth_meta_.con_mode; }
   const entity_addr_t& peer_addr() const { return peer_socket_addr_; }
+  // What the peer says its addresses are (accepted connections). A client's
+  // stay the same when it reconnects, and are what Ceph blocklists.
+  const entity_addrvec_t& peer_ident_addrs() const { return peer_ident_addrs_; }
 
  private:
   using Tag = ceph::msgr::v2::Tag;
@@ -130,6 +133,7 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   Msgr2Server& srv_;
   TcpStream stream_;
   entity_addr_t peer_socket_addr_;
+  entity_addrvec_t peer_ident_addrs_;
 
   ceph::crypto::onwire::rxtx_t crypto_;
   ceph::compression::onwire::rxtx_t compression_;

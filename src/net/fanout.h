@@ -7,17 +7,21 @@
 //                       usual way, without kOpFanout).
 //   primary -> replicas MOSDRepOp with kRepAckClient in acks_wanted.
 //   replica -> client   on commit: MOSDOpReply, flags ONDISK | kOpFanout,
-//                       tid = the client's tid, on the client's own
+//                       tid = the client's tid, the write's log version,
+//                       on the client's own
 //                       connection to the replica (found by its global id).
 //   replica -> primary  MOSDRepOpReply as usual; ack_type has kRepAckClient
 //                       when the client ack was sent.
-//   primary -> client   on local commit: MOSDOpReply, flags ACK | kOpFanout.
+//   primary -> client   on local commit: MOSDOpReply, flags ACK | kOpFanout,
+//                       the same version, and the request's retry attempt.
 //                       If a replica could not ack the client, also the
 //                       usual reply (ACK | ONDISK) once all have committed.
 //
 // The client completes a write on the usual reply, or on the primary's
 // fan-out reply plus one fan-out ack from every other OSD in the acting set
-// (computed from its map at the epoch it sent at). The primary still holds
+// (computed from its map at the epoch it sent at). The primary's must answer
+// the latest attempt, and the acks must have its version: others are left
+// from an earlier attempt or interval, and do not count. The primary still holds
 // the object until every replica committed, as before: what others read is
 // on every replica.
 #pragma once
