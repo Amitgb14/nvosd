@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -2908,6 +2909,24 @@ TEST_F(StoreTest, UnshardedStoreIsShardZero) {
 
 // ------------------------------------ copies of the superblock and shard table
 
+// Reads that touch these bytes of any file fail, as from a bad sector: the
+// store's own reads come here, too.
+std::atomic<uint64_t> g_unreadable_from{0}, g_unreadable_to{0};
+struct Unreadable {
+  Unreadable(uint64_t from, uint64_t to) {
+    g_unreadable_from = from;
+    g_unreadable_to = to;
+  }
+  ~Unreadable() { g_unreadable_to = g_unreadable_from = 0; }
+};
+extern "C" ssize_t pread64(int fd, void* buf, size_t n, off64_t off) {
+  if (uint64_t(off) < g_unreadable_to && uint64_t(off) + n > g_unreadable_from) {
+    errno = EIO;
+    return -1;
+  }
+  return ::syscall(SYS_pread64, fd, buf, n, off);
+}
+
 // They are at the start, 1 MiB less a block in, and in the last block: of the
 // device (the superblock, or the shard table), and of each shard's region.
 class StoreCopiesTest : public StoreTest {
@@ -2989,10 +3008,11 @@ class StoreCopiesTest : public StoreTest {
     b[33] ^= 1;
     put(at, b);
   }
-  int restore(std::vector<std::string>* done) {
+  int restore(std::vector<std::string>* done, const std::string& save = "", std::string* why = nullptr) {
     std::string err;
-    const int r = Store::restore_first(path, done, &err);
+    const int r = Store::restore_first(path, save, done, &err);
     EXPECT_EQ(err.empty(), r == 0) << err;
+    if (why) *why = err;
     return r;
   }
   int shard_count(unsigned* n) {
@@ -3047,12 +3067,22 @@ TEST_F(StoreCopiesTest, AnyGoodSuperblockWillDo) {
     std::string b = good;
     b[byte] ^= 1;
     put(0, b);
-    EXPECT_NE(read().find("nvosd-store PATH restore"), std::string::npos);
+    const std::string why = read();
+    EXPECT_NE(why.find("no nvosd store here: copies"), std::string::npos) << why;
+    EXPECT_EQ(why.find("mkfs"), std::string::npos) << why;
+    // Advice to restore only where that works: not beside our magic number.
+    std::vector<std::string> done;
+    EXPECT_EQ(why.find("PATH restore") != std::string::npos, byte == 8) << why;
+    EXPECT_LT(restore(&done), 0);
     EXPECT_TRUE(raw(0) == b);
+    const std::string save = path + ".saved";
+    EXPECT_EQ(restore(&done, save) == 0, byte == 8);
+    EXPECT_TRUE(raw(0) == (byte == 8 ? good : b));
+    ::unlink(save.c_str());
   }
   put(0, good);
   for (uint64_t a : at) put(a, flipped);  // all three
-  EXPECT_NE(read().find("no nvosd store here"), std::string::npos);
+  EXPECT_NE(read().find("no nvosd store here: the superblock is damaged"), std::string::npos);
 }
 
 // The shard table, and each shard's own superblock.
@@ -3297,10 +3327,22 @@ TEST_F(StoreCopiesTest, ToolRepairsThem) {
     EXPECT_EQ(tool("fsck"), 0);
     put(0, std::string(kB, '\0'));
     EXPECT_EQ(tool("fsck repair"), 1);  // it does not open
-    EXPECT_EQ(tool("restore it"), 2);
+    EXPECT_EQ(tool("restore one two"), 2);
+    EXPECT_EQ(tool("restore ''"), 2);
     EXPECT_EQ(tool("restore"), 0);
     EXPECT_TRUE(raw(0) == good);
     EXPECT_EQ(tool("restore"), 0);  // nothing to do
+    put(0, std::string(kB, 'x'));
+    EXPECT_EQ(tool("restore"), 1);  // it would replace data
+    EXPECT_EQ(tool("restore " + path + ".saved"), 0);
+    EXPECT_TRUE(raw(0) == good);
+    // The undo of the help text.
+    EXPECT_EQ(system(("dd status=none bs=4096 conv=notrunc,sparse if=" + path + ".saved of=" + path).c_str()), 0);
+    EXPECT_TRUE(raw(0) == std::string(kB, 'x'));
+    EXPECT_NE(raw(kMiB), std::string(kB, '\0'));  // (nothing else is touched)
+    ::unlink((path + ".saved").c_str());
+    EXPECT_EQ(tool("restore " + path + ".saved"), 0);
+    ::unlink((path + ".saved").c_str());
     hurt(0);
     EXPECT_EQ(tool("fsck repare"), 2);
     EXPECT_EQ(tool("fsck"), 1);
@@ -3647,14 +3689,33 @@ TEST_F(StoreCopiesTest, DeviceInOtherUseIsRefused) {
       for (auto [a, n] : u.at)
         for (uint64_t k = 0; k < n; ++k) put(a + k * kB, std::string(kB, 'u'));
       const std::string before = raw(0, kSize);
-      for (unsigned i = 0; i < shards; ++i) EXPECT_NE(read(i).find("no nvosd store here"), std::string::npos);
+      for (unsigned i = 0; i < shards; ++i) {
+        const std::string why = read(i);
+        EXPECT_NE(why.find(u.first ? "no nvosd store here" : "something has written to"), std::string::npos) << why;
+        EXPECT_EQ(why.find("mkfs"), std::string::npos) << why;  // it would destroy the store
+      }
       EXPECT_TRUE(raw(0, kSize) == before);
       std::vector<std::string> done;
       if (u.restores) {
         EXPECT_NE(read().find("nvosd-store PATH restore"), std::string::npos);
-        EXPECT_EQ(read().find("mkfs"), std::string::npos);  // it would destroy the store
-        EXPECT_EQ(restore(&done), 0);
-        EXPECT_EQ(done.size(), 1u);
+        const std::string save = path + ".saved";
+        const bool empty = *u.first == zero;
+        if (!empty) {  // not without a file for what was there
+          EXPECT_LT(restore(&done), 0);
+          EXPECT_TRUE(done.empty());
+          EXPECT_TRUE(raw(0, kSize) == before);
+        }
+        EXPECT_EQ(restore(&done, empty ? "" : save), 0);
+        EXPECT_EQ(done.size(), empty ? 1u : 2u);
+        std::string was(kB, '\0');
+        int fd = ::open(save.c_str(), O_RDONLY);
+        EXPECT_EQ(fd < 0, empty);
+        if (fd >= 0) {
+          EXPECT_EQ(::pread(fd, was.data(), kB, 0), ssize_t(kB));
+          ::close(fd);
+          ::unlink(save.c_str());
+        }
+        EXPECT_TRUE(was == *u.first);
         for (unsigned i = 0; i < shards; ++i) EXPECT_EQ(read(i), "data");
       } else {
         EXPECT_LT(restore(&done), 0);
@@ -3729,6 +3790,133 @@ TEST_F(StoreCopiesTest, DeviceInOtherUseIsRefused) {
     EXPECT_EQ(read(), "data");
     put(0, zero);
     EXPECT_EQ(read().substr(0, 1), "!");
+  }
+}
+
+// The first block is good, and blocks in the empty part, which nothing reads,
+// are not: of the device, or of a shard's region.
+TEST_F(StoreCopiesTest, BadUnusedBlocksDoNotLoseAGoodStore) {
+  constexpr uint64_t kSize = 64 << 20;
+  const std::string save = path + ".saved", x(kB, 'x'), y(kB, 'y'), zero(kB, '\0');
+  struct Case {
+    unsigned shards;
+    uint64_t base;
+  };
+  for (auto [shards, base] : {Case{1, 0}, Case{2, 0}, Case{2, kMiB}}) {
+    SCOPED_TRACE(std::to_string(shards) + " " + std::to_string(base));
+    format(kSize, shards);
+    for (unsigned i = 0; i < shards; ++i) write("data", i);
+    const uint64_t a = base + 0x4000, b = base + 0x7000;
+    std::vector<std::string> done;
+    std::string why;
+
+    // Not readable: one block, a few (one bad spot of the disk), all of them.
+    for (auto [from, to] : {std::pair{a, a + kB}, {a, a + 4 * kB}, {base + kB, base + kMiB - kB}}) {
+      Unreadable bad(from, to);
+      for (unsigned i = 0; i < shards; ++i) EXPECT_EQ(read(i), "data");
+      EXPECT_EQ(fsck(true).errors, fsck(true).orphans);
+      EXPECT_EQ(restore(&done), 0);
+      EXPECT_TRUE(done.empty());
+    }
+    // But no copy is used then: here it is a doubt.
+    const std::string first = raw(base);
+    hurt(base);
+    std::string before = raw(0, kSize);
+    {
+      Unreadable bad(a, a + kB);
+      why = read();
+      EXPECT_NE(why.find("left, but 1 block (at " + std::to_string(a) + ") that a store leaves empty cannot be read"),
+                std::string::npos) << why;
+      EXPECT_EQ(why.find("mkfs"), std::string::npos) << why;
+      EXPECT_LT(restore(&done, save), 0);
+    }
+    put(a, x);
+    before.replace(a, kB, x);
+    why = read();
+    EXPECT_NE(why.find("left, but something has written to 1 block (at " + std::to_string(a) + ")"), std::string::npos)
+        << why;
+    EXPECT_EQ(why.find("mkfs"), std::string::npos) << why;
+    EXPECT_LT(restore(&done, save), 0);
+    EXPECT_TRUE(raw(0, kSize) == before);
+    put(base, first);
+
+    // One written: opens. Two: refused, by name, until the operator says so.
+    EXPECT_EQ(read(), "data");
+    put(b, y);
+    before = raw(0, kSize);
+    const std::string names = "2 blocks (at " + std::to_string(a) + ", " + std::to_string(b) + ")";
+    why = read();
+    EXPECT_NE(why.find(names), std::string::npos) << why;
+    EXPECT_NE(why.find("'nvosd-store PATH restore SAVE'"), std::string::npos) << why;
+    EXPECT_EQ(why.find("mkfs"), std::string::npos) << why;
+    EXPECT_EQ(why.find("no nvosd store"), std::string::npos) << why;
+    EXPECT_LT(restore(&done, "", &why), 0);  // no file
+    EXPECT_NE(why.find(names), std::string::npos) << why;
+    EXPECT_LT(restore(&done, path), 0);  // a file that is there
+    EXPECT_LT(restore(&done, path + ".none/saved"), 0);
+    EXPECT_TRUE(done.empty());
+    EXPECT_TRUE(raw(0, kSize) == before);
+    EXPECT_EQ(restore(&done, save), 0);
+    EXPECT_EQ(done, (std::vector<std::string>{"saved " + names + " in " + save, "cleared " + names}));
+    std::string want = before;
+    want.replace(a, kB, zero);
+    want.replace(b, kB, zero);
+    EXPECT_TRUE(raw(0, kSize) == want);
+    std::string saved(b + kB, '\0'), as(b + kB, '\0');
+    as.replace(a, kB, x);
+    as.replace(b, kB, y);
+    int fd = ::open(save.c_str(), O_RDONLY);
+    EXPECT_EQ(::pread(fd, saved.data(), saved.size(), 0), ssize_t(saved.size()));
+    EXPECT_EQ(::lseek(fd, 0, SEEK_END), off_t(saved.size()));
+    ::close(fd);
+    EXPECT_TRUE(saved == as);
+    ::unlink(save.c_str());
+    for (unsigned i = 0; i < shards; ++i) EXPECT_EQ(read(i), "data");
+
+    // One is cleared too, for one who gives a file: then copies can be used.
+    put(a, x);
+    done.clear();
+    EXPECT_EQ(restore(&done), 0);
+    EXPECT_TRUE(done.empty());
+    EXPECT_EQ(restore(&done, save), 0);
+    EXPECT_TRUE(raw(a) == zero);
+    ::unlink(save.c_str());
+
+    // The store behind it is gone: its new owner's blocks stay.
+    put(a, x);
+    put(b, y);
+    const uint64_t store = shards == 1 ? 0 : kMiB;  // (shard 0's)
+    uint64_t slots[2];
+    std::memcpy(slots, raw(store).data() + 32, sizeof(slots));
+    for (uint64_t at : slots) put(store + at, x);
+    before = raw(0, kSize);
+    EXPECT_LT(restore(&done, save, &why), 0);
+    EXPECT_NE(why.find("no checkpoint"), std::string::npos) << why;
+    EXPECT_TRUE(raw(0, kSize) == before);
+    EXPECT_NE(::access(save.c_str(), F_OK), 0);
+  }
+}
+
+// A first block that cannot be read may be anyone's: refused, until restored.
+TEST_F(StoreCopiesTest, FirstBlockThatCannotBeRead) {
+  constexpr uint64_t kSize = 64 << 20;
+  for (auto [shards, base] : {std::pair<unsigned, uint64_t>{1, 0}, {2, 0}, {2, kMiB}}) {
+    SCOPED_TRACE(std::to_string(shards) + " " + std::to_string(base));
+    format(kSize, shards);
+    write("data");
+    const std::string before = raw(0, kSize);
+    {
+      Unreadable bad(base, base + kB);
+      const std::string why = read();
+      EXPECT_NE(why.find("the first block cannot be read"), std::string::npos) << why;
+      EXPECT_NE(why.find("nvosd-store PATH restore"), std::string::npos) << why;
+      EXPECT_EQ(why.find("mkfs"), std::string::npos) << why;
+      std::vector<std::string> done;
+      EXPECT_EQ(restore(&done), 0);  // (writing makes a bad sector good)
+      EXPECT_EQ(done.size(), 2u);    // that it was not saved, and what was written
+    }
+    EXPECT_TRUE(raw(0, kSize) == before);
+    EXPECT_EQ(read(), "data");
   }
 }
 

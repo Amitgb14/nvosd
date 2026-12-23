@@ -486,15 +486,27 @@ here the superblock says where everything is, so leaving room is enough.)
   formats, ours or libblkid's, cannot be complete and only gives a better
   message; libblkid also looks at the end of the device, where client data
   that resembles something would stop a good store.
-- **When the operator knows** that nothing else has used the device:
-  `nvosd-store PATH restore` writes the first blocks again from a copy. It
-  does without the id in the first block, and still refuses, writing nothing,
-  if that block names another nvosd store or a format we know, or if the slots or
-  the empty part are not as the store left them.
 - **A good first block is not always enough** either: sfdisk keeps the first 446
-  bytes and mdadm begins 4 KiB in. A store with copies is refused if its first
-  block has the mark of a format we know, or if more than one block of the
-  empty part is written to. (One alone may be damage, in a place nothing reads.)
+  bytes, and mdadm and ZFS leave the whole block. A store with copies is refused
+  if its first block has the mark of a format we know, or if more than one block
+  of the empty part is written to (one alone may be damage). A block there that
+  cannot be *read* is no sign of an owner and no loss, so beside a good first
+  block it stops nothing, however many there are. Where a copy is to be used
+  it does: then the empty part is what the decision rests on.
+- **When the operator knows** that nothing else has used the device:
+  `nvosd-store PATH restore [SAVE]`.
+  - Writes first blocks again from a copy. It does without the id in the first
+    block, and still refuses, writing nothing, if that block has the magic
+    number with another id (another store's, or the id is damaged) or the mark of
+    a format we know, or if the slots or the empty part are not as the store
+    left them.
+  - Beside good first blocks, clears what is written in the empty part, if
+    there is still a checkpoint of each store.
+  - What it replaces, other than zeros, goes to the new file SAVE first, each
+    block at its place on the device. Without SAVE it replaces no data. To undo:
+    `dd if=SAVE of=PATH bs=4096 conv=notrunc,sparse`.
+- **Messages** advise mkfs only if neither a superblock nor a copy is found.
+  Else they say what is in the way, and name the blocks.
 - **A mount** with a copy damaged says so on stderr and changes none.
   `nvosd-store PATH fsck repair` (and nvstore's repair) writes the bad ones
   again, one at a time. Shard 0 looks after the table.

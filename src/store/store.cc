@@ -3643,32 +3643,79 @@ bool all_zero(const char* p, size_t n) { return p[0] == 0 && std::memcmp(p, p + 
 // Between the first copy and the second, mkfs leaves zeros, and no nvosd build
 // that knows a store with copies writes there. An older build's mkfs does (its
 // checkpoint is 4 KiB in), and so do most file systems and volume managers.
-// How many blocks there are not zero, or cannot be read.
-uint64_t blocks_in_gap(int fd, uint64_t base) {
+// Which blocks there are not zero, and which cannot be read.
+struct Gap {
+  std::vector<uint64_t> written, unreadable;  // where on the device
+};
+Gap look_in_gap(int fd, uint64_t base) {
   constexpr uint64_t kGap = kNearCopy - kBlock;
   rt::AlignedBuf all(kGap);
-  if (::pread(fd, all.data(), kGap, base + kBlock) == ssize_t(kGap) && all_zero(all.data(), kGap)) return 0;
-  uint64_t n = 0;
-  for (uint64_t at = kBlock; at < kNearCopy; at += kBlock)
-    n += !read_block(fd, base + at, all) || !all_zero(all.data(), kBlock);
-  return n;
+  Gap g;
+  if (::pread(fd, all.data(), kGap, base + kBlock) == ssize_t(kGap) && all_zero(all.data(), kGap)) return g;
+  for (uint64_t at = base + kBlock; at < base + kNearCopy; at += kBlock) {
+    if (!read_block(fd, at, all)) g.unreadable.push_back(at);
+    else if (!all_zero(all.data(), kBlock)) g.written.push_back(at);
+  }
+  return g;
+}
+
+// "3 blocks (at 4096, 8192, 12288)"
+std::string name_blocks(const std::vector<uint64_t>& at) {
+  std::string s = std::to_string(at.size()) + (at.size() == 1 ? " block (at " : " blocks (at ");
+  for (size_t i = 0; i < at.size() && i < 8; ++i) s += (i ? ", " : "") + std::to_string(at[i]);
+  return s + (at.size() > 8 ? ", ...)" : ")");
+}
+
+// Beside a good first block: may something else have the device, or this
+// shard's region? Something that leaves the first block alone (mdadm, ZFS) has
+// then written to the gap. Nothing of ours is there, so a block that cannot be
+// read is no sign of that and no loss, and one that is not zero may be damage.
+bool gap_in_use(const Gap& g) { return g.written.size() > 1; }
+std::string gap_problem(const Gap& g) {
+  return "its superblock is good, but something has written to " + name_blocks(g.written) +
+         " that a store leaves empty, so something else may use the device now; if nothing does, "
+         "'nvosd-store PATH restore SAVE' saves these blocks in the file SAVE and clears them";
+}
+
+// How many of the two checkpoint slots begin with one of that store's. *odd:
+// the other has something else than zeros, or cannot be read.
+int own_slots(int fd, uint64_t base, const Superblock& sb, bool* odd) {
+  rt::AlignedBuf b(kBlock);
+  int own = 0;
+  *odd = false;
+  for (uint64_t off : sb.ckpt_off) {
+    uint64_t magic, id;  // [u32 len][u32 crc][magic][store_id]: write_head()
+    if (off % kBlock || !read_block(fd, base + off, b)) {
+      *odd = true;
+      continue;
+    }
+    std::memcpy(&magic, b.data() + 8, 8);
+    std::memcpy(&id, b.data() + 16, 8);
+    if (magic << 8 == kCkptMagic << 8 && id == sb.store_id) ++own;  // (of any format: only the last byte differs)
+    else if (!all_zero(b.data(), kBlock)) *odd = true;
+  }
+  return own;
+}
+
+// Before a copy is used in place of the first block: is nothing in the gap?
+// (Here a block that cannot be read is a doubt, too.) If not, *why.
+bool gap_is_empty(int fd, uint64_t base, std::string* why) {
+  const Gap g = look_in_gap(fd, base);
+  if (!g.written.empty()) *why = "something has written to " + name_blocks(g.written) + " that a store leaves empty";
+  else if (!g.unreadable.empty()) *why = name_blocks(g.unreadable) + " that a store leaves empty cannot be read";
+  return g.written.empty() && g.unreadable.empty();
 }
 
 // Is everything where the superblock's copy says as that store left it? Both
 // checkpoint slots begin with one of its own (or the second with zeros, when
-// it had none yet), and nothing is in the gap.
-bool store_is_there(int fd, uint64_t base, const Superblock& sb) {
-  rt::AlignedBuf b(kBlock);
-  int own = 0;
-  for (uint64_t off : sb.ckpt_off) {
-    uint64_t magic, id;  // [u32 len][u32 crc][magic][store_id]: write_head()
-    if (off % kBlock || !read_block(fd, base + off, b)) return false;
-    std::memcpy(&magic, b.data() + 8, 8);
-    std::memcpy(&id, b.data() + 16, 8);
-    if (magic << 8 == kCkptMagic << 8 && id == sb.store_id) ++own;  // (of any format: only the last byte differs)
-    else if (!all_zero(b.data(), kBlock)) return false;
+// it had none yet), and nothing is in the gap. If not, *why.
+bool store_is_there(int fd, uint64_t base, const Superblock& sb, std::string* why) {
+  bool odd;
+  if (own_slots(fd, base, sb, &odd) == 0 || odd) {
+    *why = "the checkpoints are not all that store's";
+    return false;
   }
-  return own > 0 && blocks_in_gap(fd, base) == 0;
+  return gap_is_empty(fd, base, why);
 }
 
 // What stands at the first place of a superblock or shard table.
@@ -3688,9 +3735,12 @@ bool may_replace(const T& copy, const char* first, bool asked, std::string* why)
       return false;
     }
     if (copy.same(first)) return true;
-    if (asked && std::memcmp(first, &kShardMagic, 8) && std::memcmp(first + 8, &kSbMagic, 8)) return true;
-    *why = asked ? "the first block is of another nvosd store"
-                 : "the first block is not that store's, or too damaged to tell";
+    if (!std::memcmp(first, &kShardMagic, 8) || !std::memcmp(first + 8, &kSbMagic, 8)) {
+      *why = "the first block has the id of another nvosd store (or that id is damaged)";
+      return false;  // (nor would restore: no advice to try it)
+    }
+    if (asked) return true;
+    *why = "the first block does not show that it is that store's";
   } else {
     if (asked) return true;
     *why = "the first block cannot be read";
@@ -3701,6 +3751,7 @@ bool may_replace(const T& copy, const char* first, bool asked, std::string* why)
 }
 
 // The superblock of a shard of a good table. None: *why. *copied: from a copy.
+// asked: also if the shard's gap is in use, for the caller to look at.
 std::optional<Superblock> find_shard_superblock(int fd, const ShardTable& t, unsigned shard, bool asked,
                                                 std::string* why, bool* copied) {
   const uint64_t base = t.base(shard);
@@ -3714,8 +3765,8 @@ std::optional<Superblock> find_shard_superblock(int fd, const ShardTable& t, uns
         *why = "shard " + std::to_string(shard) + " has the superblock of another store";
       } else if (t.device_id && !other_format(first.data()).empty()) {
         *why = "shard " + std::to_string(shard) + " holds " + other_format(first.data());
-      } else if (t.device_id && blocks_in_gap(fd, base) > 1) {
-        *why = "something else has written to shard " + std::to_string(shard);
+      } else if (Gap g; t.device_id && !asked && gap_in_use(g = look_in_gap(fd, base))) {
+        *why = "shard " + std::to_string(shard) + ": " + gap_problem(g);
       } else {
         return sb;
       }
@@ -3725,9 +3776,10 @@ std::optional<Superblock> find_shard_superblock(int fd, const ShardTable& t, uns
   for (uint64_t at : {kNearCopy, t.region - kBlock}) {
     if (!read_block(fd, base + at, b)) continue;
     auto sb = Superblock::parse(b.data());
-    if (!sb || sb->device_id != t.device_id || !store_is_there(fd, base, *sb)) continue;
+    if (!sb || sb->device_id != t.device_id) continue;
     std::string no;
-    if (!may_replace(*sb, readable ? first.data() : nullptr, asked, &no)) {
+    if (!store_is_there(fd, base, *sb, &no) ||
+        !may_replace(*sb, readable ? first.data() : nullptr, asked, &no)) {
       *why += ": a copy is left, but " + no;
       return {};
     }
@@ -3738,13 +3790,12 @@ std::optional<Superblock> find_shard_superblock(int fd, const ShardTable& t, uns
 }
 
 // The same for a table's copy: each shard is as its own superblock left it.
-bool store_is_there(int fd, const ShardTable& t) {
-  if (blocks_in_gap(fd, 0)) return false;
+bool store_is_there(int fd, const ShardTable& t, std::string* why) {
+  if (!gap_is_empty(fd, 0, why)) return false;
   for (unsigned i = 0; i < t.shards; ++i) {
-    std::string why;
     bool copied;
-    auto sb = find_shard_superblock(fd, t, i, true, &why, &copied);
-    if (!sb || !store_is_there(fd, t.base(i), *sb)) return false;
+    auto sb = find_shard_superblock(fd, t, i, true, why, &copied);
+    if (!sb || !store_is_there(fd, t.base(i), *sb, why)) return false;
   }
   return true;
 }
@@ -3780,7 +3831,8 @@ uint64_t whole_blocks(int fd) {
 
 // Reads the first block (synchronously), and writes nothing. If it is good, it
 // counts, whatever the copies say. If not, a copy may (may_replace()) whose
-// store is there.
+// store is there. asked: also a good first block with a gap in use, for the
+// caller to look at.
 Found find_store(int fd, bool asked = false) {
   Found f;
   rt::AlignedBuf first(kBlock), b(kBlock);
@@ -3792,15 +3844,16 @@ Found find_store(int fd, bool asked = false) {
     if (f.table || f.sb) {
       if (!(f.table ? f.table->device_id != 0 : f.sb->copies != 0)) return f;  // an older store: nothing more to go by
       // Something else may have the device and have left our first bytes
-      // alone. sfdisk keeps the first 446; mdadm begins 4 KiB in. (Not for one
-      // block in the gap: nothing reads it, and it alone being damaged is no
-      // reason to stop.)
-      auto what = other_format(first.data());
-      if (what.empty() && blocks_in_gap(fd, 0) > 1) what = "something else, a little further in";
-      if (what.empty()) return f;
+      // alone. sfdisk keeps the first 446; mdadm begins 4 KiB in.
+      std::string no;
+      if (auto what = other_format(first.data()); !what.empty())
+        no = "no nvosd store here: there was one, but now the device holds " + what;
+      else if (Gap g; !asked && gap_in_use(g = look_in_gap(fd, 0)))
+        no = "not opened: " + gap_problem(g);
+      if (no.empty()) return f;
       f = {};
       f.rc = -ENOENT;
-      f.err = "no nvosd store here (run mkfs): there was one, but now the device holds " + what;
+      f.err = no;
       return f;
     }
   }
@@ -3810,7 +3863,11 @@ Found find_store(int fd, bool asked = false) {
   for (uint64_t at : {kNearCopy, size - kBlock}) {
     if (size <= kNearCopy || !read_block(fd, at, b)) continue;
     Found c = parse_copy(b, at);
-    if (!(c.table ? store_is_there(fd, *c.table) : c.sb && store_is_there(fd, 0, *c.sb))) continue;
+    if (!c.table && !c.sb) continue;
+    if (!(c.table ? store_is_there(fd, *c.table, &why) : store_is_there(fd, 0, *c.sb, &why))) {
+      if (auto what = readable ? other_format(first.data()) : ""; !what.empty()) why = "the device holds " + what;
+      continue;
+    }
     const char* p = readable ? first.data() : nullptr;
     if (!(c.table ? may_replace(*c.table, p, asked, &why) : may_replace(*c.sb, p, asked, &why))) continue;
     if (!got.id()) got = c;
@@ -3821,8 +3878,12 @@ Found find_store(int fd, bool asked = false) {
   }
   const bool was_table = readable && ShardTable::has_magic(first.data());
   f.rc = !readable ? -EIO : was_table ? -EINVAL : -ENOENT;
-  f.err = !readable ? "cannot read the superblock" : was_table ? "bad shard table" : "no nvosd store here (run mkfs)";
-  // (mkfs is no advice where there may be a store to restore.)
+  // (mkfs is no advice where there may be a store.)
+  f.err = !readable ? "cannot read the superblock"
+          : was_table ? "bad shard table"
+          : std::memcmp(first.data() + 8, &kSbMagic, 8) == 0
+              ? "no nvosd store here: the superblock is damaged, and there is no good copy"
+              : "no nvosd store here (run mkfs)";
   if (!why.empty()) f.err = "no nvosd store here: copies of a superblock or shard table are left, but " + why;
   else if (readable)
     if (auto what = other_format(first.data()); !what.empty()) f.err += ": the device holds " + what;
@@ -3852,7 +3913,7 @@ int wipe_copies(int fd, uint64_t size, uint64_t end, const ShardTable& table) {
       if (Found f = parse_copy(b, at); f.table || f.sb) wipe.insert(at);
   for (uint64_t at : wipe)
     if (!write_block(fd, at, zero)) return errno ? -errno : -EIO;
-  // The gap is empty (blocks_in_gap()), and no first block of a shard is left.
+  // The gap is empty (look_in_gap()), and no first block of a shard is left.
   const rt::AlignedBuf start(kReserved);
   for (unsigned i = 0; i <= (table.region ? table.shards : 0); ++i)
     if (::pwrite(fd, start.data(), kReserved, i ? table.base(i - 1) : 0) != ssize_t(kReserved))
@@ -3890,7 +3951,33 @@ int Store::shards(const std::string& path, unsigned* n, std::string* err) {
   return 0;
 }
 
-int Store::restore_first(const std::string& path, std::vector<std::string>* done, std::string* err) {
+namespace {
+// Writes the blocks to a new file, each at the place it has on the device (the
+// file is sparse), so that 'dd conv=notrunc,sparse' puts them back. On the
+// disk when this returns; on a failure the file is gone again.
+int save_blocks(const std::string& file, const std::vector<std::pair<uint64_t, rt::AlignedBuf>>& blocks) {
+  int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (fd < 0) return -errno;
+  int rc = 0;
+  for (auto& [at, b] : blocks)
+    if (rc == 0 && !write_block(fd, at, b)) rc = errno ? -errno : -EIO;
+  if (rc == 0 && ::fsync(fd) < 0) rc = -errno;
+  ::close(fd);
+  const auto slash = file.rfind('/');
+  const std::string dir = slash == std::string::npos ? "." : file.substr(0, slash + 1);
+  if (int d = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); d >= 0) {
+    if (rc == 0 && ::fsync(d) < 0) rc = -errno;
+    ::close(d);
+  } else if (rc == 0) {
+    rc = -errno;
+  }
+  if (rc < 0) ::unlink(file.c_str());
+  return rc;
+}
+}  // namespace
+
+int Store::restore_first(const std::string& path, const std::string& save, std::vector<std::string>* done,
+                         std::string* err) {
   int fd = open_device(path, false);
   if (fd < 0) {
     *err = path + ": " + std::strerror(-fd);
@@ -3912,19 +3999,70 @@ int Store::restore_first(const std::string& path, std::vector<std::string>* done
     std::string what;
   };
   std::vector<Write> todo;
-  for (unsigned i = 0; f.table && i < f.table->shards; ++i) {
-    std::string why;
-    bool copied;
-    auto sb = find_shard_superblock(fd, *f.table, i, true, &why, &copied);
-    if (!sb) return fail(-ENOENT, why);
-    if (copied) todo.push_back({f.table->base(i), sb->block(), "the superblock of shard " + std::to_string(i)});
+  std::vector<uint64_t> clear;  // in the gaps
+  // (A store without copies has other things there.) One block does not stop
+  // a mount, so it is cleared only for one who gave a file.
+  auto look = [&](uint64_t base) {
+    const Gap g = look_in_gap(fd, base);
+    if (gap_in_use(g) || !save.empty()) clear.insert(clear.end(), g.written.begin(), g.written.end());
+  };
+  std::string stranger;  // whose checkpoints are none of its own
+  auto check = [&](uint64_t base, const Superblock& sb) {
+    bool odd;
+    if (own_slots(fd, base, sb, &odd) == 0) stranger = "no checkpoint of the store is left";
+  };
+  if (f.table) {
+    if (f.table->device_id) look(0);
+    for (unsigned i = 0; i < f.table->shards; ++i) {
+      std::string why;
+      bool copied;
+      auto sb = find_shard_superblock(fd, *f.table, i, true, &why, &copied);
+      if (!sb) return fail(-ENOENT, why);
+      if (copied) todo.push_back({f.table->base(i), sb->block(), "the superblock of shard " + std::to_string(i)});
+      if (f.table->device_id) look(f.table->base(i));
+      check(f.table->base(i), *sb);
+    }
+  } else {
+    if (f.sb->copies) look(0);
+    check(0, *f.sb);
   }
+  if (!clear.empty() && !stranger.empty())
+    return fail(-ENOENT, "something has written to " + name_blocks(clear) + ", and " + stranger);
   if (f.copied)  // last: until it is there, there is no store
     todo.push_back({0, f.table ? f.table->block() : f.sb->block(), f.table ? "the shard table" : "the superblock"});
+
+  // What is replaced, unless zeros, is kept in a file.
+  std::vector<std::pair<uint64_t, rt::AlignedBuf>> old;
+  std::vector<uint64_t> at = clear, unreadable;
+  for (auto& w : todo) at.push_back(w.at);
+  for (uint64_t a : at) {
+    rt::AlignedBuf b(kBlock);
+    if (!read_block(fd, a, b)) unreadable.push_back(a);
+    else if (!all_zero(b.data(), kBlock)) old.emplace_back(a, std::move(b));
+  }
+  if (!old.empty()) {
+    at.clear();
+    for (auto& [a, b] : old) at.push_back(a);
+    if (save.empty())
+      return fail(-EINVAL, "nothing written: there is something in " + name_blocks(at) +
+                               "; to replace it, name a new file to save it in: 'nvosd-store PATH restore SAVE'");
+    if (int r = save_blocks(save, old); r < 0)
+      return fail(r, "nothing written: cannot save " + name_blocks(at) + " in " + save + ": " + std::strerror(-r));
+    done->push_back("saved " + name_blocks(at) + " in " + save);
+  }
+  if (!unreadable.empty()) done->push_back("not saved, cannot be read: " + name_blocks(unreadable));
+
+  const rt::AlignedBuf zero(kBlock);
+  for (uint64_t a : clear)
+    if (!write_block(fd, a, zero)) return fail(errno ? -errno : -EIO, "cannot clear the block at " + std::to_string(a));
+  if (!clear.empty()) {
+    if (::fsync(fd) < 0) return fail(-errno, "cannot clear " + name_blocks(clear));
+    done->push_back("cleared " + name_blocks(clear));
+  }
   for (auto& w : todo) {
     if (!write_block(fd, w.at, w.block) || ::fsync(fd) < 0)
       return fail(errno ? -errno : -EIO, "cannot write " + w.what + " at " + std::to_string(w.at));
-    done->push_back(w.what + " at " + std::to_string(w.at));
+    done->push_back("wrote " + w.what + " at " + std::to_string(w.at));
   }
   ::close(fd);
   return 0;
@@ -4077,7 +4215,7 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
     bool copied;
     found.sb = find_shard_superblock(m.fd, *found.table, shard, false, &why, &copied);
     if (found.table->device_id && shard == 0) m.table = found.table;
-    if (!found.sb) found.err = "no nvosd store here: " + why;
+    if (!found.sb) found.err = "not opened: " + why;
   }
   if (!found.sb) {
     *err = path + ": " + found.err;

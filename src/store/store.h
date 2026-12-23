@@ -344,13 +344,19 @@ class Store {
                             unsigned shards = 1);
   // How many shards the device was formatted with. Blocking.
   static int shards(const std::string& path, unsigned* n, std::string* err);
-  // Writes first blocks (the superblock, or the shard table and the shards'
-  // superblocks) again from their copies, where a mount does not do with a
-  // copy: when nothing in the first block says it was that store's. For an
-  // operator who knows that nothing else has used the device since. Refused,
-  // with nothing written, if there are signs that something has. *done: what
-  // was written. Blocking; 0 or -errno.
-  static int restore_first(const std::string& path, std::vector<std::string>* done, std::string* err);
+  // For an operator who knows that nothing else has used the device since,
+  // where a mount refuses it for doubt:
+  // - writes first blocks (the superblock, or the shard table and the shards'
+  //   superblocks) again from their copies, when nothing in them says whose
+  //   they were;
+  // - beside good first blocks, clears what something has written where a store
+  //   leaves the device empty.
+  // Refused, with nothing written, if there are plain signs of another owner.
+  // Data that is replaced goes to the new file `save` first, each block at its
+  // place on the device; refused if there is any and `save` is "".
+  // *done: what was done. Blocking; 0 or -errno.
+  static int restore_first(const std::string& path, const std::string& save, std::vector<std::string>* done,
+                           std::string* err);
   // Mount one shard: load its checkpoint, replay its log. Shards are
   // independent stores; each is used from one thread. *err explains failures.
   static rt::Task<std::unique_ptr<Store>> open(const std::string& path, StoreOptions opts,
