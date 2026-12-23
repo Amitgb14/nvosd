@@ -17,6 +17,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <list>
@@ -84,6 +85,8 @@ class Index : public PageFetcher {
   explicit Index(Io& io) : io_(io) {}
   void set_shared(bool shared);
   void set_limit(uint64_t bytes);
+  void set_read_retries(uint32_t n) { read_retries_ = n; }
+  uint64_t reread_ok() const { return reread_ok_.load(std::memory_order_relaxed); }
   uint64_t limit() const { return limit_; }
 
   // ---- reading
@@ -249,6 +252,10 @@ class Index : public PageFetcher {
 
   uint64_t merge_done_ = 0;  // changes merge() has gone through
   static PagePtr checked(const PageRef& r, const char* blocks);
+  // Page r from the disk; one that cannot be read, or is not what was written,
+  // is read again a few times. Null, and why in *rc (0: a bad checksum).
+  PagePtr read_page_now(const PageRef& r, int* rc) const;
+  rt::Task<PagePtr> read_page(PageRef r, int* rc);
   rt::Task<PagePtr> load(PageRef r);
   rt::Task<void> load_all(std::vector<PageRef> pages);
   std::shared_ptr<Onode> find_clean(const ghobject_t& o) const;
@@ -266,6 +273,8 @@ class Index : public PageFetcher {
 
   Io& io_;
   bool shared_ = false;
+  uint32_t read_retries_ = 3;
+  mutable std::atomic<uint64_t> reread_ok_{0};  // pages that were good when read again
   uint64_t limit_ = 256ull << 20, balanced_at_ = 0;
   Root root_, merged_;
   std::vector<PageRef> obsolete_;

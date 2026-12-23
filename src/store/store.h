@@ -84,11 +84,17 @@ struct StoreOptions {
   // it is written to again or restarted. After this long without a commit,
   // a store with such space waiting checkpoints to return it (0: never).
   uint32_t idle_ckpt_ms = 1000;
-  // Check data read from the disk against the crc32c stored when it was
-  // written, where the read covers whole allocations (each write is one,
-  // so whole-object reads, and reads of data as it was written), and fail
-  // the read with -EIO on a mismatch. Costs a pass over the data.
-  bool verify_reads = false;
+  // Check every 4 KiB block a read takes from the disk against the crc32c
+  // stored when it was written. Data that does not match is read again, then
+  // the read fails with -EIO: neither the caller nor the cache gets it. Costs
+  // a pass over the data, which the messenger then need not make.
+  bool verify_reads = true;
+  // How often a read of the disk that failed, or whose data or index page does
+  // not match its checksum, is repeated before it counts as an error.
+  uint32_t read_retries = 3;
+  // For tests: this read of the disk while the store is opened (0: the first)
+  // returns bad data, once. -1: none.
+  int64_t bad_read_at_open = -1;
   // Let other threads read the index while holding Store::share_index():
   // the store's thread then takes it exclusively whenever it changes the
   // index (applying a commit, moving inline data at a checkpoint). Off:
@@ -318,7 +324,9 @@ struct StoreStats {
   uint64_t alloc_full_scans = 0;  // searches of all free space that found no run long enough
   uint64_t read_buf_allocs = 0;   // large read buffers allocated (not reused)
   uint64_t cache_hits = 0, cache_misses = 0;  // read pieces served from memory, or from disk
-  uint64_t read_crc_errors = 0;               // reads failed by verify_reads
+  uint64_t read_crc_errors = 0;  // data that did not match its checksum, however often it was read
+  uint64_t read_io_errors = 0;   // data the disk did not return, however often it was asked
+  uint64_t reread_ok = 0;        // reads, of data and index pages, that were good when repeated
   uint64_t cache_bytes = 0;                   // data held in the cache
   uint64_t log_used = 0, log_size = 0;
   uint64_t next_lsn = 0, durable_lsn = 0;
@@ -376,13 +384,23 @@ class Store {
   }
   // The whole object, for deep scrub: always from the disk, never the data
   // cache, with every allocation it uses checked against the crc32c stored
-  // when it was written. -EIO if one does not match. (read() only attaches
-  // the stored crc to the buffers: their crc32c() then says what was
-  // written, not what the disk returned.)
+  // when it was written, whatever StoreOptions::verify_reads says. -EIO if
+  // one does not match.
   rt::Task<int> read_verify(const hobject_t& o, ceph::bufferlist* out);
   // Where the object's byte at off is on the device, or -1 (a hole, or no
   // such object). For tests and tools that damage the disk itself.
   int64_t disk_offset(const hobject_t& o, uint64_t off) const;
+  // For tests: the next `times` reads of the disk fail (-1: all from now on,
+  // 0: none any more), with an error or with bad data. Those for o's data, by
+  // its name, until it is removed (what the cache has of it is dropped); or
+  // those for pages of the index, where an error that stays is fatal. A read
+  // that is repeated counts each time. From the store's thread.
+  enum class ReadFault { kBadData, kError };
+  void inject_data_error(const ghobject_t& o, ReadFault fault, int64_t times = -1);
+  void inject_data_error(const hobject_t& o, ReadFault fault, int64_t times = -1) {
+    inject_data_error(ghobject_t(o), fault, times);
+  }
+  void inject_index_error(ReadFault fault, int64_t times);
   // [off, off + len) of o into *out without I/O, when every piece of it
   // is in the data cache (holes read as zeros; nothing past the end):
   // true. Else false and nothing done: read() it. With

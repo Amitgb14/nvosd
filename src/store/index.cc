@@ -205,6 +205,25 @@ PagePtr Index::checked(const PageRef& r, const char* blocks) {
   return Page::parse(std::string(blocks, r.len), r.id);
 }
 
+PagePtr Index::read_page_now(const PageRef& r, int* rc) const {
+  rt::AlignedBuf b(uint64_t(r.blocks()) * kPageBlock, rt::AlignedBuf::Uninit{});
+  for (uint32_t tries = 0;; ++tries) {
+    PagePtr p;
+    if ((*rc = io_.read_now(r, b.data())) == 0) p = checked(r, b.data());
+    if (p && tries) reread_ok_.fetch_add(1, std::memory_order_relaxed);
+    if (p || tries >= read_retries_) return p;
+  }
+}
+rt::Task<PagePtr> Index::read_page(PageRef r, int* rc) {
+  rt::AlignedBuf b(uint64_t(r.blocks()) * kPageBlock, rt::AlignedBuf::Uninit{});
+  for (uint32_t tries = 0;; ++tries) {
+    PagePtr p;
+    if ((*rc = co_await io_.read(r, b.data())) == 0) p = checked(r, b.data());
+    if (p && tries) reread_ok_.fetch_add(1, std::memory_order_relaxed);
+    if (p || tries >= read_retries_ || io_.closed()) co_return p;
+  }
+}
+
 PagePtr Index::fetch(const PageRef& r, const Page* parent, uint32_t i) const {
   if (!r) fatal("a bad page reference");
   if (auto p = pages_.get(r.id)) return p;
@@ -217,11 +236,8 @@ PagePtr Index::fetch(const PageRef& r, const Page* parent, uint32_t i) const {
         if (PageRef a = parent->child(j); a && !pages_.has(a.id)) m.pages.push_back(std::move(a));
     throw m;
   }
-  rt::AlignedBuf b(uint64_t(r.blocks()) * kPageBlock, rt::AlignedBuf::Uninit{});
-  PagePtr p;
   int rc = 0;
-  for (int tries = 0; tries < 2 && !p; ++tries)
-    if ((rc = io_.read_now(r, b.data())) == 0) p = checked(r, b.data());
+  PagePtr p = read_page_now(r, &rc);
   if (!p) fatal("page " + std::to_string(r.id) + (rc < 0 ? ": read error " + std::to_string(rc) : ": bad checksum"));
   pages_.put(p);
   return p;
@@ -229,19 +245,15 @@ PagePtr Index::fetch(const PageRef& r, const Page* parent, uint32_t i) const {
 void Index::load_now(const std::vector<PageRef>& pages) const {
   for (auto& r : pages) {
     if (pages_.has(r.id)) continue;
-    rt::AlignedBuf b(uint64_t(r.blocks()) * kPageBlock, rt::AlignedBuf::Uninit{});
-    if (io_.read_now(r, b.data()) < 0) continue;
-    if (auto p = checked(r, b.data())) pages_.put(std::move(p));
+    int rc = 0;
+    if (auto p = read_page_now(r, &rc)) pages_.put(std::move(p));
   }
 }
 rt::Task<PagePtr> Index::load(PageRef r) {
   if (!r) fatal("a bad page reference");
   if (auto p = pages_.get(r.id)) co_return p;
-  rt::AlignedBuf b(uint64_t(r.blocks()) * kPageBlock, rt::AlignedBuf::Uninit{});
-  PagePtr p;
   int rc = 0;
-  for (int tries = 0; tries < 2 && !p; ++tries)
-    if ((rc = co_await io_.read(r, b.data())) == 0) p = checked(r, b.data());
+  PagePtr p = co_await read_page(r, &rc);
   // Left running when its store closed (or, in a test, went away): there is
   // no answer to give, so it goes no further.
   if (!p && io_.closed()) co_await std::suspend_always{};
@@ -274,10 +286,9 @@ void Index::load(const Root& root, uint64_t next_nid, uint64_t objects) {
 
 rt::Task<int> Index::check_root() {
   if (!root_.page) co_return 0;
-  rt::AlignedBuf b(uint64_t(root_.page.blocks()) * kPageBlock, rt::AlignedBuf::Uninit{});
-  if (int rc = co_await io_.read(root_.page, b.data()); rc < 0) co_return rc;
-  PagePtr p = checked(root_.page, b.data());
-  if (!p) co_return -EIO;
+  int rc = 0;
+  PagePtr p = co_await read_page(root_.page, &rc);
+  if (!p) co_return rc < 0 ? rc : -EIO;
   pages_.put(std::move(p));
   co_return 0;
 }
@@ -1376,9 +1387,8 @@ rt::Task<void> Index::check_pages(std::function<void(const PageRef&)> mark,
     todo.pop_back();
     mark(r);
     blocks += r.blocks();
-    rt::AlignedBuf b(uint64_t(r.blocks()) * kPageBlock, rt::AlignedBuf::Uninit{});
-    int rc = co_await io_.read(r, b.data());
-    PagePtr p = rc < 0 ? nullptr : checked(r, b.data());
+    int rc = 0;
+    PagePtr p = co_await read_page(r, &rc);
     const std::string name = "index page " + std::to_string(r.id);
     if (!p) {
       problem(name + (rc < 0 ? ": read error " + std::to_string(rc) : ": bad checksum"));

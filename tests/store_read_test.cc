@@ -1,0 +1,668 @@
+// What the store's reads do with a disk that returns errors or other data than
+// was written: damage on the image file itself, and injected errors.
+#include <fcntl.h>
+#include <gtest/gtest.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "rt/reactor.h"
+#include "store/store.h"
+
+using namespace nvosd;
+using store::Store;
+using store::StoreOptions;
+using store::Txn;
+
+namespace {
+
+constexpr uint64_t kB = 4096;
+
+hobject_t obj(const std::string& n, uint32_t hash = 7) {
+  return hobject_t(object_t(n), "", CEPH_NOSNAP, hash, 1, "");
+}
+ceph::bufferlist bl(const std::string& s) {
+  ceph::bufferlist b;
+  b.append(s);
+  return b;
+}
+// Every block different, and every byte of a block tells where it is.
+std::string pattern(size_t n, unsigned seed = 1) {
+  std::mt19937 rng(seed);
+  std::string s(n, 0);
+  for (auto& c : s) c = char(rng());
+  return s;
+}
+
+class StoreReadTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    char p[] = "/var/tmp/nvosd-read-XXXXXX";
+    int fd = mkstemp(p);
+    ASSERT_GE(fd, 0);
+    close(fd);
+    path = p;
+  }
+  void TearDown() override { unlink(path.c_str()); }
+
+  template <typename F>
+  void run(F&& f) {
+    rt::Reactor r(rt::ReactorOptions{});
+    bool done = false;
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      co_await f();
+      done = true;
+    });
+    r.run();
+    ASSERT_TRUE(done);
+  }
+  rt::Task<std::unique_ptr<Store>> open() {
+    std::string err;
+    auto s = co_await Store::open(path, opts, &err);
+    EXPECT_TRUE(s) << err;
+    co_return s;
+  }
+  // f(store) on a new store, closed after it.
+  template <typename F>
+  void with_new(F&& f) {
+    run([&]() -> rt::Task<void> {
+      EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+      auto s = co_await open();
+      if (!s) co_return;
+      co_await f(*s);
+      co_await s->close();
+    });
+  }
+  static rt::Task<void> write(Store& s, const hobject_t& o, uint64_t off, std::string data) {
+    Txn t;
+    t.write(o, off, bl(data));
+    EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+  }
+  // Changes one bit of the byte on the disk; the same again puts it back.
+  void flip(int64_t at) {
+    ASSERT_GE(at, 0);
+    int fd = ::open(path.c_str(), O_RDWR);
+    char c = 0;
+    EXPECT_EQ(::pread(fd, &c, 1, at), 1);
+    c ^= 1;
+    EXPECT_EQ(::pwrite(fd, &c, 1, at), 1);
+    EXPECT_EQ(::fsync(fd), 0);
+    ::close(fd);
+  }
+  // Reads [off, off + len) both ways: `want`, or -EIO and nothing in *out.
+  static rt::Task<void> check(Store& s, const hobject_t& o, uint64_t off, uint64_t len,
+                               const std::string* want, const std::string& what) {
+    ceph::bufferlist a, b;
+    const int ra = co_await s.read(o, off, len, &a);
+    const int rb = s.read_now(o, off, len, &b);
+    EXPECT_EQ(ra, want ? 0 : -EIO) << what << ": read " << off << "~" << len;
+    EXPECT_EQ(rb, want ? 0 : -EIO) << what << ": read_now " << off << "~" << len;
+    if (want) {
+      EXPECT_TRUE(a.to_str() == want->substr(std::min<uint64_t>(off, want->size()), len)) << what << ": read";
+      EXPECT_TRUE(b.to_str() == want->substr(std::min<uint64_t>(off, want->size()), len)) << what << ": read_now";
+      // What a messenger would put in the frame: the stored crc32c, or a new
+      // one, is that of the bytes.
+      ceph::bufferlist copy;
+      copy.append(a.to_str());
+      EXPECT_EQ(a.crc32c(-1), copy.crc32c(-1)) << what;
+    } else {
+      EXPECT_EQ(a.length(), 0u) << what;
+      EXPECT_EQ(b.length(), 0u) << what;
+    }
+  }
+
+  std::string path;
+  StoreOptions opts{.durability = store::Durability::kLab, .log_size = 4 << 20};
+};
+
+// ------------------------------------------------------- damage on the disk
+
+// Every size around a block, with the damage in the first byte, the last one,
+// and what pads the last block (never returned, but the block is not what was
+// written).
+TEST_F(StoreReadTest, DamageAnywhereFailsTheRead) {
+  with_new([&](Store& s) -> rt::Task<void> {
+    for (uint64_t n : {uint64_t(1), kB - 1, kB, kB + 1, 16 * kB, 256 * kB, 256 * kB + 1}) {
+      const auto o = obj("s" + std::to_string(n));
+      const std::string data = pattern(n);
+      co_await write(s, o, 0, data);
+      std::vector<int64_t> places = {s.disk_offset(o, 0), s.disk_offset(o, n - 1)};
+      if (n % kB) places.push_back(s.disk_offset(o, n - 1) + 1);
+      for (int64_t at : places) {
+        flip(at);
+        co_await check(s, o, 0, UINT64_MAX, nullptr, "size " + std::to_string(n));
+        flip(at);
+      }
+      co_await check(s, o, 0, UINT64_MAX, &data, "size " + std::to_string(n));
+    }
+  });
+}
+
+// Reads of a part: those that take the bad block from the disk fail, however
+// little of it they want; those beside it do not.
+TEST_F(StoreReadTest, PartialReadsAroundADamagedBlock) {
+  opts.cache_bytes = 0;
+  with_new([&](Store& s) -> rt::Task<void> {
+    const auto o = obj("o");
+    const std::string data = pattern(16 * kB);
+    co_await write(s, o, 0, data);
+    flip(s.disk_offset(o, 5 * kB + 100));
+    for (auto [off, len] : std::vector<std::pair<uint64_t, uint64_t>>{
+             {5 * kB, kB}, {5 * kB, 1}, {5 * kB + 200, 10}, {6 * kB - 1, 1}, {4 * kB, 2 * kB},
+             {5 * kB - 1, 2}, {6 * kB - 1, 2}, {0, 16 * kB}, {0, UINT64_MAX}})
+      co_await check(s, o, off, len, nullptr, "over it");
+    for (auto [off, len] : std::vector<std::pair<uint64_t, uint64_t>>{
+             {0, 5 * kB}, {4 * kB + 1, kB - 1}, {6 * kB, kB}, {6 * kB, UINT64_MAX}, {6 * kB + 7, 100}, {5 * kB, 0},
+             {16 * kB - 1, 100}, {16 * kB, 100}})
+      co_await check(s, o, off, len, &data, "beside it");
+  });
+}
+
+// An object of several pieces with a hole: small overwrites, unaligned.
+TEST_F(StoreReadTest, PiecesAndHoles) {
+  opts.cache_bytes = 0;
+  with_new([&](Store& s) -> rt::Task<void> {
+    const auto o = obj("o");
+    std::string data = pattern(8 * kB);
+    co_await write(s, o, 0, data);
+    const std::string mid = pattern(3000, 2);
+    co_await write(s, o, 2 * kB + 500, mid);  // both sides of it stay in the old block
+    data.replace(2 * kB + 500, mid.size(), mid);
+    co_await write(s, o, 20 * kB + 1, "end");
+    data.resize(20 * kB + 1, '\0');
+    data += "end";
+    co_await check(s, o, 0, UINT64_MAX, &data, "good");
+    // The new piece.
+    int64_t at = s.disk_offset(o, 2 * kB + 600);
+    flip(at);
+    co_await check(s, o, 0, UINT64_MAX, nullptr, "new piece");
+    co_await check(s, o, 2 * kB + 499, 2, nullptr, "new piece");
+    co_await check(s, o, 0, 2 * kB + 500, &data, "left of it");
+    co_await check(s, o, 2 * kB + 500 + mid.size(), 100, &data, "right of it");
+    flip(at);
+    // The old block, below the new piece: no byte of it there is read, but
+    // the block is not what was written.
+    at = s.disk_offset(o, 2 * kB + 499);
+    flip(at);
+    co_await check(s, o, 2 * kB, 10, nullptr, "old block");
+    co_await check(s, o, 2 * kB + 500, mid.size(), &data, "new piece alone");
+    co_await check(s, o, 8 * kB, 12 * kB, &data, "the hole");
+    flip(at);
+    co_await check(s, o, 0, UINT64_MAX, &data, "put back");
+  });
+}
+
+// Clones, whole and ranges, share the bad block; one that is written again has
+// good data and the others do not.
+TEST_F(StoreReadTest, ClonesShareTheDamage) {
+  opts.cache_bytes = 0;
+  with_new([&](Store& s) -> rt::Task<void> {
+    const std::string data = pattern(16 * kB);
+    co_await write(s, obj("head"), 0, data);
+    Txn t;
+    t.clone(obj("head"), obj("snap"));
+    t.clone_range(ghobject_t(obj("head")), ghobject_t(obj("part")), 4 * kB, 4 * kB, 100);
+    EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+    flip(s.disk_offset(obj("head"), 5 * kB));
+    co_await check(s, obj("head"), 5 * kB, kB, nullptr, "head");
+    co_await check(s, obj("snap"), 5 * kB, kB, nullptr, "snap");
+    co_await check(s, obj("part"), 100 + kB, 10, nullptr, "part");
+    co_await check(s, obj("snap"), 6 * kB, 10 * kB, &data, "snap");
+    std::string part = std::string(100, '\0') + data.substr(4 * kB, 4 * kB);
+    co_await check(s, obj("part"), 0, 100 + kB, &part, "part");
+    // As a repair does it.
+    Txn r;
+    r.remove(obj("head"));
+    r.write(obj("head"), 0, bl(data));
+    EXPECT_EQ(co_await s.commit(std::move(r)), 0);
+    co_await check(s, obj("head"), 0, UINT64_MAX, &data, "repaired");
+    co_await check(s, obj("snap"), 0, UINT64_MAX, nullptr, "snap still");
+  });
+}
+
+// Inline data: in the log, then moved to the data region by a checkpoint. A
+// bad copy stays bad when it is moved (it does not get a new checksum), and it
+// does not stop the checkpoint, on which all other objects depend.
+TEST_F(StoreReadTest, InlineDataInTheLog) {
+  opts.inline_max = 8192;
+  opts.cache_bytes = 0;
+  with_new([&](Store& s) -> rt::Task<void> {
+    const std::string a = pattern(5000), b = pattern(100, 2);
+    co_await write(s, obj("a"), 0, a);
+    co_await write(s, obj("b"), 0, b);
+    co_await check(s, obj("a"), 0, UINT64_MAX, &a, "good");
+    flip(s.disk_offset(obj("a"), 4500));
+    for (int i = 0; i < 2; ++i) {
+      co_await check(s, obj("a"), 0, UINT64_MAX, nullptr, "inline");
+      co_await check(s, obj("a"), 4097, 1, nullptr, "inline");
+      co_await check(s, obj("a"), 0, kB, &a, "its good block");
+      co_await check(s, obj("b"), 0, UINT64_MAX, &b, "its neighbour");
+      co_await s.checkpoint();
+    }
+    co_await write(s, obj("c"), 0, "still works");
+  });
+}
+
+// Pieces of a write from before format 5 have one crc32c for all their blocks:
+// a read of some checks them all.
+TEST_F(StoreReadTest, PartialReadsOfAnOldFormat) {
+  ASSERT_EQ(system(("xz -dc " NVOSD_TEST_DATA "/store-v4.img.xz > " + path).c_str()), 0);
+  opts.cache_bytes = 0;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    if (!s) co_return;
+    const auto o = obj("b2", 0x21);
+    const std::string data(20000, 'b');
+    co_await check(*s, o, 0, UINT64_MAX, &data, "whole");
+    co_await check(*s, o, 9000, 10, &data, "part");
+    co_await check(*s, o, 19999, 10, &data, "end");
+    flip(s->disk_offset(o, 9000));
+    co_await check(*s, o, 0, UINT64_MAX, nullptr, "whole");
+    co_await check(*s, o, 9000, 10, nullptr, "part");
+    co_await check(*s, o, 2 * kB, kB, nullptr, "its block");
+    co_await s->close();
+  });
+}
+
+// The cache takes good data only, and nothing of a read that failed; what it
+// has already is still served.
+TEST_F(StoreReadTest, NothingBadGetsIntoTheCache) {
+  with_new([&](Store& s) -> rt::Task<void> {
+    const auto o = obj("o");
+    const std::string data = pattern(64 * kB);
+    co_await write(s, o, 0, data);
+    const int64_t at = s.disk_offset(o, 30 * kB);
+    flip(at);
+    ceph::bufferlist b;
+    EXPECT_EQ(co_await s.read(o, 0, UINT64_MAX, &b), -EIO);
+    EXPECT_EQ(s.stats().cache_bytes, 0u);
+    EXPECT_FALSE(s.read_cached(ghobject_t(o), 30 * kB, 1, &b));
+    flip(at);
+    EXPECT_EQ(co_await s.read(o, 0, UINT64_MAX, &b), 0);
+    EXPECT_TRUE(b.to_str() == data);
+    EXPECT_EQ(s.stats().cache_bytes, 64 * kB);
+    flip(at);
+    b.clear();
+    EXPECT_EQ(co_await s.read(o, 0, UINT64_MAX, &b), 0);  // from memory
+    EXPECT_TRUE(b.to_str() == data);
+    b.clear();
+    EXPECT_EQ(co_await s.read_verify(o, &b), -EIO);
+  });
+}
+
+// The disk returns less than asked for.
+TEST_F(StoreReadTest, AShortReadIsAnError) {
+  with_new([&](Store& s) -> rt::Task<void> {
+    const auto o = obj("o");
+    co_await write(s, o, 0, pattern(4 * kB));
+    const off_t size = 64 << 20;
+    EXPECT_EQ(::truncate(path.c_str(), s.disk_offset(o, kB)), 0);
+    co_await check(s, o, 0, UINT64_MAX, nullptr, "short");
+    EXPECT_EQ(::truncate(path.c_str(), size), 0);
+  });
+}
+
+// Reads at the same time as writes, clones and checkpoints of the same
+// objects, with one object damaged: each read gives one of the states its
+// object had, or an error for the damaged one, never anything else.
+TEST_F(StoreReadTest, ReadsDuringWritesGiveAStateThatWas) {
+  opts.cache_bytes = 256 << 10;
+  opts.log_size = 1 << 20;
+  with_new([&](Store& s) -> rt::Task<void> {
+    constexpr size_t kSize = 8 * kB;
+    co_await write(s, obj("bad"), 0, std::string(kSize, 'z'));
+    flip(s.disk_offset(obj("bad"), 3 * kB));
+    for (int i = 0; i < 4; ++i) co_await write(s, obj("o" + std::to_string(i)), 0, std::string(kSize, 'a'));
+    bool stop = false;
+    int reads = 0, wrong = 0;
+    rt::WaitGroup wg;
+    for (int w = 0; w < 4; ++w) {
+      wg.add();
+      rt::spawn_fn([&, w]() -> rt::Task<void> {
+        std::mt19937 rng(w);
+        for (int i = 0; i < 400; ++i) {
+          const auto o = obj("o" + std::to_string(w));
+          Txn t;  // the whole object, or one block of it: always one letter per block
+          if (rng() % 2) t.write(o, 0, bl(std::string(kSize, char('a' + rng() % 26))));
+          else t.write(o, rng() % 8 * kB, bl(std::string(kB, char('a' + rng() % 26))));
+          if (rng() % 8 == 0) t.clone(o, obj("c" + std::to_string(w)));
+          EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+        }
+        stop = true;
+        wg.done();
+      });
+      wg.add();
+      rt::spawn_fn([&, w]() -> rt::Task<void> {
+        std::mt19937 rng(100 + w);
+        while (!stop) {
+          ceph::bufferlist b;
+          EXPECT_EQ(co_await s.read(obj("o" + std::to_string(rng() % 4)), 0, UINT64_MAX, &b), 0);
+          const std::string got = b.to_str();
+          bool ok = got.size() == kSize;
+          for (size_t i = 0; ok && i < kSize; ++i) ok = got[i] == got[i / kB * kB] && got[i] >= 'a' && got[i] <= 'z';
+          wrong += !ok;
+          ++reads;
+          b.clear();
+          EXPECT_EQ(co_await s.read(obj("bad"), 0, UINT64_MAX, &b), -EIO);
+          EXPECT_EQ(b.length(), 0u);
+        }
+        wg.done();
+      });
+    }
+    co_await wg.wait();
+    EXPECT_GT(reads, 50);
+    EXPECT_EQ(wrong, 0);
+  });
+}
+
+// ---------------------------------------------------------- injected errors
+
+constexpr auto kBad = Store::ReadFault::kBadData;
+constexpr auto kErr = Store::ReadFault::kError;
+
+// An error that passes within read_retries more reads is never seen; one more
+// is. Both kinds, in each way to read.
+TEST_F(StoreReadTest, AnErrorThatPassesIsNotSeen) {
+  with_new([&](Store& s) -> rt::Task<void> {
+    const auto o = obj("o"), other = obj("other");
+    const std::string data = pattern(3 * kB + 5);
+    co_await write(s, o, 0, data);
+    co_await write(s, other, 0, data);
+    auto by = [&](int how, ceph::bufferlist* b) -> rt::Task<int> {
+      int r;
+      if (how == 0) r = co_await s.read(o, 0, UINT64_MAX, b);
+      else if (how == 1) r = s.read_now(o, 0, UINT64_MAX, b);
+      else r = co_await s.read_verify(o, b);
+      co_return r;
+    };
+    EXPECT_EQ(s.stats().reread_ok, 0u);
+    uint64_t passed = 0, bad = 0, err = 0;
+    for (int how = 0; how < 3; ++how)
+      for (auto fault : {kBad, kErr})
+        for (int64_t times = 1; times <= 5; ++times) {
+          const std::string what = "how " + std::to_string(how) + ", " + std::to_string(times) + " times";
+          s.inject_data_error(o, fault, times);
+          ceph::bufferlist b;
+          const int r = co_await by(how, &b);
+          EXPECT_EQ(r, times <= 3 ? 0 : -EIO) << what;
+          EXPECT_TRUE(b.to_str() == (times <= 3 ? data : "")) << what;
+          if (times <= 3) ++passed;
+          else ++(fault == kBad ? bad : err);
+          EXPECT_EQ(s.stats().reread_ok, passed) << what;
+          EXPECT_EQ(s.stats().read_crc_errors, bad) << what;
+          EXPECT_EQ(s.stats().read_io_errors, err) << what;
+          b.clear();
+          EXPECT_EQ(co_await s.read_verify(other, &b), 0);  // only this object
+          s.inject_data_error(o, fault, 0);                 // what is left of it
+          b.clear();
+          EXPECT_EQ(co_await by(how, &b), 0) << what;
+          EXPECT_TRUE(b.to_str() == data) << what;
+        }
+    // Nothing of a failed attempt is in the cache: it is good, from memory too.
+    ceph::bufferlist b;
+    s.inject_data_error(o, kBad, 3);
+    EXPECT_EQ(co_await s.read(o, 0, UINT64_MAX, &b), 0);
+    b.clear();
+    EXPECT_TRUE(s.read_cached(ghobject_t(o), 0, UINT64_MAX, &b));
+    EXPECT_TRUE(b.to_str() == data);
+  });
+}
+
+// One that stays, until the object is written again as a repair does it. Also
+// for data that was in the cache.
+TEST_F(StoreReadTest, AnErrorThatStays) {
+  with_new([&](Store& s) -> rt::Task<void> {
+    const auto o = obj("o");
+    const std::string data = pattern(300 * kB);
+    co_await write(s, o, 0, data);
+    co_await check(s, o, 0, UINT64_MAX, &data, "good");
+    s.inject_data_error(o, kBad);
+    for (int i = 0; i < 3; ++i) co_await check(s, o, kB, 10, nullptr, "injected");
+    EXPECT_EQ(s.stats().cache_bytes, 0u);
+    s.inject_data_error(obj("none"), kErr);  // no such object: nothing happens
+    Txn t;
+    t.remove(o);
+    t.write(o, 0, bl(data));
+    EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+    co_await check(s, o, 0, UINT64_MAX, &data, "written again");
+  });
+}
+
+TEST_F(StoreReadTest, RetriesAsConfigured) {
+  for (uint32_t n : {0u, 1u, 20u}) {
+    opts.read_retries = n;
+    with_new([&](Store& s) -> rt::Task<void> {
+      const auto o = obj("o");
+      const std::string data = pattern(kB);
+      co_await write(s, o, 0, data);
+      ceph::bufferlist b;
+      if (n) {
+        s.inject_data_error(o, kErr, n);
+        EXPECT_EQ(co_await s.read(o, 0, UINT64_MAX, &b), 0) << n;
+        EXPECT_TRUE(b.to_str() == data);
+        s.inject_data_error(o, kErr, 0);
+      }
+      s.inject_data_error(o, kErr, n + 1);  // all of them
+      EXPECT_EQ(co_await s.read_verify(o, &b), -EIO) << n;
+      b.clear();
+      EXPECT_EQ(co_await s.read_verify(o, &b), 0) << n;
+    });
+  }
+}
+
+// With verify_reads off an error of the disk is one, bad data is not known.
+TEST_F(StoreReadTest, UnverifiedReads) {
+  opts.verify_reads = false;
+  with_new([&](Store& s) -> rt::Task<void> {
+    const auto o = obj("o");
+    co_await write(s, o, 0, pattern(kB));
+    s.inject_data_error(o, kErr);
+    co_await check(s, o, 0, UINT64_MAX, nullptr, "error");
+    s.inject_data_error(o, kBad);
+    ceph::bufferlist b;
+    EXPECT_EQ(co_await s.read(o, 0, UINT64_MAX, &b), 0);
+    EXPECT_FALSE(b.to_str() == pattern(kB));
+    EXPECT_EQ(co_await s.read_verify(o, &b), -EIO);  // this one always checks
+  });
+}
+
+// A bad read when a checkpoint moves inline data must not become bad data on
+// the disk; one that stays must not stop the checkpoint.
+TEST_F(StoreReadTest, InlineDataMovedDuringAnError) {
+  opts.inline_max = kB;
+  for (auto fault : {kBad, kErr})
+    with_new([&](Store& s) -> rt::Task<void> {
+      const std::string data = pattern(1000);
+      co_await write(s, obj("passes"), 0, data);
+      co_await write(s, obj("stays"), 0, data);
+      s.inject_data_error(obj("passes"), fault, 2);
+      s.inject_data_error(obj("stays"), fault);
+      co_await s.checkpoint();
+      co_await check(s, obj("passes"), 0, UINT64_MAX, &data, "passes");
+      s.inject_data_error(obj("stays"), fault, 0);
+      co_await check(s, obj("stays"), 0, UINT64_MAX, nullptr, "stays");
+      co_await write(s, obj("stays"), 0, data);
+      co_await check(s, obj("stays"), 0, UINT64_MAX, &data, "written again");
+    });
+}
+
+// Pages of the index: omap, xattrs, objects. Read by the store's thread as it
+// waits (lookup), by a task (warm, list), and by a checkpoint.
+class StoreIndexReadTest : public StoreReadTest {
+ protected:
+  static constexpr int kObjects = 3000;
+  void fill() {
+    with_new([&](Store& s) -> rt::Task<void> {
+      Txn t;
+      for (int i = 0; i < kObjects; ++i) {
+        t.setattr(name(i), "_a", bl("attr " + std::to_string(i)));
+        t.omap_setkeys(name(i), {{"k", bl("omap " + std::to_string(i))}});
+      }
+      EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+    });
+  }
+  static hobject_t name(int i) { return obj("o" + std::to_string(i), uint32_t(i) * 7919); }
+  static void good(Store& s, int i) {
+    const auto on = s.lookup(name(i));
+    if (!on) {
+      ADD_FAILURE() << i;
+      return;
+    }
+    EXPECT_EQ(on->xattrs.at("_a").to_str(), "attr " + std::to_string(i));
+    ceph::bufferlist v;
+    EXPECT_TRUE(s.omap_get(*on, "k", &v));
+    EXPECT_EQ(v.to_str(), "omap " + std::to_string(i));
+  }
+};
+
+TEST_F(StoreIndexReadTest, AnErrorThatPassesIsNotSeen) {
+  fill();
+  for (auto fault : {kBad, kErr})
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      if (!s) co_return;
+      const uint64_t before = s->stats().reread_ok;
+      s->inject_index_error(fault, 3);
+      good(*s, 5);  // this thread waits for the disk
+      EXPECT_EQ(s->stats().reread_ok, before + 1);
+      s->inject_index_error(fault, 3);
+      co_await s->warm(name(kObjects - 5));
+      EXPECT_GE(s->stats().reread_ok, before + 2);
+      good(*s, kObjects - 5);
+      s->inject_index_error(fault, 2);
+      auto r = co_await s->fsck(false);
+      EXPECT_EQ(r.errors, r.orphans);
+      // A checkpoint reads the pages it changes.
+      Txn t;
+      for (int i = 0; i < kObjects; i += 50) t.setattr(name(i), "_b", bl("b"));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      s->inject_index_error(fault, 3);
+      co_await s->checkpoint();
+      s->inject_index_error(fault, 0);
+      for (int i = 0; i < kObjects; ++i) good(*s, i);
+      co_await s->close();
+    });
+}
+
+// Nothing true can be said about any object then: the process ends, with a
+// message, and does not take objects for missing.
+TEST_F(StoreIndexReadTest, AnErrorThatStaysIsFatal) {
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  fill();
+  for (auto fault : {kBad, kErr})
+    for (bool wait : {false, true})
+      EXPECT_DEATH(run([&]() -> rt::Task<void> {
+                     auto s = co_await open();
+                     s->inject_index_error(fault, -1);
+                     if (wait) co_await s->warm(name(5));
+                     else s->lookup(name(5));
+                     _exit(0);
+                   }),
+                   fault == kBad ? "index is damaged.*bad checksum" : "index is damaged.*read error");
+}
+
+// Any one read of a mount returns bad data, once: the checkpoint's header, the
+// bitmap, the index's root, each part of the log's records and the data they
+// name. The mount finds all that was acknowledged.
+TEST_F(StoreReadTest, ABadReadDuringAMountLosesNothing) {
+  opts.inline_max = 1024;
+  const std::string image = path;
+  with_new([&](Store& s) -> rt::Task<void> { co_await write(s, obj("old"), 0, pattern(9000, 50)); });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    for (int i = 0; i < 6; ++i) co_await write(*s, obj("o" + std::to_string(i)), 0, pattern(i % 2 ? 500 : 9000, i));
+    // no close: they are in the log
+  });
+  const std::string saved = path + ".saved";
+  ASSERT_EQ(system(("cp --sparse=always " + image + " " + saved).c_str()), 0);
+  for (int64_t k = 0; k < 40 && !HasFailure(); ++k) {  // (it takes fewer)
+    ASSERT_EQ(system(("cp --sparse=always " + saved + " " + image).c_str()), 0);
+    opts.bad_read_at_open = k;
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      if (!s) co_return;
+      EXPECT_EQ(s->stats().replayed_records, 6u) << "read " << k;
+      const std::string old = pattern(9000, 50);
+      co_await check(*s, obj("old"), 0, UINT64_MAX, &old, "read " + std::to_string(k));
+      for (int i = 0; i < 6; ++i) {
+        const std::string d = pattern(i % 2 ? 500 : 9000, i);
+        co_await check(*s, obj("o" + std::to_string(i)), 0, UINT64_MAX, &d, "read " + std::to_string(k));
+      }
+      co_await s->close();
+    });
+  }
+  unlink(saved.c_str());
+}
+
+// Random operations against a model, with errors that pass injected in objects
+// and in the index all the time: nobody notices.
+TEST_F(StoreReadTest, ErrorsThatPassMatchModel) {
+  std::map<std::string, std::string> model;
+  std::mt19937 rng(5);
+  opts.index_memory = 128 << 10;
+  opts.cache_bytes = 256 << 10;
+  opts.log_size = 1 << 20;
+  auto rnd = [&](size_t n) { return size_t(rng() % n); };
+  uint64_t passed = 0;
+  for (int round = 0; round < 4; ++round)
+    run([&]() -> rt::Task<void> {
+      if (round == 0) EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+      opts.inline_max = round % 2 ? 4096 : 0;
+      auto s = co_await open();
+      if (!s) co_return;
+      for (int i = 0; i < 600; ++i) {
+        const std::string n = "m" + std::to_string(rnd(30));
+        const auto fault = rnd(2) ? kBad : kErr;
+        if (rnd(3) == 0) s->inject_data_error(obj(n), fault, 1 + int64_t(rnd(3)));
+        if (rnd(3) == 0) s->inject_index_error(fault, 1 + int64_t(rnd(3)));
+        Txn t;
+        auto& v = model[n];
+        switch (rnd(4)) {
+          case 0: case 1: {
+            const size_t at = rnd(60000), len = 1 + rnd(20000);
+            const std::string d = pattern(len, rng());
+            t.write(obj(n), at, bl(d));
+            if (v.size() < at + len) v.resize(at + len, '\0');
+            v.replace(at, len, d);
+            break;
+          }
+          case 2: {
+            const size_t to = rnd(80000);
+            t.truncate(obj(n), to);
+            v.resize(to, '\0');
+            break;
+          }
+          default: {
+            const std::string m = "m" + std::to_string(rnd(30));
+            t.touch(obj(n));
+            if (m != n) {
+              t.clone(obj(n), obj(m));
+              model[m] = model[n];
+            }
+          }
+        }
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        const auto& [name, want] = *std::next(model.begin(), rnd(model.size()));
+        ceph::bufferlist b;
+        const size_t at = rnd(want.size() + 1), len = 1 + rnd(40000);
+        // One read of the disk for each piece: with several, the errors are
+        // spread over them, and never more than three for one.
+        EXPECT_EQ(co_await s->read(obj(name), at, len, &b), 0) << name;
+        EXPECT_TRUE(b.to_str() == want.substr(at, len)) << name;
+        if (i % 100 == 0) co_await s->checkpoint();
+      }
+      s->inject_index_error(kErr, 0);
+      passed += s->stats().reread_ok;
+      auto r = co_await s->fsck(true);
+      EXPECT_EQ(r.errors, r.orphans);
+      if (round % 2) co_await s->close();
+    });
+  EXPECT_GT(passed, 100u);
+}
+
+}  // namespace

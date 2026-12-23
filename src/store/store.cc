@@ -375,7 +375,8 @@ void checksum(const char* p, uint32_t blocks, Extent& e) {
 }
 
 // Are these what was written to blocks [first, first + n) of e's allocation?
-// Several blocks from before format 5, not all of them: cannot be told.
+// Several blocks from before format 5, not all of them: cannot be told (so
+// reads take what blocks_used() says).
 bool blocks_good(const Extent& e, uint64_t first, uint64_t n, const char* p) {
   if (first == 0 && n == e.alloc_blocks) return crc(p, n * kBlock) == e.crc;
   if (!e.csums) return true;
@@ -754,7 +755,19 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   DataCache cache;
   uint64_t cache_hits = 0, cache_misses = 0;
   std::atomic<uint64_t> shared_cache_hits{0};  // by read_cached(), on other threads
-  uint64_t read_crc_errors = 0;
+  uint64_t read_crc_errors = 0, read_io_errors = 0, reread_ok = 0;  // (StoreStats)
+
+  // Errors that tests inject (Store::inject_data_error): how many reads are
+  // still to fail, or -1 for all.
+  struct Fault {
+    ReadFault fault;
+    int64_t left;
+  };
+  std::map<ghobject_t, Fault> data_faults;
+  // For the index, whose pages are read on other threads too.
+  mutable std::atomic<int64_t> index_faults{0};
+  std::atomic<ReadFault> index_fault{ReadFault::kBadData};
+  int64_t bad_read_at_open = -1;  // StoreOptions' until the store is open, then -1
 
   // Inline writes, whose data is still in the log: the objects that have
   // any. A checkpoint moves it all to the data region first.
@@ -896,7 +909,57 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   rt::Task<int> pread_all(char* buf, size_t len, uint64_t off) {
     if (!*alive) co_return -EBADF;
     long res = co_await r.pread(fd, buf, len, base + off);
+    if (bad_read_at_open >= 0 && bad_read_at_open-- == 0) buf[0] ^= 1;
     co_return res == long(len) ? 0 : (res < 0 ? int(res) : -EIO);
+  }
+
+  // ------------------------------------------------ data as it was written
+
+  // A read of blocks u of e's allocation, for o, has returned rc. 0: buf has
+  // them as they were written (or it is not asked: !check). 1: read them again.
+  // Else what is wrong: -EILSEQ (not what was written), or the disk's error.
+  // buf is no use then.
+  int judge(const ghobject_t& o, const Extent& e, BlockRange u, char* buf, int rc, bool check, uint32_t tries) {
+    if (!*alive) return -EBADF;
+    if (!data_faults.empty())
+      if (auto f = data_faults.find(o); f != data_faults.end()) {
+        buf[0] ^= 1;
+        if (f->second.fault == ReadFault::kError) rc = -EIO;
+        if (f->second.left > 0 && --f->second.left == 0) data_faults.erase(f);
+      }
+    if (rc == 0 && check && !blocks_good(e, u.first, u.n, buf)) rc = -EILSEQ;
+    if (rc == 0) {
+      if (tries) ++reread_ok;
+      return 0;
+    }
+    if (tries < opts.read_retries) return 1;
+    ++(rc == -EILSEQ ? read_crc_errors : read_io_errors);
+    return rc;
+  }
+  // The caller keeps the blocks from being written again (Reading), and *e.
+  rt::Task<int> read_blocks(const ghobject_t& o, const Extent& e, BlockRange u, char* buf, bool check) {
+    const uint64_t n = u.n * kBlock;
+    for (uint32_t tries = 0;; ++tries) {
+      const long got = co_await r.pread(fd, buf, n, base + e.alloc + u.first * kBlock);
+      const int rc = judge(o, e, u, buf, got == long(n) ? 0 : got < 0 ? int(got) : -EIO, check, tries);
+      if (rc <= 0) co_return rc;
+    }
+  }
+  int read_blocks_now(const ghobject_t& o, const Extent& e, BlockRange u, char* buf, bool check) {
+    const uint64_t n = u.n * kBlock;
+    for (uint32_t tries = 0;; ++tries) {
+      const ssize_t got = ::pread(fd, buf, n, off_t(base + e.alloc + u.first * kBlock));
+      const int rc = judge(o, e, u, buf, got == ssize_t(n) ? 0 : got < 0 ? -errno : -EIO, check, tries);
+      if (rc <= 0) return rc;
+    }
+  }
+  // What callers of the store get for it: the disk's own errors are many (a
+  // bad sector can be -ENODATA), and clients know some of them as something else.
+  static int read_error(int rc) { return rc == 0 || rc == -EBADF ? rc : -EIO; }
+  // The blocks to read for bytes [skip, skip + len) of e's allocation.
+  BlockRange blocks_for_read(const Extent& e, uint64_t skip, uint64_t len) const {
+    if (opts.verify_reads && !e.csums) return blocks_used(e);  // only all of them can be checked
+    return {skip / kBlock, (skip + len + kBlock - 1) / kBlock - skip / kBlock};
   }
 
   bool bit(uint64_t b) const { return bitmap[b / 64] >> (b % 64) & 1; }
@@ -1191,6 +1254,16 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       if (k != ssize_t(len)) return k < 0 ? -errno : -EIO;
       buf += len;
     }
+    return index_faults.load(std::memory_order_relaxed) ? fail_page(buf) : 0;
+  }
+  // A page was read, up to `end`: one more injected fault.
+  int fail_page(char* end) const {
+    int64_t left = index_faults.load();
+    while (left > 0 && !index_faults.compare_exchange_weak(left, left - 1)) {
+    }
+    if (left == 0) return 0;
+    if (index_fault == ReadFault::kError) return -EIO;
+    end[-int64_t(kBlock)] ^= 1;  // (every block of a page has some of its bytes)
     return 0;
   }
   rt::Task<int> read(PageRef p, char* buf) override {
@@ -1200,7 +1273,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       if (int rc = co_await pread_all(buf, len, sb.data_off + block * kBlock); rc < 0) co_return rc;
       buf += len;
     }
-    co_return 0;
+    co_return index_faults.load(std::memory_order_relaxed) ? fail_page(buf) : 0;
   }
   bool closed() const override { return !*alive; }
   void end_page_run() {
@@ -1826,6 +1899,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     punch(*on, 0, UINT64_MAX, lsn);
     index.remove(oid);
     inline_objects.erase(oid);
+    if (!data_faults.empty()) data_faults.erase(oid);  // (its data was the bad one)
   }
   // A whole object, as older stores keep them.
   void put_object(const ghobject_t& oid, Onode st, const std::map<std::string, ceph::bufferlist>& omap) {
@@ -2091,11 +2165,11 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // write it to new blocks, point the index there. So the tree never points
   // into the log. What is written over meanwhile needs no move. 0 or -errno.
   rt::Task<int> move_inline() {
-    std::map<uint64_t, uint32_t> todo;  // log offset -> blocks
+    std::map<uint64_t, std::pair<ghobject_t, Extent>> todo;  // by log offset
     for (auto& o : inline_objects)      // (all of them in the live layer)
       if (OnodeRef on = index.find(o))
         for (auto& [off, e] : on->extents)
-          if (in_log(e.alloc)) todo.emplace(e.alloc, e.alloc_blocks);
+          if (in_log(e.alloc)) todo.try_emplace(e.alloc, o, e);
     co_await written.wait_for(next_lsn);  // it is on the disk
     if (failed) co_return -EIO;
     struct Move {
@@ -2108,7 +2182,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     for (auto it = todo.begin(); it != todo.end() && !err;) {
       rt::WaitGroup wg;
       for (int n = 0; n < 64 && it != todo.end() && !err; ++n, ++it) {
-        auto [from, nb] = *it;
+        const uint64_t from = it->first;
+        const uint32_t nb = it->second.second.alloc_blocks;
         const uint64_t to = allocate(nb);
         if (!to) {
           err = -ENOSPC;
@@ -2116,13 +2191,18 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         }
         moved[from] = {to, std::vector<uint32_t>(nb, 0), false};
         wg.add();
-        rt::spawn([](Impl* s, uint64_t from, uint64_t to, uint32_t nb, rt::WaitGroup* g, int* e) -> rt::Task<void> {
-          rt::AlignedBuf b(uint64_t(nb) * kBlock, rt::AlignedBuf::Uninit{});
-          int rc = co_await s->pread_all(b.data(), b.size(), from);
-          if (rc == 0) rc = co_await s->pwrite_all(b.data(), b.size(), to);
+        rt::spawn([](Impl* s, const std::pair<ghobject_t, Extent>* what, uint64_t to, rt::WaitGroup* g,
+                     int* e) -> rt::Task<void> {
+          const auto& [o, x] = *what;
+          rt::AlignedBuf b(uint64_t(x.alloc_blocks) * kBlock);
+          // Data that is bad for good moves as it is: its checksum moves with
+          // it, so reads go on failing, and a repair can write it again. The
+          // store, which needs this checkpoint, goes on.
+          int rc = co_await s->read_blocks(o, x, {0, x.alloc_blocks}, b.data(), true);
+          if (rc != -EBADF) rc = co_await s->pwrite_all(b.data(), b.size(), to);
           if (rc < 0) *e = rc;
           g->done();
-        }(this, from, to, nb, &wg, &err));
+        }(this, &it->second, to, &wg, &err));
       }
       co_await wg.wait();
     }
@@ -3210,14 +3290,15 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     co_await ckpt_lock.lock();  // the tree stays, and no block is freed
     auto rd = std::make_unique<Reading>(this);
     auto check_data = [&](Extent e, BlockRange u) -> rt::Task<void> {
-      const uint64_t a = e.alloc + u.first * kBlock, n = u.n * kBlock;
+      const uint64_t n = u.n * kBlock;
       rt::AlignedBuf b(n, rt::AlignedBuf::Uninit{});
-      if (int rc = co_await pread_all(b.data(), n, a); rc < 0) {
+      const int rc = co_await read_blocks(ghobject_t(), e, u, b.data(), true);
+      if (rc < 0 && rc != -EILSEQ) {
         problem("allocation " + std::to_string(e.alloc) + ": read error " + std::to_string(rc));
         co_return;
       }
       r.bytes_read += n;
-      if (!blocks_good(e, u.first, u.n, b.data())) {
+      if (rc < 0) {
         ++r.crc_errors;
         problem("allocation " + std::to_string(e.alloc) + ": data does not match its crc32c");
       }
@@ -3409,16 +3490,13 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     if (off >= on.size) co_return 0;
     len = std::min(len, on.size - off);
     struct Piece {
-      uint64_t disk;  // aligned start
-      uint64_t span;  // aligned length
-      uint64_t from;  // offset into the aligned buffer
+      Extent e;       // copied: the object may change while we wait
+      BlockRange u;   // the blocks to read
+      uint64_t from;  // offset into the buffer
       uint64_t to;    // offset into the result
       uint64_t n;
-      bool whole;     // all of an extent's allocation: crc is its stored crc32c
-      uint32_t crc;
-      uint64_t alloc;  // the allocation's start and length, and its per-block csums
-      uint64_t alloc_len;
-      std::shared_ptr<const std::vector<uint32_t>> csums;
+      uint64_t disk() const { return e.alloc + u.first * kBlock; }
+      uint64_t span() const { return u.n * kBlock; }
     };
     std::vector<Piece> pieces;
     auto e = on.extents.lower_bound(off);
@@ -3429,14 +3507,10 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     for (; e != on.extents.end() && e->first < off + len; ++e) {
       uint64_t lo = std::max(off, e->first);
       uint64_t hi = std::min(off + len, e->first + e->second.len);
-      uint64_t disk = e->second.alloc + e->second.skip + (lo - e->first);
-      uint64_t a = disk / kBlock * kBlock;
-      uint64_t b = rt::align_up(disk + (hi - lo));
       const Extent& x = e->second;
-      bool whole = x.skip == 0 && x.len == uint64_t(x.alloc_blocks) * kBlock && lo == e->first &&
-                   hi == e->first + x.len;
-      pieces.push_back({a, b - a, disk - a, lo - off, hi - lo, whole, x.crc, x.alloc,
-                        uint64_t(x.alloc_blocks) * kBlock, x.csums});
+      const uint64_t skip = x.skip + (lo - e->first);
+      const BlockRange u = blocks_for_read(x, skip, hi - lo);
+      pieces.push_back({x, u, skip - u.first * kBlock, lo - off, hi - lo});
     }
     // Pieces in the cache need no I/O (inline data in the log is not
     // cached: log space is reused without going through the allocator).
@@ -3444,7 +3518,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     std::vector<size_t> miss;
     for (size_t i = 0; i < pieces.size(); ++i) {
       uint64_t from;
-      if (!in_log(pieces[i].disk) && cache.get(pieces[i].disk, pieces[i].span, &bufs[i], &from)) {
+      if (!in_log(pieces[i].disk()) && cache.get(pieces[i].disk(), pieces[i].span(), &bufs[i], &from)) {
         pieces[i].from += from;
         ++cache_hits;
       } else {
@@ -3456,52 +3530,35 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       Reading guard(this);
       rt::WaitGroup wg;
       int err = 0;
-      // O_DIRECT needs aligned buffers.
-      for (size_t i : miss) {
-        auto raw = ReadBufPool::get(read_bufs, pieces[i].span);
-        // The crc32c(-1) written with the extent, in the buffer's crc cache
-        // (kept while the buffer is in the data cache: data is never
-        // overwritten in place): the messenger's frame crc uses it and
-        // skips a pass over the data. Should the disk return other data,
-        // the client's frame check fails where an unchecked read would
-        // have passed it on.
-        if (pieces[i].whole) raw->set_crc({0, pieces[i].n}, {uint32_t(-1), pieces[i].crc});
-        bufs[i] = ceph::bufferptr(std::move(raw));
-      }
-      auto io = [](Impl* s, char* buf, size_t n, uint64_t at, rt::WaitGroup* g, int* er) -> rt::Task<void> {
-        int rc = co_await s->pread_all(buf, n, at);
-        if (rc < 0) *er = rc;
+      auto io = [](Impl* s, const ghobject_t* o, const Piece* pc, ceph::bufferptr* out, rt::WaitGroup* g,
+                   int* er) -> rt::Task<void> {
+        auto buf = ReadBufPool::get(s->read_bufs, pc->span());  // (aligned, for O_DIRECT)
+        ceph::buffer::raw* raw = buf.get();
+        *out = ceph::bufferptr(std::move(buf));
+        const auto [first, n] = pc->u;
+        const int rc = co_await s->read_blocks(*o, pc->e, pc->u, out->c_str(), s->opts.verify_reads);
+        if (rc < 0) {
+          *er = read_error(rc);
+        } else if (first + n == pc->e.alloc_blocks || pc->e.csums) {
+          // The crc32c they were written with, in the buffer's crc cache (kept
+          // while the buffer is in the data cache: data is never overwritten
+          // in place): the messenger's frame crc uses it and skips a pass over
+          // the data. (Unverified data that is not this fails the client's
+          // check of the frame.)
+          const auto* cs = pc->e.csums.get();
+          if (first == 0 || cs)
+            raw->set_crc({0, pc->span()}, {first ? (*cs)[first - 1] : uint32_t(-1),
+                                           first + n == pc->e.alloc_blocks ? pc->e.crc : (*cs)[first + n - 1]});
+        }
         g->done();
       };
       wg.add(int(miss.size()));
-      for (size_t i : miss) rt::spawn(io(this, bufs[i].c_str(), pieces[i].span, pieces[i].disk, &wg, &err));
+      for (size_t i : miss) rt::spawn(io(this, &o, &pieces[i], &bufs[i], &wg, &err));
       co_await wg.wait();
-      // A piece read whole checks against the allocation's crc; a part
-      // of a longer one, block by block against its csums (none in stores
-      // made before format 5: such a part is not checked).
-      auto good = [](const Piece& pc, const char* buf) {
-        if (pc.disk == pc.alloc && pc.span == pc.alloc_len) return crc(buf, pc.span) == pc.crc;
-        if (!pc.csums) return true;
-        const auto& cs = *pc.csums;
-        uint64_t b0 = (pc.disk - pc.alloc) / kBlock;
-        for (uint64_t k = 0; k < pc.span / kBlock; ++k) {
-          uint32_t seed = b0 + k == 0 ? uint32_t(-1) : cs[b0 + k - 1];
-          if (ceph_crc32c(seed, reinterpret_cast<const unsigned char*>(buf) + k * kBlock, kBlock) !=
-              cs[b0 + k])
-            return false;
-        }
-        return true;
-      };
-      if (err == 0 && opts.verify_reads)
-        for (size_t i : miss)
-          if (!in_log(pieces[i].disk) && !good(pieces[i], bufs[i].c_str())) {
-            ++read_crc_errors;
-            err = -EIO;
-          }
       // Before release_frees: a block freed meanwhile drops its entry there.
       if (err == 0 && opts.cache_bytes)
         for (size_t i : miss)
-          if (!in_log(pieces[i].disk)) cache.put(pieces[i].disk, bufs[i]);
+          if (!in_log(pieces[i].disk())) cache.put(pieces[i].disk(), bufs[i]);
       if (err < 0) co_return err;
     }
     auto zeros = [out](uint64_t n) {
@@ -3540,13 +3597,12 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       out->append(std::move(z));
     };
     // A piece at a time, several at once: small overwrites make many.
-    auto check = [](Impl* s, const Extent* e, ceph::bufferptr* buf, rt::WaitGroup* g, int* er) -> rt::Task<void> {
+    auto check = [](Impl* s, const ghobject_t* o, const Extent* e, ceph::bufferptr* buf, rt::WaitGroup* g,
+                    int* er) -> rt::Task<void> {
       const auto u = blocks_used(*e);
-      const uint64_t n = u.n * kBlock;
-      *buf = ceph::bufferptr(ReadBufPool::get(s->read_bufs, n));
-      int rc = co_await s->pread_all(buf->c_str(), n, e->alloc + u.first * kBlock);
-      if (rc == 0 && !blocks_good(*e, u.first, u.n, buf->c_str())) rc = -EIO;
-      if (rc < 0) *er = rc;
+      *buf = ceph::bufferptr(ReadBufPool::get(s->read_bufs, u.n * kBlock));
+      const int rc = co_await s->read_blocks(*o, *e, u, buf->c_str(), true);
+      if (rc < 0) *er = read_error(rc);
       g->done();
     };
     constexpr size_t kAtOnce = 32;
@@ -3556,7 +3612,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       rt::WaitGroup wg;
       for (size_t k = 0; k < kAtOnce && it != extents.end() && it->first < size; ++k, ++it) {
         wg.add();
-        rt::spawn(check(this, &it->second, &bufs[k], &wg, &rc));
+        rt::spawn(check(this, &name, &it->second, &bufs[k], &wg, &rc));
       }
       co_await wg.wait();
       if (rc < 0) break;
@@ -4177,6 +4233,8 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
   impl->cache.set_shared(opts.shared_index);
   impl->index.set_shared(opts.shared_index);
   impl->index.set_limit(opts.index_memory);
+  impl->index.set_read_retries(opts.read_retries);
+  impl->bad_read_at_open = opts.bad_read_at_open;
   impl->fd = open_device(path, false);
   if (impl->fd < 0) {
     *err = path + ": " + std::strerror(-impl->fd);
@@ -4224,8 +4282,13 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
   m.sb = *found.sb;
 
   // Newest valid checkpoint.
-  auto a = co_await m.read_head(0);
-  auto bb = co_await m.read_head(1);
+  // (One that cannot be read is read again: the older one is not as good, the
+  // log it needs may be gone.)
+  Impl::Head a, bb;
+  for (uint32_t tries = 0; tries <= opts.read_retries && !(a.valid && bb.valid); ++tries) {
+    if (!a.valid) a = co_await m.read_head(0);
+    if (!bb.valid) bb = co_await m.read_head(1);
+  }
   if (!a.valid && !bb.valid) {
     *err = "no valid checkpoint";
     co_return nullptr;
@@ -4240,7 +4303,9 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
   m.reset_chunks();
   m.converting = ck.format < 7;
   if (!m.converting) {
-    if (int rc = co_await m.load_bits(m.ckpt_slot, ck.bits_crc); rc < 0) {
+    int rc = co_await m.load_bits(m.ckpt_slot, ck.bits_crc);
+    for (uint32_t i = 0; i < opts.read_retries && rc < 0; ++i) rc = co_await m.load_bits(m.ckpt_slot, ck.bits_crc);
+    if (rc < 0) {
       *err = "corrupt checkpoint: cannot read the allocation bitmap";
       co_return nullptr;
     }
@@ -4248,7 +4313,7 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
     m.colls_tracked = ck.colls_tracked;
     m.meta_blocks = ck.root.blocks;
     m.index.load(ck.root, ck.next_nid, ck.objects);
-    if (int rc = co_await m.index.check_root(); rc < 0) {
+    if (rc = co_await m.index.check_root(); rc < 0) {
       *err = "corrupt index: cannot read its root page";
       co_return nullptr;
     }
@@ -4277,7 +4342,11 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
                         : "corrupt checkpoint: an extent outside the data region";
       co_return nullptr;
     }
-  while (co_await m.replay_one()) {
+  // What ends the log is a record that is not whole, however often it is read:
+  // those after a read that failed once were acknowledged too.
+  for (uint32_t tries = 0; tries <= opts.read_retries;) {
+    if (co_await m.replay_one()) tries = 0;
+    else ++tries;
   }
   m.written.advance(m.next_lsn);
   m.durable.advance(m.next_lsn);
@@ -4288,6 +4357,8 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
                            : "corrupt checkpoint: an extent outside the data region";
       co_return nullptr;
     }
+
+  m.bad_read_at_open = -1;
 
   // New generation: records written from now on cannot be confused with
   // stale records of the previous mount that lie beyond the replayed end.
@@ -4338,6 +4409,21 @@ int64_t Store::disk_offset(const hobject_t& o, uint64_t off) const {
   return int64_t(impl_->base + e->second.alloc + e->second.skip + (off - e->first));
 }
 
+void Store::inject_data_error(const ghobject_t& o, ReadFault fault, int64_t times) {
+  impl_->data_faults.erase(o);
+  if (times == 0) return;
+  impl_->data_faults[o] = {fault, times};
+  if (const OnodeRef on = lookup(o))
+    for (auto& [off, e] : on->extents) {
+      const auto u = blocks_used(e);
+      impl_->cache.drop(e.alloc + u.first * kBlock, e.alloc + u.end() * kBlock);
+    }
+}
+void Store::inject_index_error(ReadFault fault, int64_t times) {
+  impl_->index_fault = fault;
+  impl_->index_faults = times;
+}
+
 int Store::read_now(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
   const OnodeRef found = lookup(o);
   if (!found) return -ENOENT;
@@ -4354,13 +4440,12 @@ int Store::read_now(const ghobject_t& o, uint64_t off, uint64_t len, ceph::buffe
   for (; e != on.extents.end() && e->first < off + len; ++e) {
     uint64_t lo = std::max(off, e->first);
     uint64_t hi = std::min(off + len, e->first + e->second.len);
-    uint64_t disk = e->second.alloc + e->second.skip + (lo - e->first);
-    uint64_t a = disk / kBlock * kBlock;
-    uint64_t b = rt::align_up(disk + (hi - lo));
-    rt::AlignedBuf buf(b - a);
-    ssize_t k = ::pread(impl_->fd, buf.data(), b - a, impl_->base + a);
-    if (k != ssize_t(b - a)) return k < 0 ? -errno : -EIO;
-    std::memcpy(result.c_str() + (lo - off), buf.data() + (disk - a), hi - lo);
+    const uint64_t skip = e->second.skip + (lo - e->first);
+    const BlockRange u = impl_->blocks_for_read(e->second, skip, hi - lo);
+    rt::AlignedBuf buf(u.n * kBlock, rt::AlignedBuf::Uninit{});
+    if (int rc = impl_->read_blocks_now(o, e->second, u, buf.data(), impl_->opts.verify_reads); rc < 0)
+      return Impl::read_error(rc);
+    std::memcpy(result.c_str() + (lo - off), buf.data() + (skip - u.first * kBlock), hi - lo);
   }
   out->append(std::move(result));
   return 0;
@@ -4525,6 +4610,8 @@ StoreStats Store::stats() const {
   s.read_buf_allocs = m.read_bufs->allocs();
   s.cache_hits = m.cache_hits + m.shared_cache_hits.load(std::memory_order_relaxed);
   s.read_crc_errors = m.read_crc_errors;
+  s.read_io_errors = m.read_io_errors;
+  s.reread_ok = m.reread_ok + m.index.reread_ok();
   s.cache_misses = m.cache_misses;
   s.cache_bytes = m.cache.bytes();
   s.log_used = m.head_v - m.tail_v;
