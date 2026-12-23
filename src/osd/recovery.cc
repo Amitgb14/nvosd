@@ -98,7 +98,7 @@ rt::Task<PushOp> PG::build_push(const hobject_t& oid, eversion_t v) {
   int err = 0;
   PushOp p = co_await read_push(osd_.store(), oid, v, &err);
   // (Once: recovery comes back to it every 30 s.)
-  if (err < 0 && *alive && read_errors_.emplace(p.soid, whoami_.osd).second) {
+  if (err < 0 && *alive && read_errors_.is_new(p.soid, whoami_.osd)) {
     get_clog_error() << pgid_ << " cannot read " << p.soid << ": " << cpp_strerror(err);
     std::cerr << "pg " << pgid_ << ": cannot read " << p.soid << ": " << cpp_strerror(err)
               << std::endl;
@@ -436,7 +436,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
           co_return PullResult::kGot;
         }
         const bool bad = unreadable(pushes);
-        if (!bad || read_errors_.emplace(oid, from.osd).second)
+        if (!bad || read_errors_.is_new(oid, from.osd))
           std::cerr << "pg " << pgid_ << ": osd." << from.osd
                     << (bad ? " cannot read " : " does not have ") << oid << " to recover"
                     << std::endl;
@@ -501,6 +501,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
   st.num_objects_recovered = 1;
   if (const auto on = osd->store().lookup(oid)) st.num_bytes_recovered = on->size;
   ps_.object_recovered(oid, st);
+  read_errors_.recovered(oid);
   osd->object_readable(pgid_, oid);  // the ops held for it
   co_return 0;
 }

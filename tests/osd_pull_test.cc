@@ -322,4 +322,29 @@ TEST(Recover, StopsWhenThePgChanges) {
   }
 }
 
+// A read error is logged once, and again after the copy was good.
+TEST(ReadErrors, OncePerErrorOfACopy) {
+  const hobject_t head{object_t("a"), "", CEPH_NOSNAP, 7, 1, ""};
+  hobject_t clone = head, other = head;
+  clone.snap = 4;
+  other.oid.name = "b";
+  ReadErrors e;
+  for (auto& o : {head, clone, other})
+    for (int osd : {0, 1}) {
+      EXPECT_TRUE(e.is_new(o, osd));
+      EXPECT_FALSE(e.is_new(o, osd));
+    }
+  e.repaired(head, 1);  // that copy only
+  e.repaired(head, 5);
+  EXPECT_FALSE(e.is_new(head, 0));
+  EXPECT_FALSE(e.is_new(clone, 1));
+  EXPECT_TRUE(e.is_new(head, 1));
+  e.recovered(head);  // clones too, on every OSD; no other object
+  EXPECT_FALSE(e.is_new(other, 0));
+  for (auto& o : {head, clone})
+    for (int osd : {0, 1}) EXPECT_TRUE(e.is_new(o, osd));
+  e.clear();
+  EXPECT_TRUE(e.is_new(other, 0));
+}
+
 }  // namespace

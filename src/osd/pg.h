@@ -30,6 +30,7 @@
 #include "messages/MOSDRepOpReply.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/PeeringState.h"
+#include "osd/pull.h"
 #include "osd/replies.h"
 #include "rt/sync.h"
 #include "rt/task.h"
@@ -341,7 +342,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   bool recovery_running_ = false, backfill_running_ = false;
   PendingReplies replies_;
   std::map<hobject_t, std::shared_ptr<rt::Event>> recovering_;
-  std::set<std::pair<hobject_t, int>> read_errors_;  // of which OSD; logged in this interval
+  ReadErrors read_errors_;  // logged in this interval
   std::map<pg_shard_t, hobject_t> backfill_started_;  // per target: pushed up to
 
   // ---- scrub (scrub.cc)
