@@ -1,5 +1,5 @@
 // Which OSD a missing object is pulled from, and when again (osd/pull.h), with
-// Ceph's own record of who has it.
+// Ceph's own record of who has it. And the order of a backfill.
 #include <gtest/gtest.h>
 
 #include <functional>
@@ -7,6 +7,7 @@
 #include "common/ceph_context.h"
 #include "common/dout.h"
 #include "osd/MissingLoc.h"
+#include "osd/backfill.h"
 #include "osd/pull.h"
 #include "rt/reactor.h"
 
@@ -320,6 +321,172 @@ TEST(Recover, StopsWhenThePgChanges) {
     EXPECT_EQ(o.asked, 1);
     EXPECT_EQ(o.pauses, in_pause ? 1 : 0);
   }
+}
+
+// One object among many that a replica cannot store: the others are recovered,
+// that one is tried once more and then only after pauses.
+TEST(Recover, OneThatCannotBeStored) {
+  for (bool interval_change : {false, true}) {
+    std::set<int> missing;
+    for (int i = 0; i < 50; ++i) missing.insert(i);
+    int tries = 0, pauses = 0;
+    bool live = true, finished = false;
+    rt::Reactor r(rt::ReactorOptions{});
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      finished = co_await recover_in_rounds(
+          [&] { return std::vector<int>(missing.begin(), missing.end()); },
+          [&](const std::vector<int>& v) -> rt::Task<size_t> {
+            size_t got = 0;
+            for (int i : v) {
+              if (i == 7 && ++tries < 5) continue;  // (the client made it smaller)
+              got += missing.erase(i);
+            }
+            co_return got;
+          },
+          [&]() -> rt::Task<void> {
+            EXPECT_EQ(missing, std::set<int>{7});
+            if (++pauses == 2 && interval_change) live = false;
+            co_await r.sleep_for(std::chrono::milliseconds(1));
+          },
+          [&] { return live; });
+    });
+    r.run();
+    EXPECT_EQ(finished, !interval_change);
+    EXPECT_EQ(tries, interval_change ? 3 : 5);
+    EXPECT_EQ(pauses, interval_change ? 2 : 3);
+    EXPECT_EQ(missing.size(), interval_change ? 1u : 0u);
+  }
+}
+
+// ---- the order of a backfill (osd/backfill.h)
+
+// Objects 0..n-1 in batches of 10, onto a target that does not take `bad`.
+struct Backfill {
+  explicit Backfill(int n) : n(n) {}
+  int n;
+  std::set<int> bad;
+  std::set<int> stored;
+  int at = 0, complete = 0;  // listed, and what the target was told it has
+  int pauses = 0, pushes = 0, stop_at_push = -1;
+  bool live = true, listing_fails = false, is_due = false;
+  size_t max_behind = kMaxBehind, most_behind = 0;
+  std::function<void()> paused = [] {};
+  std::function<void(int)> on_push = [](int) {};
+
+  bool run() {
+    bool finished = false;
+    rt::Reactor r(rt::ReactorOptions{});
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      finished = co_await backfill_in_batches<int>(
+          [&]() -> rt::Task<std::optional<BackfillBatch<int>>> {
+            if (listing_fails && at) co_return std::nullopt;
+            BackfillBatch<int> b;
+            for (int end = std::min(n, at + 10); at < end; ++at) b.items.push_back(at);
+            b.last = at == n;
+            co_return b;
+          },
+          [&](std::vector<int> v) -> rt::Task<std::vector<int>> {
+            std::vector<int> failed;
+            for (int i : v) {
+              if (++pushes == stop_at_push) live = false;
+              on_push(i);
+              co_await r.sleep_for(std::chrono::microseconds(1));
+              if (!live || bad.count(i)) failed.push_back(i);
+              else stored.insert(i);
+            }
+            most_behind = std::max(most_behind, failed.size());
+            co_return failed;
+          },
+          [&] {
+            for (int i = 0; i < at; ++i) EXPECT_TRUE(stored.count(i)) << i;
+            complete = at;
+          },
+          [&] { return is_due; },
+          [&]() -> rt::Task<void> {
+            ++pauses;
+            paused();
+            co_await r.sleep_for(std::chrono::microseconds(1));
+          },
+          [&] { return live; }, max_behind);
+    });
+    r.run();
+    if (finished) {
+      EXPECT_EQ(int(stored.size()), n);
+    }
+    return finished;
+  }
+};
+
+TEST(BackfillOrder, Sizes) {
+  for (int n : {0, 1, 9, 10, 11, 100}) {
+    Backfill b(n);
+    EXPECT_TRUE(b.run());
+    EXPECT_EQ(b.pushes, n);
+    EXPECT_EQ(b.pauses, 0);
+    EXPECT_EQ(b.complete, n ? (n - 1) / 10 * 10 : 0);
+  }
+}
+
+// In the first batch, and in the last: all the others are there before the
+// first pause, and the target is told of nothing past the one it lacks.
+TEST(BackfillOrder, OneThatCannotBeStored) {
+  for (int bad : {13, 99}) {
+    Backfill b(100);
+    b.bad = {bad};
+    b.paused = [&] {
+      EXPECT_EQ(b.stored.size(), 99u);
+      EXPECT_EQ(b.complete, bad / 10 * 10);
+      EXPECT_EQ(b.pushes, 99 + b.pauses);  // no busy loop
+      if (b.pauses == 3) b.bad.clear();
+    };
+    EXPECT_TRUE(b.run());
+    EXPECT_EQ(b.pauses, 3);
+  }
+}
+
+// It passes while there is more to do: no pause, and the rest is told of.
+TEST(BackfillOrder, TriedAgainBetweenBatches) {
+  Backfill b(100);
+  b.bad = {3};
+  b.is_due = true;
+  b.on_push = [&](int i) {
+    if (i == 35) b.bad.clear();
+  };
+  EXPECT_TRUE(b.run());
+  EXPECT_EQ(b.pauses, 0);
+  EXPECT_EQ(b.pushes, 103);  // after batches 2, 3 and 4
+  EXPECT_EQ(b.complete, 90);
+}
+
+TEST(BackfillOrder, IntervalChange) {
+  for (int at : {1, 5, 10, 11, 57, 100, 101, 102}) {  // the last two: tried again
+    Backfill b(100);
+    b.bad = {13};
+    b.stop_at_push = at;
+    EXPECT_FALSE(b.run()) << at;
+    EXPECT_EQ(b.pushes >= at, true);
+    EXPECT_LE(b.complete, 10);
+  }
+  Backfill p(100);  // in a pause
+  p.bad = {13};
+  p.paused = [&] { p.live = false; };
+  EXPECT_FALSE(p.run());
+  EXPECT_EQ(p.pushes, 100);
+  Backfill l(100);  // no answer to a listing
+  l.listing_fails = true;
+  EXPECT_FALSE(l.run());
+}
+
+// A target (or a disk of ours) where nothing works: the list does not grow.
+TEST(BackfillOrder, ManyThatCannotBeStored) {
+  Backfill b(1000);
+  for (int i = 0; i < 1000; ++i) b.bad.insert(i);
+  b.max_behind = 25;
+  b.paused = [&] {
+    if (b.pauses == 4) b.bad.clear();
+  };
+  EXPECT_TRUE(b.run());
+  EXPECT_LE(b.most_behind, 30u);
 }
 
 }  // namespace

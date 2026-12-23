@@ -393,7 +393,8 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
   auto req = replies_.request({ReplyKind::kPush, bad.osd, o}, m->min_epoch);
   osd->send_to_osd(bad.osd, m);
   auto reply = co_await req.reply();
-  co_return live() && reply ? 0 : -EAGAIN;
+  if (!live() || !reply) co_return -EAGAIN;
+  co_return push_stored(o, bad, *reply) ? 0 : -EFBIG;
 }
 
 }  // namespace nvosd::osd
