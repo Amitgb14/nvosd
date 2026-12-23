@@ -1,7 +1,13 @@
 // The object store, v0 (M1): one shard, single core.
 //
 // Device layout (4 KiB blocks):
-//   superblock | checkpoint slot A | checkpoint slot B | log ring | data and index
+//   superblock | (nothing) | copy | checkpoint slot A | checkpoint slot B |
+//   log ring | data and index | copy
+// The first copy of the superblock is in the last block of the first MiB, the
+// second in the last block of all. On a device with several shards the shard
+// table and its copies have these places, and each shard's region, in between,
+// has this layout too. Stores made before there were copies have slot A right
+// after the superblock, and data to the end: the superblock says where.
 //
 // - Data is never overwritten in place: every write goes to fresh blocks
 //   (copy-on-write); blocks freed by an overwrite or delete are reused only
@@ -429,12 +435,16 @@ class Store {
   // only whole (clones) and as counted, none overlapping, no block in use
   // for nothing, and (stores that keep collections) every object in a
   // collection. deep also reads every allocation and
-  // checks its crc32c. repair removes objects in no collection; data that
+  // checks its crc32c. The copies of the superblock must all be the same (and
+  // those of the shard table, which shard 0 checks). repair writes the bad
+  // copies again and removes objects in no collection; data that
   // fails its crc is left to Ceph's scrub, which repairs it from a copy.
   struct FsckReport {
     uint64_t objects = 0, extents = 0, blocks = 0, bytes_read = 0;
     uint64_t errors = 0;     // everything found, below included
     uint64_t crc_errors = 0, orphans = 0, repaired = 0;
+    uint64_t copies = 0;      // of the superblock, the first included (1: an older store)
+    uint64_t bad_copies = 0;  // of the superblock and the shard table
     std::vector<std::string> problems;  // the first few, described
   };
   rt::Task<FsckReport> fsck(bool deep, bool repair = false);
