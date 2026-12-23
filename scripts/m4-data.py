@@ -9,9 +9,11 @@
 #                                         pool snapshot first (its contents
 #                                         are kept in the model)
 #   m4-data.py POOL STATE churn FILE      deletes objects and makes them again,
-#                                         those that mutate deleted too, many at
-#                                         once, until FILE is there (at most
-#                                         300 s; how much it does depends on that)
+#                                         those that mutate deleted too, and
+#                                         changes parts of others as mutate does,
+#                                         many at once, until FILE is there (how
+#                                         much depends on the time; an error after
+#                                         CHURN_MOST)
 #   m4-data.py POOL STATE verify          every object, xattr, omap value and
 #                                         snapshot read matches the model;
 #                                         the listing matches too
@@ -33,6 +35,9 @@ if os.path.exists(state_path):
 else:
     st = {"objs": {}, "snaps": {}, "seq": 0}
 rng = random.Random(st["seq"])
+# Seconds: more than m4-check.sh waits for a backfill (its stalls, then 300 looks
+# at the PGs), less than it gives any command here (1800).
+CHURN_MOST = 1500
 
 
 def sha(b):
@@ -63,6 +68,11 @@ def write(name, off, n):
     o["size"] = max(o["size"], off + n)
 
 
+def truncated(o, n):
+    o["size"] = n
+    o["runs"] = [[off, s, l, min(k, n - off)] for off, s, l, k in o["runs"] if off < n]
+
+
 def new_object(name):  # write_full: new data; xattrs and omap stay (as RADOS)
     old = st["objs"].pop(name, {"xattrs": {}, "omap": {}})
     n = rng.choice([512, 4096, 65536, 300000, 1 << 20])
@@ -88,8 +98,7 @@ def mutate_one():
     elif k < 0.65:
         n = rng.randrange(0, o["size"] + 1)
         io.trunc(name, n)
-        o["size"] = n
-        o["runs"] = [[off, s, l, min(k, n - off)] for off, s, l, k in o["runs"] if off < n]
+        truncated(o, n)
     elif k < 0.75:
         io.remove_object(name)
         del st["objs"][name]
@@ -107,22 +116,54 @@ def mutate_one():
         o["omap"].update(dict(zip(keys, vals)))
 
 
+def change(name):  # a part of an object that is there; completes later
+    o = st["objs"][name]
+    with rados.WriteOpCtx() as op:
+        k = rng.random()
+        if k < 0.6:  # overwrite, or append
+            off = o["size"] if k < 0.2 else rng.randrange(0, max(1, o["size"])) & ~4095
+            n, seed = rng.choice([100, 4096, 8192]), rng.getrandbits(32)
+            op.write(gen(seed, n), off)
+            o["runs"].append([off, seed, n, n])
+            o["size"] = max(o["size"], off + n)
+        elif k < 0.7:
+            n = rng.randrange(0, o["size"] + 1)
+            op.truncate(n)
+            truncated(o, n)
+        elif k < 0.85:
+            key, val = "k%d" % rng.randrange(8), "%x" % rng.getrandbits(64)
+            op.set_xattr(key, val.encode())
+            o["xattrs"][key] = val
+        else:
+            kv = {"m%d" % rng.randrange(20): "%x" % rng.getrandbits(64) for _ in range(3)}
+            io.set_omap(op, tuple(kv), tuple(v.encode() for v in kv.values()))
+            o["omap"].update(kv)
+        return io.operate_aio_write_op(op, name)
+
+
 def churn(stop):
     gone = set(st.pop("gone", []))
     names = sorted(gone | set(st["objs"]))
-    made = removed = 0
-    end = time.time() + 300
+    made = removed = changed = 0
+    end = time.time() + CHURN_MOST
     while not os.path.exists(stop):
         if time.time() > end:
             sys.exit("churn: %s did not come" % stop)
         ops = []
         for name in rng.sample(names, min(128, len(names))):  # (the ops on one keep their order)
+            if name in st["objs"] and rng.random() < 0.5:
+                for _ in range(rng.choice([1, 1, 3])):
+                    ops.append((name, change(name)))
+                    changed += 1
+                continue
             if name in st["objs"]:
                 ops.append((name, io.aio_remove(name)))
                 del st["objs"][name]
                 removed += 1
                 if rng.random() < 0.8:
-                    continue  # until its next turn: a backfill finds it gone
+                    continue  # until a later turn: a backfill finds it gone
+            elif rng.random() < 0.5:
+                continue
             n, seed = rng.choice([512, 4096, 65536]), rng.getrandbits(32)
             ops.append((name, io.aio_write_full(name, gen(seed, n))))
             st["objs"][name] = {"size": n, "runs": [[0, seed, n, n]], "xattrs": {}, "omap": {}}
@@ -132,7 +173,7 @@ def churn(stop):
             if op.get_return_value() < 0:
                 sys.exit("churn: %s: error %d" % (name, op.get_return_value()))
     st["gone"] = [n for n in names if n not in st["objs"]]
-    print("%d objects deleted, %d made again" % (removed, made))
+    print("%d objects deleted, %d made again, %d changes of a part" % (removed, made, changed))
 
 
 def check(name, o, snap=None):
