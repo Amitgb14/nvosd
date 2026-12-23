@@ -231,6 +231,143 @@ TEST_F(StoreTest, TooLargeTransactionTakesNoSpace) {
   });
 }
 
+// record_bound() is never below what a transaction takes in the log, and one
+// at max_record() is committed, whatever free blocks there are for its data.
+TEST_F(StoreTest, RecordBound) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    EXPECT_EQ(s->max_record(), opts.log_size / 4 - 4096);
+    // No two free blocks side by side, but at the end.
+    for (int i = 0; i < 6000; ++i) {
+      Txn t;
+      t.write(obj("f" + std::to_string(i)), 0, bl(std::string(4096, 'f')));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    std::string rest(1 << 20, 'r');
+    for (int i = 0, r = 0; r == 0; ++i) {
+      Txn t;
+      t.write(obj("r" + std::to_string(i)), 0, bl(rest));
+      r = co_await s->commit(std::move(t));
+      EXPECT_TRUE(r == 0 || r == -ENOSPC) << r;
+    }
+    for (int i = 0; i < 6000; i += 2) {
+      Txn t;
+      t.remove(obj("f" + std::to_string(i)));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    co_await s->checkpoint();
+    co_await s->checkpoint();
+    // Commits t alone, twice: its bound, and what the log then has more. (A
+    // record that did not fit before the log's end counts what it left there:
+    // the next one starts after it.)
+    const uint64_t max = s->max_record();
+    auto check = [&](Txn t, const char* what) -> rt::Task<void> {
+      const uint64_t bound = t.record_bound();
+      EXPECT_LE(bound, max) << what;
+      uint64_t took = UINT64_MAX;
+      for (int i = 0; i < 2; ++i) {
+        co_await s->checkpoint();
+        const uint64_t before = s->stats().log_used;
+        Txn again = t;
+        EXPECT_EQ(co_await s->commit(std::move(again)), 0) << what;
+        took = std::min(took, s->stats().log_used - before);
+      }
+      EXPECT_LE(took, bound) << what;
+    };
+    const std::string name(1500, 'n');
+    const auto big = obj(name);
+    const uint64_t splits = s->stats().split_writes;
+    {
+      Txn t;
+      t.write(big, 100, bl(std::string(2 << 20, 'w')));  // 513 blocks, an entry each
+      co_await check(std::move(t), "a write in pieces");
+    }
+    EXPECT_GT(s->stats().split_writes, splits);
+    {
+      Txn t;
+      for (int i = 0; i < 400; ++i) t.setattr(big, "_a" + std::to_string(i), bl("v"));
+      co_await check(std::move(t), "many small ops");
+    }
+    {
+      Txn t;
+      std::map<std::string, ceph::bufferlist> kv;
+      for (int i = 0; i < 300; ++i) kv["k" + std::to_string(i)];
+      t.omap_setkeys(big, kv);
+      std::vector<std::string> rm;
+      for (auto& [k, v] : kv) rm.push_back(k);
+      t.omap_rmkeys(big, rm);
+      t.omap_rmkeyrange(big, std::string(5000, 'a'), std::string(5000, 'b'));
+      t.omap_setheader(big, bl(std::string(10000, 'h')));
+      t.clone(big, obj(name + "2"));
+      t.clone_range(ghobject_t(big), ghobject_t(obj(name + "3")), 0, 5000, 7);
+      t.rename(ghobject_t(obj(name + "3")), ghobject_t(obj(name + "4")));
+      t.remove(obj(name + "4"));
+      t.create_collection(pg_coll(1, 99), 1);
+      t.remove_collection(pg_coll(1, 99));
+      co_await check(std::move(t), "one of each");
+    }
+    // Just at the most, and past it by more than the bound is too high.
+    auto omap_of = [&](uint64_t bound) {
+      Txn empty;
+      empty.omap_setkeys(big, {{"k", bl("")}});
+      Txn t;
+      t.omap_setkeys(big, {{"k", bl(std::string(bound - empty.record_bound(), 'v'))}});
+      EXPECT_EQ(t.record_bound(), bound);
+      return t;
+    };
+    co_await check(omap_of(max - 1), "just below");
+    co_await check(omap_of(max), "at the most");
+    EXPECT_EQ(co_await s->commit(omap_of(max + Txn::kRecordBase + 8192)), -E2BIG);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// A store whose log is too small for what its user commits is refused, at mkfs
+// and, for one made before, when it is opened; and left as it is.
+TEST_F(StoreTest, MinLog) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    {
+      auto s = co_await open();
+      Txn t;
+      t.write(obj("a"), 0, bl("old"));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      co_await s->close();
+    }
+    const StoreOptions any = opts;
+    std::string err;
+    opts.min_log = opts.log_size + 1;
+    EXPECT_FALSE(co_await Store::open(path, opts, &err));
+    EXPECT_NE(err.find("too small"), std::string::npos) << err;
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), -ENOSPC);
+    for (uint64_t least : {opts.log_size, opts.log_size - 1}) {
+      opts.min_log = least;
+      auto s = co_await open();
+      EXPECT_EQ(co_await read_all(*s, obj("a")), "old");
+      co_await s->close();
+    }
+    // Shards: a quarter of a region is the log at most, or half to get to the least.
+    opts = any;
+    opts.log_size = 1 << 30;
+    opts.min_log = 16 << 20;
+    const uint64_t around = (1 << 20) + 4096;  // the shard table and its copies
+    EXPECT_EQ(co_await Store::mkfs(path, around + 2 * (31 << 20), opts, 2), -ENOSPC);
+    for (uint64_t region : {32 << 20, 63 << 20, 64 << 20, 80 << 20}) {
+      EXPECT_EQ(co_await Store::mkfs(path, around + 2 * region, opts, 2), 0) << region;
+      for (unsigned i = 0; i < 2; ++i) {
+        auto s = co_await Store::open(path, opts, &err, i);
+        EXPECT_TRUE(s) << err;
+        if (!s) co_return;
+        EXPECT_EQ(s->stats().log_size, std::max<uint64_t>(region / 4, 16 << 20));
+        co_await s->close();
+      }
+    }
+    opts = any;
+  });
+}
+
 // A clone's record names its source only: the omap and attrs copied may be
 // larger than any one transaction could write (a snapshot of such an object
 // used to be refused, which stops the OSD).
