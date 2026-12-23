@@ -486,7 +486,7 @@ Known limits:
   missing it (as Ceph does): recovery asks the next one, and gives it a copy
   afterwards. The object is unfound when none is left; recovery goes on when
   an OSD that has it turns up. An OSD that has the object but could not read
-  it is not marked, (Ceph does that too): when only such are left, recovery
+  it is not marked, unlike in Ceph: when only such are left, recovery
   asks them again every 30 s. Client ops on the object wait until then.
 - Client ops that wait (for the PG, or for an object that a shard misses) run
   in the order they came, per object: an op waits whenever older ones on its
