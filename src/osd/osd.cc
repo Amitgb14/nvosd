@@ -1702,9 +1702,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // fills a core's region before that: see full_action().
   const auto full = nvosd::full_action(
       store_->used_ratio(), cct_->_conf->osd_failsafe_full_ratio, is_write,
-      std::any_of(op->ops.begin(), op->ops.end(),
-                  [](const OSDOp& o) { return o.op.op == CEPH_OSD_OP_DELETE; }),
-      op->get_flags());
+      nvosd::only_deletes(op->ops), op->get_flags());
   if (full == nvosd::FullAction::kDrop) {
     ++stats_.failsafe_drops;
     OPTRACE(op, "dropped: store failsafe full");
