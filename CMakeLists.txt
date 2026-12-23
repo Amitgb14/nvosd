@@ -152,12 +152,17 @@ target_link_libraries(osd_caps_test PRIVATE nvosd_osd nvosd_objclass GTest::gtes
 set_target_properties(osd_caps_test PROPERTIES ENABLE_EXPORTS ON)  # for class plugins
 target_compile_definitions(osd_caps_test PRIVATE NVOSD_CLASS_DIR="${CEPH_BUILD}/lib")
 add_test(NAME osd_caps_test COMMAND osd_caps_test)
+add_executable(osd_peers_test tests/osd_peers_test.cc src/osd/peers.cc)
+target_include_directories(osd_peers_test BEFORE PRIVATE ${CMAKE_SOURCE_DIR}/tests/fake)
+target_link_libraries(osd_peers_test PRIVATE nvosd_net ceph_osd_reuse GTest::gtest)
+add_test(NAME osd_peers_test COMMAND osd_peers_test)
 add_executable(osd_mixed_test tests/osd_mixed_test.cc)
 target_include_directories(osd_mixed_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(osd_mixed_test PRIVATE ceph_osd_reuse GTest::gtest_main)
 add_test(NAME osd_mixed_test COMMAND osd_mixed_test)
 # The test cluster's scripts, against stubs of podman and ceph.
 add_test(NAME scripts_test COMMAND ${CMAKE_SOURCE_DIR}/tests/scripts_test.sh)
+add_test(NAME osd_options_test COMMAND ${CMAKE_SOURCE_DIR}/tests/osd_options_test.sh $<TARGET_FILE:nvosd-osd>)
 add_executable(osd_watch_test tests/osd_watch_test.cc src/osd/watch.cc)
 target_link_libraries(osd_watch_test PRIVATE nvosd_net nvosd_store ceph_osd_reuse GTest::gtest)
 add_test(NAME osd_watch_test COMMAND osd_watch_test)

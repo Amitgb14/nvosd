@@ -183,10 +183,12 @@ void Osd::start() {
         handle_message(std::move(c), std::move(m));
       });
   server_->set_authorizer_fn([this](int peer_type) { return mon_->build_authorizer(peer_type); });
+  server_->set_sessions(&sh_.sessions);
+  server_->set_cut_one_in(cfg_.cut_one_in);
   peers_ = std::make_unique<Peers>(cct_, cfg_.whoami, *server_, reactor_, *mon_, sh_.hb);
   peers_->set_core(shard_, sh_.nshards);
-  // Repops to that OSD may be lost with the connection: send them again
-  // (replicas recognise the ones they already have by version).
+  // Repops to that OSD may be lost (it is of an older build, without sessions):
+  // send them again (replicas recognise the ones they already have by version).
   peers_->on_reset = [this](int osd) {
     for (auto& [id, pg] : pgs_)
       if (pg->ps().is_primary()) pg->resend_repops(osd);
@@ -500,6 +502,9 @@ void Osd::update_up(const OSDMap& m) {
 // Core 0, after its PGs saw the new maps.
 void Osd::after_map_core0() {
   epoch_t e = map_->get_epoch();
+  sh_.sessions.trim([this](int osd, const entity_addr_t& a) {
+    return map_->is_up(osd) && map_->get_cluster_addrs(osd).contains(a);
+  });
   if (boot_.should_boot()) send_boot();
   if (pg_temp_dirty_) send_pg_temp();
   // Not recorded yet: ask again (the monitors may have dropped it).

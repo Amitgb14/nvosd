@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# nvosd-osd's options that are numbers: what it takes and what it refuses.
+#   tests/osd_options_test.sh NVOSD_OSD
+set -uo pipefail
+osd=$1 bad=0
+d=$(mktemp -d)
+trap 'rm -rf "$d"' EXIT
+mkdir "$d/0"  # no fsid in it: with good options, that is what it says
+try() {  # WANT OPTION VALUE
+  local want=$1 out
+  shift
+  out=$("$osd" --osd-data "$d/0" "$@" 2>&1)
+  [[ $out == *"$want"* ]] || { echo "FAIL $*: $out"; bad=1; }
+}
+for v in 0 1 200 4294967295; do try "cannot read the OSD uuid" --inject-socket-failures "$v"; done
+for v in -1 4294967296 1.5 ten 5x ""; do try "--inject-socket-failures must be a number" --inject-socket-failures "$v"; done
+[[ $bad == 0 ]] && echo ok
+exit $bad

@@ -16,6 +16,9 @@
 //   that sleeps between two requests must be woken for the second, and wait
 //   for whatever has its CPU by then: most of the slowest requests at low
 //   load. --poll, or N = 0: never sleep. --no-poll: sleep whenever there is no work.
+//   --inject-socket-failures N, for tests: cut a connection to or from another
+//   OSD one in N times that it is read or written. Default 0: never. (Ceph's
+//   own option ms_inject_socket_failures cuts the one to the monitors.)
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -50,6 +53,7 @@ int main(int argc, const char** argv) {
   unsigned poll_idle_us = 2000;  // 0: never sleeps
   std::string durability = "lab", cpus_arg;
   uint64_t size_gib = 4;
+  uint32_t cut_one_in = 0;
   long cache_mb = -1;  // data cache per OSD core; -1: by osd_memory_target
   unsigned mkfs_cores = 1;
   for (auto i = args.begin(); i != args.end();) {
@@ -70,6 +74,13 @@ int main(int argc, const char** argv) {
         return 2;
       }
       poll = true;
+    }
+    else if (ceph_argparse_witharg(args, i, &val, "--inject-socket-failures", (char*)nullptr)) {
+      auto [end, ec] = std::from_chars(val.data(), val.data() + val.size(), cut_one_in);
+      if (ec != std::errc() || end != val.data() + val.size()) {
+        std::cerr << "--inject-socket-failures must be a number, at most 4294967295 (0: none)\n";
+        return 2;
+      }
     }
     else if (ceph_argparse_flag(args, i, "--mkfs", (char*)nullptr)) mkfs = true;
     else if (ceph_argparse_witharg(args, i, &val, "--size", (char*)nullptr)) size_gib = std::stoull(val);
@@ -98,6 +109,7 @@ int main(int argc, const char** argv) {
     std::cerr << "cannot read the OSD uuid from " << data << "/fsid\n";
     return 2;
   }
+  cfg.cut_one_in = cut_one_in;
   cfg.store_path = (fs::path(data) / "block").string();
   if (cache_mb >= 0) cfg.data_cache_fixed = int64_t(cfg.store_opts.cache_bytes = uint64_t(cache_mb) << 20);
   if (durability == "lab") cfg.store_opts.durability = nvosd::store::Durability::kLab;

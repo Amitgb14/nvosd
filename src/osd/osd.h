@@ -62,6 +62,7 @@ struct OsdConfig {
   std::string store_path;
   store::StoreOptions store_opts;
   int64_t data_cache_fixed = -1;  // bytes per core; -1: by osd_memory_target
+  uint32_t cut_one_in = 0;        // Msgr2Server::set_cut_one_in (tests)
 };
 
 struct OsdStats {
@@ -97,6 +98,7 @@ struct OsdShared {
   std::unique_ptr<MonSession> mon;       // thread-safe
   std::unique_ptr<ClassHost> classes;    // thread-safe
   HbStamps hb;                           // thread-safe
+  net::InSessions sessions;              // our peers', thread-safe
   PerfCounters* perf_osd = nullptr;      // thread-safe (atomic counters)
   PerfCounters* perf_rs = nullptr;
   std::atomic<int> total_pgs{0};

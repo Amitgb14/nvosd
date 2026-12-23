@@ -4,6 +4,7 @@
 
 #include "common/dout.h"
 #include "messages/MOSDFailure.h"
+#include "osd/mixed_pg.h"
 #include "osd/mon_session.h"
 
 #define dout_subsys ceph_subsys_osd
@@ -33,7 +34,11 @@ Peers::Peer& Peers::peer(int osd) {
 void Peers::drop(Chan& c) {
   ++c.gen;
   c.connecting = false;
-  c.queue.clear();
+  c.failures = 0;
+  if (auto out = std::exchange(c.out, nullptr)) {
+    out->on_lost = nullptr;  // (a handshake may still have it)
+    out->renew();
+  }
   if (c.conn) {
     c.conn->set_on_close(nullptr);
     c.conn->close();
@@ -49,70 +54,105 @@ entity_addr_t Peers::addr_of(int osd, Channel ch) const {
 void Peers::send(int osd, ceph::ref_t<Message> m, Channel chn) {
   if (stopping_ || !map_ || !map_->is_up(osd) || osd == whoami_) return;
   auto& c = peer(osd).ch[chn];
-  if (c.conn && !c.conn->closed()) {
-    c.conn->send(std::move(m));
-    return;
+  if (!c.out) {
+    // (ceph-osd has sessions of another kind, that go both ways.)
+    c.out = std::make_shared<net::OutSession>(core_, chn == kCluster && is_nvosd(*map_, osd));
+    c.addr = addr_of(osd, chn);
+    c.out->on_lost = [this, osd] {
+      if (on_reset && !stopping_) on_reset(osd);
+    };
   }
-  c.queue.push_back(std::move(m));
-  if (!c.connecting) {
+  c.out->send(std::move(m));
+  if (!c.conn && !c.connecting && c.out->held()) {
     c.connecting = true;
     rt::spawn(connect(osd, chn, c.gen));
   }
 }
 
+namespace {
+// At once after the first failure, then less and less often.
+std::chrono::milliseconds retry_after(unsigned failures) {
+  if (failures <= 1) return std::chrono::milliseconds(0);
+  return std::chrono::milliseconds(std::min(1000u, 100u << std::min(failures - 2, 4u)));
+}
+}  // namespace
+
+// Until connected, or nothing waits to be sent, or the channel is dropped.
 rt::Task<void> Peers::connect(int osd, Channel chn, uint64_t gen) {
-  entity_addr_t addr = addr_of(osd, chn);
-  std::shared_ptr<net::Msgr2Conn> c;
-  std::string error;
-  try {
-    c = co_await srv_.connect(addr, CEPH_ENTITY_TYPE_OSD, cores_, core_);
-  } catch (const std::exception& e) {
-    error = e.what();
-  }
-  auto it = peers_.find(osd);
-  if (stopping_ || it == peers_.end() || it->second.ch[chn].gen != gen) {
-    if (c) c->close();
-    co_return;
-  }
-  if (!c || c->peer_name().num() != osd) {
+  // The channel, if it is still the one we connect.
+  auto chan = [&]() -> Chan* {
+    auto it = peers_.find(osd);
+    if (stopping_ || it == peers_.end() || it->second.ch[chn].gen != gen) return nullptr;
+    return &it->second.ch[chn];
+  };
+  for (;;) {
+    Chan* ch = chan();
+    if (!ch) co_return;
+    if (auto d = retry_after(ch->failures); d.count()) {
+      co_await r_.sleep_for(d);
+      if (!(ch = chan())) co_return;
+    }
+    if (!ch->out->held()) {
+      ch->connecting = false;
+      co_return;
+    }
+    const entity_addr_t addr = ch->addr;
+    ch->progress = ch->out->progress();
+    std::shared_ptr<net::Msgr2Conn> c;
+    std::string error;
+    try {
+      c = co_await srv_.connect(addr, CEPH_ENTITY_TYPE_OSD, cores_, core_, ch->out);
+    } catch (const std::exception& e) {
+      error = e.what();
+    }
+    if (!(ch = chan())) {
+      if (c) c->close();
+      co_return;
+    }
+    if (c && !c->closed() && c->peer_name().num() == osd) {
+      ++stats_.connects;
+      ch->connecting = false;
+      ch->conn = c;
+      c->set_on_close([this, osd, chn, raw = c.get()] { on_close(osd, chn, raw); });
+      c->start_reading();
+      ch->out->attach(c);
+      co_return;
+    }
     ++stats_.connect_failures;
+    ++ch->failures;
     ldout(cct_, 1) << "connect to osd." << osd << " at " << addr << " failed: "
                    << (c ? "wrong peer " + stringify(c->peer_name()) : error) << dendl;
     if (c) c->close();
-    // Retry while the peer is up and something waits to be sent.
-    co_await r_.sleep_for(std::chrono::seconds(1));
-    it = peers_.find(osd);
-    if (stopping_ || it == peers_.end() || it->second.ch[chn].gen != gen) co_return;
-    if (!it->second.ch[chn].queue.empty() && map_->is_up(osd)) {
-      rt::spawn(connect(osd, chn, gen));
-    } else {
-      it->second.ch[chn].connecting = false;
-    }
-    co_return;
   }
-  ++stats_.connects;
+}
+
+void Peers::on_close(int osd, Channel chn, net::Msgr2Conn* c) {
+  auto it = peers_.find(osd);
+  if (it == peers_.end() || it->second.ch[chn].conn.get() != c) return;
   auto& ch = it->second.ch[chn];
-  ch.connecting = false;
-  ch.conn = c;
-  ch.addr = addr;
-  net::Msgr2Conn* raw = c.get();
-  c->set_on_close([this, osd, chn, raw] {
-    auto it = peers_.find(osd);
-    if (it == peers_.end() || it->second.ch[chn].conn.get() != raw) return;
-    it->second.ch[chn].conn.reset();
-    ++stats_.resets;
-    ldout(cct_, 1) << "connection to osd." << osd << " reset" << dendl;
-    if (on_reset && !stopping_ && chn == kCluster) on_reset(osd);
-  });
-  c->start_reading();
-  while (!ch.queue.empty()) {
-    c->send(std::move(ch.queue.front()));
-    ch.queue.pop_front();
+  const auto conn = std::exchange(ch.conn, nullptr);
+  ++stats_.resets;
+  ldout(cct_, 1) << "connection to osd." << osd << " reset, " << ch.out->held()
+                 << " messages to send again" << dendl;
+  if (stopping_) return;
+  if (!conn->lossless()) {
+    ch.failures = 0;
+    if (on_reset && chn == kCluster) on_reset(osd);
+    return;
+  }
+  ch.failures = ch.out->progress() != ch.progress ? 0 : ch.failures + 1;
+  if (ch.out->held() && !ch.connecting) {
+    ch.connecting = true;
+    rt::spawn(connect(osd, chn, ch.gen));
   }
 }
 
 void Peers::on_map(std::shared_ptr<const OSDMap> map, epoch_t up_epoch) {
   map_ = std::move(map);
+  // We were marked down and are up again: every PG has a new interval, and what
+  // waits for our peers is from before it. They may have forgotten our
+  // sessions, too.
+  const bool again = up_epoch != up_epoch_;
   up_epoch_ = up_epoch;
   for (auto it = peers_.begin(); it != peers_.end();) {
     int osd = it->first;
@@ -126,11 +166,12 @@ void Peers::on_map(std::shared_ptr<const OSDMap> map, epoch_t up_epoch) {
     bool moved = false;
     for (int i = 0; i < 2; ++i) {
       auto& c = p.ch[i];
-      if (c.conn && addr_of(osd, Channel(i)) != c.addr) {
+      if (c.out && addr_of(osd, Channel(i)) != c.addr) {
         drop(c);
         moved = true;
       }
     }
+    if (again) drop(p.ch[kCluster]);
     if (moved) {
       p.first_tx = p.last_rx = {};
       p.reported = false;
