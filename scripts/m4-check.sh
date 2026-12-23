@@ -132,7 +132,7 @@ backfills() {
 # have run (the primaries' logs say so; checked before verify_alone
 # restarts them), while objects are deleted and made again (churn).
 round() {
-  local v=$1 n=$2 during=$3 snap=$4 want=${5:-} t0 o others=() old w e i
+  local v=$1 n=$2 during=$3 snap=$4 want=${5:-} t0 o others=() old w e i pid
   for o in "${OSDS[@]}"; do [[ $o == "$v" ]] || others+=("$o"); done
   stop "$v"
   old=$(backfills "${others[@]}")  # of earlier rounds
@@ -143,9 +143,15 @@ round() {
     D churn /tmp/m4-stop | sed 's/^/     meanwhile: /' &
     w=$!
     start_small "$v"
-    for _ in $(seq 600); do
-      [[ $(backfills "${OSDS[@]}") -gt $old ]] && break
+    # It stalls now and then: objects are made again while the primary waits
+    # for its listing.
+    pid=$(cat "build/osd$v.pid")
+    for _ in $(seq 200); do
+      kill -STOP "$pid" || fail "osd.$v ended during its backfill"
+      sleep 0.2
+      kill -CONT "$pid"
       sleep 0.1
+      [[ $(backfills "${OSDS[@]}") -ge $((old + 8)) ]] && break
     done
     wait_clean || fail "osd.$v did not recover"
     podman exec nvosd-mon touch /tmp/m4-stop

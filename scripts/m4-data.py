@@ -110,23 +110,19 @@ def mutate_one():
 def churn(stop):
     gone = set(st.pop("gone", []))
     names = sorted(gone | set(st["objs"]))
-    first = sorted(gone - set(st["objs"]))  # made again first, while a target still has them
-    rng.shuffle(first)
     made = removed = 0
     end = time.time() + 300
     while not os.path.exists(stop):
         if time.time() > end:
             sys.exit("churn: %s did not come" % stop)
-        some, first = first[:4], first[4:]
-        some += rng.sample([n for n in names if n not in some], min(28, len(names) - len(some)))
         ops = []
-        for name in some:  # (the ops on one object keep their order)
+        for name in rng.sample(names, min(128, len(names))):  # (the ops on one keep their order)
             if name in st["objs"]:
                 ops.append((name, io.aio_remove(name)))
                 del st["objs"][name]
                 removed += 1
-                if rng.random() < 0.3:
-                    continue  # until its next turn
+                if rng.random() < 0.8:
+                    continue  # until its next turn: a backfill finds it gone
             n, seed = rng.choice([512, 4096, 65536]), rng.getrandbits(32)
             ops.append((name, io.aio_write_full(name, gen(seed, n))))
             st["objs"][name] = {"size": n, "runs": [[0, seed, n, n]], "xattrs": {}, "omap": {}}
