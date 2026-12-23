@@ -95,6 +95,16 @@ int check_op_caps(const OSDCap* caps, const OSDMap& map, const MOSDOp& m,
   return 0;
 }
 
+bool finish_op_decode(MOSDOp& m, std::string* err) {
+  try {
+    m.finish_decode();
+    return true;
+  } catch (const std::exception& e) {  // buffer::error, or bad_alloc for a wild length
+    *err = e.what();
+    return false;
+  }
+}
+
 bool op_in_pg(const OSDMap& map, const MOSDOp& m) {
   const pg_t pg = m.get_pg();
   const pg_pool_t* pool = map.get_pg_pool(pg.pool());

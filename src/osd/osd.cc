@@ -1566,6 +1566,13 @@ void Osd::handle_peering_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Messa
 
 void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op) {
   if (stopping_ || c->closed()) return;
+  // Here, before the op is held or run: an error must not leave a task.
+  if (std::string err; !finish_op_decode(*op, &err)) {
+    ldout(cct_, 1) << "closing " << c->peer_entity() << " at " << c->peer_addr()
+                   << ": cannot decode an op: " << err << dendl;
+    c->close();
+    return;
+  }
   OPTRACE(op, "dispatch (our e" << epoch() << ")");
   if (!map_ || op->get_map_epoch() > map_->get_epoch()) {
     ++stats_.waited_for_map;
@@ -1611,7 +1618,6 @@ int Osd::method_flags(const std::string& cls, const std::string& method, bool* a
 
 rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op) {
   auto arrived = ceph::mono_clock::now();
-  op->finish_decode();
   spg_t spg = op->get_spg();
   PG* pg = find_pg(spg);
   if (!pg) {
