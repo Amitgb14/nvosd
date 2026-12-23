@@ -369,12 +369,14 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
       if (p.soid == o) mine.push_back(p);
     if (version && !mine.empty() && !is_absent(mine.back())) {
       replace_data(mine.back(), coll_t(pgid_), ghobject_t(o, ghobject_t::NO_GEN, pgid_.shard), t);
+      const int r = co_await room_for_push(osd->store(), t, live);
+      if (r == -ENOSPC) co_return r;
+      if (r < 0 || !live()) co_return -EAGAIN;
     } else {
       const Stored s = co_await apply_pushes(mine, t, &absent, &pieces);
       if (s == Stored::kCancelled) co_return -EAGAIN;
       // (Nor would it take another's.)
-      if (s == Stored::kChanged) co_return -ERESTART;
-      if (s != Stored::kYes) co_return s == Stored::kNotNow ? -ENOSPC : -E2BIG;
+      if (s != Stored::kYes) co_return s == Stored::kNoRoom ? -ENOSPC : s == Stored::kNotNow ? -ERESTART : -E2BIG;
     }
     if (absent || mine.empty()) co_return -ENOENT;
     if (version && !is_at_version(mine.back(), *version)) {

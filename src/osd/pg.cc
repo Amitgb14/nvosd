@@ -893,7 +893,7 @@ void PG::handle_repop(ceph::ref_t<MOSDRepOp> m) {
   }
   step(g_write_lat.rep_decode);
   ps_.update_stats([&](pg_history_t&, pg_stat_t& stats) {
-    stats = m->pg_stats;
+    take_stats(&stats, m->pg_stats, !ps_.get_info().last_backfill.is_max());
     return false;
   });
   step(g_write_lat.rep_stats);

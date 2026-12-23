@@ -212,12 +212,42 @@ rt::Task<int> remove_pieces(store::Store& store, std::vector<hobject_t> temps) {
   co_return co_await store.commit(std::move(t));
 }
 
+bool room_now(const store::Store& store, T& t) {
+  store::Need n = store::need_at_most(t);
+  n.removes = false;  // (what it replaces: it is no delete, for which there is always room)
+  return store.has_room(n);
+}
+
+rt::Task<int> room_for_push(store::Store& store, T& t, std::function<bool()> live) {
+  if (room_now(store, t)) co_return 0;
+  Txn txn;
+  if (int r = store::from_ceph(t, &txn, nullptr); r < 0) co_return r;
+  store::Need need = co_await store.need(txn);
+  need.set_log(0);
+  need.removes = false;
+  const int r = co_await store.admit(need);
+  if (r < 0) co_return r;
+  if (!live()) co_return -ERESTART;
+  co_return store.has_room(need) ? 0 : -ENOSPC;
+}
+
+int64_t bytes_added(const store::Store& store, const std::vector<PushOp>& pushes) {
+  int64_t n = 0;
+  for (auto& p : pushes) {
+    if (is_absent(p)) continue;
+    n += p.data.length();
+    if (const auto on = store.lookup(p.soid)) n -= on->size;
+  }
+  return n;
+}
+
 rt::Task<int> store_pieces(store::Store& store, std::vector<T> before,
                            std::vector<hobject_t> temps, std::function<bool()> live) {
   int r = 0;
   for (auto& b : before) {
     Txn t;
-    r = store::from_ceph(b, &t, nullptr);
+    r = co_await room_for_push(store, b, live);
+    if (r == 0) r = store::from_ceph(b, &t, nullptr);
     b = T();  // (its data is in t now)
     if (r == 0) r = co_await store.commit(std::move(t));
     if (r == 0 && !live()) r = -ERESTART;

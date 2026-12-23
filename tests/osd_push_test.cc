@@ -581,6 +581,81 @@ TEST_P(PushFillTest, StoredOrRefused) {
 }
 INSTANTIATE_TEST_SUITE_P(AtOnce, PushFillTest, ::testing::Values(1, 2, 8));
 
+// A small object, as apply_pushes stores it: 0, or why not.
+rt::Task<int> store_small(Store& s, const PushOp& p, std::function<bool()> live) {
+  std::vector<ceph::os::Transaction> before;
+  std::vector<hobject_t> temps;
+  ceph::os::Transaction last;
+  EXPECT_TRUE(place_pushes({&p}, kColl, shard_id_t::NO_SHARD, kMaxClientRecord, s.max_record(), &before, &temps, &last));
+  EXPECT_TRUE(before.empty());
+  if (!room_now(s, last))
+    if (int r = co_await room_for_push(s, last, std::move(live)); r < 0) co_return r;
+  Txn t;
+  EXPECT_EQ(store::from_ceph(last, &t, nullptr), 0);
+  const int r = co_await s.commit(std::move(t));
+  EXPECT_EQ(r, 0);  // it would stop the OSD
+  co_return r;
+}
+
+// Pushes of any size, by the thousand, to a store with no room: each is refused
+// with the old object as it was. They take nothing of what is kept for deletes
+// and for the writes that the PG log has.
+TEST_F(PushTest, NoRoomForASmallOne) {
+  run([&](Store& s) -> rt::Task<void> {
+    auto yes = [] { return true; };
+    co_await write(s, obj("o"), 0, "old");
+    int fills = 0;
+    for (int r = 0; r == 0; ++fills)
+      r = co_await store_small(s, push_of(obj("f" + std::to_string(fills)), std::string(kMiB, 'f'), {}), yes);
+    --fills;
+    EXPECT_GT(fills, 100);
+    int tiny = 0;  // (these have some room left)
+    for (int r = 0; r == 0 && tiny < 20000; ++tiny)
+      r = co_await store_small(s, push_of(obj("t" + std::to_string(tiny)), "", {{"k", bl(std::string(3000, 'v'))}}), yes);
+    EXPECT_LT(tiny, 20000);
+    const auto objects = s.stats().objects;
+    const uint64_t slack = s.slack();
+    EXPECT_GT(slack, 0u);
+    for (uint64_t n : {uint64_t(0), uint64_t(1), kB, kB + 1, kMiB, 8 * kMiB})
+      for (int i = 0; i < 20; ++i) {
+        const int r = co_await store_small(s, push_of(obj("o"), std::string(n, 'n'), {{"k", bl(std::string(3000, 'v'))}}), yes);
+        if (n >= kMiB) EXPECT_EQ(r, -ENOSPC) << n;
+      }
+    EXPECT_EQ(s.stats().objects, objects);
+    // What a primary has logged is still taken, and so are deletes.
+    Txn logged;
+    logged.write(obj("logged"), 0, bl(std::string(64 << 10, 'l')));
+    EXPECT_EQ(co_await s.commit(std::move(logged)), 0);
+    Txn t;
+    for (int i = 0; i < 20; ++i) t.remove(obj("f" + std::to_string(i)));
+    EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+    // There is room after a checkpoint. If the reservation, or the interval,
+    // ended meanwhile, the push is too old.
+    const PushOp late = push_of(obj("late"), std::string(8 * kMiB, 'n'), {});
+    int asked = 0;
+    EXPECT_EQ(co_await store_small(s, late, [&] { ++asked; return false; }), -ERESTART);
+    EXPECT_EQ(asked, 1);
+    EXPECT_FALSE(s.lookup(obj("late")));
+    EXPECT_EQ(co_await store_small(s, late, yes), 0);
+    EXPECT_EQ((co_await s.fsck(true)).crc_errors, 0u);
+  }, 64 * kMiB);
+}
+
+TEST_F(PushTest, BytesAdded) {
+  run([&](Store& s) -> rt::Task<void> {
+    co_await write(s, obj("o"), 0, std::string(1000, 'x'));
+    PushOp absent;
+    absent.soid = obj("o");
+    absent.attrset[kAbsentAttr];
+    EXPECT_EQ(bytes_added(s, {}), 0);
+    EXPECT_EQ(bytes_added(s, {absent}), 0);
+    EXPECT_EQ(bytes_added(s, {push_of(obj("new"), std::string(5000, 'y'), {})}), 5000);
+    EXPECT_EQ(bytes_added(s, {push_of(obj("o"), std::string(1000, 'y'), {})}), 0);
+    EXPECT_EQ(bytes_added(s, {push_of(obj("o"), "", {})}), -1000);
+    EXPECT_EQ(bytes_added(s, {push_of(obj("new"), "12", {}), push_of(obj("o"), std::string(1001, 'y'), {})}), 3);
+  });
+}
+
 // The PG changes after any piece: the old object stays, and nothing else.
 TEST_F(PushTest, StopsWhenThePgChanges) {
   run([&](Store& s) -> rt::Task<void> {

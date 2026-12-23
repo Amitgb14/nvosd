@@ -274,7 +274,12 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void on_recovery_reserved() override;
   void on_recovery_cancelled() override;
   bool try_reserve_recovery_space(int64_t primary_bytes, int64_t local_bytes) override;
-  void unreserve_recovery_space() override { backfill_bytes_.reset(); }
+  // (Also when the primary stops for now, in this interval. A push that is still
+  // being stored is too old then: the object may be gone when it is done.)
+  void unreserve_recovery_space() override {
+    backfill_bytes_.reset();
+    ++reservations_ended_;
+  }
   PGLog::LogEntryHandlerRef get_log_handler(ObjectStore::Transaction& t) override;
   void rebuild_missing_set_with_deletes(PGLog&) override;
   PerfCounters& get_peering_perf() override;
@@ -355,8 +360,10 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // place, as the PG is by now: queue it at once. Only for kYes; the others leave
   // nothing (kCancelled: the PG changed, touch nothing). *pieces: those names, to
   // remove if t can be refused (remove_pieces).
-  // kNotNow: no room. kChanged: the object changed meanwhile.
-  enum class Stored { kYes, kTooLarge, kNotNow, kChanged, kCancelled };
+  // Without room for it in the store it is refused (kNoRoom), after at most the
+  // time that a checkpoint takes: nothing waits here for room to come.
+  // kNotNow: the object changed meanwhile, or the reservation ended.
+  enum class Stored { kYes, kTooLarge, kNotNow, kNoRoom, kCancelled };
   bool owns(const hobject_t& o) const;
   rt::Task<Stored> apply_pushes(const std::vector<PushOp>& pushes, ObjectStore::Transaction& t,
                                 bool* absent = nullptr,
@@ -376,6 +383,10 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   bool deferring_recovery_ = false;  // it is to stop, for want of room
   // As a backfill target: the bytes that are to come, from the reservation on.
   std::optional<uint64_t> backfill_bytes_;
+  uint64_t reservations_ended_ = 0;
+  // Until looking again at objects that are left behind: with `toofull` in the
+  // PG's state if one of them is for want of room.
+  rt::Task<void> pause_recovery(uint64_t toofull);
   bool recovery_running_ = false, backfill_running_ = false;
   PendingReplies replies_;
   std::map<hobject_t, std::shared_ptr<rt::Event>> recovering_;

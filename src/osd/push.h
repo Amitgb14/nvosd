@@ -67,7 +67,18 @@ bool place_pushes(const std::vector<const PushOp*>& pushes, const coll_t& c, sha
                   uint64_t piece, uint64_t max, std::vector<ceph::os::Transaction>* before,
                   std::vector<hobject_t>* temps, ceph::os::Transaction* t);
 
-// Commits `before`, one after another. They change only `temps`, so when one
+// Room for t, which puts pushed objects in place, in the part of the store that
+// clients' writes may fill: what is past it is for deletes and for writes that the
+// PG log has. Asked once: the store may make room by a checkpoint, and that takes
+// a while. Then live() is asked. 0: queue t at once. -ENOSPC; -ERESTART (not
+// live); or an error of the store.
+bool room_now(const store::Store& store, ceph::os::Transaction& t);  // with no wait: false if in doubt
+rt::Task<int> room_for_push(store::Store& store, ceph::os::Transaction& t, std::function<bool()> live);
+
+// The bytes the pushes add to what the store has of these objects.
+int64_t bytes_added(const store::Store& store, const std::vector<PushOp>& pushes);
+
+// Commits `before`, one after another, each once there is room as above. They change only `temps`, so when one
 // finds no space nothing is lost: these are removed again. live() is asked after
 // each; false: the same. 0; -ENOSPC or -ERESTART (not live), with no temp left;
 // -ESHUTDOWN: the store closes, the next start removes them; or another error
