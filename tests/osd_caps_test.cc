@@ -16,6 +16,7 @@
 #include "osd/op_ctx.h"
 #include "osd/watch.h"
 #include "rt/reactor.h"
+#include "store/ceph_txn.h"
 #include "store/store.h"
 
 using namespace nvosd::osd;
@@ -664,6 +665,40 @@ class OpTest : public ::testing::Test {
     x->ctx = std::make_unique<OpCtx>(*st, g_ctx.get(), map, x->m->get_spg(), *x->m, nullptr, x->t, x->wi);
     return x;
   }
+  rt::Task<void> commit(ObjectStore::Transaction t) {
+    store::Txn txn;
+    std::string err;
+    EXPECT_EQ(store::from_ceph(t, &txn, &err), 0) << err;
+    EXPECT_EQ(co_await st->commit(std::move(txn)), 0);
+  }
+  rt::Task<void> make_pg() {
+    ObjectStore::Transaction t;
+    t.create_collection(coll_t(spg_t(pg_t(0, 1))), 0);
+    co_await commit(std::move(t));
+  }
+  // One write message: f changes the object. snaps: newest first.
+  rt::Task<void> apply(std::string name, std::vector<snapid_t> snaps, std::function<void(OpCtx&)> f) {
+    auto x = msg(name);
+    f(*x->ctx);
+    x->ctx->finish_snaps(SnapContext(snaps.empty() ? snapid_t(0) : snaps[0], snaps));
+    co_await commit(std::move(x->t));
+  }
+  // What a client reads: at a snapshot or the head, found as execute() does.
+  rt::Task<std::string> read(std::string name, snapid_t snap = CEPH_NOSNAP) {
+    hobject_t o(object_t(name), "", CEPH_NOSNAP, 0, 1, "");
+    const store::OnodeRef head = st->lookup(o);
+    const bool exists = head && !is_whiteout(head);
+    if (snap == CEPH_NOSNAP) {
+      if (!exists) co_return "(none)";
+    } else {
+      snapid_t target;
+      if (resolve_snap(load_snapset(head), exists, snap, &target) < 0) co_return "(none)";
+      o.snap = target;
+    }
+    ceph::bufferlist d;
+    const int r = co_await st->read(o, 0, 100, &d);
+    co_return r < 0 ? "error " + std::to_string(r) : d.to_str();
+  }
   static ceph::bufferlist data(const std::string& s) {
     ceph::bufferlist b;
     b.append(s);
@@ -726,6 +761,110 @@ TEST_F(OpTest, MethodThatWrites) {
           EXPECT_EQ(x->ctx->writes, before || writes);
         }
     co_return;
+  });
+}
+
+// A delete and a create in one message: the new head had no SnapSet. A read at
+// the snapshot gave the head's data, and the next write replaced the clone.
+TEST_F(OpTest, RecreateKeepsClones) {
+  run([&]() -> rt::Task<void> {
+    co_await make_pg();
+    auto full = [](std::string s) { return [s](OpCtx& c) { c.write_full(data(s)); }; };
+    const std::vector<std::pair<std::string, std::function<void(OpCtx&)>>> ways{
+        {"ops", [](OpCtx& c) { c.remove(); c.write_full(data("again")); }},
+        {"method", [](OpCtx& c) {  // of a class
+           bool unmarked = true;
+           EXPECT_EQ(run_method(c, [&](bool* wr) {
+             *wr = true;
+             c.remove();
+             c.write_full(data("again"));
+             return 0;
+           }, &unmarked), 0);
+           EXPECT_FALSE(unmarked);
+         }},
+        {"twice", [](OpCtx& c) { c.remove(); c.create(false); c.remove(); c.write_full(data("again")); }}};
+    for (auto& [n, recreate] : ways) {
+      co_await apply(n, {}, full("snapped"));
+      co_await apply(n, {5}, full("newhead"));  // shares nothing with the clone
+      EXPECT_EQ(co_await read(n, 5), "snapped") << n;
+      co_await apply(n, {5}, recreate);
+      EXPECT_EQ(co_await read(n), "again") << n;
+      EXPECT_EQ(co_await read(n, 5), "snapped") << n;
+      co_await apply(n, {5}, full("later"));
+      EXPECT_EQ(co_await read(n), "later") << n;
+      EXPECT_EQ(co_await read(n, 5), "snapped") << n;
+    }
+    // Deleted before, with a clone left: created, deleted and written.
+    co_await apply("gone", {}, full("snapped"));
+    co_await apply("gone", {5}, [](OpCtx& c) { c.remove(); });
+    co_await apply("gone", {5}, [](OpCtx& c) { c.create(false); c.remove(); c.write_full(data("again")); });
+    EXPECT_EQ(co_await read("gone"), "again");
+    EXPECT_EQ(co_await read("gone", 5), "snapped");
+    co_await apply("gone", {5}, full("later"));
+    EXPECT_EQ(co_await read("gone", 5), "snapped");
+  });
+}
+
+TEST_F(OpTest, RecreateKeepsSeveralClones) {
+  run([&]() -> rt::Task<void> {
+    co_await make_pg();
+    auto full = [](std::string s) { return [s](OpCtx& c) { c.write_full(data(s)); }; };
+    co_await apply("a", {}, full("one"));
+    co_await apply("a", {5}, full("two"));
+    co_await apply("a", {9, 5}, full("six"));
+    co_await apply("a", {9, 5}, [](OpCtx& c) { c.remove(); c.write_full(data("again")); });
+    for (auto next : {"later", "last"}) {
+      EXPECT_EQ(co_await read("a", 5), "one");
+      EXPECT_EQ(co_await read("a", 9), "two");
+      co_await apply("a", {9, 5}, full(next));
+    }
+    // With a snapshot taken just before: the head is cloned first.
+    co_await apply("a", {12, 9, 5}, [](OpCtx& c) { c.remove(); c.write_full(data("new")); });
+    EXPECT_EQ(co_await read("a", 5), "one");
+    EXPECT_EQ(co_await read("a", 9), "two");
+    EXPECT_EQ(co_await read("a", 12), "last");
+    EXPECT_EQ(co_await read("a"), "new");
+  });
+}
+
+// What stays of a deleted object: a whiteout if it has clones, else nothing.
+TEST_F(OpTest, DeleteWithAndWithoutClones) {
+  run([&]() -> rt::Task<void> {
+    co_await make_pg();
+    auto full = [](std::string s) { return [s](OpCtx& c) { c.write_full(data(s)); }; };
+    auto head = [&](const char* n) { return st->lookup(hobject_t(object_t(n), "", CEPH_NOSNAP, 0, 1, "")); };
+    const std::vector<std::function<void(OpCtx&)>> ways{
+        [](OpCtx& c) { c.remove(); },
+        [](OpCtx& c) { c.remove(); c.write_full(data("x")); c.remove(); }};
+    for (auto& del : ways) {
+      co_await apply("clones", {}, full("snapped"));
+      co_await apply("clones", {5}, full("newhead"));
+      co_await apply("clones", {5}, del);
+      EXPECT_EQ(co_await read("clones"), "(none)");
+      EXPECT_EQ(co_await read("clones", 5), "snapped");
+      EXPECT_TRUE(head("clones") && is_whiteout(head("clones")));
+      co_await apply("clones", {5}, full("later"));
+      EXPECT_EQ(co_await read("clones"), "later");
+      EXPECT_EQ(co_await read("clones", 5), "snapped");
+      ObjectStore::Transaction t;  // afresh
+      for (snapid_t s : {snapid_t(5), snapid_t(CEPH_NOSNAP)})
+        t.remove(coll_t(spg_t(pg_t(0, 1))), ghobject_t(hobject_t(object_t("clones"), "", s, 0, 1, "")));
+      co_await commit(std::move(t));
+
+      co_await apply("none", {}, full("data"));
+      co_await apply("none", {}, del);
+      EXPECT_FALSE(head("none"));
+      co_await apply("none", {5}, full("data"));  // newer than the snapshot
+      co_await apply("none", {5}, del);
+      EXPECT_FALSE(head("none"));
+    }
+    co_await apply("never", {5}, [](OpCtx& c) { c.create(false); c.remove(); });
+    EXPECT_FALSE(head("never"));
+    // Created again without clones: nothing at the snapshot but the head.
+    co_await apply("none", {}, full("data"));
+    co_await apply("none", {}, [](OpCtx& c) { c.remove(); c.write_full(data("again")); });
+    EXPECT_EQ(co_await read("none"), "again");
+    EXPECT_TRUE(load_snapset(head("none")).clones.empty());
   });
 }
 

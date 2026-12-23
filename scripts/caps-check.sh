@@ -166,6 +166,32 @@ PY
 then echo "ok   a write beside a failing method is kept"
 else echo "FAIL a write beside a failing method"; bad=1; fi
 
+# A delete and a write in one message, on an object with a clone that shares
+# nothing with the head: the snapshot must stay, also after the next write.
+if python3 - <<'PY'
+import atexit, rados
+c = rados.Rados(conffile="/etc/ceph/ceph.conf"); c.connect(timeout=20); io = c.open_ioctx("capsa")
+atexit.register(lambda: (io.close(), c.shutdown()))
+io.write_full("recreated", b"snapped")
+snap = io.create_self_managed_snap()
+io.set_self_managed_snap_write([snap])
+io.write_full("recreated", b"newhead")
+def at_snap():
+    io.set_read(snap)
+    try: return io.read("recreated")
+    finally: io.set_read(rados.LIBRADOS_SNAP_HEAD)
+assert at_snap() == b"snapped", "setup"
+with rados.WriteOpCtx() as op:
+    op.remove(); op.write_full(b"again")
+    io.operate_write_op(op, "recreated")
+got = [at_snap()]
+io.write_full("recreated", b"later")
+got.append(at_snap())
+assert got == [b"snapped"] * 2, f"the snapshot reads {got}"
+PY
+then echo "ok   a delete and a write in one message keep the snapshot"
+else echo "FAIL a delete and a write in one message lose the snapshot"; bad=1; fi
+
 # Objects in every PG, so on every core: one connection, many PGs.
 as one rados bench -p capsa 2 write -b 4096 -t 8 --no-cleanup --run-name r >/dev/null 2>&1 ||
   { echo "FAIL bench with the pool's key"; bad=1; }

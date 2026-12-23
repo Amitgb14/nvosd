@@ -183,6 +183,9 @@ class OpCtx {
     attrs_cleared_ = omap_cleared_ = true;
     attr_changes_.clear();
     writes = true;
+    // Its attribute went with the head. If a later op of the message creates
+    // the object again, the new head must know the clones.
+    snapset_dirty_ = true;
   }
   void write(uint64_t off, ceph::bufferlist d) {
     uint64_t len = d.length();
