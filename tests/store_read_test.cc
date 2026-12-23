@@ -1,6 +1,8 @@
 // What the store's reads do with a disk that returns errors or other data than
 // was written: damage on the image file itself, and injected errors.
 #include <fcntl.h>
+#include <signal.h>
+#include <sys/resource.h>
 #include <gtest/gtest.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -469,6 +471,67 @@ TEST_F(StoreReadTest, UnverifiedReads) {
     EXPECT_FALSE(b.to_str() == pattern(kB));
     EXPECT_EQ(co_await s.read_verify(o, &b), -EIO);  // this one always checks
   });
+}
+
+// The write of some data fails while other commits, whose writes succeed, are
+// under way. The index has the data already; what is on the disk there is
+// something else, and no read may give it, checked or not.
+TEST_F(StoreReadTest, DataWhoseWriteFailedIsNeverRead) {
+  opts.inline_max = kB;
+  const std::string kept = pattern(16 * kB), lost = pattern(16 * kB, 2), small = "in the log";
+  for (bool verify : {true, false}) {
+    opts.verify_reads = verify;
+    with_new([&](Store& s) -> rt::Task<void> {
+      co_await write(s, obj("before"), 0, kept);
+      const int64_t data_at = s.disk_offset(obj("before"), 0);
+      rt::WaitGroup wg;
+      auto send = [&](Txn t, int* rc) {
+        wg.add();
+        rt::spawn_fn([&s, &wg, rc, t = std::move(t)]() mutable -> rt::Task<void> {
+          *rc = co_await s.commit(std::move(t));
+          wg.done();
+        });
+      };
+      // Writes behind the log, whose place is before the data's, fail with EFBIG.
+      rlimit old;
+      getrlimit(RLIMIT_FSIZE, &old);
+      const auto sig = signal(SIGXFSZ, SIG_IGN);
+      const rlimit no_data{rlim_t(data_at), old.rlim_max};
+      setrlimit(RLIMIT_FSIZE, &no_data);
+      int x_rc = 1, clone_rc = 1, early_rc = 1;
+      std::vector<int> small_rc(32, 1);
+      Txn x, clone;
+      x.write(obj("x"), 0, bl(lost));
+      clone.clone(obj("x"), obj("clone"));  // has x's blocks
+      send(std::move(x), &x_rc);
+      send(std::move(clone), &clone_rc);
+      for (auto& rc : small_rc) {  // these only write to the log
+        Txn t;
+        t.write(obj("small" + std::to_string(&rc - small_rc.data())), 0, bl(small));
+        send(std::move(t), &rc);
+      }
+      while (!s.lookup(obj("clone"))) co_await rt::Reactor::current().sleep_for(std::chrono::microseconds(1));
+      EXPECT_GE(s.disk_offset(obj("x"), 0), data_at);
+      ceph::bufferlist early;  // (waits for the write)
+      early_rc = co_await s.read(obj("x"), 0, UINT64_MAX, &early);
+      co_await wg.wait();
+      co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(50));  // all writes are over
+      setrlimit(RLIMIT_FSIZE, &old);
+      signal(SIGXFSZ, sig);
+      EXPECT_EQ(x_rc, -EIO);
+      EXPECT_EQ(clone_rc, -EIO);
+      EXPECT_EQ(early_rc, -EIO);
+      EXPECT_EQ(early.length(), 0u);
+      for (auto name : {"x", "clone"}) {
+        co_await check(s, obj(name), 0, UINT64_MAX, nullptr, name);
+        ceph::bufferlist b;
+        EXPECT_EQ(co_await s.read_verify(obj(name), &b), -EIO) << name << ": read_verify";
+        EXPECT_EQ(b.length(), 0u) << name;
+      }
+      // What was there before is.
+      co_await check(s, obj("before"), 0, UINT64_MAX, &kept, "before");
+    });
+  }
 }
 
 // Errors in an object's metadata: only that object, and gone when it is removed.

@@ -1995,6 +1995,9 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   }
 
   void complete(uint64_t lsn) {
+    // (fail_store() has moved `written` past the commits that failed: what
+    // they were to write stays unwritten.)
+    if (failed) return;
     completed[lsn] = true;
     uint64_t v = written.value();
     while (completed.count(v)) {
@@ -3429,6 +3432,9 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     co_return r;
   }
 
+  // o points at data whose write failed: the index has it, the disk does not.
+  bool lost(const ghobject_t& o) const { return failed && unwritten.count(o); }
+
   // Store::read_cached(). Needs no check of unwritten: the cache holds only
   // data read from the disk, an entry goes when its blocks are freed, and
   // blocks the index (held still by the caller's lock) points at are not
@@ -3479,7 +3485,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     auto find = [&] { found = index.find(o); };
     for (;;) {
       if (auto u = unwritten.find(o); u != unwritten.end()) {
-        if (failed) co_return -EIO;
+        if (lost(o)) co_return -EIO;
         co_await written.wait_for(u->second + 1);
       } else if (read_ready(find)) {
         break;
@@ -3585,6 +3591,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     auto find = [&] { found = index.find(name); };
     if (!read_ready(find)) co_await index.read(find);
     if (!found) co_return -ENOENT;
+    if (lost(name)) co_return -EIO;
     // Copied: the object may change while we wait for the disk. Its blocks
     // stay as they are until we finish.
     const uint64_t size = found->size;
@@ -4436,6 +4443,7 @@ void Store::inject_index_error(ReadFault fault, int64_t times) {
 int Store::read_now(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
   const OnodeRef found = lookup(o);
   if (!found) return -ENOENT;
+  if (impl_->lost(o)) return -EIO;
   const Onode& on = *found;
   if (off >= on.size) return 0;
   len = std::min(len, on.size - off);
