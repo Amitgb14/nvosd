@@ -122,6 +122,18 @@ struct BackfillItem {
   std::vector<std::pair<hobject_t, eversion_t>> theirs;
 };
 
+// Which of `theirs` are not among the objects pushed: clones that we do not have
+// (any more). The target's own SnapSet may not list them, if a client's write has
+// replaced it: they are removed before the push.
+inline std::vector<std::pair<hobject_t, eversion_t>> only_theirs(
+    const std::vector<std::pair<hobject_t, eversion_t>>& theirs,
+    const std::vector<hobject_t>& pushed) {
+  std::vector<std::pair<hobject_t, eversion_t>> gone;
+  for (auto& x : theirs)
+    if (std::find(pushed.begin(), pushed.end(), x.first) == pushed.end()) gone.push_back(x);
+  return gone;
+}
+
 // What the target has of objects that are not in our listing: remove there what
 // we do not have. A client can make such an object again at any time, and its
 // writes go to the target: so we look with the object's lock held, when all
