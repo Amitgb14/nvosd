@@ -200,6 +200,20 @@ bool place_pushes(const std::vector<const PushOp*>& pushes, const coll_t& c, sha
   return true;
 }
 
+bool room_beside(store::Store& store, const std::vector<const PushOp*>& pushes) {
+  uint64_t data = 0, extents = 0, keys = 0, bytes = 0;
+  for (auto* p : pushes) {
+    data += p->data.length();
+    // (Cut in pieces of 1024 blocks or fewer, see Pieces::write.)
+    extents += p->data_included.num_intervals() + p->data.length() / (256 << 10);
+    keys += 1 + p->attrset.size() + p->omap_entries.size();
+    bytes += p->omap_header.length();
+    for (auto& [k, v] : p->attrset) bytes += k.size() + v.length();
+    for (auto& [k, v] : p->omap_entries) bytes += k.size() + v.length();
+  }
+  return store.has_room(data, extents, keys, bytes);
+}
+
 rt::Task<int> remove_recovery_temps(store::Store& store) {
   // Temp pools come before all others: pool n's is -2 - n.
   hobject_t next = hobject_t(object_t(), "", 0, 0, INT64_MIN, "");

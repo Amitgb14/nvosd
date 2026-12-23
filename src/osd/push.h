@@ -64,6 +64,11 @@ bool place_pushes(const std::vector<const PushOp*>& pushes, const coll_t& c, sha
                   uint64_t piece, uint64_t max, std::vector<ceph::os::Transaction>* before,
                   ceph::os::Transaction* t);
 
+// Whether the store has room for the objects beside what it has: they need it
+// when *before is not empty, until *t removes the old ones. (A commit without
+// room stops the OSD.)
+bool room_beside(store::Store& store, const std::vector<const PushOp*>& pushes);
+
 // Removes what a crash left between *before and *t: at the start, when no
 // recovery runs. How many, or -errno.
 rt::Task<int> remove_recovery_temps(store::Store& store);

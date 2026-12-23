@@ -66,8 +66,8 @@ class BackfillReach {
   std::set<hobject_t> pending_;  // heads up to there that the target does not have
 };
 
-// Objects that an OSD refused, as too large for its log. That does not pass by
-// itself, and each try sends the object again: wait longer after each.
+// Objects that an OSD refused, as too large for its log or for the room it has.
+// That does not pass by itself as a rule, and each try sends the object again: wait longer after each.
 class Refusals {
  public:
   using Clock = ceph::mono_clock;
