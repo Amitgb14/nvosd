@@ -393,7 +393,7 @@ Each step ends with something that runs.
    |---|---|---|---|
    | 4 MiB writes, 16 in flight | 1.77 GB/s (1.70-1.88) | 1.95 (1.79-2.17) | 1.10, ranges overlap |
    | 4 MiB reads, sequential | 3.95 GB/s (3.84-4.07) | 3.84 (3.53-4.00) | 0.97, ranges overlap |
-   | 4 MiB reads, random | 5.50 GB/s (5.31-5.84) | **8.11** (7.53-8.40) | 1.48 |
+   | 4 MiB reads, random | 5.50 GB/s (5.31-5.84) | **8.11** (7.53-8.40) | 1.48, partly from memory: see below |
    | 16 MiB writes, 8 in flight | 1.65 GB/s (1.61-1.69) | 1.69 (1.68-1.72) | 1.03, ranges overlap |
    | 16 MiB reads | 2.42 GB/s (2.36-2.53) | **2.83** (2.74-2.93) | 1.17 |
    | 4 KiB writes, 32 in flight | 3,001 IOPS (2,585-3,226) | **4,003** (3,531-4,899) | 1.33 |
@@ -407,11 +407,24 @@ Each step ends with something that runs.
    | Overwrite | 4,359 (4,219-4,455) | **2,024** (1,962-2,124) | 8,758 | **4,843** |
    | Random read | 94 (94-94) | 89 (89-91) | 141 | 146 |
 
-   nvstore is clearly ahead on small writes, random 4 MiB reads and 16 MiB
-   reads. Large writes, sequential 4 MiB reads and 4 KiB reads are about
-   level; the 11% it was behind on 4 KiB random reads is gone. An OSD held
-   443 MiB of memory at the end on nvstore and 225 on BlueStore, both under
-   the same `osd_memory_target`.
+   nvstore is clearly ahead on small writes and 16 MiB reads. Large writes,
+   sequential 4 MiB reads and 4 KiB reads are about level; the 11% it was
+   behind on 4 KiB random reads is gone.
+
+   The 1.48 on random 4 MiB reads is not the drive's: part of them came from
+   nvstore's data cache, which held more of the small data set than
+   BlueStore's. With `nvstore_cache_size` at 32 MiB nvstore read 6.34 and
+   5.96 GB/s, about 1.12 times BlueStore's 5.50. In the same runs 16 MiB
+   reads (2.95 and 2.89 GB/s) and the latencies of single 4 KiB writes (2.2
+   to 2.5 ms, overwrites 2.1 to 2.2) were about as in the tables. Those were
+   two runs of 6 s a workload, later and not in turns with BlueStore, whose
+   cache was not limited.
+
+   An OSD held 443 MiB of memory at the end on nvstore and 225 on BlueStore,
+   both under the same `osd_memory_target`. In one more run of each, looked
+   at in detail (434 and 212 MiB), 163 MiB of nvstore's was freed memory not
+   yet given back to the system (BlueStore: 19), which nvstore does only
+   above the target, and about 83 MiB was its data cache.
 
    Setup: `scripts/nvstore-bench.sh` with 8 s a workload, on two OSDs of
    3 GiB, pool size 2, flushes on. The same `ceph-osd` binary ran both
