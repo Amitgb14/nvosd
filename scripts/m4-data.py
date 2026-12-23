@@ -8,11 +8,15 @@
 #                                         create, xattr, omap; with SNAP, a
 #                                         pool snapshot first (its contents
 #                                         are kept in the model)
+#   m4-data.py POOL STATE churn FILE      deletes objects and makes them again,
+#                                         those that mutate deleted too, many at
+#                                         once, until FILE is there (at most
+#                                         300 s; how much it does depends on that)
 #   m4-data.py POOL STATE verify          every object, xattr, omap value and
 #                                         snapshot read matches the model;
 #                                         the listing matches too
 # STATE is the model file (JSON). Deterministic for a given state (seeded).
-import atexit, hashlib, json, os, random, sys
+import atexit, hashlib, json, os, random, sys, time
 import rados
 
 pool, state_path, cmd = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -89,6 +93,7 @@ def mutate_one():
     elif k < 0.75:
         io.remove_object(name)
         del st["objs"][name]
+        st.setdefault("gone", []).append(name)
     elif k < 0.88:
         key, val = "k%d" % rng.randrange(8), "%x" % rng.getrandbits(64)
         io.set_xattr(name, key, val.encode())
@@ -100,6 +105,38 @@ def mutate_one():
             io.set_omap(op, tuple(keys), tuple(v.encode() for v in vals))
             io.operate_write_op(op, name)
         o["omap"].update(dict(zip(keys, vals)))
+
+
+def churn(stop):
+    gone = set(st.pop("gone", []))
+    names = sorted(gone | set(st["objs"]))
+    first = sorted(gone - set(st["objs"]))  # made again first, while a target still has them
+    rng.shuffle(first)
+    made = removed = 0
+    end = time.time() + 300
+    while not os.path.exists(stop):
+        if time.time() > end:
+            sys.exit("churn: %s did not come" % stop)
+        some, first = first[:4], first[4:]
+        some += rng.sample([n for n in names if n not in some], min(28, len(names) - len(some)))
+        ops = []
+        for name in some:  # (the ops on one object keep their order)
+            if name in st["objs"]:
+                ops.append((name, io.aio_remove(name)))
+                del st["objs"][name]
+                removed += 1
+                if rng.random() < 0.3:
+                    continue  # until its next turn
+            n, seed = rng.choice([512, 4096, 65536]), rng.getrandbits(32)
+            ops.append((name, io.aio_write_full(name, gen(seed, n))))
+            st["objs"][name] = {"size": n, "runs": [[0, seed, n, n]], "xattrs": {}, "omap": {}}
+            made += 1
+        for name, op in ops:
+            op.wait_for_complete()
+            if op.get_return_value() < 0:
+                sys.exit("churn: %s: error %d" % (name, op.get_return_value()))
+    st["gone"] = [n for n in names if n not in st["objs"]]
+    print("%d objects deleted, %d made again" % (removed, made))
 
 
 def check(name, o, snap=None):
@@ -143,6 +180,8 @@ elif cmd == "mutate":
         st["snaps"][snap] = json.loads(json.dumps(st["objs"]))
     for _ in range(int(sys.argv[4])):
         mutate_one()
+elif cmd == "churn":
+    churn(sys.argv[4])
 elif cmd == "verify":
     errs = []
     for name, o in sorted(st["objs"].items()):
