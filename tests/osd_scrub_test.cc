@@ -49,6 +49,33 @@ TEST(Scrub, ReadErrorDiffersFromEveryGoodCopy) {
   EXPECT_EQ(diff(bad(), copy(1)).find("digest"), std::string::npos);
 }
 
+// A repair may keep the rest of a copy only if all of it is right.
+TEST(Scrub, OnlyDataBad) {
+  auto make = [](bool error, std::string version, uint32_t omap) {
+    Signature s = error ? bad() : copy(1);
+    s.deep = true;
+    s.attrs["@version"].append(version);
+    s.omap_digest = omap;
+    return s;
+  };
+  const Signature auth = make(false, "7", 5);
+  EXPECT_TRUE(only_data_bad(make(true, "7", 5), auth));
+  EXPECT_FALSE(only_data_bad(make(false, "7", 5), auth));  // nothing is bad
+  EXPECT_FALSE(only_data_bad(make(true, "6", 5), auth));
+  EXPECT_FALSE(only_data_bad(make(true, "7", 6), auth));
+  EXPECT_FALSE(only_data_bad(Signature{}, auth));
+  EXPECT_FALSE(only_data_bad(make(true, "7", 5), Signature{}));
+  Signature other = make(true, "7", 5);
+  ++other.size;
+  EXPECT_FALSE(only_data_bad(other, auth));
+  other = make(true, "7", 5);
+  other.attrs["_k"].append("v");
+  EXPECT_FALSE(only_data_bad(other, auth));
+  other = make(true, "7", 5);
+  other.deep = false;  // a shallow scrub has not looked at the omap
+  EXPECT_FALSE(only_data_bad(other, auth));
+}
+
 // The replica's scrub map carries the error to the primary.
 TEST(Scrub, ReadErrorTravelsInTheScrubMap) {
   hobject_t o(object_t("a"), "", CEPH_NOSNAP, 1, 1, "");

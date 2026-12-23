@@ -25,6 +25,15 @@
 //                                                (a write: its checksum matches)
 //   nvosd-store PATH rot POOL NAME [SNAP]        change 16 bytes on the disk under
 //                                                the store: the checksum does not match
+//   nvosd-store PATH where POOL NAME [SNAP|head [OFFSET]]
+//                                                the place on the device of the
+//                                                object's byte at OFFSET (default: 0),
+//                                                to damage it by hand (ask before the
+//                                                OSD starts; the place stays the same
+//                                                until the object is written again)
+//   nvosd-store PATH setversion POOL NAME VERSION
+//                                                its user version, as if this copy
+//                                                had missed a write
 //   nvosd-store PATH rm POOL NAME [SNAP]         remove the object (this copy)
 //   nvosd-store PATH setattr POOL NAME KEY VAL   set a user xattr (this copy)
 //   nvosd-store PATH setomap POOL NAME KEY VAL   set an omap value (this copy)
@@ -54,6 +63,8 @@ int usage() {
                "       nvosd-store PATH restore [SAVE]\n"
                "       nvosd-store PATH fsck [deep] [repair]\n"
                "       nvosd-store PATH corrupt|rot|rm POOL NAME [SNAP]\n"
+               "       nvosd-store PATH where POOL NAME [SNAP|head [OFFSET]]\n"
+               "       nvosd-store PATH setversion POOL NAME VERSION\n"
                "       nvosd-store PATH setattr|setomap POOL NAME KEY VAL\n";
   return 2;
 }
@@ -151,7 +162,8 @@ int main(int argc, char** argv) {
     int64_t pool = std::stoll(a[2]);
     const std::string& name = a[3];
     snapid_t snap = CEPH_NOSNAP;
-    if ((cmd == "corrupt" || cmd == "rot" || cmd == "rm") && a.size() > 4) snap = std::stoull(a[4]);
+    if ((cmd == "corrupt" || cmd == "rot" || cmd == "rm" || cmd == "where") && a.size() > 4 && a[4] != "head")
+      snap = std::stoull(a[4]);
     std::optional<hobject_t> target;
     store::Store* s = nullptr;
     for (auto& st : stores)
@@ -181,6 +193,17 @@ int main(int argc, char** argv) {
       if (fd >= 0) ::close(fd);
       co_return;
     }
+    if (cmd == "where") {
+      const int64_t at = s->disk_offset(*target, a.size() > 5 ? std::stoull(a[5]) : 0);
+      if (at < 0) {
+        std::cerr << "where: the object has no data there\n";
+        rc = 1;
+      } else {
+        std::cout << at << "\n";
+      }
+      co_await close_all();
+      co_return;
+    }
     store::Txn t;
     if (cmd == "corrupt") {
       ceph::bufferlist bl;
@@ -196,6 +219,8 @@ int main(int argc, char** argv) {
       ceph::bufferlist bl;
       bl.append(a[5]);
       t.omap_setkeys(*target, {{a[4], std::move(bl)}});
+    } else if (cmd == "setversion" && a.size() == 5) {
+      t.set_version(*target, std::stoull(a[4]));
     } else {
       rc = usage();
       co_await close_all();

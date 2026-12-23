@@ -22,6 +22,12 @@
 #   readerr   the primary's copies of a PG cannot be read (bit rot): log
 #             recovery, backfill and repair use another replica's, and
 #             nothing counts as recovered while there is no good copy
+#   read      a client reads objects whose copy on the primary was damaged on the
+#             disk, while the OSD was stopped or as it ran: it gets the right
+#             data (in part, whole, many at once, by a class method, at a
+#             snapshot), and the copy is repaired; an error if no copy is good
+#             or there is no space, and the OSD goes on; also when the source of
+#             a repair hangs. Fills the OSDs, if they are small
 #   absent    the OSD a primary recovers an object from does not have it: the
 #             object is unfound while no other is there, then comes from the
 #             other replica, and the OSD that lacked it gets it too; the same
@@ -43,7 +49,7 @@
 # times that they read or write one (nvosd-osd --inject-socket-failures), in
 # whatever part runs: during peering, writes, recovery, backfill and scrub. 100
 # is a cut every second or so. Default 0: never.
-#   scripts/m4-check.sh [recovery|backfill|crash|outage|scrub|readerr|absent|resend|thrash|all]   (default all)
+#   scripts/m4-check.sh [recovery|backfill|crash|outage|scrub|readerr|read|absent|resend|thrash|all]   (default all)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
@@ -85,7 +91,7 @@ start() {
   shift
   scripts/test-cluster.sh nvosd-start "$id" "${BASE[@]}" "$@" >/dev/null || fail "osd.$id start"
 }
-start_small() { start "$1" "${SMALL[@]}"; }
+start_small() { local id=$1; shift; start "$id" "${SMALL[@]}" "$@"; }
 wait_clean() {
   local s re='^([0-9]+) pgs: ([0-9]+) active\+clean;'
   for _ in $(seq "${1:-300}"); do
@@ -178,7 +184,7 @@ import json, sys
 print(*[o["value"] for o in json.load(sys.stdin)
         if (o["section"], o["name"], o.get("mask", "")) == ("mon", sys.argv[1], "")])' $REPORTERS) ||
     fail "cannot read the cluster's configuration"
-  trap put_reporters_back EXIT
+  trap put_back EXIT
   c config set mon $REPORTERS 1 || fail "cannot set $REPORTERS"
   now=$(c config get mon.a $REPORTERS) || fail "cannot read $REPORTERS"
   ((now <= 1)) || fail "$REPORTERS is $now for mon.a in spite of 1 for all monitors: thrash needs 1"
@@ -190,6 +196,36 @@ put_reporters_back() {
     return 1  # and it is tried again at the exit
   }
   unset own_reporters
+}
+
+# What the cluster had before: at the end of a check, or the script's.
+put_back() {
+  put_ratios_back || true
+  put_reporters_back
+}
+# The full ratios, raised to fill the OSDs. $FILLED, the pool that filled them,
+# goes first: with the usual ratios a full cluster takes no writes.
+raise_ratios() {
+  own_ratios=$(c osd dump -f json | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+print(*[round(d[k], 6) for k in ("nearfull_ratio", "backfillfull_ratio", "full_ratio")])') || fail "cannot read the full ratios"
+  FILLED=$POOL
+  trap put_back EXIT
+  { c osd set-full-ratio 0.996 && c osd set-backfillfull-ratio 0.995 && c osd set-nearfull-ratio 0.994; } >/dev/null 2>&1 ||
+    fail "cannot set the full ratios"
+}
+put_ratios_back() {
+  [[ -v own_ratios ]] || return 0
+  local near backfill full
+  read -r near backfill full <<<"$own_ratios"
+  c osd pool rm "$FILLED" "$FILLED" --yes-i-really-really-mean-it >/dev/null 2>&1 &&
+    c osd set-nearfull-ratio "$near" >/dev/null 2>&1 && c osd set-backfillfull-ratio "$backfill" >/dev/null 2>&1 &&
+    c osd set-full-ratio "$full" >/dev/null 2>&1 || {
+    echo "could not remove the pool $FILLED and put the full ratios back (they were $own_ratios)" >&2
+    return 1
+  }
+  unset own_ratios
 }
 
 # Until osd.$1 serves PG $pg with osd.$2 (or alone; as it says itself: the
@@ -423,6 +459,126 @@ if [[ $WHAT == all || $WHAT == readerr ]]; then
   scrub_pool repair || fail "repair did not finish"
   for v in "$r1" "$prim"; do verify_alone "$v"; done
   ok "no copy counts as recovered while none can be read"
+fi
+
+if [[ $WHAT == all || $WHAT == read ]]; then
+  main=$POOL POOL=nvread  # one PG: one primary for all
+  c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1 || true
+  c osd pool create $POOL 1 1 replicated nv --autoscale-mode=off >/dev/null
+  c osd pool set $POOL size 3 >/dev/null
+  c osd pool set $POOL min_size 1 >/dev/null
+  wait_clean || fail "$POOL not clean"
+  podman cp scripts/m4-read.py nvosd-mon:/tmp/m4-read.py
+  RD() { timeout 300 podman exec nvosd-mon python3 /tmp/m4-read.py $POOL "$@"; }
+  RD write >build/m4-read.objects || fail "writes to $POOL"
+  prim=$(c pg map "$(pool_id).0" | sed 's/.*acting \[\([0-9]*\).*/\1/')
+  others=()  # in the order in which a repair asks them
+  for o in $(printf '%s\n' "${OSDS[@]}" | sort -n); do [[ $o == "$prim" ]] || others+=("$o"); done
+  img="build/cluster/osd/$prim/block"
+  # Where byte 50000 of object $2 (at snapshot $3) is in the image $1.
+  place() { "$T" "$1" where "$(pool_id)" "$2" "$3" 50000 || fail "no place for $2 in $1"; }
+  damage() { printf 'nvosd-bit-rot!!!' | dd of="$1" bs=1 seek="$2" conv=notrunc,fsync status=none; }
+  tells() { grep -q "$1" "build/osd$prim.log" || fail "osd.$prim does not say: $1"; }
+  running=()
+  for o in "${OSDS[@]}"; do
+    stop "$o"
+    if [[ $o == "$prim" ]]; then
+      while read -r group name snap; do
+        at=$(place "$img" "$name" "$snap")
+        if [[ $group == running ]]; then running+=("$at"); else damage "$img" "$at"; fi
+      done <build/m4-read.objects
+    else
+      at=$(place "build/cluster/osd/$o/block" none head)
+      damage "build/cluster/osd/$o/block" "$at"
+      # As if they had missed a write: no copies of the primary's.
+      "$T" "build/cluster/osd/$o/block" setversion "$(pool_id)" allold 99999 >/dev/null
+      [[ $o != "${others[0]}" ]] || "$T" "build/cluster/osd/$o/block" setversion "$(pool_id)" oneold 99999 >/dev/null
+    fi
+    start_small "$o"
+    wait_clean || fail "not clean after osd.$o was back"
+  done
+  rm -f build/m4-read.objects
+  RD check stopped || fail "reads of copies damaged while osd.$prim was stopped"
+  ok "reads of copies damaged while osd.$prim was stopped"
+  for at in "${running[@]}"; do damage "$img" "$at"; done
+  RD check running || fail "reads of copies damaged while osd.$prim ran"
+  ok "reads of copies damaged while osd.$prim ran"
+  n=$(grep -c ": restored " "build/osd$prim.log" || true)
+  # (One or more for each object.)
+  [[ $n -ge $((2 * ${#running[@]})) ]] || fail "osd.$prim restored $n objects (want $((2 * ${#running[@]})) or more)"
+  RD eio none || fail "an object without a good copy"
+  RD again none || fail "an object without a good copy, written again"
+  ok "an error for an object without a good copy"
+  RD good oneold || fail "an object of which one replica has another version"
+  tells "restored .*:oneold:head from osd.${others[1]}"
+  RD eio allold || fail "an object of which the replicas have another version"
+  tells "osd.${others[1]} has another version of .*:allold:head"
+  for o in oneold allold; do RD again $o || fail "$o written again"; done
+  ok "copies at another version are not taken"
+  # The source of the repair hangs, until the map has it down: the read is
+  # answered in the next interval, from the other one.
+  pid=$(cat "build/osd${others[0]}.pid")
+  kill -STOP "$pid"
+  RD good interval || { kill -CONT "$pid"; fail "a read whose repair the interval change cancelled"; }
+  c osd dump | grep -q "^osd.${others[0]} down" || { kill -CONT "$pid"; fail "osd.${others[0]} was not marked down"; }
+  kill -CONT "$pid"
+  tells "restored .*:interval:head from osd.${others[1]}"
+  wait_clean || fail "not clean after osd.${others[0]} hung"
+  ok "an interval change during a repair"
+  n=$(grep -c ": restored " "build/osd$prim.log" || true)
+  for _ in $(seq 20); do  # the next stats
+    told=$(c pg dump osds -f json 2>/dev/null | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+print(sum(o["num_shards_repaired"] for o in d.get("osd_stats", d)))')
+    [[ $told -ge $n ]] && break
+    sleep 1
+  done
+  [[ $told -ge $n ]] || fail "$told repairs in the OSDs' stats (want $n)"
+  ok "$n copies restored, and counted in the OSDs' stats"
+  # No repair on a store that is too full by osd_failsafe_full_ratio.
+  stop "$prim"
+  start_small "$prim" --osd-failsafe-full-ratio 0.0001
+  wait_clean || fail "not clean"
+  RD eio failsafe || fail "a read past the failsafe ratio"
+  tells "cannot read .*:failsafe:head for a client: the OSD is too full"
+  # Nor one for which there is no space: the OSD goes on, without it.
+  total=$(c pg dump osds -f json 2>/dev/null | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+print(max(o["statfs"]["total"] for o in d.get("osd_stats", d)))')
+  stop "$prim"
+  start_small "$prim" --osd-failsafe-full-ratio 0.998
+  wait_clean || fail "not clean"
+  RD good failsafe || fail "a read back under the failsafe ratio"
+  ok "no repair past the failsafe ratio"
+  if ((total > 4 << 30)); then
+    echo "     skipped: a repair without space (stores over 4 GiB take long to fill)"
+  else
+    raise_ratios
+    cores=()  # by OSD id; 1 for those that are not ours
+    for ((o = 0; o <= $(printf '%s\n' "${OSDS[@]}" | sort -n | tail -1); ++o)); do
+      cores+=("$(sed -n 's/^osd\..* listening on .*, \([0-9]*\) cores\{0,1\}$/\1/p' "build/osd$o.log" 2>/dev/null | grep . || echo 1)")
+    done
+    pid=$(cat "build/osd$prim.pid")
+    RD fill $((44 << 20)) "${cores[@]}" | sed 's/^/     filled: /' || fail "cannot fill the OSDs"
+    RD eio large || fail "a read of 64 MiB that there is no space to write again"
+    kill -0 "$pid" 2>/dev/null || fail "osd.$prim ended"
+    tells "cannot read .*:large:head for a client: no space to write it again"
+    RD drain || fail "drain"
+    sleep 3
+    RD good large || fail "a read once there is space again"
+    kill -0 "$pid" 2>/dev/null || fail "osd.$prim ended"
+    ok "a repair without space is an error, and no more"
+  fi
+  RD good large || fail "a large object"
+  scrub_pool || fail "deep scrub did not finish"  # (all that was damaged was read since)
+  read -r e i < <(scrub_errors)
+  [[ $e == 0 && $i == 0 ]] || fail "after the reads: $e errors, $i inconsistent PGs"
+  put_ratios_back || fail "the full ratios are still raised"
+  ok "every copy is repaired"
+  c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1 || true
+  POOL=$main
 fi
 
 if [[ $WHAT == all || $WHAT == absent ]]; then

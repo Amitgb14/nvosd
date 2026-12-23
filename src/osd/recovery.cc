@@ -17,6 +17,7 @@
 #include "common/dout.h"
 #include "common/errno.h"
 #include "include/Context.h"
+#include "osd/full_state.h"
 #include "osd/op_ctx.h"
 #include "osd/osd.h"
 #include "osd/pg.h"
@@ -58,6 +59,7 @@ void PG::cancel_recovery() {
   replies_.cancel_all();
   backfill_started_.clear();
   read_errors_.clear();
+  unrepaired_.clear();
 }
 
 rt::Task<void> PG::commit(ObjectStore::Transaction t) {
@@ -65,6 +67,21 @@ rt::Task<void> PG::commit(ObjectStore::Transaction t) {
   t.register_on_commit(new LambdaContext([ev](int) { ev->set(); }));
   osd_.queue_transaction(*this, std::move(t));
   co_await ev->wait();
+}
+
+rt::Task<int> PG::try_commit(ObjectStore::Transaction t) {
+  struct State {
+    rt::Event done;
+    int r = 0;
+  };
+  auto s = std::make_shared<State>();
+  t.register_on_commit(new LambdaContext([s](int) { s->done.set(); }));
+  osd_.queue_transaction(*this, std::move(t), [s](int r) {
+    s->r = r;
+    s->done.set();
+  });
+  co_await s->done.wait();
+  co_return s->r;
 }
 
 bool PG::should_send_op(pg_shard_t peer, const hobject_t& oid) const {
@@ -110,7 +127,7 @@ rt::Task<std::vector<PushOp>> PG::build_pushes(const hobject_t& oid, eversion_t 
   co_return out;
 }
 
-rt::Task<bool> PG::restore_own_copy(const hobject_t& o) {
+rt::Task<bool> PG::restore_own_copy(const hobject_t& o, int* why) {
   auto alive = alive_;
   uint64_t gen = rec_gen_;
   std::vector<pg_shard_t> from;
@@ -120,15 +137,61 @@ rt::Task<bool> PG::restore_own_copy(const hobject_t& o) {
     if (pm == ps_.get_peer_missing().end() || pm->second.is_missing(head_of(o))) continue;
     from.push_back(s);
   }
+  // Ours is bad in its data only: what else it says holds (the index has
+  // checksums of its own), so another copy that is not at its version is no
+  // copy of it.
+  co_await osd_.store().warm(o);
+  if (!*alive || gen != rec_gen_) co_return false;
+  std::optional<uint64_t> version;
+  if (const auto on = osd_.store().lookup(o)) version = on->version;
   for (auto& s : from) {
-    int r = co_await repair_copy(o, s, whoami_);
+    int r = co_await repair_copy(o, s, whoami_, version);
     if (!*alive || gen != rec_gen_) co_return false;
     if (r == 0) {
       std::cerr << "pg " << pgid_ << ": restored " << o << " from osd." << s.osd << std::endl;
       co_return true;
     }
+    if (r == -E2BIG || r == -ENOSPC) {  // so it would be from any other
+      if (why) *why = r;
+      break;
+    }
   }
   co_return false;
+}
+
+rt::Task<bool> PG::repair_unreadable(hobject_t o, bool in_write) {
+  auto alive = alive_;
+  const uint64_t gen = rec_gen_;
+  auto live = [&] { return *alive && gen == rec_gen_; };
+  // Scrub compares the object as it is: as a write does, wait until it is
+  // done with it. (For an op that writes, it waits already.)
+  while (!in_write && scrub_blocks(o)) {
+    co_await wait_scrub_range();
+    if (!live()) co_return false;
+  }
+  const char* why = "no other OSD has a good copy";
+  bool done = false;
+  // As a client's write: what is left is for deletes.
+  if (osd_.store().used_ratio() >= failsafe_ratio(osd_.cct()->_conf->osd_failsafe_full_ratio)) {
+    why = "the OSD is too full to write it again";
+  } else {
+    if (!in_write) write_started(o);
+    int refused = 0;
+    done = co_await restore_own_copy(o, &refused);
+    if (*alive && !in_write) write_finished(o);
+    if (!live()) co_return false;
+    if (refused == -ENOSPC) why = "no space to write it again";
+    if (refused == -E2BIG) why = "too large to be written again in one transaction";
+  }
+  if (done) {
+    unrepaired_.erase(o);
+    get_clog_error() << pgid_ << " osd." << whoami_.osd << " could not read " << o
+                     << " for a client: repaired from another copy";
+  } else if (unrepaired_.insert(o).second) {  // (clients may go on trying)
+    get_clog_error() << pgid_ << " osd." << whoami_.osd << " cannot read " << o << " for a client: " << why;
+    std::cerr << "pg " << pgid_ << ": cannot read " << o << " for a client: " << why << std::endl;
+  }
+  co_return done;
 }
 
 rt::Task<std::vector<PushOp>> PG::build_good_pushes(const hobject_t& oid, eversion_t v,

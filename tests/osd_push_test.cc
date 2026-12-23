@@ -206,6 +206,135 @@ TEST_F(PushTest, FailedReadIsAReadError) {
   });
 }
 
+// A repair takes only a copy at the version of the one it replaces.
+TEST_F(PushTest, VersionOfAPush) {
+  run([&](Store& s) -> rt::Task<void> {
+    const auto o = obj("v");
+    Txn t;
+    t.write(o, 0, bl("data"));
+    t.set_version(o, 7);
+    EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+    int err = 1;
+    PushOp p = co_await read_push(s, o, eversion_t(3, 4), &err);
+    EXPECT_TRUE(is_at_version(p, 7));
+    EXPECT_FALSE(is_at_version(p, 6));
+    EXPECT_FALSE(is_at_version(p, 8));
+    p.attrset[store::kVersionAttr] = bl("short");
+    EXPECT_FALSE(is_at_version(p, 7));
+    p.attrset.erase(store::kVersionAttr);
+    EXPECT_FALSE(is_at_version(p, 0));
+    EXPECT_FALSE(is_at_version(co_await read_push(s, obj("none"), eversion_t(), &err), 0));
+  });
+}
+
+// Commits t, a Ceph transaction, as the OSD does.
+rt::Task<int> commit(Store& s, ceph::os::Transaction t) {
+  Txn txn;
+  std::string err;
+  EXPECT_EQ(store::from_ceph(t, &txn, &err), 0) << err;
+  co_return co_await s.commit(std::move(txn));
+}
+
+// A repair of data alone: shorter, longer and with other holes than what is
+// there; the rest stays, also an omap that no log record could hold.
+TEST_F(PushTest, ReplacedData) {
+  run([&](Store& s) -> rt::Task<void> {
+    const auto good = obj("good"), bad = obj("bad"), empty = obj("empty");
+    const std::string a(3 * kB, 'a'), b(100, 'b');
+    Txn t;
+    t.write(good, 0, bl(a));
+    t.write(good, 10 * kB, bl(b));
+    t.truncate(good, 11 * kB);
+    t.write(bad, kB, bl(std::string(20 * kB, 'x')));
+    t.setattr(bad, "_k", bl("attr"));
+    t.omap_setheader(bad, bl("header"));
+    t.set_version(bad, 7);
+    t.touch(empty);
+    EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+    std::map<std::string, ceph::bufferlist> omap;
+    for (int i = 0; i < 40; ++i) {  // 2 MB, with a log that takes records of 1 MiB
+      std::map<std::string, ceph::bufferlist> kv{{"k" + std::to_string(100 + i), bl(std::string(50000, 'o'))}};
+      omap.insert(kv.begin(), kv.end());
+      Txn m;
+      m.omap_setkeys(bad, kv);
+      EXPECT_EQ(co_await s.commit(std::move(m)), 0);
+    }
+    const coll_t c(spg_t(pg_t(0, 1), shard_id_t::NO_SHARD));
+    int err = 0;
+    for (auto& from : {good, empty, good}) {
+      PushOp p = co_await read_push(s, from, eversion_t(), &err);
+      ceph::os::Transaction t2;
+      replace_data(p, c, ghobject_t(bad), t2);
+      EXPECT_EQ(co_await commit(s, std::move(t2)), 0);
+      ceph::bufferlist x, y;
+      EXPECT_EQ(co_await s.read_verify(from, &x), 0);
+      EXPECT_EQ(co_await s.read_verify(bad, &y), 0);
+      EXPECT_TRUE(x.contents_equal(y));
+      PushOp q = co_await read_push(s, bad, eversion_t(), &err);
+      EXPECT_EQ(q.data_included, p.data_included);  // the holes, too
+      EXPECT_EQ(q.recovery_info.size, p.recovery_info.size);
+      EXPECT_EQ(q.attrset["_k"].to_str(), "attr");
+      EXPECT_EQ(q.omap_header.to_str(), "header");
+      EXPECT_TRUE(q.omap_entries == omap);
+      EXPECT_TRUE(is_at_version(q, 7));
+    }
+    // All of it in one transaction, as recovery writes it, is refused, and
+    // that changes nothing.
+    PushOp q = co_await read_push(s, bad, eversion_t(), &err);
+    ceph::os::Transaction all;
+    all.remove(c, ghobject_t(bad));
+    replace_data(q, c, ghobject_t(bad), all);
+    all.omap_setkeys(c, ghobject_t(bad), q.omap_entries);
+    EXPECT_EQ(co_await commit(s, std::move(all)), -E2BIG);
+    PushOp still = co_await read_push(s, bad, eversion_t(), &err);
+    EXPECT_TRUE(still.data.contents_equal(q.data));
+    EXPECT_TRUE(still.omap_entries == omap);
+    co_await write(s, obj("later"), 0, "x");
+  });
+}
+
+// A repair for which there is no space is refused, with nothing changed; just
+// enough space, and it is done.
+TEST_F(PushTest, ReplacedDataWithoutSpace) {
+  run([&](Store& s) -> rt::Task<void> {
+    const auto o = obj("o");
+    const std::string data(4 << 20, 'd');
+    co_await write(s, o, 0, data);
+    co_await write(s, o, 0, data.substr(0, kB));  // (two pieces)
+    int err = 0, fill = 0;
+    const PushOp p = co_await read_push(s, o, eversion_t(), &err);
+    auto repair = [&]() -> rt::Task<int> {
+      ceph::os::Transaction t;
+      replace_data(p, coll_t(spg_t(pg_t(0, 1), shard_id_t::NO_SHARD)), ghobject_t(o), t);
+      co_return co_await commit(s, std::move(t));
+    };
+    auto same = [&]() -> rt::Task<void> {
+      ceph::bufferlist b;
+      EXPECT_EQ(co_await s.read_verify(o, &b), 0);
+      EXPECT_TRUE(b.to_str() == data);
+    };
+    int rc = 0;
+    while ((rc = co_await repair()) == 0 && fill < 4000) {
+      co_await same();
+      co_await write(s, obj("fill" + std::to_string(fill++)), 0, std::string(16 * kB, 'f'));
+    }
+    EXPECT_EQ(rc, -ENOSPC);
+    EXPECT_GT(fill, 100);
+    co_await same();
+    // Space for one more: again, and nothing leaked in the refused ones.
+    for (int i = 0; i < 5; ++i) EXPECT_EQ(co_await repair(), -ENOSPC);
+    for (int i = 0; i < 8; ++i) {
+      Txn t;
+      t.remove(obj("fill" + std::to_string(i)));
+      EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+    }
+    EXPECT_EQ(co_await repair(), 0);
+    co_await same();
+    const auto r = co_await s.fsck(true);
+    EXPECT_EQ(r.errors, r.orphans);  // (no collection here)
+  });
+}
+
 TEST(Pushes, OneBadCloneMakesThemAllUnusable) {
   PushOp good, absent, bad;
   absent.attrset[kAbsentAttr];

@@ -94,7 +94,8 @@ and "New" are work.
 | `get_cur_stats`, `get_perf_counters`, `refresh_perf_counters` | `StoreStats` | Map to a Ceph `PerfCounters` |
 | `flush`, `flush_commit` | New | Wait for, or call back after, every commit queued so far |
 | `set_cache_shards`, `flush_cache`, `dump_cache_stats` | Data cache exists | Map onto it |
-| `compact`, `snapshot`, `inject_*_error` | Defaults | `inject_*` later, for Ceph's tests |
+| `compact`, `snapshot` | Defaults | |
+| `inject_data_error`, `inject_mdata_error` | Done | As in BlueStore: only with `bluestore_debug_inject_read_err`, until the object is removed; not yet tried in a Ceph build |
 
 ### Collections
 
@@ -222,15 +223,13 @@ children cover contiguous key ranges.
 
 BlueStore checks a crc32c per 4 KiB block (by default) on every read, and
 says so with `has_builtin_csum() == true`, which lets PrimaryLogPG skip its
-own data digest. nvosd's store keeps one crc32c per allocation, checks it
-at log replay, and does not check reads (DESIGN.md: "Not checked on reads
-yet; deep scrub compares replicas").
+own data digest. nvosd's store keeps a crc32c per 4 KiB block too, and
+checks it at log replay and on every read from the disk
+(`nvstore_verify_reads`, on by default). A bad read is repeated up to three
+times, then it is `-EIO`: Ceph reads another replica and repairs.
 
-- First version: `has_builtin_csum() = false`; Ceph keeps its own data
-  digests, so nothing is lost but some CPU.
-- For parity: per-4 KiB checksums in the extent, checked on read, with
-  `-EIO` on a mismatch (Ceph then reads another replica and repairs). A
-  format change and a CPU cost on reads; measure it.
+- `has_builtin_csum()` is still `false`: Ceph keeps its own data digests,
+  so nothing is lost but some CPU.
 
 ## Memory
 
@@ -451,8 +450,8 @@ Each step ends with something that runs.
    4 bytes per block in the index); with `nvstore_verify_reads` (on by
    default) every block read from disk is checked and a bad one returns
    `-EIO`, which Ceph's OSD handles by reading the object from a replica
-   and rewriting it (not yet tried on the cluster). Blocks written by stores before format 5 are checked only
-   when read whole.
+   and rewriting it (not yet tried on the cluster). A write from before format 5 has one checksum for all its
+   blocks: a read of a part reads and checks them all.
 7. **fsck and repair**, `ceph-objectstore-tool` support, upgrade tests
    between nvstore format versions.
    *Done.* `Store::fsck` checks the index (extents inside their

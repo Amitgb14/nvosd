@@ -17,7 +17,7 @@ in `bench/results/`.
 | Store | Copy-on-write extents, redo log and a B-tree per core; small writes inline in the log | Copy-on-write data, one region of the device per core. Metadata-only log records, written in parallel with the data; transactions committed in the same pass of the reactor share one, and small writes next to each other go to the disk in one. The index (objects, xattrs, extents, omap) is a copy-on-write B+tree on the disk, with what changed since the last checkpoint, and caches of its pages and objects, in memory. A background checkpoint writes the pages on the way to what changed; a mount reads the tree's root and replays the log. See "The index as built". Inline small writes exist but are off: under load they cost about 10%. |
 | Allocation | Not specified | A bitmap in 4 MiB chunks, each free, small or large: writes of 64 KiB or less go to small chunks, larger ones outside them, so small overwrites do not fragment the space large objects need. Large writes take the smallest free extent that holds them (best fit, from trees of free extents kept in step with the bitmap, which stays the truth), outside small chunks first; a write no single extent fits is split over the longest. Freed blocks are reused after the next checkpoint, and an idle store checkpoints within a second (`idle_ckpt_ms`) so freed space shows up in `ceph df` without new writes. |
 | Reads | Not specified | A data cache per core (its size follows `osd_memory_target`; `--cache-mb` fixes it), keyed by disk offset and dropped when blocks are freed: repeat reads need no I/O. Reads return the buffers the disk read into (no copy), from a pool of reused large buffers. |
-| Checksums | crc32c per 4K block, checked on every read | crc32c per data extent in the log record, checked at replay, and handed to the messenger with whole-extent reads so frames need no second pass. Not checked on client reads yet; deep scrub reads every copy from the disk, checks it against these checksums and compares the replicas. |
+| Checksums | crc32c per 4K block, checked on every read | crc32c per data extent in the log record, checked at replay, and handed to the messenger with whole-extent reads so frames need no second pass. Checked on every read from the disk, 4K block by block; a bad read is repeated, then the object is repaired from a replica (see "The store"). Deep scrub reads every copy from the disk, checks it against these checksums and compares the replicas. |
 | Durability | PLP NVMe only, no flush | Three modes: PLP and lab (no flushes), flush (group `fdatasync`). |
 | Full device | Reserves for peering and deletes | The OSD reports its fullest core's region to the cluster, and drops client writes (not deletes) past `osd_failsafe_full_ratio`, as classic OSDs do; those the client would not send again get ENOSPC. It reports nearfull, backfillfull and full to the monitors (`MOSDFull`), so `ceph health` shows OSD_NEARFULL/OSD_FULL and pools are flagged full as with classic OSDs. The index takes its space from the same region as the data and counts as used. The store keeps some of the region (1/64, at most 16 MiB, or more when index entries are large) for checkpoints, and half of that for small commits: past it a commit gets -ENOSPC, and deletes are still taken. |
 | Network | msgr2 on io_uring sockets | Own msgr2 server on the reactor using Ceph's frame code; between OSDs, sessions that survive a connection reset (see "Connections between OSDs"); monitor traffic on Ceph's `MonClient` and `AsyncMessenger`. |
@@ -85,7 +85,7 @@ flight each.
   backfill, kill -9, scrub and repair, 12 thrash rounds); `ceph health`
   shows nearfull and full on nvosd OSDs and clears when space returns.
 
-Next: background defragmentation, checksums checked on reads, RDMA.
+Next: background defragmentation, RDMA.
 
 ## FlashStore (croit) compared, as of 2026-12-21
 
@@ -104,7 +104,7 @@ run here.
 | Disk I/O | io_uring (NVMe passthrough where the kernel allows) or SPDK | libaio with O_DIRECT; io_uring passthrough planned |
 | Store | Per shard: WAL, copy-on-write B+tree, allocator, device queue; data in fresh 4K extents | Per core: copy-on-write data, metadata-only log record, copy-on-write B+tree for the index and omap |
 | Omap | Own LSM engine, RocksDB optional | In the store, no RocksDB |
-| Checksums | Not documented | crc32c per extent, checked at replay and by deep scrub, not on client reads yet |
+| Checksums | Not documented | crc32c per 4K block, checked at replay, on every read from the disk and by deep scrub |
 | Network | Kernel TCP on io_uring, optional RDMA (RoCEv2), zero-copy receive on some NICs | Own msgr2 server on the reactor; RDMA not started |
 | Client fan-out | Not described | Done (M5) with our client |
 | Durability | PLP NVMe only; `--allow-vwc` for lab drives without PLP | `plp`, `lab` or `flush` mode |
@@ -155,8 +155,7 @@ The setups differ, so these numbers do not compare directly with nvosd's.
   fan-out is a step FlashStore does not describe. nvosd's lead there
   still has to hold on several hosts over a real network, on PLP drives
   in `plp` mode.
-- To close the gap: tests on several hosts, checksums checked on reads
-  and a versioned on-disk format, io_uring or SPDK and RDMA, and mixed PGs with classic
+- To close the gap: tests on several hosts, a versioned on-disk format, io_uring or SPDK and RDMA, and mixed PGs with classic
   OSDs for migration.
 
 ### Testing FlashStore next to nvosd
@@ -183,8 +182,7 @@ on the same drives.
 - **Lab use only.** Do not put data you want to keep on it:
   - the on-disk format still changes between commits (a new build may need
     `--mkfs`), with no upgrade path;
-  - checksums are not checked on reads, and deterministic simulation,
-    sanitizers and fuzzing have not run;
+  - deterministic simulation, sanitizers and fuzzing have not run;
   - it has been tested on one host only (all OSDs on one NVMe drive,
     loopback network), mostly in `lab` durability mode (no flushes).
 
@@ -259,11 +257,12 @@ nobody has yet run them from scratch on another machine.
 | Mixed clusters | `scripts/mixed-check.sh` | a pool moved between nvosd and BlueStore OSDs waits, nothing crashes, and it comes back with its data |
 | Unit tests | `rt_test`, `store_test` | runtime and store, including crash and replay |
 | Connections between OSDs | `osd_peers_test`, `net_test` | no message lost, repeated or out of order while connections are cut |
+| Reads | `store_read_test`, `osd_read_repair_test` | damage on the disk in every kind of read, errors that pass or stay, client ops that need a repair first |
 | Scripts | `tests/scripts_test.sh` (in `ctest`) | `test-cluster.sh` and `m4-check.sh` report failures and never delete a running OSD's store; against stubs, no cluster needed |
 | Placement | `scripts/m0-check.sh` | CRUSH placement matches Ceph's |
 | Client capabilities | `scripts/caps-check.sh` | with real cephx keys (read-only, one pool, namespace, object prefix, class methods, pool tag, `profile rbd`): what a key allows works, the rest gets EPERM; and `nvosd-bad-client` sends what no Ceph client would (messages cut short, a PG's own object, another client's id, a write over a clone) |
 | RBD | `scripts/m3-check.sh` (pools `nvrbd`, `nvsnap`) | librbd, locks, watch/notify, snapshots |
-| Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9 of one OSD and of all at once, scrub, a primary with unreadable copies, a recovery source without the object, resent writes, thrash (with `mon_osd_min_down_reporters` at 1 meanwhile, put back after); every object checked against a model. With `M4_CUT=100` the OSDs also cut the connections between them at random meanwhile |
+| Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9 of one OSD and of all at once, scrub, a primary with unreadable copies, client reads of damaged copies, a recovery source without the object, resent writes, thrash (with `mon_osd_min_down_reporters` at 1 meanwhile, put back after); every object checked against a model. With `M4_CUT=100` the OSDs also cut the connections between them at random meanwhile |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
 | Fan-out | `build/nvosd/tools/bench/nvosd-bench --pool nv3 --qd 1 --mode both` | with and without client fan-out |
 | Load | `rados bench`, `rbd bench` | throughput; deep-scrub the pool afterwards |
@@ -279,7 +278,7 @@ per-stage latency every few seconds.
 2. A container image or packages, so testers need not build Ceph.
 3. CI: build, unit tests and the M3/M4 checks on every commit, with
    sanitizer builds.
-4. Checksums checked on reads, and a versioned on-disk format.
+4. A versioned on-disk format.
 5. Tests on several hosts over a real network, and on power-loss-protected
    NVMe in `plp` mode.
 
@@ -411,8 +410,26 @@ else (B-tree, allocation, extent placement) is kept off this path.
 - **B-tree**: one per shard; holds collections, object metadata (onodes),
   xattrs, omap, extent maps, PG log and info, allocator state. Updated in
   memory, written at checkpoints; the log is replayed after a crash.
-- **Checksums**: crc32c per 4K block, checked on every read; a mismatch is
-  an error the PG recovers from a replica (and scrub repairs).
+- **Checksums**: crc32c per 4K block, checked on every read from the disk
+  (`StoreOptions::verify_reads`), also of index pages and of data still in the
+  log. A read that fails or does not match is repeated up to three times
+  (`read_retries`): some errors are of the read, not of the data. The OSD says
+  in its log how many were good then (a device to look at). Nothing of a bad
+  read gets to the caller or into the data cache.
+  - *Data that stays bad*: when a client's op needs it (a read, a compare, a
+    class method), the primary writes its copy again from another OSD's that
+    is at the same version, and runs the message's ops again from the start.
+    The client gets `EIO` when no other copy is good, or when the store is
+    past `osd_failsafe_full_ratio` or does not take the repair (no space);
+    this never stops the OSD, and the cluster log says why. Only the data is
+    replaced: xattrs and omap have checksums of their own. Blocks that a read does not need are not looked at. A repaired
+    clone no longer shares blocks with its head. Repairs are in the cluster
+    log and in the OSD's `num_shards_repaired`, for which the monitors warn
+    (`OSD_TOO_MANY_REPAIRS`). Recovery and scrub repair the same way.
+  - *An index page that stays bad* (xattrs, omap, object metadata) stops the
+    OSD: it cannot tell what it does not know. The others go on without it.
+  - *Tests* inject errors that pass or stay with `Store::inject_data_error`
+    and `inject_index_error`; there is none, and no cost, unless asked for.
 - **Space**: reserves so peering and deletes can still run when the device
   is full.
 

@@ -114,6 +114,7 @@ class OpCtx {
   uint64_t user_version = 0;
   bool writes = false;
   uint64_t data_writes = 0;  // write ops, for stats
+  bool read_error = false;   // some of the object's data could not be read
 
   // Effects that take place once the message has succeeded.
   std::vector<WatchConnect> watch_connects;
@@ -229,7 +230,9 @@ class OpCtx {
     if (!on) return 0;
     uint64_t end = std::min(size, on->size);
     if (off >= end) return 0;
-    return store.read_now(oid, off, std::min(len, end - off), out);
+    const int r = store.read_now(oid, off, std::min(len, end - off), out);
+    read_error |= r == -EIO;
+    return r;
   }
 
   // ---- omap (reads: state before the message)

@@ -155,6 +155,11 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // change, PG gone, or it cannot be recovered now). Once it is recovered, by
   // this call or later, Osd::object_readable is called.
   rt::Task<int> recover_object(const hobject_t& oid);
+  // Our copy of o (a head or a clone) cannot be read, for a client's op that
+  // holds the lock of its head: write it again from another shard's. True when
+  // that is done. in_write: the op is counted by write_started().
+  rt::Task<bool> repair_unreadable(hobject_t o, bool in_write);
+  std::set<hobject_t> unrepaired_;  // those it could not, and said so in this interval
   // Messages from peers (the map epoch already reached).
   void handle_push(ceph::ref_t<MOSDPGPush> m);
   void handle_push_reply(ceph::ref_t<MOSDPGPushReply> m);
@@ -300,6 +305,9 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void deliver(ceph::ref_t<M> m);
   void cancel_recovery();
   rt::Task<void> commit(ObjectStore::Transaction t);
+  // The same for one that the store may refuse: 0, or -E2BIG or -ENOSPC and
+  // nothing is changed.
+  rt::Task<int> try_commit(ObjectStore::Transaction t);
   rt::Task<void> recovery_loop();
   rt::Task<void> backfill_loop();
   rt::Task<int> do_recover_object(const hobject_t& oid);
@@ -316,7 +324,9 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // shard has a good one, the pushes say so (see push.h).
   rt::Task<std::vector<PushOp>> build_good_pushes(const hobject_t& oid, eversion_t v,
                                                   bool must_exist);
-  rt::Task<bool> restore_own_copy(const hobject_t& o);
+  // *why, if given and it is not done: 0 for want of a good copy, else why the
+  // store refused it.
+  rt::Task<bool> restore_own_copy(const hobject_t& o, int* why = nullptr);
   // Write pushed objects (replacing ours) into t; *absent if the source
   // did not have the object.
   bool owns(const hobject_t& o) const;
@@ -337,7 +347,10 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // ---- scrub (scrub.cc)
   rt::Task<void> scrub_loop(bool deep, bool repair);
   rt::Task<ScrubMap> build_scrub_map(hobject_t start, hobject_t end, bool deep);
-  rt::Task<int> repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t bad);
+  // version: given when only the data of our copy is bad. auth's must be at
+  // it, and only the data is taken.
+  rt::Task<int> repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t bad,
+                            std::optional<uint64_t> version = std::nullopt);
   bool scrub_active_ = false;
   bool scrub_queued_ = false, scrub_deep_queued_ = false, scrub_repair_queued_ = false;
   hobject_t scrub_begin_, scrub_end_;               // the chunk writes wait for

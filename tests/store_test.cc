@@ -1258,8 +1258,8 @@ TEST_F(StoreTest, IdleCheckpointWaitOutlivesTheStore) {
 
 // A read that returns whole extents carries their stored crc32c in the
 // buffers' crc cache, so the messenger's frame crc needs no pass over the
-// data. Partial extents and lengths that are not whole blocks (the stored
-// crc covers the zero padding) are computed as before.
+// data. So do whole blocks of an extent. Parts of blocks (the stored crc
+// covers the rest of the block too) are computed as before.
 TEST_F(StoreTest, WholeExtentReadsCarryTheirCrc) {
   run([&]() -> rt::Task<void> {
     EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
@@ -1299,7 +1299,7 @@ TEST_F(StoreTest, WholeExtentReadsCarryTheirCrc) {
     co_await check("one", one, 1);
     co_await check("two", two, 2);
     co_await check("odd", odd, 0);
-    co_await check("over", over, 0);
+    co_await check("over", over, 1);  // the block before what was written over
     ceph::buffer::track_cached_crc(false);
     co_await s->close();
   });
