@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 # Fills a pool until its OSDs take no more. Runs in the test
 # cluster's mon container (podman cp it there first).
-#   full-fill.py POOL fill KIND SECONDS   writes, 32 at a time, until they get
-#                                         ENOSPC or wait for 5 s, or for SECONDS.
+#   full-fill.py POOL fill KIND SECONDS [COUNT]
+#                                         writes, 32 at a time, until they get
+#                                         ENOSPC or wait for 5 s, or for SECONDS,
+#                                         or COUNT objects.
 #                                         KIND: tiny (omap, 1000 keys of 100
 #                                         bytes an op), mid (omap, 4 of 64 KiB),
 #                                         large (omap, one of 2 MiB), data (4 MiB
 #                                         writes), small (4 KiB writes) or mix
+#   full-fill.py POOL giant MIB           one object with so much omap
+#   full-fill.py POOL touch               a small change to it
 #   full-fill.py POOL churn SECONDS       on the full pool, with FULL_TRY:
 #                                         writes the same again, and new objects
-#   full-fill.py POOL delete PERCENT      deletes that part of the objects
+#   full-fill.py POOL delete PERCENT [KIND]  deletes that part of the objects (of KIND)
 #   full-fill.py POOL verify              what was acked is there, and nothing else
 # The state (what was acked) is /tmp/full-POOL.json. Exit 2: no op was refused.
 import atexit, errno, hashlib, json, os, random, sys, threading, time
@@ -35,6 +39,27 @@ def omap(kind, seed):
     n, size = KINDS[kind]
     r = random.Random(seed)
     return [f"{seed:08x}-{i:05d}" for i in range(n)], [r.randbytes(size) for _ in range(n)]
+
+
+def giant(i):
+    return f"g{i:06d}", random.Random(i).randbytes(1 << 20)
+
+
+def giant_ok(name, mib):
+    after, i = "", 0
+    while True:
+        with rados.ReadOpCtx() as op:
+            it, _ = io.get_omap_vals(op, after, "", 4)
+            io.operate_read_op(op, name)
+            got = list(it)
+        for kv in got:
+            if kv[0] != "touched":
+                if tuple(kv) != giant(i):
+                    return False
+                i += 1
+        if not got:
+            return i == mib
+        after = got[-1][0]
 
 
 def data(kind, seed):
@@ -85,9 +110,10 @@ def says(res):
 if cmd == "fill":
     kind, end = sys.argv[3], time.time() + float(sys.argv[4])
     refused, res = False, {}
+    last = st["n"] + int(sys.argv[5]) if len(sys.argv) > 5 else float("inf")
 
     def jobs():
-        while time.time() < end and not refused:
+        while time.time() < end and not refused and st["n"] < last:
             st["n"] += 1
             k = kind if kind != "mix" else random.Random(st["n"]).choice(["tiny", "mid", "large", "data", "small"])
             yield f"{k}-{st['n']}", k, st["n"], 0
@@ -97,6 +123,15 @@ if cmd == "fill":
     save()
     print(f"fill {kind}: {says(res)}")
     sys.exit(0 if refused else 2)
+elif cmd in ("giant", "touch"):
+    name, was = "giant", st["objs"].get("giant", ["giant", 0, "ok"])[1]
+    more = [giant(i) for i in range(int(sys.argv[3]))] if cmd == "giant" else [("touched", b"1")]
+    for i in range(0, len(more), 4):
+        with rados.WriteOpCtx() as op:
+            io.set_omap(op, *zip(*more[i : i + 4]))
+            io.operate_write_op(op, name)
+    st["objs"][name] = ["giant", len(more) if cmd == "giant" else was, "ok"]
+    save()
 elif cmd == "churn":
     end, rng = time.time() + float(sys.argv[3]), random.Random(st["n"])
     names = [n for n, o in st["objs"].items() if o[2] == "ok"]
@@ -118,7 +153,7 @@ elif cmd == "churn":
     save()
     print(f"churn: {says(res)}")
 elif cmd == "delete":
-    names = sorted(st["objs"])
+    names = sorted(n for n, o in st["objs"].items() if len(sys.argv) < 5 or o[0] == sys.argv[4])
     names = names[: len(names) * int(sys.argv[3]) // 100]
     t0, slow = time.time(), 0
     for n in names:
@@ -145,7 +180,9 @@ elif cmd == "verify":
         if n not in there:
             bad += state == "ok"
             continue
-        if kind in KINDS:
+        if kind == "giant":
+            ok = giant_ok(n, seed)
+        elif kind in KINDS:
             with rados.ReadOpCtx() as op:
                 it, _ = io.get_omap_vals(op, "", "", 10000)
                 io.operate_read_op(op, n)

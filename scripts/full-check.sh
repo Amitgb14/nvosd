@@ -10,13 +10,16 @@
 #   toofull   recovery and backfill to an OSD past the full ratios wait as
 #             recovery_toofull and backfill_toofull, also when it gets there
 #             during the backfill, and go on when there is room
-#   scripts/full-check.sh [KIND... | toofull | all]   (default all)
+#   noroom    the same two states when only the store says that there is no room:
+#             an object that does not fit beside its old copy, with the OSD far
+#             from any ratio. The other objects arrive all the same
+#   scripts/full-check.sh [KIND... | toofull | noroom | all]   (default all)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 KINDS=(tiny mid large data small mix)
 WHAT=("$@")
 ((${#WHAT[@]})) || WHAT=(all)
-[[ ${WHAT[*]} != all ]] || WHAT=("${KINDS[@]}" toofull)
+[[ ${WHAT[*]} != all ]] || WHAT=("${KINDS[@]}" toofull noroom)
 SECONDS_TO_FILL=${FULL_FILL_SECONDS:-120}
 c() { timeout 60 podman exec nvosd-mon ceph "$@"; }
 F() { timeout "$1" podman exec nvosd-mon python3 /tmp/full-fill.py "${@:2}"; }
@@ -65,7 +68,10 @@ pool() {  # NAME PGS
   [[ $(c osd pool get "$1" size) == "size: 3" ]] || fail "pool $1 has no three copies"
   c osd pool application enable "$1" check >/dev/null 2>&1 || true
 }
-drop_pool() { c osd pool rm "$1" "$1" --yes-i-really-really-mean-it >/dev/null 2>&1 || fail "removing pool $1"; }
+drop_pool() {
+  c osd pool rm "$1" "$1" --yes-i-really-really-mean-it >/dev/null 2>&1 || fail "removing pool $1"
+  podman exec nvosd-mon rm -f "/tmp/full-$1.json"  # what was acked, for a next one of that name
+}
 below() { (($(used) < $1)); }
 
 podman cp scripts/full-fill.py nvosd-mon:/tmp/full-fill.py
@@ -110,7 +116,7 @@ toofull() {
   until_ 60 "clean" clean
   scripts/test-cluster.sh nvosd-stop "$v" >/dev/null
   away toofull
-  F 60 toofull fill mid 1 || [[ $? == 2 ]] || fail "writes with osd.$v away"
+  F 60 toofull fill mid 40 1500 || [[ $? == 2 ]] || fail "writes with osd.$v away"
   ratios 0.01 0.01 0.01
   until_ 30 "the OSDs are full" full
   scripts/test-cluster.sh nvosd-start "$v" "${RETRY[@]}" >/dev/null || fail "start of osd.$v"
@@ -125,16 +131,20 @@ toofull() {
   until_ 60 "clean" clean
   scripts/test-cluster.sh nvosd-stop "$v" >/dev/null
   away toofull
-  F 60 toofull fill small 2 || [[ $? == 2 ]] || fail "writes with osd.$v away"
+  F 80 toofull fill small 60 60000 || [[ $? == 2 ]] || fail "writes with osd.$v away"
   ratios 0.01 0.01 0.95
   scripts/test-cluster.sh nvosd-start "$v" "${RETRY[@]}" "${SMALL[@]}" >/dev/null || fail "start of osd.$v"
   until_ 40 "backfill_toofull" pgs_say backfill_toofull
   alive "backfill to a full OSD"
-  # And while it runs: room again, and gone once some of it is done.
-  restore
-  for _ in $(seq 100); do pgs_say backfilling && break; sleep 0.1; done
-  ratios 0.01 0.01 0.95
-  for _ in $(seq 20); do { clean || pgs_say backfill_toofull; } && break; sleep 0.5; done
+  # And while it runs: room for a moment at a time, less than a backfill takes
+  # and long enough for a try (every 3 s) to fall into one.
+  for _ in $(seq 12); do
+    c osd set-backfillfull-ratio 0.90 >/dev/null 2>&1
+    sleep 1.2
+    c osd set-backfillfull-ratio 0.01 >/dev/null 2>&1
+    sleep 1
+    if clean || grep -q "backfill stops: too full" "build/osd$v.log"; then break; fi
+  done
   if grep -q "backfill stops: too full" "build/osd$v.log"; then ok "a backfill under way stops as backfill_toofull"
   else echo "     (the backfill was over before the ratio changed)"; fi
   alive "a backfill under way"
@@ -145,10 +155,54 @@ toofull() {
   ok "backfill to a full OSD waits as backfill_toofull"
 }
 
+# How many objects of the pool some OSD has not.
+missing() { c pg ls-by-pool "$1" -f json | python3 -I -c 'import json, sys; print(sum(p["stat_sum"]["num_objects_degraded"] for p in json.load(sys.stdin)["pg_stats"]))'; }
+# (All objects of a backfill count as degraded until it is done.)
+only_one_left() {
+  if [[ $1 == recovery ]]; then [[ $(missing noroom) == 1 ]]
+  else grep -qE "backfill of osd.$2 stalled, 1[0-9][0-9] objects pushed, 1 not" build/osd*.log; fi
+}
+no_longer() { ! pgs_say "$1"; }
+
+noroom() {
+  local v=${OSDS[2]} o what mib
+  for what in recovery backfill; do
+    local opts=("${SMALL[@]}")
+    [[ $what == backfill ]] || opts=(--osd-min-pg-log-entries 100000 --osd-max-pg-log-entries 100000)
+    for o in "${OSDS[@]}"; do restart "$o" "${opts[@]}"; done
+    pool noroom 1
+    until_ 60 "clean" clean
+    # A quarter of the store for the object, and half of it for data.
+    mib=$(c osd df -f json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["nodes"][0]["kb"] // 1024)')
+    F 100 noroom giant $((mib / 4)) || fail "the large object"
+    F 60 noroom fill data 50 $((52 * mib / 400)) && fail "writes were refused" || [[ $? == 2 ]] || fail "writes"
+    until_ 60 "clean" clean
+    scripts/test-cluster.sh nvosd-stop "$v" >/dev/null
+    away noroom
+    F 60 noroom touch || fail "a write to the large object"
+    F 60 noroom fill small 20 60 || [[ $? == 2 ]] || fail "writes with osd.$v away"
+    sleep 3
+    echo "     $(used)% used before the $what"
+    scripts/test-cluster.sh nvosd-start "$v" "${RETRY[@]}" "${opts[@]}" >/dev/null || fail "start of osd.$v"
+    until_ 60 "${what}_toofull" pgs_say "${what}_toofull"
+    grep -q "cannot store .*giant.*no room" "build/osd$v.log" || fail "$what: osd.$v did not refuse the object for want of room"
+    until_ 90 "$what: the other objects are there" only_one_left "$what" "$v"
+    alive "$what of an object with no room for it"
+    F 60 noroom delete 100 data || fail "deletes"
+    until_ 150 "$what: clean once there is room" clean
+    until_ 10 "$what: no longer toofull" no_longer toofull
+    F 200 noroom verify || fail "$what: data"
+    alive "$what"
+    drop_pool noroom
+    until_ 60 "the space is back" below 30
+    ok "$what of an object with no room for it waits as ${what}_toofull"
+  done
+}
+
 for w in "${WHAT[@]}"; do
-  if [[ $w == toofull ]]; then toofull
+  if [[ $w == toofull || $w == noroom ]]; then "$w"
   elif [[ " ${KINDS[*]} " == *" $w "* ]]; then fill "$w"
-  else echo "unknown: $w (one of ${KINDS[*]} toofull all)"; exit 1; fi
+  else echo "unknown: $w (one of ${KINDS[*]} toofull noroom all)"; exit 1; fi
 done
 if grep -h "store commit failed" build/osd*.log; then fail "a commit failed"; fi
 echo "all checks passed"
