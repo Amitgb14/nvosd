@@ -2,6 +2,7 @@
 # Client side of pg-log-check.sh: objects with the longest names there may be, no
 # data and one xattr. Runs where the test cluster's librados is.
 #   pg-log-check.py POOL make SET COUNT   creates COUNT objects
+#   pg-log-check.py POOL again SET COUNT  gives them another xattr
 #   pg-log-check.py POOL check SET COUNT  each is there, with its xattr
 #   pg-log-check.py POOL gone SET COUNT   none is there
 #   pg-log-check.py POOL drop SET COUNT   removes them
@@ -22,13 +23,15 @@ def key(i):
     return n + "n" * (2048 - len(n))
 
 
-if cmd in ("make", "drop"):
+if cmd in ("make", "again", "drop"):
     running = []
     for i in range(count):
         with rados.WriteOpCtx() as op:
             if cmd == "make":
                 op.new(rados.LIBRADOS_CREATE_IDEMPOTENT)
                 op.set_xattr("i", str(i).encode())
+            elif cmd == "again":
+                op.set_xattr("i", b"again")
             else:
                 op.remove()
             running.append(io.operate_aio_write_op(op, key(i)))
