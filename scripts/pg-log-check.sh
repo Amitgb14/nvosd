@@ -5,7 +5,7 @@
 #   behind     an OSD that missed 7000 writes merges their log entries, and has all
 #              the objects missing; twice as much as a transaction takes
 #   primary    it is the primary, and gets the log from another OSD
-#   divergent  9000 objects of which a lost OSD has versions that nobody else has:
+#   divergent  7600 objects of which a lost OSD has versions that nobody else has:
 #              when it is back they go, with their log entries, and it gets the others'
 #              (Not objects that only it had: recovery does not get done with those,
 #              however few: submit_write() logs another prior version than Ceph's.)
@@ -111,8 +111,19 @@ new_pool() {
   PG=$(c osd map $POOL x -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["pgid"])')
   affinity "$A"
   wait_clean "a new pool"
+  # The old one's objects go in the background, and these stores are small.
+  for _ in $(seq 60); do ! in_use && return; sleep 1; done
+  fail "the objects of the pool before are still there"
+}
+# Whether an OSD (it reports its fullest core) has more in use than at the start,
+# and 10% of its space.
+in_use() {
+  c osd df -f json | python3 -I -c '
+import json, sys
+sys.exit(not max(n["utilization"] for n in json.load(sys.stdin)["nodes"]) > '"${EMPTY:-101}"')'
 }
 new_pool
+EMPTY=$(c osd df -f json | python3 -I -c 'import json,sys; print(max(n["utilization"] for n in json.load(sys.stdin)["nodes"]) + 10)')
 
 restart_with() {
   EXTRA=("$@")
@@ -120,8 +131,8 @@ restart_with() {
   for o in "${OSDS[@]}"; do start "$o"; done
   wait_clean "a restart"
 }
-# As many entries as the default allows at most; with many PGs it keeps fewer.
-LONG=(--osd-min-pg-log-entries 10000 --osd-max-pg-log-entries 10000)
+# All of a step's entries, whatever the number of PGs makes of the default.
+LONG=(--osd-min-pg-log-entries 8000 --osd-max-pg-log-entries 8000)
 
 if [[ $WHAT == all || $WHAT == behind ]]; then
   stop "$X"
@@ -146,10 +157,11 @@ if [[ $WHAT == all || $WHAT == primary ]]; then
 fi
 if [[ $WHAT == all || $WHAT == divergent ]]; then
   restart_with "${LONG[@]}"
-  py make lost 9000 || fail "writes"
+  new_pool
+  py make lost 7600 || fail "writes"
   stop "$A"; stop "$B"  # osd.$X alone takes writes that nobody will have
   wait_active "osd.$X alone"
-  py again lost 9000 || fail "writes to osd.$X alone"
+  py again lost 7600 || fail "writes to osd.$X alone"
   stop "$X"
   start "$A"; start "$B"
   c osd lost "$X" --yes-i-really-mean-it >/dev/null 2>&1
@@ -159,11 +171,12 @@ if [[ $WHAT == all || $WHAT == divergent ]]; then
   wait_clean divergent; large "$X" divergent
   scrub divergent
   py check kept 100 || fail "divergent: objects"
-  py check lost 9000 || fail "divergent: objects written by osd.$X alone"
-  ok "9000 divergent objects"
+  py check lost 7600 || fail "divergent: objects written by osd.$X alone"
+  ok "7600 divergent objects"
 fi
 if [[ $WHAT == all || $WHAT == killed ]]; then
   restart_with
+  new_pool
   stop "$X"
   py make killed 7000 || fail "writes"
   cut=0
@@ -202,10 +215,10 @@ fi
 if [[ -n $OLD && ( $WHAT == all || $WHAT == older ) ]]; then
   restart_with "${LONG[@]}"
   new_pool
-  py make older 9000 || fail "writes"
+  py make older 7600 || fail "writes"
   stop "$A"; stop "$B"
   wait_active "osd.$X alone"
-  py again older 9000 || fail "writes to osd.$X alone"
+  py again older 7600 || fail "writes to osd.$X alone"
   stop "$X"
   cp --sparse=always "$D/osd/$X/block" "$D/osd/$X/block.before"
   start "$A"; start "$B"
@@ -258,7 +271,7 @@ if [[ -n $OLD && ( $WHAT == all || $WHAT == older ) ]]; then
   wait_clean older
   scrub older
   py check kept2 100 || fail "older: objects"
-  py check older 9000 || fail "older: objects written by osd.$X alone"
+  py check older 7600 || fail "older: objects written by osd.$X alone"
   ok "an older build in between (try $hit); it stopped: $(grep -m1 'commit failed' build/osd-older.log | cut -c1-100)"
 fi
 echo "PG log check passed"
