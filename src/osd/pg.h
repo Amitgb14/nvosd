@@ -159,6 +159,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // holds the lock of its head: write it again from another shard's. True when
   // that is done. in_write: the op is counted by write_started().
   rt::Task<bool> repair_unreadable(hobject_t o, bool in_write);
+  std::set<hobject_t> unrepaired_;  // those it could not, and said so in this interval
   // Messages from peers (the map epoch already reached).
   void handle_push(ceph::ref_t<MOSDPGPush> m);
   void handle_push_reply(ceph::ref_t<MOSDPGPushReply> m);
@@ -336,7 +337,6 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   PendingReplies replies_;
   std::map<hobject_t, std::shared_ptr<rt::Event>> recovering_;
   std::set<std::pair<hobject_t, int>> read_errors_;  // of which OSD; logged in this interval
-  std::set<hobject_t> unrepaired_;  // that repair_unreadable() could not; logged in this interval
   std::map<pg_shard_t, hobject_t> backfill_started_;  // per target: pushed up to
 
   // ---- scrub (scrub.cc)
