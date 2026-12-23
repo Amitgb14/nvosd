@@ -48,6 +48,13 @@ class WatchRegistry {
   // After a message succeeded: its watch, unwatch, notify and ack effects.
   void apply(const OpCtx& ctx, const entity_name_t& who, std::shared_ptr<net::Msgr2Conn> conn);
 
+  // The same for a message whose write is in the PG log already, so that its
+  // ops do not run again: what they did to the client's watches.
+  void apply_logged(const MOSDOp& m, const hobject_t& oid, uint32_t default_timeout,
+                    std::shared_ptr<net::Msgr2Conn> conn);
+  // What a WATCH op registers, if it does.
+  static std::optional<WatchConnect> registers(const ceph_osd_op& op, uint32_t default_timeout);
+
   // apply()'s steps, one effect each.
   void unwatch(const hobject_t& oid, const entity_name_t& who, uint64_t cookie);
   void connect(const hobject_t& oid, const entity_name_t& who, const WatchConnect& wc,

@@ -45,6 +45,28 @@ void WatchRegistry::apply(const OpCtx& ctx, const entity_name_t& who,
   for (auto& a : ctx.notify_acks) ack(ctx.oid, who, a);
 }
 
+std::optional<WatchConnect> WatchRegistry::registers(const ceph_osd_op& op, uint32_t default_timeout) {
+  const uint32_t timeout = op.watch.timeout ? op.watch.timeout : default_timeout;
+  switch (op.watch.op) {
+    case CEPH_OSD_WATCH_OP_WATCH:
+    case CEPH_OSD_WATCH_OP_RECONNECT:
+      return WatchConnect{op.watch.cookie, timeout, true};
+    case CEPH_OSD_WATCH_OP_LEGACY_WATCH:
+      return WatchConnect{op.watch.cookie, timeout, false};
+    default:
+      return std::nullopt;
+  }
+}
+
+void WatchRegistry::apply_logged(const MOSDOp& m, const hobject_t& oid, uint32_t default_timeout,
+                                 std::shared_ptr<net::Msgr2Conn> conn) {
+  for (auto& o : m.ops) {
+    if (o.op.op != CEPH_OSD_OP_WATCH) continue;
+    if (auto wc = registers(o.op, default_timeout)) connect(oid, m.get_source(), *wc, conn);
+    if (o.op.watch.op == CEPH_OSD_WATCH_OP_UNWATCH) unwatch(oid, m.get_source(), o.op.watch.cookie);
+  }
+}
+
 void WatchRegistry::unwatch(const hobject_t& oid, const entity_name_t& who, uint64_t cookie) {
   auto ow = watches_.find(oid);
   if (ow == watches_.end()) return;

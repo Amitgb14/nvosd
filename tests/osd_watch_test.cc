@@ -547,6 +547,45 @@ TEST_F(WatchTest, WatcherKeepsItsAddress) {
 // A dead, blocklisted client does not hold up a notify; a connected one is
 // told. Not another client with the same IP, nor one whose socket has the port
 // in the entry.
+// A watch whose message also wrote (an old lock's address), and was cancelled
+// by a new interval after the write was in the log: its ops do not run again.
+TEST_F(WatchTest, WatchesOfALoggedMessage) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await session("127.0.0.1:0/77");
+    auto logged = [&](std::vector<std::pair<int, uint64_t>> ops, uint32_t timeout = 0) {
+      spg_t pg(pg_t(0, 1));
+      auto m = ceph::make_message<MOSDOp>(0, 1, oid, pg, 1, 0, 0);
+      m->get_header().src = w1;
+      m->ops.resize(ops.size() + 1);
+      m->ops.back().op.op = CEPH_OSD_OP_CREATE;
+      for (size_t i = 0; i < ops.size(); ++i) {
+        m->ops[i].op.op = CEPH_OSD_OP_WATCH;
+        m->ops[i].op.watch.op = ops[i].first;
+        m->ops[i].op.watch.cookie = ops[i].second;
+        m->ops[i].op.watch.timeout = timeout;
+      }
+      reg.apply_logged(*m, oid, 33, s->osd);
+      obj_list_watch_response_t l;
+      reg.list(oid, &l);
+      std::map<uint64_t, uint32_t> r;  // cookie, timeout
+      for (auto& e : l.entries) {
+        EXPECT_EQ(e.name, w1);
+        EXPECT_EQ(e.addr.get_legacy_str(), "127.0.0.1:0/77");
+        r[e.cookie] = e.timeout_seconds;
+      }
+      return r;
+    };
+    using R = std::map<uint64_t, uint32_t>;
+    EXPECT_EQ(logged({}), R{});
+    EXPECT_EQ(logged({{CEPH_OSD_WATCH_OP_PING, 1}}), R{});
+    EXPECT_EQ(logged({{CEPH_OSD_WATCH_OP_WATCH, 1}}), (R{{1, 33}}));
+    EXPECT_EQ(logged({{CEPH_OSD_WATCH_OP_WATCH, 1}}), (R{{1, 33}}));  // twice
+    EXPECT_EQ(logged({{CEPH_OSD_WATCH_OP_RECONNECT, 2}, {CEPH_OSD_WATCH_OP_LEGACY_WATCH, 3}}, 7),
+              (R{{1, 33}, {2, 7}, {3, 7}}));
+    EXPECT_EQ(logged({{CEPH_OSD_WATCH_OP_UNWATCH, 1}, {CEPH_OSD_WATCH_OP_UNWATCH, 9}}), (R{{2, 7}, {3, 7}}));
+  });
+}
+
 TEST_F(WatchTest, BlocklistedWatchersAreDropped) {
   run([&]() -> rt::Task<void> {
     for (bool alive : {false, true}) {

@@ -38,9 +38,16 @@ int cls_lock_call(const std::string& method, const ceph::bufferlist& in,
 
 // Older builds stored a locker's socket address (IP:port/0) where Ceph stores
 // the client's own (IP:0/nonce). Such a locker looks dead to librbd, as no
-// watcher has its address, and to blocklist it fences nobody. In a reply of
-// get_info, put the client's own address in its place, if own_addr knows it:
-// librbd watches the object that it locks.
+// watcher has its address, and to blocklist it fences nobody.
+//
+// So the stored address is replaced while the client is there to say its own:
+// in every lock that o.client has on the object. True if one was changed.
+bool cls_lock_own_addr(ClsObject& o);
+
+// Until then, in a reply of get_info: the client's own address, if own_addr
+// knows it (librbd watches the object that it locks), else a blank one. librbd
+// and krbd do not break the lock of a locker with a blank address (EBUSY), as
+// they could not fence it.
 void cls_lock_fix_addrs(ceph::bufferlist* reply,
                         const std::function<std::optional<entity_addr_t>(const entity_name_t&)>& own_addr);
 

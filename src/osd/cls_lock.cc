@@ -98,7 +98,38 @@ int remove_locker(ClsObject& o, const std::string& name, const entity_name_t& wh
   return 0;
 }
 
+// Only the client's address has a nonce, only a socket's a port.
+bool is_socket_addr(const entity_addr_t& a) { return a.is_ip() && a.get_port() && !a.get_nonce(); }
+
 }  // namespace
+
+bool cls_lock_own_addr(ClsObject& o) {
+  entity_addr_t own = o.client_addr;
+  own.set_type(entity_addr_t::TYPE_LEGACY);
+  if (!o.exists || own.is_blank_ip() || is_socket_addr(own)) return false;
+  bool any = false;
+  for (auto& n : o.xattr_names()) {
+    if (!n.starts_with(kPrefix)) continue;
+    auto bl = o.getxattr(n);
+    if (!bl) continue;
+    lock_info_t info;
+    try {
+      auto p = bl->cbegin();
+      decode(info, p);
+    } catch (const ceph::buffer::error&) {
+      continue;  // an attribute that only has such a name
+    }
+    bool changed = false;
+    for (auto& [id, l] : info.lockers) {
+      if (id.locker != o.client || !is_socket_addr(l.addr)) continue;
+      l.addr = own;
+      changed = true;
+    }
+    if (changed) write_lock(o, n.substr(strlen(kPrefix)), info);
+    any |= changed;
+  }
+  return any;
+}
 
 void cls_lock_fix_addrs(ceph::bufferlist* reply,
                         const std::function<std::optional<entity_addr_t>(const entity_name_t&)>& own_addr) {
@@ -111,11 +142,9 @@ void cls_lock_fix_addrs(ceph::bufferlist* reply,
   }
   bool changed = false;
   for (auto& [id, l] : info.lockers) {
-    if (!l.addr.is_ip() || !l.addr.get_port() || l.addr.get_nonce()) continue;
-    auto a = own_addr(id.locker);
-    if (!a) continue;
-    a->set_type(entity_addr_t::TYPE_LEGACY);
-    l.addr = *a;
+    if (!is_socket_addr(l.addr)) continue;
+    l.addr = own_addr(id.locker).value_or(entity_addr_t());
+    l.addr.set_type(entity_addr_t::TYPE_LEGACY);
     changed = true;
   }
   if (!changed) return;

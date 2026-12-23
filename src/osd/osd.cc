@@ -1820,10 +1820,14 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     ++stats_.dup_ops;
     int r = co_await p->wait_for_write(d.v);
     OPTRACE(op, "dup of " << d.v << ": " << r);
-    if (r == PG::kCancelled)
+    if (r == PG::kCancelled) {
       again();
-    else
-      reply(d.rc, d.v, d.uv);
+      co_return;
+    }
+    reply(d.rc, d.v, d.uv);
+    // Its watches, if it was cancelled before they took effect.
+    if (const auto on = store_->lookup(oid); d.rc == 0 && !accepted->stopped() && on && !is_whiteout(on))
+      watches_->apply_logged(*op, oid, cct_->_conf->osd_client_watch_timeout, c);
   };
   // It may not start any more (fence.h).
   auto stop = [&](const char* when) {
@@ -2051,6 +2055,13 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
   bool& exists = ctx.exists;
   uint64_t& size = ctx.size;
   out->user_version = ctx.user_version;
+  auto own_lock_addr = [&] {
+    int refused = 0;  // over a limit: the lock stays as it is, and is not broken
+    ClsObject co = cls_object(ctx, &refused);
+    if (cls_lock_own_addr(co) && !refused)
+      ldout(cct_, 1) << "lock of " << co.client << " on " << oid << ": address of an older build replaced by "
+                     << co.client_addr << dendl;
+  };
 
   // Valid if m writes: check_op_caps saw to it.
   const SnapContext snapc = write_snapc(out->map->get_pg_pool(m.get_pg().pool()), m);
@@ -2289,23 +2300,14 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           if (!exists) { r = -ENOENT; break; }
           r = watches_->check(oid, m.get_source(), o.op);
           if (r < 0) break;
-          uint32_t timeout = o.op.watch.timeout ? o.op.watch.timeout
-                                                : cct_->_conf->osd_client_watch_timeout;
-          switch (o.op.watch.op) {
-            case CEPH_OSD_WATCH_OP_WATCH:
-            case CEPH_OSD_WATCH_OP_LEGACY_WATCH:
-              ctx.watch_connects.push_back({o.op.watch.cookie, timeout,
-                                            o.op.watch.op == CEPH_OSD_WATCH_OP_WATCH});
-              break;
-            case CEPH_OSD_WATCH_OP_RECONNECT:
-              ctx.watch_connects.push_back({o.op.watch.cookie, timeout, true});
-              break;
-            case CEPH_OSD_WATCH_OP_UNWATCH:
-              ctx.unwatches.push_back(o.op.watch.cookie);
-              break;
-            default:  // PING: checked above, refreshed by apply
-              break;
-          }
+          if (auto wc = WatchRegistry::registers(o.op, cct_->_conf->osd_client_watch_timeout)) {
+            ctx.watch_connects.push_back(*wc);
+            // librbd registers its watch again after our restart, so also when
+            // that brought a newer build. (WATCH is a write, for the caps too.)
+            own_lock_addr();
+          } else if (o.op.watch.op == CEPH_OSD_WATCH_OP_UNWATCH) {
+            ctx.unwatches.push_back(o.op.watch.cookie);
+          }  // PING: checked above, refreshed by apply
           break;
         }
         case CEPH_OSD_OP_NOTIFY: {
@@ -2498,22 +2500,8 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
             int cr = sh_.classes->call(ctx, cls, method, cin, &o.outdata, is_write);
             if (cr != -EOPNOTSUPP || cls != "lock" || sh_.classes->loaded(cls)) return cr;
             // libcls_lock.so not found: the built-in lock class.
-            ClsObject co;
-            co.exists = exists;
-            co.client = m.get_source();
-            co.client_addr = conn ? conn->peer_ident_addr() : entity_addr_t();
-            co.getxattr = [&](const std::string& n) { return ctx.getattr(user_attr(n)); };
             int refused = 0;  // a lock too large, or with too long a name
-            co.setxattr = [&](const std::string& n, ceph::bufferlist v) {
-              if (int e = ctx.setattr(user_attr(n), std::move(v)); e < 0) refused = e;
-            };
-            co.rmxattr = [&](const std::string& n) { ctx.rmattr(user_attr(n)); };
-            co.xattr_names = [&] {
-              std::vector<std::string> names;
-              for (auto& [k, v] : ctx.user_attrs()) names.push_back(k);
-              return names;
-            };
-            co.remove = [&] { if (exists) ctx.remove(); };
+            ClsObject co = cls_object(ctx, &refused);
             const int flags = cls_lock_method_flags(method);
             *is_write = flags > 0 && (flags & CLS_METHOD_WR);
             const int lr = cls_lock_call(method, cin, &o.outdata, co);
@@ -2528,6 +2516,8 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
             co_return -EIO;
           }
           if (r > 0) r = 0;  // a method's positive result is not an op result
+          // It takes over the locker's address as it is stored.
+          if (r == 0 && cls == "lock" && method == "set_cookie") own_lock_addr();
           if (r == 0 && cls == "lock" && method == "get_info")
             cls_lock_fix_addrs(&o.outdata, [&](const entity_name_t& who) { return watches_->address_of(oid, who); });
           break;
