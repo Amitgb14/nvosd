@@ -76,6 +76,10 @@ bool place_pushes(const std::vector<const PushOp*>& pushes, const coll_t& c, sha
 rt::Task<int> store_pieces(store::Store& store, std::vector<ceph::os::Transaction> before,
                            std::vector<hobject_t> temps, std::function<bool()> live);
 
+// Removes them again, when the transaction that was to put them in place (*t of
+// place_pushes) was refused.
+rt::Task<int> remove_pieces(store::Store& store, std::vector<hobject_t> temps);
+
 // What the store has of the pushed objects: the version of each, none if it is not
 // there. If this changes while the pieces are committed, the pushes are too old.
 std::vector<std::optional<uint64_t>> stored_versions(
