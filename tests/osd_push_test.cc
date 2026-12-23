@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include "osd/push.h"
+#include "osd/write_limits.h"
 #include "rt/reactor.h"
 #include "store/ceph_txn.h"
 
@@ -37,11 +38,12 @@ class PushTest : public ::testing::Test {
 
   // f(store) on a new store.
   template <typename F>
-  void run(F&& f) {
+  void run(F&& f, uint64_t log = 0) {  // log: its size, on a larger store
+    if (log) opts.log_size = log;
     rt::Reactor r(rt::ReactorOptions{});
     bool done = false;
     rt::spawn_fn([&]() -> rt::Task<void> {
-      EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+      EXPECT_EQ(co_await Store::mkfs(path, log ? 8 * log : 64 << 20, opts), 0);
       std::string err;
       auto s = co_await Store::open(path, opts, &err);
       EXPECT_TRUE(s) << err;
@@ -458,6 +460,57 @@ TEST_F(PushTest, RefusesAValueTheLogCannotTake) {
   });
 }
 
+// The largest value of every kind that a client's write may bring, to objects
+// whose names are the worst for the temporary one: it can be recovered to the
+// OSD with the smallest log.
+TEST_F(PushTest, PlacesTheLargestAcceptedValue) {
+  run([&](Store& s) -> rt::Task<void> {
+    const std::string dots(300, '.'), most(2048, '%'), ns(256, '_');
+    for (const hobject_t& o : {obj("o"), obj(dots), obj(most),
+                               hobject_t(object_t(most), most, CEPH_NOSNAP, 5, 1, ns),
+                               hobject_t(object_t("."), "", CEPH_NOSNAP, 5, 1, ns)})
+      for (int kind = 0; kind < 3; ++kind) {
+        auto change = [&](uint64_t n) {
+          ceph::os::Transaction t;
+          const ghobject_t g(o);
+          auto v = bl(std::string(n, 'v'));
+          std::map<std::string, ceph::bufferlist> kv{{"k", v}};
+          if (kind == 0) t.omap_setkeys(kColl, g, kv);
+          if (kind == 1) t.omap_setheader(kColl, g, v);
+          if (kind == 2) t.setattr(kColl, g, "_v", v);
+          return t;
+        };
+        uint64_t yes = 0, no = 16 * kMiB;
+        while (no - yes > 1) {
+          const uint64_t n = (yes + no) / 2;
+          auto t = change(n);
+          (store::fits_in_record(t, kMaxClientRecord) ? yes : no) = n;
+        }
+        EXPECT_GT(yes, 11 * kMiB);
+        PushOp p = push_of(o, "data", {});
+        const auto v = bl(std::string(yes, 'v'));
+        if (kind == 0) p.omap_entries["k"] = v;
+        if (kind == 1) p.omap_header = v;
+        if (kind == 2) p.attrset["_v"] = v;
+        std::vector<ceph::os::Transaction> before, last(1);
+        // (Even with no more room than the client's write had.)
+        EXPECT_TRUE(place_pushes({&p}, kColl, shard_id_t::NO_SHARD, kMaxClientRecord,
+                                 kMaxClientRecord, &before, &last[0])) << kind << " " << o;
+        co_await commit_all(s, before);
+        co_await commit_all(s, last);
+        int err = 1;
+        PushOp got = co_await read_push(s, o, eversion_t(), &err);
+        EXPECT_EQ(err, 0);
+        EXPECT_TRUE(got.omap_entries == p.omap_entries);
+        EXPECT_TRUE(got.omap_header.contents_equal(p.omap_header));
+        EXPECT_TRUE(got.attrset["_v"].contents_equal(p.attrset["_v"]));
+        Txn rm;
+        rm.remove(o);
+        EXPECT_EQ(co_await s.commit(std::move(rm)), 0);
+      }
+  }, kMinLog);
+}
+
 // A crash before the last transaction leaves the old object, and pieces that
 // the next start removes. Other objects, of any pool, stay.
 TEST_F(PushTest, RemovesWhatACrashLeft) {
@@ -486,6 +539,7 @@ TEST(RecoveryTemp, NamesAreApart) {
         EXPECT_TRUE(t.is_temp());
         EXPECT_EQ(t.get_hash(), o.get_hash());  // in the PG's collection
         EXPECT_TRUE(names.insert(t).second) << o;
+        EXPECT_EQ(t.oid.name.size(), 40u);
       }
 }
 
