@@ -27,6 +27,15 @@ inline hobject_t head_of(const hobject_t& o) {
   return h;
 }
 
+// Where to list on after `done`, a head: the next object from here on. Not at the
+// first one of the last listing's rest: a client can make one before that
+// meanwhile, and the target got a log entry only.
+inline hobject_t list_after(const hobject_t& done) {
+  hobject_t next = done;
+  if (next.is_head()) next.snap = CEPH_SNAPDIR;  // (sorts next to it; no object of ours has it)
+  return next;
+}
+
 // How far the backfill of one target is: which objects it gets writes for.
 class BackfillReach {
  public:
@@ -35,18 +44,24 @@ class BackfillReach {
   // clones. Not `done` again, when the last listing stopped among its clones:
   // it went with that one, and the target may count it as there already.
   // Call it with no wait after the listing: from here on, an object made in
-  // this range is sent to the target by its writes.
+  // this range is sent to the target by its writes. writing: the heads of the
+  // writes under way. Such an object may not be in the listing yet, and the
+  // target got a log entry only: it is pushed, too.
   std::vector<hobject_t> listed(const std::vector<hobject_t>& raw, const hobject_t& done,
-                                bool last) {
+                                bool last, const std::vector<hobject_t>& writing = {}) {
     std::vector<hobject_t> heads;
     for (auto& o : raw) {
       if (o.oid.name.empty()) continue;  // the PG's own
       const hobject_t h = head_of(o);
       if (h != done && (heads.empty() || heads.back() != h)) heads.push_back(h);
     }
-    pending_.insert(heads.begin(), heads.end());
     // (Through the last one's head, which is pushed with it.)
+    const hobject_t before = started_;
     started_ = last || raw.empty() ? hobject_t::get_max() : head_of(raw.back());
+    const std::set<hobject_t> in_list(heads.begin(), heads.end());
+    for (auto& h : std::set<hobject_t>(writing.begin(), writing.end()))
+      if (h > done && h > before && h <= started_ && !in_list.count(h)) heads.push_back(h);
+    pending_.insert(heads.begin(), heads.end());
     return heads;
   }
   // The head is sent now (or its removal): the next write follows it.
@@ -99,6 +114,60 @@ class Refusals {
   };
   std::map<std::pair<hobject_t, int>, Wait> waits_;
 };
+
+// An object of ours (by its head: its clones go with it), and what the target
+// had of it when we listed its objects.
+struct BackfillItem {
+  hobject_t head;
+  std::vector<std::pair<hobject_t, eversion_t>> theirs;
+};
+
+// What the target has of objects that are not in our listing: remove there what
+// we do not have. A client can make such an object again at any time, and its
+// writes go to the target: so we look with the object's lock held, when all
+// writes sent before can be seen, and send the removal with no wait after it.
+// The objects that are there by then are returned, to be pushed: their writes
+// went to what the target had of the old ones.
+//   lock(h)    Task<void>: the object's lock, once no write to it is under way
+//   unlock(h)
+//   look(v)    Task<vector<bool>>: which of these objects we have
+//   remove(v)  sends the removal of these, by one message; does not wait
+//   live()     false: the PG changed, stop and touch nothing
+// at_once: as many are locked together, for one message. (Nobody else holds one
+// of these locks while waiting for another.)
+template <typename Lock, typename Unlock, typename Look, typename Remove, typename Live>
+rt::Task<std::vector<BackfillItem>> remove_unlisted(std::vector<BackfillItem> items,
+                                                    Lock lock, Unlock unlock, Look look,
+                                                    Remove remove, Live live,
+                                                    size_t at_once = 64) {
+  std::vector<BackfillItem> there;
+  for (size_t begin = 0; begin < items.size() && live(); begin += at_once) {
+    const size_t end = std::min(items.size(), begin + at_once);
+    size_t locked = begin;
+    while (locked < end && live()) co_await lock(items[locked++].head);
+    if (live()) {
+      std::vector<hobject_t> asked;
+      for (size_t i = begin; i < end; ++i) {
+        asked.push_back(items[i].head);
+        for (auto& [o, v] : items[i].theirs) asked.push_back(o);
+      }
+      const std::vector<bool> have = co_await look(asked);
+      if (live()) {
+        std::vector<std::pair<hobject_t, eversion_t>> gone;
+        size_t at = 0;
+        for (size_t i = begin; i < end; ++i) {
+          const bool head = have[at++];
+          for (auto& t : items[i].theirs)
+            if (!have[at++]) gone.push_back(t);
+          if (head) there.push_back(items[i]);
+        }
+        if (!gone.empty()) remove(std::move(gone));
+      }
+    }
+    for (size_t i = begin; i < locked; ++i) unlock(items[i].head);
+  }
+  co_return there;
+}
 
 template <typename Item>
 struct BackfillBatch {
