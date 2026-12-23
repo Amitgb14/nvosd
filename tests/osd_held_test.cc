@@ -91,6 +91,10 @@ struct Pg {
     return !op.read && it != ran.end() &&
            std::find(it->second.begin(), it->second.end(), op.id) != it->second.end();
   }
+  // An op that has the object's lock may wait for the disk.
+  rt::Task<void> read_disk() {
+    if (const auto d = disk ? disk() : 0us; d != 0us) co_await sleep(d);
+  }
   // A write in the log: on every replica, or cancelled.
   rt::Task<bool> replicated(int id) {
     auto it = in_flight.find(id);
@@ -131,6 +135,7 @@ struct Pg {
       auto keep = w->second;
       co_await keep->done.wait();
     }
+    co_await read_disk();  // (warm)
     if (!active || began_in != interval) {
       lock.unlock();
       again();
@@ -139,6 +144,12 @@ struct Pg {
     if (logged(op)) {
       lock.unlock();
       co_await answer_logged();
+      co_return;
+    }
+    co_await read_disk();  // (do_ops)
+    if (!op.read && (!active || began_in != interval)) {
+      lock.unlock();
+      again();
       co_return;
     }
     ran[oid].push_back(op.id);
@@ -249,6 +260,7 @@ struct Pg {
   std::map<int, std::shared_ptr<Write>> in_flight;
   std::chrono::microseconds replicas = 0us;  // a write waits so long for them
   bool pipelined = false;  // the next op may start before that
+  std::function<std::chrono::microseconds()> disk;  // how long each read of it takes
   std::map<std::string, Ids> ran;  // by object: the log (and the reads)
   Ids answered;
   Ids dropped;
@@ -584,6 +596,30 @@ TEST(Cancelled, ActiveBeforeTheyGetTheLock) {
 }
 
 // The same with the object missing in the new interval.
+// One is back while another still waits for the lock, whose owner reads from
+// the disk: the later op waits for both.
+TEST(Cancelled, TheyComeBackAtDifferentTimes) {
+  run([](rt::Reactor&, Pg& pg) -> rt::Task<void> {
+    pg.replicas = 100ms;
+    pg.pipelined = true;
+    pg.dispatch({1, "a"});  // in flight: the lock is free again
+    co_await pg.sleep(1ms);
+    co_await pg.locks["a"].lock();
+    pg.dispatch({2, "a"});
+    pg.replicas = 0us;
+    pg.new_interval(true);
+    pg.dispatch({3, "a"});
+    pg.activate();
+    co_await pg.sleep(1ms);  // 1 is back, 2 is not
+    EXPECT_EQ(pg.held.size(), 2u);  // 1 and 3
+    EXPECT_EQ(pg.ran["a"], Ids());
+    pg.locks["a"].unlock();
+    co_await pg.sleep(1ms);
+    EXPECT_EQ(pg.ran["a"], Ids({1, 2, 3}));
+    EXPECT_EQ(pg.answered, Ids({1, 2, 3}));
+  });
+}
+
 TEST(Cancelled, ObjectMissingInTheNewInterval) {
   for (bool unfound : {false, true})
     run([&](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
@@ -734,6 +770,11 @@ TEST(HeldModel, RandomSteps) {
       std::mt19937 rng(seed);
       pg.replicas = std::chrono::microseconds(seed % 4 * 40);
       pg.pipelined = seed % 8 >= 4;
+      if (seed % 3)  // else never
+        pg.disk = [&] { return std::chrono::microseconds(rng() % 4 ? 0 : rng() % 200); };
+      // Else most objects are missing most of the time, and few ops run when
+      // the interval changes.
+      const bool healthy = seed / 8 % 2;
       const std::vector<std::string> names{"a", "b", "c"};
       std::map<std::string, Ids> sent;
       auto send = [&](const std::string& o) {
@@ -744,7 +785,9 @@ TEST(HeldModel, RandomSteps) {
         const auto o = names[rng() % names.size()];
         for (auto s : {"commit", "released", "unlocked", "active", "map"})
           if (rng() % 2) pg.when[s] = [&, o] { send(o); };
-        switch (rng() % 12) {
+        auto what = rng() % 12;
+        if (healthy && (what < 2 || what == 4)) what = 8;
+        switch (what) {
           case 0: pg.missing.insert(o); break;
           case 1: pg.missing.insert(o); pg.unfound.insert(o); break;
           case 2:
@@ -762,7 +805,7 @@ TEST(HeldModel, RandomSteps) {
       for (auto& o : names) co_await pg.recover(o);
       size_t n = 0;
       for (auto& o : names) n += sent[o].size();
-      for (int i = 0; i < 1000 && pg.answered.size() < n; ++i) co_await pg.sleep(1ms);
+      for (int i = 0; i < 1000 && pg.answered.size() < n; ++i) co_await pg.sleep(20ms);
       EXPECT_EQ(pg.answered.size(), n);  // each once
       for (auto& o : names) {
         const auto [a, b] = std::mismatch(pg.ran[o].begin(), pg.ran[o].end(), sent[o].begin(), sent[o].end());
