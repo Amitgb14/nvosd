@@ -26,7 +26,7 @@
 namespace nvosd::osd {
 
 namespace {
-constexpr uint32_t kScrubChunk = 64;
+constexpr uint32_t kScrubChunk = 64;  // names; more only for one object's clones
 
 bool is_pgmeta_obj(const hobject_t& o) { return o.pool >= 0 && o.oid.name.empty(); }
 }  // namespace
@@ -192,11 +192,12 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
   uint64_t shallow_errors = 0, deep_errors = 0, fixed = 0, objects = 0;
   for (hobject_t start = pg_begin; start < pg_end;) {
     hobject_t end;
-    co_await store.list(start, pg_end, kScrubChunk, &end);
+    const auto names = co_await store.list(start, pg_end, kScrubChunk, &end);
     if (!live()) {
       if (*alive) finish(false);
       co_return;
     }
+    end = chunk_end(names.empty() ? start : names.front(), end, pg_end);
     // Hold new writes to [start, end), and wait for those that have begun.
     scrub_begin_ = start;
     scrub_end_ = end;
