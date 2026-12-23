@@ -11,6 +11,7 @@
 #pragma once
 
 #include <chrono>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -60,6 +61,7 @@ class WatchRegistry {
     entity_addr_t addr;
     Clock::time_point last_seen;
     bool will_ping = false;
+    bool closed_seen = false;  // sweep() found it disconnected
     bool connected() const {
       auto c = conn.lock();
       return c && !c->closed();

@@ -51,6 +51,7 @@ void WatchRegistry::connect(const hobject_t& oid, const entity_name_t& who, cons
   w.addr = conn ? conn->peer_addr() : entity_addr_t();
   w.last_seen = Clock::now();
   w.will_ping = wc.will_ping;
+  w.closed_seen = false;
   if (same || !w.connected()) return;
   // A new connection: what was sent on the old one may be lost, and nothing
   // was sent while there was none. A watcher may see a notify twice.
@@ -161,6 +162,9 @@ void WatchRegistry::sweep() {
   std::vector<std::pair<hobject_t, Key>> gone;
   for (auto& [oid, ws] : watches_)
     for (auto& [k, w] : ws) {
+      // One that never pings was last heard of when it registered: its time
+      // to reconnect starts when its connection closes (now, at the latest).
+      if (!w.will_ping && !w.connected() && !std::exchange(w.closed_seen, true)) w.last_seen = now;
       if (w.stale(now) && (!w.connected() || w.will_ping)) gone.emplace_back(oid, k);
     }
   for (auto& [oid, k] : gone) {

@@ -125,6 +125,11 @@ class WatchTest : public ::testing::Test {
     auto t = std::exchange(timers, {});
     for (auto& f : t) f();
   }
+  size_t watchers(const hobject_t& o) {
+    obj_list_watch_response_t l;
+    reg.list(o, &l);
+    return l.entries.size();
+  }
   // The payloads of the notifies a watcher got, in order.
   static std::vector<std::string> payloads(const Session& s) {
     std::vector<std::string> out;
@@ -443,6 +448,42 @@ TEST_F(WatchTest, NotifierGone) {
     EXPECT_TRUE(results(*n).empty());
   });
 }
+// One that never pings (LEGACY_WATCH), connected for longer than its timeout:
+// the timeout starts when it disconnects, so it can still reconnect.
+TEST_F(WatchTest, NeverPingingWatcherHasItsTimeoutToReconnect) {
+  run([&]() -> rt::Task<void> {
+    auto a = co_await session(), n = co_await session();
+    watch(w1, *a, kCookie, 1, false);
+    for (int round = 0; round < 2; ++round) {  // each connection has its own timeout
+      co_await r.sleep_for(1050ms);
+      reg.sweep();
+      a->osd->close();
+      auto id = notify(*n);
+      reg.sweep();
+      reg.sweep();
+      co_await settle();
+      EXPECT_EQ(results(*n).size(), size_t(round));  // still waited for
+      a = co_await session();
+      watch(w1, *a, kCookie, 1, false);
+      co_await settle();
+      EXPECT_EQ(payloads(*a), V{"hello"});
+      ack(w1, id);
+      co_await settle();
+      EXPECT_EQ(results(*n).size(), size_t(round + 1));
+    }
+    // It does not come back: dropped once the timeout is over.
+    a->osd->close();
+    notify(*n);
+    reg.sweep();
+    co_await r.sleep_for(1050ms);
+    EXPECT_EQ(watchers(oid), 1u);
+    reg.sweep();
+    EXPECT_EQ(watchers(oid), 0u);
+    co_await settle();
+    EXPECT_EQ(results(*n).size(), 3u);
+  });
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
