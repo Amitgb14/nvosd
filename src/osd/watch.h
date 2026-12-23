@@ -47,7 +47,7 @@ class WatchRegistry {
   void seen(const hobject_t& oid, const entity_name_t& who, uint64_t cookie);
   void notify(const hobject_t& oid, const entity_name_t& who, const NotifyReq& nr,
               uint64_t version, std::shared_ptr<net::Msgr2Conn> conn);
-  void ack(const entity_name_t& who, const NotifyAck& a);
+  void ack(const hobject_t& oid, const entity_name_t& who, const NotifyAck& a);
 
   void list(const hobject_t& oid, obj_list_watch_response_t* out) const;
   // Drop watches past their timeout (called periodically).

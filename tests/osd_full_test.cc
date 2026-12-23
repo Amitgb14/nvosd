@@ -35,14 +35,21 @@ TEST(FullState, UnsetRatiosUseFailsafe) {
 TEST(FullState, WritesPastTheFailsafeRatio) {
   using nvosd::FullAction;
   using nvosd::full_action;
-  const unsigned w = CEPH_OSD_FLAG_WRITE, r = CEPH_OSD_FLAG_READ, tr = CEPH_OSD_FLAG_FULL_TRY;
+  const unsigned w = CEPH_OSD_FLAG_WRITE, rw = CEPH_OSD_FLAG_RWORDERED, r = CEPH_OSD_FLAG_READ,
+                 tr = CEPH_OSD_FLAG_FULL_TRY, force = CEPH_OSD_FLAG_FULL_FORCE;
   for (float conf : {0.97f, 97.0f}) {  // a percentage never triggered
-    EXPECT_EQ(full_action(0.96, conf, false, w), FullAction::kRun);
-    EXPECT_EQ(full_action(0.98, conf, false, w), FullAction::kDrop);
-    EXPECT_EQ(full_action(0.98, conf, false, w | tr), FullAction::kEnospc);  // was dropped, with no answer
-    EXPECT_EQ(full_action(0.96, conf, false, w | tr), FullAction::kRun);
-    EXPECT_EQ(full_action(0.98, conf, true, w), FullAction::kRun);  // a delete
-    EXPECT_EQ(full_action(0.98, conf, false, r), FullAction::kRun);
+    // Whether it writes does not go by the flags: the client may leave WRITE
+    // out, or set it on a read.
+    for (unsigned f : {0u, r, w, rw, w | tr, w | force, tr}) {
+      EXPECT_EQ(full_action(0.96, conf, true, false, f), FullAction::kRun);
+      EXPECT_EQ(full_action(0.98, conf, true, true, f), FullAction::kRun);  // a delete
+      EXPECT_EQ(full_action(0.98, conf, false, false, f), FullAction::kRun);
+    }
+    // Dropped only if the client sends it again by itself.
+    for (unsigned f : {w, rw, w | r, w | rw})
+      EXPECT_EQ(full_action(0.98, conf, true, false, f), FullAction::kDrop) << f;
+    for (unsigned f : {0u, r, w | tr, w | force, rw | tr, tr})
+      EXPECT_EQ(full_action(0.98, conf, true, false, f), FullAction::kEnospc) << f;
   }
 }
 

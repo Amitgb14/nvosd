@@ -17,13 +17,20 @@ inline float failsafe_ratio(float conf) { return conf > 1.0f ? conf / 100.0f : c
 // What to do with a client's write when the store is `used` (0..1) full.
 enum class FullAction { kRun, kDrop, kEnospc };
 // Past the failsafe ratio a commit could find no space, which stops the OSD.
-// So the write is dropped, and the client resends it when the map changes; one
-// with FULL_TRY asked for an answer instead of a wait and gets -ENOSPC.
-// (ceph-osd lets FULL_TRY through here.) Deletes run: they free space.
-inline FullAction full_action(double used, float failsafe_conf, bool deletes, unsigned op_flags) {
-  if (!(op_flags & CEPH_OSD_FLAG_WRITE) || deletes || used < failsafe_ratio(failsafe_conf))
+// So the write is dropped, if the client sends it again when the full flags
+// change: Objecter does for ops it takes for writes (Op::respects_full). The
+// others get -ENOSPC, or they would wait for ever: FULL_TRY and FULL_FORCE,
+// and class methods that write but are sent as reads (librados' exec()).
+// (ceph-osd lets FULL_TRY through here, and drops the rest.) Deletes run: they
+// free space.
+// writes, deletes: what the ops do, whatever op_flags say.
+inline FullAction full_action(double used, float failsafe_conf, bool writes, bool deletes,
+                              unsigned op_flags) {
+  if (!writes || deletes || used < failsafe_ratio(failsafe_conf))
     return FullAction::kRun;
-  return op_flags & CEPH_OSD_FLAG_FULL_TRY ? FullAction::kEnospc : FullAction::kDrop;
+  const bool resent = (op_flags & (CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_RWORDERED)) &&
+                      !(op_flags & (CEPH_OSD_FLAG_FULL_TRY | CEPH_OSD_FLAG_FULL_FORCE));
+  return resent ? FullAction::kDrop : FullAction::kEnospc;
 }
 
 // The OSD map state bit for a used fraction `ratio` (0..1), given the map's

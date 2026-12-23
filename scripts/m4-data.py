@@ -12,13 +12,17 @@
 #                                         snapshot read matches the model;
 #                                         the listing matches too
 # STATE is the model file (JSON). Deterministic for a given state (seeded).
-import hashlib, json, os, random, sys
+import atexit, hashlib, json, os, random, sys
 import rados
 
 pool, state_path, cmd = sys.argv[1], sys.argv[2], sys.argv[3]
 c = rados.Rados(conffile="/etc/ceph/ceph.conf")
+# On every way out, before the process takes its memory down: librados' threads
+# read its options, and one that finds them gone ends us with an exception.
+atexit.register(c.shutdown)
 c.connect()
 io = c.open_ioctx(pool)
+atexit.register(io.close)
 
 if os.path.exists(state_path):
     st = json.load(open(state_path))

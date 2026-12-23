@@ -3,6 +3,7 @@
 #include "cls/lock/cls_lock_ops.h"
 #include "cls/lock/cls_lock_types.h"
 #include "common/Clock.h"
+#include "include/rados/objclass.h"
 
 namespace nvosd::osd {
 
@@ -98,6 +99,14 @@ int remove_locker(ClsObject& o, const std::string& name, const entity_name_t& wh
 }
 
 }  // namespace
+
+int cls_lock_method_flags(const std::string& method) {
+  if (method == "lock" || method == "unlock" || method == "break_lock")
+    return CLS_METHOD_RD | CLS_METHOD_WR;
+  if (method == "get_info" || method == "list_locks" || method == "assert_locked")
+    return CLS_METHOD_RD;
+  return -EOPNOTSUPP;
+}
 
 int cls_lock_call(const std::string& method, const ceph::bufferlist& in,
                   ceph::bufferlist* out, ClsObject& o) {

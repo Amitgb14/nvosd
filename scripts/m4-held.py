@@ -8,11 +8,14 @@
 # is recovered (that takes about a millisecond) or right after. Checks
 # that each append is there once, in order, and that each stat saw those before
 # it and no other. Then cuts the object to what it was.
-import json, sys, threading, time
+import atexit, json, sys, threading, time
 import rados
 
 pool, name, osd = sys.argv[1:4]
 c = rados.Rados(conffile="/etc/ceph/ceph.conf")
+# On every way out, before the process takes its memory down: librados' threads
+# read its options, and one that finds them gone ends us with an exception.
+atexit.register(c.shutdown)
 c.conf_set("objecter_inflight_ops", "1000000")  # do not wait for the held ones
 c.connect()
 io = c.open_ioctx(pool)
@@ -38,7 +41,17 @@ def watch():
         time.sleep(0.05)
 
 
-threading.Thread(target=watch, daemon=True).start()
+watcher = threading.Thread(target=watch, daemon=True)
+watcher.start()
+
+
+@atexit.register
+def leave():
+    up.set()
+    watcher.join()
+    io.close()
+
+
 held = 0
 start, first = time.time(), None
 while True:

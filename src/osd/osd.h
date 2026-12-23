@@ -275,6 +275,8 @@ class Osd {
   void place_conn(int fd, const entity_addr_t& peer);
   bool from_peer_osd(const net::Msgr2Conn& c, const Message& m) const;
   void dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op);
+  // The flags of an object class's method (op_caps.h).
+  int method_flags(const std::string& cls, const std::string& method, bool* allowed);
   rt::Task<void> execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op);
   // What do_ops leaves for submit_write: the object transaction, how it
   // changes the object, and the object's user version (for reads).

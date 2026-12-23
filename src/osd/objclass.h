@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 
 #include "include/buffer.h"
@@ -37,6 +38,10 @@ class ClassHost {
     auto it = classes_.find(cls);
     return it != classes_.end() && it->second;
   }
+  // The method's flags (CLS_METHOD_*) without running it; -EOPNOTSUPP as
+  // call(); -EPERM: osd_class_load_list does not have the class. *allowed:
+  // osd_class_default_list has it.
+  int method_flags(const std::string& cls, const std::string& method, bool* allowed);
   int call(OpCtx& ctx, const std::string& cls, const std::string& method,
            ceph::bufferlist& in, ceph::bufferlist* out, bool* is_write);
 
@@ -62,6 +67,10 @@ class ClassHost {
   // loaded class never changes.
   mutable std::mutex lock_;
   std::map<std::string, std::unique_ptr<Class>> classes_;  // null: failed to load
+  // osd_class_load_list and osd_class_default_list, at the first call (the
+  // monitors' configuration has arrived by then); a change needs a restart.
+  bool lists_read_ = false;
+  std::set<std::string> load_list_, default_list_;
 };
 
 // The one host of this process (the cls_* C API has no context argument

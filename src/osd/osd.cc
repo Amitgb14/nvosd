@@ -30,6 +30,7 @@
 #include "osd/crush_update.h"
 #include "osd/full_state.h"
 #include "osd/objclass.h"
+#include "osd/op_caps.h"
 #include "osd/op_ctx.h"
 #include "osd/watch.h"
 #include "osd/osd_perf_counters.h"
@@ -1410,6 +1411,14 @@ void Osd::handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message>
     c->fanout_registered = true;
     sh_.register_client(c);
   }
+  // Before another core may run an op of its.
+  if (!c->osd_caps && m->get_type() == CEPH_MSG_OSD_OP) {
+    std::string err;
+    c->osd_caps = parse_caps(c->peer_caps(), &err);
+    if (!err.empty())
+      ldout(cct_, 1) << c->peer_entity() << " at " << c->peer_addr()
+                     << " may run no ops: " << err << dendl;
+  }
   int t = target_core(*m);
   if (t == int(shard_)) {
     handle_local(std::move(c), std::move(m));
@@ -1557,6 +1566,22 @@ void Osd::handle_peering_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Messa
 
 void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op) {
   if (stopping_ || c->closed()) return;
+  // Here, before the op is held or run: an error must not leave a task.
+  if (std::string err; !finish_op_decode(*op, &err)) {
+    ldout(cct_, 1) << "closing " << c->peer_entity() << " at " << c->peer_addr()
+                   << ": cannot decode an op: " << err << dendl;
+    c->close();
+    return;
+  }
+  // A client that may do nothing is told so now: none of its ops are held.
+  if (!c->osd_caps || c->osd_caps->grants.empty()) {
+    ++stats_.ops;
+    ++stats_.errors;
+    OPTRACE(op, "refused: no caps");
+    c->send(ceph::make_message<MOSDOpReply>(op.get(), -EPERM, epoch(),
+                                            CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, true));
+    return;
+  }
   OPTRACE(op, "dispatch (our e" << epoch() << ")");
   if (!map_ || op->get_map_epoch() > map_->get_epoch()) {
     ++stats_.waited_for_map;
@@ -1593,9 +1618,50 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op)
   rt::spawn(execute(std::move(c), std::move(op)));
 }
 
+int Osd::method_flags(const std::string& cls, const std::string& method, bool* allowed) {
+  int r = sh_.classes->method_flags(cls, method, allowed);
+  if (r == -EOPNOTSUPP && cls == "lock" && !sh_.classes->loaded(cls))
+    r = cls_lock_method_flags(method);  // the built-in class: see do_ops
+  return r;
+}
+
 rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op) {
   auto arrived = ceph::mono_clock::now();
-  op->finish_decode();
+  spg_t spg = op->get_spg();
+  PG* pg = find_pg(spg);
+  if (!pg) {
+    OPTRACE(op, "no pg at execute");
+    co_return;
+  }
+  auto reply = [&](int r, eversion_t v, version_t uv) {
+    ++stats_.ops;
+    if (r == -ENOENT) ++stats_.not_found;  // an answer, not a fault
+    else if (r < 0) ++stats_.errors;
+    auto m = ceph::make_message<MOSDOpReply>(op.get(), r, epoch(),
+                                            CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, r < 0);
+    m->set_reply_versions(v, uv);
+    c->send(std::move(m));
+  };
+  if (!op_in_pg(*map_, *op)) {
+    ++stats_.misdirected;
+    ldout(cct_, 1) << "dropped " << *op << " from " << c->peer_entity()
+                   << ": the object is not in the PG" << dendl;
+    co_return;
+  }
+  // May the client do this? Before anything it could learn from or change.
+  bool is_write = false;  // by the ops, not the message's flags
+  if (int r = check_op_caps(c->osd_caps.get(), *map_, *op, c->peer_addr(),
+                            [this](const std::string& cls, const std::string& method, bool* allowed) {
+                              return method_flags(cls, method, allowed);
+                            },
+                            &is_write);
+      r < 0) {
+    ldout(cct_, 10) << "refused " << *op << " from " << c->peer_entity() << ": "
+                    << cpp_strerror(r) << dendl;
+    OPTRACE(op, "refused: " << r);
+    reply(r, eversion_t(), 0);
+    co_return;
+  }
   // Ops address the head; a read at a snapshot is pointed at its clone
   // (or the head) once the object is locked. The snapdir (list-snaps) is
   // the head.
@@ -1604,17 +1670,11 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   if (snap != CEPH_NOSNAP) op->set_snapid(CEPH_NOSNAP);
   if (snap == CEPH_SNAPDIR) snap = CEPH_NOSNAP;
   hobject_t oid = op->get_hobj();
-  spg_t spg = op->get_spg();
-  PG* pg = find_pg(spg);
-  if (!pg) {
-    OPTRACE(op, "no pg at execute");
-    co_return;
-  }
   // Failsafe full (as classic OSDs: osd_failsafe_full_ratio). The
   // cluster's full flag takes seconds to reach clients, and a fast writer
   // fills a core's region before that: see full_action().
   const auto full = nvosd::full_action(
-      store_->used_ratio(), cct_->_conf->osd_failsafe_full_ratio,
+      store_->used_ratio(), cct_->_conf->osd_failsafe_full_ratio, is_write,
       std::any_of(op->ops.begin(), op->ops.end(),
                   [](const OSDOp& o) { return o.op.op == CEPH_OSD_OP_DELETE; }),
       op->get_flags());
@@ -1626,15 +1686,6 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // Answered the fan-out way (net/fanout.h): no usual reply. (A usual
   // reply, ACK | ONDISK, completes a fan-out request too.)
   bool fanout = false;
-  auto reply = [&](int r, eversion_t v, version_t uv) {
-    ++stats_.ops;
-    if (r == -ENOENT) ++stats_.not_found;  // an answer, not a fault
-    else if (r < 0) ++stats_.errors;
-    auto m = ceph::make_message<MOSDOpReply>(op.get(), r, epoch(),
-                                            CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, r < 0);
-    m->set_reply_versions(v, uv);
-    c->send(std::move(m));
-  };
 
   // A resent write we already have in the PG log: answer from the log
   // (after it is on disk everywhere), never apply it twice.
@@ -1643,10 +1694,10 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     version_t uv = 0;
     int rc = 0;
   };
-  auto find_logged = [&op](PG* p) -> std::optional<Logged> {
+  auto find_logged = [&op, is_write](PG* p) -> std::optional<Logged> {
     Logged d;
     std::vector<pg_log_op_return_item_t> rets;
-    if (!(op->get_flags() & CEPH_OSD_FLAG_WRITE) ||
+    if (!is_write ||
         !p->ps().get_pg_log().get_log().get_request(op->get_reqid(), &d.v, &d.uv, &d.rc, &rets))
       return std::nullopt;
     return d;
@@ -1683,7 +1734,6 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     co_return;
   }
 
-  const bool is_write = op->get_flags() & CEPH_OSD_FLAG_WRITE;
   // A pure write pipelines behind the writes still committing on the
   // object; anything that reads its data waits for them (see ObjLock), as
   // their data may not be on disk yet. Judged by the ops, not the message's
@@ -1691,8 +1741,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // come with neither READ nor EXEC set, and read blocks still being written.
   const bool reads = std::any_of(op->ops.begin(), op->ops.end(),
                                  [](const OSDOp& o) { return o.op.op & CEPH_OSD_OP_MODE_RD; });
-  const bool pipelined = is_write && snap == CEPH_NOSNAP && !reads &&
-                         !(op->get_flags() & (CEPH_OSD_FLAG_READ | CEPH_OSD_FLAG_EXEC));
+  const bool pipelined = is_write && !reads;
   if (pipelined) ++stats_.pipelined;
   else if (is_write) { ++stats_.unpipelined_writes; stats_.last_unpipelined_flags = op->get_flags(); }
   ObjLock* l = co_await lock_obj(oid, !pipelined);
@@ -1743,15 +1792,10 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     }
   } inflight{this, spg, oid, is_write};
   if (is_write) pg->write_started(oid);
-  if (snap != CEPH_NOSNAP) {
-    int sr = 0;
+  if (snap != CEPH_NOSNAP) {  // a read: check_op_caps refuses writes at a snapshot
     snapid_t target = CEPH_NOSNAP;
-    if (op->get_flags() & CEPH_OSD_FLAG_WRITE) {
-      sr = -EINVAL;  // writes go to the head
-    } else {
-      const store::OnodeRef head = store_->lookup(oid);
-      sr = resolve_snap(load_snapset(head), head && !is_whiteout(head), snap, &target);
-    }
+    const store::OnodeRef head = store_->lookup(oid);
+    const int sr = resolve_snap(load_snapset(head), head && !is_whiteout(head), snap, &target);
     if (sr < 0) {
       unlock_obj(oid, l);
       reply(sr, eversion_t(), 0);
@@ -1842,7 +1886,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
 rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> conn,
                           WriteOut* out) {
   out->map = map_;
-  out->ctx = std::make_unique<OpCtx>(*store_, cct_, *out->map, pg, m, conn, out->t, out->info);
+  out->ctx = std::make_unique<OpCtx>(*store_, cct_, *out->map, pg.pgid(), m, conn, out->t, out->info);
   OpCtx& ctx = *out->ctx;
   const hobject_t& oid = ctx.oid;
   const store::OnodeRef& on = ctx.on;
@@ -1850,11 +1894,8 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
   uint64_t& size = ctx.size;
   out->user_version = ctx.user_version;
 
-  // Pool snapshots: the pool's snap context, not the client's (as Ceph).
-  SnapContext snapc(m.get_snap_seq(), m.get_snaps());
-  if (const pg_pool_t* pool = out->map->get_pg_pool(m.get_pg().pool()); pool && pool->is_pool_snaps_mode())
-    snapc = pool->get_snap_context();
-  if ((m.get_flags() & CEPH_OSD_FLAG_WRITE) && !snapc.is_valid()) co_return -EINVAL;
+  // Valid if m writes: check_op_caps saw to it.
+  const SnapContext snapc = write_snapc(out->map->get_pg_pool(m.get_pg().pool()), m);
 
   const uint64_t max_omap = cct_->_conf.get_val<uint64_t>("osd_max_omap_entries_per_request");
 
@@ -2286,7 +2327,6 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           in.copy(o.op.cls.method_len, method);
           ceph::bufferlist cin;
           in.copy(o.op.cls.indata_len, cin);
-          bool is_write = false;
           // Methods read the omap as they go, which blocks this core for what
           // is not in memory. Most objects they are for have little: get it.
           if (on)
@@ -2294,8 +2334,10 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
               int n = 0;
               store_->omap_scan(*on, "", false, [&](std::string_view, std::string_view) { return ++n < 64; });
             });
-          r = sh_.classes->call(ctx, cls, method, cin, &o.outdata, &is_write);
-          if (r == -EOPNOTSUPP && cls == "lock" && !sh_.classes->loaded(cls)) {
+          bool unmarked_write = false;
+          r = run_method(ctx, [&](bool* is_write) {
+            int cr = sh_.classes->call(ctx, cls, method, cin, &o.outdata, is_write);
+            if (cr != -EOPNOTSUPP || cls != "lock" || sh_.classes->loaded(cls)) return cr;
             // libcls_lock.so not found: the built-in lock class.
             ClsObject co;
             co.exists = exists;
@@ -2312,7 +2354,17 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
               return names;
             };
             co.remove = [&] { if (exists) ctx.remove(); };
-            r = cls_lock_call(method, cin, &o.outdata, co);
+            const int flags = cls_lock_method_flags(method);
+            *is_write = flags > 0 && (flags & CLS_METHOD_WR);
+            return cls_lock_call(method, cin, &o.outdata, co);
+          }, &unmarked_write);
+          // The client's caps were checked for what the method says it does.
+          // Nothing of the message is applied, FAILOK or not.
+          if (unmarked_write) {
+            ldout(cct_, 0) << "method " << cls << "." << method
+                           << " tried to update an object but is not marked WR" << dendl;
+            o.rval = -EIO;
+            co_return -EIO;
           }
           if (r > 0) r = 0;  // a method's positive result is not an op result
           break;

@@ -379,6 +379,15 @@ rt::Task<void> Msgr2Conn::handshake() {
         if (ident.addrs().empty() || ident.addrs().front() == entity_addr_t())
           protocol_error("client ident without address");
         peer_ident_addrs_ = ident.addrs();
+        // Clients are known by this number (watches, locks, fan-out acks): it
+        // must be the ticket's, and a client's key makes nothing but a client.
+        if (peer_type_ == CEPH_ENTITY_TYPE_CLIENT) {
+          if (uint64_t(ident.gid()) != peer_global_id_)
+            protocol_error("client " + std::to_string(ident.gid()) + " has the ticket of client " +
+                           std::to_string(peer_global_id_));
+        } else if (auth_meta_.auth_method == CEPH_AUTH_CEPHX && peer_entity_.is_client()) {
+          protocol_error("a client's ticket from a peer that says it is no client");
+        }
         peer_name_ = entity_name_t(peer_type_, ident.gid());
         uint64_t missing = msgr2_required & ~ident.supported_features();
         if (missing) {
