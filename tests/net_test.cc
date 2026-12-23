@@ -210,6 +210,39 @@ TEST_F(NetTest, HandshakeTimeout) {
   });
 }
 
+// The authorizer's id (5, see the fixture) counts, not what the client says.
+TEST_F(NetTest, ClientIdMustBeTheTickets) {
+  run([&]() -> rt::Task<void> {
+    auto as = [&](entity_name_t who) -> rt::Task<bool> {
+      net::Msgr2Server client(g_ctx.get(), nullptr, who, entity_addrvec_t(addr),
+                              [](std::shared_ptr<net::Msgr2Conn>, ceph::ref_t<Message>) {});
+      client.set_authorizer_fn([](int) -> AuthAuthorizer* {
+        auto a = new AuthNoneAuthorizer;
+        EntityName n;
+        n.from_str("client.x");
+        a->build_authorizer(n, 5);
+        return a;
+      });
+      try {
+        auto c = co_await client.connect(addr, CEPH_ENTITY_TYPE_OSD);
+        c->close();
+        c.reset();
+        co_await r.sleep_for(20ms);  // it uses client until it is gone
+        co_return true;
+      } catch (const net::NetError&) {
+      }
+      co_await r.sleep_for(20ms);
+      co_return false;
+    };
+    EXPECT_TRUE(co_await as(entity_name_t::CLIENT(5)));
+    EXPECT_FALSE(co_await as(entity_name_t::CLIENT(6)));
+    EXPECT_FALSE(co_await as(entity_name_t::CLIENT(0)));
+    EXPECT_FALSE(co_await as(entity_name_t::CLIENT(-1)));
+    EXPECT_TRUE(co_await as(entity_name_t::OSD(1)));  // an OSD's number is its own
+    co_await expect_serving();
+  });
+}
+
 // A closed connection is freed, though its reader was waiting on the socket.
 TEST_F(NetTest, CloseFreesTheConnection) {
   run([&]() -> rt::Task<void> {
