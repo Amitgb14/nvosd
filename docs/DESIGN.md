@@ -305,6 +305,32 @@ Ceph's own Reef tests reported under 500 µs average for BlueStore on NVMe.
 Not in scope at first: HDD, mixed PGs with classic OSDs, erasure coding,
 CephFS, RGW pools, cache tiering, msgr v1, compression.
 
+### The path to production: `nvosd-osd`
+
+Decided on 2026-12-23 (#17): production runs on our own daemon, `nvosd-osd`,
+not on nvstore under a stock `ceph-osd`. #17 had proposed the opposite. The
+price is that we must supply ourselves what `ceph-osd` already has. nvstore
+stays in the tree; its tickets (#73, #74, #79) come after these.
+
+It is a direction, not a release: `nvosd-osd` is still for test clusters
+only. The order of the work:
+
+1. **No lost or wrong data, no hangs, no crash by a client:** capabilities
+   (#9), order of ops after an interval change (#91), checksums on client
+   reads (#7), read retries and injected errors (#69), messages lost between
+   OSDs (#8), writes too large for the log (#89, #90), blocklisted clients
+   (#86), client addresses (#87).
+2. **Bounded memory and load:** client messages (#13), recovery and backfill
+   limits (#12), recovery in pieces (#76), stored OSD maps (#11).
+3. **Running it:** admin commands and slow requests (#75), sharing maps
+   (#14), PG split and merge (#15). Until #15 is done `pg_num` must not
+   change, so the autoscaler must be off.
+4. **Trust:** CI with sanitizers (#77), simulation and fuzzing (#78), and
+   the hardware tests under "Before wider testing". These start as early as
+   there is room, not last.
+
+Erasure coding stays out of scope, so these pools are replicated only.
+
 ## What we reuse from Ceph, and what we write
 
 Checked against `~/ceph` (crimson already reuses most of the first list).
