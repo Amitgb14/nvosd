@@ -95,6 +95,15 @@ for ((i = 0; i < osds; i++)); do
   nv_ids+=("$id")
 done
 
+# A PG must not span nvosd and other OSDs, but the default CRUSH rule takes
+# any OSD. Before any other kind joins: pools made without a rule, and the
+# manager's own .mgr pool, go to the nvosd OSDs.
+c osd crush rule create-replicated nv default osd nvosd >/dev/null
+nv_rule=$(c osd crush rule dump nv | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["rule_id"])')
+c config set global osd_pool_default_crush_rule "$nv_rule" >/dev/null
+for _ in $(seq 60); do c osd pool set .mgr crush_rule nv >/dev/null 2>&1 && break; sleep 1; done
+[[ $(c osd pool get .mgr crush_rule) == *" nv" ]] || die "the .mgr pool did not appear, or did not take the rule nv"
+
 # ---- BlueStore OSDs (optional) ----
 bs_ids=()
 for ((i = 0; i < bs; i++)); do
@@ -114,7 +123,6 @@ pool() {  # pool NAME RULE COPIES
   c osd pool application enable "$1" rbd >/dev/null
   echo "pool $1: $3 copies on rule $2"
 }
-c osd crush rule create-replicated nv default osd nvosd >/dev/null
 pool nv3 nv "$copies"
 if (( bs > 0 )); then
   c osd crush rule create-replicated bs default osd bluestore >/dev/null

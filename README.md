@@ -87,6 +87,26 @@ same). At QD16 fan-out costs ~4% throughput (three replies per write
 instead of one). An OSD restart under fan-out load: every write
 completed (8 resends), deep scrub clean.
 
+### With BlueStore OSDs in the same cluster
+
+Every pool must stay on one kind of OSD: give it a CRUSH rule for one device
+class. That includes the manager's `.mgr` pool, which uses the default rule,
+and that rule takes any OSD. When you add nvosd OSDs to an existing cluster,
+first move the pools on the default rule to one for the class of the OSDs
+they are on, for example:
+
+```
+ceph osd crush rule create-replicated on_ssd default host ssd
+ceph osd pool set .mgr crush_rule on_ssd
+```
+
+nvosd refuses a PG that would span both kinds, or that moved to the other
+kind: its I/O waits, and the cluster log has an error that names the PG. Go
+by that error, not by the PG's state: Ceph goes on showing the last one
+reported, which can be `active+clean`. The data stays where it is, and the PG
+goes on once the rule names the kind that has the data. To move a pool to
+the other kind, copy its data to a new pool.
+
 `scripts/test-cluster.sh` runs the test cluster (a monitor and a mgr in
 containers, BlueStore and nvosd OSDs as processes); the checks run against
 it. `nvosd-store` looks at and changes a stopped OSD's store (as

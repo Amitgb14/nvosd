@@ -120,6 +120,7 @@ struct OsdShared {
   std::shared_ptr<net::Msgr2Conn> client_conn(uint64_t global_id);
   std::mutex clients_lock;
   std::unordered_map<uint64_t, std::weak_ptr<net::Msgr2Conn>> clients;
+  std::atomic<uint64_t> clog_seq{0};  // of our entries in the cluster log
 };
 
 class Osd {
@@ -247,6 +248,11 @@ class Osd {
   void handle_pg_create(ceph::ref_t<MOSDPGCreate2> m);
   void handle_repop(ceph::ref_t<MOSDRepOp> m);
   void handle_recovery_msg(ceph::ref_t<Message> m);
+  // PGs shared with other kinds of OSD (mixed_pg.h): true if m, to or from
+  // peer, is to be dropped (and says so in the cluster log).
+  bool refuse_mixed(int peer, const Message& m);
+  void report_mixed(pg_t pgid, int peer);
+  void handle_pg_remove(spg_t pgid, int from, epoch_t e);
   void handle_peering_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m);
   void run_pg_event(spg_t pgid, PGPeeringEventRef evt);
   PG* create_pg(const PGCreateInfo& ci);
@@ -296,6 +302,7 @@ class Osd {
   bool up_ = false;
   bool stopping_ = false;
   epoch_t up_epoch_ = 0;
+  std::map<pg_t, rt::Clock::time_point> mixed_reported_;  // when last
   epoch_t last_pg_create_epoch_ = 0;
   epoch_t up_thru_wanted_ = 0;
   OsdStats stats_;
