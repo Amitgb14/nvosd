@@ -411,6 +411,41 @@ TEST_F(CapsTest, ObjectNotInThePg) {
   EXPECT_FALSE(in(3, 3, -1));     // the store's own
 }
 
+// ---- messages cut off
+
+// As from the network: only the first part is decoded when it arrives.
+TEST_F(CapsTest, CutOffOp) {
+  spg_t pg(pg_t(3, a));
+  auto m = ceph::make_message<MOSDOp>(0, 1, hobject_t(object_t("obj"), "", CEPH_NOSNAP, 3, a, "ns"), pg,
+                                      map.get_epoch(), 0, CEPH_FEATURES_ALL);
+  m->ops = {op(CEPH_OSD_OP_WRITE), call("rbd", "get")};
+  m->ops[0].indata.append("data");
+  m->encode(CEPH_FEATURES_ALL, 0);
+  const auto front = m->get_payload(), data = m->get_data();
+  int whole = 0, cut = 0;
+  auto arrive = [&](unsigned front_len, unsigned data_len) {
+    ceph::bufferlist f, d, none;
+    f.substr_of(front, 0, front_len);
+    d.substr_of(data, 0, data_len);
+    auto h = m->get_header();
+    h.front_len = front_len;
+    h.data_len = data_len;
+    ceph_msg_footer foot{};
+    ceph::ref_t<Message> got(decode_message(g_ctx.get(), 0, h, foot, f, none, d, nullptr), false);
+    if (!got) return;  // the messenger closes the connection
+    std::string err;
+    const bool ok = finish_op_decode(static_cast<MOSDOp&>(*got), &err);
+    EXPECT_EQ(ok, front_len == front.length() && data_len == data.length()) << front_len << " " << data_len;
+    EXPECT_EQ(err.empty(), ok);
+    ++(ok ? whole : cut);
+    if (ok) EXPECT_TRUE(finish_op_decode(static_cast<MOSDOp&>(*got), &err));  // again: held, then run
+  };
+  for (unsigned n = 0; n <= front.length(); ++n) arrive(n, data.length());
+  for (unsigned n = 0; n < data.length(); ++n) arrive(front.length(), n);
+  EXPECT_EQ(whole, 1);
+  EXPECT_GT(cut, 50);
+}
+
 // ---- what each op needs: at least what Ceph's own OpInfo says
 
 TEST_F(CapsTest, EveryOpAsCeph) {

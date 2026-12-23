@@ -45,6 +45,10 @@ int op_needs(const std::vector<OSDOp>& ops, const MethodFlagsFn& method_flags, O
 int check_op_caps(const OSDCap* caps, const OSDMap& map, const MOSDOp& m,
                   const entity_addr_t& addr, const MethodFlagsFn& method_flags);
 
+// Decodes what decode_message left of m (finish_decode). False if m is cut
+// off or nonsense: *err says why, and its connection is to be closed.
+bool finish_op_decode(MOSDOp& m, std::string* err);
+
 // Is m's object in the PG m is sent to? If not, m is dropped, as ceph-osd
 // does: name and hash both come from the client, or its map is old (the PG
 // has split since) and it sends m again.
