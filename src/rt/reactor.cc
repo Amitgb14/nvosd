@@ -49,7 +49,7 @@ Reactor::~Reactor() {
   if (aio_efd_ >= 0) close(aio_efd_);
   if (post_efd_ >= 0) close(post_efd_);
   if (epfd_ >= 0) close(epfd_);
-  tls_reactor = nullptr;
+  if (tls_reactor == this) tls_reactor = nullptr;  // else: made on another thread
 }
 
 Reactor* Reactor::current_or_null() { return tls_reactor; }
@@ -61,6 +61,32 @@ Reactor& Reactor::current() {
 
 void Reactor::add_timer(Clock::time_point t, std::coroutine_handle<> h) {
   timers_.push(Timer{t, timer_seq_++, h});
+}
+
+void Reactor::add_idle(Clock::time_point due, std::coroutine_handle<> h) {
+  // After those due at the same time.
+  if (idle_.empty() || idle_.back().due <= due) {
+    idle_.push_back({due, h});
+    return;
+  }
+  auto it = idle_.end();
+  while (it != idle_.begin() && std::prev(it)->due > due) --it;
+  idle_.insert(it, {due, h});
+}
+
+// Background work: one task when nothing else is ready, and all those that
+// have waited too long.
+void Reactor::resume_idle() {
+  if (ready_.empty()) {
+    ready_.push_back(idle_.front().h);
+    idle_.pop_front();
+    if (idle_.empty()) return;
+  }
+  auto now = Clock::now();
+  while (!idle_.empty() && idle_.front().due <= now) {
+    ready_.push_back(idle_.front().h);
+    idle_.pop_front();
+  }
 }
 
 void Reactor::run_timers() {
@@ -161,19 +187,32 @@ Reactor::AioOp Reactor::fdatasync(int fd) {
   return op;
 }
 
-void Reactor::post(std::function<void()> fn) {
+bool Reactor::post(std::function<void()> fn) {
+  bool taken;
   {
     std::lock_guard l(post_lock_);
     posted_.push_back(std::move(fn));
+    taken = in_run_;
   }
   // seq_cst: pairs with run()'s sleeping_ store then have_posted_ load.
   have_posted_.store(true, std::memory_order_seq_cst);
   // A polling reactor checks have_posted_ on every loop: no wakeup needed
   // (the write is a syscall on another core's hot path), unless it went
   // to sleep after being idle.
-  if (opts_.poll && !sleeping_.load(std::memory_order_seq_cst)) return;
+  if (opts_.poll && !sleeping_.load(std::memory_order_seq_cst)) return taken;
   uint64_t one = 1;
   [[maybe_unused]] auto r = ::write(post_efd_, &one, sizeof one);
+  return taken;
+}
+
+// run() has nothing left to do: end it, unless a post() got in first (it may
+// not have set have_posted_ yet). Under the lock, so that every post() is
+// either before the end, and run, or after it, and knows.
+bool Reactor::end_run_unless_posted() {
+  std::lock_guard l(post_lock_);
+  if (!posted_.empty()) return false;
+  in_run_ = false;
+  return true;
 }
 
 void Reactor::run_posted() {
@@ -262,6 +301,15 @@ void Reactor::poll_events(bool block) {
 void Reactor::run() {
   // A stop() requested before run() (e.g. by a coroutine that failed
   // before its first suspension) makes run() return at once.
+  struct InRun {  // however run() ends (a posted function may throw)
+    Reactor& r;
+    explicit InRun(Reactor& re) : r(re) { set(true); }
+    ~InRun() { set(false); }
+    void set(bool on) {
+      std::lock_guard l(r.post_lock_);
+      r.in_run_ = on;
+    }
+  } in_run(*this);
   auto last_work = Clock::now();
   for (;;) {
     ++loops_;
@@ -279,10 +327,12 @@ void Reactor::run() {
       }
     }
     submit_pending_aio();  // the I/O those tasks started, in one batch
-    if (stopping_) break;
+    // (ready_ has the tasks whose I/O was refused just now.)
+    if (stopping_ && ready_.empty()) break;
     // (idle check below: nothing can ever wake us)
-    if (!keep_alive_ && timers_.empty() && fds_.empty() && !aio_inflight_ &&
-        aio_pending_.empty() && idle_.empty() && !have_posted_.load(std::memory_order_acquire))
+    if (!keep_alive_ && ready_.empty() && timers_.empty() && fds_.empty() && !aio_inflight_ &&
+        aio_pending_.empty() && idle_.empty() && !have_posted_.load(std::memory_order_acquire) &&
+        end_run_unless_posted())
       break;
     if (opts_.poll) {
       reap_aio();  // check disk completions without waiting for the eventfd
@@ -311,11 +361,7 @@ void Reactor::run() {
     submit_pending_aio();
     run_timers();
     run_posted();
-    // Background work: when nothing else is ready, or when it waited too long.
-    if (!idle_.empty() && (ready_.empty() || Clock::now() >= idle_.front().due)) {
-      ready_.push_back(idle_.front().h);
-      idle_.pop_front();
-    }
+    if (!idle_.empty()) resume_idle();
   }
   stopping_ = false;  // the reactor may run again
 }

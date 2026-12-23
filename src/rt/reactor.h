@@ -85,7 +85,8 @@ class Reactor {
   static Reactor& current();
   static Reactor* current_or_null();  // null outside reactor threads
 
-  // Run until stop() is called and no work is ready.
+  // Run until stop() is called and no work is ready; without keep_alive also
+  // until nothing is left that could make work.
   void run();
   void stop() { stopping_ = true; }
 
@@ -93,8 +94,11 @@ class Reactor {
   void schedule(std::coroutine_handle<> h) { ready_.push_back(h); }
 
   // Thread-safe: run fn on this reactor's thread (the only way other
-  // threads, such as Ceph's MonClient, hand work to the reactor).
-  void post(std::function<void()> fn);
+  // threads, such as Ceph's MonClient, hand work to the reactor). True: a
+  // run() is in progress and runs fn before it returns, unless stop() ends
+  // it first. False: none is, and fn waits for the next run(). The reactor
+  // must outlive the call.
+  bool post(std::function<void()> fn);
 
   // Keep run() alive with no other work (a daemon's main reactor).
   void keep_alive(bool on) { keep_alive_ = on; }
@@ -113,15 +117,16 @@ class Reactor {
   // Background work: resume when the reactor has nothing else to do (a
   // pass that found no ready task), or after max_wait at the latest so
   // that it finishes under full load (shorter for urgent background work:
-  // 0 resumes it on the next pass). Each slice between yields should be
-  // short: whatever arrives meanwhile waits for it.
+  // 0 resumes it on the next pass), whatever the others waiting asked for.
+  // Each slice between yields should be short: what arrives meanwhile waits
+  // for it.
   static constexpr auto kIdleMaxWait = std::chrono::milliseconds(1);
   auto yield_idle(Clock::duration max_wait = kIdleMaxWait) {
     struct A {
       Reactor& r;
       Clock::duration w;
       bool await_ready() noexcept { return false; }
-      void await_suspend(std::coroutine_handle<> h) { r.idle_.push_back({Clock::now() + w, h}); }
+      void await_suspend(std::coroutine_handle<> h) { r.add_idle(Clock::now() + w, h); }
       void await_resume() noexcept {}
     };
     return A{*this, max_wait};
@@ -167,6 +172,8 @@ class Reactor {
 
  private:
   void add_timer(Clock::time_point t, std::coroutine_handle<> h);
+  void add_idle(Clock::time_point due, std::coroutine_handle<> h);
+  void resume_idle();
   void run_timers();
   void reap_aio();
   // Ops started since the last batch, and ops waiting while the context is
@@ -174,6 +181,7 @@ class Reactor {
   void submit_pending_aio();
   void poll_events(bool block);
   void run_posted();
+  bool end_run_unless_posted();
 
   ReactorOptions opts_;
   int epfd_ = -1;
@@ -186,6 +194,7 @@ class Reactor {
   int post_efd_ = -1;
   std::mutex post_lock_;
   std::vector<std::function<void()>> posted_;
+  bool in_run_ = false;  // under post_lock_: run() will still look at posted_
   std::atomic<bool> have_posted_{false};
   std::atomic<bool> sleeping_{false};  // poll mode, in a blocking epoll wait
   uint64_t loops_ = 0;
@@ -197,7 +206,7 @@ class Reactor {
     Clock::time_point due;  // resume by then even under load
     std::coroutine_handle<> h;
   };
-  std::deque<IdleWaiter> idle_;  // yield_idle()
+  std::deque<IdleWaiter> idle_;  // yield_idle(), the first due in front
   struct Timer {
     Clock::time_point t;
     uint64_t seq;

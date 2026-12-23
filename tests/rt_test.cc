@@ -7,6 +7,8 @@
 #include <atomic>
 #include <cstdlib>
 #include <ctime>
+#include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -317,6 +319,185 @@ TEST(Reactor, PostFromAnotherThread) {
   r.run();
   t.join();
   EXPECT_EQ(got, 5050);
+}
+
+// An fd that io_submit refuses: the task gets the error in the same run(),
+// also when nothing else is left to do, and when stop() was called.
+TEST(Reactor, RefusedIoResumesBeforeRunReturns) {
+  for (bool poll : {false, true})
+    for (bool stop : {false, true})
+      for (int tasks : {1, 3, 65}) {  // 65: more than one io_submit takes
+        Reactor r(ReactorOptions{.poll = poll, .poll_idle_us = 100});
+        int ended = 0;
+        for (int i = 0; i < tasks; ++i)
+          spawn_fn([&]() -> Task<void> {
+            if (stop) r.stop();
+            // Twice: the second is refused in a later pass than the first.
+            EXPECT_EQ(co_await r.fdatasync(-1), -EBADF);
+            EXPECT_EQ(co_await r.fdatasync(-1), -EBADF);
+            ++ended;
+          });
+        r.run();
+        EXPECT_EQ(ended, tasks) << "poll=" << poll << " stop=" << stop;
+        r.run();  // (so that a failure leaks nothing)
+      }
+}
+
+// Resumes on the next pass, and has the reactor busy (a ready task) when it
+// looks at its background work.
+struct NextPass {
+  Reactor& r;
+  bool await_ready() noexcept { return false; }
+  void await_suspend(std::coroutine_handle<> h) {
+    r.post([&r = r, h] { r.schedule(h); });
+  }
+  void await_resume() noexcept {}
+};
+
+// Under load, background work resumes when its own wait is over, however long
+// those before it may still wait.
+TEST(Reactor, IdleWaitersResumeByTheirOwnDeadline) {
+  Reactor r;
+  const auto t0 = Clock::now();
+  Clock::duration patient{};
+  std::vector<uint64_t> passes;
+  int left = 5;
+  auto urgent = [&](Clock::duration wait) -> Task<void> {
+    const uint64_t at = r.loops();
+    co_await r.yield_idle(wait);
+    passes.push_back(r.loops() - at);
+    --left;
+  };
+  spawn_fn([&]() -> Task<void> {
+    while (left) co_await NextPass{r};  // the load
+  });
+  spawn_fn([&]() -> Task<void> {
+    co_await r.yield_idle(50ms);
+    patient = Clock::now() - t0;
+    --left;
+  });
+  spawn_fn([&]() -> Task<void> {
+    co_await NextPass{r};
+    spawn(urgent(0ms));
+    spawn(urgent(0ms));
+    spawn(urgent(-1ms));
+    co_await urgent(0ms);
+  });
+  r.run();
+  EXPECT_EQ(passes, (std::vector<uint64_t>{1, 1, 1, 1}));
+  EXPECT_GE(patient, 50ms);
+}
+
+// With nothing else to do they resume at once, one a pass, in order of their
+// deadlines; those with the same wait in the order they came.
+TEST(Reactor, IdleWaitersResumeInOrderWhenIdle) {
+  Reactor r;
+  std::string s;
+  auto w = [&](char c, Clock::duration wait) -> Task<void> {
+    co_await r.yield_idle(wait);
+    s += c;
+  };
+  const auto t0 = Clock::now();
+  spawn(w('d', 20s));
+  spawn(w('a', 10s));
+  spawn(w('b', 10s));
+  spawn(w('c', 10s));
+  r.run();
+  EXPECT_EQ(s, "abcd");
+  EXPECT_LT(Clock::now() - t0, 5s);
+}
+
+// post() says whether the run() in progress takes the work. If it does, the
+// work ran when run() returned; if not, the next run() runs it.
+TEST(Reactor, PostSaysWhetherThisRunTakesIt) {
+  Reactor r;
+  int ran = 0;
+  EXPECT_FALSE(r.post([&] {
+    ++ran;
+    EXPECT_TRUE(r.post([&] { ++ran; }));
+  }));
+  EXPECT_EQ(ran, 0);
+  r.run();
+  EXPECT_EQ(ran, 2);
+  EXPECT_FALSE(r.post([&] { ++ran; }));
+  spawn_fn([&]() -> Task<void> { r.stop(); co_return; });
+  r.run();  // stopped at once: the work still waits
+  EXPECT_EQ(ran, 2);
+  EXPECT_FALSE(r.post([&] { throw std::runtime_error("out of run()"); }));
+  EXPECT_THROW(r.run(), std::runtime_error);
+  EXPECT_EQ(ran, 3);
+  EXPECT_FALSE(r.post([&] { ++ran; }));  // that run() is over, too
+  r.run();
+  EXPECT_EQ(ran, 4);
+}
+
+// The same, posted just as run() has nothing left to do and returns: by
+// several threads, so that run() waits for the lock of one while others post.
+TEST(Reactor, PostsAroundTheMomentRunReturns) {
+  constexpr int kRounds = 10000, kThreads = 3, kPosts = 4;
+  for (bool poll : {false, true}) {
+    Reactor r(ReactorOptions{.poll = poll, .poll_idle_us = 20});
+    int taken = 0, left = 0, lost = 0, never = 0;
+    int ran = 0;  // on this thread only
+    std::atomic<int> go{0}, done{0}, in_time{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t)
+      threads.emplace_back([&, t] {
+        for (int i = 1; i <= kRounds; ++i) {
+          while (go.load() != i) std::this_thread::yield();
+          for (int n = (i * 7 + t * 31) % 400; n > 0; --n) std::atomic_signal_fence(std::memory_order_seq_cst);
+          for (int k = 0; k < kPosts; ++k) in_time += r.post([&] { ++ran; });
+          ++done;
+        }
+      });
+    for (int i = 1; i <= kRounds; ++i) {
+      ran = done = in_time = 0;
+      spawn_fn([&]() -> Task<void> {
+        co_await r.yield();
+        go = i;  // in run(): a post() before it would say false, and run in it
+        co_await r.yield_idle();
+      });
+      r.run();
+      const int now = ran;
+      while (done != kThreads) std::this_thread::yield();
+      taken += in_time;
+      left += kThreads * kPosts - in_time;
+      lost += in_time != now;
+      r.run();
+      never += ran != kThreads * kPosts;
+    }
+    for (auto& t : threads) t.join();
+    EXPECT_EQ(lost, 0) << "poll=" << poll << ", " << taken << " taken, " << left << " left";
+    EXPECT_EQ(never, 0) << "poll=" << poll;
+    if (!taken || !left)  // the threads never met, as on a single CPU
+      std::cout << "poll=" << poll << ": " << taken << " taken, " << left << " left: not tested\n";
+  }
+}
+
+// A reactor made on another thread and destroyed here leaves ours in place.
+TEST(Reactor, DestroyingAnotherThreadsReactorKeepsOurs) {
+  auto elsewhere = [] {
+    std::unique_ptr<Reactor> r;
+    std::thread([&] { r = std::make_unique<Reactor>(); }).join();
+    return r;
+  };
+  EXPECT_EQ(Reactor::current_or_null(), nullptr);
+  elsewhere().reset();
+  EXPECT_EQ(Reactor::current_or_null(), nullptr);
+  {
+    Reactor ours;
+    elsewhere().reset();
+    EXPECT_EQ(Reactor::current_or_null(), &ours);
+    int n = 0;
+    spawn_fn([&]() -> Task<void> {
+      co_await Reactor::current().yield();
+      ++n;
+    });
+    ours.run();
+    EXPECT_EQ(n, 1);
+  }
+  EXPECT_EQ(Reactor::current_or_null(), nullptr);  // and ours is gone when it goes
+  Reactor again;
 }
 
 }  // namespace
