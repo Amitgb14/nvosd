@@ -30,6 +30,7 @@
 #include "messages/MOSDRepOpReply.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/PeeringState.h"
+#include "osd/replies.h"
 #include "rt/sync.h"
 #include "rt/task.h"
 
@@ -293,15 +294,9 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   bool should_send_op(pg_shard_t peer, const hobject_t& oid) const;
 
   // ---- recovery (recovery.cc)
-  // Replies we wait for, by (kind, osd, object).
-  enum WaitKind { kPull, kPush, kDelete, kScan, kBackfillAck, kScrubMap };
-  using WaitKey = std::tuple<int, int, hobject_t>;
-  struct Wait {
-    rt::Event done;
-    ceph::ref_t<Message> reply;  // null: cancelled
-  };
-  rt::Task<ceph::ref_t<Message>> await_reply(WaitKey k);
-  bool deliver(const WaitKey& k, ceph::ref_t<Message> m);
+  // Hand a reply to whoever waits for it, else drop it. epoch, tid: what it
+  // repeats of its request (see replies.h).
+  void deliver(const ReplyKey& k, epoch_t epoch, ceph_tid_t tid, ceph::ref_t<Message> m);
   void cancel_recovery();
   rt::Task<void> commit(ObjectStore::Transaction t);
   rt::Task<void> recovery_loop();
@@ -331,8 +326,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
   uint64_t rec_gen_ = 0;
   bool recovery_running_ = false, backfill_running_ = false;
-  std::map<WaitKey, std::shared_ptr<Wait>> waits_;
-  std::map<WaitKey, ceph::ref_t<Message>> early_replies_;
+  PendingReplies replies_;
   std::map<hobject_t, std::shared_ptr<rt::Event>> recovering_;
   std::map<pg_shard_t, hobject_t> backfill_started_;  // per target: pushed up to
 
@@ -344,6 +338,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   bool scrub_queued_ = false, scrub_deep_queued_ = false, scrub_repair_queued_ = false;
   hobject_t scrub_begin_, scrub_end_;               // the chunk writes wait for
   std::shared_ptr<rt::Event> scrub_range_done_;     // set: the chunk is done
+  uint32_t scrub_requests_ = 0;                     // sent so far (for their tids)
   std::multiset<hobject_t> writes_inflight_;
   void repop_ack(ceph_tid_t tid, pg_shard_t from, eversion_t lcod, bool client_acked = true);
   void reply_repop(const ceph::ref_t<MOSDRepOp>& m, eversion_t lc, bool client_acked = false);
