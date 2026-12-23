@@ -257,6 +257,7 @@ nobody has yet run them from scratch on another machine.
 | Mixed clusters | `scripts/mixed-check.sh` | a pool moved between nvosd and BlueStore OSDs waits, nothing crashes, and it comes back with its data |
 | Unit tests | `rt_test`, `store_test` | runtime and store, including crash and replay |
 | Connections between OSDs | `osd_peers_test`, `net_test` | no message lost, repeated or out of order while connections are cut |
+| Large transactions | `staged_test` | a PG log too large for one transaction, with a crash after each step and at any time |
 | Reads | `store_read_test`, `osd_read_repair_test` | damage on the disk in every kind of read, errors that pass or stay, client ops that need a repair first |
 | Scripts | `tests/scripts_test.sh` (in `ctest`) | `test-cluster.sh` and `m4-check.sh` report failures and never delete a running OSD's store; against stubs, no cluster needed |
 | Placement | `scripts/m0-check.sh` | CRUSH placement matches Ceph's |
@@ -265,6 +266,7 @@ nobody has yet run them from scratch on another machine.
 | Write limits | `scripts/limits-check.sh` | writes that no store's log takes are refused, every OSD stays up; an object with more omap than a log record is recovered, backfilled and scrubbed. Smallest log per core, with room for that object twice: `quickstart.sh --size 6 --cores 16` |
 | Different logs | `scripts/small-log-check.sh OLD_NVOSD_OSD` | an object that one OSD's log cannot take: backfill, recovery and repair go on with the others. Needs a build from before the limits, and a cluster of `quickstart.sh --size 3 --cores 1` |
 | Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9 of one OSD and of all at once, scrub, a primary with unreadable copies, client reads of damaged copies, a recovery source without the object, resent writes, thrash (with `mon_osd_min_down_reporters` at 1 meanwhile, put back after); every object checked against a model. With `M4_CUT=100` the OSDs also cut the connections between them at random meanwhile |
+| PG log size | `scripts/pg-log-check.sh` (`quickstart.sh --size 2 --cores 4`) | logs of thousands of entries with names of 2 KiB, on the smallest store log: merged by a replica and by a primary, divergent, written while the OSD is killed; and a backfill that removes 9000 objects |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
 | Fan-out | `build/nvosd/tools/bench/nvosd-bench --pool nv3 --qd 1 --mode both` | with and without client fan-out |
 | Load | `rados bench`, `rbd bench` | throughput; deep-scrub the pool afterwards |
@@ -638,6 +640,48 @@ Known limits:
     and the primary only orders it; saves one network trip.
   - **RDMA** for replica traffic, then one-sided writes into the replica's
     log.
+
+### PG logs of any size
+
+A PG's log, missing set and info are the omap of one object, and change with
+the writes they are about, in one transaction. A transaction is one record of
+the store's log and takes at most a quarter of it (`Store::max_record()`, 16 MiB
+with the smallest log). A client's write is far below that. Peering is not: an
+OSD that was away merges thousands of entries, and with names of 2 KiB each
+takes up to 7 KiB, three times the name in the log and the missing set. 7000
+such objects, with the default options, were 40 MiB in one transaction. The
+store refused it and the OSD stopped, at each start again (#99).
+
+BlueStore has no such limit (RocksDB takes the batch, a large one goes to
+several log blocks), so Ceph writes the log with one transaction
+(`PGLog::write_log_and_missing`, which says what is dirty), and relies on it. We
+keep that rule, and do it in several (`src/store/staged.h`):
+
+1. The object as it is to be is made under another name, by transactions of up
+   to 2 MiB: what the old one has and the change does not touch, then the change.
+2. One small transaction removes the old object, renames the new one (a rename
+   copies nothing), and has all else that the change is about: objects written
+   or removed, the collection.
+
+- *A crash* leaves the old log or the new one, with the info, missing set and
+  objects that belong to it. What is left under the other name goes at the next
+  start. Without space it is refused in step 1, and the old log is there.
+- *Divergent objects* to remove can be too many for step 2. Then their names go
+  in a list, made like the log; it counts from step 2 on and is worked off in
+  batches, also after a crash. Until that is done the PG info lacks its version
+  key, so that no older build takes the PG for complete.
+- *Order*: the PG's later transactions wait until it is done (`PgCommits`);
+  other PGs go on.
+- *Formats*: none changes. An older build reads the log, old or new. It ignores
+  a half made one, which takes space until a newer build starts. Only when an OSD
+  is killed while it works off a list, and an older build is started then, does
+  that build refuse the PG ("incomplete PG info"): start the newer one once.
+
+Other transactions that are no client's: backfill removes what the primary does
+not have, in batches of 1000 objects (that was any number, and stopped an OSD
+in the same way); the removal of a PG or a pool takes 1000 at most, whatever
+`osd_target_transaction_size` says; snap trim is one object with its clones. An
+OSD map is one value: one of more than 16 MiB would not fit in the smallest log.
 
 ### Connections between OSDs
 
