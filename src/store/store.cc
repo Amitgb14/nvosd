@@ -2376,8 +2376,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
 
   // Would a checkpoint free space? Blocks of data that nobody uses, or pages of
   // the index: what is removed from it is known there only (so not for a few
-  // changes on a store with much room).
-  bool space_waits() const { return !pending_free.empty() || (index.dirty() && fullness() > 0.5); }
+  // omap keys on a store with much room).
+  bool space_waits() const { return !pending_free.empty() || removed || (index.dirty() && fullness() > 0.5); }
   rt::Clock::time_point last_ckpt{};  // when it was done
   bool removed = false;  // objects or omaps, since the last one began
 

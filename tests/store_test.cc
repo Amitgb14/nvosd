@@ -5664,6 +5664,24 @@ TEST_F(StoreTest, DeletedOmapIsFreeSoonOnAnIdleStore) {
     for (int i = 0; i < 100 && s->fullness() > 0.1; ++i)
       co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(20));
     EXPECT_LT(s->fullness(), 0.1);
+    // Also on a store with much room: the last deletes of many find it so.
+    for (int i = 0; i < 30; ++i) {
+      Txn t;
+      t.omap_setkeys(obj("o" + std::to_string(i)), {{"k", bl(std::string(500000, 'v'))}});
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    co_await s->checkpoint();
+    EXPECT_GT(s->fullness(), 0.2);
+    EXPECT_LT(s->fullness(), 0.5);
+    for (int i = 0; i < 30; ++i) {
+      Txn t;
+      if (i % 2) t.remove(obj("o" + std::to_string(i)));
+      else t.omap_clear(obj("o" + std::to_string(i)));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    for (int i = 0; i < 100 && s->fullness() > 0.1; ++i)
+      co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(20));
+    EXPECT_LT(s->fullness(), 0.1);
     // Then it rests.
     co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(150));
     const uint64_t c = s->stats().checkpoints;
