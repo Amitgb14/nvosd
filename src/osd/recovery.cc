@@ -57,7 +57,6 @@ void PG::cancel_recovery() {
   ++rec_gen_;
   replies_.cancel_all();
   backfill_started_.clear();
-  stuck_.clear();
 }
 
 rt::Task<void> PG::commit(ObjectStore::Transaction t) {
@@ -253,7 +252,7 @@ rt::Task<void> PG::recovery_loop() {
       wg.add(n);
       for (size_t j = 0; j < n; ++j)
         rt::spawn_fn([this, alive, &wg, &recovered, oid = todo[i + j]]() -> rt::Task<void> {
-          if (*alive && co_await recover_object(oid, true) == 0) ++recovered;
+          if (*alive && co_await recover_object(oid) == 0) ++recovered;
           wg.done();
         });
       co_await wg.wait();
@@ -297,15 +296,12 @@ void PG::on_recovery_cancelled() {
   queue_event(std::make_shared<PGPeeringEvent>(e, e, PeeringState::DoRecovery()));
 }
 
-rt::Task<int> PG::recover_object(const hobject_t& oid, bool retry) {
+rt::Task<int> PG::recover_object(const hobject_t& oid) {
   auto alive = alive_;
   uint64_t gen = rec_gen_;
   for (int tries = 0; is_missing_anywhere(oid); ++tries) {
     if (!ps_.is_primary() || !ps_.is_active()) co_return kCancelled;
-    if (tries == 3 || ps_.get_missing_loc().is_unfound(oid) || (!retry && stuck_.count(oid))) {
-      stuck_.insert(oid);
-      co_return kCancelled;
-    }
+    if (tries == 3 || ps_.get_missing_loc().is_unfound(oid)) co_return kCancelled;
     int r = 0;
     if (auto it = recovering_.find(oid); it != recovering_.end()) {
       auto ev = it->second;
@@ -314,10 +310,7 @@ rt::Task<int> PG::recover_object(const hobject_t& oid, bool retry) {
       r = co_await do_recover_object(oid);
     }
     if (!*alive || gen != rec_gen_) co_return kCancelled;
-    if (r < 0) {
-      stuck_.insert(oid);
-      co_return kCancelled;
-    }
+    if (r < 0) co_return kCancelled;
   }
   co_return 0;
 }
@@ -441,7 +434,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
   st.num_objects_recovered = 1;
   if (const auto on = osd->store().lookup(oid)) st.num_bytes_recovered = on->size;
   ps_.object_recovered(oid, st);
-  if (stuck_.erase(oid)) osd->pg_readable(pgid_);  // ops held for it
+  osd->object_readable(pgid_, oid);  // the ops held for it
   co_return 0;
 }
 

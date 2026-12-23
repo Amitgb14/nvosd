@@ -33,6 +33,7 @@
 #include "osd/boot_state.h"
 #include "osd/OSDMap.h"
 #include "osd/boot_retry.h"
+#include "osd/held.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/mon_session.h"
 #include "osd/peers.h"
@@ -209,7 +210,9 @@ class Osd {
   void pg_interval_change(spg_t pgid);
   // The PG's map has new blocklist entries: their watches go.
   void drop_blocklisted_watchers(const PG& pg);
+  // Run the ops held for the PG, or for one object of it that is recovered.
   void pg_readable(spg_t pgid);
+  void object_readable(spg_t pgid, const hobject_t& oid);
   // Ask the monitors to raise our up_thru to want (MOSDAlive).
   void send_alive(epoch_t want);
   epoch_t trim_lower_bound() const { return trim_lower_bound_; }
@@ -320,9 +323,13 @@ class Osd {
   std::map<pg_t, std::vector<int>> pg_temp_wanted_;
   bool pg_temp_dirty_ = false;
 
-  // Client ops waiting for their PG to become active.
-  std::map<spg_t, std::vector<std::pair<std::shared_ptr<net::Msgr2Conn>, ceph::ref_t<MOSDOp>>>>
-      waiting_for_pg_;
+  // Client ops waiting for their PG to become active, or for an object.
+  using HeldOp = std::pair<std::shared_ptr<net::Msgr2Conn>, ceph::ref_t<MOSDOp>>;
+  std::map<spg_t, HeldOps<hobject_t, HeldOp>> held_;
+  template <typename Take>
+  void run_held(spg_t pgid, Take take);
+  // Recover an object that ops are held for, and run them.
+  rt::Task<void> recover_held(spg_t pgid, hobject_t oid);
   // One op at a time per object, in arrival order.
   std::map<hobject_t, std::unique_ptr<ObjLock>> object_locks_;
 };

@@ -151,11 +151,10 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void handle_repop(ceph::ref_t<MOSDRepOp> m);
 
   // ---- recovery and backfill (recovery.cc)
-  // Bring oid up to date on every shard now (a client op waits for it):
-  // 0, or kCancelled (interval change, PG gone, or it cannot be recovered
-  // now). After kCancelled hold the op: Osd::pg_readable is called when the
-  // PG is active again, or once the object is recovered.
-  rt::Task<int> recover_object(const hobject_t& oid) { return recover_object(oid, false); }
+  // Bring oid up to date on every shard now: 0, or kCancelled (interval
+  // change, PG gone, or it cannot be recovered now). Once it is recovered, by
+  // this call or later, Osd::object_readable is called.
+  rt::Task<int> recover_object(const hobject_t& oid);
   // Messages from peers (the map epoch already reached).
   void handle_push(ceph::ref_t<MOSDPGPush> m);
   void handle_push_reply(ceph::ref_t<MOSDPGPushReply> m);
@@ -303,9 +302,6 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   rt::Task<void> commit(ObjectStore::Transaction t);
   rt::Task<void> recovery_loop();
   rt::Task<void> backfill_loop();
-  // retry: from recovery_loop, also an object that could not be recovered
-  // before (others leave it alone: ops wait for it, and stay in order).
-  rt::Task<int> recover_object(const hobject_t& oid, bool retry);
   rt::Task<int> do_recover_object(const hobject_t& oid);
   // What recovery can work on: missing here or on a peer, and not unfound.
   std::vector<hobject_t> recoverable_objects() const;
@@ -335,7 +331,6 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   bool recovery_running_ = false, backfill_running_ = false;
   PendingReplies replies_;
   std::map<hobject_t, std::shared_ptr<rt::Event>> recovering_;
-  std::set<hobject_t> stuck_;  // could not be recovered; client ops may be held for them
   std::map<pg_shard_t, hobject_t> backfill_started_;  // per target: pushed up to
 
   // ---- scrub (scrub.cc)
