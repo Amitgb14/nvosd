@@ -28,7 +28,7 @@ in `bench/results/`.
 | Object classes | Stock `libcls_rbd` and `libcls_lock` | As designed (M3): the object-class host loads the stock libraries; omap, xattrs and watch/notify work, so librbd runs on nvosd. |
 | Client capabilities | cephx caps enforced as `ceph-osd` does | Every client op is checked against its key's osd caps with Ceph's `OSDCap` (`src/osd/op_caps.cc`); refused ops get EPERM, and caps that are missing or do not parse allow nothing. Stricter than `ceph-osd` here: a grant with an object prefix never allows a listing, whatever locator key the client sends; a client's id must be its ticket's; op codes that neither read nor write need a write cap; caps followed by other bytes count as broken. A connection keeps the caps it was opened with, as with classic OSDs. Whatever the caps, a client cannot reach a PG's own object (empty name), write at a snapshot or over a clone, answer a notify through another object, or use another client's id. Whether a message writes is decided by its ops, never by `CEPH_OSD_FLAG_WRITE`, also for duplicates, scrub and a full store. Classes must be in `osd_class_load_list`, read when the first class is called: a change needs a restart. |
 | Placement | CRUSH as classic OSDs | `crush_location` and `osd_crush_update_on_start` honoured at start, so a restarted OSD stays where it was put. |
-| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (18), msgr2 against misbehaving peers and its sessions (12), messages between OSDs while connections are cut (22), client capabilities and what no client may do (34), OSD placement and full state (8), heartbeats (8), booting (20), objects as recovery sends them (8), which reply answers which recovery or scrub request (18), which OSD an object is pulled from, and when again (15), the order of ops that wait (16), scrub's comparison (5) and store (82: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/caps-check.sh` (client capabilities), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
+| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (18), msgr2 against misbehaving peers and its sessions (12), messages between OSDs while connections are cut (30), client capabilities and what no client may do (34), OSD placement and full state (8), heartbeats (8), booting (20), objects as recovery sends them (8), which reply answers which recovery or scrub request (18), which OSD an object is pulled from, and when again (15), the order of ops that wait (16), scrub's comparison (5) and store (82: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/caps-check.sh` (client capabilities), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
 | Memory allocator | Not specified | tcmalloc, as `ceph-osd` uses. |
 
 | Milestone | State |
@@ -605,6 +605,25 @@ How it works:
 - The receiver's cores share the sessions, since any of them may serve the next
   connection. That one takes the session over and closes the last one, also
   when nobody noticed that the last one was dead.
+- Messages for one PG run in the order they were sent, also when the session
+  moves to another core between two of them (which happens when the two OSDs
+  have different numbers of cores). A core runs a message at once if the PG is
+  its own, and else `post()`s it to the PG's core, in both cases with the
+  session locked. Taking the session over needs the same lock, and from then on
+  the old connection adds nothing, not even what it has already received. So
+  the old core is done with message N, run or posted, before the new one can
+  have N+1. What keeps the order from there on:
+
+  | The PG's core is | N was | N+1 is | Kept by |
+  | --- | --- | --- | --- |
+  | the old one | run at once | posted | the lock: N has run before the takeover |
+  | the new one | posted | run at once | the new core first runs what was posted to it before the takeover, and only then answers the handshake and reads (`run_posted_first`) |
+  | a third one | posted | posted | the lock and the queue: N was posted first, and posts run in their order |
+  | both, the session stays | run at once | run at once | one connection takes over from another on the same core, one after the other |
+
+  Several takeovers in a row are the same: whatever an earlier core had, it ran
+  or posted before the last one got the lock. The same holds when a new session
+  replaces the last one of its sender.
 - A session is with one process: the address has its nonce. An OSD that has
   restarted gets nothing that was meant for the one before it.
 - The sender drops what it holds when its map says that the peer is down or
