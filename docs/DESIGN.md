@@ -488,9 +488,11 @@ Known limits:
   an OSD that has it turns up. An OSD that has the object but could not read
   it is not marked, unlike in Ceph: when only such are left, recovery
   asks them again every 30 s. Client ops on the object wait until then.
-- Client ops that wait (for the PG, or for an object that a shard misses) run
-  in the order they came, per object: an op waits whenever older ones on its
-  object do, until these are dispatched, all in one step (`osd/held.h`).
+- Client ops held for an object that a shard misses run in the order they came:
+  a later op on the object is held too, until these are dispatched, all in one
+  step (`osd/held.h`). Not so for ops that wait for the object's lock when the
+  interval changes: they are cancelled and start again, and can still run
+  after later ones (#91).
 - Ack only after **all** replicas in the acting set are durable (Ceph's
   rule). No quorum acks: they break the PG log guarantees.
 - Later (M5), without changing the on-disk format:
