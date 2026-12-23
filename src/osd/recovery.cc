@@ -45,10 +45,12 @@ hobject_t head_of(const hobject_t& o) {
 
 // ------------------------------------------------------------ plumbing
 
-void PG::deliver(const ReplyKey& k, epoch_t epoch, ceph_tid_t tid, ceph::ref_t<Message> m) {
-  if (!replies_.deliver(k, epoch, tid, m))
-    ldout(osd_.cct(), 5) << "pg " << pgid_ << ": nobody waits for " << *m << " from osd." << k.osd
-                         << ", dropped" << dendl;
+template <typename M>
+void PG::deliver(ceph::ref_t<M> m) {
+  const auto tag = tag_of(*m);
+  if (tag && !replies_.deliver(*tag, m))
+    ldout(osd_.cct(), 5) << "pg " << pgid_ << ": nobody waits for " << *m << " from osd."
+                         << tag->key.osd << ", dropped" << dendl;
 }
 
 void PG::cancel_recovery() {
@@ -416,11 +418,7 @@ void PG::handle_pull(ceph::ref_t<MOSDPGPull> m) {
     for (auto& po : m->take_pulls()) {
       auto pushes = co_await build_pushes(po.soid, po.recovery_info.version, true);
       if (!*alive) co_return;
-      auto r = ceph::make_message<MOSDPGPush>();
-      r->from = whoami_;
-      r->pgid = spg_t(pgid_.pgid, m->from.shard);
-      r->map_epoch = get_osdmap_epoch();
-      r->min_epoch = m->min_epoch;
+      auto r = answer(*m, whoami_, get_osdmap_epoch());
       r->pushes = std::move(pushes);
       r->compute_cost(osd_.cct());
       osd_.send_to_osd(m->from.osd, r);
@@ -429,15 +427,7 @@ void PG::handle_pull(ceph::ref_t<MOSDPGPull> m) {
 }
 
 void PG::send_push_reply(ceph::ref_t<MOSDPGPush> m) {
-  auto r = ceph::make_message<MOSDPGPushReply>();
-  r->from = whoami_;
-  r->pgid = spg_t(pgid_.pgid, m->from.shard);
-  r->map_epoch = get_osdmap_epoch();
-  r->min_epoch = m->min_epoch;
-  PushReplyOp op;
-  op.soid = m->pushes.back().soid;
-  r->replies.push_back(op);
-  osd_.send_to_osd(m->from.osd, r);
+  osd_.send_to_osd(m->from.osd, answer(*m, whoami_, get_osdmap_epoch()));
 }
 
 void PG::handle_push(ceph::ref_t<MOSDPGPush> m) {
@@ -445,7 +435,7 @@ void PG::handle_push(ceph::ref_t<MOSDPGPush> m) {
       m->map_epoch < ps_.get_info().history.same_interval_since)
     return;
   if (ps_.is_primary()) {  // the answer to our pull
-    deliver({ReplyKind::kPull, m->from.osd, m->pushes.back().soid}, m->min_epoch, 0, m);
+    deliver(m);
     return;
   }
   if (ps_.get_primary().osd != m->from.osd ||
@@ -474,8 +464,7 @@ void PG::handle_push(ceph::ref_t<MOSDPGPush> m) {
 }
 
 void PG::handle_push_reply(ceph::ref_t<MOSDPGPushReply> m) {
-  if (m->replies.empty()) return;
-  deliver({ReplyKind::kPush, m->from.osd, m->replies.back().soid}, m->min_epoch, 0, m);
+  deliver(m);
 }
 
 void PG::handle_recovery_delete(ceph::ref_t<MOSDPGRecoveryDelete> m) {
@@ -493,21 +482,17 @@ void PG::handle_recovery_delete(ceph::ref_t<MOSDPGRecoveryDelete> m) {
   t.register_on_commit(new LambdaContext([osd, pgid, me, m](int) {
     PG* pg = osd->find_pg(pgid);
     if (!pg) return;
-    auto r = ceph::make_message<MOSDPGRecoveryDeleteReply>();
-    r->from = me;
-    r->pgid = spg_t(pgid.pgid, m->from.shard);
-    r->map_epoch = pg->get_osdmap_epoch();
-    r->min_epoch = m->min_epoch;
-    r->objects = m->objects;
-    osd->send_to_osd(m->from.osd, r);
+    osd->send_to_osd(m->from.osd, answer(*m, me, pg->get_osdmap_epoch()));
   }));
   osd_.queue_transaction(*this, std::move(t));
 }
 
 void PG::handle_recovery_delete_reply(ceph::ref_t<MOSDPGRecoveryDeleteReply> m) {
-  if (m->objects.empty()) return;
-  deliver({ReplyKind::kDelete, m->from.osd, m->objects.front().first}, m->min_epoch, 0, m);
+  deliver(m);
 }
+
+// (Scrub's, here for deliver().)
+void PG::handle_rep_scrub_map(ceph::ref_t<MOSDRepScrubMap> m) { deliver(m); }
 
 // ------------------------------------------------------------ backfill
 
@@ -668,7 +653,7 @@ rt::Task<void> PG::backfill_loop() {
 void PG::handle_scan(ceph::ref_t<MOSDPGScan> m) {
   if (deleted_ || m->map_epoch < ps_.get_info().history.same_interval_since) return;
   if (m->op == MOSDPGScan::OP_SCAN_DIGEST) {
-    deliver({ReplyKind::kScan, m->from.osd, m->begin}, m->query_epoch, 0, m);
+    deliver(m);
     return;
   }
   auto alive = alive_;
@@ -687,9 +672,7 @@ void PG::handle_scan(ceph::ref_t<MOSDPGScan> m) {
       }
       if (!*alive) co_return;
     }
-    auto r = ceph::make_message<MOSDPGScan>(MOSDPGScan::OP_SCAN_DIGEST, whoami_, get_osdmap_epoch(),
-                                            m->query_epoch, spg_t(pgid_.pgid, m->from.shard),
-                                            m->begin, m->end);
+    auto r = answer(*m, whoami_, get_osdmap_epoch());
     ceph::encode(objs, r->get_data());
     osd_.send_to_osd(m->from.osd, r);
   });
@@ -699,7 +682,7 @@ void PG::handle_backfill(ceph::ref_t<MOSDPGBackfill> m) {
   if (deleted_ || m->map_epoch < ps_.get_info().history.same_interval_since) return;
   int from = m->get_source().num();
   if (m->op == MOSDPGBackfill::OP_BACKFILL_FINISH_ACK) {
-    deliver({ReplyKind::kBackfillAck, from, hobject_t::get_max()}, m->query_epoch, 0, m);
+    deliver(m);
     return;
   }
   if (ps_.get_primary().osd != from) return;
@@ -714,10 +697,7 @@ void PG::handle_backfill(ceph::ref_t<MOSDPGBackfill> m) {
       PG* pg = osd->find_pg(pgid);
       if (!pg || pg->ps_.get_info().history.same_interval_since != interval) return;
       epoch_t e = pg->get_osdmap_epoch();
-      auto r = ceph::make_message<MOSDPGBackfill>(MOSDPGBackfill::OP_BACKFILL_FINISH_ACK, e, e,
-                                                  spg_t(pgid.pgid, pg->ps().get_primary().shard));
-      r->query_epoch = m->query_epoch;  // (Ceph's constructor ignores the one it is given)
-      osd->send_to_osd(from, r);
+      osd->send_to_osd(from, answer(*m, pg->ps().get_primary(), e));
       osd->queue_pg_event(pgid,
                           std::make_shared<PGPeeringEvent>(e, e, RecoveryDone()));
     }));

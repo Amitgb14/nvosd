@@ -294,9 +294,9 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   bool should_send_op(pg_shard_t peer, const hobject_t& oid) const;
 
   // ---- recovery (recovery.cc)
-  // Hand a reply to whoever waits for it, else drop it. epoch, tid: what it
-  // repeats of its request (see replies.h).
-  void deliver(const ReplyKey& k, epoch_t epoch, ceph_tid_t tid, ceph::ref_t<Message> m);
+  // Hand a reply to whoever waits for it, else drop it.
+  template <typename M>
+  void deliver(ceph::ref_t<M> m);
   void cancel_recovery();
   rt::Task<void> commit(ObjectStore::Transaction t);
   rt::Task<void> recovery_loop();

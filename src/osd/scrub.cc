@@ -149,17 +149,12 @@ void PG::handle_rep_scrub(ceph::ref_t<MOSDRepScrub> m) {
   rt::spawn_fn([this, alive, m, primary]() -> rt::Task<void> {
     ScrubMap map = co_await build_scrub_map(m->start, m->end, m->deep);
     if (!*alive) co_return;
-    auto r = ceph::make_message<MOSDRepScrubMap>(spg_t(pgid_.pgid, ps_.get_primary().shard),
-                                                 get_osdmap_epoch(), whoami_);
-    r->set_tid(m->get_tid());  // the map itself does not say which chunk it is of
+    auto r = answer(*m, ps_.get_primary(), whoami_, get_osdmap_epoch());
     map.encode(r->get_data());
     osd_.send_to_osd(primary, r);
   });
 }
 
-void PG::handle_rep_scrub_map(ceph::ref_t<MOSDRepScrubMap> m) {
-  deliver({ReplyKind::kScrubMap, m->from.osd, hobject_t()}, m->map_epoch, m->get_tid(), m);
-}
 
 // ------------------------------------------------------------ the scrub
 

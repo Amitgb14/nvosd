@@ -4,8 +4,6 @@
 #include <optional>
 #include <random>
 
-#include "messages/MOSDPGBackfill.h"
-#include "messages/MOSDPGPushReply.h"
 #include "osd/replies.h"
 #include "rt/reactor.h"
 
@@ -54,7 +52,7 @@ TEST(Replies, AnswersTheRequestThatWaits) {
     wait_in_background(p.request(pull("a"), 10), a);
     wait_in_background(p.request(pull("b"), 10), b);
     auto m = msg();
-    EXPECT_TRUE(p.deliver(pull("b"), 10, 0, m));
+    EXPECT_TRUE(p.deliver({pull("b"), 10, 0}, m));
     co_await settle(r);
     EXPECT_FALSE(a.done);
     EXPECT_TRUE(b.done);
@@ -71,7 +69,7 @@ TEST(Replies, ReplyBeforeAnybodyWaitsIsKeptForTheRequest) {
     PendingReplies p;
     auto req = p.request(pull("a"), 10);
     auto m = msg();
-    EXPECT_TRUE(p.deliver(pull("a"), 10, 0, m));
+    EXPECT_TRUE(p.deliver({pull("a"), 10, 0}, m));
     EXPECT_EQ(co_await req.reply(), m);
     EXPECT_EQ(p.size(), 0u);
   });
@@ -80,14 +78,14 @@ TEST(Replies, ReplyBeforeAnybodyWaitsIsKeptForTheRequest) {
 TEST(Replies, ReplyToNobodyIsDroppedNotKept) {
   run([](rt::Reactor& r) -> rt::Task<void> {
     PendingReplies p;
-    EXPECT_FALSE(p.deliver(pull("a"), 10, 0, msg()));
+    EXPECT_FALSE(p.deliver({pull("a"), 10, 0}, msg()));
     Result a;
     wait_in_background(p.request(pull("a"), 10), a);
     co_await settle(r);
     EXPECT_FALSE(a.done);
-    EXPECT_FALSE(p.deliver(pull("a", 2), 10, 0, msg()));  // another OSD
-    EXPECT_FALSE(p.deliver(pull("b"), 10, 0, msg()));     // another object
-    EXPECT_FALSE(p.deliver({ReplyKind::kPush, 1, obj("a")}, 10, 0, msg()));
+    EXPECT_FALSE(p.deliver({pull("a", 2), 10, 0}, msg()));  // another OSD
+    EXPECT_FALSE(p.deliver({pull("b"), 10, 0}, msg()));     // another object
+    EXPECT_FALSE(p.deliver({{ReplyKind::kPush, 1, obj("a")}, 10, 0}, msg()));
     co_await settle(r);
     EXPECT_FALSE(a.done);
     p.cancel_all();
@@ -108,19 +106,19 @@ TEST(Replies, LateReplyAfterAnIntervalChange) {
       EXPECT_TRUE(before.done);
       EXPECT_FALSE(before.reply);
       if (!asked_again_first) {
-        EXPECT_FALSE(p.deliver(pull("a"), 10, 0, msg()));
+        EXPECT_FALSE(p.deliver({pull("a"), 10, 0}, msg()));
       }
       wait_in_background(p.request(pull("a"), 11), after);
       if (asked_again_first) {
-        EXPECT_FALSE(p.deliver(pull("a"), 10, 0, msg()));
+        EXPECT_FALSE(p.deliver({pull("a"), 10, 0}, msg()));
       }
       co_await settle(r);
       EXPECT_FALSE(after.done);
       auto good = msg();
-      EXPECT_TRUE(p.deliver(pull("a"), 11, 0, good));
+      EXPECT_TRUE(p.deliver({pull("a"), 11, 0}, good));
       co_await settle(r);
       EXPECT_EQ(after.reply, good);
-      EXPECT_FALSE(p.deliver(pull("a"), 11, 0, msg()));  // a duplicate
+      EXPECT_FALSE(p.deliver({pull("a"), 11, 0}, msg()));  // a duplicate
       EXPECT_EQ(p.size(), 0u);
     });
 }
@@ -133,11 +131,11 @@ TEST(Replies, ScrubMapOfAnotherChunk) {
     PendingReplies p;
     const ceph_tid_t old_chunk = ceph_tid_t(10) << 32 | 1, chunk = ceph_tid_t(11) << 32 | 1;
     auto req = p.request(kMap, 11, chunk);
-    EXPECT_FALSE(p.deliver(kMap, 11, old_chunk, msg()));
-    EXPECT_FALSE(p.deliver(kMap, 12, chunk + 1, msg()));
-    EXPECT_FALSE(p.deliver(kMap, 10, chunk, msg()));
+    EXPECT_FALSE(p.deliver({kMap, 11, old_chunk}, msg()));
+    EXPECT_FALSE(p.deliver({kMap, 12, chunk + 1}, msg()));
+    EXPECT_FALSE(p.deliver({kMap, 10, chunk}, msg()));
     auto good = msg();
-    EXPECT_TRUE(p.deliver(kMap, 12, chunk, good));
+    EXPECT_TRUE(p.deliver({kMap, 12, chunk}, good));
     EXPECT_EQ(co_await req.reply(), good);
   });
 }
@@ -147,8 +145,8 @@ TEST(Replies, ScrubMapFromAnOlderBuild) {
   run([](rt::Reactor&) -> rt::Task<void> {
     PendingReplies p;
     auto req = p.request(kMap, 11, 5);
-    EXPECT_FALSE(p.deliver(kMap, 10, 0, msg()));
-    EXPECT_TRUE(p.deliver(kMap, 11, 0, msg()));
+    EXPECT_FALSE(p.deliver({kMap, 10, 0}, msg()));
+    EXPECT_TRUE(p.deliver({kMap, 11, 0}, msg()));
     EXPECT_TRUE(co_await req.reply());
   });
 }
@@ -171,8 +169,8 @@ TEST(Replies, BackfillAckEpochs) {
   run([&](rt::Reactor&) -> rt::Task<void> {
     PendingReplies p;
     auto req = p.request(ack, 11);
-    EXPECT_FALSE(p.deliver(ack, got->query_epoch, 0, got));  // an earlier backfill's
-    EXPECT_TRUE(p.deliver(ack, 12, 0, got));                 // an older build's
+    EXPECT_FALSE(p.deliver({ack, got->query_epoch, 0}, got));  // an earlier backfill's
+    EXPECT_TRUE(p.deliver({ack, 12, 0}, got));                 // an older build's
     EXPECT_TRUE(co_await req.reply());
   });
 }
@@ -187,7 +185,7 @@ TEST(Replies, SecondRequestWithTheKeyCancelsTheFirst) {
     EXPECT_TRUE(a.done);
     EXPECT_FALSE(a.reply);
     EXPECT_EQ(p.size(), 1u);
-    EXPECT_TRUE(p.deliver(pull("a"), 10, 0, msg()));
+    EXPECT_TRUE(p.deliver({pull("a"), 10, 0}, msg()));
     EXPECT_TRUE(co_await second.reply());
   });
 }
@@ -201,7 +199,7 @@ TEST(Replies, WithdrawnRequestLeavesNothing) {
       EXPECT_EQ(p.size(), 1u);
     }
     EXPECT_EQ(p.size(), 0u);
-    EXPECT_FALSE(p.deliver(pull("a"), 10, 0, msg()));
+    EXPECT_FALSE(p.deliver({pull("a"), 10, 0}, msg()));
     co_return;
   });
 }
@@ -270,7 +268,7 @@ TEST(Replies, RandomMatchModel) {
         // A scrub map comes with the replica's own epoch: any since.
         const epoch_t e = s.tid ? s.epoch + rng() % (epoch - s.epoch + 1) : s.epoch;
         const bool want = s.open;
-        EXPECT_EQ(p.deliver(s.key, e, s.tid, m), want);
+        EXPECT_EQ(p.deliver({s.key, e, s.tid}, m), want);
         if (want) {
           EXPECT_EQ(co_await s.req->reply(), m);
           s.open = false;
@@ -294,6 +292,105 @@ TEST(Replies, RandomMatchModel) {
     EXPECT_GT(dropped, 1000);
     co_await settle(r);
   });
+}
+
+// ---- The messages themselves: request, answer and what the answer repeats,
+// each sent (encoded and decoded). The answering OSD's map is newer than the
+// request's, whose own two epochs differ: a mix-up shows.
+
+constexpr epoch_t kInterval = 10, kAsked = 12, kNow = 15;
+const pg_shard_t me(1), primary(0);
+const spg_t pgid(pg_t(1, 1));
+
+template <typename M>
+ceph::ref_t<M> sent(ceph::ref_t<M> m, int from) {
+  m->encode_payload(CEPH_FEATURES_ALL);
+  auto got = ceph::make_message<M>();
+  auto h = m->get_header();  // (with the tid)
+  h.src = entity_name_t::OSD(from);
+  got->set_header(h);
+  got->set_payload(m->get_payload());
+  got->decode_payload();
+  return got;
+}
+
+// a, as it arrives, is the answer to a request with this key, epoch and tid,
+// and says nothing of the answering OSD's own epoch.
+template <typename M>
+void expect_answers(ceph::ref_t<M> a, const ReplyKey& key, epoch_t epoch, ceph_tid_t tid = 0) {
+  auto got = sent(a, me.osd);
+  EXPECT_EQ(got->map_epoch, kNow);
+  EXPECT_EQ(got->pgid, pgid);
+  auto tag = tag_of(*got);
+  EXPECT_TRUE(tag.has_value());
+  if (!tag) return;
+  EXPECT_TRUE(tag->key == key);
+  EXPECT_EQ(tag->tid, tid);
+  EXPECT_EQ(tag->epoch, epoch);
+}
+
+TEST(ReplyMessages, PullAndItsAnswer) {
+  auto q = ceph::make_message<MOSDPGPull>();
+  q->from = primary;
+  q->pgid = pgid;
+  q->map_epoch = kAsked;
+  q->min_epoch = kInterval;
+  auto a = answer(*sent(q, 0), me, kNow);
+  EXPECT_FALSE(tag_of(*a));  // no object yet
+  PushOp clone, head;        // a head comes last, after its clones
+  clone.soid = obj("a");
+  clone.soid.snap = 3;
+  head.soid = obj("a");
+  a->pushes = {clone, head};
+  expect_answers(a, {ReplyKind::kPull, 1, obj("a")}, kInterval);
+}
+
+TEST(ReplyMessages, PushAndItsReply) {
+  auto q = ceph::make_message<MOSDPGPush>();
+  q->from = primary;
+  q->pgid = pgid;
+  q->map_epoch = kAsked;
+  q->min_epoch = kInterval;
+  PushOp clone, head;
+  clone.soid = obj("a");
+  clone.soid.snap = 3;
+  head.soid = obj("a");
+  q->pushes = {clone, head};
+  expect_answers(answer(*sent(q, 0), me, kNow), {ReplyKind::kPush, 1, obj("a")}, kInterval);
+  EXPECT_FALSE(tag_of(*ceph::make_message<MOSDPGPushReply>()));
+}
+
+TEST(ReplyMessages, DeleteAndItsReply) {
+  auto q = ceph::make_message<MOSDPGRecoveryDelete>(primary, pgid, kAsked, kInterval);
+  q->objects.push_back({obj("a"), eversion_t(5, 9)});
+  expect_answers(answer(*sent(q, 0), me, kNow), {ReplyKind::kDelete, 1, obj("a")}, kInterval);
+  EXPECT_FALSE(tag_of(*ceph::make_message<MOSDPGRecoveryDeleteReply>()));
+}
+
+TEST(ReplyMessages, ScanAndItsDigest) {
+  auto q = ceph::make_message<MOSDPGScan>(MOSDPGScan::OP_SCAN_GET_DIGEST, primary, kAsked, kAsked,
+                                          pgid, obj("a"), obj("b"));
+  auto a = answer(*sent(q, 0), me, kNow);
+  EXPECT_EQ(a->op, MOSDPGScan::OP_SCAN_DIGEST);
+  EXPECT_EQ(a->end, obj("b"));
+  expect_answers(a, {ReplyKind::kScan, 1, obj("a")}, kAsked);
+}
+
+TEST(ReplyMessages, BackfillFinishAndItsAck) {
+  auto q = ceph::make_message<MOSDPGBackfill>(MOSDPGBackfill::OP_BACKFILL_FINISH, kAsked, kAsked,
+                                              pgid);
+  auto a = answer(*sent(q, 0), primary, kNow);
+  EXPECT_EQ(a->op, MOSDPGBackfill::OP_BACKFILL_FINISH_ACK);
+  expect_answers(a, {ReplyKind::kBackfillAck, 1, hobject_t::get_max()}, kAsked);
+}
+
+TEST(ReplyMessages, ScrubRequestAndItsMap) {
+  const ceph_tid_t tid = ceph_tid_t(kInterval) << 32 | 7;
+  auto q = ceph::make_message<MOSDRepScrub>(pgid, eversion_t(), kAsked, kInterval, obj("a"),
+                                            obj("b"), false, false, 0, false);
+  q->set_tid(tid);
+  // (It repeats no epoch of the request: the tid alone tells.)
+  expect_answers(answer(*sent(q, 0), primary, me, kNow), kMap, kNow, tid);
 }
 
 }  // namespace

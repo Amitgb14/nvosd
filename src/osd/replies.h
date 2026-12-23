@@ -8,11 +8,21 @@
 #pragma once
 
 #include <compare>
+#include <optional>
 #include <map>
 #include <memory>
 #include <utility>
 
 #include "common/hobject.h"
+#include "messages/MOSDPGBackfill.h"
+#include "messages/MOSDPGPull.h"
+#include "messages/MOSDPGPush.h"
+#include "messages/MOSDPGPushReply.h"
+#include "messages/MOSDPGRecoveryDelete.h"
+#include "messages/MOSDPGRecoveryDeleteReply.h"
+#include "messages/MOSDPGScan.h"
+#include "messages/MOSDRepScrub.h"
+#include "messages/MOSDRepScrubMap.h"
 #include "msg/Message.h"
 #include "rt/sync.h"
 #include "rt/task.h"
@@ -28,6 +38,89 @@ struct ReplyKey {
   hobject_t oid;
   auto operator<=>(const ReplyKey&) const = default;
 };
+
+// ---- What each reply repeats of its request.
+
+struct ReplyTag {
+  ReplyKey key;
+  epoch_t epoch;       // the request's (see PendingReplies::request)
+  ceph_tid_t tid = 0;  // the request's, for a scrub map
+};
+
+// (A push that answers a pull. Null: it names no object.)
+inline std::optional<ReplyTag> tag_of(const MOSDPGPush& m) {
+  if (m.pushes.empty()) return std::nullopt;
+  return ReplyTag{{ReplyKind::kPull, m.from.osd, m.pushes.back().soid}, m.min_epoch};
+}
+inline std::optional<ReplyTag> tag_of(const MOSDPGPushReply& m) {
+  if (m.replies.empty()) return std::nullopt;
+  return ReplyTag{{ReplyKind::kPush, m.from.osd, m.replies.back().soid}, m.min_epoch};
+}
+inline std::optional<ReplyTag> tag_of(const MOSDPGRecoveryDeleteReply& m) {
+  if (m.objects.empty()) return std::nullopt;
+  return ReplyTag{{ReplyKind::kDelete, m.from.osd, m.objects.front().first}, m.min_epoch};
+}
+inline std::optional<ReplyTag> tag_of(const MOSDPGScan& m) {
+  return ReplyTag{{ReplyKind::kScan, m.from.osd, m.begin}, m.query_epoch};
+}
+inline std::optional<ReplyTag> tag_of(const MOSDPGBackfill& m) {
+  return ReplyTag{{ReplyKind::kBackfillAck, int(m.get_source().num()), hobject_t::get_max()},
+                  m.query_epoch};
+}
+inline std::optional<ReplyTag> tag_of(const MOSDRepScrubMap& m) {
+  return ReplyTag{{ReplyKind::kScrubMap, m.from.osd, hobject_t()}, m.map_epoch, m.get_tid()};
+}
+
+// ---- The replies, with what they repeat. me: the shard that answers; now:
+// its map's epoch, which may be later than the request's.
+
+inline ceph::ref_t<MOSDPGPush> answer(const MOSDPGPull& q, pg_shard_t me, epoch_t now) {
+  auto r = ceph::make_message<MOSDPGPush>();
+  r->from = me;
+  r->pgid = spg_t(q.pgid.pgid, q.from.shard);
+  r->map_epoch = now;
+  r->min_epoch = q.min_epoch;
+  return r;
+}
+inline ceph::ref_t<MOSDPGPushReply> answer(const MOSDPGPush& q, pg_shard_t me, epoch_t now) {
+  auto r = ceph::make_message<MOSDPGPushReply>();
+  r->from = me;
+  r->pgid = spg_t(q.pgid.pgid, q.from.shard);
+  r->map_epoch = now;
+  r->min_epoch = q.min_epoch;
+  PushReplyOp op;
+  op.soid = q.pushes.back().soid;
+  r->replies.push_back(op);
+  return r;
+}
+inline ceph::ref_t<MOSDPGRecoveryDeleteReply> answer(const MOSDPGRecoveryDelete& q, pg_shard_t me,
+                                                     epoch_t now) {
+  auto r = ceph::make_message<MOSDPGRecoveryDeleteReply>();
+  r->from = me;
+  r->pgid = spg_t(q.pgid.pgid, q.from.shard);
+  r->map_epoch = now;
+  r->min_epoch = q.min_epoch;
+  r->objects = q.objects;
+  return r;
+}
+inline ceph::ref_t<MOSDPGScan> answer(const MOSDPGScan& q, pg_shard_t me, epoch_t now) {
+  return ceph::make_message<MOSDPGScan>(MOSDPGScan::OP_SCAN_DIGEST, me, now, q.query_epoch,
+                                        spg_t(q.pgid.pgid, q.from.shard), q.begin, q.end);
+}
+// (These two requests do not name the shard they come from: the primary's.)
+inline ceph::ref_t<MOSDPGBackfill> answer(const MOSDPGBackfill& q, pg_shard_t primary,
+                                          epoch_t now) {
+  auto r = ceph::make_message<MOSDPGBackfill>(MOSDPGBackfill::OP_BACKFILL_FINISH_ACK, now, now,
+                                              spg_t(q.pgid.pgid, primary.shard));
+  r->query_epoch = q.query_epoch;  // (Ceph's constructor ignores the one it is given)
+  return r;
+}
+inline ceph::ref_t<MOSDRepScrubMap> answer(const MOSDRepScrub& q, pg_shard_t primary,
+                                           pg_shard_t me, epoch_t now) {
+  auto r = ceph::make_message<MOSDRepScrubMap>(spg_t(q.pgid.pgid, primary.shard), now, me);
+  r->set_tid(q.get_tid());  // the map itself does not say which chunk it is of
+  return r;
+}
 
 class PendingReplies {
   struct Wait {
@@ -85,7 +178,8 @@ class PendingReplies {
   // An epoch newer than the request's is fine: builds that do not repeat the
   // request's epoch in a backfill's last reply, or its tid in a scrub map
   // (tid 0), send their own map's, which is never older than the request's.
-  bool deliver(const ReplyKey& key, epoch_t epoch, ceph_tid_t tid, ceph::ref_t<Message> m) {
+  bool deliver(const ReplyTag& tag, ceph::ref_t<Message> m) {
+    const auto& [key, epoch, tid] = tag;
     auto it = waits_.find(key);
     if (it == waits_.end()) return false;
     Wait& w = *it->second;
