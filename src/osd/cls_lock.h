@@ -27,6 +27,10 @@ struct ClsObject {
   entity_addr_t client_addr;
 };
 
+// The method's flags (CLS_METHOD_RD, CLS_METHOD_WR), as cls_lock registers
+// it; -EOPNOTSUPP for an unknown method.
+int cls_lock_method_flags(const std::string& method);
+
 // Returns the method's result; out receives its output. -EOPNOTSUPP for an
 // unknown method.
 int cls_lock_call(const std::string& method, const ceph::bufferlist& in,

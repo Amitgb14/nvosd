@@ -9,6 +9,7 @@
 #include <cstdarg>
 #include <cstring>
 #include <iostream>
+#include <sstream>
 
 #include "common/armor.h"
 #include "common/debug.h"
@@ -23,6 +24,18 @@
 namespace nvosd::osd {
 
 ClassHost* g_class_host = nullptr;
+
+namespace {
+std::set<std::string> class_list(const std::string& conf) {
+  std::istringstream ss(conf);
+  std::set<std::string> l;
+  for (std::string w; ss >> w;) l.insert(w);
+  return l;
+}
+bool in_list(const std::set<std::string>& l, const std::string& name) {
+  return l.contains(name) || l.contains("*");
+}
+}  // namespace
 
 ClassHost::ClassHost(CephContext* cct, std::string dir, ClsEnv env)
     : env(std::move(env)), cct(cct), dir_(std::move(dir)) {
@@ -64,6 +77,24 @@ ClassHost::Class* ClassHost::load(const std::string& name) {
   registering = nullptr;
   ldout(cct, 1) << "loaded class " << name << " (" << cls->methods.size() << " methods)" << dendl;
   return (classes_[name] = std::move(cls)).get();
+}
+
+int ClassHost::method_flags(const std::string& cls, const std::string& method, bool* allowed) {
+  Class* c;
+  {
+    std::lock_guard l(lock_);
+    if (!lists_read_) {
+      load_list_ = class_list(cct->_conf->osd_class_load_list);
+      default_list_ = class_list(cct->_conf->osd_class_default_list);
+      lists_read_ = true;
+    }
+    *allowed = in_list(default_list_, cls);
+    if (!in_list(load_list_, cls)) return -EPERM;
+    c = load(cls);
+  }
+  if (!c) return -EOPNOTSUPP;
+  auto it = c->methods.find(method);
+  return it == c->methods.end() || !it->second.cxx ? -EOPNOTSUPP : it->second.flags;
 }
 
 int ClassHost::call(OpCtx& ctx, const std::string& cls, const std::string& method,
