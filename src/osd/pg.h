@@ -30,6 +30,7 @@
 #include "messages/MOSDRepOpReply.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/PeeringState.h"
+#include "osd/replies.h"
 #include "rt/sync.h"
 #include "rt/task.h"
 
@@ -150,8 +151,9 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void handle_repop(ceph::ref_t<MOSDRepOp> m);
 
   // ---- recovery and backfill (recovery.cc)
-  // Bring oid up to date on every shard now (a client op waits for it):
-  // 0, or kCancelled (interval change, PG gone, or the object unfound).
+  // Bring oid up to date on every shard now: 0, or kCancelled (interval
+  // change, PG gone, or it cannot be recovered now). Once it is recovered, by
+  // this call or later, Osd::object_readable is called.
   rt::Task<int> recover_object(const hobject_t& oid);
   // Messages from peers (the map epoch already reached).
   void handle_push(ceph::ref_t<MOSDPGPush> m);
@@ -245,7 +247,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void on_backfill_reserved() override;
   void on_backfill_suspended() override {}
   void on_recovery_reserved() override;
-  void on_recovery_cancelled() override {}
+  void on_recovery_cancelled() override;
   bool try_reserve_recovery_space(int64_t, int64_t) override { return true; }
   void unreserve_recovery_space() override {}
   PGLog::LogEntryHandlerRef get_log_handler(ObjectStore::Transaction& t) override;
@@ -293,20 +295,16 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   bool should_send_op(pg_shard_t peer, const hobject_t& oid) const;
 
   // ---- recovery (recovery.cc)
-  // Replies we wait for, by (kind, osd, object).
-  enum WaitKind { kPull, kPush, kDelete, kScan, kBackfillAck, kScrubMap };
-  using WaitKey = std::tuple<int, int, hobject_t>;
-  struct Wait {
-    rt::Event done;
-    ceph::ref_t<Message> reply;  // null: cancelled
-  };
-  rt::Task<ceph::ref_t<Message>> await_reply(WaitKey k);
-  bool deliver(const WaitKey& k, ceph::ref_t<Message> m);
+  // Hand a reply to whoever waits for it, else drop it.
+  template <typename M>
+  void deliver(ceph::ref_t<M> m);
   void cancel_recovery();
   rt::Task<void> commit(ObjectStore::Transaction t);
   rt::Task<void> recovery_loop();
   rt::Task<void> backfill_loop();
   rt::Task<int> do_recover_object(const hobject_t& oid);
+  // What recovery can work on: missing here or on a peer, and not unfound.
+  std::vector<hobject_t> recoverable_objects() const;
   // The object as pushes: its clones (when a head and with_clones), then
   // itself; one push with "@absent" if we do not have it.
   rt::Task<std::vector<PushOp>> build_pushes(const hobject_t& oid, eversion_t v,
@@ -331,9 +329,9 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
   uint64_t rec_gen_ = 0;
   bool recovery_running_ = false, backfill_running_ = false;
-  std::map<WaitKey, std::shared_ptr<Wait>> waits_;
-  std::map<WaitKey, ceph::ref_t<Message>> early_replies_;
+  PendingReplies replies_;
   std::map<hobject_t, std::shared_ptr<rt::Event>> recovering_;
+  std::set<std::pair<hobject_t, int>> read_errors_;  // of which OSD; logged in this interval
   std::map<pg_shard_t, hobject_t> backfill_started_;  // per target: pushed up to
 
   // ---- scrub (scrub.cc)
@@ -344,6 +342,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   bool scrub_queued_ = false, scrub_deep_queued_ = false, scrub_repair_queued_ = false;
   hobject_t scrub_begin_, scrub_end_;               // the chunk writes wait for
   std::shared_ptr<rt::Event> scrub_range_done_;     // set: the chunk is done
+  uint32_t scrub_requests_ = 0;                     // sent so far (for their tids)
   std::multiset<hobject_t> writes_inflight_;
   void repop_ack(ceph_tid_t tid, pg_shard_t from, eversion_t lcod, bool client_acked = true);
   void reply_repop(const ceph::ref_t<MOSDRepOp>& m, eversion_t lc, bool client_acked = false);

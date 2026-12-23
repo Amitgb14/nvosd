@@ -22,6 +22,12 @@
 #   readerr   the primary's copies of a PG cannot be read (bit rot): log
 #             recovery, backfill and repair use another replica's, and
 #             nothing counts as recovered while there is no good copy
+#   absent    the OSD a primary recovers an object from does not have it: the
+#             object is unfound while no other is there, then comes from the
+#             other replica, and the OSD that lacked it gets it too; the same
+#             when that other one is no longer in the PG's acting set and comes
+#             up later, and clients are waiting for the objects: their ops are
+#             applied once each, in order
 #   resend    writes that librados sends again after a reconnect, while a
 #             replica is stalled, are applied once
 #   thrash    random stops and SIGKILLs of one or two OSDs at a time during
@@ -33,7 +39,7 @@
 #             cluster's own setting is put back, also after a failure.
 # The OSDs run with a 20-entry PG log during the check (so backfill is
 # reachable) and are restarted with their usual settings at the end.
-#   scripts/m4-check.sh [recovery|backfill|crash|outage|scrub|readerr|resend|thrash|all]   (default all)
+#   scripts/m4-check.sh [recovery|backfill|crash|outage|scrub|readerr|absent|resend|thrash|all]   (default all)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
@@ -172,6 +178,30 @@ put_reporters_back() {
   unset own_reporters
 }
 
+# Until osd.$1 serves PG $pg with osd.$2 (or alone; as it says itself: the
+# states of before are still shown for a while).
+wait_serving() {
+  for _ in $(seq 60); do
+    c pg ls-by-pool $POOL -f json 2>/dev/null | python3 -c '
+import json, sys
+pg, want = sys.argv[1], [int(x) for x in sys.argv[2:]]
+for p in json.load(sys.stdin)["pg_stats"]:
+    if p["pgid"] == pg: sys.exit(not (p["acting"] == want and "active" in p["state"]))
+sys.exit(1)' "$pg" "$@" && return 0
+    sleep 1
+  done
+  return 1
+}
+# Those of the object names on stdin that are in PG $pg.
+in_pg() {
+  podman exec -i nvosd-mon python3 -c '
+import json, sys, rados
+io = rados.Rados(conffile="/etc/ceph/ceph.conf"); io.connect()
+for n in sys.stdin.read().split():
+    r, out, _ = io.mon_command(json.dumps({"prefix": "osd map", "pool": sys.argv[1], "object": n, "format": "json"}), b"")
+    if json.loads(out)["pgid"] == sys.argv[2]: print(n)' $POOL "$pg"
+}
+
 podman cp scripts/m4-data.py nvosd-mon:/tmp/m4-data.py
 # Fresh pool and model; OSDs with the small PG log.
 c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1 || true
@@ -305,29 +335,9 @@ if [[ $WHAT == all || $WHAT == readerr ]]; then
     local o n=0 img="build/cluster/osd/$1/block"
     while read -r o; do
       "$T" "$img" rot "$(pool_id)" "$o" >/dev/null && n=$((n + 1))
-    done < <("$T" "$img" list "$(pool_id)" | awk '$3 == "head" && $5 > 0 {print $2}' |
-      podman exec -i nvosd-mon python3 -c '
-import json, sys, rados
-io = rados.Rados(conffile="/etc/ceph/ceph.conf"); io.connect()
-for n in sys.stdin.read().split():
-    r, out, _ = io.mon_command(json.dumps({"prefix": "osd map", "pool": sys.argv[1], "object": n, "format": "json"}), b"")
-    if json.loads(out)["pgid"] == sys.argv[2]: print(n)' $POOL "$pg")
+    done < <("$T" "$img" list "$(pool_id)" | awk '$3 == "head" && $5 > 0 {print $2}' | in_pg)
     [[ $n -gt 0 ]] || fail "no objects to damage in $pg"
     echo "     $n objects of $pg damaged on osd.$1"
-  }
-  # Until osd.$1 serves the PG with osd.$2 (as it says itself: the states of
-  # before are still shown for a while).
-  wait_serving() {
-    for _ in $(seq 60); do
-      c pg ls-by-pool $POOL -f json 2>/dev/null | python3 -c '
-import json, sys
-pg, want = sys.argv[1], [int(x) for x in sys.argv[2:]]
-for p in json.load(sys.stdin)["pg_stats"]:
-    if p["pgid"] == pg: sys.exit(not (p["acting"] == want and "active" in p["state"]))
-sys.exit(1)' "$pg" "$1" "$2" && return 0
-      sleep 1
-    done
-    return 1
   }
   restored() { cat build/osd"$prim".log | grep -c ": restored " || true; }
   # The primary's copies are bad while a replica needs them: they come from
@@ -384,11 +394,108 @@ sys.exit(1)' "$pg" "$1" "$2" && return 0
   sleep 6  # the next stats
   c pg ls-by-pool $POOL | awk -v p="$pg" '$1 == p' | grep -q degraded || fail "$pg lost its missing objects"
   grep -q "$pg.*recovery stalled" build/osd"$prim".log || fail "recovery of $pg did not stall"
+  # Recovery tries again, but does not fill the log with the same errors.
+  told() { grep -c "cannot read" build/osd"$prim".log || true; }
+  stalls() { grep -c "$pg.*recovery stalled.*trying again" build/osd"$prim".log || true; }
+  n=$(told) b=$(stalls)
+  for _ in $(seq 45); do
+    [[ $(stalls) -gt $b ]] && break
+    sleep 1
+  done
+  [[ $(stalls) -gt $b ]] || fail "recovery of $pg does not try again"
+  [[ $n -gt 0 && $(told) == "$n" ]] || fail "osd.$prim logged $n read errors, and $(told) after another try"
   start_small "$r2"
   wait_clean || fail "no recovery once osd.$r2 is back"
   scrub_pool repair || fail "repair did not finish"
   for v in "$r1" "$prim"; do verify_alone "$v"; done
   ok "no copy counts as recovered while none can be read"
+fi
+
+if [[ $WHAT == all || $WHAT == absent ]]; then
+  pg="$(pool_id).0"
+  # lacks: asked before other (recovery asks in the order of their ids).
+  read -r prim r1 r2 < <(c pg map "$pg" | sed 's/.*acting \[\([0-9]*\),\([0-9]*\),\([0-9]*\)\].*/\1 \2 \3/')
+  lacks=$((r1 < r2 ? r1 : r2)) other=$((r1 < r2 ? r2 : r1))
+  heads() { "$T" "build/cluster/osd/$1/block" list "$(pool_id)" | awk '$3 == "head" && $2 != "<pgmeta>" {print $2, $7}' | sort; }
+  unfound() {
+    c pg ls-by-pool $POOL -f json | python3 -I -c '
+import json, sys
+print(sum(p["stat_sum"]["num_objects_unfound"] for p in json.load(sys.stdin)["pg_stats"] if p["pgid"] == sys.argv[1]))' "$pg"
+  }
+  # osd.$prim misses changes; two of the objects changed (victims) go from
+  # osd.$lacks, and osd.$other, which has them, is stopped.
+  lose_two() {
+    stop "$prim"
+    D mutate 100 >/dev/null || fail "writes while osd.$prim down"
+    stop "$lacks"
+    wait_serving "$other" || fail "$pg not served by osd.$other alone"
+    mapfile -t victims < <(join <(heads "$prim") <(heads "$lacks") | awk '$2 != $3 {print $1}' | in_pg | head -2)
+    [[ ${#victims[@]} == 2 ]] || fail "not enough changed objects in $pg"
+    for o in "${victims[@]}"; do
+      "$T" "build/cluster/osd/$lacks/block" rm "$(pool_id)" "$o" >/dev/null || fail "rm of $o on osd.$lacks"
+    done
+    start_small "$lacks"
+    wait_serving "$r1" "$r2" || fail "$pg not served without osd.$prim"
+    stop "$other"
+  }
+  wait_unfound() {  # until $1 objects are unfound
+    for _ in $(seq 40); do
+      n=$(unfound)
+      [[ $n == "$1" ]] && return 0
+      sleep 1
+    done
+    fail "$n objects of $pg unfound (want $1: ${victims[*]})"
+  }
+  lose_two
+  start_small "$prim"
+  wait_serving "$prim" "$lacks" || fail "osd.$prim does not serve $pg"
+  wait_unfound 2
+  start_small "$other"
+  wait_clean || fail "no recovery once osd.$other is back"
+  [[ $(unfound) == 0 ]] || fail "objects of $pg still unfound"
+  n=$(grep -c "osd.$lacks does not have .* to recover" "build/osd$prim.log" || true)
+  [[ $n -ge 4 ]] || fail "osd.$prim asked osd.$lacks $n times (want 4: each object, alone and with osd.$other)"
+  scrub_pool || fail "deep scrub did not finish"
+  read -r e i < <(scrub_errors)
+  [[ $e == 0 && $i == 0 ]] || fail "$e errors, $i inconsistent PGs after recovery"
+  for v in "$prim" "$lacks"; do verify_alone "$v"; done
+  ok "objects that a recovery source (osd.$lacks) does not have"
+
+  # osd.$other has them, but is out and the pool has two copies now: it comes
+  # up outside the PG, which stays in its interval. A client waits meanwhile.
+  interval() {
+    c pg ls-by-pool $POOL -f json | python3 -I -c '
+import json, sys
+print(*[p["mapping_epoch"] for p in json.load(sys.stdin)["pg_stats"] if p["pgid"] == sys.argv[1]])' "$pg"
+  }
+  lose_two
+  c osd out "$other" >/dev/null 2>&1
+  c osd pool set $POOL size 2 >/dev/null 2>&1
+  c osd pool set $POOL min_size 1 >/dev/null 2>&1
+  start_small "$prim"
+  wait_serving "$prim" "$lacks" || fail "osd.$prim does not serve $pg with osd.$lacks"
+  wait_unfound 2
+  e0=$(interval)
+  podman exec nvosd-mon timeout 90 rados -p $POOL get "${victims[0]}" /tmp/m4-held &
+  w=$!
+  # Many ops on the other, before, during and after its recovery.
+  podman cp scripts/m4-held.py nvosd-mon:/tmp/m4-held.py
+  timeout 200 podman exec nvosd-mon python3 -I /tmp/m4-held.py $POOL "${victims[1]}" "$other" &
+  h=$!
+  sleep 3
+  kill -0 $w 2>/dev/null || fail "a read of ${victims[0]}, which is unfound, was answered"
+  kill -0 $h 2>/dev/null || fail "an append to ${victims[1]}, which is unfound, was answered"
+  start_small "$other"
+  wait $w || fail "the read of ${victims[0]} still waits, with osd.$other up"
+  wait $h || fail "ops held for ${victims[1]}"
+  wait_unfound 0
+  [[ $(interval) == "$e0" ]] || fail "the interval of $pg changed ($e0, $(interval)): the check shows nothing"
+  c osd in "$other" >/dev/null 2>&1
+  c osd pool set $POOL size 3 >/dev/null 2>&1
+  c osd pool set $POOL min_size 1 >/dev/null 2>&1
+  wait_clean || fail "not clean with osd.$other in again"
+  for v in "$prim" "$lacks"; do verify_alone "$v"; done
+  ok "objects found on an OSD (osd.$other) that is not in the PG any more"
 fi
 
 if [[ $WHAT == all || $WHAT == resend ]]; then

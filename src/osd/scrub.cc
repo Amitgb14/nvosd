@@ -149,16 +149,12 @@ void PG::handle_rep_scrub(ceph::ref_t<MOSDRepScrub> m) {
   rt::spawn_fn([this, alive, m, primary]() -> rt::Task<void> {
     ScrubMap map = co_await build_scrub_map(m->start, m->end, m->deep);
     if (!*alive) co_return;
-    auto r = ceph::make_message<MOSDRepScrubMap>(spg_t(pgid_.pgid, ps_.get_primary().shard),
-                                                 get_osdmap_epoch(), whoami_);
+    auto r = answer(*m, ps_.get_primary(), whoami_, get_osdmap_epoch());
     map.encode(r->get_data());
     osd_.send_to_osd(primary, r);
   });
 }
 
-void PG::handle_rep_scrub_map(ceph::ref_t<MOSDRepScrubMap> m) {
-  deliver({kScrubMap, m->from.osd, hobject_t()}, m);
-}
 
 // ------------------------------------------------------------ the scrub
 
@@ -208,17 +204,24 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
       co_return;
     }
     // Every copy's map of the chunk.
-    for (auto& s : shards)
-      if (s != whoami_)
-        osd->send_to_osd(s.osd, ceph::make_message<MOSDRepScrub>(
-                                    spg_t(pgid_.pgid, s.shard), ps_.get_info().last_update,
-                                    get_osdmap_epoch(), ps_.get_last_peering_reset(), start, end,
-                                    deep, false, 0, false));
+    std::map<pg_shard_t, PendingReplies::Request> requests;
+    for (auto& s : shards) {
+      if (s == whoami_) continue;
+      auto m = ceph::make_message<MOSDRepScrub>(
+          spg_t(pgid_.pgid, s.shard), ps_.get_info().last_update, get_osdmap_epoch(),
+          ps_.get_last_peering_reset(), start, end, deep, false, 0, false);
+      // Different from any of before, also after this OSD started again.
+      m->set_tid(ceph_tid_t(m->min_epoch) << 32 | ++scrub_requests_);
+      requests.emplace(s, replies_.request({ReplyKind::kScrubMap, s.osd, hobject_t()}, m->min_epoch,
+                                          m->get_tid()));
+      osd->send_to_osd(s.osd, m);
+    }
     std::map<pg_shard_t, ScrubMap> maps;
     maps[whoami_] = co_await build_scrub_map(start, end, deep);
     for (auto& s : shards) {
-      if (s == whoami_ || !live()) continue;
-      auto reply = co_await await_reply({kScrubMap, s.osd, hobject_t()});
+      if (s == whoami_) continue;
+      if (!live()) break;
+      auto reply = co_await requests.at(s).reply();
       if (!live() || !reply) break;
       try {
         auto p = reply->get_data().cbegin();  // the map travels as the data (as Ceph)
@@ -329,8 +332,9 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
     po.recovery_info.soid = o;
     po.recovery_info.version = v;
     m->set_pulls({po});
+    auto req = replies_.request({ReplyKind::kPull, auth.osd, o}, m->min_epoch);
     osd->send_to_osd(auth.osd, m);
-    auto reply = co_await await_reply({kPull, auth.osd, o});
+    auto reply = co_await req.reply();
     if (!live() || !reply) co_return -EAGAIN;
     ObjectStore::Transaction t;
     bool absent = false;
@@ -364,8 +368,9 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
   m->min_epoch = ps_.get_last_peering_reset();
   m->pushes = std::move(pushes);
   m->compute_cost(osd->cct());
+  auto req = replies_.request({ReplyKind::kPush, bad.osd, o}, m->min_epoch);
   osd->send_to_osd(bad.osd, m);
-  auto reply = co_await await_reply({kPush, bad.osd, o});
+  auto reply = co_await req.reply();
   co_return live() && reply ? 0 : -EAGAIN;
 }
 
