@@ -1870,7 +1870,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
 rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> conn,
                           WriteOut* out) {
   out->map = map_;
-  out->ctx = std::make_unique<OpCtx>(*store_, cct_, *out->map, pg, m, conn, out->t, out->info);
+  out->ctx = std::make_unique<OpCtx>(*store_, cct_, *out->map, pg.pgid(), m, conn, out->t, out->info);
   OpCtx& ctx = *out->ctx;
   const hobject_t& oid = ctx.oid;
   const store::OnodeRef& on = ctx.on;
@@ -2314,7 +2314,6 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           in.copy(o.op.cls.method_len, method);
           ceph::bufferlist cin;
           in.copy(o.op.cls.indata_len, cin);
-          bool is_write = false;
           // Methods read the omap as they go, which blocks this core for what
           // is not in memory. Most objects they are for have little: get it.
           if (on)
@@ -2322,9 +2321,10 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
               int n = 0;
               store_->omap_scan(*on, "", false, [&](std::string_view, std::string_view) { return ++n < 64; });
             });
-          const bool wrote = std::exchange(ctx.writes, false);
-          r = sh_.classes->call(ctx, cls, method, cin, &o.outdata, &is_write);
-          if (r == -EOPNOTSUPP && cls == "lock" && !sh_.classes->loaded(cls)) {
+          bool unmarked_write = false;
+          r = run_method(ctx, [&](bool* is_write) {
+            int cr = sh_.classes->call(ctx, cls, method, cin, &o.outdata, is_write);
+            if (cr != -EOPNOTSUPP || cls != "lock" || sh_.classes->loaded(cls)) return cr;
             // libcls_lock.so not found: the built-in lock class.
             ClsObject co;
             co.exists = exists;
@@ -2341,18 +2341,18 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
               return names;
             };
             co.remove = [&] { if (exists) ctx.remove(); };
-            is_write = cls_lock_method_flags(method) & CLS_METHOD_WR;
-            r = cls_lock_call(method, cin, &o.outdata, co);
-          }
+            const int flags = cls_lock_method_flags(method);
+            *is_write = flags > 0 && (flags & CLS_METHOD_WR);
+            return cls_lock_call(method, cin, &o.outdata, co);
+          }, &unmarked_write);
           // The client's caps were checked for what the method says it does.
           // Nothing of the message is applied, FAILOK or not.
-          if (ctx.writes && !is_write) {
+          if (unmarked_write) {
             ldout(cct_, 0) << "method " << cls << "." << method
                            << " tried to update an object but is not marked WR" << dendl;
             o.rval = -EIO;
             co_return -EIO;
           }
-          ctx.writes |= wrote;
           if (r > 0) r = 0;  // a method's positive result is not an op result
           break;
         }
