@@ -156,13 +156,16 @@ TEST_F(StagedTest, WholePgLogOnTheSmallestLog) {
 // one, with the info and the objects that belong to it, never a mixture. Seen
 // without recover_staged(), as an older build sees it, a log whose divergent
 // objects are not all gone is not taken for complete.
-class StagedCrashTest : public StagedTest, public ::testing::WithParamInterface<int> {};
+// (Removals, and the store's MiB: when space is short they always come after the
+// switch, and all goes in smaller steps.)
+class StagedCrashTest : public StagedTest, public ::testing::WithParamInterface<std::pair<int, uint64_t>> {};
 TEST_P(StagedCrashTest, AtEachStep) {
-  const int removals = GetParam();
+  const auto [removals, mib] = GetParam();
+  const bool tight = mib < 200;
   const TempFile old;
   Omap before, after;
   run([&]() -> rt::Task<void> {
-    auto s = co_await make(96 << 20);
+    auto s = co_await make(mib << 20);
     EXPECT_EQ(co_await s->commit(log_txn(200, 50, 20, "old")), 0);
     for (int i = 0; i < removals;) {
       Txn t;
@@ -242,10 +245,12 @@ TEST_P(StagedCrashTest, AtEachStep) {
   EXPECT_GT(switched, 0);
   EXPECT_LT(switched, steps);
   if (removals > 1000) EXPECT_GT(listed, 1);  // crashes while it was worked off
+  else if (removals && tight) EXPECT_GT(listed, 0);  // however few there are
   else EXPECT_EQ(listed, 0);
 }
 // None, with the switch, too many for it.
-INSTANTIATE_TEST_SUITE_P(Removals, StagedCrashTest, ::testing::Values(0, 3, 1200));
+INSTANTIATE_TEST_SUITE_P(Removals, StagedCrashTest, ::testing::Values(std::pair(0, 256), std::pair(3, 256), std::pair(1200, 256),
+                                           std::pair(0, 32), std::pair(3, 32), std::pair(1200, 48)));
 
 // A crash while the list of removals is worked off, and again while that is finished.
 TEST_F(StagedTest, CrashWhileRecovering) {
@@ -578,6 +583,35 @@ TEST_F(StagedTest, NoSpace) {
     co_await s->close();
   });
 }
+
+// Half the store is free, and the store keeps room for a checkpoint by how many
+// entries a commit changes: the removals must not be one commit, though one record
+// takes them, nor the log's steps large. (It stopped an OSD, 51% and 78% full.)
+class StagedTightTest : public StagedTest, public ::testing::WithParamInterface<int> {};
+TEST_P(StagedTightTest, DivergentObjects) {
+  const int n = GetParam();
+  opts.log_size = 64 << 20;  // as an OSD's of 2 GiB on 8 cores
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    for (int i = 0; i < n; i += 16) {
+      Txn t = log_txn(std::min(16, n - i), 0, 0, "old", 1 + i);
+      for (int k = i; k < std::min(i + 16, n); ++k)
+        t.setattr(obj(long_name(1 + k)), "_", bl(std::string(2300, 'o')));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    Txn t = log_txn(n, 0, n, "new", 20000);  // beside the entries there are
+    for (int i = 1; i <= n; ++i) t.remove(obj(long_name(i)));
+    EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), staged()), 0);
+    const Omap now = omap(*s, kMeta);
+    EXPECT_EQ(now.at(std::string(info_key)), "new");
+    EXPECT_EQ(now.at(kGuard), "vnew");
+    for (int i = 1; i <= n; ++i) EXPECT_FALSE(s->lookup(obj(long_name(i)))) << i;
+    EXPECT_EQ(leftovers(*s), 0);
+    co_await sound(*s);
+    co_await s->close();
+  });
+}
+INSTANTIATE_TEST_SUITE_P(Objects, StagedTightTest, ::testing::Values(5000, 7600));
 
 // The store fills up, by others, while a list of removals is still to be worked
 // off: that must go on, or the OSD would not start again.
