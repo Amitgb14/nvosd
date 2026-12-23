@@ -280,10 +280,12 @@ class Osd {
   int target_core(Message& m) const;
   void place_conn(int fd, const entity_addr_t& peer);
   bool from_peer_osd(const net::Msgr2Conn& c, const Message& m) const;
-  void dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op);
+  // seq: from the first time, when it is dispatched again.
+  void dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op, uint64_t seq = 0);
   // The flags of an object class's method (op_caps.h).
   int method_flags(const std::string& cls, const std::string& method, bool* allowed);
-  rt::Task<void> execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op);
+  rt::Task<void> execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
+                         uint64_t seq);
   // What do_ops leaves for submit_write: the object transaction, how it
   // changes the object, and the object's user version (for reads).
   struct WriteOut {
@@ -331,8 +333,14 @@ class Osd {
   std::map<pg_t, std::vector<int>> pg_temp_wanted_;
   bool pg_temp_dirty_ = false;
 
-  // Client ops waiting for their PG to become active, or for an object.
-  using HeldOp = std::pair<std::shared_ptr<net::Msgr2Conn>, ceph::ref_t<MOSDOp>>;
+  // Client ops waiting for their PG to become active, or for an object; and
+  // which run now.
+  struct HeldOp {
+    uint64_t seq;
+    std::shared_ptr<net::Msgr2Conn> conn;
+    ceph::ref_t<MOSDOp> op;
+  };
+  uint64_t last_op_seq_ = 0;
   std::map<spg_t, HeldOps<hobject_t, HeldOp>> held_;
   template <typename Take>
   void run_held(spg_t pgid, Take take);

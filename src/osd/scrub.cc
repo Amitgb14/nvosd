@@ -367,6 +367,7 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
     if (!live()) co_return -EAGAIN;
     if (r < 0)
       std::cerr << "pg " << pgid_ << ": cannot write " << o << " again: " << cpp_strerror(r) << std::endl;
+    else read_errors_.repaired(o, bad.osd);
     co_return r;
   }
   if (auth != whoami_) co_return -EOPNOTSUPP;  // fix ours first (the next repair)
@@ -392,7 +393,9 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
   auto req = replies_.request({ReplyKind::kPush, bad.osd, o}, m->min_epoch);
   osd->send_to_osd(bad.osd, m);
   auto reply = co_await req.reply();
-  co_return live() && reply ? 0 : -EAGAIN;
+  if (!live() || !reply) co_return -EAGAIN;
+  read_errors_.repaired(o, bad.osd);
+  co_return 0;
 }
 
 }  // namespace nvosd::osd

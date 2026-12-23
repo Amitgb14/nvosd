@@ -35,7 +35,8 @@
 #             up later, and clients are waiting for the objects: their ops are
 #             applied once each, in order
 #   resend    writes that librados sends again after a reconnect, while a
-#             replica is stalled, are applied once
+#             replica is stalled, are applied once; and writes sent without a
+#             break while that replica is marked down keep their order
 #   thrash    random stops and SIGKILLs of one or two OSDs at a time during
 #             writes (THRASH rounds, default 12); then every PG deep-scrubbed
 #             with no errors and every OSD checked alone
@@ -674,7 +675,7 @@ if [[ $WHAT == all || $WHAT == resend ]]; then
   podman cp scripts/m4-resend.py nvosd-mon:/tmp/m4-resend.py
   n=0
   for how in reconnect reconnect interval; do  # interval: the stalled OSD is marked down too
-    for kind in append check mixed; do
+    for kind in append check mixed $([[ $how == interval ]] && echo stream stream); do
       n=$((n + 1))
       o="resend-$n"
       rep=$(c osd map $POOL "$o" | sed 's/.*acting (\[[0-9]*,\([0-9]*\).*/\1/')
@@ -684,7 +685,12 @@ if [[ $WHAT == all || $WHAT == resend ]]; then
       timeout 100 podman exec nvosd-mon python3 /tmp/m4-resend.py $POOL "$o" $kind &
       w=$!
       sleep 3
+      # The primary sees the new map only after the client, which sends ops
+      # with it: they wait for the map, behind those that wait for osd.$rep.
+      prim=$(cat "build/osd$(c osd map $POOL "$o" | sed 's/.*acting (\[\([0-9]*\),.*/\1/').pid")
+      [[ $kind == stream ]] && kill -STOP "$prim"
       [[ $how == interval ]] && { c osd down "$rep" >/dev/null 2>&1 || fail "osd down $rep"; }
+      [[ $kind == stream ]] && { sleep 1; kill -CONT "$prim"; }
       sleep 2
       kill -CONT "$pid"
       wait $w || fail "$kind writes resent ($how)"

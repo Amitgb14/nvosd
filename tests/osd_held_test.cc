@@ -3,6 +3,7 @@
 // op could get ahead.
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -29,7 +30,10 @@ struct Op {
   std::string oid;
   bool read = false;
   std::shared_ptr<Conn> conn = std::make_shared<Conn>();
+  uint64_t seq = 0;  // (as Osd::dispatch_op gives it)
+  int epoch = 0;     // the interval it was sent in
 };
+using Held = HeldOps<std::string, Op>;
 using Ids = std::vector<int>;
 
 // One PG, with what Osd::dispatch_op, execute, recover_held, run_held and
@@ -37,28 +41,142 @@ using Ids = std::vector<int>;
 struct Pg {
   explicit Pg(rt::Reactor& r) : r(r) {}
 
+  // Time as the model has it: it goes on when nothing else is left to do. A
+  // busy machine changes nothing, and a seed gives the same run each time.
+  rt::Task<void> sleep(std::chrono::microseconds d) {
+    auto due = std::make_shared<rt::Event>();
+    timers.emplace(now + d, due);
+    co_await due->wait();
+  }
+  rt::Task<void> clock(const bool& finished) {
+    for (;;) {
+      // (Several times: a posted function may post another.)
+      for (int i = 0; i < 4; ++i) co_await r.yield_idle(1h);
+      if (timers.empty()) {
+        EXPECT_TRUE(finished) << "the test waits for something that never comes";
+        co_return;
+      }
+      auto next = timers.begin();
+      now = next->first;
+      next->second->set();
+      timers.erase(next);
+    }
+  }
+  std::chrono::microseconds now{0};
+  std::multimap<std::chrono::microseconds, std::shared_ptr<rt::Event>> timers;
+
   // ---- as osd.cc
   void dispatch(Op op) {
-    if (op.conn->closed) {
+    if (op.conn->closed || (op.epoch && op.epoch < primary_since)) {
       dropped.push_back(op.id);
       return;
     }
-    if (held.must_wait_for_pg(serves)) {
+    if (!op.seq) op.seq = ++last_seq;
+    if (!op.epoch) op.epoch = interval;
+    if (held.must_wait_for_pg(active && !laggy)) {
       held.hold(std::move(op));
       return;
     }
     rt::spawn(execute(std::move(op)));
   }
+  struct Began {
+    Pg* pg;
+    Held::Running r;
+    void begin() { pg->held.begin(r); }
+    void end() {
+      if (r.leave() && pg->held.end(r)) pg->object_readable(r.object());
+    }
+    ~Began() { end(); }
+  };
+  bool logged(const Op& op) const {
+    auto it = ran.find(op.oid);
+    return !op.read && it != ran.end() &&
+           std::find(it->second.begin(), it->second.end(), op.id) != it->second.end();
+  }
+  // An op that has the object's lock may wait for the disk.
+  rt::Task<void> read_disk() {
+    if (const auto d = disk ? disk() : 0us; d != 0us) co_await sleep(d);
+  }
+  // A write in the log: on every replica, or cancelled.
+  rt::Task<bool> replicated(int id) {
+    auto it = in_flight.find(id);
+    if (it == in_flight.end()) co_return true;
+    auto w = it->second;
+    co_await w->done.wait();
+    co_return !w->cancelled;
+  }
   rt::Task<void> execute(Op op) {
     const std::string oid = op.oid;
-    if (held.must_wait_for(oid, missing.count(oid))) {
-      if (held.hold(oid, std::move(op))) rt::spawn(recover_held(oid));
+    Began began{this, {op.seq, oid}};
+    auto again = [&] {
+      began.end();
+      dispatch(std::move(op));
+    };
+    auto answer_logged = [&]() -> rt::Task<void> {
+      if (co_await replicated(op.id)) answered.push_back(op.id);
+      else again();
+    };
+    const int began_in = interval;
+    if (logged(op)) {
+      began.begin();
+      co_await answer_logged();
       co_return;
     }
-    co_await locks[oid].lock();
+    const bool miss = missing.count(oid);
+    if (held.must_wait_for(oid, miss)) {
+      if (held.hold(oid, std::move(op)) && miss) rt::spawn(recover_held(oid));
+      co_return;
+    }
+    began.begin();
+    auto& lock = locks[oid];
+    co_await lock.lock();
+    while (op.read) {  // (lock_obj, drain) no write is committing
+      auto w = std::find_if(in_flight.begin(), in_flight.end(),
+                            [&](auto& i) { return i.second->oid == oid; });
+      if (w == in_flight.end()) break;
+      auto keep = w->second;
+      co_await keep->done.wait();
+    }
+    co_await read_disk();  // (warm)
+    if (!active || began_in != interval) {
+      lock.unlock();
+      again();
+      co_return;
+    }
+    if (logged(op)) {
+      lock.unlock();
+      co_await answer_logged();
+      co_return;
+    }
+    co_await read_disk();  // (do_ops)
+    if (!op.read && (!active || began_in != interval)) {
+      lock.unlock();
+      again();
+      co_return;
+    }
     ran[oid].push_back(op.id);
-    if (op.read) co_await r.sleep_for(10us);  // (else it is applied at once)
-    locks[oid].unlock();
+    bool ok = true;
+    if (op.read) {
+      co_await sleep(10us);
+    } else if (replicas != 0us) {
+      auto w = in_flight[op.id] = std::make_shared<Write>(oid);
+      if (pipelined) lock.unlock();
+      rt::spawn_fn([this, id = op.id, w]() -> rt::Task<void> {
+        co_await sleep(replicas);
+        if (!w->cancelled) in_flight.erase(id);
+        w->done.set();
+      });
+      co_await w->done.wait();
+      ok = !w->cancelled;
+      if (pipelined) {
+        if (ok) answered.push_back(op.id);
+        else again();
+        co_return;
+      }
+    }
+    lock.unlock();
+    if (ok) answered.push_back(op.id);
+    else again();
   }
   rt::Task<void> recover_held(std::string oid) {
     ++recoveries;
@@ -66,6 +184,7 @@ struct Pg {
     if (!missing.count(oid)) object_readable(oid);
   }
   void object_readable(std::string oid) {
+    if (!held.any_for(oid)) return;
     r.post([this, oid] {
       for (auto& op : held.take(oid)) dispatch(std::move(op));
     });
@@ -81,10 +200,10 @@ struct Pg {
     const int began = interval;
     if (!missing.count(oid) || unfound.count(oid)) co_return;
     co_await locks[oid].lock();
-    co_await r.sleep_for(pull);
+    co_await sleep(pull);
     if (began == interval && missing.erase(oid)) {
       at("commit");
-      co_await r.sleep_for(commit);
+      co_await sleep(commit);
       if (began == interval) {
         object_readable(oid);
         at("released");
@@ -94,13 +213,30 @@ struct Pg {
     at("unlocked");
   }
 
-  void new_interval(bool primary) {
+  // As Osd::apply_maps: writes in flight are cancelled, which they find out
+  // later; then, in the same step, what waited for the map is dispatched.
+  // keep: how many of those writes peering leaves in the log.
+  void new_interval(bool primary, size_t keep = 0) {
     ++interval;
-    serves = false;
-    if (!primary) held = {};
+    active = false;
+    for (auto& [id, w] : in_flight) {
+      w->cancelled = true;
+      w->done.set();
+      if (keep) --keep;
+      else std::erase(ran[w->oid], id);
+    }
+    in_flight.clear();
+    if (primary) {
+      held.interval_change();
+    } else {
+      held.clear();
+      primary_since = interval + 1;
+    }
+    at("map");
   }
   void activate() {
-    serves = true;
+    active = true;
+    laggy = false;
     pg_readable();
     at("active");
   }
@@ -110,13 +246,26 @@ struct Pg {
   }
 
   rt::Reactor& r;
-  HeldOps<std::string, Op> held;
-  bool serves = true;
+  Held held;
+  uint64_t last_seq = 0;
+  int primary_since = 0;
+  bool active = true, laggy = false;
   int interval = 1;
   std::set<std::string> missing, unfound;
   std::chrono::microseconds pull = 100us, commit = 100us;
   std::map<std::string, rt::Mutex> locks;
-  std::map<std::string, Ids> ran;  // by object
+  struct Write {
+    explicit Write(std::string o) : oid(std::move(o)) {}
+    std::string oid;
+    bool cancelled = false;
+    rt::Event done;
+  };
+  std::map<int, std::shared_ptr<Write>> in_flight;
+  std::chrono::microseconds replicas = 0us;  // a write waits so long for them
+  bool pipelined = false;  // the next op may start before that
+  std::function<std::chrono::microseconds()> disk;  // how long each read of it takes
+  std::map<std::string, Ids> ran;  // by object: the log (and the reads)
+  Ids answered;
   Ids dropped;
   int recoveries = 0;  // begun for a held op
   std::map<std::string, std::function<void()>> when;  // at a step, once
@@ -125,7 +274,12 @@ struct Pg {
 void run(std::function<rt::Task<void>(rt::Reactor&, Pg&)> test) {
   rt::Reactor r(rt::ReactorOptions{});
   Pg pg(r);
-  rt::spawn_fn([&]() -> rt::Task<void> { co_await test(r, pg); });
+  bool finished = false;
+  rt::spawn_fn([&]() -> rt::Task<void> {
+    co_await test(r, pg);
+    finished = true;
+  });
+  rt::spawn(pg.clock(finished));
   r.run();
   EXPECT_TRUE(pg.held.empty());
   EXPECT_EQ(pg.held.size(), 0u);
@@ -137,7 +291,7 @@ TEST(Held, NothingWaits) {
     pg.pg_readable();
     pg.dispatch({1, "a"});
     EXPECT_EQ(pg.ran["a"], Ids({1}));  // at once
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.recoveries, 0);
   });
 }
@@ -149,7 +303,7 @@ TEST(Held, OneOpOnAMissingObject) {
     EXPECT_EQ(pg.held.size(), 1u);
     pg.dispatch({2, "b"});  // another object does not wait
     EXPECT_EQ(pg.ran["b"], Ids({2}));
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.ran["a"], Ids({1}));
     EXPECT_EQ(pg.recoveries, 1);
   });
@@ -162,13 +316,13 @@ void later_op_at(const std::string& step) {
     pg.missing = pg.unfound = {"a"};
     pg.dispatch({1, "a"});
     pg.dispatch({2, "a"});
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.ran["a"], Ids());
     bool sent = false;
     pg.when[step] = [&] { sent = true; pg.dispatch({3, "a"}); };
     pg.unfound.clear();
     co_await pg.recover("a");  // as recovery_loop
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_TRUE(sent);
     EXPECT_EQ(pg.ran["a"], Ids({1, 2, 3}));
   });
@@ -188,9 +342,9 @@ TEST(Held, OpThatRecoversTheObject) {
       pg.missing = {"a"};
       pg.when[step] = [&] { pg.dispatch({3, "a"}); };
       pg.dispatch({1, "a"});
-      co_await r.sleep_for(10us);
+      co_await pg.sleep(10us);
       pg.dispatch({2, "a"});  // during the pull
-      co_await r.sleep_for(1ms);
+      co_await pg.sleep(1ms);
       EXPECT_EQ(pg.ran["a"], Ids({1, 2, 3}));
       EXPECT_EQ(pg.recoveries, 1);
     });
@@ -205,14 +359,14 @@ TEST(Held, AnotherObjectIsReleased) {
     pg.when["released"] = [&] { pg.dispatch({3, "a"}); };
     pg.dispatch({1, "a"});
     pg.dispatch({2, "b"});
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.ran["b"], Ids({2}));
     EXPECT_EQ(pg.held.size(), 2u);
     EXPECT_EQ(pg.recoveries, 2);  // not again for those left
     pg.dispatch({4, "a"});
     pg.unfound.clear();
     co_await pg.recover("a");
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.ran["a"], Ids({1, 3, 4}));
   });
 }
@@ -224,7 +378,7 @@ TEST(Held, MissingAgainAtTheRelease) {
     pg.when["released"] = [&] { pg.missing = {"a"}; pg.dispatch({3, "a"}); };
     pg.dispatch({1, "a"});
     pg.dispatch({2, "a"});
-    co_await r.sleep_for(2ms);
+    co_await pg.sleep(2ms);
     EXPECT_EQ(pg.ran["a"], Ids({1, 2, 3}));
     EXPECT_EQ(pg.recoveries, 2);
   });
@@ -237,12 +391,12 @@ TEST(Held, ManyOnOneObjectReadsAmongWrites) {
     pg.commit = 2ms;
     Ids all;
     for (int i = 0; i < kOps; ++i) {
-      if (i == kOps / 2) co_await r.sleep_for(1ms);  // half of them during the commit
+      if (i == kOps / 2) co_await pg.sleep(1ms);  // half of them during the commit
       pg.dispatch({i, "a", i % 3 == 0});
       all.push_back(i);
     }
     EXPECT_EQ(pg.held.size(), size_t(kOps));
-    while (pg.ran["a"].size() < all.size()) co_await r.sleep_for(1ms);
+    while (pg.ran["a"].size() < all.size()) co_await pg.sleep(1ms);
     EXPECT_EQ(pg.ran["a"], all);  // each once, in order
     EXPECT_EQ(pg.recoveries, 1);
   });
@@ -258,12 +412,12 @@ TEST(Held, IntervalChangeStillPrimary) {
     pg.dispatch({2, "a"});
     pg.dispatch({3, "b"});
     pg.object_readable("a");  // late, from before: must not run it now
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.held.size(), 3u);
     pg.unfound.clear();
     pg.when["active"] = [&] { pg.dispatch({4, "a"}); pg.dispatch({5, "b"}); };
     pg.activate();
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.ran["a"], Ids({1, 2, 4}));
     EXPECT_EQ(pg.ran["b"], Ids({3, 5}));
   });
@@ -279,12 +433,12 @@ TEST(Held, IntervalChangeDuringRecovery) {
       run([&](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
         pg.missing = {"a"};
         pg.dispatch({1, "a"});
-        co_await r.sleep_for(wait);
+        co_await pg.sleep(wait);
         pg.new_interval(true);
         pg.dispatch({2, "a"});
-        co_await r.sleep_for(peering);
+        co_await pg.sleep(peering);
         pg.activate();
-        co_await r.sleep_for(2ms);
+        co_await pg.sleep(2ms);
         EXPECT_EQ(pg.ran["a"], Ids({1, 2}));
       });
     }
@@ -299,11 +453,12 @@ TEST(Held, IntervalChangeNoLongerPrimary) {
     pg.object_readable("a");  // posted, then the list goes
     pg.new_interval(false);
     EXPECT_TRUE(pg.held.empty());
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     pg.missing.clear();
+    pg.new_interval(true);
     pg.activate();  // it comes back
     pg.dispatch({1, "a"});
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.ran["a"], Ids({1}));
   });
 }
@@ -322,7 +477,7 @@ TEST(Held, ConnectionClosed) {
     pg.dispatch({3, "a", true, two});
     pg.unfound.clear();
     co_await pg.recover("a");
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.ran["a"], Ids({2, 1, 3}));
     EXPECT_EQ(pg.dropped, Ids({1, 3}));
   });
@@ -336,28 +491,283 @@ TEST(Held, EveryConnectionClosed) {
     pg.missing = {"a"};
     pg.dispatch({1, "a", false, one});
     one->closed = true;
-    co_await r.sleep_for(10us);
+    co_await pg.sleep(10us);
     pg.dispatch({2, "a"});
-    co_await r.sleep_for(1ms);
+    co_await pg.sleep(1ms);
     EXPECT_EQ(pg.ran["a"], Ids({2}));
   });
 }
 
 TEST(Held, ForEachSeesAll) {
-  HeldOps<std::string, int> h;
-  EXPECT_TRUE(h.hold("a", 1));
-  EXPECT_FALSE(h.hold("a", 2));
-  EXPECT_TRUE(h.hold("b", 3));
-  h.hold(4);
+  struct N { uint64_t seq; };
+  HeldOps<std::string, N> h;
+  auto seqs = [](std::vector<N> v) { Ids i; for (auto& n : v) i.push_back(n.seq); return i; };
+  EXPECT_TRUE(h.hold("a", {2}));
+  EXPECT_FALSE(h.hold("a", {1}));
+  EXPECT_TRUE(h.hold("b", {4}));
+  h.hold({3});
   int sum = 0;
-  h.for_each([&](int i) { sum += i; });
+  h.for_each([&](const N& n) { sum += n.seq; });
   EXPECT_EQ(sum, 10);
   EXPECT_EQ(h.size(), 4u);
-  EXPECT_TRUE(h.take("a").empty());  // 4 waits for the PG, and may be on b
-  EXPECT_EQ(h.take_all(), Ids({1, 2, 3, 4}));
+  EXPECT_TRUE(h.take("a").empty());  // 3 waits for the PG, and may be on b
+  EXPECT_EQ(seqs(h.take_all()), Ids({1, 2, 3, 4}));
   EXPECT_TRUE(h.empty());
   EXPECT_TRUE(h.take_all().empty());
-  EXPECT_TRUE(h.hold("a", 5));  // the first again
+  EXPECT_TRUE(h.hold("a", {5}));  // the first again
+}
+
+// ---- cancelled by an interval change (#91)
+
+// The ticket's case: 0 waits for a replica that died, 1 and 2 for the lock, 3
+// for the map.
+TEST(Cancelled, LaterOpInTheStepOfTheNewMap) {
+  for (size_t keep : {0, 1})  // whether 0 survives peering
+    for (bool pipelined : {false, true}) {
+      SCOPED_TRACE(std::to_string(keep) + (pipelined ? " pipelined" : ""));
+      run([&](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+        pg.replicas = 100ms;
+        pg.pipelined = pipelined;
+        for (int i = 0; i < 3; ++i) pg.dispatch({i, "a"});
+        co_await pg.sleep(1ms);
+        pg.when["map"] = [&] { pg.dispatch({3, "a"}); };
+        pg.replicas = 0us;
+        pg.new_interval(true, keep);
+        co_await pg.sleep(1ms);
+        pg.activate();
+        co_await pg.sleep(1ms);
+        EXPECT_EQ(pg.ran["a"], Ids({0, 1, 2, 3}));
+        auto a = pg.answered;
+        std::sort(a.begin(), a.end());
+        EXPECT_EQ(a, Ids({0, 1, 2, 3}));  // each once
+      });
+    }
+}
+
+// Many, reads among them, on two objects; new ones all the time while they
+// come back one by one.
+TEST(Cancelled, ManyComeBackAmongNewOnes) {
+  run([](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+    constexpr int kOps = 3000;
+    pg.replicas = 1s;
+    Ids all, other;
+    auto send = [&] {
+      const int i = all.size();
+      all.push_back(i);
+      pg.dispatch({i, "a", i % 3 == 1});
+      other.push_back(i + 2 * kOps);
+      pg.dispatch({i + 2 * kOps, "b", i % 3 == 1});
+    };
+    for (int i = 0; i < kOps; ++i) send();
+    co_await pg.sleep(1ms);
+    pg.replicas = 0us;
+    pg.when["map"] = pg.when["active"] = send;
+    pg.new_interval(true);
+    for (int i = 0; i < 50; ++i) {
+      if (i == 3) pg.activate();
+      send();
+      co_await r.yield();
+    }
+    while (pg.answered.size() < all.size() + other.size()) co_await pg.sleep(1ms);
+    EXPECT_EQ(pg.ran["a"], all);
+    EXPECT_EQ(pg.ran["b"], other);
+  });
+}
+
+// Recovery holds the lock beyond peering: the new interval is active, and
+// takes ops, before 1 and 2 get it.
+TEST(Cancelled, ActiveBeforeTheyGetTheLock) {
+  run([](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+    co_await pg.locks["a"].lock();
+    pg.dispatch({1, "a"});
+    pg.dispatch({2, "a", true});
+    pg.new_interval(true);
+    pg.dispatch({3, "a"});
+    pg.activate();
+    co_await pg.sleep(1ms);
+    pg.dispatch({4, "a", true});
+    pg.dispatch({5, "a"});
+    pg.dispatch({6, "b"});
+    EXPECT_EQ(pg.ran["b"], Ids({6}));  // no reason to wait
+    pg.object_readable("a");           // nor to let the later ones go
+    co_await pg.sleep(1ms);
+    EXPECT_EQ(pg.held.size(), 3u);
+    pg.locks["a"].unlock();
+    co_await pg.sleep(1ms);
+    EXPECT_EQ(pg.ran["a"], Ids({1, 2, 3, 4, 5}));
+  });
+}
+
+// The same with the object missing in the new interval.
+// One is back while another still waits for the lock, whose owner reads from
+// the disk: the later op waits for both.
+TEST(Cancelled, TheyComeBackAtDifferentTimes) {
+  run([](rt::Reactor&, Pg& pg) -> rt::Task<void> {
+    pg.replicas = 100ms;
+    pg.pipelined = true;
+    pg.dispatch({1, "a"});  // in flight: the lock is free again
+    co_await pg.sleep(1ms);
+    co_await pg.locks["a"].lock();
+    pg.dispatch({2, "a"});
+    pg.replicas = 0us;
+    pg.new_interval(true);
+    EXPECT_TRUE(pg.held.empty());  // two to wait for, but nobody waits
+    EXPECT_FALSE(pg.held.any_for("a"));
+    pg.dispatch({3, "a"});
+    pg.activate();
+    co_await pg.sleep(1ms);  // 1 is back, 2 is not
+    EXPECT_EQ(pg.held.size(), 2u);  // 1 and 3
+    EXPECT_TRUE(pg.held.any_for("a"));
+    EXPECT_FALSE(pg.held.any_for("b"));
+    EXPECT_FALSE(pg.held.empty());
+    EXPECT_EQ(pg.ran["a"], Ids());
+    pg.locks["a"].unlock();
+    co_await pg.sleep(1ms);
+    EXPECT_EQ(pg.ran["a"], Ids({1, 2, 3}));
+    EXPECT_EQ(pg.answered, Ids({1, 2, 3}));
+  });
+}
+
+TEST(Cancelled, ObjectMissingInTheNewInterval) {
+  for (bool unfound : {false, true})
+    run([&](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+      co_await pg.locks["a"].lock();
+      pg.dispatch({1, "a"});
+      pg.dispatch({2, "a"});
+      pg.new_interval(true);
+      pg.missing = {"a"};
+      if (unfound) pg.unfound = {"a"};
+      pg.dispatch({3, "a"});
+      pg.activate();
+      co_await pg.sleep(1ms);
+      pg.locks["a"].unlock();
+      co_await pg.sleep(1ms);
+      if (unfound) {
+        EXPECT_EQ(pg.held.size(), 3u);
+        pg.unfound.clear();
+        co_await pg.recover("a");
+        co_await pg.sleep(1ms);
+      }
+      EXPECT_EQ(pg.ran["a"], Ids({1, 2, 3}));
+    });
+}
+
+TEST(Cancelled, TwoIntervalChanges) {
+  for (bool active_between : {false, true})
+    for (bool lock_between : {false, true}) {
+      SCOPED_TRACE(std::to_string(active_between) + std::to_string(lock_between));
+      run([&](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+        co_await pg.locks["a"].lock();
+        pg.dispatch({1, "a"});
+        pg.dispatch({2, "a"});
+        pg.when["map"] = [&] { pg.dispatch({3, "a"}); };
+        pg.new_interval(true);
+        if (active_between) pg.activate();
+        pg.replicas = 10ms;  // cancelled again while they wait for replicas
+        if (lock_between) pg.locks["a"].unlock();
+        co_await pg.sleep(1ms);
+        pg.dispatch({4, "a"});
+        pg.when["map"] = [&] { pg.dispatch({5, "a"}); };
+        pg.new_interval(true);
+        pg.replicas = 0us;
+        pg.activate();
+        if (!lock_between) {
+          co_await pg.sleep(1ms);
+          pg.locks["a"].unlock();
+        }
+        co_await pg.sleep(1ms);
+        EXPECT_EQ(pg.ran["a"], Ids({1, 2, 3, 4, 5}));
+      });
+    }
+}
+
+// Not the primary any more, then again: the client has sent them again, and
+// nobody waits for the old ones, which are dropped.
+TEST(Cancelled, NoLongerPrimary) {
+  run([](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+    co_await pg.locks["a"].lock();
+    pg.dispatch({1, "a"});
+    pg.dispatch({2, "a"});
+    pg.new_interval(false);
+    pg.new_interval(true);
+    pg.activate();
+    co_await pg.sleep(1ms);
+    pg.dispatch({1, "a"});
+    pg.dispatch({2, "a"});
+    pg.dispatch({3, "a"});
+    EXPECT_EQ(pg.held.size(), 0u);
+    pg.locks["a"].unlock();
+    co_await pg.sleep(1ms);
+    EXPECT_EQ(pg.dropped, Ids({1, 2}));
+    EXPECT_EQ(pg.ran["a"], Ids({1, 2, 3}));
+  });
+}
+
+// Their connection closes: they do not come back, later ones do not wait for
+// ever, and what the client sends again runs in its new place.
+TEST(Cancelled, ConnectionClosed) {
+  run([](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+    auto one = std::make_shared<Conn>();
+    co_await pg.locks["a"].lock();
+    pg.dispatch({1, "a", false, one});
+    pg.dispatch({2, "a"});
+    pg.dispatch({3, "a", false, one});
+    pg.new_interval(true);
+    pg.dispatch({4, "a"});
+    pg.activate();
+    co_await pg.sleep(1ms);
+    one->closed = true;
+    pg.dispatch({1, "a"});
+    pg.dispatch({3, "a"});
+    pg.locks["a"].unlock();
+    co_await pg.sleep(1ms);
+    EXPECT_EQ(pg.dropped, Ids({1, 3}));
+    EXPECT_EQ(pg.ran["a"], Ids({2, 4, 1, 3}));
+  });
+}
+
+// Sent again (1 again, on a new connection) while the first copy waits for its
+// replicas; then the interval changes. Peering keeps the write or not.
+TEST(Cancelled, AnsweredFromTheLog) {
+  for (size_t keep : {0, 1}) {
+    SCOPED_TRACE(keep);
+    run([&](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+      auto one = std::make_shared<Conn>();
+      pg.replicas = 10ms;
+      pg.dispatch({1, "a", false, one});
+      co_await pg.sleep(1ms);
+      one->closed = true;
+      pg.dispatch({1, "a"});  // waits for the first one's replicas
+      pg.when["map"] = [&] { pg.dispatch({2, "a"}); };
+      pg.replicas = 0us;
+      pg.new_interval(true, keep);
+      pg.activate();  // before either has found out
+      co_await pg.sleep(1ms);
+      EXPECT_EQ(pg.ran["a"], Ids({1, 2}));  // once
+      EXPECT_EQ(pg.answered, Ids({1, 2}));
+      EXPECT_EQ(pg.dropped, Ids({1}));
+    });
+  }
+}
+
+// An op ends after its PG's lists are gone, and others are there.
+TEST(Cancelled, EndsAfterTheListsAreGone) {
+  const std::string a = "a";
+  auto h = std::make_unique<Held>();
+  Held::Running one(1, a), two(2, a);
+  h->begin(one);
+  h->begin(two);
+  h->interval_change();
+  h = std::make_unique<Held>();
+  EXPECT_FALSE(h->end(one));
+  h->hold("a", Op{3, "a", false, nullptr, 3});
+  EXPECT_FALSE(h->end(two));
+  EXPECT_FALSE(h->end(two));
+  EXPECT_EQ(h->take("a").size(), 1u);
+  Held::Running three(3, a);
+  h->begin(three);
+  h.reset();  // while it runs
+  EXPECT_FALSE(three.is_linked());
 }
 
 // Anything in any order: the ops on each object run once each, as they came.
@@ -366,25 +776,34 @@ TEST(HeldModel, RandomSteps) {
     SCOPED_TRACE(seed);
     run([&](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
       std::mt19937 rng(seed);
+      pg.replicas = std::chrono::microseconds(seed % 4 * 40);
+      pg.pipelined = seed % 8 >= 4;
+      if (seed % 3)  // else never
+        pg.disk = [&] { return std::chrono::microseconds(rng() % 4 ? 0 : rng() % 200); };
+      // Else most objects are missing most of the time, and few ops run when
+      // the interval changes.
+      const bool healthy = seed / 8 % 2;
       const std::vector<std::string> names{"a", "b", "c"};
       std::map<std::string, Ids> sent;
       auto send = [&](const std::string& o) {
-        sent[o].push_back(sent[o].size());
+        sent[o].push_back(3 * sent[o].size() + (o[0] - 'a'));
         pg.dispatch({sent[o].back(), o, rng() % 3 == 0});
       };
-      for (int step = 0; step < 1000; ++step) {
+      for (int step = 0; step < 5000; ++step) {
         const auto o = names[rng() % names.size()];
-        for (auto s : {"commit", "released", "unlocked", "active"})
+        for (auto s : {"commit", "released", "unlocked", "active", "map"})
           if (rng() % 2) pg.when[s] = [&, o] { send(o); };
-        switch (rng() % 12) {
+        auto what = rng() % 12;
+        if (healthy && (what < 2 || what == 4)) what = 8;
+        switch (what) {
           case 0: pg.missing.insert(o); break;
           case 1: pg.missing.insert(o); pg.unfound.insert(o); break;
           case 2:
           case 3: pg.unfound.erase(o); rt::spawn(pg.recover(o)); break;
-          case 4: pg.serves = false; break;  // laggy
-          case 5: if (!pg.serves) pg.activate(); break;
-          case 6: co_await r.sleep_for(std::chrono::microseconds(rng() % 300)); break;
-          case 7: pg.new_interval(true); break;
+          case 4: pg.laggy = true; break;
+          case 5: if (!pg.active || pg.laggy) pg.activate(); break;
+          case 6: co_await pg.sleep(std::chrono::microseconds(rng() % 300)); break;
+          case 7: pg.new_interval(true, rng() % 4); break;
           default: send(o);
         }
       }
@@ -392,8 +811,15 @@ TEST(HeldModel, RandomSteps) {
       pg.unfound.clear();
       pg.activate();
       for (auto& o : names) co_await pg.recover(o);
-      co_await r.sleep_for(5ms);
-      for (auto& o : names) EXPECT_EQ(pg.ran[o], sent[o]) << o;
+      size_t n = 0;
+      for (auto& o : names) n += sent[o].size();
+      for (int i = 0; i < 1000 && pg.answered.size() < n; ++i) co_await pg.sleep(20ms);
+      EXPECT_EQ(pg.answered.size(), n);  // each once
+      for (auto& o : names) {
+        const auto [a, b] = std::mismatch(pg.ran[o].begin(), pg.ran[o].end(), sent[o].begin(), sent[o].end());
+        EXPECT_TRUE(pg.ran[o] == sent[o]) << o << ": differ at " << a - pg.ran[o].begin() << " of "
+                                          << sent[o].size() << ", " << pg.ran[o].size() << " ran";
+      }
     });
   }
 }

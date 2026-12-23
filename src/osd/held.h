@@ -2,11 +2,16 @@
 // (osd.cc), apart from the OSD so that it can be tested by itself.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <iterator>
 #include <map>
+#include <set>
 #include <utility>
 #include <vector>
+
+#include <boost/intrusive/list.hpp>
 
 namespace nvosd::osd {
 
@@ -18,63 +23,140 @@ namespace nvosd::osd {
 // So a list is emptied only in the step that runs its ops, not before: take
 // it and dispatch each op, with no wait in between. Until then new ones join.
 //
-// The ops of an object came before those that wait for the PG: while any of
-// these are there, no op gets as far as its object.
+// An op that runs when the interval changes starts again, but it finds out
+// late: when it gets the object's lock, say. Later ops can be held by then, or
+// the PG be active again. So each op keeps the number it got when it came
+// (op.seq, which only grows) and takes its place by that; and later ops on its
+// object are held until every one that began in an earlier interval has ended
+// or come back.
 template <typename Object, typename Op>
 class HeldOps {
  public:
+  // An op that runs: from the step in which it need not wait any more until
+  // it ends or is dispatched again. object must outlive it.
+  class Running : public boost::intrusive::list_base_hook<
+                      boost::intrusive::link_mode<boost::intrusive::auto_unlink>> {
+   public:
+    Running(uint64_t seq, const Object& object) : seq_(seq), object_(object) {}
+    const Object& object() const { return object_; }
+    // It ends, or is dispatched again. True if later ops may wait for it: then
+    // tell the list, by end().
+    bool leave() {
+      if (is_linked()) unlink();
+      return awaited_;
+    }
+
+   private:
+    friend class HeldOps;
+    const uint64_t seq_;
+    const Object& object_;
+    bool awaited_ = false;  // by later ops: it began in an earlier interval
+  };
+  void begin(Running& r) { running_.push_back(r); }
+  // True if ops held for the object waited for this one only: take them.
+  bool end(Running& r) {
+    if (!r.leave()) return false;
+    r.awaited_ = false;
+    auto it = objects_.find(r.object_);
+    if (it == objects_.end() || !it->second.cancelled.erase(r.seq_)) return false;
+    if (!it->second.cancelled.empty()) return false;
+    if (!it->second.held.empty()) return true;
+    objects_.erase(it);
+    return false;
+  }
+
+  // A new interval, and we are the primary still.
+  void interval_change() {
+    for (auto& r : running_) {
+      r.awaited_ = true;
+      objects_[r.object_].cancelled.insert(r.seq_);
+    }
+    running_.clear();
+  }
+  // We are not: the clients send everything again, to the new primary, and
+  // what runs here is dropped when it finds out.
+  void clear() {
+    pg_.clear();
+    objects_.clear();
+    running_.clear();
+  }
+
   // An op came. serves: the PG is active and may serve reads.
   bool must_wait_for_pg(bool serves) const { return !serves || !pg_.empty(); }
-  void hold(Op op) { pg_.push_back(std::move(op)); }
+  void hold(Op op) {
+    const uint64_t seq = op.seq;
+    pg_.emplace(seq, std::move(op));
+  }
 
   // One that need not wait for the PG. missing: some shard misses the object.
   bool must_wait_for(const Object& o, bool missing) const { return missing || objects_.count(o); }
-  // True for the first one: recover the object now. Nobody else has to.
+  // True for the first one: if the object is missing, recover it now. Nobody
+  // else has to.
   bool hold(const Object& o, Op op) {
-    auto& ops = objects_[o];
-    ops.push_back(std::move(op));
-    return ops.size() == 1;
+    auto& held = objects_[o].held;
+    const uint64_t seq = op.seq;
+    held.emplace(seq, std::move(op));
+    return held.size() == 1;
   }
 
-  // o is missing nowhere: its ops, to run now. None while others wait for the
-  // PG: these would get ahead. All are taken together then.
+  // The ops held for o, to run now: it is recovered, or end() said so. None
+  // while others wait for the PG, as these can be older (all are taken
+  // together then), or while a cancelled one has yet to come back.
   std::vector<Op> take(const Object& o) {
-    std::vector<Op> ops;
-    if (!pg_.empty()) return ops;
-    if (auto it = objects_.find(o); it != objects_.end()) {
-      ops = std::move(it->second);
-      objects_.erase(it);
-    }
-    return ops;
+    auto it = objects_.find(o);
+    if (!pg_.empty() || it == objects_.end() || !it->second.cancelled.empty()) return {};
+    auto ops = std::move(it->second.held);
+    objects_.erase(it);
+    return in_order(std::move(ops));
   }
-  // The PG serves (again): everything, to run now. Ops on objects that are
-  // still missing come back, in the same order.
+  // The PG serves (again): everything, to run now. Those that must wait for
+  // their object come back.
   std::vector<Op> take_all() {
-    std::vector<Op> ops;
-    for (auto& [o, v] : objects_)
-      ops.insert(ops.end(), std::make_move_iterator(v.begin()), std::make_move_iterator(v.end()));
-    ops.insert(ops.end(), std::make_move_iterator(pg_.begin()), std::make_move_iterator(pg_.end()));
-    objects_.clear();
+    auto ops = std::move(pg_);
     pg_.clear();
-    return ops;
+    for (auto it = objects_.begin(); it != objects_.end();) {
+      ops.merge(it->second.held);
+      it = it->second.cancelled.empty() ? objects_.erase(it) : std::next(it);
+    }
+    return in_order(std::move(ops));
   }
 
-  bool empty() const { return pg_.empty() && objects_.empty(); }
-  size_t size() const {
+  size_t size() const {  // held
     size_t n = pg_.size();
-    for (auto& [o, v] : objects_) n += v.size();
+    for (auto& [o, w] : objects_) n += w.held.size();
     return n;
+  }
+  bool empty() const {
+    return pg_.empty() && std::all_of(objects_.begin(), objects_.end(),
+                                      [](auto& o) { return o.second.held.empty(); });
+  }
+  bool any_for(const Object& o) const {  // held for the object
+    auto it = objects_.find(o);
+    return it != objects_.end() && !it->second.held.empty();
   }
   template <typename F>
   void for_each(F f) const {
-    for (auto& [o, v] : objects_)
-      for (auto& op : v) f(op);
-    for (auto& op : pg_) f(op);
+    for (auto& [o, w] : objects_)
+      for (auto& [seq, op] : w.held) f(op);
+    for (auto& [seq, op] : pg_) f(op);
   }
 
  private:
-  std::vector<Op> pg_;
-  std::map<Object, std::vector<Op>> objects_;
+  using Ops = std::map<uint64_t, Op>;  // by seq
+  struct Waiting {
+    Ops held;
+    std::set<uint64_t> cancelled;  // began in an earlier interval, not back yet
+  };
+  static std::vector<Op> in_order(Ops ops) {
+    std::vector<Op> v;
+    v.reserve(ops.size());
+    for (auto& [seq, op] : ops) v.push_back(std::move(op));
+    return v;
+  }
+
+  Ops pg_;
+  std::map<Object, Waiting> objects_;  // none with both empty
+  boost::intrusive::list<Running, boost::intrusive::constant_time_size<false>> running_;
 };
 
 }  // namespace nvosd::osd

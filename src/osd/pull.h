@@ -2,7 +2,9 @@
 // (recovery.cc), apart from the PG so that it can be tested by itself.
 #pragma once
 
+#include <climits>
 #include <set>
+#include <utility>
 
 #include "osd/osd_types.h"
 #include "rt/task.h"
@@ -52,6 +54,25 @@ rt::Task<PullResult> pull_from_any(pg_shard_t self, Sources sources, Ask ask, Dr
     drop(from);
   }
 }
+
+// Which objects could not be read, on which OSD: to log each once, as recovery
+// comes back to it every 30 s, and again only if it was good meanwhile.
+class ReadErrors {
+ public:
+  bool is_new(const hobject_t& o, int osd) { return seen_.emplace(o, osd).second; }
+  void repaired(const hobject_t& o, int osd) { seen_.erase({o, osd}); }
+  // An object with its clones, on every OSD.
+  void recovered(const hobject_t& head) {
+    hobject_t first = head, last = head;
+    first.snap = 0;
+    last.snap = CEPH_NOSNAP;
+    seen_.erase(seen_.lower_bound({first, INT_MIN}), seen_.upper_bound({last, INT_MAX}));
+  }
+  void clear() { seen_.clear(); }
+
+ private:
+  std::set<std::pair<hobject_t, int>> seen_;
+};
 
 // Recover objects, round after round, until none is left that could be.
 //   todo()    those missing somewhere, without the unfound ones

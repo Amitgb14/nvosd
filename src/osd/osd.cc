@@ -1326,11 +1326,14 @@ WatchRegistry::InPg objects_of(const PG& pg) {
 // No longer primary: they are dropped, and their clients resend.
 void Osd::pg_interval_change(spg_t pgid) {
   PG* pg = find_pg(pgid);
-  if (pg && pg->ps().is_primary()) return;
+  if (pg && pg->ps().is_primary()) {
+    if (auto it = held_.find(pgid); it != held_.end()) it->second.interval_change();
+    return;
+  }
   if (trace_ops)
     if (auto it = held_.find(pgid); it != held_.end())
-      it->second.for_each([](const HeldOp& h) { OPTRACE(h.second, "dropped: no longer primary"); });
-  held_.erase(pgid);
+      it->second.for_each([](const HeldOp& h) { OPTRACE(h.op, "dropped: no longer primary"); });
+  if (auto it = held_.find(pgid); it != held_.end()) it->second.clear();
   // The clients watch at the new primary. What is left here would hold up
   // notifies, should the PG come back to us.
   if (pg && WatchRegistry::moved_away(pg->ps().get_primary().osd, cfg_.whoami))
@@ -1344,14 +1347,14 @@ void Osd::drop_blocklisted_watchers(const PG& pg) {
 // The held ops stay where they are until the posted function runs them: one
 // that comes before that has to line up behind them (held.h).
 void Osd::pg_readable(spg_t pgid) {
-  if (!held_.count(pgid)) return;
+  if (auto it = held_.find(pgid); it == held_.end() || it->second.empty()) return;
   reactor_.post([this, pgid] {
     run_held(pgid, [](HeldOps<hobject_t, HeldOp>& h) { return h.take_all(); });
   });
 }
 
 void Osd::object_readable(spg_t pgid, const hobject_t& oid) {
-  if (!held_.count(pgid)) return;
+  if (auto it = held_.find(pgid); it == held_.end() || !it->second.any_for(oid)) return;
   reactor_.post([this, pgid, oid] {
     run_held(pgid, [&oid](HeldOps<hobject_t, HeldOp>& h) { return h.take(oid); });
   });
@@ -1361,9 +1364,7 @@ template <typename Take>
 void Osd::run_held(spg_t pgid, Take take) {
   auto it = held_.find(pgid);
   if (it == held_.end()) return;
-  auto ops = take(it->second);
-  if (it->second.empty()) held_.erase(it);
-  for (auto& [c, op] : ops) dispatch_op(std::move(c), std::move(op));
+  for (auto& h : take(it->second)) dispatch_op(std::move(h.conn), std::move(h.op), h.seq);
 }
 
 rt::Task<void> Osd::recover_held(spg_t pgid, hobject_t oid) {
@@ -1591,7 +1592,7 @@ void Osd::handle_peering_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Messa
   run_pg_event(pm->get_spg(), std::move(evt));
 }
 
-void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op) {
+void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op, uint64_t seq) {
   if (stopping_ || c->closed()) return;
   // Here, before the op is held or run: an error must not leave a task.
   if (std::string err; !finish_op_decode(*op, &err)) {
@@ -1633,16 +1634,17 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op)
                     << pg->ps().get_info().history.same_primary_since);
     return;
   }
+  if (!seq) seq = ++last_op_seq_;  // its place among the ops, for good
   const bool serves = pg && pg->ps().is_active() && !pg->ps().state_test(PG_STATE_WAIT) &&
                       !pg->ps().state_test(PG_STATE_LAGGY);
   auto held = held_.find(spg);
   if (!serves || (held != held_.end() && held->second.must_wait_for_pg(serves))) {
     ++stats_.waited_for_pg;
     OPTRACE(op, "held: pg " << (pg ? pg_state_string(pg->ps().get_state()) : "missing"));
-    held_[spg].hold({std::move(c), std::move(op)});
+    held_[spg].hold({seq, std::move(c), std::move(op)});
     return;
   }
-  rt::spawn(execute(std::move(c), std::move(op)));
+  rt::spawn(execute(std::move(c), std::move(op), seq));
 }
 
 int Osd::method_flags(const std::string& cls, const std::string& method, bool* allowed) {
@@ -1652,7 +1654,8 @@ int Osd::method_flags(const std::string& cls, const std::string& method, bool* a
   return r;
 }
 
-rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op) {
+rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
+                            uint64_t seq) {
   auto arrived = ceph::mono_clock::now();
   spg_t spg = op->get_spg();
   PG* pg = find_pg(spg);
@@ -1714,6 +1717,26 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // reply, ACK | ONDISK, completes a fan-out request too.)
   bool fanout = false;
 
+  // From begin() on, later ops on the object wait for this one if the
+  // interval changes, until it ends or starts again (held.h).
+  struct Began {
+    Osd* osd;
+    spg_t spg;
+    HeldOps<hobject_t, HeldOp>::Running r;
+    void end() {
+      if (!r.leave()) return;  // nobody waits for it: the usual case
+      auto it = osd->held_.find(spg);
+      if (it != osd->held_.end() && it->second.end(r)) osd->object_readable(spg, r.object());
+    }
+    ~Began() { end(); }
+  } began{this, spg, {seq, oid}};
+  // The interval changed: from the start, in its old place.
+  auto again = [&] {
+    began.end();
+    op->set_snapid(asked_snap);
+    dispatch_op(std::move(c), std::move(op), seq);
+  };
+
   // A resent write we already have in the PG log: answer from the log
   // (after it is on disk everywhere), never apply it twice.
   struct Logged {
@@ -1734,12 +1757,14 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     int r = co_await p->wait_for_write(d.v);
     OPTRACE(op, "dup of " << d.v << ": " << r);
     if (r == PG::kCancelled)
-      dispatch_op(std::move(c), std::move(op));  // again, in the new interval
+      again();
     else
       reply(d.rc, d.v, d.uv);
   };
   const epoch_t interval = pg->ps().get_info().history.same_interval_since;
+  auto& held = held_[spg];  // only until the first wait: the PG may go
   if (auto d = find_logged(pg)) {
+    held.begin(began.r);
     co_await answer_logged(pg, *d);
     co_return;
   }
@@ -1752,14 +1777,15 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // order, all that come for the object meanwhile. From here to the object's
   // lock nothing may wait: that is what keeps the order of those let go.
   const bool missing = pg->is_missing_anywhere(oid);
-  if (auto held = held_.find(spg);
-      missing || (held != held_.end() && held->second.must_wait_for(oid, missing))) {
+  if (held.must_wait_for(oid, missing)) {
     ++stats_.recovery_waits;
     OPTRACE(op, "held: " << oid << (missing ? " is missing" : " has older ops waiting"));
     op->set_snapid(asked_snap);  // as it came: it runs from the start again
-    if (held_[spg].hold(oid, {std::move(c), std::move(op)})) rt::spawn(recover_held(spg, oid));
+    if (held.hold(oid, {seq, std::move(c), std::move(op)}) && missing)
+      rt::spawn(recover_held(spg, oid));
     co_return;
   }
+  held.begin(began.r);
 
   // A pure write pipelines behind the writes still committing on the
   // object; anything that reads its data waits for them (see ObjLock), as
@@ -1794,8 +1820,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   };
   if (!same_interval(pg)) {
     unlock_obj(oid, l);
-    op->set_snapid(asked_snap);
-    dispatch_op(std::move(c), std::move(op));
+    again();
     co_return;
   }
   // Again: the first copy of a resent write may have been waiting (for a
@@ -1862,8 +1887,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   };
   if (!co_await run_repairing(run, repair, &r)) {
     unlock_obj(oid, l);
-    op->set_snapid(asked_snap);
-    dispatch_op(std::move(c), std::move(op));
+    again();
     co_return;
   }
   eversion_t v(epoch(), w.user_version);
@@ -1919,7 +1943,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
       // The interval changed under the write: run the op again in the new
       // one (it finds its log entry if the write survived peering).
       if (l) unlock_obj(oid, l);
-      dispatch_op(std::move(c), std::move(op));
+      again();
       co_return;
     }
     if (wr < 0) r = wr;
