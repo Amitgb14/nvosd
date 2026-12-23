@@ -110,7 +110,6 @@ class Peers {
     std::shared_ptr<net::Msgr2Conn> conn;
     entity_addr_t addr;  // the peer's, that out is for
     bool connecting = false;
-    uint64_t gen = 0;  // bumped when the channel is dropped
     unsigned failures = 0;  // to connect, or connections that brought nothing over
     uint64_t progress = 0;  // of out, before conn was made (the handshake tells of some)
   };
@@ -126,7 +125,7 @@ class Peers {
   void drop(Chan& c);
   void on_close(int osd, Channel ch, net::Msgr2Conn* c);
   entity_addr_t addr_of(int osd, Channel ch) const;
-  rt::Task<void> connect(int osd, Channel ch, uint64_t gen);
+  rt::Task<void> connect(int osd, Channel ch, std::shared_ptr<net::OutSession> out);
   std::set<int> hb_targets() const;
   void check_failures(rt::Clock::time_point now);
   void send_alive(int osd);

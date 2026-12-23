@@ -646,6 +646,36 @@ TEST_F(PeersTest, ShutdownAtAnyPoint) {
   });
 }
 
+// The peer is marked down and is up again, while we connect to it, at any point
+// of the handshake: that connection is not for the session after that, which
+// may not even have begun.
+TEST_F(PeersTest, PeerDownAndUpWhileWeConnect) {
+  run([&]() -> rt::Task<void> {
+    uint64_t n = 0;
+    auto away_and_back = [&] {
+      down(1);
+      tell(0);
+      up(1);
+      tell(0);
+      // As in an OSD: heartbeats go on, and the PGs may have nothing to send yet.
+      a().peers->send(1, ceph::make_message<MOSDPing>(), osd::Peers::kHeartbeat);
+    };
+    for (int i = 0; i < 400 && !HasFailure(); ++i) {
+      send(0, 1, ++n);
+      if (i % 40) co_await r.sleep_for(std::chrono::microseconds(i % 40 * 50));
+      away_and_back();
+      EXPECT_EQ(a().peers->held(1), 0u);
+      if (i % 80 >= 40) co_await r.sleep_for(5ms);  // else the next session begins at once
+      const size_t before = b().got[0].size();
+      send(0, 1, ++n);
+      EXPECT_TRUE(co_await until([&] { return b().got[0].size() > before && b().got[0].back() == n; })) << i;
+      away_and_back();
+    }
+    EXPECT_TRUE(std::is_sorted(b().got[0].begin(), b().got[0].end()));
+    EXPECT_EQ(std::adjacent_find(b().got[0].begin(), b().got[0].end()), b().got[0].end());
+  });
+}
+
 // ------------------------------------------------------------ the receiver's cores
 
 // osd.1 with several cores, that share the sessions. All messages are for a PG

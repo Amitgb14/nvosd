@@ -32,7 +32,6 @@ Peers::Peer& Peers::peer(int osd) {
 }
 
 void Peers::drop(Chan& c) {
-  ++c.gen;
   c.connecting = false;
   c.failures = 0;
   if (auto out = std::exchange(c.out, nullptr)) {
@@ -65,7 +64,7 @@ void Peers::send(int osd, ceph::ref_t<Message> m, Channel chn) {
   c.out->send(std::move(m));
   if (!c.conn && !c.connecting && c.out->held()) {
     c.connecting = true;
-    rt::spawn(connect(osd, chn, c.gen));
+    rt::spawn(connect(osd, chn, c.out));
   }
 }
 
@@ -78,11 +77,12 @@ std::chrono::milliseconds retry_after(unsigned failures) {
 }  // namespace
 
 // Until connected, or nothing waits to be sent, or the channel is dropped.
-rt::Task<void> Peers::connect(int osd, Channel chn, uint64_t gen) {
-  // The channel, if it is still the one we connect.
+rt::Task<void> Peers::connect(int osd, Channel chn, std::shared_ptr<net::OutSession> out) {
+  // The channel, if it is still the one we connect: the peer may have been
+  // dropped meanwhile, and may be back with a channel of its own.
   auto chan = [&]() -> Chan* {
     auto it = peers_.find(osd);
-    if (stopping_ || it == peers_.end() || it->second.ch[chn].gen != gen) return nullptr;
+    if (stopping_ || it == peers_.end() || it->second.ch[chn].out != out) return nullptr;
     return &it->second.ch[chn];
   };
   for (;;) {
@@ -92,16 +92,16 @@ rt::Task<void> Peers::connect(int osd, Channel chn, uint64_t gen) {
       co_await r_.sleep_for(d);
       if (!(ch = chan())) co_return;
     }
-    if (!ch->out->held()) {
+    if (!out->held()) {
       ch->connecting = false;
       co_return;
     }
     const entity_addr_t addr = ch->addr;
-    ch->progress = ch->out->progress();
+    ch->progress = out->progress();
     std::shared_ptr<net::Msgr2Conn> c;
     std::string error;
     try {
-      c = co_await srv_.connect(addr, CEPH_ENTITY_TYPE_OSD, cores_, core_, ch->out);
+      c = co_await srv_.connect(addr, CEPH_ENTITY_TYPE_OSD, cores_, core_, out);
     } catch (const std::exception& e) {
       error = e.what();
     }
@@ -115,7 +115,7 @@ rt::Task<void> Peers::connect(int osd, Channel chn, uint64_t gen) {
       ch->conn = c;
       c->set_on_close([this, osd, chn, raw = c.get()] { on_close(osd, chn, raw); });
       c->start_reading();
-      ch->out->attach(c);
+      out->attach(c);
       co_return;
     }
     ++stats_.connect_failures;
@@ -143,7 +143,7 @@ void Peers::on_close(int osd, Channel chn, net::Msgr2Conn* c) {
   ch.failures = ch.out->progress() != ch.progress ? 0 : ch.failures + 1;
   if (ch.out->held() && !ch.connecting) {
     ch.connecting = true;
-    rt::spawn(connect(osd, chn, ch.gen));
+    rt::spawn(connect(osd, chn, ch.out));
   }
 }
 
