@@ -150,12 +150,21 @@ elif cmd == "again":
     same("written again", io.read(sys.argv[3], SIZE), data("again"))
 elif cmd == "fill":
     left, cores, i = int(sys.argv[3]), [int(n) for n in sys.argv[4:]], 0
-    while (more := free(cores) - left) > FILL:
-        for _ in range(max(1, int(more * 0.8) // FILL)):
+    # The OSDs' stats get here some seconds late, and a write too many ends an
+    # OSD: only go by what no longer changes.
+    def settled():
+        last, same = free(cores), 0
+        while same < 6:
+            time.sleep(1)
+            now = free(cores)
+            last, same = now, same + 1 if now == last else 0
+        return last
+
+    while (more := settled() - left) > FILL:
+        for _ in range(more // FILL):
             io.write_full("fill-%d" % i, bytes(FILL))
             i += 1
-        time.sleep(3)  # the next stats
-    print(i, "objects,", free(cores) >> 20, "MiB free")
+    print(i, "objects,", settled() >> 20, "MiB free")
 elif cmd == "drain":
     for o in [o.key for o in io.list_objects() if o.key.startswith("fill-")]:
         io.remove_object(o)
