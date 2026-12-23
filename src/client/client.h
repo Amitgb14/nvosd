@@ -49,6 +49,8 @@ class Client : public Dispatcher {
                       bool fanout);
   void stop();  // ends the resend loop
   const ClientStats& stats() const { return stats_; }
+  // Ours, as the OSDs and the blocklist know us.
+  const entity_addrvec_t& addrs() const { return srv_->myaddrs(); }
 
   // Dispatcher (Ceph's threads): maps.
   bool ms_dispatch(Message* m) override;

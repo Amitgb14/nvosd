@@ -78,6 +78,7 @@ int main(int argc, const char** argv) {
     std::cerr << "nvosd-bench: " << err << "\n";
     return 1;
   }
+  std::cout << "client address: " << cl.addrs() << std::endl;
   int rc = 0;
   rt::spawn_fn([&]() -> rt::Task<void> {
     co_await cl.connect_all();
