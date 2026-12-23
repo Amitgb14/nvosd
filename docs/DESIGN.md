@@ -673,6 +673,11 @@ keep that rule, and do it in several (`src/store/staged.h`):
   batches, also after a crash, and on a store that is full by then (smaller
   batches). Until that is done the PG info lacks its version
   key, so that no older build takes the PG for complete.
+- *Little space*: the store keeps room for the next checkpoint by the number of
+  entries a commit changes, up to twice its index. So when twice the index as it
+  will be does not fit, steps take 512 KiB at most, and objects are always removed
+  by the list. (With 5000 divergent objects of the longest names, a core of
+  256 MiB was refused at 51% full.) 7600 such objects then need 93% of that core.
 - *Order*: the PG's later transactions wait until it is done (`PgCommits`);
   other PGs go on.
 - *Formats*: none changes. An older build reads the log, old or new. It ignores

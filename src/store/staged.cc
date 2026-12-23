@@ -36,6 +36,9 @@ std::string object_key(size_t n) {
 // So many bytes of log at most for one step, unless a single value needs more:
 // others' commits go in between.
 constexpr uint64_t kStep = 2 << 20;
+// And when there is not much space. The store keeps room for a checkpoint after
+// each commit, by the number of entries it changes: up to twice the index.
+constexpr uint64_t kSmallStep = 512 << 10;
 
 uint64_t pair_bytes(std::string_view k, uint64_t v) { return Txn::kPairBytes + k.size() + v; }
 
@@ -58,6 +61,11 @@ class StagedCommit {
     int whole = -E2BIG;
     if (how_.try_whole) whole = co_await s_.commit(txn);
     if (whole != -E2BIG && whole != -ENOSPC) co_return whole;
+    // The new meta and the list, in pages half full, take some three times txn.
+    const StoreStats st = s_.stats();
+    const uint64_t more = 3 * txn.record_bound(), used = st.data_bytes_used + st.index_bytes;
+    tight_ = used + more + 2 * (st.index_bytes + more) > st.data_bytes_total;
+    if (tight_) step_ = std::min(step_, kSmallStep);
     if (!split(txn)) co_return whole;
     if (how_.begins) how_.begins();
     // First what may be there from before; and once this is committed, so is
@@ -215,7 +223,8 @@ class StagedCommit {
     names.omap_rmkeys(how_.meta, {how_.guard});
     names.rename(new_list(how_.meta), live_list(how_.meta));
     const uint64_t most = s_.max_record() - std::min(names.record_bound() - Txn::kRecordBase, s_.max_record());
-    if (rest_.record_bound() <= most) return true;
+    const bool fits = rest_.record_bound() <= most;
+    if (fits && (!tight_ || empties)) return true;
     if (empties) return false;
     std::vector<Txn::Op> stay;
     for (auto& op : rest_.ops_) {
@@ -373,6 +382,7 @@ class StagedCommit {
   Store& s_;
   Staged how_;
   uint64_t step_;
+  bool tight_ = false;  // not much space: small transactions, and removals later
   std::vector<Txn::Op> meta_;
   std::vector<ghobject_t> removals_;
   Txn rest_;
