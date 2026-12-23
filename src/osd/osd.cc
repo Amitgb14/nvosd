@@ -1264,17 +1264,22 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
   if (on_applied_sync)
     txn.on_applied = [c = std::exchange(on_applied_sync, nullptr)] { c->complete(0); };
   // Peering can write a whole PG log: too large for one record of the store's.
+  // (A bound: large pushes come here too, and are then committed as any other.)
   const bool large = store::too_large(*store_, txn);
   auto commit = [this, pgid, large, meta = pg.pgmeta_oid(), txn = std::move(txn), on_applied_sync, on_applied,
                  on_commit, refused = std::move(refused)]() mutable -> rt::Task<void> {
     auto t0 = ceph::mono_clock::now();
     int r;
     if (large) {
-      const uint64_t bytes = txn.record_bound();
-      std::cout << "pg " + stringify(pgid) + ": a PG log of up to " + std::to_string(bytes >> 20) +
-                       " MiB, written in several transactions\n" << std::flush;
-      r = co_await store::commit_staged(*store_, std::move(txn), {meta, std::string(infover_key), {}});
-      if (r == 0) std::cout << "pg " + stringify(pgid) + ": the PG log in several transactions: done\n" << std::flush;
+      bool several = false;
+      store::Staged how{meta, std::string(infover_key)};
+      how.begins = [&, bytes = txn.record_bound()] {
+        several = true;
+        std::cout << "pg " + stringify(pgid) + ": a PG log of up to " + std::to_string(bytes >> 20) +
+                         " MiB, written in several transactions\n" << std::flush;
+      };
+      r = co_await store::commit_staged(*store_, std::move(txn), how);
+      if (r == 0 && several) std::cout << "pg " + stringify(pgid) + ": the PG log in several transactions: done\n" << std::flush;
       pg_commits_.large_done(pgid);
     } else {
       r = co_await store_->commit(std::move(txn));
