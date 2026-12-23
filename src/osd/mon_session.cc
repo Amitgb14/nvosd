@@ -96,6 +96,13 @@ void MonSession::subscribe_osdmap(epoch_t from) {
 
 void MonSession::got_osdmap(epoch_t e) { monc_.sub_got("osdmap", e); }
 
+void MonSession::newest_osdmap(std::function<void(std::optional<uint64_t>)> fn) {
+  monc_.get_version("osdmap", [this, fn = std::move(fn)](boost::system::error_code ec, version_t newest,
+                                                        version_t) {
+    reactor_.post([fn, e = ec ? std::nullopt : std::optional<uint64_t>(newest)] { fn(e); });
+  });
+}
+
 void MonSession::subscribe_pg_creates(epoch_t from) {
   if (monc_.sub_want("osd_pg_creates", from, 0)) monc_.renew_subs();
 }
@@ -114,6 +121,7 @@ bool MonSession::ms_dispatch(Message* m) {
     case CEPH_MSG_OSD_MAP:
     case MSG_OSD_PG_CREATE2:
     case MSG_OSD_SCRUB2:
+    case MSG_OSD_MARK_ME_DOWN:  // the answer to ours
       break;
     default:
       return false;

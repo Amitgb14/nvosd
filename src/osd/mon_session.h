@@ -4,8 +4,9 @@
 #pragma once
 
 #include <functional>
-#include <mutex>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 
 #include "common/async/context_pool.h"
@@ -43,6 +44,9 @@ class MonSession : public Dispatcher {
   // Thread-safe.
   void subscribe_osdmap(epoch_t from);
   void got_osdmap(epoch_t e);
+  // The monitors' newest epoch, to fn on the reactor; none if the session was
+  // lost before they answered.
+  void newest_osdmap(std::function<void(std::optional<uint64_t>)> fn);
   void subscribe_pg_creates(epoch_t from);
   void send(Message* m);  // takes the reference
 

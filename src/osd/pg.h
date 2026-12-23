@@ -312,8 +312,13 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   rt::Task<std::vector<PushOp>> build_pushes(const hobject_t& oid, eversion_t v,
                                              bool with_clones);
   rt::Task<PushOp> build_push(const hobject_t& oid, eversion_t v);
-  // Some object of pushes could not be read (see kReadErrorAttr).
-  static bool unreadable(const std::vector<PushOp>& pushes);
+  // The same, for a primary that sends them to a peer, with the object's
+  // lock held: a copy of ours that cannot be read is first restored from
+  // another shard (with must_exist, one that is not there too). When no
+  // shard has a good one, the pushes say so (see push.h).
+  rt::Task<std::vector<PushOp>> build_good_pushes(const hobject_t& oid, eversion_t v,
+                                                  bool must_exist);
+  rt::Task<bool> restore_own_copy(const hobject_t& o);
   // Write pushed objects (replacing ours) into t; *absent if the source
   // did not have the object.
   bool owns(const hobject_t& o) const;
