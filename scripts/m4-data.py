@@ -8,12 +8,12 @@
 #                                         create, xattr, omap; with SNAP, a
 #                                         pool snapshot first (its contents
 #                                         are kept in the model)
-#   m4-data.py POOL STATE churn FILE      deletes objects and makes them again,
-#                                         those that mutate deleted too, and
-#                                         changes parts of others as mutate does,
-#                                         many at once, until FILE is there (how
-#                                         much depends on the time; an error after
-#                                         CHURN_MOST)
+#   m4-data.py POOL STATE churn PATH SECS deletes half of the objects and makes
+#                                         PATH.ready; then deletes, makes and
+#                                         changes others without a break; from
+#                                         PATH.go on, each object is left alone
+#                                         after a random part of SECS; until
+#                                         PATH.stop (an error after CHURN_MOST)
 #   m4-data.py POOL STATE verify          every object, xattr, omap value and
 #                                         snapshot read matches the model;
 #                                         the listing matches too
@@ -141,39 +141,83 @@ def change(name):  # a part of an object that is there; completes later
         return io.operate_aio_write_op(op, name)
 
 
-def churn(stop):
-    gone = set(st.pop("gone", []))
-    names = sorted(gone | set(st["objs"]))
-    made = removed = changed = 0
-    end = time.time() + CHURN_MOST
-    while not os.path.exists(stop):
-        if time.time() > end:
-            sys.exit("churn: %s did not come" % stop)
-        ops = []
-        for name in rng.sample(names, min(128, len(names))):  # (the ops on one keep their order)
-            if name in st["objs"] and rng.random() < 0.5:
-                for _ in range(rng.choice([1, 1, 3])):
-                    ops.append((name, change(name)))
-                    changed += 1
-                continue
-            if name in st["objs"]:
-                ops.append((name, io.aio_remove(name)))
-                del st["objs"][name]
-                removed += 1
-                if rng.random() < 0.8:
-                    continue  # until a later turn: a backfill finds it gone
-            elif rng.random() < 0.5:
-                continue
-            n, seed = rng.choice([512, 4096, 65536]), rng.getrandbits(32)
-            ops.append((name, io.aio_write_full(name, gen(seed, n))))
-            st["objs"][name] = {"size": n, "runs": [[0, seed, n, n]], "xattrs": {}, "omap": {}}
-            made += 1
-        for name, op in ops:
-            op.wait_for_complete()
-            if op.get_return_value() < 0:
+def churn(path, secs):
+    """Changes objects while an OSD is backfilled. Each is left alone after a last
+    change at a random moment: later ones would put right what the backfill got
+    wrong, before anyone compares the copies."""
+    count = {"deleted": 0, "made": 0, "changed": 0}
+    under_way = []
+
+    def reap(wait=False):
+        for name, op in under_way:
+            if wait:
+                op.wait_for_complete()
+            if op.is_complete() and op.get_return_value() < 0:
                 sys.exit("churn: %s: error %d" % (name, op.get_return_value()))
-    st["gone"] = [n for n in names if n not in st["objs"]]
-    print("%d objects deleted, %d made again, %d changes of a part" % (removed, made, changed))
+        under_way[:] = [(n, op) for n, op in under_way if not op.is_complete()]
+
+    def delete(name):
+        under_way.append((name, io.aio_remove(name)))
+        del st["objs"][name]
+        count["deleted"] += 1
+
+    def make(name):
+        n, seed = rng.choice([512, 4096, 65536]), rng.getrandbits(32)
+        under_way.append((name, io.aio_write_full(name, gen(seed, n))))
+        st["objs"][name] = {"size": n, "runs": [[0, seed, n, n]], "xattrs": {}, "omap": {}}
+        count["made"] += 1
+
+    def act(name):
+        if name not in st["objs"]:
+            make(name)
+        elif rng.random() < 0.3:
+            delete(name)
+        else:
+            under_way.append((name, change(name)))
+            count["changed"] += 1
+
+    # While the OSD is away: half of the objects go. Of all that are gone, half are
+    # made again, once, and the others never.
+    busy = sorted(st["objs"])
+    rng.shuffle(busy)
+    half = len(busy) // 2
+    for name in busy[:half]:
+        delete(name)
+    reap(wait=True)
+    again = sorted((set(st.pop("gone", [])) | set(busy[:half])) - set(st["objs"]))
+    rng.shuffle(again)
+    never = again[len(again) // 2:]
+    del again[len(again) // 2:], busy[:half]
+    count = dict.fromkeys(count, 0)
+    last = {name: rng.uniform(0, secs) for name in busy + again}
+    open(path + ".ready", "w").close()
+
+    end = time.time() + CHURN_MOST
+    start = None  # when the OSD is back
+    while not os.path.exists(path + ".stop"):
+        if time.time() > end:
+            sys.exit("churn: %s.stop did not come" % path)
+        if start is None and os.path.exists(path + ".go"):
+            start = time.time()
+        reap()
+        if start is not None:
+            now = time.time() - start
+            for name in [n for n in again if last[n] <= now]:  # (whatever is under way)
+                make(name)
+                again.remove(name)
+            for name in [n for n in busy if last[n] <= now]:
+                act(name)
+                busy.remove(name)
+        if busy and len(under_way) < 128:
+            for name in rng.sample(busy, min(8, len(busy))):
+                act(name)
+        time.sleep(0.002)
+    reap(wait=True)
+    st["gone"] = [n for n in last if n not in st["objs"]] + never
+    print("%(deleted)d deletes, %(made)d creates, %(changed)d changes of a part" % count, end="")
+    print("; %d of %d objects had their last change" % (len(last) - len(busy) - len(again), len(last)))
+    if 0 in count.values() or busy or again:
+        sys.exit("churn: the backfill was over too early for it")
 
 
 def check(name, o, snap=None):
@@ -186,27 +230,23 @@ def check(name, o, snap=None):
         errs.append("%s%s: data differs (%d bytes, want %d)" % (name, "@" + snap if snap else "", len(data), o["size"]))
     if snap:
         return errs
-    for k, v in o["xattrs"].items():
-        try:
-            got = io.get_xattr(name, k).decode()
-        except rados.Error:
-            got = None
-        if got != v:
-            errs.append("%s: xattr %s = %r, want %r" % (name, k, got, v))
-    if o["omap"]:
-        with rados.ReadOpCtx() as op:
-            it, _ = io.get_omap_vals(op, "", "", 1000)
-            io.operate_read_op(op, name)
-            got = {k: v.decode() for k, v in it}
-        if got != o["omap"]:
-            errs.append("%s: omap differs" % name)
+    # (All of them: one too many is left from an older object of this name.)
+    got = {k: v.decode() for k, v in io.get_xattrs(name)}
+    if got != o["xattrs"]:
+        errs.append("%s: xattrs %r, want %r" % (name, got, o["xattrs"]))
+    with rados.ReadOpCtx() as op:
+        it, _ = io.get_omap_vals(op, "", "", 1000)
+        io.operate_read_op(op, name)
+        got = {k: v.decode() for k, v in it}
+    if got != o["omap"]:
+        errs.append("%s: omap %r, want %r" % (name, got, o["omap"]))
     return errs
 
 
 if cmd == "seed":
     for i in range(int(sys.argv[4])):
         new_object("obj-%06d" % i)
-        if i % 10 == 0:
+        if i % 2 == 0:
             key = "k0"
             io.set_xattr("obj-%06d" % i, key, b"seed")
             st["objs"]["obj-%06d" % i]["xattrs"][key] = "seed"
@@ -218,7 +258,7 @@ elif cmd == "mutate":
     for _ in range(int(sys.argv[4])):
         mutate_one()
 elif cmd == "churn":
-    churn(sys.argv[4])
+    churn(sys.argv[4], float(sys.argv[5]))
 elif cmd == "verify":
     errs = []
     for name, o in sorted(st["objs"].items()):
