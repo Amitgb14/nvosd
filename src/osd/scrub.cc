@@ -17,6 +17,7 @@
 #include "osd/op_ctx.h"
 #include "osd/osd.h"
 #include "osd/pg.h"
+#include "osd/push.h"
 #include "osd/scrub_compare.h"
 #include "store/ceph_txn.h"
 #include "store/store.h"
@@ -348,7 +349,7 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
   pushes.push_back(co_await build_push(o, v));
   if (!live()) co_return -EAGAIN;
   if (unreadable(pushes)) co_return -EIO;  // ours is the bad one: keep theirs
-  if (pushes.back().attrset.count("@absent")) {
+  if (is_absent(pushes.back())) {
     // auth (we) does not have it: remove the copy.
     auto rm = ceph::make_message<MOSDPGBackfillRemove>(spg_t(pgid_.pgid, bad.shard),
                                                        get_osdmap_epoch());

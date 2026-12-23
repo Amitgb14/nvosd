@@ -211,7 +211,8 @@ void Osd::run(net::TcpListener* listener) {
   rt::spawn(memory_loop());
   load_pgs();
   if (shard_ == 0) {
-    mon_->subscribe_osdmap(map_ ? map_->get_epoch() + 1 : 0);  // boot follows
+    mon_->subscribe_osdmap(map_ ? map_->get_epoch() + 1 : 0);  // a new map is answered with a boot
+    rt::spawn(boot_loop());
     rt::spawn(beacon_loop());
     rt::spawn(stats_loop());
     rt::spawn(peers_->heartbeat_loop());
@@ -241,11 +242,15 @@ void Osd::place_conn(int fd, const entity_addr_t& peer) {
 }
 
 rt::Task<void> Osd::mark_down() {
-  if (up_ && map_ && mon_) {
+  if (!mon_) co_return;
+  const auto timeout = std::chrono::duration_cast<rt::Clock::duration>(
+      std::chrono::duration<double>(cct_->_conf->osd_mon_shutdown_timeout));
+  bool done = co_await boot_.leave(reactor_, timeout, [this] {
     mon_->send(new MOSDMarkMeDown(mon_->fsid(), cfg_.whoami, cfg_.public_addrs,
-                                  map_->get_epoch(), false));
-    co_await reactor_.sleep_for(std::chrono::milliseconds(500));
-  }
+                                  map_->get_epoch(), true /* answer */));
+  });
+  if (!done)
+    std::cerr << "osd." << cfg_.whoami << ": the monitors did not mark us down in time" << std::endl;
 }
 
 rt::Task<void> Osd::stop() {
@@ -342,6 +347,9 @@ void Osd::handle_mon_message(ceph::ref_t<Message> m) {
         map_busy_ = true;
         rt::spawn(process_maps());
       }
+      break;
+    case MSG_OSD_MARK_ME_DOWN:
+      boot_.mark_down_answered();
       break;
     case MSG_OSD_PG_CREATE2:
       handle_pg_create(ceph::ref_cast<MOSDPGCreate2>(m));
@@ -474,24 +482,24 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
 void Osd::update_up(const OSDMap& m) {
   epoch_t e = m.get_epoch();
   bool now_up = m.is_up(cfg_.whoami) && m.get_addrs(cfg_.whoami).legacy_equals(cfg_.public_addrs);
-  if (now_up && !up_) {
+  const auto change = boot_.on_map(now_up);
+  if (change == BootState::Change::kUp) {
     up_ = true;
     up_epoch_ = e;
     std::cout << "osd." << cfg_.whoami << " is up in epoch " << e << " at "
               << m.get_addrs(cfg_.whoami) << std::endl;
     mon_->subscribe_pg_creates(last_pg_create_epoch_);
-  } else if (!now_up && up_) {
+  } else if (change == BootState::Change::kDown) {
     up_ = false;
-    boot_sent_ = false;
-    std::cout << "osd." << cfg_.whoami << " marked down in epoch " << e << ", booting again"
-              << std::endl;
+    std::cout << "osd." << cfg_.whoami << " marked down in epoch " << e
+              << (boot_.leaving() ? "" : ", booting again") << std::endl;
   }
 }
 
 // Core 0, after its PGs saw the new maps.
 void Osd::after_map_core0() {
   epoch_t e = map_->get_epoch();
-  if (!up_ && !boot_sent_) send_boot();
+  if (boot_.should_boot()) send_boot();
   if (pg_temp_dirty_) send_pg_temp();
   // Not recorded yet: ask again (the monitors may have dropped it).
   if (up_ && map_->get_up_thru(cfg_.whoami) < up_thru_wanted_)
@@ -551,7 +559,27 @@ void Osd::send_boot() {
       {"ceph_release", "umbrella"},
   };
   mon_->send(boot);
-  boot_sent_ = true;
+  boot_.boot_sent();
+  boot_retry_.sent(rt::Clock::now());
+}
+
+// Core 0. Boots when no new map will tell us to (see boot_retry.h).
+rt::Task<void> Osd::boot_loop() {
+  auto state = [this] {
+    return BootRetry::State{.up = up_, .leaving = boot_.leaving() || stopping_, .have = map_ ? map_->get_epoch() : 0,
+                            .may_boot = map_ && map_->exists(cfg_.whoami) && !map_->is_noup(cfg_.whoami)};
+  };
+  while (!stopping_) {
+    if (boot_retry_.ask(state(), rt::Clock::now()))
+      mon_->newest_osdmap([this, state](std::optional<uint64_t> newest) {
+        switch (boot_retry_.answered(state(), newest)) {
+          case BootRetry::Next::kNothing: break;
+          case BootRetry::Next::kGetMaps: mon_->subscribe_osdmap(map_ ? map_->get_epoch() + 1 : 0); break;
+          case BootRetry::Next::kBoot: send_boot(); break;
+        }
+      });
+    co_await reactor_.sleep_for(std::chrono::seconds(1));
+  }
 }
 
 // Snapshot trimming: once a snapshot is in the pool's removed-snaps queue,
@@ -1530,7 +1558,8 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // Ops address the head; a read at a snapshot is pointed at its clone
   // (or the head) once the object is locked. The snapdir (list-snaps) is
   // the head.
-  snapid_t snap = op->get_snapid();
+  const snapid_t asked_snap = op->get_snapid();
+  snapid_t snap = asked_snap;
   if (snap != CEPH_NOSNAP) op->set_snapid(CEPH_NOSNAP);
   if (snap == CEPH_SNAPDIR) snap = CEPH_NOSNAP;
   hobject_t oid = op->get_hobj();
@@ -1609,6 +1638,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     if (!pg) co_return;
     if (rr < 0) {
       ++stats_.waited_for_pg;
+      op->set_snapid(asked_snap);  // as it came: it runs from the start again
       waiting_for_pg_[spg].emplace_back(std::move(c), std::move(op));
       co_return;
     }
@@ -1639,17 +1669,26 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     unlock_obj(oid, l);
     co_return;
   }
+  // The PG changed while the op waited: from the start again, when it is
+  // active. Until then its log may lack a write that another primary took
+  // meanwhile, or hold one that peering rolls back, and its objects may be
+  // older than what clients have seen.
+  auto same_interval = [&](PG* p) {
+    return p && p->ps().is_active() &&
+           p->ps().get_info().history.same_interval_since == interval;
+  };
+  if (!same_interval(pg)) {
+    unlock_obj(oid, l);
+    op->set_snapid(asked_snap);
+    dispatch_op(std::move(c), std::move(op));
+    co_return;
+  }
   // Again: the first copy of a resent write may have been waiting (for a
   // recovery, a scrub or this lock) when we looked above, and has logged
   // its write since. No later copy can get past here before this one logs
   // its own: that happens under the lock.
   if (auto d = find_logged(pg)) {
     unlock_obj(oid, l);
-    if (pg->ps().get_info().history.same_interval_since != interval) {
-      // Peering may yet roll that entry back: look again when it is done.
-      dispatch_op(std::move(c), std::move(op));
-      co_return;
-    }
     co_await answer_logged(pg, *d);
     co_return;
   }
@@ -1697,7 +1736,10 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     if (g_lat_enabled)
       g_write_lat.queue.add(std::chrono::duration<double, std::micro>(
                                 ceph::mono_clock::now() - arrived).count());
-    pg = find_pg(spg);  // do_ops may have waited on a read
+    // do_ops may have waited on a read: what it read, and that the log did
+    // not have this request, holds only for the interval it began in.
+    pg = find_pg(spg);
+    if (!same_interval(pg)) pg = nullptr;  // as cancelled: run it again
     // Fan-out: the client's map gives the acting set it expects acks from:
     // only in the current interval, and with no backfill or recovery
     // targets beyond it.

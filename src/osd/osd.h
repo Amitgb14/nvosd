@@ -30,7 +30,9 @@
 #include "messages/MOSDOp.h"
 #include "msg/msg_types.h"
 #include "net/msgr2.h"
+#include "osd/boot_state.h"
 #include "osd/OSDMap.h"
+#include "osd/boot_retry.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/mon_session.h"
 #include "osd/peers.h"
@@ -232,6 +234,7 @@ class Osd {
   void after_map_core0();
   OSDMapRef get_map(epoch_t e) const;
   void send_boot();
+  rt::Task<void> boot_loop();       // core 0: until we are up, and when we no longer are
   rt::Task<void> beacon_loop();
   rt::Task<void> pg_summary_loop();
   rt::Task<void> stats_loop();      // core 0: the OSD's
@@ -294,7 +297,8 @@ class Osd {
   std::deque<ceph::ref_t<MOSDMap>> map_queue_;
   bool map_busy_ = false;
   epoch_t trim_lower_bound_ = 1;
-  bool boot_sent_ = false;
+  BootState boot_;        // core 0
+  BootRetry boot_retry_;  // core 0
   bool up_ = false;
   bool stopping_ = false;
   epoch_t up_epoch_ = 0;

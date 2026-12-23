@@ -12,16 +12,24 @@
 #   backfill  each OSD in turn: it missed more writes than the PG log keeps
 #   crash     SIGKILL of an OSD during writes; then SIGKILL of a recovery
 #             source while another OSD recovers from it
+#   outage    SIGKILL of all OSDs at once during writes: they come up again
+#             without help, and the writes go on; so does an OSD started
+#             while noup was set
 #   scrub     deep scrub finds damage made offline on replica copies (data,
 #             xattr, omap, a deleted copy, bytes changed on the disk under
 #             the store; nvosd-store), repair fixes it, a new deep scrub
 #             finds nothing
+#   readerr   the primary's copies of a PG cannot be read (bit rot): log
+#             recovery, backfill and repair use another replica's, and
+#             nothing counts as recovered while there is no good copy
+#   resend    writes that librados sends again after a reconnect, while a
+#             replica is stalled, are applied once
 #   thrash    random stops and SIGKILLs of one or two OSDs at a time during
 #             writes (THRASH rounds, default 12); then every PG deep-scrubbed
 #             with no errors and every OSD checked alone
 # The OSDs run with a 20-entry PG log during the check (so backfill is
 # reachable) and are restarted with their usual settings at the end.
-#   scripts/m4-check.sh [recovery|backfill|crash|scrub|thrash|all]   (default all)
+#   scripts/m4-check.sh [recovery|backfill|crash|outage|scrub|readerr|resend|thrash|all]   (default all)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
@@ -36,7 +44,12 @@ A=${OSDS[0]} B=${OSDS[1]} C3=${OSDS[2]}
 D() { timeout 1800 podman exec nvosd-mon python3 /tmp/m4-data.py $POOL /tmp/m4.json "$@"; }
 ok() { echo "ok   $*"; }
 fail() { echo "FAIL $*"; exit 1; }
-stop() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; }
+stop() {  # a clean stop: the map must have it down once it is gone
+  local dump
+  scripts/test-cluster.sh nvosd-stop "$1" >/dev/null
+  dump=$(c osd dump) || fail "ceph osd dump"
+  ! grep -q "^osd\.$1 up " <<<"$dump" || fail "osd.$1 is still up after a clean stop"
+}
 kill9() {  # SIGKILL, and wait until it is gone
   local pid
   pid=$(cat "build/osd$1.pid")
@@ -176,6 +189,43 @@ if [[ $WHAT == all || $WHAT == crash ]]; then
   ok "SIGKILL of osd.$A while osd.$C3 recovers"
 fi
 
+if [[ $WHAT == all || $WHAT == outage ]]; then
+  # Nobody is left to report the others: the map still has all of them up.
+  for r in 1 2; do
+    rm -f build/outage-over  # writes go on until all is over
+    (while [[ ! -e build/outage-over ]]; do D mutate 300 >/dev/null || exit 1; done) &
+    w=$!
+    sleep 1.5
+    mapfile -t pids < <(for o in "${OSDS[@]}"; do cat "build/osd$o.pid"; done)
+    kill -9 "${pids[@]}"
+    for p in "${pids[@]}"; do while kill -0 "$p" 2>/dev/null; do sleep 0.1; done; done
+    # Round 2: one OSD comes back alone, and long before the others.
+    for o in "${OSDS[@]}"; do start_small "$o"; [[ $r == 2 && $o == "$A" ]] && sleep 8; done
+    for o in "${OSDS[@]}"; do
+      for _ in $(seq 60); do grep -q "^osd.$o is up in epoch" "build/osd$o.log" && break; sleep 1; done
+      grep -q "^osd.$o is up in epoch" "build/osd$o.log" || { kill "$w"; fail "osd.$o did not come up again"; }
+    done
+    sleep 2
+    touch build/outage-over
+    wait $w || fail "writes across the SIGKILL of all OSDs"
+    wait_clean || fail "not clean after the SIGKILL of all OSDs"
+    D verify >/dev/null || fail "data after the SIGKILL of all OSDs"
+  done
+  for v in "${OSDS[@]}"; do verify_alone "$v"; done
+  ok "SIGKILL of all OSDs at once"
+  # A boot that the monitors ignore (noup) is sent again.
+  c osd set noup >/dev/null 2>&1
+  stop "$B"
+  start_small "$B" &  # (waits until it is up)
+  w=$!
+  sleep 8
+  c osd dump | grep -q "^osd.$B down" || fail "osd.$B is up in spite of noup"
+  c osd unset noup >/dev/null 2>&1
+  wait $w || fail "osd.$B did not come up after noup"
+  wait_clean || fail "not clean after noup"
+  ok "a boot ignored for noup is sent again"
+fi
+
 if [[ $WHAT == all || $WHAT == scrub ]]; then
   scrub_pool || fail "deep scrub did not finish"
   read -r e i < <(scrub_errors)
@@ -210,6 +260,133 @@ if [[ $WHAT == all || $WHAT == scrub ]]; then
   [[ $e == 0 && $i == 0 ]] || fail "after repair: $e errors, $i inconsistent PGs"
   verify_alone "$rep"
   ok "repair"
+fi
+if [[ $WHAT == all || $WHAT == readerr ]]; then
+  pg="$(pool_id).0"
+  read -r prim r1 r2 < <(c pg map "$pg" | sed 's/.*acting \[\([0-9]*\),\([0-9]*\),\([0-9]*\)\].*/\1 \2 \3/')
+  # Rot the data of every head of the PG that has some on osd.$1 (stopped).
+  rot_pg() {
+    local o n=0 img="build/cluster/osd/$1/block"
+    while read -r o; do
+      "$T" "$img" rot "$(pool_id)" "$o" >/dev/null && n=$((n + 1))
+    done < <("$T" "$img" list "$(pool_id)" | awk '$3 == "head" && $5 > 0 {print $2}' |
+      podman exec -i nvosd-mon python3 -c '
+import json, sys, rados
+io = rados.Rados(conffile="/etc/ceph/ceph.conf"); io.connect()
+for n in sys.stdin.read().split():
+    r, out, _ = io.mon_command(json.dumps({"prefix": "osd map", "pool": sys.argv[1], "object": n, "format": "json"}), b"")
+    if json.loads(out)["pgid"] == sys.argv[2]: print(n)' $POOL "$pg")
+    [[ $n -gt 0 ]] || fail "no objects to damage in $pg"
+    echo "     $n objects of $pg damaged on osd.$1"
+  }
+  # Until osd.$1 serves the PG with osd.$2 (as it says itself: the states of
+  # before are still shown for a while).
+  wait_serving() {
+    for _ in $(seq 60); do
+      c pg ls-by-pool $POOL -f json 2>/dev/null | python3 -c '
+import json, sys
+pg, want = sys.argv[1], [int(x) for x in sys.argv[2:]]
+for p in json.load(sys.stdin)["pg_stats"]:
+    if p["pgid"] == pg: sys.exit(not (p["acting"] == want and "active" in p["state"]))
+sys.exit(1)' "$pg" "$1" "$2" && return 0
+      sleep 1
+    done
+    return 1
+  }
+  restored() { cat build/osd"$prim".log | grep -c ": restored " || true; }
+  # The primary's copies are bad while a replica needs them: they come from
+  # the other replica, and the damage goes nowhere.
+  for how in recovery backfill; do
+    stop "$r1"
+    n=100; [[ $how == backfill ]] && n=800
+    D mutate $n >/dev/null || fail "writes while osd.$r1 down"
+    stop "$prim"
+    rot_pg "$prim"
+    start_small "$prim"
+    wait_serving "$prim" "$r2" || fail "osd.$prim does not serve $pg"
+    start_small "$r1"
+    wait_clean || fail "$how of osd.$r1 from a damaged primary"
+    [[ $(restored) -gt 0 ]] || fail "$how: osd.$prim restored nothing"
+    if [[ $how == backfill ]]; then
+      grep -q "backfill done" build/osd"$prim".log || fail "no backfill ran for osd.$r1"
+    fi
+    # Not every damaged object was needed: repair the rest, then look at all.
+    scrub_pool repair || fail "repair did not finish"
+    scrub_pool || fail "deep scrub after repair did not finish"
+    read -r e i < <(scrub_errors)
+    [[ $e == 0 && $i == 0 ]] || fail "$how: $e errors, $i inconsistent PGs after repair"
+    verify_alone "$r1"
+    verify_alone "$prim"
+    ok "$how of osd.$r1 while osd.$prim cannot read its copies"
+  done
+  # Repair alone: the replicas' copies stay, the primary's come back.
+  stop "$prim"
+  rot_pg "$prim"
+  start_small "$prim"
+  wait_clean || fail "not clean after damaging osd.$prim"
+  scrub_pool repair || fail "repair did not finish"
+  scrub_pool || fail "deep scrub after repair did not finish"
+  read -r e i < <(scrub_errors)
+  [[ $e == 0 && $i == 0 ]] || fail "after repair: $e errors, $i inconsistent PGs"
+  for v in "$prim" "$r1" "$r2"; do verify_alone "$v"; done
+  ok "repair of a primary that cannot read its copies"
+  # No good copy in reach: osd.$r1 must not count as recovered, and all is
+  # well once osd.$r2 is back.
+  stop "$r1"
+  D mutate 100 >/dev/null || fail "writes while osd.$r1 down"
+  stop "$prim"
+  rot_pg "$prim"
+  start_small "$prim"
+  wait_serving "$prim" "$r2" || fail "osd.$prim does not serve $pg"
+  stop "$r2"
+  start_small "$r1"
+  wait_serving "$prim" "$r1" || fail "osd.$prim does not serve $pg with osd.$r1"
+  for _ in $(seq 30); do
+    grep -q "$pg.*recovery stalled" build/osd"$prim".log && break
+    sleep 1
+  done
+  sleep 6  # the next stats
+  c pg ls-by-pool $POOL | awk -v p="$pg" '$1 == p' | grep -q degraded || fail "$pg lost its missing objects"
+  grep -q "$pg.*recovery stalled" build/osd"$prim".log || fail "recovery of $pg did not stall"
+  start_small "$r2"
+  wait_clean || fail "no recovery once osd.$r2 is back"
+  scrub_pool repair || fail "repair did not finish"
+  for v in "$r1" "$prim"; do verify_alone "$v"; done
+  ok "no copy counts as recovered while none can be read"
+fi
+
+if [[ $WHAT == all || $WHAT == resend ]]; then
+  # A replica of the object's PG is stalled, and the client's connections are
+  # cut meanwhile, so librados sends every write in flight again.
+  podman cp scripts/m4-resend.py nvosd-mon:/tmp/m4-resend.py
+  n=0
+  for how in reconnect reconnect interval; do  # interval: the stalled OSD is marked down too
+    for kind in append check mixed; do
+      n=$((n + 1))
+      o="resend-$n"
+      rep=$(c osd map $POOL "$o" | sed 's/.*acting (\[[0-9]*,\([0-9]*\).*/\1/')
+      pid=$(cat "build/osd$rep.pid")
+      podman exec nvosd-mon sh -c "printf 'start;' | rados -p $POOL put $o -" || fail "write of $o"
+      kill -STOP "$pid"
+      timeout 100 podman exec nvosd-mon python3 /tmp/m4-resend.py $POOL "$o" $kind &
+      w=$!
+      sleep 3
+      [[ $how == interval ]] && { c osd down "$rep" >/dev/null 2>&1 || fail "osd down $rep"; }
+      sleep 2
+      kill -CONT "$pid"
+      wait $w || fail "$kind writes resent ($how)"
+      if [[ $how == interval ]]; then
+        for _ in $(seq 20); do
+          grep -q "osd.$rep marked down" "build/osd$rep.log" && break
+          sleep 1
+        done
+        grep -q "osd.$rep marked down" "build/osd$rep.log" || fail "osd.$rep was not marked down"
+      fi
+      wait_clean 60 || fail "not clean after stalling osd.$rep"
+      ok "$kind writes resent, osd.$rep stalled ($how): each applied once, in order"
+    done
+  done
+  for o in $(seq "$n"); do podman exec nvosd-mon rados -p $POOL rm "resend-$o"; done
 fi
 if [[ $WHAT == all || $WHAT == thrash ]]; then
   RANDOM=${SEED:-42}

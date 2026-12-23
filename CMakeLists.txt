@@ -59,7 +59,7 @@ target_link_libraries(nvosd_net PUBLIC nvosd_rt ceph_deps)
 add_library(nvosd_osd STATIC src/osd/mon_session.cc src/osd/osd.cc src/osd/cls_lock.cc
   src/osd/crush_update.cc
   src/osd/peers.cc src/osd/pg.cc src/osd/watch.cc
-  src/osd/recovery.cc
+  src/osd/recovery.cc src/osd/push.cc
   src/osd/scrub.cc)
 # Our client (benchmarks, tests): fan-out writes.
 add_library(nvosd_client STATIC src/client/client.cc)
@@ -105,6 +105,9 @@ add_test(NAME rt_test COMMAND rt_test)
 add_executable(net_test tests/net_test.cc)
 target_link_libraries(net_test PRIVATE nvosd_net ceph_osd_reuse GTest::gtest)
 add_test(NAME net_test COMMAND net_test)
+add_executable(osd_boot_test tests/osd_boot_test.cc)
+target_link_libraries(osd_boot_test PRIVATE nvosd_rt GTest::gtest_main)
+add_test(NAME osd_boot_test COMMAND osd_boot_test)
 add_executable(store_test tests/store_test.cc)
 target_link_libraries(store_test PRIVATE nvosd_store GTest::gtest_main)
 target_compile_definitions(store_test PRIVATE NVOSD_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data")
@@ -117,10 +120,16 @@ add_executable(osd_full_test tests/osd_full_test.cc)
 target_include_directories(osd_full_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(osd_full_test PRIVATE ceph_deps GTest::gtest_main)
 add_test(NAME osd_full_test COMMAND osd_full_test)
+add_executable(osd_boot_retry_test tests/osd_boot_retry_test.cc)
+target_link_libraries(osd_boot_retry_test PRIVATE nvosd_rt GTest::gtest_main)
+add_test(NAME osd_boot_retry_test COMMAND osd_boot_retry_test)
 add_executable(osd_scrub_test tests/osd_scrub_test.cc)
 target_include_directories(osd_scrub_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(osd_scrub_test PRIVATE ceph_osd_reuse GTest::gtest_main)
 add_test(NAME osd_scrub_test COMMAND osd_scrub_test)
+add_executable(osd_push_test tests/osd_push_test.cc src/osd/push.cc)
+target_link_libraries(osd_push_test PRIVATE nvosd_store GTest::gtest_main)
+add_test(NAME osd_push_test COMMAND osd_push_test)
 # peers.cc itself, against tests/fake's monitor session.
 add_executable(osd_heartbeat_test tests/osd_heartbeat_test.cc src/osd/peers.cc)
 target_include_directories(osd_heartbeat_test BEFORE PRIVATE ${CMAKE_SOURCE_DIR}/tests/fake)
