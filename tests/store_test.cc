@@ -3177,6 +3177,13 @@ TEST_F(StoreCopiesTest, ToolRepairsThem) {
     constexpr uint64_t kSize = 64 << 20;
     format(kSize, shards);
     write("data");
+    run([&]() -> rt::Task<void> {  // in no collection, as the OSD's maps are: no error, and kept
+      auto s = co_await open();
+      Txn t;
+      t.write(obj("maps", -1), 0, bl("the OSD's maps"));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      co_await s->close();
+    });
     const std::string good = raw(0);
     EXPECT_EQ(tool("fsck"), 0);
     put(0, std::string(kB, '\0'));
@@ -3187,6 +3194,11 @@ TEST_F(StoreCopiesTest, ToolRepairsThem) {
     EXPECT_EQ(tool("fsck repair deep"), 0);
     EXPECT_TRUE(raw(0) == good);
     EXPECT_EQ(tool("fsck deep"), 0);
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      EXPECT_EQ(co_await read_all(*s, obj("maps", -1)), "the OSD's maps");
+      co_await s->close();
+    });
     for (uint64_t a : places(0, kSize)) put(a, std::string(kB, '\0'));
     EXPECT_EQ(tool("fsck repair"), 1);
   }

@@ -4,9 +4,10 @@
 //   nvosd-store PATH list [POOL]                 objects (pool, name, snap, size, version)
 //   nvosd-store PATH fsck [deep] [repair]        check the store; deep: its data too;
 //                                                repair: write damaged copies of the
-//                                                superblock and shard table again, and
-//                                                remove objects in no collection.
-//                                                Exits with 1 if errors are left
+//                                                superblock and shard table again.
+//                                                Exits with 1 if errors are left.
+//                                                (Objects in no collection are named,
+//                                                but are no error: an OSD's maps are)
 //   nvosd-store PATH corrupt POOL NAME [SNAP]    overwrite the first 16 bytes
 //                                                (a write: its checksum matches)
 //   nvosd-store PATH rot POOL NAME [SNAP]        change 16 bytes on the disk under
@@ -108,12 +109,12 @@ int main(int argc, char** argv) {
     }
     if (cmd == "fsck") {
       for (size_t i = 0; i < stores.size(); ++i) {
-        const auto r = co_await stores[i]->fsck(deep, repair);
+        const auto r = co_await stores[i]->fsck(deep, repair, true);
         for (auto& p : r.problems) std::cout << "shard " << i << ": " << p << "\n";
         std::cout << "shard " << i << ": " << r.objects << " objects, " << r.copies
-                  << (r.copies == 1 ? " superblock (an older store: no copies), " : " superblocks, ") << r.errors
-                  << " errors, " << r.repaired << " repaired\n";
-        if (r.errors > r.repaired) rc = 1;
+                  << (r.copies == 1 ? " superblock (an older store: no copies), " : " superblocks, ") << r.errors - r.orphans
+                  << " errors, " << r.repaired << " repaired; " << r.orphans << " objects in no collection\n";
+        if (r.errors - r.orphans > r.repaired) rc = 1;
       }
       co_await close_all();
       co_return;

@@ -437,7 +437,8 @@ class Store {
   // collection. deep also reads every allocation and
   // checks its crc32c. The copies of the superblock must all be the same (and
   // those of the shard table, which shard 0 checks). repair writes the bad
-  // copies again and removes objects in no collection; data that
+  // copies again and removes objects in no collection (unless keep_strays:
+  // nvosd-osd has its maps in one); data that
   // fails its crc is left to Ceph's scrub, which repairs it from a copy.
   struct FsckReport {
     uint64_t objects = 0, extents = 0, blocks = 0, bytes_read = 0;
@@ -447,7 +448,7 @@ class Store {
     uint64_t bad_copies = 0;  // of the superblock and the shard table
     std::vector<std::string> problems;  // the first few, described
   };
-  rt::Task<FsckReport> fsck(bool deep, bool repair = false);
+  rt::Task<FsckReport> fsck(bool deep, bool repair = false, bool keep_strays = false);
   rt::Task<void> checkpoint();
   // Refuses new commits, waits for those running, checkpoints, and closes the
   // device.

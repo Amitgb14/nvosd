@@ -3167,7 +3167,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // Store::fsck. For a quiet store (at mount or unmount). Objects are read a
   // batch at a time, and what they use is noted in a bitmap: a store's index
   // can be larger than memory.
-  rt::Task<Store::FsckReport> fsck(bool deep, bool repair) {
+  rt::Task<Store::FsckReport> fsck(bool deep, bool repair, bool keep_strays) {
     Store::FsckReport r;
     auto problem = [&](std::string what) {
       ++r.errors;
@@ -3323,7 +3323,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     rd.reset();
     ckpt_lock.unlock();
     bump();
-    if (repair && !orphans.empty()) {
+    if (repair && !keep_strays && !orphans.empty()) {
       Txn t;
       for (auto& o : orphans) t.remove(o);
       if (co_await commit(std::move(t)) == 0) r.repaired += orphans.size();
@@ -4182,9 +4182,9 @@ int Store::collection_list(const coll_t& c, const ghobject_t& first, const ghobj
   return 0;
 }
 
-rt::Task<Store::FsckReport> Store::fsck(bool deep, bool repair) {
+rt::Task<Store::FsckReport> Store::fsck(bool deep, bool repair, bool keep_strays) {
   auto m = impl_;
-  co_return co_await m->fsck(deep, repair);
+  co_return co_await m->fsck(deep, repair, keep_strays);
 }
 
 rt::Task<void> Store::checkpoint() {
