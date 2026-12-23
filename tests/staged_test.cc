@@ -16,6 +16,7 @@
 #include "rt/reactor.h"
 #include "store/ceph_txn.h"
 #include "store/staged.h"
+#include "temp_file.h"
 
 using namespace nvosd;
 using store::Staged;
@@ -44,15 +45,7 @@ std::string long_name(int i) {
 class StagedTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    char p[] = "/var/tmp/nvosd-staged-XXXXXX";
-    int fd = mkstemp(p);
-    ASSERT_GE(fd, 0);
-    close(fd);
-    path = p;
-  }
-  void TearDown() override {
-    unlink(path.c_str());
-    unlink((path + ".old").c_str());
+    ASSERT_FALSE(path.empty());
   }
   template <typename F>
   void run(F&& f) {
@@ -125,7 +118,8 @@ class StagedTest : public ::testing::Test {
   static Staged staged() { return {kMeta, kGuard}; }
 
   boost::intrusive_ptr<CephContext> cct{new CephContext(CEPH_ENTITY_TYPE_OSD), false};
-  std::string path;
+  TempFile file;
+  const std::string path = file.path();
   store::StoreOptions opts{.durability = store::Durability::kLab, .log_size = 4 << 20};
 };
 
@@ -165,6 +159,7 @@ TEST_F(StagedTest, WholePgLogOnTheSmallestLog) {
 class StagedCrashTest : public StagedTest, public ::testing::WithParamInterface<int> {};
 TEST_P(StagedCrashTest, AtEachStep) {
   const int removals = GetParam();
+  const TempFile old;
   Omap before, after;
   run([&]() -> rt::Task<void> {
     auto s = co_await make(96 << 20);
@@ -180,7 +175,7 @@ TEST_P(StagedCrashTest, AtEachStep) {
     before = omap(*s, kMeta);
     co_await s->close();
   });
-  std::filesystem::copy_file(path, path + ".old", std::filesystem::copy_options::overwrite_existing);
+  std::filesystem::copy_file(path, old.path(), std::filesystem::copy_options::overwrite_existing);
   auto change = [&] {
     Txn t = log_txn(1500, 300, 300, "new", 100);
     for (int i = 0; i < removals; ++i) t.remove(obj("d" + long_name(i)));
@@ -189,7 +184,7 @@ TEST_P(StagedCrashTest, AtEachStep) {
   };
   int steps = 0, switched = 0, listed = 0;
   for (bool ended = false; !ended; ++steps) {
-    std::filesystem::copy_file(path + ".old", path, std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::copy_file(old.path(), path, std::filesystem::copy_options::overwrite_existing);
     run([&]() -> rt::Task<void> {
       auto s = co_await open();
       int left = steps;
