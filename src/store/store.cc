@@ -5,7 +5,9 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <iostream>
 #include <list>
 #include <unordered_map>
 #include <atomic>
@@ -53,6 +55,16 @@ constexpr uint32_t kRecGhobj = 2;
 uint64_t blocks_for(uint64_t bytes) { return (bytes + kBlock - 1) / kBlock; }
 uint32_t crc(const char* p, size_t n) { return ceph_crc32c(-1, reinterpret_cast<const unsigned char*>(p), n); }
 
+// The first MiB of a device, and of each shard's region, is kept for the
+// superblock (or the shard table) at its start and a copy in its last block.
+// The third copy is in the last block of all. Neither the checkpoints, nor the
+// log, nor the data are ever there. They are written by mkfs, and by fsck with
+// repair; stores made before they were have the first only (copies == 0), and
+// something else in the other places.
+constexpr uint64_t kReserved = 1 << 20;
+constexpr uint64_t kNearCopy = kReserved - kBlock;
+std::array<uint64_t, 3> copy_places(uint64_t size) { return {0, kNearCopy, size - kBlock}; }
+
 struct Superblock {
   uint64_t store_id = 0;
   uint64_t dev_size = 0;
@@ -60,6 +72,9 @@ struct Superblock {
   uint64_t ckpt_size = 0;
   uint64_t log_off = 0, log_size = 0;
   uint64_t data_off = 0, data_size = 0;
+  // Since there are copies. Older builds do not read what follows.
+  uint32_t copies = 0;     // besides the first
+  uint64_t device_id = 0;  // a shard's: that of its shard table
 
   void encode(ceph::bufferlist& bl) const {
     using ceph::encode;
@@ -73,6 +88,8 @@ struct Superblock {
     encode(log_size, bl);
     encode(data_off, bl);
     encode(data_size, bl);
+    encode(copies, bl);
+    encode(device_id, bl);
   }
   bool decode(ceph::bufferlist::const_iterator& p) {
     using ceph::decode;
@@ -88,7 +105,95 @@ struct Superblock {
     decode(log_size, p);
     decode(data_off, p);
     decode(data_size, p);
+    if (p.end()) return true;
+    decode(copies, p);
+    decode(device_id, p);
     return true;
+  }
+  // Was block `b`, damaged since, this very superblock? The magic number and
+  // the store's id are still there.
+  bool same(const char* b) const {
+    return std::memcmp(b + 8, &kSbMagic, 8) == 0 && std::memcmp(b + 16, &store_id, 8) == 0;
+  }
+  // As it is on the disk: [u32 len][u32 crc][the fields], then zeros.
+  rt::AlignedBuf block() const {
+    ceph::bufferlist bl;
+    encode(bl);
+    rt::AlignedBuf b(kBlock);
+    const uint32_t len = bl.length(), c = bl.crc32c(-1);
+    std::memcpy(b.data(), &len, 4);
+    std::memcpy(b.data() + 4, &c, 4);
+    bl.begin().copy(len, b.data() + 8);
+    return b;
+  }
+  static std::optional<Superblock> parse(const char* b) {
+    uint32_t len, c;
+    std::memcpy(&len, b, 4);
+    std::memcpy(&c, b + 4, 4);
+    if (len > kBlock - 8 || crc(b + 8, len) != c) return {};
+    ceph::bufferlist bl;
+    bl.append(b + 8, len);
+    Superblock sb;
+    try {
+      auto p = bl.cbegin();
+      if (!sb.decode(p)) return {};
+    } catch (const ceph::buffer::error&) {
+      return {};
+    }
+    return sb;
+  }
+  static size_t used(const char* b) {  // bytes of the block that say something
+    uint32_t len;
+    std::memcpy(&len, b, 4);
+    return 8 + std::min<size_t>(len, kBlock - 8);
+  }
+};
+
+// The shard table: a device split into regions, one store each (one per
+// OSD core). At offset 0, in place of a store's superblock; a device
+// without it holds one store at offset 0 (the format before shards).
+constexpr uint64_t kShardMagic = 0x3144524148535644ull;  // "DVSHARD1"
+
+struct ShardTable {
+  uint32_t shards = 1;
+  uint64_t region = 0;     // bytes per region (0: one store, the whole device)
+  uint64_t device_id = 0;  // in its shards' superblocks too; 0: made before there were copies
+  uint64_t dev_size = 0;   // the last copy is in its last block
+  uint64_t base(unsigned i) const { return region ? kReserved + i * region : 0; }
+
+  static constexpr size_t kUsed = 44;
+  // [magic][shards][region][crc of these], all older builds read, then
+  // [device_id][dev_size][crc of all].
+  rt::AlignedBuf block() const {
+    rt::AlignedBuf b(kBlock);
+    std::memcpy(b.data(), &kShardMagic, 8);
+    std::memcpy(b.data() + 8, &shards, 4);
+    std::memcpy(b.data() + 12, &region, 8);
+    uint32_t c = crc(b.data(), 20);
+    std::memcpy(b.data() + 20, &c, 4);
+    std::memcpy(b.data() + 24, &device_id, 8);
+    std::memcpy(b.data() + 32, &dev_size, 8);
+    c = crc(b.data(), 40);
+    std::memcpy(b.data() + 40, &c, 4);
+    return b;
+  }
+  // As Superblock::same(): the magic number and the device's id.
+  bool same(const char* b) const { return has_magic(b) && std::memcmp(b + 24, &device_id, 8) == 0; }
+  static bool has_magic(const char* b) { return std::memcmp(b, &kShardMagic, 8) == 0; }
+  static std::optional<ShardTable> parse(const char* b) {
+    if (!has_magic(b)) return {};
+    ShardTable t;
+    uint32_t c, c2;
+    std::memcpy(&t.shards, b + 8, 4);
+    std::memcpy(&t.region, b + 12, 8);
+    std::memcpy(&c, b + 20, 4);
+    if (crc(b, 20) != c || t.shards == 0 || t.region == 0) return {};
+    std::memcpy(&t.device_id, b + 24, 8);
+    std::memcpy(&t.dev_size, b + 32, 8);
+    std::memcpy(&c2, b + 40, 4);
+    if (t.device_id == 0 && t.dev_size == 0 && c2 == 0) return t;  // an older build's
+    if (crc(b, 40) != c2 || t.device_id == 0) return {};
+    return t;
   }
 };
 
@@ -558,6 +663,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   }
   uint64_t base = 0;  // where this store starts on the device (its shard's region)
   Superblock sb;
+  // This device's shard table, if it has copies: shard 0 looks after them.
+  std::optional<ShardTable> table;
   rt::Reactor& r = rt::Reactor::current();
 
   Index index{*this};
@@ -3021,20 +3128,69 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
 
   // ---------------------------------------------------------------- fsck
 
+  // Compares the copies of the superblock (and of the shard table, in shard
+  // 0) with the one the store was opened from, calls bad for each that is not
+  // the same, and with repair writes it again. They never change after mkfs,
+  // so one that differs is damaged, or of another store. Returns how many it
+  // wrote.
+  rt::Task<uint64_t> check_copies(bool repair, std::function<void(std::string)> bad) {
+    struct Set {
+      const char* what;
+      uint64_t base, size;
+      rt::AlignedBuf want;
+      size_t used;
+    };
+    std::vector<Set> sets;
+    if (table) sets.push_back({"shard table", 0, table->dev_size, table->block(), ShardTable::kUsed});
+    if (sb.copies) {
+      auto b = sb.block();
+      const size_t used = Superblock::used(b.data());
+      sets.push_back({"superblock", base, sb.dev_size, std::move(b), used});
+    }
+    uint64_t wrote = 0;
+    for (auto& s : sets)
+      for (uint64_t at : copy_places(s.size)) {
+        at += s.base;
+        if (!*alive) co_return wrote;
+        rt::AlignedBuf b(kBlock);
+        const long n = co_await r.pread(fd, b.data(), kBlock, at);
+        if (n == long(kBlock) && std::memcmp(b.data(), s.want.data(), s.used) == 0) continue;
+        std::string what = "the " + std::string(s.what) + " at " + std::to_string(at) +
+                           (n == long(kBlock) ? " is damaged or another store's" : " cannot be read");
+        if (repair && *alive) {
+          // One at a time, each on the disk before the next: a crash can
+          // damage only one that was bad.
+          long rc = co_await r.pwrite(fd, s.want.data(), kBlock, at);
+          if (rc == long(kBlock)) rc = co_await device_flush();
+          else if (rc >= 0) rc = -EIO;
+          if (rc == 0) ++wrote;
+          else what += ", and cannot be written: " + std::string(std::strerror(int(-rc)));
+        }
+        bad(std::move(what));
+      }
+    co_return wrote;
+  }
+
   // Store::fsck. For a quiet store (at mount or unmount). Objects are read a
   // batch at a time, and what they use is noted in a bitmap: a store's index
   // can be larger than memory.
-  rt::Task<Store::FsckReport> fsck(bool deep, bool repair) {
+  rt::Task<Store::FsckReport> fsck(bool deep, bool repair, bool keep_strays) {
     Store::FsckReport r;
     auto problem = [&](std::string what) {
       ++r.errors;
-      if (r.problems.size() < 20) r.problems.push_back(std::move(what));
+      if (r.problems.size() < 20 + std::min<uint64_t>(r.orphans, 20)) r.problems.push_back(std::move(what));
     };
     auto name = [](const ghobject_t& o) {
       std::ostringstream os;
       os << o;
       return os.str();
     };
+    r.copies = 1 + sb.copies;
+    r.repaired += co_await check_copies(repair, [&](std::string what) {
+      ++r.bad_copies;
+      problem(std::move(what));
+    });
+    const uint64_t copy_errors = r.errors;
     std::vector<uint64_t> seen(bitmap.size(), 0);
     auto see = [&](uint64_t b, uint64_t n, const std::string& what) {
       bool twice = false;
@@ -3067,7 +3223,6 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       }
     };
     // The tree's pages first: a damaged one would stop the rest.
-    const uint64_t before = r.errors;
     co_await index.check_pages(
         [&](const PageRef& p) {
           for (auto& [b, n] : p.runs) {
@@ -3076,7 +3231,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
           }
         },
         problem);
-    if (r.errors == before) {
+    if (r.errors == copy_errors) {
       ghobject_t at;
       for (bool more = true; more;) {
         std::vector<std::pair<ghobject_t, OnodeRef>> batch;
@@ -3104,7 +3259,13 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
             if (off < end) problem(name(oid) + ": extents overlap at " + std::to_string(off));
             end = off + e.len;
             if (e.len == 0) problem(name(oid) + ": empty extent at " + std::to_string(off));
-            if (in_log(e.alloc)) continue;  // inline: checked at replay, moved by checkpoints
+            if (in_log(e.alloc)) {  // inline: checked at replay, moved by checkpoints
+              // Pieces that share a block of it are counted too, maybe in a
+              // group with blocks of the data region.
+              const auto u = blocks_used(e);
+              for (uint64_t i = u.first; e.shared && i < u.end(); ++i) shared.add(e.alloc / kBlock + i, 1);
+              continue;
+            }
             if (e.alloc < sb.data_off || (e.alloc - sb.data_off) % kBlock ||
                 e.alloc + uint64_t(e.alloc_blocks) * kBlock > data_end || e.alloc_blocks == 0) {
               problem(name(oid) + ": extent at " + std::to_string(off) + " outside the data region");
@@ -3143,7 +3304,9 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
                 return coll_contains(c.second, oid);
               })) {
             ++r.orphans;
-            problem(name(oid) + ": in no collection");
+            // (Many of them leave room to name the other errors.)
+            if (r.orphans <= 20) problem(name(oid) + ": in no collection");
+            else ++r.errors;
             orphans.push_back(oid);
           }
         }
@@ -3175,7 +3338,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     rd.reset();
     ckpt_lock.unlock();
     bump();
-    if (repair && !orphans.empty()) {
+    if (repair && !keep_strays && !orphans.empty()) {
       Txn t;
       for (auto& o : orphans) t.remove(o);
       if (co_await commit(std::move(t)) == 0) r.repaired += orphans.size();
@@ -3431,18 +3594,6 @@ Store::~Store() {
 }
 
 namespace {
-// The shard table: a device split into regions, one store each (one per
-// OSD core). At offset 0, in place of a store's superblock; a device
-// without it holds one store at offset 0 (the format before shards).
-constexpr uint64_t kShardMagic = 0x3144524148535644ull;  // "DVSHARD1"
-constexpr uint64_t kShardTable = 1 << 20;               // regions start here
-
-struct ShardTable {
-  uint32_t shards = 1;
-  uint64_t region = 0;  // bytes per region (0: one store, the whole device)
-  uint64_t base(unsigned i) const { return region ? kShardTable + i * region : 0; }
-};
-
 // Opens the device. Each store takes a write lock on its first byte (an
 // open-file-description lock: one per open, so the cores of one OSD each
 // lock their own region, and a second process finds them taken); mkfs
@@ -3462,22 +3613,325 @@ int lock_range(int fd, uint64_t off, uint64_t len) {
   return 0;
 }
 
-// Reads the shard table (synchronously). No table: one store.
-int read_table(int fd, ShardTable* t) {
-  rt::AlignedBuf b(kBlock);
-  if (::pread(fd, b.data(), kBlock, 0) != ssize_t(kBlock)) return -EIO;
-  uint64_t magic;
-  std::memcpy(&magic, b.data(), 8);
-  if (magic != kShardMagic) {
-    *t = ShardTable{};
-    return 0;
+bool read_block(int fd, uint64_t off, rt::AlignedBuf& b) {
+  return ::pread(fd, b.data(), kBlock, off) == ssize_t(kBlock);
+}
+bool write_block(int fd, uint64_t off, const rt::AlignedBuf& b) {
+  return ::pwrite(fd, b.data(), kBlock, off) == ssize_t(kBlock);
+}
+
+// A sign in the first block that something else has the device: a name for
+// it, or "". Never complete: what is refused does not depend on it.
+std::string other_format(const char* b) {
+  static constexpr struct {
+    size_t at;
+    std::string_view magic, what;
+  } kKnown[] = {
+      {0, "bluestore block device", "a BlueStore device"}, {0, "XFSB", "an XFS file system"},
+      {0, "LUKS\xba\xbe", "a LUKS volume"},                {0x200, "LABELONE", "an LVM volume"},
+      {0x200, "EFI PART", "a partition table"},            {0x1fe, "\x55\xaa", "a partition table or boot sector"},
+      {0x438, "\x53\xef", "an ext file system"},          {0x400, "\x10\x20\xf5\xf2", "an f2fs file system"},
+      {0xff6, "SWAPSPACE2", "swap space"},                 {0xff6, "SWAP-SPACE", "swap space"},
+  };
+  for (auto& k : kKnown)
+    if (std::string_view(b + k.at, k.magic.size()) == k.magic) return std::string(k.what);
+  return "";
+}
+
+bool all_zero(const char* p, size_t n) { return p[0] == 0 && std::memcmp(p, p + 1, n - 1) == 0; }
+
+// Between the first copy and the second, mkfs leaves zeros, and no nvosd build
+// that knows a store with copies writes there. An older build's mkfs does (its
+// checkpoint is 4 KiB in), and so do most file systems and volume managers.
+// Which blocks there are not zero, and which cannot be read.
+struct Gap {
+  std::vector<uint64_t> written, unreadable;  // where on the device
+};
+Gap look_in_gap(int fd, uint64_t base) {
+  constexpr uint64_t kGap = kNearCopy - kBlock;
+  rt::AlignedBuf all(kGap);
+  Gap g;
+  if (::pread(fd, all.data(), kGap, base + kBlock) == ssize_t(kGap) && all_zero(all.data(), kGap)) return g;
+  for (uint64_t at = base + kBlock; at < base + kNearCopy; at += kBlock) {
+    if (!read_block(fd, at, all)) g.unreadable.push_back(at);
+    else if (!all_zero(all.data(), kBlock)) g.written.push_back(at);
   }
-  uint32_t c;
-  std::memcpy(&t->shards, b.data() + 8, 4);
-  std::memcpy(&t->region, b.data() + 12, 8);
-  std::memcpy(&c, b.data() + 20, 4);
-  if (crc(b.data(), 20) != c || t->shards == 0 || t->region == 0) return -EINVAL;
+  return g;
+}
+
+// "3 blocks (at 4096, 8192, 12288)"
+std::string name_blocks(const std::vector<uint64_t>& at) {
+  std::string s = std::to_string(at.size()) + (at.size() == 1 ? " block (at " : " blocks (at ");
+  for (size_t i = 0; i < at.size() && i < 8; ++i) s += (i ? ", " : "") + std::to_string(at[i]);
+  return s + (at.size() > 8 ? ", ...)" : ")");
+}
+
+// Beside a good first block: may something else have the device, or this
+// shard's region? Something that leaves the first block alone (mdadm, ZFS) has
+// then written to the gap. Nothing of ours is there, so a block that cannot be
+// read is no sign of that and no loss, and one that is not zero may be damage.
+bool gap_in_use(const Gap& g) { return g.written.size() > 1; }
+std::string gap_problem(const Gap& g) {
+  return "its superblock is good, but something has written to " + name_blocks(g.written) +
+         " that a store leaves empty, so something else may use the device now; if nothing does, "
+         "'nvosd-store PATH restore SAVE' saves these blocks in the file SAVE and clears them";
+}
+
+// How many of the two checkpoint slots begin with one of that store's. *odd:
+// the other has something else than zeros, or cannot be read.
+int own_slots(int fd, uint64_t base, const Superblock& sb, bool* odd) {
+  rt::AlignedBuf b(kBlock);
+  int own = 0;
+  *odd = false;
+  for (uint64_t off : sb.ckpt_off) {
+    uint64_t magic, id;  // [u32 len][u32 crc][magic][store_id]: write_head()
+    if (off % kBlock || !read_block(fd, base + off, b)) {
+      *odd = true;
+      continue;
+    }
+    std::memcpy(&magic, b.data() + 8, 8);
+    std::memcpy(&id, b.data() + 16, 8);
+    if (magic << 8 == kCkptMagic << 8 && id == sb.store_id) ++own;  // (of any format: only the last byte differs)
+    else if (!all_zero(b.data(), kBlock)) *odd = true;
+  }
+  return own;
+}
+
+// Before a copy is used in place of the first block: is nothing in the gap?
+// (Here a block that cannot be read is a doubt, too.) If not, *why.
+bool gap_is_empty(int fd, uint64_t base, std::string* why) {
+  const Gap g = look_in_gap(fd, base);
+  if (!g.written.empty()) *why = "something has written to " + name_blocks(g.written) + " that a store leaves empty";
+  else if (!g.unreadable.empty()) *why = name_blocks(g.unreadable) + " that a store leaves empty cannot be read";
+  return g.written.empty() && g.unreadable.empty();
+}
+
+// Is everything where the superblock's copy says as that store left it? Both
+// checkpoint slots begin with one of its own (or the second with zeros, when
+// it had none yet), and nothing is in the gap. If not, *why.
+bool store_is_there(int fd, uint64_t base, const Superblock& sb, std::string* why) {
+  bool odd;
+  if (own_slots(fd, base, sb, &odd) == 0 || odd) {
+    *why = "the checkpoints are not all that store's";
+    return false;
+  }
+  return gap_is_empty(fd, base, why);
+}
+
+// What stands at the first place of a superblock or shard table.
+// `asked`: an operator says that the device holds this store
+// (Store::restore_first()); a mount has only what is on the disk.
+//
+// A mount takes a copy in place of the first block only when that is plainly
+// the same superblock or table, damaged: its magic number and id are there.
+// Anything else (zeros, another format, known or not, another store of ours, a
+// block that cannot be read) may mean the device has other data now, on which
+// the mount would write.
+template <typename T>
+bool may_replace(const T& copy, const char* first, bool asked, std::string* why) {
+  if (first) {
+    if (auto what = other_format(first); !what.empty()) {
+      *why = "the device holds " + what;
+      return false;
+    }
+    if (copy.same(first)) return true;
+    if (!std::memcmp(first, &kShardMagic, 8) || !std::memcmp(first + 8, &kSbMagic, 8)) {
+      *why = "the first block has the id of another nvosd store (or that id is damaged)";
+      return false;  // (nor would restore: no advice to try it)
+    }
+    if (asked) return true;
+    *why = "the first block does not show that it is that store's";
+  } else {
+    if (asked) return true;
+    *why = "the first block cannot be read";
+  }
+  if (!asked)
+    *why += "; if nothing else has used the device since, 'nvosd-store PATH restore' writes it again";
+  return false;
+}
+
+// The superblock of a shard of a good table. None: *why. *copied: from a copy.
+// asked: also if the shard's gap is in use, for the caller to look at.
+std::optional<Superblock> find_shard_superblock(int fd, const ShardTable& t, unsigned shard, bool asked,
+                                                std::string* why, bool* copied) {
+  const uint64_t base = t.base(shard);
+  *copied = false;
+  *why = "no good superblock for shard " + std::to_string(shard);
+  rt::AlignedBuf first(kBlock), b(kBlock);
+  const bool readable = read_block(fd, base, first);
+  if (readable)
+    if (auto sb = Superblock::parse(first.data())) {  // it counts, whatever the copies say
+      if (sb->device_id != t.device_id) {
+        *why = "shard " + std::to_string(shard) + " has the superblock of another store";
+      } else if (t.device_id && !other_format(first.data()).empty()) {
+        *why = "shard " + std::to_string(shard) + " holds " + other_format(first.data());
+      } else if (Gap g; t.device_id && !asked && gap_in_use(g = look_in_gap(fd, base))) {
+        *why = "shard " + std::to_string(shard) + ": " + gap_problem(g);
+      } else {
+        return sb;
+      }
+      return {};
+    }
+  if (t.device_id == 0) return {};  // from before there were copies
+  for (uint64_t at : {kNearCopy, t.region - kBlock}) {
+    if (!read_block(fd, base + at, b)) continue;
+    auto sb = Superblock::parse(b.data());
+    if (!sb || sb->device_id != t.device_id) continue;
+    std::string no;
+    if (!store_is_there(fd, base, *sb, &no) ||
+        !may_replace(*sb, readable ? first.data() : nullptr, asked, &no)) {
+      *why += ": a copy is left, but " + no;
+      return {};
+    }
+    *copied = true;
+    return sb;
+  }
+  return {};
+}
+
+// The same for a table's copy: each shard is as its own superblock left it.
+bool store_is_there(int fd, const ShardTable& t, std::string* why) {
+  if (!gap_is_empty(fd, 0, why)) return false;
+  for (unsigned i = 0; i < t.shards; ++i) {
+    bool copied;
+    auto sb = find_shard_superblock(fd, t, i, true, why, &copied);
+    if (!sb || !store_is_there(fd, t.base(i), *sb, why)) return false;
+  }
+  return true;
+}
+
+// What a device holds: a shard table, or the superblock of its one store, or
+// neither, and err says why.
+struct Found {
+  std::optional<ShardTable> table;
+  std::optional<Superblock> sb;
+  bool copied = false;  // from a copy: the first is damaged
+  int rc = 0;           // -ENOENT: no store; -EIO or -EINVAL: there may have been one
+  std::string err;
+  uint64_t id() const { return table ? table->device_id : sb ? sb->store_id : 0; }
+};
+
+// A copy that is where it says it should be (`at` is not the first's place).
+template <typename T>
+bool copy_at(const T& t, uint64_t at) {
+  return at == kNearCopy || at == t.dev_size - kBlock;
+}
+// The copy in this block of the device, if it holds one.
+Found parse_copy(const rt::AlignedBuf& b, uint64_t at) {
+  Found f;
+  if (auto t = ShardTable::parse(b.data()); t && t->device_id && copy_at(*t, at)) f.table = t;
+  else if (auto sb = Superblock::parse(b.data()); sb && sb->copies && !sb->device_id && copy_at(*sb, at)) f.sb = sb;
+  return f;
+}
+
+uint64_t whole_blocks(int fd) {
+  const off_t end = ::lseek(fd, 0, SEEK_END);
+  return end < 0 ? 0 : uint64_t(end) / kBlock * kBlock;
+}
+
+// Reads the first block (synchronously), and writes nothing. If it is good, it
+// counts, whatever the copies say. If not, a copy may (may_replace()) whose
+// store is there. asked: also a good first block with a gap in use, for the
+// caller to look at.
+Found find_store(int fd, bool asked = false) {
+  Found f;
+  rt::AlignedBuf first(kBlock), b(kBlock);
+  const bool readable = read_block(fd, 0, first);
+  if (readable) {
+    f.table = ShardTable::parse(first.data());
+    if (!f.table) f.sb = Superblock::parse(first.data());
+    if (f.sb && f.sb->device_id) f.sb.reset();  // a shard's: not here
+    if (f.table || f.sb) {
+      if (!(f.table ? f.table->device_id != 0 : f.sb->copies != 0)) return f;  // an older store: nothing more to go by
+      // Something else may have the device and have left our first bytes
+      // alone. sfdisk keeps the first 446; mdadm begins 4 KiB in.
+      std::string no;
+      if (auto what = other_format(first.data()); !what.empty())
+        no = "no nvosd store here: there was one, but now the device holds " + what;
+      else if (Gap g; !asked && gap_in_use(g = look_in_gap(fd, 0)))
+        no = "not opened: " + gap_problem(g);
+      if (no.empty()) return f;
+      f = {};
+      f.rc = -ENOENT;
+      f.err = no;
+      return f;
+    }
+  }
+  const uint64_t size = whole_blocks(fd);
+  std::string why;
+  Found got;
+  for (uint64_t at : {kNearCopy, size - kBlock}) {
+    if (size <= kNearCopy || !read_block(fd, at, b)) continue;
+    Found c = parse_copy(b, at);
+    if (!c.table && !c.sb) continue;
+    if (!(c.table ? store_is_there(fd, *c.table, &why) : store_is_there(fd, 0, *c.sb, &why))) {
+      if (auto what = readable ? other_format(first.data()) : ""; !what.empty()) why = "the device holds " + what;
+      continue;
+    }
+    const char* p = readable ? first.data() : nullptr;
+    if (!(c.table ? may_replace(*c.table, p, asked, &why) : may_replace(*c.sb, p, asked, &why))) continue;
+    if (!got.id()) got = c;
+  }
+  if (got.id()) {
+    got.copied = true;
+    return got;
+  }
+  const bool was_table = readable && ShardTable::has_magic(first.data());
+  f.rc = !readable ? -EIO : was_table ? -EINVAL : -ENOENT;
+  // (mkfs is no advice where there may be a store.)
+  f.err = !readable ? "cannot read the superblock"
+          : was_table ? "bad shard table"
+          : std::memcmp(first.data() + 8, &kSbMagic, 8) == 0
+              ? "no nvosd store here: the superblock is damaged, and there is no good copy"
+              : "no nvosd store here (run mkfs)";
+  if (!why.empty()) f.err = "no nvosd store here: copies of a superblock or shard table are left, but " + why;
+  else if (readable)
+    if (auto what = other_format(first.data()); !what.empty()) f.err += ": the device holds " + what;
+  return f;
+}
+
+// Before a mkfs of `size` bytes: no copy stays of a store that was here, of
+// whatever size, also when the device has another since. (`end`: the device's
+// before mkfs, or the file's.) On the disk before anything else is written.
+int wipe_copies(int fd, uint64_t size, uint64_t end, const ShardTable& table) {
+  rt::AlignedBuf b(kBlock);
+  const rt::AlignedBuf zero(kBlock);
+  std::set<uint64_t> wipe, last;
+  if (end) last.insert(end - kBlock);
+  for (uint64_t at : copy_places(size)) {
+    wipe.insert(at);
+    last.insert(at);
+  }
+  // Where the stores these are of had their last copies.
+  for (uint64_t at : std::set<uint64_t>(last)) {
+    if (!read_block(fd, at, b)) continue;
+    if (auto t = ShardTable::parse(b.data()); t && t->dev_size) last.insert(t->dev_size - kBlock);
+    if (auto sb = Superblock::parse(b.data()); sb && sb->copies) last.insert(sb->dev_size - kBlock);
+  }
+  for (uint64_t at : last)  // maybe past `size`, where a file has something else
+    if (read_block(fd, at, b))
+      if (Found f = parse_copy(b, at); f.table || f.sb) wipe.insert(at);
+  for (uint64_t at : wipe)
+    if (!write_block(fd, at, zero)) return errno ? -errno : -EIO;
+  // The gap is empty (look_in_gap()), and no first block of a shard is left.
+  const rt::AlignedBuf start(kReserved);
+  for (unsigned i = 0; i <= (table.region ? table.shards : 0); ++i)
+    if (::pwrite(fd, start.data(), kReserved, i ? table.base(i - 1) : 0) != ssize_t(kReserved))
+      return errno ? -errno : -EIO;
+  return ::fsync(fd) < 0 ? -errno : 0;
+}
+
+// The first last: until it is there a mount needs another good one.
+int write_copies(int fd, uint64_t base, uint64_t size, const rt::AlignedBuf& b) {
+  const auto places = copy_places(size);
+  for (auto at = places.rbegin(); at != places.rend(); ++at)
+    if (!write_block(fd, base + *at, b)) return errno ? -errno : -EIO;
   return 0;
+}
+
+uint64_t random_id() {
+  for (;;)
+    if (uint64_t id = std::random_device{}() | uint64_t(std::random_device{}()) << 32) return id;
 }
 }  // namespace
 
@@ -3487,19 +3941,153 @@ int Store::shards(const std::string& path, unsigned* n, std::string* err) {
     *err = path + ": " + std::strerror(-fd);
     return fd;
   }
-  ShardTable t;
-  int r = read_table(fd, &t);
+  const Found f = find_store(fd);
   ::close(fd);
-  if (r < 0) {
-    *err = path + ": bad shard table";
-    return r;
+  *n = f.table ? f.table->shards : 1;  // (nothing there: open() says so)
+  if (f.rc < 0 && f.rc != -ENOENT) {
+    *err = path + ": " + f.err;
+    return f.rc;
   }
-  *n = t.shards;
   return 0;
 }
 
-// One store in [base, base + size) of fd.
-static rt::Task<int> mkfs_region(int fd, uint64_t base, uint64_t size, StoreOptions opts);
+namespace {
+// Writes the blocks to a new file, each at the place it has on the device (the
+// file is sparse), so that 'dd conv=notrunc,sparse' puts them back. On the
+// disk when this returns; on a failure the file is gone again.
+int save_blocks(const std::string& file, const std::vector<std::pair<uint64_t, rt::AlignedBuf>>& blocks) {
+  int fd = ::open(file.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (fd < 0) return -errno;
+  int rc = 0;
+  for (auto& [at, b] : blocks)
+    if (rc == 0 && !write_block(fd, at, b)) rc = errno ? -errno : -EIO;
+  if (rc == 0 && ::fsync(fd) < 0) rc = -errno;
+  ::close(fd);
+  const auto slash = file.rfind('/');
+  const std::string dir = slash == std::string::npos ? "." : file.substr(0, slash + 1);
+  if (int d = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); d >= 0) {
+    if (rc == 0 && ::fsync(d) < 0) rc = -errno;
+    ::close(d);
+  } else if (rc == 0) {
+    rc = -errno;
+  }
+  if (rc < 0) ::unlink(file.c_str());
+  return rc;
+}
+}  // namespace
+
+int Store::restore_first(const std::string& path, const std::string& save, std::vector<std::string>* done,
+                         std::string* err) {
+  int fd = open_device(path, false);
+  if (fd < 0) {
+    *err = path + ": " + std::strerror(-fd);
+    return fd;
+  }
+  auto fail = [&](int rc, const std::string& what) {
+    ::close(fd);
+    *err = path + ": " + what;
+    return rc;
+  };
+  if (int r = lock_range(fd, 0, 0); r < 0)
+    return fail(r, r == -EBUSY ? "in use by another process" : std::strerror(-r));
+  const Found f = find_store(fd, true);
+  if (!f.table && !f.sb) return fail(f.rc, f.err);
+  // All of it is decided before anything is written.
+  struct Write {
+    uint64_t at;
+    rt::AlignedBuf block;
+    std::string what;
+  };
+  std::vector<Write> todo;
+  std::vector<uint64_t> clear;  // in the gaps
+  // (A store without copies has other things there.) One block does not stop
+  // a mount, so it is cleared only for one who gave a file.
+  auto look = [&](uint64_t base) {
+    const Gap g = look_in_gap(fd, base);
+    if (gap_in_use(g) || !save.empty()) clear.insert(clear.end(), g.written.begin(), g.written.end());
+  };
+  std::string stranger;  // whose checkpoints are none of its own
+  auto check = [&](uint64_t base, const Superblock& sb) {
+    bool odd;
+    if (own_slots(fd, base, sb, &odd) == 0) stranger = "no checkpoint of the store is left";
+  };
+  if (f.table) {
+    if (f.table->device_id) look(0);
+    for (unsigned i = 0; i < f.table->shards; ++i) {
+      std::string why;
+      bool copied;
+      auto sb = find_shard_superblock(fd, *f.table, i, true, &why, &copied);
+      if (!sb) return fail(-ENOENT, why);
+      if (copied) todo.push_back({f.table->base(i), sb->block(), "the superblock of shard " + std::to_string(i)});
+      if (f.table->device_id) look(f.table->base(i));
+      check(f.table->base(i), *sb);
+    }
+  } else {
+    if (f.sb->copies) look(0);
+    check(0, *f.sb);
+  }
+  if (!clear.empty() && !stranger.empty())
+    return fail(-ENOENT, "something has written to " + name_blocks(clear) + ", and " + stranger);
+  if (f.copied)  // last: until it is there, there is no store
+    todo.push_back({0, f.table ? f.table->block() : f.sb->block(), f.table ? "the shard table" : "the superblock"});
+
+  // What is replaced, unless zeros, is kept in a file.
+  std::vector<std::pair<uint64_t, rt::AlignedBuf>> old;
+  std::vector<uint64_t> at = clear, unreadable;
+  for (auto& w : todo) at.push_back(w.at);
+  for (uint64_t a : at) {
+    rt::AlignedBuf b(kBlock);
+    if (!read_block(fd, a, b)) unreadable.push_back(a);
+    else if (!all_zero(b.data(), kBlock)) old.emplace_back(a, std::move(b));
+  }
+  if (!old.empty()) {
+    at.clear();
+    for (auto& [a, b] : old) at.push_back(a);
+    if (save.empty())
+      return fail(-EINVAL, "nothing written: there is something in " + name_blocks(at) +
+                               "; to replace it, name a new file to save it in: 'nvosd-store PATH restore SAVE'");
+    if (int r = save_blocks(save, old); r < 0)
+      return fail(r, "nothing written: cannot save " + name_blocks(at) + " in " + save + ": " + std::strerror(-r));
+    done->push_back("saved " + name_blocks(at) + " in " + save);
+  }
+  if (!unreadable.empty()) done->push_back("not saved, cannot be read: " + name_blocks(unreadable));
+
+  const rt::AlignedBuf zero(kBlock);
+  for (uint64_t a : clear)
+    if (!write_block(fd, a, zero)) return fail(errno ? -errno : -EIO, "cannot clear the block at " + std::to_string(a));
+  if (!clear.empty()) {
+    if (::fsync(fd) < 0) return fail(-errno, "cannot clear " + name_blocks(clear));
+    done->push_back("cleared " + name_blocks(clear));
+  }
+  for (auto& w : todo) {
+    if (!write_block(fd, w.at, w.block) || ::fsync(fd) < 0)
+      return fail(errno ? -errno : -EIO, "cannot write " + w.what + " at " + std::to_string(w.at));
+    done->push_back("wrote " + w.what + " at " + std::to_string(w.at));
+  }
+  ::close(fd);
+  return 0;
+}
+
+// Where things go in a store of `size` bytes; none if it is too small.
+static std::optional<Superblock> layout(uint64_t size, const StoreOptions& opts) {
+  Superblock sb;
+  sb.copies = copy_places(size).size() - 1;
+  sb.dev_size = size;
+  sb.ckpt_size = Store::Impl::slot_bytes(size);
+  sb.ckpt_off[0] = kReserved;
+  sb.ckpt_off[1] = kReserved + sb.ckpt_size;
+  sb.log_off = kReserved + 2 * sb.ckpt_size;
+  const uint64_t log = opts.log_size ? opts.log_size : size / 8;
+  if (log > size) return {};
+  sb.log_size = rt::align_up(log);
+  sb.data_off = sb.log_off + sb.log_size;
+  if (sb.data_off + 17 * kBlock > size) return {};
+  sb.data_size = size - kBlock - sb.data_off;  // the last block: a copy
+  return sb;
+}
+
+// One store at base of fd, but for its superblock's copies.
+static rt::Task<int> mkfs_region(int fd, uint64_t base, const Superblock& sb, StoreOptions opts);
 
 rt::Task<int> Store::mkfs(const std::string& path, uint64_t size, StoreOptions opts,
                           unsigned shards) {
@@ -3511,69 +4099,56 @@ rt::Task<int> Store::mkfs(const std::string& path, uint64_t size, StoreOptions o
   }
   struct stat st;
   fstat(fd, &st);
+  const uint64_t end = whole_blocks(fd);
+  if (!S_ISREG(st.st_mode)) size = end;
+  size = size / kBlock * kBlock;
+  // Regions of 1 MiB multiples, between the shard table's copies. Each shard
+  // holds about 1/shards of the objects: its log shrinks with it.
+  ShardTable table;
+  StoreOptions o = opts;
+  if (shards > 1) {
+    table.shards = shards;
+    table.region = size < kReserved + kBlock ? 0 : (size - kReserved - kBlock) / shards / kReserved * kReserved;
+    table.device_id = random_id();
+    table.dev_size = size;
+    uint64_t log = opts.log_size ? opts.log_size : size / 8;
+    o.log_size = std::min(std::max<uint64_t>(log / shards, 64 << 20), table.region / 4);
+  }
+  auto sb = layout(shards > 1 ? table.region : size, o);
+  if (!sb) {  // a store that is there stays
+    ::close(fd);
+    co_return -ENOSPC;
+  }
   if (S_ISREG(st.st_mode)) {
     if (posix_fallocate(fd, 0, size) != 0) {
       ::close(fd);
       co_return -ENOSPC;
     }
-  } else {
-    size = lseek(fd, 0, SEEK_END);
   }
-  size = size / kBlock * kBlock;
-  int rc = 0;
-  if (shards <= 1) {
-    rc = co_await mkfs_region(fd, 0, size, opts);
-  } else {
-    // Regions of 1 MiB multiples. Each shard holds about 1/shards of the
-    // objects: its log shrinks with it.
-    uint64_t region = (size - kShardTable) / shards / kShardTable * kShardTable;
-    StoreOptions o = opts;
-    uint64_t log = opts.log_size ? opts.log_size : size / 8;
-    o.log_size = std::min(std::max<uint64_t>(log / shards, 64 << 20), region / 4);
-    for (unsigned i = 0; i < shards && rc == 0; ++i)
-      rc = co_await mkfs_region(fd, kShardTable + i * region, region, o);
-    if (rc == 0) {
-      rt::AlignedBuf b(kBlock);
-      std::memset(b.data(), 0, kBlock);
-      uint32_t n = shards;
-      std::memcpy(b.data(), &kShardMagic, 8);
-      std::memcpy(b.data() + 8, &n, 4);
-      std::memcpy(b.data() + 12, &region, 8);
-      uint32_t c = crc(b.data(), 20);
-      std::memcpy(b.data() + 20, &c, 4);
-      if (::pwrite(fd, b.data(), kBlock, 0) != ssize_t(kBlock)) rc = errno ? -errno : -EIO;
-    }
+  // The copies are what makes a store: none while it is being written, and
+  // any one of them is enough once it is all on the disk.
+  int rc = wipe_copies(fd, size, end, table);
+  auto flush = [&] { return ::fsync(fd) < 0 ? -errno : 0; };
+  sb->device_id = table.device_id;
+  for (unsigned i = 0; i < table.shards && rc == 0; ++i) {
+    sb->store_id = random_id();
+    rc = co_await mkfs_region(fd, table.base(i), *sb, o);
+    if (rc == 0 && table.region) rc = write_copies(fd, table.base(i), table.region, sb->block());
   }
-  if (rc == 0) rc = ::fsync(fd) < 0 ? -errno : 0;
+  if (rc == 0) rc = flush();
+  if (rc == 0) rc = write_copies(fd, 0, size, table.region ? table.block() : sb->block());
+  if (rc == 0) rc = flush();
   ::close(fd);
   co_return rc;
 }
 
-static rt::Task<int> mkfs_region(int fd, uint64_t base, uint64_t size, StoreOptions opts) {
+static rt::Task<int> mkfs_region(int fd, uint64_t base, const Superblock& sb, StoreOptions opts) {
   auto impl = std::make_shared<Store::Impl>();
   impl->fd = fd;
   impl->base = base;
   impl->opts = opts;
   impl->opts.ckpt_write_mbps = 0;  // nobody to make way for
-  auto& sb = impl->sb;
-  sb.store_id = std::random_device{}() | uint64_t(std::random_device{}()) << 32;
-  sb.dev_size = size;
-  sb.ckpt_size = Store::Impl::slot_bytes(size);
-  sb.ckpt_off[0] = kBlock;
-  sb.ckpt_off[1] = kBlock + sb.ckpt_size;
-  sb.log_off = kBlock + 2 * sb.ckpt_size;
-  sb.log_size = rt::align_up(opts.log_size ? opts.log_size : size / 8);
-  sb.data_off = sb.log_off + sb.log_size;
-  if (sb.data_off + 16 * kBlock > size) co_return -ENOSPC;
-  sb.data_size = size - sb.data_off;
-
-  ceph::bufferlist bl;
-  sb.encode(bl);
-  rt::AlignedBuf b(kBlock);
-  uint32_t len = bl.length(), c = bl.crc32c(-1);
-  std::memcpy(b.data(), &len, 4);
-  std::memcpy(b.data() + 4, &c, 4);
-  bl.begin().copy(len, b.data() + 8);
+  impl->sb = sb;
   // Empty checkpoint in slot A: generation 1, log starts at lsn 1, pos 0.
   impl->nblocks = sb.data_size / kBlock;
   impl->reset_chunks();
@@ -3589,7 +4164,6 @@ static rt::Task<int> mkfs_region(int fd, uint64_t base, uint64_t size, StoreOpti
     rt::AlignedBuf zero(kBlock);
     rc = co_await impl->pwrite_all(zero.data(), kBlock, sb.ckpt_off[1]);
   }
-  if (rc == 0) rc = co_await impl->pwrite_all(b.data(), kBlock, 0);
   impl->fd = -1;  // the caller's
   co_return rc;
 }
@@ -3608,11 +4182,12 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
     *err = path + ": " + std::strerror(-impl->fd);
     co_return nullptr;
   }
-  ShardTable table;
-  if (read_table(impl->fd, &table) < 0) {
-    *err = path + ": bad shard table";
+  Found found = find_store(impl->fd);
+  if (!found.table && !found.sb) {
+    *err = path + ": " + found.err;
     co_return nullptr;
   }
+  const ShardTable table = found.table.value_or(ShardTable{});
   if (shard >= table.shards) {
     *err = path + ": no shard " + std::to_string(shard) + " (the store has " +
            std::to_string(table.shards) + ")";
@@ -3628,25 +4203,25 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
   std::unique_ptr<Store> store(s);
   Impl& m = *s->impl_;
 
-  rt::AlignedBuf b(kBlock);
-  if (co_await m.pread_all(b.data(), kBlock, 0) < 0) {
-    *err = "cannot read the superblock";
+  // Again, now that no mkfs can run: the one before may have been cut short.
+  found = find_store(m.fd);
+  if (found.table.value_or(ShardTable{}).base(shard) != m.base ||
+      (found.table && shard >= found.table->shards)) {
+    *err = path + ": formatted again while it was being opened";
     co_return nullptr;
   }
-  uint32_t len, c;
-  std::memcpy(&len, b.data(), 4);
-  std::memcpy(&c, b.data() + 4, 4);
-  ceph::bufferlist bl;
-  if (len > kBlock - 8 || crc(b.data() + 8, len) != c) {
-    *err = "no nvosd store here (run mkfs)";
+  if (found.table) {
+    std::string why;
+    bool copied;
+    found.sb = find_shard_superblock(m.fd, *found.table, shard, false, &why, &copied);
+    if (found.table->device_id && shard == 0) m.table = found.table;
+    if (!found.sb) found.err = "not opened: " + why;
+  }
+  if (!found.sb) {
+    *err = path + ": " + found.err;
     co_return nullptr;
   }
-  bl.append(b.data() + 8, len);
-  auto p = bl.cbegin();
-  if (!m.sb.decode(p)) {
-    *err = "bad superblock";
-    co_return nullptr;
-  }
+  m.sb = *found.sb;
 
   // Newest valid checkpoint.
   auto a = co_await m.read_head(0);
@@ -3731,6 +4306,10 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
     *err = "cannot write a checkpoint" + (m.failure.empty() ? std::string() : ": " + m.failure);
     co_return nullptr;
   }
+  co_await m.check_copies(false, [&](std::string what) {
+    std::cerr << "nvosd store: " << path << ": " << what
+              << "; the store was opened from a good copy, and fsck with repair writes this one again" << std::endl;
+  });
   co_return store;
 }
 
@@ -3905,9 +4484,9 @@ int Store::collection_list(const coll_t& c, const ghobject_t& first, const ghobj
   return 0;
 }
 
-rt::Task<Store::FsckReport> Store::fsck(bool deep, bool repair) {
+rt::Task<Store::FsckReport> Store::fsck(bool deep, bool repair, bool keep_strays) {
   auto m = impl_;
-  co_return co_await m->fsck(deep, repair);
+  co_return co_await m->fsck(deep, repair, keep_strays);
 }
 
 rt::Task<void> Store::checkpoint() {

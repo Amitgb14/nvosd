@@ -2,6 +2,25 @@
 // as ceph-objectstore-tool does for BlueStore. For tests: corrupt a copy so
 // scrub has something to find.
 //   nvosd-store PATH list [POOL]                 objects (pool, name, snap, size, version)
+//   nvosd-store PATH fsck [deep] [repair]        check the store; deep: its data too;
+//                                                repair: write damaged copies of the
+//                                                superblock and shard table again.
+//                                                Exits with 1 if errors are left.
+//                                                (Objects in no collection are named,
+//                                                but are no error: an OSD's maps are)
+//   nvosd-store PATH restore [SAVE]              for a device that a mount refuses for
+//                                                doubt. Only if nothing else has used
+//                                                it since! Writes the first block again
+//                                                from a copy, whatever is in it (zeros,
+//                                                unreadable, unknown data; not a format
+//                                                we know, or another nvosd store); if
+//                                                that is good, clears blocks written
+//                                                where a store leaves the first MiB
+//                                                empty. Data that is replaced is saved
+//                                                in the new file SAVE; without SAVE only
+//                                                zeros and unreadable blocks are
+//                                                replaced. To undo: dd if=SAVE of=PATH
+//                                                bs=4096 conv=notrunc,sparse
 //   nvosd-store PATH corrupt POOL NAME [SNAP]    overwrite the first 16 bytes
 //                                                (a write: its checksum matches)
 //   nvosd-store PATH rot POOL NAME [SNAP]        change 16 bytes on the disk under
@@ -32,6 +51,8 @@ namespace {
 
 int usage() {
   std::cerr << "usage: nvosd-store PATH list [POOL]\n"
+               "       nvosd-store PATH restore [SAVE]\n"
+               "       nvosd-store PATH fsck [deep] [repair]\n"
                "       nvosd-store PATH corrupt|rot|rm POOL NAME [SNAP]\n"
                "       nvosd-store PATH setattr|setomap POOL NAME KEY VAL\n";
   return 2;
@@ -54,6 +75,23 @@ int main(int argc, char** argv) {
   if (argc < 3) return usage();
   std::vector<std::string> a(argv + 1, argv + argc);
   const std::string path = a[0], cmd = a[1];
+  bool deep = false, repair = false;
+  if (cmd == "fsck")  // (before the store is opened, which writes to it)
+    for (size_t i = 2; i < a.size(); ++i) {
+      if (a[i] == "deep") deep = true;
+      else if (a[i] == "repair") repair = true;
+      else return usage();
+    }
+  if (cmd == "restore") {
+    if (a.size() > 3 || (a.size() == 3 && a[2].empty())) return usage();
+    std::vector<std::string> done;
+    std::string err;
+    const int r = store::Store::restore_first(path, a.size() == 3 ? a[2] : "", &done, &err);
+    for (auto& d : done) std::cout << d << "\n";
+    if (r < 0) std::cerr << "restore: " << err << "\n";
+    else if (done.empty()) std::cout << "nothing to restore\n";
+    return r < 0 ? 1 : 0;
+  }
   int rc = 0;
   rt::Reactor reactor;
   rt::spawn_fn([&]() -> rt::Task<void> {
@@ -89,6 +127,18 @@ int main(int argc, char** argv) {
                     << (o.snap == CEPH_NOSNAP ? std::string("head") : std::to_string(uint64_t(o.snap)))
                     << " size " << on->size << " v " << on->version << "\n";
         }
+      }
+      co_await close_all();
+      co_return;
+    }
+    if (cmd == "fsck") {
+      for (size_t i = 0; i < stores.size(); ++i) {
+        const auto r = co_await stores[i]->fsck(deep, repair, true);
+        for (auto& p : r.problems) std::cout << "shard " << i << ": " << p << "\n";
+        std::cout << "shard " << i << ": " << r.objects << " objects, " << r.copies
+                  << (r.copies == 1 ? " superblock (an older store: no copies), " : " superblocks, ") << r.errors - r.orphans
+                  << " errors, " << r.repaired << " repaired; " << r.orphans << " objects in no collection\n";
+        if (r.errors - r.orphans > r.repaired) rc = 1;
       }
       co_await close_all();
       co_return;

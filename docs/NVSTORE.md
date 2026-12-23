@@ -459,7 +459,8 @@ Each step ends with something that runs.
    allocations, blocks used by one piece only or counted as shared,
    the bitmap, every object in a collection); deep
    fsck reads every block in use and checks its checksum; repair removes
-   orphan objects. The adapter's `fsck()`/`repair()` run it on every
+   orphan objects and writes damaged copies of the superblock again
+   (`docs/DESIGN.md`). The adapter's `fsck()`/`repair()` run it on every
    shard. `ceph-objectstore-tool` works on a stopped OSD (it needed
    `mount_readonly()`): list-pgs, list, fsck, deep fsck, and a PG
    exported, removed and imported back (check `tool`). Upgrades: the

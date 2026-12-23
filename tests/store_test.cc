@@ -2,12 +2,18 @@
 #include <signal.h>
 #include <stdio.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <chrono>
+#include <iostream>
 #include <map>
 #include <optional>
 #include <random>
@@ -939,6 +945,47 @@ TEST_F(StoreTest, SharedRecordsOnASmallLogMatchModel) {
       if (round % 2) co_await s->close();  // else: a crash
     });
   }
+}
+
+// Small writes stay in the log until a checkpoint. One that a later write
+// splits has two pieces in a block there, counted as any shared block is. fsck
+// did not see those pieces, but checked the count if clones shared data in the
+// same group of 128 blocks: the log's end and the data's start are in one.
+TEST_F(StoreTest, FsckCountsPiecesInTheLog) {
+  opts.log_size = 1 << 20;
+  opts.inline_max = 4096;
+  opts.idle_ckpt_ms = 0;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    const coll_t c = pg_coll(0);
+    Txn t;
+    t.create_collection(c, 0);
+    for (int i = 0; i < 8; ++i) {  // the first data blocks
+      t.write(obj("d" + std::to_string(i)), 0, bl(std::string(64 << 10, 'd')));
+      t.clone(obj("d" + std::to_string(i)), obj("e" + std::to_string(i)));
+    }
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    const std::string want = std::string(1000, 'a') + std::string(10, 'b') + std::string(3086, 'a');
+    int split = 0;
+    for (int i = 0; i < 300; ++i) {  // all over the log, more than once
+      const auto o = obj("s" + std::to_string(i % 5));
+      Txn w, over;
+      w.write(o, 0, bl(std::string(4096, 'a')));
+      EXPECT_EQ(co_await s->commit(std::move(w)), 0);
+      over.write(o, 1000, bl(std::string(10, 'b')));
+      EXPECT_EQ(co_await s->commit(std::move(over)), 0);
+      split += s->lookup(o)->extents.size() == 3;
+      auto r = co_await s->fsck(false);
+      EXPECT_EQ(r.errors, 0u) << i << ": " << (r.problems.empty() ? "" : r.problems[0]);
+      EXPECT_EQ(co_await read_all(*s, o), want);
+      if (r.errors) break;
+    }
+    EXPECT_GT(split, 0);
+    EXPECT_GT(s->stats().checkpoints, 3u);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
 }
 
 // Far more concurrent commits than the aio queue holds (regression: the
@@ -2666,6 +2713,41 @@ TEST_F(StoreTest, FsckChecksTheIndexAndTheData) {
   });
 }
 
+// Many objects in no collection do not hide another error: it is named too.
+TEST_F(StoreTest, FsckNamesErrorsAmongManyOrphans) {
+  std::vector<uint64_t> at;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    Txn t;
+    for (uint32_t i = 0; i < 60; ++i) t.write(obj_h("o", i << 8), 0, bl(std::string(4096, 'o')));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    for (uint32_t i = 0; i < 60; ++i) at.push_back(s->disk_offset(obj_h("o", i << 8), 0));
+    co_await s->close();
+  });
+  int fd = ::open(path.c_str(), O_RDWR);
+  ASSERT_GE(fd, 0);
+  for (uint64_t a : at) ASSERT_EQ(::pwrite(fd, "X", 1, a), 1);
+  ::close(fd);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    auto count = [](const Store::FsckReport& r, const char* what) {
+      return std::count_if(r.problems.begin(), r.problems.end(),
+                           [&](auto& p) { return p.find(what) != std::string::npos; });
+    };
+    auto r = co_await s->fsck(false);
+    EXPECT_EQ(r.orphans, 60u);
+    EXPECT_EQ(r.errors, 60u);
+    EXPECT_EQ(count(r, "in no collection"), 20);
+    r = co_await s->fsck(true);  // each is damaged as well
+    EXPECT_EQ(r.errors, 120u);
+    EXPECT_EQ(count(r, "in no collection"), 20);
+    EXPECT_EQ(count(r, "crc32c"), 20);
+    EXPECT_EQ(r.problems.size(), 40u);
+    co_await s->close();
+  });
+}
+
 // With verify_reads, every 4 KiB block a read takes from the disk is
 // checked, also when the read covers part of a larger write.
 TEST_F(StoreTest, VerifiedReadsCheckEvery4KiBBlock) {
@@ -2823,6 +2905,1061 @@ TEST_F(StoreTest, UnshardedStoreIsShardZero) {
     auto s = co_await open();
     co_await s->close();
   });
+}
+
+// ------------------------------------ copies of the superblock and shard table
+
+// Reads that touch these bytes of any file fail, as from a bad sector: the
+// store's own reads come here, too.
+std::atomic<uint64_t> g_unreadable_from{0}, g_unreadable_to{0};
+struct Unreadable {
+  Unreadable(uint64_t from, uint64_t to) {
+    g_unreadable_from = from;
+    g_unreadable_to = to;
+  }
+  ~Unreadable() { g_unreadable_to = g_unreadable_from = 0; }
+};
+extern "C" ssize_t pread64(int fd, void* buf, size_t n, off64_t off) {
+  if (uint64_t(off) < g_unreadable_to && uint64_t(off) + n > g_unreadable_from) {
+    errno = EIO;
+    return -1;
+  }
+  return ::syscall(SYS_pread64, fd, buf, n, off);
+}
+
+// They are at the start, 1 MiB less a block in, and in the last block: of the
+// device (the superblock, or the shard table), and of each shard's region.
+class StoreCopiesTest : public StoreTest {
+ protected:
+  static constexpr uint64_t kB = 4096, kMiB = 1 << 20;
+  static std::vector<uint64_t> places(uint64_t base, uint64_t size) {
+    return {base, base + kMiB - kB, base + size - kB};
+  }
+  std::string raw(uint64_t off, uint64_t len = kB) {
+    std::string b(len, '\0');
+    int fd = ::open(path.c_str(), O_RDONLY);
+    EXPECT_EQ(::pread(fd, b.data(), len, off), ssize_t(len)) << off;
+    ::close(fd);
+    return b;
+  }
+  void put(uint64_t off, const std::string& b) {
+    int fd = ::open(path.c_str(), O_RDWR);
+    EXPECT_EQ(::pwrite(fd, b.data(), b.size(), off), ssize_t(b.size())) << off;
+    ::close(fd);
+  }
+  uint64_t file_size() {
+    struct stat st;
+    EXPECT_EQ(::stat(path.c_str(), &st), 0);
+    return st.st_size;
+  }
+  void format(uint64_t size, unsigned shards = 1, int want = 0) {
+    run([&]() -> rt::Task<void> { EXPECT_EQ(co_await Store::mkfs(path, size, opts, shards), want); });
+  }
+  // Writes `what` to an object of the shard, and closes the store.
+  void write(const std::string& what, unsigned shard = 0) {
+    run([&]() -> rt::Task<void> {
+      std::string err;
+      auto s = co_await Store::open(path, opts, &err, shard);
+      EXPECT_TRUE(s) << err;
+      if (!s) co_return;
+      Txn t;
+      if (!s->collection_exists(pg_coll(0))) t.create_collection(pg_coll(0), 0);  // (repair removes strays)
+      t.write(obj("o"), 0, bl(what));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      co_await s->close();
+    });
+  }
+  // What it reads back, or "!" and why the store does not open. *said: what
+  // the mount wrote to stderr.
+  std::string read(unsigned shard = 0, std::string* said = nullptr) {
+    std::string got;
+    ::testing::internal::CaptureStderr();
+    run([&]() -> rt::Task<void> {
+      std::string err;
+      auto s = co_await Store::open(path, opts, &err, shard);
+      if (!s) {
+        got = "!" + err;
+        co_return;
+      }
+      got = co_await read_all(*s, obj("o"));
+      co_await s->close();
+    });
+    const std::string e = ::testing::internal::GetCapturedStderr();
+    if (said) *said = e;
+    return got;
+  }
+  Store::FsckReport fsck(bool repair, unsigned shard = 0) {
+    Store::FsckReport r;
+    ::testing::internal::CaptureStderr();
+    run([&]() -> rt::Task<void> {
+      std::string err;
+      auto s = co_await Store::open(path, opts, &err, shard);
+      EXPECT_TRUE(s) << err;
+      if (!s) co_return;
+      r = co_await s->fsck(true, repair);
+      co_await s->close();
+    });
+    ::testing::internal::GetCapturedStderr();
+    return r;
+  }
+  // Damages a copy, so that it still shows whose it is.
+  void hurt(uint64_t at) {
+    std::string b = raw(at);
+    b[33] ^= 1;
+    put(at, b);
+  }
+  int restore(std::vector<std::string>* done, const std::string& save = "", std::string* why = nullptr) {
+    std::string err;
+    const int r = Store::restore_first(path, save, done, &err);
+    EXPECT_EQ(err.empty(), r == 0) << err;
+    if (why) *why = err;
+    return r;
+  }
+  int shard_count(unsigned* n) {
+    std::string err;
+    *n = 0;
+    return Store::shards(path, n, &err);
+  }
+};
+
+// Any one or two of the three copies damaged, in several ways: the store
+// opens, says so, and fsck with repair (only) writes them again.
+TEST_F(StoreCopiesTest, AnyGoodSuperblockWillDo) {
+  constexpr uint64_t kSize = 64 << 20;
+  format(kSize);
+  write("data");
+  const auto at = places(0, kSize);
+  const std::string good = raw(0);
+  for (uint64_t a : at) EXPECT_TRUE(raw(a) == good) << a;
+  std::string said;
+  EXPECT_EQ(read(0, &said), "data");
+  EXPECT_EQ(said, "");
+  std::string flipped = good, torn = good;
+  flipped[33] ^= 1;
+  std::fill(torn.begin() + 32, torn.end(), 'T');
+  const std::string zero(kB, '\0'), ones(kB, '\xff');
+  for (const std::string& bad : {zero, ones, flipped, torn})
+    for (unsigned which = 1; which < 7; ++which) {
+      if (which & 1 && (bad == zero || bad == ones)) continue;  // RestoreWritesTheFirstBlocks
+      SCOPED_TRACE(which);
+      const uint64_t n = std::popcount(which);
+      for (unsigned i = 0; i < 3; ++i)
+        if (which >> i & 1) put(at[i], bad);
+      EXPECT_EQ(read(0, &said), "data");
+      for (unsigned i = 0; i < 3; ++i)
+        EXPECT_EQ(said.find("superblock at " + std::to_string(at[i]) + " ") != std::string::npos, which >> i & 1)
+            << said;
+      auto r = fsck(false);
+      EXPECT_EQ(r.bad_copies, n);
+      EXPECT_EQ(r.errors - r.orphans, n);
+      EXPECT_EQ(r.repaired, 0u);
+      for (unsigned i = 0; i < 3; ++i) EXPECT_TRUE(raw(at[i]) == (which >> i & 1 ? bad : good));
+      r = fsck(true);
+      EXPECT_EQ(r.bad_copies, n);
+      EXPECT_EQ(r.repaired, n);
+      for (uint64_t a : at) EXPECT_TRUE(raw(a) == good) << a;
+      r = fsck(false);
+      EXPECT_EQ(r.bad_copies, 0u);
+      EXPECT_EQ(read(0, &said), "data");
+      EXPECT_EQ(said, "");
+    }
+  for (int byte : {8, 16, 23}) {  // in the magic number and the id: it does not show whose it is
+    std::string b = good;
+    b[byte] ^= 1;
+    put(0, b);
+    const std::string why = read();
+    EXPECT_NE(why.find("no nvosd store here: copies"), std::string::npos) << why;
+    EXPECT_EQ(why.find("mkfs"), std::string::npos) << why;
+    // Advice to restore only where that works: not beside our magic number.
+    std::vector<std::string> done;
+    EXPECT_EQ(why.find("PATH restore") != std::string::npos, byte == 8) << why;
+    EXPECT_LT(restore(&done), 0);
+    EXPECT_TRUE(raw(0) == b);
+    const std::string save = path + ".saved";
+    EXPECT_EQ(restore(&done, save) == 0, byte == 8);
+    EXPECT_TRUE(raw(0) == (byte == 8 ? good : b));
+    ::unlink(save.c_str());
+  }
+  put(0, good);
+  for (uint64_t a : at) put(a, flipped);  // all three
+  EXPECT_NE(read().find("no nvosd store here: the superblock is damaged"), std::string::npos);
+}
+
+// The shard table, and each shard's own superblock.
+TEST_F(StoreCopiesTest, AnyGoodShardTableWillDo) {
+  constexpr uint64_t kSize = 130 << 20, kRegion = 64 << 20;
+  constexpr unsigned kShards = 2;
+  format(kSize, kShards);
+  for (unsigned i = 0; i < kShards; ++i) write("shard " + std::to_string(i), i);
+  std::vector<std::vector<uint64_t>> sets{places(0, kSize)};
+  for (unsigned i = 0; i < kShards; ++i) sets.push_back(places(kMiB + i * kRegion, kRegion));
+  for (size_t k = 0; k < sets.size(); ++k) {
+    const std::string good = raw(sets[k][0]);
+    for (uint64_t a : sets[k]) EXPECT_TRUE(raw(a) == good) << a;
+    for (unsigned which = 1; which < 7; ++which) {
+      SCOPED_TRACE(std::to_string(k) + " " + std::to_string(which));
+      const uint64_t n = std::popcount(which);
+      for (unsigned i = 0; i < 3; ++i)
+        if (which >> i & 1) hurt(sets[k][i]);
+      unsigned shards;
+      EXPECT_EQ(shard_count(&shards), 0);
+      EXPECT_EQ(shards, kShards);
+      const unsigned owner = k ? k - 1 : 0;  // shard 0 looks after the table
+      for (unsigned i = 0; i < kShards; ++i) {
+        std::string said;
+        EXPECT_EQ(read(i, &said), "shard " + std::to_string(i));
+        EXPECT_EQ(said.find(k ? "superblock at" : "shard table at") != std::string::npos, i == owner) << said;
+        EXPECT_EQ(fsck(true, i).repaired, i == owner ? n : 0);
+      }
+      for (uint64_t a : sets[k]) EXPECT_TRUE(raw(a) == good) << a;
+    }
+    for (uint64_t a : sets[k]) hurt(a);  // all three: refused
+    if (k == 0) {
+      EXPECT_EQ(read(0).substr(0, 1), "!");
+    } else {
+      EXPECT_EQ(read(k - 1).substr(0, 1), "!");
+      EXPECT_EQ(read(2 - k), "shard " + std::to_string(2 - k));  // the other one opens
+    }
+    for (uint64_t a : sets[k]) put(a, good);
+  }
+}
+
+// Copies that differ, all good in themselves: the first one counts. Without
+// it, one whose store is there.
+TEST_F(StoreCopiesTest, CopiesThatDiffer) {
+  constexpr uint64_t kSize = 64 << 20;
+  const auto at = places(0, kSize);
+  const std::string zero(kB, '\0');
+  format(kSize);
+  const std::string old = raw(0);
+  format(kSize);
+  write("new");
+  const std::string now = raw(0);
+  ASSERT_FALSE(old == now);
+  put(at[1], old);
+  put(at[2], old);
+  std::string said;
+  EXPECT_EQ(read(0, &said), "new");
+  EXPECT_NE(said.find("superblock at " + std::to_string(at[1]) + " "), std::string::npos) << said;
+  for (uint64_t gone : {at[1], at[2]}) {  // the first is gone, and one of the others is another store's
+    put(at[0], now);
+    hurt(at[0]);
+    put(at[1], now);
+    put(at[2], now);
+    put(gone, old);
+    EXPECT_EQ(read(), "new");
+    EXPECT_EQ(fsck(true).repaired, 2u);
+    for (uint64_t a : at) EXPECT_TRUE(raw(a) == now) << a;
+  }
+  hurt(at[0]);  // only another store's are left
+  put(at[1], old);
+  put(at[2], old);
+  EXPECT_EQ(read().substr(0, 1), "!");
+  std::vector<std::string> done;
+  EXPECT_LT(restore(&done), 0);
+  put(at[0], zero);
+  EXPECT_LT(restore(&done), 0);
+  // The first one says there is a store, whose data is not there: no other
+  // is tried.
+  put(at[0], old);
+  put(at[1], now);
+  put(at[2], now);
+  EXPECT_EQ(read().substr(0, 1), "!");
+
+  // The same for shards: a table of another mkfs, and a shard's superblock.
+  constexpr uint64_t kSharded = 130 << 20, kRegion = 64 << 20;
+  format(kSharded, 2);
+  const std::string old_table = raw(0), old_sb = raw(kMiB);
+  format(kSharded, 2);
+  write("one", 1);
+  const auto t = places(0, kSharded), sb = places(kMiB + kRegion, kRegion);
+  hurt(t[0]);
+  put(t[1], old_table);
+  put(sb[1], old_sb);
+  EXPECT_EQ(read(1), "one");
+  EXPECT_EQ(fsck(true, 0).repaired, 2u);
+  EXPECT_EQ(fsck(true, 1).repaired, 1u);
+  put(sb[0], old_sb);  // good, and another store's: it is not passed over
+  EXPECT_EQ(read(1).substr(0, 1), "!");
+  EXPECT_LT(restore(&done), 0);
+  EXPECT_EQ(read(0), "<-2>");
+  EXPECT_TRUE(raw(t[0]) == raw(t[2]) && raw(t[1]) == raw(t[2]));
+}
+
+// mkfs leaves nothing of the store before it, whatever the sizes and the
+// numbers of shards: with its own copies gone, there is no store.
+TEST_F(StoreCopiesTest, MkfsLeavesNoStaleCopy) {
+  const std::string zero(kB, '\0');
+  struct Shape {
+    uint64_t mib;
+    unsigned shards;
+  };
+  const std::vector<Shape> shapes{{32, 1}, {128, 1}, {64, 2}, {130, 4}};
+  for (auto& a : shapes)
+    for (auto& b : shapes) {
+      SCOPED_TRACE(std::to_string(a.mib) + "/" + std::to_string(a.shards) + " then " + std::to_string(b.mib) +
+                   "/" + std::to_string(b.shards));
+      ASSERT_EQ(::truncate(path.c_str(), 0), 0);
+      format(a.mib * kMiB, a.shards);
+      write("old");
+      format(b.mib * kMiB, b.shards);
+      EXPECT_EQ(read(), "<-2>");  // a new store, empty
+      // The first is damaged: the new store still, or none, never the old.
+      hurt(0);
+      EXPECT_EQ(read(), "<-2>");
+      std::vector<std::string> done;
+      put(0, zero);
+      EXPECT_EQ(restore(&done), 0);
+      EXPECT_EQ(read(), "<-2>");
+      for (uint64_t p : places(0, b.mib * kMiB)) put(p, zero);
+      EXPECT_EQ(read().substr(0, 1), "!");
+      EXPECT_LT(restore(&done), 0);
+      // At the end of the file, and where the old store ended.
+      for (uint64_t end : {file_size(), a.mib * kMiB}) {
+        if (end > file_size()) continue;
+        ASSERT_EQ(::truncate(path.c_str(), end), 0);
+        EXPECT_EQ(read().substr(0, 1), "!");
+        EXPECT_LT(restore(&done), 0);
+      }
+    }
+  // The old store's last copy, where no copy of the new one goes, is cleared
+  // too. First: the device grew before the new mkfs, and shrinks again after
+  // it. Then: the new store is smaller, and the old one's other copies were
+  // damaged, so only the end of the device tells of it.
+  for (auto [was, now] : {std::pair<uint64_t, uint64_t>{32, 128}, {128, 32}}) {
+    SCOPED_TRACE(was);
+    ASSERT_EQ(::truncate(path.c_str(), 0), 0);
+    format(was * kMiB, 2);
+    write("old", 1);
+    EXPECT_FALSE(raw(was * kMiB - kB) == zero);
+    if (was > now)
+      for (uint64_t p : {uint64_t(0), kMiB - kB}) put(p, zero);
+    ASSERT_EQ(::truncate(path.c_str(), std::max(was, now) * kMiB), 0);
+    format(now * kMiB);
+    EXPECT_TRUE(raw(was * kMiB - kB) == zero);
+  }
+}
+
+// The device or file is not the store's size (any more): the copy near the
+// start is found, and all are where the superblock says.
+TEST_F(StoreCopiesTest, DeviceLargerThanTheStore) {
+  constexpr uint64_t kSize = 64 << 20;
+  const std::string zero(kB, '\0');
+  for (unsigned shards : {1, 2}) {
+    ASSERT_EQ(::truncate(path.c_str(), 0), 0);
+    format(kSize, shards);
+    write("data");
+    ASSERT_EQ(::truncate(path.c_str(), 2 * kSize + 100), 0);  // (and not whole blocks)
+    hurt(0);
+    EXPECT_EQ(read(), "data");
+    EXPECT_EQ(fsck(true).repaired, 1u);
+    EXPECT_TRUE(raw(0) == raw(kSize - kB));
+    EXPECT_TRUE(raw(2 * kSize - kB) == zero);
+    // mkfs of a part of the file leaves the rest of it alone.
+    put(kSize, std::string(kB, 'k'));
+    put(2 * kSize - kB, std::string(kB, 'k'));
+    format(kSize, shards);
+    EXPECT_TRUE(raw(kSize) == std::string(kB, 'k'));
+    EXPECT_TRUE(raw(2 * kSize - kB) == std::string(kB, 'k'));
+  }
+}
+
+// No store: refused, and nothing is written.
+TEST_F(StoreCopiesTest, NoStoreIsRefused) {
+  std::mt19937_64 rng(7);
+  std::string noise(4 * kMiB, '\0');
+  for (auto& c : noise) c = char(rng());
+  for (const std::string& what : {std::string(4 * kMiB, '\0'), std::string(4 * kMiB, '\xff'), noise,
+                                  std::string(kB, '\0'), std::string(kB, 'x'), std::string(kMiB, '\0'),
+                                  std::string(100, 'x'), std::string()}) {
+    ASSERT_EQ(::truncate(path.c_str(), 0), 0);
+    put(0, what);
+    EXPECT_EQ(read().substr(0, 1), "!") << what.size();
+    EXPECT_EQ(file_size(), what.size());
+    EXPECT_TRUE(raw(0, what.size()) == what);
+  }
+}
+
+// Something else has taken the device since: the copies left of the store do
+// not make it one, and nothing is written over what is there now.
+TEST_F(StoreCopiesTest, AnotherFormatOverAStoreIsRefused) {
+  constexpr uint64_t kSize = 64 << 20;
+  struct Magic {
+    uint64_t at;
+    std::string what;
+  };
+  for (unsigned shards : {1, 2})
+    for (auto& m : {Magic{0, "bluestore block device\n"}, Magic{0, "XFSB"}, Magic{0, "LUKS\xba\xbe"},
+                    Magic{0x200, "LABELONE"}, Magic{0x200, "EFI PART"}, Magic{0x1fe, "\x55\xaa"},
+                    Magic{0x438, "\x53\xef"}}) {
+      SCOPED_TRACE(m.what);
+      format(kSize, shards);
+      std::string b(kB, '\0');
+      b.replace(m.at, m.what.size(), m.what);
+      put(0, b);
+      const std::string before = raw(0, kSize);
+      const auto why = read();
+      EXPECT_NE(why.find("no nvosd store here"), std::string::npos) << why;
+      EXPECT_NE(why.find("the device holds"), std::string::npos) << why;
+      EXPECT_EQ(why.find("restore"), std::string::npos) << why;  // it would be refused
+      EXPECT_TRUE(raw(0, kSize) == before);
+    }
+}
+
+// nvosd-store PATH fsck [deep] [repair]
+TEST_F(StoreCopiesTest, ToolRepairsThem) {
+  auto tool = [&](const std::string& args) {
+    const int st = system((NVOSD_STORE_TOOL " " + path + " " + args + " > /dev/null 2>&1").c_str());
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+  };
+  for (unsigned shards : {1, 2}) {
+    constexpr uint64_t kSize = 64 << 20;
+    format(kSize, shards);
+    write("data");
+    run([&]() -> rt::Task<void> {  // in no collection, as the OSD's maps are: no error, and kept
+      auto s = co_await open();
+      Txn t;
+      t.write(obj("maps", -1), 0, bl("the OSD's maps"));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      co_await s->close();
+    });
+    const std::string good = raw(0);
+    EXPECT_EQ(tool("fsck"), 0);
+    put(0, std::string(kB, '\0'));
+    EXPECT_EQ(tool("fsck repair"), 1);  // it does not open
+    EXPECT_EQ(tool("restore one two"), 2);
+    EXPECT_EQ(tool("restore ''"), 2);
+    EXPECT_EQ(tool("restore"), 0);
+    EXPECT_TRUE(raw(0) == good);
+    EXPECT_EQ(tool("restore"), 0);  // nothing to do
+    put(0, std::string(kB, 'x'));
+    EXPECT_EQ(tool("restore"), 1);  // it would replace data
+    EXPECT_EQ(tool("restore " + path + ".saved"), 0);
+    EXPECT_TRUE(raw(0) == good);
+    // The undo of the help text.
+    EXPECT_EQ(system(("dd status=none bs=4096 conv=notrunc,sparse if=" + path + ".saved of=" + path).c_str()), 0);
+    EXPECT_TRUE(raw(0) == std::string(kB, 'x'));
+    EXPECT_NE(raw(kMiB), std::string(kB, '\0'));  // (nothing else is touched)
+    ::unlink((path + ".saved").c_str());
+    EXPECT_EQ(tool("restore " + path + ".saved"), 0);
+    ::unlink((path + ".saved").c_str());
+    hurt(0);
+    EXPECT_EQ(tool("fsck repare"), 2);
+    EXPECT_EQ(tool("fsck"), 1);
+    EXPECT_EQ(tool("fsck deep"), 1);
+    EXPECT_FALSE(raw(0) == good);
+    EXPECT_EQ(tool("fsck repair deep"), 0);
+    EXPECT_TRUE(raw(0) == good);
+    EXPECT_EQ(tool("fsck deep"), 0);
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      EXPECT_EQ(co_await read_all(*s, obj("maps", -1)), "the OSD's maps");
+      co_await s->close();
+    });
+    for (uint64_t a : places(0, kSize)) put(a, std::string(kB, '\0'));
+    EXPECT_EQ(tool("fsck repair"), 1);
+    EXPECT_EQ(tool("restore"), 1);
+  }
+}
+
+// A copy that cannot be read is as a damaged one; one that cannot be written
+// again is not counted as repaired, and the store goes on.
+TEST_F(StoreCopiesTest, CopyThatCannotBeReadOrWritten) {
+  constexpr uint64_t kSize = 64 << 20;
+  format(kSize);
+  write("data");
+  const std::string good = raw(0);
+  ASSERT_EQ(::truncate(path.c_str(), kSize - kB), 0);  // the last block is not there
+  std::string said;
+  EXPECT_EQ(read(0, &said), "data");
+  EXPECT_NE(said.find("superblock at " + std::to_string(kSize - kB) + " cannot be read"), std::string::npos) << said;
+
+  ::signal(SIGXFSZ, SIG_IGN);
+  struct rlimit was, low;
+  ASSERT_EQ(::getrlimit(RLIMIT_FSIZE, &was), 0);
+  low = was;
+  low.rlim_cur = kSize - kB;  // nor can it be written
+  ASSERT_EQ(::setrlimit(RLIMIT_FSIZE, &low), 0);
+  auto r = fsck(true);
+  EXPECT_EQ(::setrlimit(RLIMIT_FSIZE, &was), 0);
+  ::signal(SIGXFSZ, SIG_DFL);
+  EXPECT_EQ(r.bad_copies, 1u);
+  EXPECT_EQ(r.repaired, 0u);
+  EXPECT_NE(r.problems.at(0).find("cannot be written"), std::string::npos) << r.problems[0];
+  EXPECT_EQ(file_size(), kSize - kB);
+  EXPECT_EQ(read(), "data");
+
+  EXPECT_EQ(fsck(true).repaired, 1u);
+  EXPECT_TRUE(raw(kSize - kB) == good);
+  EXPECT_EQ(fsck(false).bad_copies, 0u);
+}
+
+// Nothing the store does reaches the copies, also when it is full.
+TEST_F(StoreCopiesTest, NothingElseIsWrittenThere) {
+  for (unsigned shards : {1, 2}) {
+    ASSERT_EQ(::truncate(path.c_str(), 0), 0);
+    constexpr uint64_t kSize = 34 << 20;
+    const uint64_t region = shards == 1 ? kSize : 16 << 20;
+    format(kSize, shards);
+    std::vector<std::vector<uint64_t>> sets{places(0, kSize)};
+    for (unsigned i = 0; shards > 1 && i < shards; ++i) sets.push_back(places(kMiB + i * region, region));
+    std::vector<std::string> good;
+    for (auto& v : sets) good.push_back(raw(v[0]));
+    // Where the superblocks say things are. (A full store keeps some blocks
+    // back, so writing does not show that the last one is not its own.)
+    for (size_t k = shards > 1; k < sets.size(); ++k) {
+      uint64_t f[10];  // magic, id, size, slot A, slot B, their size, log, its size, data, its size
+      std::memcpy(f, good[k].data() + 8, sizeof f);
+      EXPECT_EQ(f[2], region);
+      EXPECT_EQ(f[3], kMiB);
+      EXPECT_EQ(f[4], f[3] + f[5]);
+      EXPECT_EQ(f[6], f[4] + f[5]);
+      EXPECT_EQ(f[8], f[6] + f[7]);
+      EXPECT_EQ(f[8] + f[9], region - kB);
+    }
+    run([&]() -> rt::Task<void> {
+      for (unsigned i = 0; i < shards; ++i) {
+        std::string err;
+        auto s = co_await Store::open(path, opts, &err, i);
+        EXPECT_TRUE(s) << err;
+        if (!s) co_return;
+        int rc = 0;
+        for (uint64_t size : {256 << 10, 4 << 10})  // to the last block
+          for (int k = 0; rc == 0 || (rc == -ENOSPC && k == 0); ++k) {
+            Txn t;
+            t.write(obj(std::to_string(size) + "." + std::to_string(k)), 0, bl(std::string(size, 'd')));
+            rc = co_await s->commit(std::move(t));
+          }
+        EXPECT_EQ(rc, -ENOSPC);
+        co_await s->checkpoint();
+        co_await s->checkpoint();  // both slots
+        co_await fsck_clean(*s);
+        co_await s->close();
+      }
+    });
+    for (size_t k = 0; k < sets.size(); ++k)
+      for (uint64_t a : sets[k]) EXPECT_TRUE(raw(a) == good[k]) << a;
+  }
+}
+
+// The smallest device mkfs takes works; one block less is refused, and the
+// store that was there is left as it was. So are sizes that make no sense.
+TEST_F(StoreCopiesTest, SmallestDevice) {
+  opts.log_size = 1 << 20;
+  // 1 MiB with the first two copies, two slots of 17 blocks, the log, 16 blocks and the last copy.
+  for (unsigned shards : {1u, 2u}) {
+    ASSERT_EQ(::truncate(path.c_str(), 0), 0);
+    uint64_t size = 0;
+    run([&]() -> rt::Task<void> {
+      for (uint64_t s = 0; size == 0 && s < 64 * kMiB; s += kB)
+        if (int rc = co_await Store::mkfs(path, s, opts, shards); rc == 0) size = s;
+        else {
+          EXPECT_EQ(rc, -ENOSPC);
+          EXPECT_EQ(file_size(), 0u);
+          if (rc != -ENOSPC) co_return;
+        }
+    });
+    ASSERT_GT(size, 0u);
+    if (shards == 1) EXPECT_LE(size, 3 * kMiB);
+    for (unsigned i = 0; i < shards; ++i) EXPECT_EQ(read(i), "<-2>");  // (too small to write much to)
+    const std::string before = raw(0, size);
+    format(size - kB, shards, -ENOSPC);
+    EXPECT_TRUE(raw(0, size) == before);
+    hurt(0);
+    EXPECT_EQ(read(shards - 1), "<-2>");
+    EXPECT_EQ(fsck(true).bad_copies, 1u);
+    EXPECT_TRUE(raw(0, kB) == before.substr(0, kB));
+    format(size, 100000, -ENOSPC);
+    opts.log_size = UINT64_MAX;
+    format(size, 1, -ENOSPC);
+    opts.log_size = 1 << 20;
+    EXPECT_EQ(read(shards - 1), "<-2>");
+  }
+}
+
+// A crash while the copies are written leaves any of them, whole or torn: the
+// new store, if the first shows that it is one and any is whole, or none.
+TEST_F(StoreCopiesTest, CrashBetweenTheCopies) {
+  constexpr uint64_t kSize = 32 << 20;
+  for (unsigned shards : {1, 2}) {
+    format(kSize, shards);
+    const std::string good = raw(0), zero(kB, '\0');
+    const auto at = places(0, kSize);
+    for (int k = 0; k < 27; ++k) {  // each: whole, torn in the middle, not written
+      SCOPED_TRACE(k);
+      bool any = false;
+      for (int i = 0, d = k; i < 3; ++i, d /= 3) {
+        put(at[i], d % 3 == 0 ? good : d % 3 == 1 ? good.substr(0, 34) + std::string(kB - 34, '\0') : zero);
+        any |= d % 3 == 0;
+      }
+      any &= k % 3 != 2;
+      const auto got = read();
+      EXPECT_EQ(got.substr(0, any ? 4 : 1), any ? "<-2>" : "!") << got;
+    }
+  }
+}
+
+// mkfs over a store killed at any moment: the old store whole (it had not
+// begun), none, or the new one; never the old one with parts missing.
+TEST_F(StoreCopiesTest, MkfsKilled) {
+  constexpr uint64_t kSize = 64 << 20;
+  int old = 0, none = 0, fresh = 0;
+  std::chrono::duration<double> took[2];
+  for (int round = 0; round < 40; ++round) {
+    const unsigned shards = 1 + round % 2;
+    ASSERT_EQ(::truncate(path.c_str(), 0), 0);
+    format(kSize, 1);
+    write("old");
+    if (round < 2) {  // how long it takes
+      const auto t0 = std::chrono::steady_clock::now();
+      format(kSize, shards);
+      took[shards - 1] = std::chrono::steady_clock::now() - t0;
+      continue;
+    }
+    pid_t pid = ::fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+      run([&]() -> rt::Task<void> { co_await Store::mkfs(path, kSize, opts, shards); });
+      ::_exit(0);
+    }
+    std::this_thread::sleep_for(took[shards - 1] * (round * round * 1.5 / 1600));
+    ::kill(pid, SIGKILL);
+    int st;
+    ::waitpid(pid, &st, 0);
+    const auto got = read();
+    if (got == "old") ++old;
+    else if (got == "<-2>") ++fresh;
+    else if (got.find("no nvosd store here") != std::string::npos) ++none;
+    else ADD_FAILURE() << got;
+  }
+  EXPECT_EQ(old + none + fresh, 38);
+  std::cout << "old " << old << ", none " << none << ", new " << fresh << "\n";
+}
+
+// A store of an older build has one copy, and uses the places of the others:
+// opened, filled, and checked with repair, it stays whole and gets none.
+// tests/data/make_v8_store.cc made the last two.
+TEST_F(StoreCopiesTest, OlderStoresHaveNoCopies) {
+  struct Old {
+    std::string name;
+    unsigned shards;
+  };
+  for (auto& o : {Old{"store-v1", 1}, Old{"store-v4", 1}, Old{"store-v5", 1}, Old{"store-v7", 1},
+                  Old{"store-v8", 1}, Old{"store-v8-shards", 2}}) {
+    SCOPED_TRACE(o.name);
+    ASSERT_EQ(system(("xz -dc " NVOSD_TEST_DATA "/" + o.name + ".img.xz > " + path).c_str()), 0);
+    const std::string first = raw(0), gap = raw(kB, kMiB - kB), end = raw(file_size() - kB);
+    unsigned n;
+    EXPECT_EQ(shard_count(&n), 0);
+    ASSERT_EQ(n, o.shards);
+    if (o.name.starts_with("store-v8"))
+      for (unsigned i = 0; i < n; ++i) {
+        std::string said;
+        EXPECT_EQ(read(i, &said), "shard " + std::to_string(i));
+        EXPECT_EQ(said, "");
+      }
+    for (unsigned i = 0; i < n; ++i) {
+      run([&]() -> rt::Task<void> {
+        std::string err;
+        auto s = co_await Store::open(path, opts, &err, i);
+        EXPECT_TRUE(s) << err;
+        if (!s) co_return;
+        if (!s->collection_exists(pg_coll(0)) && s->keeps_collections()) {
+          Txn t;
+          t.create_collection(pg_coll(0), 0);
+          EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        }
+        for (int k = 0, rc = 0; rc == 0; ++k) {  // full, to the last block
+          Txn t;
+          t.write(obj("fill" + std::to_string(k)), 0, bl(std::string(64 << 10, 'f')));
+          rc = co_await s->commit(std::move(t));
+        }
+        for (int k = 0, rc = 0; rc == 0; ++k) {
+          Txn t;
+          t.write(obj("small" + std::to_string(k)), 0, bl(std::string(4096, 'f')));
+          rc = co_await s->commit(std::move(t));
+        }
+        co_await s->close();
+      });
+      auto r = fsck(true, i);
+      EXPECT_EQ(r.copies, 1u);
+      EXPECT_EQ(r.bad_copies, 0u);
+      EXPECT_EQ(r.errors, r.orphans);
+      r = fsck(true, i);  // what repair wrote harmed nothing
+      EXPECT_EQ(r.errors, 0u) << (r.problems.empty() ? "" : r.problems[0]);
+    }
+    EXPECT_TRUE(raw(0) == first);
+    if (n > 1) EXPECT_TRUE(raw(kB, kMiB - kB) == gap);
+    if (n > 1) EXPECT_TRUE(raw(file_size() - kB) == end);
+    put(0, std::string(kB, '\0'));
+    EXPECT_NE(read().find("no nvosd store here"), std::string::npos);
+  }
+}
+
+// What an older build's mkfs, mount and commit write to a device: the blocks
+// of its image (tests/data) that are not zero, and those it clears. The rest
+// of the device stays as it was.
+// After it over a store with copies: they are never taken for the older store's,
+// and nothing is written when its first block is damaged.
+TEST_F(StoreCopiesTest, OlderMkfsOverAStoreWithCopies) {
+  const std::string zero(kB, '\0');
+  for (std::string name : {"store-v8", "store-v8-shards"})
+    for (unsigned shards : {1, 2}) {
+      SCOPED_TRACE(name + " over " + std::to_string(shards));
+      const unsigned old_shards = name == "store-v8" ? 1 : 2;
+      ASSERT_EQ(system(("xz -dc " NVOSD_TEST_DATA "/" + name + ".img.xz > " + path).c_str()), 0);
+      const uint64_t size = file_size();
+      const std::string old = raw(0, size);
+      format(size, shards);
+      for (unsigned i = 0; i < shards; ++i) write("STALE", i);
+      std::set<uint64_t> cleared;  // the older slots' bitmaps, empty
+      for (unsigned i = 0; i < old_shards; ++i) {
+        uint64_t base = 0, f[6];  // magic, id, size, slot A, slot B, their size
+        if (old_shards > 1) {
+          uint64_t region;
+          std::memcpy(&region, old.data() + 12, 8);
+          base = kMiB + i * region;
+        }
+        std::memcpy(f, old.data() + base + 8, sizeof f);
+        for (int k : {3, 4}) cleared.insert({base + f[k], base + f[k] + f[5] - kB});
+      }
+      for (uint64_t a = 0; a < size; a += kB)
+        if (const std::string b = old.substr(a, kB); b != zero || cleared.count(a)) put(a, b);
+      for (unsigned i = 0; i < old_shards; ++i) {
+        std::string said;
+        EXPECT_EQ(read(i, &said), "shard " + std::to_string(i));
+        EXPECT_EQ(said, "");
+        EXPECT_EQ(fsck(true, i).bad_copies, 0u);
+      }
+      const std::string first = raw(0);
+      std::string flipped = first, torn = first;
+      flipped[33] ^= 1;
+      std::fill(torn.begin() + 32, torn.end(), 'T');
+      for (const std::string& bad : {zero, std::string(kB, '\xff'), flipped, torn}) {
+        put(0, bad);
+        const std::string before = raw(0, size);
+        for (unsigned i = 0; i < 2; ++i) EXPECT_EQ(read(i).substr(0, 1), "!");
+        std::vector<std::string> done;
+        EXPECT_LT(restore(&done), 0);
+        EXPECT_TRUE(done.empty());
+        EXPECT_TRUE(raw(0, size) == before);
+      }
+      if (old_shards == 1) continue;
+      put(0, first);  // a shard's superblock
+      put(kMiB, zero);
+      const std::string before = raw(0, size);
+      EXPECT_EQ(read(0).substr(0, 1), "!");
+      std::vector<std::string> done;
+      EXPECT_LT(restore(&done), 0);
+      EXPECT_TRUE(raw(0, size) == before);
+    }
+}
+
+// The device is something else's now, which has marked its first block, or
+// only later ones, in a way we may never have heard of. Neither a mount nor
+// restore takes the copies left of the store, or writes a byte.
+TEST_F(StoreCopiesTest, DeviceInOtherUseIsRefused) {
+  constexpr uint64_t kSize = 64 << 20;
+  const std::string zero(kB, '\0');
+  std::string swap = zero, f2fs = zero, text(kB, 'x'), few = zero;
+  swap.replace(0xff6, 10, "SWAPSPACE2");
+  f2fs.replace(0x400, 4, "\x10\x20\xf5\xf2");
+  few[2000] = 1;  // one byte
+  struct Use {
+    std::string name;
+    std::optional<std::string> first;             // none: left as it was
+    std::vector<std::pair<uint64_t, uint64_t>> at;  // and blocks written further in
+    bool restores = false;                        // the operator may say it is the store's
+  };
+  for (unsigned shards : {1, 2})
+    for (auto& u : std::vector<Use>{{"swap", swap, {}},
+                                    {"f2fs", f2fs, {}},
+                                    {"unknown", text, {}, true},
+                                    {"a little", few, {}, true},
+                                    {"zeros", zero, {}, true},
+                                    {"btrfs", zero, {{0x10000, 1}}},
+                                    {"zfs", zero, {{0x2000, 60}}},
+                                    {"zfs, first block left", {}, {{0x2000, 60}}},
+                                    {"bitmap, first block left", {}, {{0x1000, 2}}},
+                                    {"the last block of the gap", zero, {{kMiB - 2 * kB, 1}}}}) {
+      SCOPED_TRACE(u.name + " " + std::to_string(shards));
+      format(kSize, shards);
+      for (unsigned i = 0; i < shards; ++i) write("data", i);
+      if (u.first) put(0, *u.first);
+      for (auto [a, n] : u.at)
+        for (uint64_t k = 0; k < n; ++k) put(a + k * kB, std::string(kB, 'u'));
+      const std::string before = raw(0, kSize);
+      for (unsigned i = 0; i < shards; ++i) {
+        const std::string why = read(i);
+        EXPECT_NE(why.find(u.first ? "no nvosd store here" : "something has written to"), std::string::npos) << why;
+        EXPECT_EQ(why.find("mkfs"), std::string::npos) << why;  // it would destroy the store
+      }
+      EXPECT_TRUE(raw(0, kSize) == before);
+      std::vector<std::string> done;
+      if (u.restores) {
+        EXPECT_NE(read().find("nvosd-store PATH restore"), std::string::npos);
+        const std::string save = path + ".saved";
+        const bool empty = *u.first == zero;
+        if (!empty) {  // not without a file for what was there
+          EXPECT_LT(restore(&done), 0);
+          EXPECT_TRUE(done.empty());
+          EXPECT_TRUE(raw(0, kSize) == before);
+        }
+        EXPECT_EQ(restore(&done, empty ? "" : save), 0);
+        EXPECT_EQ(done.size(), empty ? 1u : 2u);
+        std::string was(kB, '\0');
+        int fd = ::open(save.c_str(), O_RDONLY);
+        EXPECT_EQ(fd < 0, empty);
+        if (fd >= 0) {
+          EXPECT_EQ(::pread(fd, was.data(), kB, 0), ssize_t(kB));
+          ::close(fd);
+          ::unlink(save.c_str());
+        }
+        EXPECT_TRUE(was == *u.first);
+        for (unsigned i = 0; i < shards; ++i) EXPECT_EQ(read(i), "data");
+      } else {
+        EXPECT_LT(restore(&done), 0);
+        EXPECT_TRUE(done.empty());
+        EXPECT_TRUE(raw(0, kSize) == before);
+      }
+    }
+  // The same in a shard's region, the table being good: its first MiB.
+  for (auto& [first, gap] : std::vector<std::pair<std::string, bool>>{{swap, false}, {zero, true}, {zero, false}}) {
+    format(kSize, 2);
+    for (unsigned i = 0; i < 2; ++i) write("data", i);
+    const std::string table = raw(0);
+    uint64_t region;
+    std::memcpy(&region, table.data() + 12, 8);
+    const uint64_t base = kMiB + region;
+    put(base, first);
+    if (gap) put(base + 0x10000, text);
+    const std::string before = raw(0, kSize);
+    EXPECT_EQ(read(1).substr(0, 1), "!");
+    EXPECT_TRUE(raw(0, kSize) == before);
+    std::vector<std::string> done;
+    const bool ok = first == zero && !gap;
+    EXPECT_EQ(restore(&done) == 0, ok);
+    if (ok) EXPECT_EQ(read(1), "data");
+    else EXPECT_TRUE(raw(0, kSize) == before);
+    EXPECT_EQ(read(0), "data");
+  }
+  auto refused = [&](const std::string& what, unsigned shard) {
+    SCOPED_TRACE(what);
+    const std::string before = raw(0, kSize);
+    EXPECT_EQ(read(shard).substr(0, 1), "!");
+    std::vector<std::string> done;
+    EXPECT_LT(restore(&done), 0);
+    EXPECT_TRUE(raw(0, kSize) == before);
+  };
+  // Our superblock is whole, and behind it is a partition table (sfdisk keeps
+  // the first 446 bytes), of the device or in a shard's region.
+  for (unsigned shards : {1, 2})
+    for (uint64_t base : {uint64_t(0), kMiB}) {
+      if (base && shards == 1) continue;
+      for (auto& [at, magic] : std::vector<std::pair<uint64_t, std::string>>{{0x1fe, "\x55\xaa"}, {0x200, "EFI PART"}}) {
+        format(kSize, shards);
+        std::string b = raw(base);
+        b.replace(at, magic.size(), magic);
+        put(base, b);
+        refused(magic, 0);
+      }
+    }
+  // All first blocks are good; more than one block of a shard's gap is not.
+  format(kSize, 2);
+  for (uint64_t k : {1, 2}) put(kMiB + k * kB, text);
+  refused("a shard's gap", 0);
+  // The first block is plainly the store's, damaged, but a checkpoint is gone.
+  format(kSize);
+  write("data");
+  hurt(0);
+  put(kMiB, text);
+  refused("a checkpoint", 0);
+  // The first block is another store's, damaged; all else is as this one left it.
+  format(kSize);
+  const std::string other = raw(0);
+  format(kSize);
+  write("data");
+  put(0, other);
+  hurt(0);
+  refused("another store's", 0);
+  // One bad block in the gap, which nothing reads: a good store still opens.
+  for (unsigned shards : {1, 2}) {
+    format(kSize, shards);
+    write("data");
+    put(0x8000, text);
+    EXPECT_EQ(read(), "data");
+    put(0, zero);
+    EXPECT_EQ(read().substr(0, 1), "!");
+  }
+}
+
+// The first block is good, and blocks in the empty part, which nothing reads,
+// are not: of the device, or of a shard's region.
+TEST_F(StoreCopiesTest, BadUnusedBlocksDoNotLoseAGoodStore) {
+  constexpr uint64_t kSize = 64 << 20;
+  const std::string save = path + ".saved", x(kB, 'x'), y(kB, 'y'), zero(kB, '\0');
+  struct Case {
+    unsigned shards;
+    uint64_t base;
+  };
+  for (auto [shards, base] : {Case{1, 0}, Case{2, 0}, Case{2, kMiB}}) {
+    SCOPED_TRACE(std::to_string(shards) + " " + std::to_string(base));
+    format(kSize, shards);
+    for (unsigned i = 0; i < shards; ++i) write("data", i);
+    const uint64_t a = base + 0x4000, b = base + 0x7000;
+    std::vector<std::string> done;
+    std::string why;
+
+    // Not readable: one block, a few (one bad spot of the disk), all of them.
+    for (auto [from, to] : {std::pair{a, a + kB}, {a, a + 4 * kB}, {base + kB, base + kMiB - kB}}) {
+      Unreadable bad(from, to);
+      for (unsigned i = 0; i < shards; ++i) EXPECT_EQ(read(i), "data");
+      EXPECT_EQ(fsck(true).errors, fsck(true).orphans);
+      EXPECT_EQ(restore(&done), 0);
+      EXPECT_TRUE(done.empty());
+    }
+    // But no copy is used then: here it is a doubt.
+    const std::string first = raw(base);
+    hurt(base);
+    std::string before = raw(0, kSize);
+    {
+      Unreadable bad(a, a + kB);
+      why = read();
+      EXPECT_NE(why.find("left, but 1 block (at " + std::to_string(a) + ") that a store leaves empty cannot be read"),
+                std::string::npos) << why;
+      EXPECT_EQ(why.find("mkfs"), std::string::npos) << why;
+      EXPECT_LT(restore(&done, save), 0);
+    }
+    put(a, x);
+    before.replace(a, kB, x);
+    why = read();
+    EXPECT_NE(why.find("left, but something has written to 1 block (at " + std::to_string(a) + ")"), std::string::npos)
+        << why;
+    EXPECT_EQ(why.find("mkfs"), std::string::npos) << why;
+    EXPECT_LT(restore(&done, save), 0);
+    EXPECT_TRUE(raw(0, kSize) == before);
+    put(base, first);
+
+    // One written: opens. Two: refused, by name, until the operator says so.
+    EXPECT_EQ(read(), "data");
+    put(b, y);
+    before = raw(0, kSize);
+    const std::string names = "2 blocks (at " + std::to_string(a) + ", " + std::to_string(b) + ")";
+    why = read();
+    EXPECT_NE(why.find(names), std::string::npos) << why;
+    EXPECT_NE(why.find("'nvosd-store PATH restore SAVE'"), std::string::npos) << why;
+    EXPECT_EQ(why.find("mkfs"), std::string::npos) << why;
+    EXPECT_EQ(why.find("no nvosd store"), std::string::npos) << why;
+    EXPECT_LT(restore(&done, "", &why), 0);  // no file
+    EXPECT_NE(why.find(names), std::string::npos) << why;
+    EXPECT_LT(restore(&done, path), 0);  // a file that is there
+    EXPECT_LT(restore(&done, path + ".none/saved"), 0);
+    EXPECT_TRUE(done.empty());
+    EXPECT_TRUE(raw(0, kSize) == before);
+    EXPECT_EQ(restore(&done, save), 0);
+    EXPECT_EQ(done, (std::vector<std::string>{"saved " + names + " in " + save, "cleared " + names}));
+    std::string want = before;
+    want.replace(a, kB, zero);
+    want.replace(b, kB, zero);
+    EXPECT_TRUE(raw(0, kSize) == want);
+    std::string saved(b + kB, '\0'), as(b + kB, '\0');
+    as.replace(a, kB, x);
+    as.replace(b, kB, y);
+    int fd = ::open(save.c_str(), O_RDONLY);
+    EXPECT_EQ(::pread(fd, saved.data(), saved.size(), 0), ssize_t(saved.size()));
+    EXPECT_EQ(::lseek(fd, 0, SEEK_END), off_t(saved.size()));
+    ::close(fd);
+    EXPECT_TRUE(saved == as);
+    ::unlink(save.c_str());
+    for (unsigned i = 0; i < shards; ++i) EXPECT_EQ(read(i), "data");
+
+    // One is cleared too, for one who gives a file: then copies can be used.
+    put(a, x);
+    done.clear();
+    EXPECT_EQ(restore(&done), 0);
+    EXPECT_TRUE(done.empty());
+    EXPECT_EQ(restore(&done, save), 0);
+    EXPECT_TRUE(raw(a) == zero);
+    ::unlink(save.c_str());
+
+    // The store behind it is gone: its new owner's blocks stay.
+    put(a, x);
+    put(b, y);
+    const uint64_t store = shards == 1 ? 0 : kMiB;  // (shard 0's)
+    uint64_t slots[2];
+    std::memcpy(slots, raw(store).data() + 32, sizeof(slots));
+    for (uint64_t at : slots) put(store + at, x);
+    before = raw(0, kSize);
+    EXPECT_LT(restore(&done, save, &why), 0);
+    EXPECT_NE(why.find("no checkpoint"), std::string::npos) << why;
+    EXPECT_TRUE(raw(0, kSize) == before);
+    EXPECT_NE(::access(save.c_str(), F_OK), 0);
+  }
+}
+
+// A first block that cannot be read may be anyone's: refused, until restored.
+TEST_F(StoreCopiesTest, FirstBlockThatCannotBeRead) {
+  constexpr uint64_t kSize = 64 << 20;
+  for (auto [shards, base] : {std::pair<unsigned, uint64_t>{1, 0}, {2, 0}, {2, kMiB}}) {
+    SCOPED_TRACE(std::to_string(shards) + " " + std::to_string(base));
+    format(kSize, shards);
+    write("data");
+    const std::string before = raw(0, kSize);
+    {
+      Unreadable bad(base, base + kB);
+      const std::string why = read();
+      EXPECT_NE(why.find("the first block cannot be read"), std::string::npos) << why;
+      EXPECT_NE(why.find("nvosd-store PATH restore"), std::string::npos) << why;
+      EXPECT_EQ(why.find("mkfs"), std::string::npos) << why;
+      std::vector<std::string> done;
+      EXPECT_EQ(restore(&done), 0);  // (writing makes a bad sector good)
+      EXPECT_EQ(done.size(), 2u);    // that it was not saved, and what was written
+    }
+    EXPECT_TRUE(raw(0, kSize) == before);
+    EXPECT_EQ(read(), "data");
+  }
+}
+
+// restore writes the first blocks that are gone, and only those; not while the
+// store is open.
+TEST_F(StoreCopiesTest, RestoreWritesTheFirstBlocks) {
+  constexpr uint64_t kSize = 130 << 20, kRegion = 64 << 20;
+  const std::string zero(kB, '\0');
+  for (unsigned shards : {1, 2}) {
+    ASSERT_EQ(::truncate(path.c_str(), 0), 0);
+    format(kSize, shards);
+    std::vector<uint64_t> firsts{0};
+    for (unsigned i = 0; shards > 1 && i < shards; ++i) firsts.push_back(kMiB + i * kRegion);
+    std::vector<std::string> good, done;
+    for (uint64_t a : firsts) good.push_back(raw(a));
+    for (bool mounted : {false, true}) {  // (just after mkfs only one slot has a checkpoint)
+      if (mounted)
+        for (unsigned i = 0; i < shards; ++i) write("data", i);
+      done.clear();
+      EXPECT_EQ(restore(&done), 0);
+      EXPECT_TRUE(done.empty());
+      for (uint64_t a : firsts) put(a, zero);
+      put(kMiB - kB, zero);  // one copy is enough
+      const std::string before = raw(0, kSize);
+      EXPECT_EQ(read().substr(0, 1), "!");
+      EXPECT_TRUE(raw(0, kSize) == before);
+      EXPECT_EQ(restore(&done), 0);
+      EXPECT_EQ(done.size(), firsts.size());
+      for (size_t k = 0; k < firsts.size(); ++k) EXPECT_TRUE(raw(firsts[k]) == good[k]);
+      for (unsigned i = 0; i < shards; ++i) EXPECT_EQ(read(i), mounted ? "data" : "<-2>");
+      EXPECT_EQ(fsck(true).repaired, 1u);
+    }
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      EXPECT_EQ(restore(&done), -EBUSY);
+      co_await s->close();
+    });
+  }
+  for (uint64_t a : places(0, kSize)) put(a, zero);  // no copy left
+  std::vector<std::string> done;
+  EXPECT_LT(restore(&done), 0);
+  ASSERT_EQ(::truncate(path.c_str(), 0), 0);
+  EXPECT_LT(restore(&done), 0);
 }
 
 // With shared_index, another thread reads the index under share_index()
