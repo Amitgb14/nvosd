@@ -22,6 +22,10 @@
 #   readerr   the primary's copies of a PG cannot be read (bit rot): log
 #             recovery, backfill and repair use another replica's, and
 #             nothing counts as recovered while there is no good copy
+#   read      a client reads objects whose copy on the primary was damaged on the
+#             disk, while the OSD was stopped or as it ran: it gets the right
+#             data (in part, whole, many at once, by a class method, at a
+#             snapshot), and the copy is repaired; an error if no copy is good
 #   absent    the OSD a primary recovers an object from does not have it: the
 #             object is unfound while no other is there, then comes from the
 #             other replica, and the OSD that lacked it gets it too; the same
@@ -43,7 +47,7 @@
 # times that they read or write one (nvosd-osd --inject-socket-failures), in
 # whatever part runs: during peering, writes, recovery, backfill and scrub. 100
 # is a cut every second or so. Default 0: never.
-#   scripts/m4-check.sh [recovery|backfill|crash|outage|scrub|readerr|absent|resend|thrash|all]   (default all)
+#   scripts/m4-check.sh [recovery|backfill|crash|outage|scrub|readerr|read|absent|resend|thrash|all]   (default all)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
@@ -423,6 +427,63 @@ if [[ $WHAT == all || $WHAT == readerr ]]; then
   scrub_pool repair || fail "repair did not finish"
   for v in "$r1" "$prim"; do verify_alone "$v"; done
   ok "no copy counts as recovered while none can be read"
+fi
+
+if [[ $WHAT == all || $WHAT == read ]]; then
+  main=$POOL POOL=nvread  # one PG: one primary for all
+  c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1 || true
+  c osd pool create $POOL 1 1 replicated nv --autoscale-mode=off >/dev/null
+  c osd pool set $POOL size 3 >/dev/null
+  c osd pool set $POOL min_size 1 >/dev/null
+  wait_clean || fail "$POOL not clean"
+  podman cp scripts/m4-read.py nvosd-mon:/tmp/m4-read.py
+  RD() { timeout 300 podman exec nvosd-mon python3 /tmp/m4-read.py $POOL "$@"; }
+  RD write >build/m4-read.objects || fail "writes to $POOL"
+  prim=$(c pg map "$(pool_id).0" | sed 's/.*acting \[\([0-9]*\).*/\1/')
+  img="build/cluster/osd/$prim/block"
+  # Where byte 50000 of object $2 (at snapshot $3) is in the image $1.
+  place() { "$T" "$1" where "$(pool_id)" "$2" "$3" 50000 || fail "no place for $2 in $1"; }
+  damage() { printf 'nvosd-bit-rot!!!' | dd of="$1" bs=1 seek="$2" conv=notrunc,fsync status=none; }
+  running=()
+  for o in "${OSDS[@]}"; do
+    stop "$o"
+    at=$(place "build/cluster/osd/$o/block" none head)
+    damage "build/cluster/osd/$o/block" "$at"
+    if [[ $o == "$prim" ]]; then
+      while read -r group name snap; do
+        at=$(place "$img" "$name" "$snap")
+        if [[ $group == stopped ]]; then damage "$img" "$at"; else running+=("$at"); fi
+      done <build/m4-read.objects
+    fi
+    start_small "$o"
+    wait_clean || fail "not clean after osd.$o was back"
+  done
+  rm -f build/m4-read.objects
+  RD check stopped || fail "reads of copies damaged while osd.$prim was stopped"
+  ok "reads of copies damaged while osd.$prim was stopped"
+  for at in "${running[@]}"; do damage "$img" "$at"; done
+  RD check running || fail "reads of copies damaged while osd.$prim ran"
+  ok "reads of copies damaged while osd.$prim ran"
+  n=$(grep -c ": restored " "build/osd$prim.log" || true)
+  # (Nine objects a group; of "shared", the clone and the head.)
+  [[ $n -ge $((2 * ${#running[@]})) ]] || fail "osd.$prim restored $n objects (want $((2 * ${#running[@]})) or more)"
+  RD none || fail "an object without a good copy"
+  ok "an error for an object without a good copy"
+  scrub_pool || fail "deep scrub did not finish"
+  read -r e i < <(scrub_errors)
+  [[ $e == 0 && $i == 0 ]] || fail "after the reads: $e errors, $i inconsistent PGs"
+  for _ in $(seq 20); do  # the next stats
+    told=$(c pg dump osds -f json 2>/dev/null | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+print(sum(o["num_shards_repaired"] for o in d.get("osd_stats", d)))')
+    [[ $told -ge $n ]] && break
+    sleep 1
+  done
+  [[ $told -ge $n ]] || fail "$told repairs in the OSDs' stats (want $n)"
+  c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1
+  POOL=$main
+  ok "the $n copies are repaired"
 fi
 
 if [[ $WHAT == all || $WHAT == absent ]]; then
