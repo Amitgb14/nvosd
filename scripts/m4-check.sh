@@ -26,7 +26,8 @@
 #             object is unfound while no other is there, then comes from the
 #             other replica, and the OSD that lacked it gets it too; the same
 #             when that other one is no longer in the PG's acting set and comes
-#             up later, and a client is waiting for the object
+#             up later, and clients are waiting for the objects: their ops are
+#             applied once each, in order
 #   resend    writes that librados sends again after a reconnect, while a
 #             replica is stalled, are applied once
 #   thrash    random stops and SIGKILLs of one or two OSDs at a time during
@@ -477,10 +478,16 @@ print(*[p["mapping_epoch"] for p in json.load(sys.stdin)["pg_stats"] if p["pgid"
   e0=$(interval)
   podman exec nvosd-mon timeout 90 rados -p $POOL get "${victims[0]}" /tmp/m4-held &
   w=$!
+  # Many ops on the other, before, during and after its recovery.
+  podman cp scripts/m4-held.py nvosd-mon:/tmp/m4-held.py
+  timeout 200 podman exec nvosd-mon python3 -I /tmp/m4-held.py $POOL "${victims[1]}" "$other" &
+  h=$!
   sleep 3
   kill -0 $w 2>/dev/null || fail "a read of ${victims[0]}, which is unfound, was answered"
+  kill -0 $h 2>/dev/null || fail "an append to ${victims[1]}, which is unfound, was answered"
   start_small "$other"
   wait $w || fail "the read of ${victims[0]} still waits, with osd.$other up"
+  wait $h || fail "ops held for ${victims[1]}"
   wait_unfound 0
   [[ $(interval) == "$e0" ]] || fail "the interval of $pg changed ($e0, $(interval)): the check shows nothing"
   c osd in "$other" >/dev/null 2>&1
