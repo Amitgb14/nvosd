@@ -38,6 +38,7 @@
 #include "osd/mon_session.h"
 #include "osd/peers.h"
 #include "osd/pg.h"
+#include "osd/pg_commits.h"
 #include "rt/reactor.h"
 #include "rt/sync.h"
 #include "store/memory_target.h"
@@ -183,6 +184,7 @@ class Osd {
   // refused: called, instead of an abort, when the store does not take t for its
   // size (-E2BIG) or for want of space (-ENOSPC). It says so before it changes
   // anything. Only for a transaction that nothing else depends on.
+  PgCommits pg_commits_;
   void queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<void(int)> refused = {});
   void want_pg_temp(pg_t pgid, const std::vector<int>& acting);
   void clear_want_pg_temp(pg_t pgid);

@@ -462,7 +462,7 @@ std::pair<ghobject_t, bool> PG::do_delete_work(ObjectStore::Transaction& t, ghob
   const auto& pool = ps_.get_pgpool().info;
   hobject_t start = next.hobj.is_min() ? pgid_.pgid.get_hobj_start() : next.hobj;
   hobject_t end = pg_objects_end(pgid_.pgid, pool.get_pg_num());
-  uint32_t batch = osd_.cct()->_conf->osd_target_transaction_size;
+  uint32_t batch = std::clamp<uint32_t>(osd_.cct()->_conf->osd_target_transaction_size, 1, kMaxRemovals);
   hobject_t after;
   auto objs = osd_.store().list_range(start, end, batch + 1, &after);
   // A pool's last PG ends at the global maximum: stop at the pool's end.

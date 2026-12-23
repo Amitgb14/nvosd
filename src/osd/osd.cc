@@ -39,6 +39,7 @@
 #include "osd/pg.h"
 #include "osd/push.h"
 #include "store/ceph_txn.h"
+#include "store/staged.h"
 
 #define dout_subsys ceph_subsys_osd
 #undef dout_prefix
@@ -140,6 +141,14 @@ rt::Task<int> Osd::mount(std::string* err) {
               << (r < 0 ? "cannot remove them: " + cpp_strerror(r) : std::to_string(r) + " removed") << std::endl;
     if (r < 0) {
       *err = "cannot remove half recovered objects: " + cpp_strerror(r);
+      co_return r;
+    }
+  }
+  if (int r = co_await store::recover_staged(*store_); r != 0) {
+    std::cerr << "PG logs half written when the OSD stopped: "
+              << (r < 0 ? "cannot put them right: " + cpp_strerror(r) : std::to_string(r)) << std::endl;
+    if (r < 0) {
+      *err = "cannot put PG logs right that were half written: " + cpp_strerror(r);
       co_return r;
     }
   }
@@ -1077,7 +1086,7 @@ void Osd::load_pgs() {
 rt::Task<void> Osd::purge_pool(int64_t pool) {
   hobject_t begin(object_t(), "", 0, 0, pool, "");
   hobject_t end(object_t(), "", 0, 0, pool + 1, "");
-  uint32_t batch = std::max<uint32_t>(cct_->_conf->osd_target_transaction_size, 256);
+  uint32_t batch = std::clamp<uint32_t>(cct_->_conf->osd_target_transaction_size, 256, kMaxRemovals);
   uint64_t removed = 0;
   while (!stopping_) {
     hobject_t next;
@@ -1254,10 +1263,22 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
   // lets a caller order the next transaction on the object after it.
   if (on_applied_sync)
     txn.on_applied = [c = std::exchange(on_applied_sync, nullptr)] { c->complete(0); };
-  rt::spawn_fn([this, pgid, txn = std::move(txn), on_applied_sync, on_applied, on_commit,
-                refused = std::move(refused)]() mutable -> rt::Task<void> {
+  // Peering can write a whole PG log: too large for one record of the store's.
+  const bool large = store::too_large(*store_, txn);
+  auto commit = [this, pgid, large, meta = pg.pgmeta_oid(), txn = std::move(txn), on_applied_sync, on_applied,
+                 on_commit, refused = std::move(refused)]() mutable -> rt::Task<void> {
     auto t0 = ceph::mono_clock::now();
-    int r = co_await store_->commit(std::move(txn));
+    int r;
+    if (large) {
+      const uint64_t bytes = txn.record_bound();
+      std::cout << "pg " + stringify(pgid) + ": a PG log of up to " + std::to_string(bytes >> 20) +
+                       " MiB, written in several transactions\n" << std::flush;
+      r = co_await store::commit_staged(*store_, std::move(txn), {meta, std::string(infover_key), {}});
+      if (r == 0) std::cout << "pg " + stringify(pgid) + ": the PG log in several transactions: done\n" << std::flush;
+      pg_commits_.large_done(pgid);
+    } else {
+      r = co_await store_->commit(std::move(txn));
+    }
     if (g_lat_enabled)
       g_write_lat.store.add(
           std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - t0).count());
@@ -1278,7 +1299,8 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
     for (Context* c : {on_applied_sync, on_applied, on_commit})
       if (c) c->complete(0);
     if (auto it = pgs_.find(pgid); it != pgs_.end()) it->second->commit_finished();
-  });
+  };
+  pg_commits_.start(pgid, large, std::move(commit));
   if (g_lat_enabled)
     g_write_lat.store_submit.add(
         std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - ss0).count());
