@@ -81,10 +81,10 @@ elif cmd == "check":
     if object_map(n("class")).hex() != st["maps"][g]:
         sys.exit("a class method got other data")
     # At the snapshot, then the head.
-    io.set_snap_read(st["snap"])
+    io.set_read(st["snap"])
     same("a clone", io.read(n("snap"), SIZE), data(n("snap")))
     same("a clone with shared blocks", io.read(n("shared"), SIZE), data(n("shared")))
-    io.set_snap_read(rados.LIBRADOS_SNAP_HEAD)
+    io.set_read(rados.LIBRADOS_SNAP_HEAD)
     same("the head of the clone", io.read(n("snap"), SIZE), data("new"))
     same("the head with shared blocks", io.read(n("shared"), SIZE), b"new" + data(n("shared"))[3:])
     same("another block's object", io.read(n("far"), SIZE), data(n("far")))
