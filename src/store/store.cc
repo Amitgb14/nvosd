@@ -2339,6 +2339,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     ckpt_seq = h.seq;
     ckpt_slot = slot;
     ++checkpoints;
+    last_ckpt = rt::Clock::now();
     last_ckpt_bytes = ckpt_bytes;
     last_ckpt_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(rt::Clock::now() - t0).count());
     Batch b;
@@ -2366,6 +2367,12 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // The memory of changes no checkpoint has saved yet.
   uint64_t changes_bytes() const { return index.layer_bytes() + bits_changes.capacity() * sizeof(BitsChange); }
 
+  // Would a checkpoint free space? Blocks of data that nobody uses, or pages of
+  // the index: what is removed from it is known there only (so not for a few
+  // changes on a store with much room).
+  bool space_waits() const { return !pending_free.empty() || (index.dirty() && fullness() > 0.5); }
+  rt::Clock::time_point last_ckpt{};  // when it was done
+
   void maybe_checkpoint() {
     if (ckpt_wanted || ckpt_lock.locked()) return;
     // When the log fills, when the changes take much memory, or when much
@@ -2374,8 +2381,12 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     bool log_full = double(head_v - tail_v) >= opts.ckpt_at * double(sb.log_size);
     bool frees = pending_free_blocks >= nblocks / 8 ||
                  (pending_free_blocks > 0 && pending_free_blocks >= nblocks - used_blocks);
-    if (!log_full && !frees && changes_bytes() < layer_start()) {
-      if (opts.idle_ckpt_ms && !idle_waiting && !pending_free.empty()) {
+    // A store nearly full: what is deleted should be of use at once. (Clients
+    // wait for it, and write nothing meanwhile that would fill the log.)
+    const bool soon = opts.idle_ckpt_ms && fullness() > 0.85 && index.dirty() &&
+                      rt::Clock::now() - last_ckpt >= std::chrono::milliseconds(opts.idle_ckpt_ms);
+    if (!log_full && !frees && !soon && changes_bytes() < layer_start()) {
+      if (opts.idle_ckpt_ms && !idle_waiting && space_waits()) {
         idle_waiting = true;
         rt::spawn(idle_checkpoint(weak_from_this()));
       }
@@ -2403,7 +2414,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       co_await r.sleep_for(step);
       s = w.lock();
       if (!s || !*s->alive) co_return;
-      if (s->failed || s->pending_free.empty()) break;
+      if (s->failed || !s->space_waits()) break;
       if (s->next_lsn != lsn) {  // a commit: start the quiet spell again
         lsn = s->next_lsn;
         since = rt::Clock::now();
@@ -2777,7 +2788,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     n.blocks += queued.blocks;
     n.keys += queued.keys + n.log_keys;
     n.bytes += queued.bytes + n.log_bytes;
-    return have_room(n, frees ? 0 : spare() + more);
+    return have_room(n, frees ? 0 : (n.accepted ? spare() / 2 : spare()) + more);
   }
   // What the commits that have not changed the index yet need.
   Need queued;
@@ -4800,9 +4811,15 @@ rt::Task<int> Store::admit(Need n) {
   if (m.failed) co_return -EIO;
   if (m.may_enter(n)) co_return 0;
   Impl::Running running(&m);
-  co_return co_await m.wait_for_room([&] { return m.may_enter(n); });
+  for (;;) {
+    const int rc = co_await m.wait_for_room([&] { return m.may_enter(n); });
+    // What frees space is not refused for the commits before it: it waits.
+    if (rc != -ENOSPC || !n.frees() || (!m.queued.keys && !m.queued.blocks)) co_return rc;
+    co_await m.r.sleep_for(std::chrono::milliseconds(5));
+  }
 }
 double Store::fullness() const { return impl_->fullness(); }
+uint64_t Store::data_size() const { return impl_->nblocks * kBlock; }
 
 double Store::used_ratio() const {
   const Impl& m = *impl_;

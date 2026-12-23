@@ -5293,14 +5293,14 @@ TEST_P(FullStoreTest, MatchesModel) {
           // (The log may be longer once there is room.)
           int rc = 0;
           for (;;) {
-            need.set_log(log_head - log_tail >= 120 ? log_head - log_tail - 99 : 0);
+            need.set_log(log_head - log_tail >= 110 ? log_head - log_tail - 99 : 0);
             if (s->has_room(need) || (rc = co_await s->admit(need)) != 0) break;
           }
           if (rc == 0) {
             // The PG log's part, which nobody asks room for.
             t.omap_setkeys(obj("log"), {{log_key(log_head++), bl(std::string(180, 'l'))},
                                         {"info", bl(std::string(900, 'i'))}});
-            if (log_head - log_tail > 120) {
+            if (log_head - log_tail > 110) {
               std::vector<std::string> old;
               while (log_head - log_tail > 100) old.push_back(log_key(log_tail++));
               t.omap_rmkeys(obj("log"), old);
@@ -5472,6 +5472,39 @@ TEST_F(StoreTest, CloneOfMoreOmapThanTheCacheHolds) {
       });
     co_await wg.wait();
     for (int i = 0; i < 3; ++i) EXPECT_TRUE(omap_of(*s, obj("c" + std::to_string(i))) == model);
+    co_await s->close();
+  });
+}
+
+// Deleted omap gives its space back with no write after it: on a full cluster
+// there is none, as the clients wait until it is no longer full.
+TEST_F(StoreTest, DeletedOmapIsFreeSoonOnAnIdleStore) {
+  run([&]() -> rt::Task<void> {
+    opts.log_size = 16 << 20;
+    opts.idle_ckpt_ms = 50;
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    int n = 0;
+    for (;; ++n) {
+      Txn t;
+      t.omap_setkeys(obj("o" + std::to_string(n)), {{"k", bl(std::string(500000, 'v'))}});
+      if (co_await s->admit(co_await s->need(t)) != 0) break;
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    EXPECT_GT(s->fullness(), 0.9);
+    for (int i = 0; i < n; ++i) {
+      Txn t;
+      t.remove(obj("o" + std::to_string(i)));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    for (int i = 0; i < 100 && s->fullness() > 0.1; ++i)
+      co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(20));
+    EXPECT_LT(s->fullness(), 0.1);
+    // Then it rests.
+    co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(150));
+    const uint64_t c = s->stats().checkpoints;
+    co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(300));
+    EXPECT_EQ(s->stats().checkpoints, c);
     co_await s->close();
   });
 }

@@ -375,6 +375,8 @@ struct Need {
   uint64_t blocks = 0, keys = 0, bytes = 0;
   bool removes = false;
   bool clones = false;  // see Store::hold()
+  // Others have it already, as a replica's write: may use some of what is spared.
+  bool accepted = false;
   // Frees space, or takes next to none: runs on a full store too.
   bool frees() const { return removes && blocks == 0 && bytes <= (16 << 10); }
   uint64_t size() const { return blocks * 4096 + bytes; }  // to compare
@@ -562,6 +564,7 @@ class Store {
   // commits that cannot be refused need, and without what checkpoints will free.
   // At 1 nothing but small transactions and deletes goes in. As cheap.
   double fullness() const;
+  uint64_t data_size() const;  // bytes of the data region
   // Changes StoreOptions::cache_bytes and index_memory.
   void set_memory(uint64_t data_cache, uint64_t index);
 
