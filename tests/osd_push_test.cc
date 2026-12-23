@@ -440,6 +440,47 @@ TEST_F(PushTest, PlacesASmallOneAtOnce) {
   });
 }
 
+// Stores of any fill: where there is room for a large object beside the old one,
+// every one of its transactions is committed; where not, nobody tries.
+TEST_F(PushTest, RoomBesideTheOldOne) {
+  int yes = 0, no = 0;
+  for (int fill = 0; fill <= 440; fill += 20)
+    run([&](Store& s) -> rt::Task<void> {
+      const auto o = obj("o");
+      std::map<std::string, ceph::bufferlist> kv;
+      for (int i = 0; i < 40; ++i) kv["k" + std::to_string(i)] = bl(std::string(kMiB, char('a' + i % 26)));
+      PushOp p = push_of(o, std::string(3 * kMiB, 'd'), kv);
+      for (int i = 0; i < 40; i += 8) {  // what is there now: as large
+        Txn t;
+        for (int j = i; j < i + 8; ++j) t.omap_setkeys(o, {{"k" + std::to_string(j), bl(std::string(kMiB, 'z'))}});
+        EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+      }
+      for (int i = 0, r = 0; i < fill && r == 0; i += 4) {  // (or to the brim)
+        Txn t;
+        t.write(obj("f" + std::to_string(i)), 0, bl(std::string(4 * kMiB, 'f')));
+        r = co_await s.commit(std::move(t));
+      }
+      bool room = room_beside(s, {&p});
+      if (!room) {  // or after the checkpoint that it started
+        co_await s.checkpoint();
+        room = room_beside(s, {&p});
+      }
+      ++(room ? yes : no);
+      if (!room) co_return;
+      std::vector<ceph::os::Transaction> before, last(1);
+      EXPECT_TRUE(place_pushes({&p}, kColl, shard_id_t::NO_SHARD, kMaxClientRecord, s.max_record(), &before, &last[0]));
+      EXPECT_FALSE(before.empty());
+      co_await commit_all(s, before);
+      co_await commit_all(s, last);
+      EXPECT_FALSE(::testing::Test::HasFailure()) << fill;
+      int err = 1;
+      PushOp got = co_await read_push(s, o, eversion_t(), &err);
+      EXPECT_TRUE(got.omap_entries == kv);
+    }, 64 * kMiB);
+  EXPECT_GE(yes, 3);
+  EXPECT_GE(no, 2);
+}
+
 // A value that no transaction can hold: refused, and nothing is changed.
 TEST_F(PushTest, RefusesAValueTheLogCannotTake) {
   run([&](Store& s) -> rt::Task<void> {

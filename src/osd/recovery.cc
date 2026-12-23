@@ -260,14 +260,19 @@ bool PG::apply_pushes(const std::vector<PushOp>& pushes, ObjectStore::Transactio
   }
   std::vector<ObjectStore::Transaction> before;
   // (Those in `before` are ours alone: no room for a PG log entry in them.)
+  const char* why = nullptr;
   if (!place_pushes(good, c, pgid_.shard, kMaxClientRecord, osd_.store().max_record(), &before,
-                    &last)) {
+                    &last))
+    why = "an omap value or xattr of it is larger than its log takes";
+  else if (!before.empty() && !room_beside(osd_.store(), good))
+    why = "there is no room for it beside the old copy";
+  if (why) {
     // (Once: recovery comes back to it.)
     if (read_errors_.emplace(pushes.back().soid, whoami_.osd).second) {
       get_clog_error() << pgid_ << " osd." << whoami_.osd << " cannot store " << pushes.back().soid
-                       << ": an omap value or xattr of it is larger than its log takes";
+                       << ": " << why;
       std::cerr << "pg " << pgid_ << ": cannot store " << pushes.back().soid
-                << ": an omap value or xattr of it is larger than our log takes" << std::endl;
+                << ": " << why << std::endl;
     }
     return false;
   }
