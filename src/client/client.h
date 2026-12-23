@@ -37,7 +37,7 @@ class Client : public Dispatcher {
 
   // Blocking, before the reactor runs: authenticate, subscribe to maps.
   int start(double timeout, std::string* err);
-  void shutdown();  // after the reactor stopped
+  void shutdown();  // after the reactor stopped; no thread of ours is left
 
   // On the reactor.
   rt::Task<void> wait_for_map();
@@ -106,6 +106,7 @@ class Client : public Dispatcher {
   ceph_tid_t last_tid_ = 0;
   bool stopping_ = false;
   bool resend_running_ = false;
+  std::thread refresh_;  // resend_loop()'s refresh_map()
   ClientStats stats_;
 };
 

@@ -1,5 +1,5 @@
 // Our client (src/client) against stand-in OSDs on loopback connections: which
-// replies complete a write. Auth is "none"; there is no
+// replies complete a write, and how it shuts down. Auth is "none"; there is no
 // monitor.
 #include <gtest/gtest.h>
 
@@ -394,6 +394,72 @@ TEST_F(ClientTest, UnansweredWritesAreSentAgain) {
     EXPECT_EQ(result, 0);
     EXPECT_EQ(c.stats().resends, 2u);
   });
+}
+
+// The reactor stops while the map is being fetched (nvosd-bench is done):
+// shutdown() waits for the thread.
+TEST_F(ClientTest, ShutdownWaitsForTheRefreshThread) {
+  ASSERT_EQ(ClientTester::init(c), 0);
+  c.delay = 500ms;
+  run([&]() -> rt::Task<void> {
+    write();
+    co_await op(0);
+    ClientTester::age(c);
+    co_await until([&] { return c.started == 1; });
+    EXPECT_EQ(c.finished, 0);
+  });
+  c.shutdown();
+  EXPECT_EQ(c.finished, 1);
+  c.shutdown();  // no effect
+}
+
+TEST_F(ClientTest, ShutdownWithoutARefresh) {
+  ASSERT_EQ(ClientTester::init(c), 0);
+  run([&]() -> rt::Task<void> { co_return; });
+  c.shutdown();
+  EXPECT_EQ(c.started, 0);
+}
+
+// The real refresh, waiting for an answer from a monitor that never comes:
+// shutdown() ends the wait, instead of hanging.
+TEST(ClientShutdown, EndsARefreshThatWaitsForTheMonitor) {
+  struct RealRefresh : Client {
+    using Client::Client;
+    int refresh_map(std::string* err) override {
+      started = true;
+      result = Client::refresh_map(err);
+      finished = true;
+      return result;
+    }
+    std::atomic<bool> started{false}, finished{false};
+    std::atomic<int> result{0};
+  };
+  rt::Reactor r{rt::ReactorOptions{}};
+  RealRefresh c(g_ctx.get(), r);
+  ASSERT_EQ(ClientTester::init(c), 0);
+  auto map = std::make_shared<OSDMap>();
+  uuid_d fsid;
+  map->build_simple_with_pool(g_ctx.get(), 1, fsid, 1, 0, 0);  // its OSD is down
+  ClientTester::set_map(c, map);
+  rt::spawn_fn([&]() -> rt::Task<void> {
+    co_await c.wait_for_map();
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      co_await c.write(map->get_pools().begin()->first, "o", 0, {}, true);
+    });
+    ClientTester::age(c);
+    for (int i = 0; i < 5000 && !c.started; ++i) co_await r.sleep_for(1ms);
+    co_await r.sleep_for(100ms);
+    EXPECT_TRUE(c.started);
+    EXPECT_FALSE(c.finished);
+    c.stop();
+    r.stop();
+  });
+  r.run();
+  auto t0 = std::chrono::steady_clock::now();
+  c.shutdown();
+  EXPECT_LT(std::chrono::steady_clock::now() - t0, 5s);
+  EXPECT_TRUE(c.finished);
+  EXPECT_LT(c.result, 0);
 }
 }  // namespace
 
