@@ -925,8 +925,6 @@ TEST_F(OpTest, NotifyAckThroughAnotherObject) {
   });
 }
 
-// A lock has its owner's own address, also when it renews it on another
-// connection. Locks of older builds have the socket's.
 // Locks stored by older builds, with the client's socket address: 10.1.2.3:4000N/0.
 TEST_F(OpTest, LocksOfAnOlderBuild) {
   run([&]() -> rt::Task<void> {
@@ -1113,6 +1111,8 @@ TEST_F(OpTest, LocksOfAnOlderBuild) {
   });
 }
 
+// A lock has its owner's own address, also when it renews it on another
+// connection. Locks of older builds have the socket's.
 TEST_F(OpTest, LockHasTheClientsOwnAddress) {
   run([&]() -> rt::Task<void> {
     net::Msgr2Server srv(g_ctx.get(), nullptr, entity_name_t::OSD(0), entity_addrvec_t(),

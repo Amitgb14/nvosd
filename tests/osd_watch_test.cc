@@ -544,9 +544,6 @@ TEST_F(WatchTest, WatcherKeepsItsAddress) {
   });
 }
 
-// A dead, blocklisted client does not hold up a notify; a connected one is
-// told. Not another client with the same IP, nor one whose socket has the port
-// in the entry.
 // A watch whose message also wrote (an old lock's address), and was cancelled
 // by a new interval after the write was in the log: its ops do not run again.
 TEST_F(WatchTest, WatchesOfALoggedMessage) {
@@ -586,6 +583,9 @@ TEST_F(WatchTest, WatchesOfALoggedMessage) {
   });
 }
 
+// A dead, blocklisted client does not hold up a notify; a connected one is
+// told. Not another client with the same IP, nor one whose socket has the port
+// in the entry.
 TEST_F(WatchTest, BlocklistedWatchersAreDropped) {
   run([&]() -> rt::Task<void> {
     for (bool alive : {false, true}) {
