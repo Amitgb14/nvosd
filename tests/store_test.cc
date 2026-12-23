@@ -3167,6 +3167,31 @@ TEST_F(StoreCopiesTest, AnotherFormatOverAStoreIsRefused) {
     }
 }
 
+// nvosd-store PATH fsck [deep] [repair]
+TEST_F(StoreCopiesTest, ToolRepairsThem) {
+  auto tool = [&](const std::string& args) {
+    const int st = system((NVOSD_STORE_TOOL " " + path + " " + args + " > /dev/null 2>&1").c_str());
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+  };
+  for (unsigned shards : {1, 2}) {
+    constexpr uint64_t kSize = 64 << 20;
+    format(kSize, shards);
+    write("data");
+    const std::string good = raw(0);
+    EXPECT_EQ(tool("fsck"), 0);
+    put(0, std::string(kB, '\0'));
+    EXPECT_EQ(tool("fsck repare"), 2);
+    EXPECT_EQ(tool("fsck"), 1);
+    EXPECT_EQ(tool("fsck deep"), 1);
+    EXPECT_FALSE(raw(0) == good);
+    EXPECT_EQ(tool("fsck repair deep"), 0);
+    EXPECT_TRUE(raw(0) == good);
+    EXPECT_EQ(tool("fsck deep"), 0);
+    for (uint64_t a : places(0, kSize)) put(a, std::string(kB, '\0'));
+    EXPECT_EQ(tool("fsck repair"), 1);
+  }
+}
+
 // Nothing the store does reaches the copies, also when it is full.
 TEST_F(StoreCopiesTest, NothingElseIsWrittenThere) {
   for (unsigned shards : {1, 2}) {

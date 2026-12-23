@@ -2,6 +2,11 @@
 // as ceph-objectstore-tool does for BlueStore. For tests: corrupt a copy so
 // scrub has something to find.
 //   nvosd-store PATH list [POOL]                 objects (pool, name, snap, size, version)
+//   nvosd-store PATH fsck [deep] [repair]        check the store; deep: its data too;
+//                                                repair: write damaged copies of the
+//                                                superblock and shard table again, and
+//                                                remove objects in no collection.
+//                                                Exits with 1 if errors are left
 //   nvosd-store PATH corrupt POOL NAME [SNAP]    overwrite the first 16 bytes
 //                                                (a write: its checksum matches)
 //   nvosd-store PATH rot POOL NAME [SNAP]        change 16 bytes on the disk under
@@ -32,6 +37,7 @@ namespace {
 
 int usage() {
   std::cerr << "usage: nvosd-store PATH list [POOL]\n"
+               "       nvosd-store PATH fsck [deep] [repair]\n"
                "       nvosd-store PATH corrupt|rot|rm POOL NAME [SNAP]\n"
                "       nvosd-store PATH setattr|setomap POOL NAME KEY VAL\n";
   return 2;
@@ -54,6 +60,13 @@ int main(int argc, char** argv) {
   if (argc < 3) return usage();
   std::vector<std::string> a(argv + 1, argv + argc);
   const std::string path = a[0], cmd = a[1];
+  bool deep = false, repair = false;
+  if (cmd == "fsck")  // (before the store is opened, which writes to it)
+    for (size_t i = 2; i < a.size(); ++i) {
+      if (a[i] == "deep") deep = true;
+      else if (a[i] == "repair") repair = true;
+      else return usage();
+    }
   int rc = 0;
   rt::Reactor reactor;
   rt::spawn_fn([&]() -> rt::Task<void> {
@@ -89,6 +102,18 @@ int main(int argc, char** argv) {
                     << (o.snap == CEPH_NOSNAP ? std::string("head") : std::to_string(uint64_t(o.snap)))
                     << " size " << on->size << " v " << on->version << "\n";
         }
+      }
+      co_await close_all();
+      co_return;
+    }
+    if (cmd == "fsck") {
+      for (size_t i = 0; i < stores.size(); ++i) {
+        const auto r = co_await stores[i]->fsck(deep, repair);
+        for (auto& p : r.problems) std::cout << "shard " << i << ": " << p << "\n";
+        std::cout << "shard " << i << ": " << r.objects << " objects, " << r.copies
+                  << (r.copies == 1 ? " superblock (an older store: no copies), " : " superblocks, ") << r.errors
+                  << " errors, " << r.repaired << " repaired\n";
+        if (r.errors > r.repaired) rc = 1;
       }
       co_await close_all();
       co_return;
