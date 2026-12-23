@@ -92,6 +92,7 @@ class StagedCommit {
 
   // Removes the objects on the list, then the list, and gives meta its guard back.
   rt::Task<int> work_off(ghobject_t list) {
+    size_t most = SIZE_MAX;  // objects at a time
     for (;;) {
       ghobject_t meta;
       ceph::bufferlist guard;
@@ -122,7 +123,7 @@ class StagedCommit {
             auto q = b.cbegin();
             decode(o, q);
             bytes += Txn::op_bytes(o) + pair_bytes(k, 0);
-            if (!objects.empty() && bytes > step_ / 2) {
+            if (!objects.empty() && (bytes > step_ / 2 || objects.size() >= most)) {
               more = true;
               return false;
             }
@@ -145,9 +146,16 @@ class StagedCommit {
       } else {
         t.remove(list);
         if (whole) t.omap_setkeys(meta, {{guard_name, guard}});
-        t.on_applied = std::move(on_applied_);
+        t.on_applied = on_applied_;
       }
-      if (int r = co_await commit(std::move(t)); r < 0) co_return r;
+      const int r = co_await commit(std::move(t));
+      // Others can have filled the store since the list was made. It takes
+      // removals then too, but not many at once.
+      if (r == -ENOSPC && objects.size() > 1) {
+        most = objects.size() / 2;
+        continue;
+      }
+      if (r < 0) co_return r;
       if (!more) co_return 0;
     }
   }
@@ -210,7 +218,7 @@ class StagedCommit {
   struct Pairs {
     StagedCommit& c;
     ghobject_t o;
-    std::map<std::string, ceph::bufferlist> kv;
+    std::map<std::string, ceph::bufferlist> kv = {};
     uint64_t bytes = 0;
 
     uint64_t base() const { return Txn::kRecordBase + Txn::op_bytes(o) + Txn::op_bytes(ghobject_t()); }

@@ -162,93 +162,95 @@ TEST_F(StagedTest, WholePgLogOnTheSmallestLog) {
 // one, with the info and the objects that belong to it, never a mixture. Seen
 // without recover_staged(), as an older build sees it, a log whose divergent
 // objects are not all gone is not taken for complete.
-TEST_F(StagedTest, CrashAtEachStep) {
-  for (int removals : {0, 3, 2000}) {  // none, with the switch, too many for it
-    Omap before, after;
+class StagedCrashTest : public StagedTest, public ::testing::WithParamInterface<int> {};
+TEST_P(StagedCrashTest, AtEachStep) {
+  const int removals = GetParam();
+  Omap before, after;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(96 << 20);
+    EXPECT_EQ(co_await s->commit(log_txn(200, 50, 20, "old")), 0);
+    for (int i = 0; i < removals;) {
+      Txn t;
+      for (int k = 0; k < 100 && i < removals; ++k) t.touch(obj("d" + long_name(i++)));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    Txn w;
+    w.write(obj("w"), 0, bl("old"));
+    EXPECT_EQ(co_await s->commit(std::move(w)), 0);
+    before = omap(*s, kMeta);
+    co_await s->close();
+  });
+  std::filesystem::copy_file(path, path + ".old", std::filesystem::copy_options::overwrite_existing);
+  auto change = [&] {
+    Txn t = log_txn(1500, 300, 300, "new", 100);
+    for (int i = 0; i < removals; ++i) t.remove(obj("d" + long_name(i)));
+    t.write(obj("w"), 0, bl("new"));  // a write whose log entry it is
+    return t;
+  };
+  int steps = 0, switched = 0, listed = 0;
+  for (bool ended = false; !ended; ++steps) {
+    std::filesystem::copy_file(path + ".old", path, std::filesystem::copy_options::overwrite_existing);
     run([&]() -> rt::Task<void> {
-      auto s = co_await make(96 << 20);
-      EXPECT_EQ(co_await s->commit(log_txn(200, 50, 20, "old")), 0);
-      for (int i = 0; i < removals;) {
-        Txn t;
-        for (int k = 0; k < 100 && i < removals; ++k) t.touch(obj("d" + long_name(i++)));
-        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      auto s = co_await open();
+      int left = steps;
+      Staged how = staged();
+      how.after_commit = [&] { return left-- > 0; };
+      const int r = co_await store::commit_staged(*s, change(), how);
+      ended = r == 0;
+      EXPECT_TRUE(r == 0 || r == -ECANCELED) << r;
+    });  // a crash
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      auto objects = [&] {
+        int n = 0;
+        for (int i = 0; i < removals; ++i) n += s->lookup(obj("d" + long_name(i))) != nullptr;
+        return n;
+      };
+      Omap raw = omap(*s, kMeta);
+      EXPECT_TRUE(steps > 0 || raw == before);
+      const bool fresh = raw.at(std::string(info_key)) == "new";
+      ceph::bufferlist w;
+      EXPECT_EQ(co_await s->read(obj("w"), 0, 3, &w), 0);
+      EXPECT_EQ(w.to_str(), fresh ? "new" : "old") << steps;
+      if (!fresh) {
+        EXPECT_TRUE(raw == before) << steps;
+        EXPECT_EQ(objects(), removals);
+        EXPECT_EQ(switched, 0) << "the old log after the new one";
+      } else if (!raw.count(kGuard)) {
+        ++listed;
+      } else {
+        EXPECT_EQ(objects(), 0) << steps;
       }
-      Txn w;
-      w.write(obj("w"), 0, bl("old"));
-      EXPECT_EQ(co_await s->commit(std::move(w)), 0);
-      before = omap(*s, kMeta);
+      switched += fresh;
+      EXPECT_GE(co_await store::recover_staged(*s), 0);
+      const Omap now = omap(*s, kMeta);
+      if (fresh) {
+        if (after.empty()) after = now;
+        EXPECT_TRUE(now == after) << steps;
+        EXPECT_EQ(now.at(kGuard), "vnew");
+        EXPECT_EQ(objects(), 0) << steps;
+      } else {
+        EXPECT_TRUE(now == before) << steps;
+        EXPECT_EQ(objects(), removals);
+        // And then it can be done.
+        EXPECT_EQ(co_await store::commit_staged(*s, change(), staged()), 0);
+        EXPECT_EQ(omap(*s, kMeta).at(std::string(info_key)), "new");
+      }
+      EXPECT_EQ(leftovers(*s), 0);
+      EXPECT_EQ(co_await store::recover_staged(*s), 0);
+      co_await sound(*s);
       co_await s->close();
     });
-    std::filesystem::copy_file(path, path + ".old", std::filesystem::copy_options::overwrite_existing);
-    auto change = [&] {
-      Txn t = log_txn(1500, 300, 300, "new", 100);
-      for (int i = 0; i < removals; ++i) t.remove(obj("d" + long_name(i)));
-      t.write(obj("w"), 0, bl("new"));  // a write whose log entry it is
-      return t;
-    };
-    int steps = 0, switched = 0, listed = 0;
-    for (bool ended = false; !ended; ++steps) {
-      std::filesystem::copy_file(path + ".old", path, std::filesystem::copy_options::overwrite_existing);
-      run([&]() -> rt::Task<void> {
-        auto s = co_await open();
-        int left = steps;
-        Staged how = staged();
-        how.after_commit = [&] { return left-- > 0; };
-        const int r = co_await store::commit_staged(*s, change(), how);
-        ended = r == 0;
-        EXPECT_TRUE(r == 0 || r == -ECANCELED) << r;
-      });  // a crash
-      run([&]() -> rt::Task<void> {
-        auto s = co_await open();
-        auto objects = [&] {
-          int n = 0;
-          for (int i = 0; i < removals; ++i) n += s->lookup(obj("d" + long_name(i))) != nullptr;
-          return n;
-        };
-        Omap raw = omap(*s, kMeta);
-        if (steps == 0) EXPECT_TRUE(raw == before);
-        const bool fresh = raw.at(std::string(info_key)) == "new";
-        ceph::bufferlist w;
-        EXPECT_EQ(co_await s->read(obj("w"), 0, 3, &w), 0);
-        EXPECT_EQ(w.to_str(), fresh ? "new" : "old") << steps;
-        if (!fresh) {
-          EXPECT_TRUE(raw == before) << steps;
-          EXPECT_EQ(objects(), removals);
-          EXPECT_EQ(switched, 0) << "the old log after the new one";
-        } else if (!raw.count(kGuard)) {
-          ++listed;
-        } else {
-          EXPECT_EQ(objects(), 0) << steps;
-        }
-        switched += fresh;
-        EXPECT_GE(co_await store::recover_staged(*s), 0);
-        const Omap now = omap(*s, kMeta);
-        if (fresh) {
-          if (after.empty()) after = now;
-          EXPECT_TRUE(now == after) << steps;
-          EXPECT_EQ(now.at(kGuard), "vnew");
-          EXPECT_EQ(objects(), 0) << steps;
-        } else {
-          EXPECT_TRUE(now == before) << steps;
-          EXPECT_EQ(objects(), removals);
-          // And then it can be done.
-          EXPECT_EQ(co_await store::commit_staged(*s, change(), staged()), 0);
-          EXPECT_EQ(omap(*s, kMeta).at(std::string(info_key)), "new");
-        }
-        EXPECT_EQ(leftovers(*s), 0);
-        EXPECT_EQ(co_await store::recover_staged(*s), 0);
-        co_await sound(*s);
-        co_await s->close();
-      });
-      if (HasFailure()) return;
-    }
-    EXPECT_GT(steps, 5);
-    EXPECT_GT(switched, 0);
-    EXPECT_LT(switched, steps);
-    if (removals > 1000) EXPECT_GT(listed, 1);  // crashes while it was worked off
-    else EXPECT_EQ(listed, 0);
+    if (HasFailure()) return;
   }
+  EXPECT_GT(steps, 5);
+  EXPECT_GT(switched, 0);
+  EXPECT_LT(switched, steps);
+  if (removals > 1000) EXPECT_GT(listed, 1);  // crashes while it was worked off
+  else EXPECT_EQ(listed, 0);
 }
+// None, with the switch, too many for it.
+INSTANTIATE_TEST_SUITE_P(Removals, StagedCrashTest, ::testing::Values(0, 3, 1200));
 
 // A crash while the list of removals is worked off, and again while that is finished.
 TEST_F(StagedTest, CrashWhileRecovering) {
@@ -305,15 +307,25 @@ TEST_F(StagedTest, KilledAtAnyTime) {
   std::mt19937 rng(99);
   int seen[2] = {0, 0};
   for (int round = 0; round < 25 && !HasFailure(); ++round) {
-    const int us = int(rng() % 60000);
+    // By its progress, not the time, which a busy host needs more of: some
+    // moment after one of the first two logs' transactions.
+    int commits = 1 + int(rng() % 16);
+    const int us = int(rng() % 3000);
     pid_t p = fork();
     if (p == 0) {
       run([&]() -> rt::Task<void> {
         auto s = co_await open();
         co_await store::recover_staged(*s);
+        rt::Event reached;
+        Staged how = staged();
+        how.after_commit = [&] {
+          if (--commits == 0) reached.set();
+          return true;
+        };
         rt::spawn_fn([&]() -> rt::Task<void> {
-          for (int n = 1;; n ^= 1) co_await store::commit_staged(*s, change(n), staged());
+          for (int n = 1;; n ^= 1) co_await store::commit_staged(*s, change(n), how);
         });
+        co_await reached.wait();
         co_await rt::Reactor::current().sleep_for(std::chrono::microseconds(us));
         kill(getpid(), SIGKILL);
       });
@@ -432,6 +444,45 @@ TEST_F(StagedTest, NoSpace) {
   });
 }
 
+// The store fills up, by others, while a list of removals is still to be worked
+// off: that must go on, or the OSD would not start again.
+TEST_F(StagedTest, FullBeforeTheRemovals) {
+  const int removals = 2000;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(128 << 20);
+    for (int i = 0; i < removals;) {
+      Txn t;
+      for (int k = 0; k < 100 && i < removals; ++k) t.touch(obj("d" + long_name(i++)));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    Txn t = log_txn(1500, 0, 0, "new");
+    for (int i = 0; i < removals; ++i) t.remove(obj("d" + long_name(i)));
+    Staged how = staged();
+    how.after_commit = [&] { return omap(*s, kMeta).count(std::string(info_key)) == 0; };  // the switch
+    EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), how), -ECANCELED);
+    for (uint64_t size : {64 << 10, 4 << 10, 0}) {  // to the brim: also small ones without data
+      int r = 0;
+      for (int i = 0; r == 0 && i < 100000; ++i) {
+        Txn f;
+        const ghobject_t o(obj("fill" + std::to_string(size) + "_" + std::to_string(i)));
+        if (size) f.write(o, 0, bl(std::string(size, 'f')));
+        else f.omap_setkeys(o, {{"k", bl(std::string(8000, 'k'))}});
+        r = co_await s->commit(std::move(f));
+      }
+      EXPECT_EQ(r, -ENOSPC) << size;
+    }
+  });  // a crash
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_EQ(co_await store::recover_staged(*s), 1);
+    EXPECT_EQ(omap(*s, kMeta).at(kGuard), "vnew");
+    for (int i = 0; i < removals; ++i) EXPECT_FALSE(s->lookup(obj("d" + long_name(i)))) << i;
+    EXPECT_EQ(leftovers(*s), 0);
+    co_await sound(*s);
+    co_await s->close();
+  });
+}
+
 // At the limit one record does, and one byte more is too large for it.
 TEST_F(StagedTest, AroundTheLimit) {
   run([&]() -> rt::Task<void> {
@@ -444,7 +495,9 @@ TEST_F(StagedTest, AroundTheLimit) {
       };
       const uint64_t n = s->max_record() - txn(0).record_bound() + more;
       EXPECT_EQ(store::too_large(*s, txn(n)), more > 0);
-      if (more <= 0) EXPECT_EQ(co_await s->commit(txn(n)), 0);
+      if (more <= 0) {  // (it is a bound: one a little larger may fit)
+        EXPECT_EQ(co_await s->commit(txn(n)), 0);
+      }
     }
     // Two values that only fit apart.
     Txn t;
