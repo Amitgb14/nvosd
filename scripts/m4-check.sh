@@ -91,7 +91,7 @@ start() {
   shift
   scripts/test-cluster.sh nvosd-start "$id" "${BASE[@]}" "$@" >/dev/null || fail "osd.$id start"
 }
-start_small() { start "$1" "${SMALL[@]}"; }
+start_small() { local id=$1; shift; start "$id" "${SMALL[@]}" "$@"; }
 wait_clean() {
   local s re='^([0-9]+) pgs: ([0-9]+) active\+clean;'
   for _ in $(seq "${1:-300}"); do
