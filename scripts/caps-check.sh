@@ -2,20 +2,28 @@
 # Client capabilities on nvosd OSDs, with real cephx keys: read-only, one
 # pool, a namespace, an object prefix, class methods, pool tags, no caps,
 # profile rbd and rbd-read-only. What a key allows must work, what it does
-# not must fail with EPERM. Takes about a minute.
+# not must fail with EPERM. Then what no Ceph client sends (nvosd-bad-client):
+# acks through other objects, a PG's own object, messages cut short, another
+# client's id. Takes about a minute.
 #   scripts/caps-check.sh
 # Makes and deletes the pools capsa and capsb and the keys client.caps-*.
 # On OSDs with two or more cores it also covers ops passed between cores
 # (every object of a set that spreads over all PGs).
 set -euo pipefail
+cd "$(dirname "$0")/.."
+D=${NVOSD_CLUSTER:-build/cluster}
+bad=build/nvosd/tools/msgrtest/nvosd-bad-client
+[[ -x $bad ]] || { echo "$bad missing: build it first"; exit 1; }
 c() { timeout 60 podman exec -i nvosd-mon ceph "$@"; }
 clean_up() {
   for p in capsa capsb; do c osd pool rm $p $p --yes-i-really-really-mean-it; done
   for k in ro one ns pre clsr tag none rbd rbdro; do c auth rm client.caps-$k; done
   podman exec nvosd-mon sh -c 'rm -rf /tmp/caps'
+  rm -f "$hostkeys"
 } >/dev/null 2>&1
+hostkeys=$(mktemp)
 trap clean_up EXIT
-clean_up || true
+clean_up || true  # from an earlier run
 
 for p in capsa capsb; do c osd pool create $p 16 16 replicated --autoscale-mode=off >/dev/null 2>&1; done
 c osd pool application enable capsa rbd >/dev/null 2>&1
@@ -34,7 +42,8 @@ keys=$(key ro 'allow r pool=capsa'
   key rbdro 'profile rbd-read-only pool=capsa')
 podman exec -i nvosd-mon sh -c 'mkdir -p /tmp/caps; cat >/tmp/caps/keyring' <<<"$keys"
 
-timeout 300 podman exec -i nvosd-mon bash -s <<'IN'
+failed=0
+timeout 300 podman exec -i nvosd-mon bash -s <<'IN' || failed=1
 cd /tmp/caps
 bad=0
 as() { local k=$1 t=$2; shift 2; timeout 30 "$t" --id "caps-$k" --keyring /tmp/caps/keyring "$@"; }
@@ -140,6 +149,23 @@ PY
 then echo "ok   clsr cannot remove an object with a read method"
 else echo "FAIL a read method removed an object"; bad=1; fi
 
+# A write, then a method that throws on what it finds, with FAILOK: a success
+# means the write was done.
+if python3 - <<'PY'
+import rados, struct
+c = rados.Rados(conffile="/etc/ceph/ceph.conf"); c.connect(timeout=20); io = c.open_ioctx("capsa")
+with rados.WriteOpCtx() as op:
+    io.set_omap(op, ("id_x",), (b"junk",)); io.operate_write_op(op, "trash")
+with rados.WriteOpCtx() as op:
+    op.write_full(b"new")
+    op.execute("rbd", "trash_list", struct.pack("<IQ", 0, 10))
+    op.set_flags(2)  # LIBRADOS_OP_FLAG_FAILOK, of the call
+    io.operate_write_op(op, "trash")
+assert io.read("trash") == b"new", "the write was lost"
+PY
+then echo "ok   a write beside a failing method is kept"
+else echo "FAIL a write beside a failing method"; bad=1; fi
+
 # Objects in every PG, so on every core: one connection, many PGs.
 as one rados bench -p capsa 2 write -b 4096 -t 8 --no-cleanup --run-name r >/dev/null 2>&1 ||
   { echo "FAIL bench with the pool's key"; bad=1; }
@@ -151,4 +177,10 @@ n=0; for i in $(seq 24); do as ro rados -p capsa put "n$i" in >/dev/null 2>&1 &&
 [[ $(rados -p capsb get obj -) == data ]] || { echo "FAIL capsb changed"; bad=1; }
 exit $bad
 IN
+printf '%s\n' "$keys" >"$hostkeys"
+for t in ack pgmeta cut gid; do
+  timeout 60 "$bad" -c "$D/etc/ceph.conf" -k "$hostkeys" -n client.caps-one --pool capsa --test $t || failed=1
+done
+timeout 60 "$bad" -c "$D/etc/ceph.conf" -k "$hostkeys" -n client.caps-none --pool capsa --test held || failed=1
+(( failed == 0 )) || { echo "Caps check FAILED"; exit 1; }
 echo "Caps check passed"
