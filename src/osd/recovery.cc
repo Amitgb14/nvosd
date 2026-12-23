@@ -520,6 +520,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
     ps_.recover_got(oid, need, del, t);
     co_await commit(std::move(t));
     if (!live()) co_return kCancelled;
+    read_errors_.repaired(oid, whoami_.osd);  // (the others' only once they have it, too)
   }
 
   // 2. Each replica that misses it. (One that cannot store it does not keep it
@@ -646,7 +647,10 @@ rt::Task<void> PG::store_push(ceph::ref_t<MOSDPGPush> m) {
   epoch_t interval = ps_.get_info().history.same_interval_since;
   t.register_on_commit(new LambdaContext([osd, pgid, interval, m](int) {
     PG* pg = osd->find_pg(pgid);
-    if (pg && pg->ps_.get_info().history.same_interval_since == interval) pg->send_push_reply(m);
+    if (!pg || pg->ps_.get_info().history.same_interval_since != interval) return;
+    for (auto& p : m->pushes)  // stored now, not before: log the next error of ours again
+      if (!is_absent(p)) pg->read_errors_.repaired(p.soid, pg->whoami_.osd);
+    pg->send_push_reply(m);
   }));
   osd_.queue_transaction(*this, std::move(t));
 }
