@@ -665,10 +665,13 @@ keep that rule, and do it in several (`src/store/staged.h`):
 
 - *A crash* leaves the old log or the new one, with the info, missing set and
   objects that belong to it. What is left under the other name goes at the next
-  start. Without space it is refused in step 1, and the old log is there.
+  start. Without space it is refused in step 1, and the old log is there; but
+  the OSD stops, as with any commit of a PG that finds no space, until there is
+  room for a second log beside the first (some 40 MiB in the example).
 - *Divergent objects* to remove can be too many for step 2. Then their names go
   in a list, made like the log; it counts from step 2 on and is worked off in
-  batches, also after a crash. Until that is done the PG info lacks its version
+  batches, also after a crash, and on a store that is full by then (smaller
+  batches). Until that is done the PG info lacks its version
   key, so that no older build takes the PG for complete.
 - *Order*: the PG's later transactions wait until it is done (`PgCommits`);
   other PGs go on.
