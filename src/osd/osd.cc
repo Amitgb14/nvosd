@@ -209,7 +209,8 @@ void Osd::run(net::TcpListener* listener) {
   rt::spawn(memory_loop());
   load_pgs();
   if (shard_ == 0) {
-    mon_->subscribe_osdmap(map_ ? map_->get_epoch() + 1 : 0);  // boot follows
+    mon_->subscribe_osdmap(map_ ? map_->get_epoch() + 1 : 0);  // a new map is answered with a boot
+    rt::spawn(boot_loop());
     rt::spawn(beacon_loop());
     rt::spawn(stats_loop());
     rt::spawn(peers_->heartbeat_loop());
@@ -526,6 +527,26 @@ void Osd::send_boot() {
   };
   mon_->send(boot);
   boot_.boot_sent();
+  boot_retry_.sent(rt::Clock::now());
+}
+
+// Core 0. Boots when no new map will tell us to (see boot_retry.h).
+rt::Task<void> Osd::boot_loop() {
+  auto state = [this] {
+    return BootRetry::State{.up = up_, .leaving = boot_.leaving() || stopping_, .have = map_ ? map_->get_epoch() : 0,
+                            .may_boot = map_ && map_->exists(cfg_.whoami) && !map_->is_noup(cfg_.whoami)};
+  };
+  while (!stopping_) {
+    if (boot_retry_.ask(state(), rt::Clock::now()))
+      mon_->newest_osdmap([this, state](std::optional<uint64_t> newest) {
+        switch (boot_retry_.answered(state(), newest)) {
+          case BootRetry::Next::kNothing: break;
+          case BootRetry::Next::kGetMaps: mon_->subscribe_osdmap(map_ ? map_->get_epoch() + 1 : 0); break;
+          case BootRetry::Next::kBoot: send_boot(); break;
+        }
+      });
+    co_await reactor_.sleep_for(std::chrono::seconds(1));
+  }
 }
 
 // Snapshot trimming: once a snapshot is in the pool's removed-snaps queue,
