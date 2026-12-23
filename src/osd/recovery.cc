@@ -20,6 +20,7 @@
 #include "osd/op_ctx.h"
 #include "osd/osd.h"
 #include "osd/pg.h"
+#include "osd/pull.h"
 #include "osd/push.h"
 #include "store/ceph_txn.h"
 #include "store/store.h"
@@ -319,12 +320,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
       remove_with_clones(oid, t);
     } else {
       // A source may fail to read its copy, or not have it: try them all.
-      std::vector<pg_shard_t> sources;
-      for (auto& s : ps_.get_missing_loc().get_locations(oid))
-        if (s != whoami_) sources.push_back(s);
-      if (sources.empty()) co_return -EAGAIN;
-      bool got = false;
-      for (auto& from : sources) {
+      auto ask = [&](pg_shard_t from) -> rt::Task<PullResult> {
         auto m = ceph::make_message<MOSDPGPull>();
         m->from = whoami_;
         m->pgid = spg_t(pgid_.pgid, from.shard);
@@ -339,18 +335,32 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
         auto req = replies_.request({ReplyKind::kPull, from.osd, oid}, m->min_epoch);
         osd->send_to_osd(from.osd, m);
         auto reply = co_await req.reply();
-        if (!live() || !reply) co_return kCancelled;
+        if (!live() || !reply) co_return PullResult::kCancelled;
         const auto& pushes = static_cast<MOSDPGPush*>(reply.get())->pushes;
         if (carries_object(pushes)) {
           apply_pushes(pushes, t);
-          got = true;
-          break;
+          co_return PullResult::kGot;
         }
         std::cerr << "pg " << pgid_ << ": osd." << from.osd
                   << (unreadable(pushes) ? " cannot read " : " does not have ") << oid
                   << " to recover" << std::endl;
-      }
-      if (!got) co_return -EIO;
+        co_return PullResult::kNoCopy;
+      };
+      // As Ceph's on_failed_pull: that OSD misses the object too. It is no
+      // source any more, gets a copy below once we have one, and the object
+      // is unfound when nobody else has it.
+      auto drop = [&](pg_shard_t from) {
+        ps_.force_object_missing(from, oid, need);
+        if (ps_.get_missing_loc().is_unfound(oid)) {
+          std::cerr << "pg " << pgid_ << ": " << oid << " is unfound" << std::endl;
+          get_clog_error() << pgid_ << " " << oid << " is unfound: no OSD in reach has a good copy";
+        }
+        publish_stats_to_osd();
+      };
+      const PullResult r = co_await pull_from_any(
+          whoami_, [&] { return ps_.get_missing_loc().get_locations(oid); }, ask, drop);
+      if (r == PullResult::kCancelled) co_return kCancelled;
+      if (r != PullResult::kGot) co_return -EIO;
     }
     ps_.recover_got(oid, need, del, t);
     co_await commit(std::move(t));
