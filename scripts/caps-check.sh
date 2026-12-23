@@ -130,12 +130,13 @@ grep -q "NOTIFY cookie" w && echo "ok   the watcher got the notify" || { echo "F
 # whose ephemeral lock has expired: not for a key that may not write.
 rados -p capsa put eph in
 if python3 - <<'PY'
-import rados, struct, sys, time
+import atexit, rados, struct, sys, time
 def s(b): return struct.pack("<I", len(b)) + b
 def enc(b): return struct.pack("<BBI", 1, 1, len(b)) + b
 def io(**k):
-    c = rados.Rados(conffile="/etc/ceph/ceph.conf", **k); c.connect(timeout=20)
-    return c, c.open_ioctx("capsa")
+    c = rados.Rados(conffile="/etc/ceph/ceph.conf", **k); atexit.register(c.shutdown); c.connect(timeout=20)
+    x = c.open_ioctx("capsa"); atexit.register(x.close)
+    return c, x
 admin, a = io()
 clsr, r = io(name="client.caps-clsr", conf={"keyring": "/tmp/caps/keyring"})
 # name, type 3 (exclusive, ephemeral), cookie, tag, description, 1 s, flags
@@ -152,8 +153,9 @@ else echo "FAIL a read method removed an object"; bad=1; fi
 # A write, then a method that throws on what it finds, with FAILOK: a success
 # means the write was done.
 if python3 - <<'PY'
-import rados, struct
-c = rados.Rados(conffile="/etc/ceph/ceph.conf"); c.connect(timeout=20); io = c.open_ioctx("capsa")
+import atexit, rados, struct
+c = rados.Rados(conffile="/etc/ceph/ceph.conf"); atexit.register(c.shutdown); c.connect(timeout=20)
+io = c.open_ioctx("capsa"); atexit.register(io.close)
 with rados.WriteOpCtx() as op:
     io.set_omap(op, ("id_x",), (b"junk",)); io.operate_write_op(op, "trash")
 with rados.WriteOpCtx() as op:
@@ -170,8 +172,8 @@ else echo "FAIL a write beside a failing method"; bad=1; fi
 # nothing with the head: the snapshot must stay, also after the next write.
 if python3 - <<'PY'
 import atexit, rados
-c = rados.Rados(conffile="/etc/ceph/ceph.conf"); c.connect(timeout=20); io = c.open_ioctx("capsa")
-atexit.register(lambda: (io.close(), c.shutdown()))
+c = rados.Rados(conffile="/etc/ceph/ceph.conf"); atexit.register(c.shutdown); c.connect(timeout=20)
+io = c.open_ioctx("capsa"); atexit.register(io.close)
 io.write_full("recreated", b"snapped")
 snap = io.create_self_managed_snap()
 io.set_self_managed_snap_write([snap])

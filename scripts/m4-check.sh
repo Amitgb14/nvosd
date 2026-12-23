@@ -195,8 +195,8 @@ sys.exit(1)' "$pg" "$@" && return 0
 # Those of the object names on stdin that are in PG $pg.
 in_pg() {
   podman exec -i nvosd-mon python3 -c '
-import json, sys, rados
-io = rados.Rados(conffile="/etc/ceph/ceph.conf"); io.connect()
+import atexit, json, sys, rados
+io = rados.Rados(conffile="/etc/ceph/ceph.conf"); atexit.register(io.shutdown); io.connect()
 for n in sys.stdin.read().split():
     r, out, _ = io.mon_command(json.dumps({"prefix": "osd map", "pool": sys.argv[1], "object": n, "format": "json"}), b"")
     if json.loads(out)["pgid"] == sys.argv[2]: print(n)' $POOL "$pg"

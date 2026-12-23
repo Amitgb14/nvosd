@@ -8,14 +8,18 @@
 #   check   appends that first compare the object's start: they read, so each
 #           waits for the one before, most of them for the object's lock
 #   mixed   both in turn
-import json, os, socket, sys, time
+import atexit, json, os, socket, sys, time
 import rados
 
 pool, name, kind = sys.argv[1:4]
 N = 40  # more than the OSD lets commit at once on one object
 c = rados.Rados(conffile="/etc/ceph/ceph.conf")
+# On every way out, before the process takes its memory down: librados' threads
+# read its options, and one that finds them gone ends us with an exception.
+atexit.register(c.shutdown)
 c.connect()
 io = c.open_ioctx(pool)
+atexit.register(io.close)
 
 
 def osd_ports():

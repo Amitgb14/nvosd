@@ -5,14 +5,16 @@
 #   overwrite: random 4K-aligned offsets in 64 x 4 MiB objects
 #   read: random 4K-aligned reads in the 64 x 4 MiB objects of 'overwrite'
 # Objects created by 'write' are deleted at the end.
-import os, random, sys, time
+import atexit, os, random, sys, time
 import rados
 
 pool, secs, bs = sys.argv[1], float(sys.argv[2]), int(sys.argv[3])
 mode = sys.argv[4] if len(sys.argv) > 4 else "write"
 c = rados.Rados(conffile="/etc/ceph/ceph.conf")
+atexit.register(c.shutdown)  # also after an error
 c.connect()
 io = c.open_ioctx(pool)
+atexit.register(io.close)
 data = os.urandom(bs)
 lat = []
 prefix = f"lat_{os.getpid()}_"
@@ -47,5 +49,3 @@ print(f"{pool} {mode} bs={bs} ops={len(lat)} iops={len(lat)/secs:.0f} "
 if mode == "write":
     for j in range(i):
         io.remove_object(prefix + str(j))
-io.close()
-c.shutdown()
