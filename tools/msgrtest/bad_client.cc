@@ -2,7 +2,7 @@
 // it is refused and that the OSD goes on. For scripts/caps-check.sh.
 //
 // Usage: nvosd-bad-client [-c conf -k keyring -n client.NAME] --pool POOL [--test NAME]
-//   --test  one of: ack pgmeta cut gid (default: all four, with a key that
+//   --test  one of: ack pgmeta cut gid clone resend (default: all, with a key that
 //           has rwx on POOL), held (with a key without osd caps)
 // Prints a line per check; exit status 1 if one failed.
 #include <condition_variable>
@@ -87,16 +87,18 @@ struct BadClient {
     return hobject_t(object_t(name), "", CEPH_NOSNAP, pg.ps(), pool, "");
   }
   pg_t pg_of(uint32_t hash) { return map.raw_pg_to_pg(pg_t(hash, pool)); }
-  // A name in a PG of our OSD.
+  // A name in a PG of our OSD; in one PG for all prefixes, and so on one core.
   std::string name(const std::string& prefix) {
     for (int i = 0;; ++i) {
       std::string n = prefix + std::to_string(i);
-      if (map.get_pg_acting_primary(pg_of(object(n).get_hash())) == osd) return n;
+      if (pg_of(object(n).get_hash()) == pg_of(0)) return n;
     }
   }
-  ceph::ref_t<MOSDOp> msg(const hobject_t& o, pg_t pg, std::vector<OSDOp> ops, epoch_t e = 0) {
+  ceph::ref_t<MOSDOp> msg(const hobject_t& o, pg_t pg, std::vector<OSDOp> ops, epoch_t e = 0,
+                           int flags = 0) {
     spg_t s(pg);
-    auto m = ceph::make_message<MOSDOp>(0, ++tid, o, s, e ? e : map.get_epoch(), 0, CEPH_FEATURES_ALL);
+    auto m = ceph::make_message<MOSDOp>(0, ++tid, o, s, e ? e : map.get_epoch(), flags,
+                                        CEPH_FEATURES_ALL);
     m->ops = std::move(ops);
     return m;
   }
@@ -109,6 +111,15 @@ struct BadClient {
   int answer(ceph_tid_t t, std::chrono::milliseconds limit) {
     auto r = in.wait([&](Message& x) { return x.get_type() == CEPH_MSG_OSD_OPREPLY && x.get_tid() == t; }, limit);
     return r ? static_cast<MOSDOpReply&>(*r).get_result() : 1;
+  }
+  // What a read gives, or its error.
+  std::string read(ceph::ref_t<MOSDOp> m) {
+    const ceph_tid_t t = m->get_tid();
+    if (int r = ask(m); r < 0 || r == 1) return "error " + std::to_string(r);
+    auto rep = in.wait([&](Message& x) { return x.get_type() == CEPH_MSG_OSD_OPREPLY && x.get_tid() == t; }, 0ms);
+    std::vector<OSDOp> ops;
+    static_cast<MOSDOpReply&>(*rep).claim_ops(ops);
+    return ops.empty() ? "no data" : ops[0].outdata.to_str();
   }
   int on(const std::string& n, std::vector<OSDOp> ops) {
     auto o = object(n);
@@ -144,6 +155,77 @@ struct BadClient {
     result(!event(CEPH_WATCH_EVENT_NOTIFY_COMPLETE, 1s), "ack: not through another object");
     on(a, {k});
     result(bool(event(CEPH_WATCH_EVENT_NOTIFY_COMPLETE, 5s)), "ack: through its own object");
+  }
+
+  // Writes with a snap context that is not valid, with and without the
+  // message's WRITE flag: they put the head over a clone.
+  void test_clone() {
+    const std::string n = name("badclone");
+    auto send = [&](OSDOp x, snapid_t seq, std::vector<snapid_t> snaps, int flags) {
+      auto o = object(n);
+      auto m = msg(o, pg_of(o.get_hash()), {std::move(x)}, 0, flags);
+      m->set_snap_seq(seq);
+      m->set_snaps(snaps);
+      return ask(m);
+    };
+    auto full = [](const std::string& s) {
+      auto x = op(CEPH_OSD_OP_WRITEFULL);
+      x.op.extent.length = s.size();
+      x.indata.append(s);
+      return x;
+    };
+    auto clone = [&] {  // what snapshot 5 has
+      auto o = object(n);
+      o.snap = 5;
+      auto x = op(CEPH_OSD_OP_READ);
+      x.op.extent.length = 100;
+      return read(msg(o, pg_of(o.get_hash()), {x}));
+    };
+    on(n, {op(CEPH_OSD_OP_DELETE)});
+    // The head is left empty: set_id wants it so.
+    if (send(full("snapped"), 0, {}, CEPH_OSD_FLAG_WRITE) != 0 ||
+        send(full(""), 5, {5}, CEPH_OSD_FLAG_WRITE) != 0 || clone() != "snapped")
+      return result(false, "clone: setup");
+    auto call = op(CEPH_OSD_OP_CALL);
+    call.op.cls.class_len = 3;
+    call.op.cls.method_len = 6;
+    call.indata.append("rbdset_id");
+    ceph::encode(std::string("abc"), call.indata);
+    call.op.cls.indata_len = call.indata.length() - 9;
+    for (int flags : {0, int(CEPH_OSD_FLAG_WRITE)}) {
+      const std::string how = flags ? ", with the WRITE flag" : ", without the WRITE flag";
+      int r = send(call, 5, {100}, flags);
+      result(r == -EINVAL && clone() == "snapped", "clone: not overwritten by a class method" + how);
+      r = send(full("newhead"), 5, {100}, flags);
+      result(r == -EINVAL && clone() == "snapped", "clone: not overwritten by a write" + how);
+    }
+    result(send(call, 5, {5}, 0) == 0 && clone() == "snapped", "clone: a class method with a valid context works");
+  }
+
+  // One write sent twice, as after a lost reply: applied once.
+  void test_resend() {
+    for (int flags : {0, int(CEPH_OSD_FLAG_WRITE)}) {
+      const std::string n = name("badtwice");
+      on(n, {op(CEPH_OSD_OP_DELETE)});
+      auto o = object(n);
+      const ceph_tid_t t = ++tid;
+      auto once = [&] {
+        auto x = op(CEPH_OSD_OP_APPEND);
+        x.op.extent.length = 4;
+        x.indata.append("data");
+        auto m = msg(o, pg_of(o.get_hash()), {x}, 0, flags);
+        m->set_tid(t);
+        const int r = ask(m);
+        std::lock_guard l(in.m);
+        in.got.clear();
+        return r;
+      };
+      const bool ok = once() == 0 && once() == 0;
+      auto x = op(CEPH_OSD_OP_READ);
+      x.op.extent.length = 100;
+      result(ok && read(msg(o, pg_of(o.get_hash()), {x})) == "data",
+             std::string("resend: applied once, with") + (flags ? "" : "out") + " the WRITE flag");
+    }
   }
 
   // The PG's own object, and objects of other PGs.
@@ -264,6 +346,8 @@ int main(int argc, const char** argv) {
   if (all || test == "pgmeta") b.test_pgmeta();
   if (all || test == "cut") b.test_cut();
   if (all || test == "gid") b.test_gid();
+  if (all || test == "clone") b.test_clone();
+  if (all || test == "resend") b.test_resend();
   if (test == "held") b.test_held();
 
   msgr->shutdown();
