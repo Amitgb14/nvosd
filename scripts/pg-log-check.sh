@@ -10,13 +10,20 @@
 #   killed     SIGKILL of the OSD again and again while it writes such a log
 #   strays     backfill of an OSD that has 9000 objects deleted since (with a PG
 #              log of 20 entries): it removes them, more than fit in a transaction
+#   older      (only with OLD_NVOSD_OSD, a build from before this) SIGKILL while the
+#              divergent objects are removed, then a start of the older build: it
+#              stops and takes nothing for complete, and the new build goes on
 # At the end every copy is the same (deep scrub). About six minutes.
-#   scripts/pg-log-check.sh [behind|primary|divergent|killed|strays|all]   (default all)
+#   scripts/pg-log-check.sh [behind|primary|divergent|killed|strays|older|all] [OLD_NVOSD_OSD]
+# (default all; without an older build: all but that)
 # For a cluster of quickstart.sh --size 2 --cores 4.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
-[[ $WHAT =~ ^(behind|primary|divergent|killed|strays|all)$ ]] || { sed -n '2,17p' "$0"; exit 2; }
+[[ $WHAT =~ ^(behind|primary|divergent|killed|strays|older|all)$ ]] || { sed -n '2,21p' "$0"; exit 2; }
+OLD=${2:-}
+[[ $WHAT != older || -x $OLD ]] || { echo "older needs the older build's nvosd-osd"; exit 2; }
+D=${NVOSD_CLUSTER:-build/cluster}
 POOL=nvpglog
 FAST=(--osd-heartbeat-interval 1 --osd-heartbeat-grace 6)
 c() { timeout 60 podman exec nvosd-mon ceph "$@"; }
@@ -63,6 +70,7 @@ scrub() {
 affinity() { for o in "${OSDS[@]}"; do c osd primary-affinity "$o" "$([[ $o == "$1" ]] && echo 1 || echo 0)" >/dev/null 2>&1; done; }
 own_reporters=$(c config get mon mon_osd_min_down_reporters)
 clean_up() {
+  rm -f "$D"/osd/*/block.before
   c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1 || true
   c config set mon mon_osd_min_down_reporters "$own_reporters" >/dev/null 2>&1 || true
   for o in "${OSDS[@]}"; do c osd primary-affinity "$o" 1 >/dev/null 2>&1 || true; done
@@ -153,5 +161,45 @@ if [[ $WHAT == all || $WHAT == strays ]]; then
   py check after 100 || fail "strays: objects"
   py gone strays 9000 || fail "strays: objects that are to be gone"
   ok "9000 objects that a backfill removes"
+fi
+if [[ -n $OLD && ( $WHAT == all || $WHAT == older ) ]]; then
+  for o in "${OSDS[@]}"; do stop "$o"; done
+  for o in "${OSDS[@]}"; do start "$o"; done
+  wait_clean "the default log"
+  stop "$A"; stop "$B"
+  wait_active "osd.$X alone"
+  py make older 8000 || fail "writes to osd.$X alone"
+  stop "$X"
+  cp --sparse=always "$D/osd/$X/block" "$D/osd/$X/block.before"
+  start "$A"; start "$B"
+  c osd lost "$X" --yes-i-really-mean-it >/dev/null 2>&1
+  wait_active "without osd.$X"
+  py make kept2 100 || fail "writes without osd.$X"
+  # The removals take some tens of ms: try until the kill hits them. (Each time
+  # from the store as it was, or they would be done.)
+  hit=
+  for i in $(seq 25); do
+    start "$X"
+    for _ in $(seq 400); do (($(logged "$X"))) && break; sleep 0.02; done
+    for _ in $(seq $((i * 2))); do grep -q 'transactions: done' "build/osd$X.log" && break; sleep 0.01; done
+    kill -9 "$(cat "build/osd$X.pid")"
+    while alive "$X"; do sleep 0.05; done
+    NVOSD_OSD=$OLD scripts/test-cluster.sh nvosd-start "$X" "${FAST[@]}" >/dev/null 2>&1 || true
+    for _ in $(seq 20); do grep -q "incomplete PG info" "build/osd$X.log" && hit=$i && break; alive "$X" || break; sleep 0.1; done
+    [[ -z $hit ]] || break
+    stop "$X" || true
+    cp --sparse=always "$D/osd/$X/block.before" "$D/osd/$X/block"
+  done
+  [[ -n $hit ]] || fail "older: never killed during the removals"
+  for _ in $(seq 60); do alive "$X" || break; sleep 1; done
+  cp "build/osd$X.log" build/osd-older.log
+  ! alive "$X" || fail "older: the older build goes on without the PG"
+  start "$X"
+  grep -q "half written when the OSD stopped" "build/osd$X.log" || fail "older: the list was not there any more"
+  wait_clean older
+  scrub older
+  py check kept2 100 || fail "older: objects"
+  py gone older 8000 || fail "older: objects that are to be gone"
+  ok "an older build in between (kill $hit): $(grep -m1 'commit failed\|abort' build/osd-older.log | cut -c1-100)"
 fi
 echo "PG log check passed"
