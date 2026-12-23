@@ -52,9 +52,13 @@ inline std::optional<ReplyTag> tag_of(const MOSDPGPush& m) {
   if (m.pushes.empty()) return std::nullopt;
   return ReplyTag{{ReplyKind::kPull, m.from.osd, m.pushes.back().soid}, m.min_epoch};
 }
-// (See refusal() for the second of two.)
+// (See refusal() for what comes after the object.)
 inline bool push_refused(const MOSDPGPushReply& m) {
-  return m.replies.size() == 2 && m.replies.back().soid.is_max();
+  return m.replies.size() >= 2 && m.replies.back().soid.is_max();
+}
+// ... for want of room, which may come by itself; else for its size.
+inline bool refused_for_room(const MOSDPGPushReply& m) {
+  return push_refused(m) && m.replies.size() == 3;
 }
 inline std::optional<ReplyTag> tag_of(const MOSDPGPushReply& m) {
   if (m.replies.empty()) return std::nullopt;
@@ -99,14 +103,16 @@ inline ceph::ref_t<MOSDPGPushReply> answer(const MOSDPGPush& q, pg_shard_t me, e
   return r;
 }
 // The answer to a push that we cannot store, so that the primary does not wait
-// for one for ever. After the object it names one that does not exist. Builds
-// that do not know this look at the last one only, for which nobody waits:
+// for one for ever. After the object it names one that does not exist, twice if
+// there was no room, as opposed to a value too large for the log. Builds that
+// do not know this look at the last one only, for which nobody waits:
 // they never take it for "stored".
-inline ceph::ref_t<MOSDPGPushReply> refusal(const MOSDPGPush& q, pg_shard_t me, epoch_t now) {
+inline ceph::ref_t<MOSDPGPushReply> refusal(const MOSDPGPush& q, pg_shard_t me, epoch_t now,
+                                            bool no_room) {
   auto r = answer(q, me, now);
   PushReplyOp none;
   none.soid = hobject_t::get_max();
-  r->replies.push_back(none);
+  r->replies.insert(r->replies.end(), no_room ? 2 : 1, none);
   return r;
 }
 inline ceph::ref_t<MOSDPGRecoveryDeleteReply> answer(const MOSDPGRecoveryDelete& q, pg_shard_t me,

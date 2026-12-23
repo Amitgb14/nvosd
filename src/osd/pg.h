@@ -329,13 +329,17 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // store refused it.
   rt::Task<bool> restore_own_copy(const hobject_t& o, int* why = nullptr);
   // Write pushed objects (replacing ours) into t; *absent if the source
-  // did not have the object. What is too large for one transaction is queued
-  // here (place_pushes): queue t next, with nothing in between. False, with
-  // nothing done, if our store cannot take the object.
+  // did not have the object. If it is not too large for one transaction, that is
+  // all, with no wait. Else it is committed in pieces first, under another name
+  // (store_pieces), while the PG goes on with others. Then t is what puts it in
+  // place, as the PG is by now: queue it at once. Only for kYes; the others leave
+  // nothing (kCancelled: the PG changed, touch nothing).
+  enum class Stored { kYes, kTooLarge, kNoRoom, kCancelled };
   bool owns(const hobject_t& o) const;
-  bool apply_pushes(const std::vector<PushOp>& pushes, ObjectStore::Transaction& t,
-                    bool* absent = nullptr);
+  rt::Task<Stored> apply_pushes(const std::vector<PushOp>& pushes, ObjectStore::Transaction& t,
+                                bool* absent = nullptr);
   void remove_with_clones(const hobject_t& head, ObjectStore::Transaction& t);
+  rt::Task<void> store_push(ceph::ref_t<MOSDPGPush> m);
   void send_push_reply(ceph::ref_t<MOSDPGPush> m);
   bool push_stored(const hobject_t& oid, pg_shard_t peer, const Message& reply);
   // Recovery and backfill coroutines stop at an interval change (gen) or
@@ -374,6 +378,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   PeeringState ps_;
   std::optional<pg_stat_t> pg_stats_;
   int inflight_ = 0;
+  int placing_ = 0;  // apply_pushes() that have, or may have, an object under another name
   uint64_t renew_gen_ = 0, readable_gen_ = 0;
   bool flush_waiting_ = false;
   bool deleted_ = false;

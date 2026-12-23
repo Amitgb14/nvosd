@@ -609,17 +609,22 @@ Known limits:
 - **An object can be larger than that**, as clients write its omap bit by bit.
   Recovery and backfill then store it under a temporary name in several
   transactions, and the last one puts it in place of the old copy (and marks it
-  recovered). Pieces that a crash left are removed when the OSD starts. This
-  takes room for both copies for a while: an OSD without it refuses the object.
+  recovered). The pieces are committed one after another, for one push at a time
+  on each core, while the PG goes on with client writes to other objects. They
+  touch nothing but the temporary object: if one finds no space, or the PG
+  changes meanwhile, that object is removed and the old copy stays. After a crash
+  the next start removes it. This takes room for both copies for a while: an OSD
+  without it refuses the object. The last, small transaction and ordinary client
+  writes are not covered: without space their commit still stops the OSD (#98).
 - **An object that an OSD cannot store** has a single omap value or xattr that
   its log does not take, written before there were limits on OSDs with larger
   logs; or it is larger than a record and the OSD has no room for it beside the
   old copy. The OSD says so in the cluster log and to the primary (a push reply that
   older builds do not take for one: they wait, as before, until the PG's OSDs
   change). The primary goes on with the other objects and tries this one again
-  after 30 s, then after twice as long each time, up to 8 minutes; at once in a
-  new interval, and within 30 s after a write to the object. In a recovery, client ops on it wait, as for an unfound object. In
-  a backfill they run, and the target gets their log entries only, as for
+  every 30 s if there was no room; else after 30 s, then after twice as long each
+  time, up to 8 minutes; at once in a new interval, and within 30 s after a write
+  to the object. In a recovery, client ops on it wait, as for an unfound object. In a backfill they run, and the target gets their log entries only, as for
   any object that it does not have yet; it is not taken for complete before it
   has all. A repair leaves the error. The way out is a larger store for that
   OSD, or, during a backfill, to remove the value; not if a clone has it, too:

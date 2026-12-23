@@ -4655,14 +4655,6 @@ uint64_t Txn::record_bound() const {
   return n;
 }
 
-bool Store::has_room(uint64_t data, uint64_t extents, uint64_t keys, uint64_t bytes) {
-  Impl& m = *impl_;
-  if (m.have_room(data / kBlock + 2 * extents, keys + extents, bytes, false)) return true;
-  if (!m.failed && (!m.pending_free.empty() || m.index.frozen() || m.index.dirty()))
-    m.start_checkpoint();
-  return false;
-}
-
 double Store::used_ratio() const {
   const Impl& m = *impl_;
   return m.nblocks ? double(m.used_blocks) / double(m.nblocks) : 0;

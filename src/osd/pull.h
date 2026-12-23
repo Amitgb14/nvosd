@@ -13,6 +13,7 @@ enum class PullResult {
   kGot,
   kNoCopy,     // asked: that OSD does not have the object; pull_from_any: no OSD
                // that should have it is left
+  kNotStored,  // it sent the object, but we cannot store it: no use to ask others
   kReadError,  // that OSD has it but could not read it (now); pull_from_any:
                // so it was with every OSD that has it
   kCancelled,  // the PG changed: stop, and touch nothing
