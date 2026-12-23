@@ -35,11 +35,15 @@ until_() {  # until_ SECONDS WHAT COMMAND...
   for ((; n > 0; n--)); do "$@" && return 0; all_up "$what"; sleep 1; done
   fail "$what: not in time ($*)"
 }
-pg_is() {  # pg_is PRIMARY PATTERN: the PG's primary and state
-  c pg ls-by-pool $POOL -f json 2>/dev/null | python3 -I -c '
+# pg_is PRIMARY PATTERN: the PG's primary and state. Only as reported since all
+# three OSDs are up: the monitor still has the state from before a restart.
+pg_is() {
+  { c osd dump -f json; echo; c pg ls-by-pool $POOL -f json; } 2>/dev/null | python3 -I -c '
 import json, re, sys
-p = json.load(sys.stdin)["pg_stats"][0]
-sys.exit(not (p["acting_primary"] == int(sys.argv[1]) and len(p["acting"]) == 3 and re.fullmatch(sys.argv[2], p["state"])))' "$1" "$2" 2>/dev/null
+osds, pgs = [json.loads(x) for x in sys.stdin.read().split("\n") if x.strip()]
+p = pgs["pg_stats"][0]
+ups = [o["up_from"] for o in osds["osds"] if o["osd"] in p["acting"] and o["up"]]
+sys.exit(not (len(ups) == 3 and int(p["reported_epoch"]) >= max(ups) and p["acting_primary"] == int(sys.argv[1]) and len(p["acting"]) == 3 and re.fullmatch(sys.argv[2], p["state"])))' "$1" "$2" 2>/dev/null
 }
 clean() { pg_is "$1" 'active\+clean'; }
 log_has() { grep -q -- "$2" "build/osd$1.log"; }
