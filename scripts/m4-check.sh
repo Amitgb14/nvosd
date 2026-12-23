@@ -39,6 +39,10 @@
 #             cluster's own setting is put back, also after a failure.
 # The OSDs run with a 20-entry PG log during the check (so backfill is
 # reachable) and are restarted with their usual settings at the end.
+# M4_CUT=N: the OSDs cut the connections between them, at both ends, one in N
+# times that they read or write one (nvosd-osd --inject-socket-failures), in
+# whatever part runs: during peering, writes, recovery, backfill and scrub. 100
+# is a cut every second or so. Default 0: never.
 #   scripts/m4-check.sh [recovery|backfill|crash|outage|scrub|readerr|absent|resend|thrash|all]   (default all)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -46,6 +50,14 @@ WHAT=${1:-all}
 POOL=nvrec
 BASE=(--osd-heartbeat-interval 1 --osd-heartbeat-grace 6)
 SMALL=(--osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1)
+M4_CUT=${M4_CUT:-0} cuts=0
+[[ $M4_CUT =~ ^[0-9]+$ ]] || { echo "M4_CUT must be a number"; exit 1; }
+((10#$M4_CUT == 0)) || SMALL+=(--inject-socket-failures "$M4_CUT")
+count_cuts() {  # of osd.$1 since its start (which empties the log)
+  local n
+  n=$(grep -c "^cut the connection" "build/osd$1.log" 2>/dev/null || true)
+  cuts=$((cuts + ${n:-0}))
+}
 c() { timeout 120 podman exec nvosd-mon ceph "$@"; }
 # The nvosd OSDs: M4_OSDS, else the cluster's CRUSH class nvosd (needs 3).
 read -r -a OSDS <<<"${M4_OSDS:-$(c osd crush class ls-osd nvosd 2>/dev/null | tr '\n' ' ')}"
@@ -57,6 +69,7 @@ fail() { echo "FAIL $*"; exit 1; }
 stop() {  # a clean stop: the map must have it down once it is gone
   local dump
   scripts/test-cluster.sh nvosd-stop "$1" >/dev/null
+  count_cuts "$1"
   dump=$(c osd dump) || fail "ceph osd dump"
   ! grep -q "^osd\.$1 up " <<<"$dump" || fail "osd.$1 is still up after a clean stop"
 }
@@ -65,6 +78,7 @@ kill9() {  # SIGKILL, and wait until it is gone
   pid=$(cat "build/osd$1.pid")
   kill -9 "$pid" 2>/dev/null || return 0
   while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+  count_cuts "$1"
 }
 start() {
   local id=$1
@@ -562,4 +576,8 @@ fi
 
 for o in "${OSDS[@]}"; do stop "$o"; start "$o"; done
 wait_clean || fail "not clean at the end"
+if ((10#$M4_CUT > 0)); then
+  ((cuts > 0)) || fail "no connection was cut, in spite of M4_CUT=$M4_CUT"
+  ok "all of it while connections between OSDs were cut ($cuts times)"
+fi
 echo "M4 check passed"

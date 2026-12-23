@@ -40,6 +40,8 @@ class TcpStream {
   // bl. Returns true when bl is empty. Throws NetError on a broken socket.
   bool try_write(ceph::bufferlist& bl);
   void close();
+  // Close with a reset (RST): what is under way in either direction is lost.
+  void abort();
 
  private:
   rt::Task<void> fill();  // at least one more byte into the receive buffer

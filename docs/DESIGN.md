@@ -20,7 +20,7 @@ in `bench/results/`.
 | Checksums | crc32c per 4K block, checked on every read | crc32c per data extent in the log record, checked at replay, and handed to the messenger with whole-extent reads so frames need no second pass. Not checked on client reads yet; deep scrub reads every copy from the disk, checks it against these checksums and compares the replicas. |
 | Durability | PLP NVMe only, no flush | Three modes: PLP and lab (no flushes), flush (group `fdatasync`). |
 | Full device | Reserves for peering and deletes | The OSD reports its fullest core's region to the cluster, and drops client writes (not deletes) past `osd_failsafe_full_ratio`, as classic OSDs do; those the client would not send again get ENOSPC. It reports nearfull, backfillfull and full to the monitors (`MOSDFull`), so `ceph health` shows OSD_NEARFULL/OSD_FULL and pools are flagged full as with classic OSDs. The index takes its space from the same region as the data and counts as used. The store keeps some of the region (1/64, at most 16 MiB, or more when index entries are large) for checkpoints, and half of that for small commits: past it a commit gets -ENOSPC, and deletes are still taken. |
-| Network | msgr2 on io_uring sockets | Own msgr2 server on the reactor using Ceph's frame code; monitor traffic on Ceph's `MonClient` and `AsyncMessenger`. |
+| Network | msgr2 on io_uring sockets | Own msgr2 server on the reactor using Ceph's frame code; between OSDs, sessions that survive a connection reset (see "Connections between OSDs"); monitor traffic on Ceph's `MonClient` and `AsyncMessenger`. |
 | Replication | Primary-copy, replicas sent first | As designed: one `MOSDRepOp`, built once, sent to both replicas before the local commit; ack after all copies are durable. Up to 4 plain writes to one object commit at once (pipelined); readers, class calls and other ops wait for them. (Class calls were pipelined until 7ea4cc1, which left rbd object maps invalid under load.) |
 | Client fan-out (M5) | Replicas ack the client | Done: with our client, each replica acks the client directly, one network hop less per write. |
 | RDMA (M5) | Replica traffic over RDMA | Not started. |
@@ -28,7 +28,7 @@ in `bench/results/`.
 | Object classes | Stock `libcls_rbd` and `libcls_lock` | As designed (M3): the object-class host loads the stock libraries; omap, xattrs and watch/notify work, so librbd runs on nvosd. |
 | Client capabilities | cephx caps enforced as `ceph-osd` does | Every client op is checked against its key's osd caps with Ceph's `OSDCap` (`src/osd/op_caps.cc`); refused ops get EPERM, and caps that are missing or do not parse allow nothing. Stricter than `ceph-osd` here: a grant with an object prefix never allows a listing, whatever locator key the client sends; a client's id must be its ticket's; op codes that neither read nor write need a write cap; caps followed by other bytes count as broken. A connection keeps the caps it was opened with, as with classic OSDs. Whatever the caps, a client cannot reach a PG's own object (empty name), write at a snapshot or over a clone, answer a notify through another object, or use another client's id. Whether a message writes is decided by its ops, never by `CEPH_OSD_FLAG_WRITE`, also for duplicates, scrub and a full store. Classes must be in `osd_class_load_list`, read when the first class is called: a change needs a restart. |
 | Placement | CRUSH as classic OSDs | `crush_location` and `osd_crush_update_on_start` honoured at start, so a restarted OSD stays where it was put. |
-| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (18), msgr2 against misbehaving peers (7), client capabilities and what no client may do (34), OSD placement and full state (8), heartbeats (8), booting (20), objects as recovery sends them (8), which reply answers which recovery or scrub request (18), which OSD an object is pulled from, and when again (15), the order of ops that wait (16), scrub's comparison (5) and store (82: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/caps-check.sh` (client capabilities), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
+| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (18), msgr2 against misbehaving peers and its sessions (12), messages between OSDs while connections are cut (31), client capabilities and what no client may do (34), OSD placement and full state (8), heartbeats (8), booting (20), objects as recovery sends them (8), which reply answers which recovery or scrub request (18), which OSD an object is pulled from, and when again (15), the order of ops that wait (16), scrub's comparison (5) and store (82: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/caps-check.sh` (client capabilities), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
 | Memory allocator | Not specified | tcmalloc, as `ceph-osd` uses. |
 
 | Milestone | State |
@@ -258,11 +258,12 @@ nobody has yet run them from scratch on another machine.
 | --- | --- | --- |
 | Mixed clusters | `scripts/mixed-check.sh` | a pool moved between nvosd and BlueStore OSDs waits, nothing crashes, and it comes back with its data |
 | Unit tests | `rt_test`, `store_test` | runtime and store, including crash and replay |
+| Connections between OSDs | `osd_peers_test`, `net_test` | no message lost, repeated or out of order while connections are cut |
 | Scripts | `tests/scripts_test.sh` (in `ctest`) | `test-cluster.sh` and `m4-check.sh` report failures and never delete a running OSD's store; against stubs, no cluster needed |
 | Placement | `scripts/m0-check.sh` | CRUSH placement matches Ceph's |
 | Client capabilities | `scripts/caps-check.sh` | with real cephx keys (read-only, one pool, namespace, object prefix, class methods, pool tag, `profile rbd`): what a key allows works, the rest gets EPERM; and `nvosd-bad-client` sends what no Ceph client would (messages cut short, a PG's own object, another client's id, a write over a clone) |
 | RBD | `scripts/m3-check.sh` (pools `nvrbd`, `nvsnap`) | librbd, locks, watch/notify, snapshots |
-| Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9 of one OSD and of all at once, scrub, a primary with unreadable copies, a recovery source without the object, resent writes, thrash (with `mon_osd_min_down_reporters` at 1 meanwhile, put back after); every object checked against a model |
+| Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9 of one OSD and of all at once, scrub, a primary with unreadable copies, a recovery source without the object, resent writes, thrash (with `mon_osd_min_down_reporters` at 1 meanwhile, put back after); every object checked against a model. With `M4_CUT=100` the OSDs also cut the connections between them at random meanwhile |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
 | Fan-out | `build/nvosd/tools/bench/nvosd-bench --pool nv3 --qd 1 --mode both` | with and without client fan-out |
 | Load | `rados bench`, `rbd bench` | throughput; deep-scrub the pool afterwards |
@@ -573,6 +574,86 @@ Known limits:
     and the primary only orders it; saves one network trip.
   - **RDMA** for replica traffic, then one-sided writes into the replica's
     log.
+
+### Connections between OSDs
+
+`PeeringState` and the PG code count on Ceph's lossless connections: what an
+OSD sends to another arrives, once and in order, or the peer is marked down and
+the PG has a new interval. Until #8 our connections were lossy, as a client's
+are. After a reset only the primary's replica ops were sent again; a lost
+notify, log, push, scan or scrub map left the PG waiting until its next
+interval. There were two ways to mend that:
+
+| | A session that outlives its connections (chosen) | A resend path for each kind of message |
+| --- | --- | --- |
+| Where | Once, in the messenger (`net/session.h`, `osd/peers.cc`) | In peering, recovery, backfill, scrub, and the replica's replies: about twenty kinds of message, and each new one |
+| Peering | `PeeringState` stays as it is in Ceph | Its events may not come twice or out of order, so it needs its own numbers and duplicate checks: a change to Ceph's code |
+| Detecting a loss | The receiver says how far it got | A timeout for each kind, too short under load or too long to wait for |
+| Duplicates | Dropped by sequence number | Each handler must recognise them |
+| Cost | Sent messages are kept until acknowledged; a small ACK frame per 64 messages, 1 MiB or 100 ms | None while nothing fails |
+| Testing | One place, where the connection can be cut at every byte | Every kind, at every step |
+
+How it works:
+
+- What the PGs send to a peer, replies included, goes out on a connection that
+  the sender made. So there is one session per direction and per sending core,
+  and two OSDs that connect to each other at the same moment do not collide.
+- The sender keeps each message until it is acknowledged. After a reset it
+  connects again, at once and then every 100 ms to 1 s, and the receiver says
+  how far it got (msgr2's `SESSION_RECONNECT`). An idle connection is made
+  again only when there is something to send.
+- The receiver's cores share the sessions, since any of them may serve the next
+  connection. That one takes the session over and closes the last one, also
+  when nobody noticed that the last one was dead.
+- Messages for one PG run in the order they were sent, also when the session
+  moves to another core between two of them (which happens when the two OSDs
+  have different numbers of cores). A core runs a message at once if the PG is
+  its own, and else `post()`s it to the PG's core, in both cases with the
+  session locked. Taking the session over needs the same lock, and from then on
+  the old connection adds nothing, not even what it has already received. So
+  the old core is done with message N, run or posted, before the new one can
+  have N+1. What keeps the order from there on:
+
+  | The PG's core is | N was | N+1 is | Kept by |
+  | --- | --- | --- | --- |
+  | the old one | run at once | posted | the lock: N has run before the takeover |
+  | the new one | posted | run at once | the new core first runs what was posted to it before the takeover, and only then answers the handshake and reads (`run_posted_first`) |
+  | a third one | posted | posted | the lock and the queue: N was posted first, and posts run in their order |
+  | both, the session stays | run at once | run at once | one connection takes over from another on the same core, one after the other |
+
+  Several takeovers in a row are the same: whatever an earlier core had, it ran
+  or posted before the last one got the lock. The same holds when a new session
+  replaces the last one of its sender.
+- A session is with one process: the address has its nonce. An OSD that has
+  restarted gets nothing that was meant for the one before it.
+- The sender drops what it holds when its map says that the peer is down or
+  has moved, or that it came up again itself. The PGs have a new interval then.
+- Only an OSD that authenticated with its own key is granted a session.
+- Heartbeats stay lossy: a late ping is worth nothing.
+- A message that does not decode is logged and skipped. Sent again it would be
+  the same, and hold up all that follow.
+
+Upgrades: an OSD asks for a session with a flag in msgr2's ident frame that
+older builds ignore. To and from those, connections are lossy as before, and
+the primary sends its replica ops again; so the hangs of #8 can still happen
+until all OSDs are upgraded. Nothing on the disk changes, and going back to an
+older build is possible.
+
+Limits:
+
+- What is held for a peer that cannot be reached, but is up in the map, has no
+  limit of its own. The clients' ops in flight bound it, and it is freed when
+  the peer is marked down.
+- A connection that dies without a reset is noticed only when TCP gives up, or
+  when missed heartbeats get the peer marked down.
+- If the receiver no longer has the session while both are up, what was held is
+  lost, and only replica ops are sent again. It forgets a session only after 15
+  minutes without a connection, and then only if its map does not have the
+  sender at that address.
+
+`nvosd-osd --inject-socket-failures N` cuts connections between OSDs, one in N
+times that it reads or writes one (Ceph's `ms_inject_socket_failures`). It is
+off by default, and for tests only.
 
 ## Testing correctness
 

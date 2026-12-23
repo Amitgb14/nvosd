@@ -133,7 +133,8 @@ case $1 in
     /usr/bin/sleep 300 >/dev/null 2>&1 &
     echo $! >"build/osd$id.pid"; echo $! >>"$ST/procs"
     echo "osd.$id is up in epoch 9" >"build/osd$id.log"
-    echo x >>"$ST/starts"
+    echo x >>"$ST/starts"; echo "$*" >>"$ST/start_args"
+    [[ " $* " == *" --inject-socket-failures "* && ! -f $ST/no_cuts ]] && echo "cut the connection to osd.1 (injected)" >>"build/osd$id.log"
     case $(cat "$ST/backfill" 2>/dev/null) in
       others) for o in "$ST"/up/*; do [[ -f $o ]] && echo "1.0 backfill done" >>"build/osd${o##*/}.log"; done ;;
       self) echo "1.0 backfill done" >>"build/osd$id.log" ;;
@@ -168,7 +169,7 @@ fresh() {  # a new root, with an empty stub cluster
   echo 1 >"$ST/mgr_epoch"; echo false >"$ST/mgr_available"; : >"$ST/config"; : >"$ST/calls"
 }
 export PATH=$top/bin:$PATH
-unset RT IMAGE MON_PORT M4_OSDS THRASH SEED
+unset RT IMAGE MON_PORT M4_OSDS THRASH SEED M4_CUT
 tc() { timeout 60 "$R/scripts/test-cluster.sh" "$@" >"$ST/out" 2>&1; rc=$?; }
 m4() {
   { (echo "$BASHPID" >"$ST/m4.pid"; exec "$R/scripts/m4-check.sh" "$@") >"$ST/out" 2>&1; } 2>/dev/null  # ("Terminated")
@@ -455,6 +456,21 @@ t_thrash_reporters_overridden() {
   : >"$ST/config"; touch "$ST/config_fails"
   m4 thrash; expect 1 "thrash, the setting cannot be read"
   [[ -z $(reporters) ]] || no "changed what it could not read"
+}
+t_cut_connections() {
+  local v
+  use_fake_cluster
+  m4 none; expect 0 "m4-check"
+  ! grep -q -- --inject "$ST/start_args" || no "cuts connections by default"
+  M4_CUT=0 m4 none; expect 0 "M4_CUT=0"
+  ! grep -q -- --inject "$ST/start_args" || no "cuts connections with M4_CUT=0"
+  : >"$ST/start_args"
+  M4_CUT=100 m4 none; expect 0 "M4_CUT=100"; says "were cut (3 times)"
+  [[ $(grep -c -- "--inject-socket-failures 100" "$ST/start_args") == 3 ]] || no "not for each OSD"
+  ! tail -3 "$ST/start_args" | grep -q -- --inject || no "still cut after the check"
+  touch "$ST/no_cuts"
+  M4_CUT=100 m4 none; expect 1 "no cuts"; says "no connection was cut"
+  for v in -1 x 1.5; do M4_CUT=$v m4 none; expect 1 "M4_CUT=$v"; says "must be a number"; done
 }
 t_other_checks_leave_reporters() {
   use_fake_cluster

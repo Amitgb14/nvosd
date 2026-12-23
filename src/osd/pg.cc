@@ -814,7 +814,7 @@ void PG::handle_repop(ceph::ref_t<MOSDRepOp> m) {
   if (deleted_ || m->map_epoch < ps_.get_info().history.same_interval_since) return;  // old interval
   int primary = m->get_source().num();
   if (ps_.get_primary().osd != primary) return;
-  // Resent after a connection reset: in flight here (its reply follows its
+  // Resent after a reset of a connection without a session: in flight here (its reply follows its
   // commit) or done.
   if (m->version <= ps_.get_info().last_update) {
     if (!replica_inflight_.count(m->version)) reply_repop(m, ps_.get_info().last_complete);

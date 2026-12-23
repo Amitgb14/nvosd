@@ -1,10 +1,16 @@
 // Connections to peer OSDs, heartbeats and failure reports.
 //
-// Each OSD sends requests (peering messages, replica ops, pings) on the
-// connection it opened to the peer, and replies on the connection the
-// request came in on (as Ceph does). Connections are lossy: when one fails,
-// queued messages are lost, and on_reset tells the OSD so it can resend
-// what must be resent (replica ops) on a new connection.
+// Each OSD sends everything for a peer on the connection it opened to it,
+// replies too; only the reply to a ping goes back on the connection the ping
+// came in on. What PGs send each other travels in a session (net/session.h): a
+// connection that fails is made again and loses nothing, for as long as our map
+// has the peer up at the same address. When it is down or has moved, what was
+// held for it is dropped: the PGs we share have a new interval then.
+//
+// Lossy are the connections for heartbeats (as Ceph's: a late ping is worth
+// nothing), and those to a peer of an older build, which knows no sessions:
+// when one of those fails, on_reset tells the OSD, which sends replica ops
+// again.
 //
 // Heartbeats follow Ceph's: MOSDPing PING / PING_REPLY every
 // osd_heartbeat_interval to every heartbeat peer; no reply for
@@ -12,7 +18,6 @@
 // FLAG_ALIVE if replies resume). The stamps feed PeeringState's read leases.
 #pragma once
 
-#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -63,8 +68,7 @@ class Peers {
   enum Channel { kCluster = 0, kHeartbeat = 1 };
 
   // Send to a peer OSD on our connection to it (connects if needed; the
-  // message waits in a queue meanwhile). Dropped if the peer is down in
-  // our map.
+  // message waits meanwhile). Dropped if the peer is down in our map.
   void send(int osd, ceph::ref_t<Message> m, Channel ch = kCluster);
   // We are core `core` of `cores`: connect from ports that make the peer
   // serve our connections on its core of the same number.
@@ -86,21 +90,28 @@ class Peers {
 
   ceph::signedspan mnow() const { return hb_.mnow(); }
 
-  // A connection to osd closed; messages queued on it may be lost.
+  // Messages sent to osd may be lost: a lossy connection closed, or the peer
+  // does not know our session any more.
   std::function<void(int osd)> on_reset;
 
   struct Stats {
     uint64_t connects = 0, connect_failures = 0, resets = 0, failures_reported = 0;
   };
   const Stats& stats() const { return stats_; }
+  // Messages kept for osd, which it may not have.
+  size_t held(int osd, Channel ch = kCluster) const {
+    auto it = peers_.find(osd);
+    return it == peers_.end() || !it->second.ch[ch].out ? 0 : it->second.ch[ch].out->held();
+  }
 
  private:
   struct Chan {
+    std::shared_ptr<net::OutSession> out;  // since the first message
     std::shared_ptr<net::Msgr2Conn> conn;
-    entity_addr_t addr;  // what conn is connected to
+    entity_addr_t addr;  // the peer's, that out is for
     bool connecting = false;
-    uint64_t gen = 0;  // bumped when the connection is dropped
-    std::deque<ceph::ref_t<Message>> queue;
+    unsigned failures = 0;  // to connect, or connections that brought nothing over
+    uint64_t progress = 0;  // of out, before conn was made (the handshake tells of some)
   };
   struct Peer {
     Chan ch[2];
@@ -112,8 +123,9 @@ class Peers {
   };
   Peer& peer(int osd);
   void drop(Chan& c);
+  void on_close(int osd, Channel ch, net::Msgr2Conn* c);
   entity_addr_t addr_of(int osd, Channel ch) const;
-  rt::Task<void> connect(int osd, Channel ch, uint64_t gen);
+  rt::Task<void> connect(int osd, Channel ch, std::shared_ptr<net::OutSession> out);
   std::set<int> hb_targets() const;
   void check_failures(rt::Clock::time_point now);
   void send_alive(int osd);
