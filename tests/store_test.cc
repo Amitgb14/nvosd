@@ -946,6 +946,47 @@ TEST_F(StoreTest, SharedRecordsOnASmallLogMatchModel) {
   }
 }
 
+// Small writes stay in the log until a checkpoint. One that a later write
+// splits has two pieces in a block there, counted as any shared block is. fsck
+// did not see those pieces, but checked the count if clones shared data in the
+// same group of 128 blocks: the log's end and the data's start are in one.
+TEST_F(StoreTest, FsckCountsPiecesInTheLog) {
+  opts.log_size = 1 << 20;
+  opts.inline_max = 4096;
+  opts.idle_ckpt_ms = 0;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    const coll_t c = pg_coll(0);
+    Txn t;
+    t.create_collection(c, 0);
+    for (int i = 0; i < 8; ++i) {  // the first data blocks
+      t.write(obj("d" + std::to_string(i)), 0, bl(std::string(64 << 10, 'd')));
+      t.clone(obj("d" + std::to_string(i)), obj("e" + std::to_string(i)));
+    }
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    const std::string want = std::string(1000, 'a') + std::string(10, 'b') + std::string(3086, 'a');
+    int split = 0;
+    for (int i = 0; i < 300; ++i) {  // all over the log, more than once
+      const auto o = obj("s" + std::to_string(i % 5));
+      Txn w, over;
+      w.write(o, 0, bl(std::string(4096, 'a')));
+      EXPECT_EQ(co_await s->commit(std::move(w)), 0);
+      over.write(o, 1000, bl(std::string(10, 'b')));
+      EXPECT_EQ(co_await s->commit(std::move(over)), 0);
+      split += s->lookup(o)->extents.size() == 3;
+      auto r = co_await s->fsck(false);
+      EXPECT_EQ(r.errors, 0u) << i << ": " << (r.problems.empty() ? "" : r.problems[0]);
+      EXPECT_EQ(co_await read_all(*s, o), want);
+      if (r.errors) break;
+    }
+    EXPECT_GT(split, 0);
+    EXPECT_GT(s->stats().checkpoints, 3u);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
 // Far more concurrent commits than the aio queue holds (regression: the
 // overflow failed with EAGAIN, then every later commit hung).
 TEST_F(StoreTest, ManyConcurrentCommitsOnASmallAioQueue) {

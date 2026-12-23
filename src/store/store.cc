@@ -3252,7 +3252,13 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
             if (off < end) problem(name(oid) + ": extents overlap at " + std::to_string(off));
             end = off + e.len;
             if (e.len == 0) problem(name(oid) + ": empty extent at " + std::to_string(off));
-            if (in_log(e.alloc)) continue;  // inline: checked at replay, moved by checkpoints
+            if (in_log(e.alloc)) {  // inline: checked at replay, moved by checkpoints
+              // Pieces that share a block of it are counted too, maybe in a
+              // group with blocks of the data region.
+              const auto u = blocks_used(e);
+              for (uint64_t i = u.first; e.shared && i < u.end(); ++i) shared.add(e.alloc / kBlock + i, 1);
+              continue;
+            }
             if (e.alloc < sb.data_off || (e.alloc - sb.data_off) % kBlock ||
                 e.alloc + uint64_t(e.alloc_blocks) * kBlock > data_end || e.alloc_blocks == 0) {
               problem(name(oid) + ": extent at " + std::to_string(off) + " outside the data region");
