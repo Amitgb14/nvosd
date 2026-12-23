@@ -125,6 +125,22 @@ class WatchTest : public ::testing::Test {
     auto t = std::exchange(timers, {});
     for (auto& f : t) f();
   }
+  // A map whose blocklist has these addresses.
+  static std::unique_ptr<OSDMap> blocklist(std::vector<entity_addr_t> addrs) {
+    auto m = std::make_unique<OSDMap>();
+    uuid_d fsid;
+    m->build_simple(g_ctx.get(), 1, fsid, 1);
+    OSDMap::Incremental i(2);
+    for (auto a : addrs) {
+      a.set_type(entity_addr_t::TYPE_ANY);
+      i.new_blocklist[a] = ceph_clock_now() + utime_t(3600, 0);
+    }
+    i.fsid = fsid;
+    i.new_require_osd_release = ceph_release_t::squid;  // (older ones list other address types)
+    EXPECT_EQ(m->apply_incremental(i), 0);
+    return m;
+  }
+  static bool everywhere(const hobject_t&) { return true; }
   size_t watchers(const hobject_t& o) {
     obj_list_watch_response_t l;
     reg.list(o, &l);
@@ -481,6 +497,47 @@ TEST_F(WatchTest, NeverPingingWatcherHasItsTimeoutToReconnect) {
     EXPECT_EQ(watchers(oid), 0u);
     co_await settle();
     EXPECT_EQ(results(*n).size(), 3u);
+  });
+}
+
+// A dead, blocklisted client does not hold up a notify, listed by the address
+// we show for it or by the client's own; connected ones are told.
+TEST_F(WatchTest, BlocklistedWatchersAreDropped) {
+  run([&]() -> rt::Task<void> {
+    for (bool own : {false, true}) {
+      auto a = co_await session(), b = co_await session(), n = co_await session();
+      watch(w1, *a);
+      watch(w1, *a, 12);
+      reg.connect(obj("other"), w1, {kCookie, 30, true}, a->osd);
+      watch(w2, *b);
+      auto listed = own ? a->osd->peer_ident_addrs().front() : a->osd->peer_addr();
+      EXPECT_NE(a->osd->peer_ident_addrs().front(), a->osd->peer_addr());
+      auto map = blocklist({listed});
+      if (own) {  // here every session has the same own address
+        reg.unwatch(oid, w2, kCookie);
+      }
+      if (!own) a->osd->close();
+      auto id = notify(*n);
+      if (!own) ack(w2, id, "two");
+      co_await settle();
+      EXPECT_TRUE(results(*n).empty());
+      reg.drop_blocklisted(*blocklist({}), everywhere);
+      reg.drop_blocklisted(*map, [&](const hobject_t& o) { return o != oid; });  // another PG
+      co_await settle();
+      EXPECT_TRUE(results(*n).empty());
+      EXPECT_EQ(watchers(obj("other")), 0u);
+      reg.drop_blocklisted(*map, everywhere);
+      co_await settle();
+      auto res = results(*n);
+      EXPECT_EQ(res.size(), 1u);
+      EXPECT_TRUE(!res.empty() && res[0].rc == 0 && res[0].missed.empty());
+      EXPECT_TRUE(!res.empty() && res[0].replies.size() == (own ? 0u : 1u));
+      EXPECT_EQ(watchers(oid), own ? 0u : 1u);  // the live one stays
+      int told = 0;
+      for (auto& m : a->got) told += m->opcode == CEPH_WATCH_EVENT_DISCONNECT;
+      EXPECT_EQ(told, own ? 3 : 0);
+      reg.unwatch(oid, w2, kCookie);
+    }
   });
 }
 

@@ -220,7 +220,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void publish_stats_to_osd() override;
   void clear_publish_stats() override { pg_stats_.reset(); }
   void check_recovery_sources(const OSDMapRef&) override {}
-  void check_blocklisted_watchers() override {}
+  void check_blocklisted_watchers() override;
   void clear_primary_state() override { trim_to_ = eversion_t(); }
   void on_pool_change() override {}
   void on_role_change() override {}
@@ -360,6 +360,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   uint64_t renew_gen_ = 0, readable_gen_ = 0;
   bool flush_waiting_ = false;
   bool deleted_ = false;
+  bool new_blocklist_ = false;  // a map since the last activate_map() had entries
   std::map<ceph_tid_t, std::shared_ptr<Repop>> repops_;
   ceph_tid_t last_tid_ = 0;
   eversion_t trim_to_;  // as PeeringState's pg_trim_to: never moves back

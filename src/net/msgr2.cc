@@ -378,6 +378,7 @@ rt::Task<void> Msgr2Conn::handshake() {
         auto ident = ClientIdentFrame::Decode(payload);
         if (ident.addrs().empty() || ident.addrs().front() == entity_addr_t())
           protocol_error("client ident without address");
+        peer_ident_addrs_ = ident.addrs();
         peer_name_ = entity_name_t(peer_type_, ident.gid());
         uint64_t missing = msgr2_required & ~ident.supported_features();
         if (missing) {

@@ -1290,8 +1290,14 @@ void Osd::remove_pg(spg_t pgid) {
   });
 }
 
-// A new interval: ops waiting on the PG are dropped; clients resend them
-// when they see the same interval change.
+namespace {
+WatchRegistry::InPg objects_of(const PG& pg) {
+  const pg_t pgid = pg.pgid().pgid;
+  const unsigned bits = pgid.get_split_bits(pg.ps().get_pgpool().info.get_pg_num());
+  return [pgid, bits](const hobject_t& o) { return pgid.contains(bits, o); };
+}
+}  // namespace
+
 // A new interval. Still primary: the ops waiting on the PG stay queued
 // until it is active again (clients resend only when the primary changes).
 // No longer primary: they are dropped, and their clients resend.
@@ -1302,6 +1308,10 @@ void Osd::pg_interval_change(spg_t pgid) {
     if (auto it = waiting_for_pg_.find(pgid); it != waiting_for_pg_.end())
       for (auto& [c, op] : it->second) OPTRACE(op, "dropped: no longer primary");
   waiting_for_pg_.erase(pgid);
+}
+
+void Osd::drop_blocklisted_watchers(const PG& pg) {
+  watches_->drop_blocklisted(*pg.ps().get_osdmap(), objects_of(pg));
 }
 
 void Osd::pg_readable(spg_t pgid) {

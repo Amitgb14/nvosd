@@ -224,6 +224,8 @@ void PG::advance_map(OSDMapRef next, PeeringCtx& ctx) {
   std::vector<int> up, acting;
   int up_primary, acting_primary;
   next->pg_to_up_acting_osds(pgid_.pgid, &up, &up_primary, &acting, &acting_primary);
+  // (PeeringState asks only the last of the maps we go through.)
+  new_blocklist_ |= next->check_new_blocklist_entries();
   ps_.advance_map(next, ps_.get_osdmap(), up, up_primary, acting, acting_primary, ctx);
   // Snapshots the monitor has pruned from the removed-snaps queue: stop
   // reporting them as purged (the monitor takes a still-reported, already
@@ -241,7 +243,10 @@ void PG::advance_map(OSDMapRef next, PeeringCtx& ctx) {
 
 void PG::activate_map(PeeringCtx& ctx) {
   ps_.activate_map(ctx);
+  if (std::exchange(new_blocklist_, false)) check_blocklisted_watchers();
 }
+
+void PG::check_blocklisted_watchers() { osd_.drop_blocklisted_watchers(*this); }
 
 void PG::do_peering_event(PGPeeringEventRef evt, PeeringCtx& ctx) {
   if (deleted_) return;

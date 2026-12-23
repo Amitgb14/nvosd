@@ -49,6 +49,7 @@ void WatchRegistry::connect(const hobject_t& oid, const entity_name_t& who, cons
   w.conn = conn;
   w.timeout = wc.timeout;
   w.addr = conn ? conn->peer_addr() : entity_addr_t();
+  w.own_addrs = conn ? conn->peer_ident_addrs() : entity_addrvec_t();
   w.last_seen = Clock::now();
   w.will_ping = wc.will_ping;
   w.closed_seen = false;
@@ -190,6 +191,22 @@ void WatchRegistry::object_removed(const hobject_t& oid) {
   }
   watches_.erase(ow);
   for (auto& k : keys) watcher_gone(oid, k);
+}
+
+void WatchRegistry::drop_blocklisted(const OSDMap& map, const InPg& in_pg) {
+  std::vector<std::pair<hobject_t, Key>> gone;
+  for (auto& [oid, ws] : watches_) {
+    if (!in_pg(oid)) continue;
+    for (auto& [k, w] : ws) {
+      // Listed by the address we show (rbd's lock breaker), or by its own.
+      if (!map.is_blocklisted(w.addr) && !map.is_blocklisted(w.own_addrs)) continue;
+      gone.emplace_back(oid, k);
+      if (auto c = w.conn.lock(); c && !c->closed())
+        c->send(ceph::make_message<MWatchNotify>(k.first, 0, 0, CEPH_WATCH_EVENT_DISCONNECT,
+                                                 ceph::bufferlist()));
+    }
+  }
+  for (auto& [oid, k] : gone) unwatch(oid, k.second, k.first);
 }
 
 }  // namespace nvosd::osd

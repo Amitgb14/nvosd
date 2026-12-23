@@ -6,7 +6,7 @@
 // -ENOTCONN) and register it again, which librados does by itself.
 // A watch whose connection closed stays for its timeout, so that the
 // client can reconnect it; one that is not pinged for its timeout is
-// dropped. A notify waits for disconnected watches as well, and is sent to a
+// dropped, and so is a blocklisted client's. A notify waits for disconnected watches as well, and is sent to a
 // watch again on each new connection until it is acked.
 #pragma once
 
@@ -20,6 +20,7 @@
 #include "msg/msg_types.h"
 #include "net/msgr2.h"
 #include "osd/op_ctx.h"
+#include "osd/OSDMap.h"
 #include "osd/osd_types.h"
 
 namespace nvosd::osd {
@@ -52,13 +53,19 @@ class WatchRegistry {
   // The object is gone: watchers get nothing more (Ceph sends them an
   // error event; librados then re-watches and finds ENOENT).
   void object_removed(const hobject_t& oid);
+  // Which objects a call is about: one PG's.
+  using InPg = std::function<bool(const hobject_t&)>;
+  // The map has new blocklist entries: drop the watches of those clients
+  // (they cannot come back, so no notify may wait for them).
+  void drop_blocklisted(const OSDMap& map, const InPg& in_pg);
   uint64_t next_notify_id() { return ++notify_seq_; }
 
  private:
   struct Watcher {
     std::weak_ptr<net::Msgr2Conn> conn;
     uint32_t timeout = 30;
-    entity_addr_t addr;
+    entity_addr_t addr;         // its socket's, as listed to clients
+    entity_addrvec_t own_addrs; // the client's own
     Clock::time_point last_seen;
     bool will_ping = false;
     bool closed_seen = false;  // sweep() found it disconnected
