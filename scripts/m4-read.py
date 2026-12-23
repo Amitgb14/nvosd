@@ -3,14 +3,20 @@
 # mon container):
 #   m4-read.py POOL write         the objects; prints "KIND NAME SNAP" of each
 #   m4-read.py POOL check GROUP   GROUP's reads give what was written
-#   m4-read.py POOL none          an object without a good copy: an error, never
-#                                 other bytes, until it is written again
+#   m4-read.py POOL good NAME     this object is as it was written
+#   m4-read.py POOL eio NAME      a read of its damaged block is an error, never
+#                                 other bytes; another block can be read
+#   m4-read.py POOL again NAME    it is written again, and can be read
+#   m4-read.py POOL fill LEFT     fills the pool until the fullest OSD has LEFT
+#                                 bytes free, or a little more
+#   m4-read.py POOL drain         removes what fill wrote
 # The check damages the byte at DAMAGE of each object between write and check.
-import errno, json, random, struct, sys
+import errno, json, random, struct, sys, time
 import rados
 
 STATE = "/tmp/m4-read.json"
-SIZE, DAMAGE = 100000, 50000
+SIZE, DAMAGE, LARGE = 100000, 50000, 64 << 20
+FILL = 4 << 20
 pool, cmd = sys.argv[1:3]
 c = rados.Rados(conffile="/etc/ceph/ceph.conf")
 c.conf_set("rados_osd_op_timeout", "60")
@@ -19,7 +25,17 @@ io = c.open_ioctx(pool)
 
 
 def data(name):
-    return random.Random(name).randbytes(SIZE)
+    return random.Random(name).randbytes(LARGE if name == "large" else SIZE)
+
+
+def omap(name):
+    return {"k%04d" % i: random.Random(name + str(i)).randbytes(1000) for i in range(1000)}
+
+
+def free():  # bytes, of the fullest OSD
+    _, out, _ = c.mgr_command(json.dumps({"prefix": "pg dump", "dumpcontents": ["osds"], "format": "json"}), b"")
+    d = json.loads(out)
+    return min(o["statfs"]["available"] for o in d.get("osd_stats", d))
 
 
 def same(what, got, want):
@@ -33,9 +49,15 @@ def object_map(name):
 
 if cmd == "write":
     maps, snap = {}, None
-    names = [(g, k) for g in ("stopped", "running") for k in ("full", "part", "far", "many", "compare", "write", "snap", "shared")]
+    names = [(g, k) for g in ("stopped", "running") for k in ("full", "part", "far", "many", "compare", "write", "omap", "snap", "shared")]
     for g, k in names:
         io.write_full(g + "-" + k, data(g + "-" + k))
+        if k == "omap":
+            kv = omap(g + "-omap")
+            with rados.WriteOpCtx() as op:
+                io.set_omap(op, tuple(kv), tuple(kv.values()))
+                io.operate_write_op(op, g + "-omap")
+            io.set_xattr(g + "-omap", "attr", b"value")
     io.create_snap("m4read")
     snap = io.lookup_snap("m4read").snap_id
     for g in ("stopped", "running"):
@@ -45,11 +67,17 @@ if cmd == "write":
         io.execute(g + "-class", "rbd", "object_map_resize", struct.pack("<QB", 4 * SIZE, 1))
         maps[g] = object_map(g + "-class").hex()
         names.append((g, "class"))
-    io.write_full("none", data("none"))
+    for n in ("none", "oneold", "allold", "interval", "failsafe"):
+        io.write_full(n, data(n))
+        names.append((n, None))
+    large = data("large")
+    for at in range(0, LARGE, FILL):
+        io.write("large", large[at:at + FILL], at)
+    names.append(("large", None))
     with open(STATE, "w") as f:
         json.dump({"snap": snap, "maps": maps}, f)
     for g, k in names:
-        print(g, g + "-" + k, snap if k == "snap" else "head")
+        print(*((g, g + "-" + k, snap if k == "snap" else "head") if k else (g, g, "head")))
 elif cmd == "check":
     g = sys.argv[3]
     with open(STATE) as f:
@@ -80,24 +108,52 @@ elif cmd == "check":
     same("after writes", io.read(n("write"), SIZE + 10), w[:DAMAGE + 10] + b"x" * 1000 + w[DAMAGE + 1010:] + b"more")
     if object_map(n("class")).hex() != st["maps"][g]:
         sys.exit("a class method got other data")
-    # At the snapshot, then the head.
+    # The rest of an object stays with its new data.
+    same("with an omap", io.read(n("omap"), SIZE), data(n("omap")))
+    with rados.ReadOpCtx() as op:
+        it, _ = io.get_omap_vals(op, "", "", 2000)
+        io.operate_read_op(op, n("omap"))
+        if dict(it) != omap(n("omap")) or io.get_xattr(n("omap"), "attr") != b"value":
+            sys.exit("a repair of data changed the omap or an xattr")
+    # At the snapshot, then the head. (The clones of those written to since
+    # have the damaged blocks, too.)
     io.set_read(st["snap"])
+    same("the clone of a compare", io.read(n("compare"), SIZE), data(n("compare")))
+    same("the clone of a write", io.read(n("write"), SIZE), data(n("write")))
     same("a clone", io.read(n("snap"), SIZE), data(n("snap")))
     same("a clone with shared blocks", io.read(n("shared"), SIZE), data(n("shared")))
     io.set_read(rados.LIBRADOS_SNAP_HEAD)
     same("the head of the clone", io.read(n("snap"), SIZE), data("new"))
     same("the head with shared blocks", io.read(n("shared"), SIZE), b"new" + data(n("shared"))[3:])
     same("another block's object", io.read(n("far"), SIZE), data(n("far")))
-elif cmd == "none":
+elif cmd == "good":
+    name = sys.argv[3]
+    want = data(name)
+    for at in range(0, len(want), FILL):
+        same(name, io.read(name, FILL, at), want[at:at + FILL])
+elif cmd == "eio":
+    name = sys.argv[3]
     for _ in range(3):
         try:
-            io.read("none", SIZE)
+            io.read(name, SIZE)
             sys.exit("a read of an object without a good copy did not fail")
         except rados.Error as e:
             if getattr(e, "errno", None) != errno.EIO:
                 sys.exit("a read of an object without a good copy: %r, not EIO" % e)
-    same("its other blocks", io.read("none", 4096, 0), data("none")[:4096])
-    io.write_full("none", data("again"))
-    same("written again", io.read("none", SIZE), data("again"))
+    same("its other blocks", io.read(name, 4096, 0), data(name)[:4096])
+elif cmd == "again":
+    io.write_full(sys.argv[3], data("again"))
+    same("written again", io.read(sys.argv[3], SIZE), data("again"))
+elif cmd == "fill":
+    left, i = int(sys.argv[3]), 0
+    while (more := free() - left) > FILL:
+        for _ in range(max(1, int(more * 0.8) // FILL)):
+            io.write_full("fill-%d" % i, bytes(FILL))
+            i += 1
+        time.sleep(3)  # the next stats
+    print(i, "objects,", free() >> 20, "MiB free")
+elif cmd == "drain":
+    for o in [o.key for o in io.list_objects() if o.key.startswith("fill-")]:
+        io.remove_object(o)
 else:
     sys.exit("unknown command")
