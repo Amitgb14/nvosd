@@ -453,6 +453,45 @@ from the hot path.
   one loads the old index in memory as before, and needs free space for the
   tree. After it, older builds cannot open the store.
 
+### Copies of the superblock and the shard table
+
+(`src/store/store.cc`: `copy_places()`, `find_store()`, `Store::Impl::check_copies()`.)
+
+Without its superblock a store cannot be opened, and without the shard table
+none of the device's stores can. mkfs writes both three times: at offset 0, in
+the last block of the first MiB, and in the last block of all. A device with
+several shards has the table in these places, and each shard's region, which
+starts 1 MiB in, its superblock in the same places of its own. No checkpoint,
+log or data is ever there. (BlueStore's `bluestore_bdev_label_multi` puts copies
+of its label at 0, 1, 10, 100 and 1000 GiB and keeps the allocator off them;
+here the superblock says where everything is, so leaving room is enough.)
+
+- **They never change** after mkfs, so there is no newest one to look for:
+  a copy that differs is damaged, or from another mkfs.
+- **Which one counts**: the first, if it is good, whatever the others say.
+  If not, the one 1 MiB in, then the last, and of these only one whose store
+  is there: a checkpoint has the superblock's store id, or (for a table) a
+  shard has a superblock with the table's device id, and such a checkpoint.
+  Every mkfs makes new ids.
+- **A mount** with a copy damaged says so on stderr and changes none.
+  `nvosd-store PATH fsck repair` (and nvstore's repair) writes the bad ones
+  again, one at a time. Shard 0 looks after the table.
+- **mkfs** first clears all copies, also the last one of an older store of
+  another size, then writes the store, then the copies, each step on the disk
+  before the next. A crash leaves the new store or none.
+- **Another format** in the first block (BlueStore, LVM, a partition table,
+  LUKS, XFS, ext): refused, though copies further in may still be good.
+  A device whose start was only zeroed may still open from its last
+  copy, if a checkpoint is left too: to retire a device, clear its last block
+  as well.
+- **Older stores** open as before and have the first copy only: the other
+  places are in use there, so repair does not add any. A new mkfs does.
+  **Older builds** open and write new stores: the format is still 8, and they
+  skip the fields they do not know. They do not use the copies, so with
+  the first one damaged they find no store until fsck has repaired it.
+- **Space**: up to 1 MiB + 4 KiB per shard, and with several shards the same for
+  the device. The smallest device is larger by this too.
+
 Known limits:
 
 - Cloning an object copies its omap keys through memory.
