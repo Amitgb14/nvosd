@@ -28,6 +28,7 @@
 #include "messages/MOSDRepScrub.h"
 #include "messages/MOSDRepScrubMap.h"
 #include "messages/MOSDRepOpReply.h"
+#include "osd/backfill.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/PeeringState.h"
 #include "osd/replies.h"
@@ -345,11 +346,8 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   PendingReplies replies_;
   std::map<hobject_t, std::shared_ptr<rt::Event>> recovering_;
   std::set<std::pair<hobject_t, int>> read_errors_;  // of which OSD; logged in this interval
-  std::map<pg_shard_t, hobject_t> backfill_started_;  // per target: listed up to
-  // Of these, the heads that are not pushed yet, or that the target could not
-  // store: writes to them do not go there (a clone of an object that is not
-  // there would stop the target).
-  std::map<pg_shard_t, std::set<hobject_t>> backfill_pending_;
+  std::map<pg_shard_t, BackfillReach> backfill_reach_;  // per target
+  Refusals refusals_;                                 // by our peers, and by us
 
   // ---- scrub (scrub.cc)
   rt::Task<void> scrub_loop(bool deep, bool repair);

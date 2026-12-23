@@ -624,6 +624,7 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   // replicated pool): its payload is encoded once, by the first send (the
   // MOSDRepOp payload does not depend on the connection's features beyond
   // Octopus); each send frames it with that connection's sequence number.
+  refusals_.changed(oid);
   ceph::ref_t<MOSDRepOp> rep;
   for (auto& s : ps_.get_acting_recovery_backfill()) {
     r->waiting.insert(s);
