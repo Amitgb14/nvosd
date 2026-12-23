@@ -1,5 +1,6 @@
 #include "osd/push.h"
 
+#include "common/ceph_crypto.h"
 #include "include/encoding.h"
 #include "store/ceph_txn.h"
 
@@ -87,7 +88,9 @@ rt::Task<PushOp> read_push(store::Store& store, hobject_t oid, eversion_t v, int
 }
 
 hobject_t recovery_temp(const hobject_t& oid) {
-  return oid.make_temp_hobject("recovering " + oid.to_str());
+  ceph::bufferlist name;
+  name.append(oid.to_str());
+  return oid.make_temp_hobject(ceph::crypto::digest<ceph::crypto::SHA1>(name).to_str());
 }
 
 namespace {

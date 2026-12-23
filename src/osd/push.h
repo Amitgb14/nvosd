@@ -48,7 +48,8 @@ void replace_data(const PushOp& p, const coll_t& c, const ghobject_t& o, ceph::o
 rt::Task<PushOp> read_push(store::Store& store, hobject_t oid, eversion_t v, int* err);
 
 // Where a pushed object is put together that does not fit in one record of the
-// store's log (its omap can be of any size: clients write it bit by bit).
+// store's log (its omap can be of any size: clients write it bit by bit). The
+// name is short, and as long for every object: it counts in what a value takes.
 hobject_t recovery_temp(const hobject_t& oid);
 
 // The changes that put the pushed objects in place of ours, all at once: into
