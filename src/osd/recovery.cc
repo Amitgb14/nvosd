@@ -468,6 +468,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
     eversion_t need = it->second.need;
     bool del = it->second.is_delete();
     ObjectStore::Transaction t;
+    std::vector<hobject_t> got{oid};  // its clones come with it
     if (del) {
       remove_with_clones(oid, t);
     } else {
@@ -492,7 +493,11 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
         const auto& pushes = static_cast<MOSDPGPush*>(reply.get())->pushes;
         if (carries_object(pushes)) {
           const Stored s = co_await apply_pushes(pushes, t);
-          if (s == Stored::kYes) co_return PullResult::kGot;
+          if (s == Stored::kYes) {
+            for (auto& p : pushes)
+              if (!is_absent(p)) got.push_back(p.soid);
+            co_return PullResult::kGot;
+          }
           if (s == Stored::kCancelled) co_return PullResult::kCancelled;
           refusals_.refused(oid, whoami_.osd, ceph::mono_clock::now(), s != Stored::kTooLarge);
           co_return PullResult::kNotStored;  // tried again later
@@ -523,7 +528,8 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
     ps_.recover_got(oid, need, del, t);
     co_await commit(std::move(t));
     if (!live()) co_return kCancelled;
-    read_errors_.repaired(oid, whoami_.osd);  // (the others' only once they have it, too)
+    // (The others' only once they have it, too.)
+    for (auto& o : got) read_errors_.repaired(o, whoami_.osd);
   }
 
   // 2. Each replica that misses it. (One that cannot store it does not keep it
