@@ -23,12 +23,24 @@ inline constexpr uint64_t kMinLog = 64 << 20;
 // The largest record its store takes (Store::max_record()).
 inline constexpr uint64_t kMinMaxRecord = kMinLog / 4 - 4096;
 // What each OSD adds to the client's part: the PG log entry (it has the
-// object's name again), the removal of trimmed entries (osd_pg_log_trim_max of
-// them, 10000, some 30 bytes each, and as many dups of up to 200), PG info.
+// object's name again), the removal of trimmed entries (kMaxLogTrim of them,
+// some 40 bytes each, and as many dups of up to 200), PG info.
 inline constexpr uint64_t kRecordRoom = 4 << 20;
+// The most log entries that one write trims, whatever osd_pg_log_trim_max says
+// (this is its default). The next writes trim the rest.
+inline constexpr uint64_t kMaxLogTrim = 10000;
 // The most a client's transaction may take (store::fits_in_record). An MDS
 // writes directories in pieces of up to 10 MiB (mds_dir_max_commit_size).
 inline constexpr uint64_t kMaxClientRecord = kMinMaxRecord - kRecordRoom;
+
+// How many of the `entries` in a PG log a write trims, to leave `target`:
+// osd_pg_log_trim_min or more, or none, and osd_pg_log_trim_max at most.
+inline uint64_t log_trim(uint64_t entries, uint64_t target, uint64_t trim_min, uint64_t trim_max) {
+  if (entries <= target) return 0;
+  const uint64_t n = std::min(entries - target, trim_max);
+  if (n < trim_min && trim_max >= trim_min) return 0;
+  return std::min(n, kMaxLogTrim);
+}
 
 struct WriteLimits {
   uint64_t message = 0;      // bytes of data in one message; 0: any
