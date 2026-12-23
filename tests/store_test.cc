@@ -3268,7 +3268,10 @@ TEST_F(StoreCopiesTest, AnotherFormatOverAStoreIsRefused) {
       b.replace(m.at, m.what.size(), m.what);
       put(0, b);
       const std::string before = raw(0, kSize);
-      EXPECT_NE(read().find("run mkfs"), std::string::npos);
+      const auto why = read();
+      EXPECT_NE(why.find("no nvosd store here"), std::string::npos) << why;
+      EXPECT_NE(why.find("the device holds"), std::string::npos) << why;
+      EXPECT_EQ(why.find("restore"), std::string::npos) << why;  // it would be refused
       EXPECT_TRUE(raw(0, kSize) == before);
     }
 }
@@ -3644,10 +3647,12 @@ TEST_F(StoreCopiesTest, DeviceInOtherUseIsRefused) {
       for (auto [a, n] : u.at)
         for (uint64_t k = 0; k < n; ++k) put(a + k * kB, std::string(kB, 'u'));
       const std::string before = raw(0, kSize);
-      for (unsigned i = 0; i < shards; ++i) EXPECT_NE(read(i).find("run mkfs"), std::string::npos);
+      for (unsigned i = 0; i < shards; ++i) EXPECT_NE(read(i).find("no nvosd store here"), std::string::npos);
       EXPECT_TRUE(raw(0, kSize) == before);
       std::vector<std::string> done;
       if (u.restores) {
+        EXPECT_NE(read().find("nvosd-store PATH restore"), std::string::npos);
+        EXPECT_EQ(read().find("mkfs"), std::string::npos);  // it would destroy the store
         EXPECT_EQ(restore(&done), 0);
         EXPECT_EQ(done.size(), 1u);
         for (unsigned i = 0; i < shards; ++i) EXPECT_EQ(read(i), "data");

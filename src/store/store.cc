@@ -3822,7 +3822,8 @@ Found find_store(int fd, bool asked = false) {
   const bool was_table = readable && ShardTable::has_magic(first.data());
   f.rc = !readable ? -EIO : was_table ? -EINVAL : -ENOENT;
   f.err = !readable ? "cannot read the superblock" : was_table ? "bad shard table" : "no nvosd store here (run mkfs)";
-  if (!why.empty()) f.err += ": copies of a superblock or shard table are left, but " + why;
+  // (mkfs is no advice where there may be a store to restore.)
+  if (!why.empty()) f.err = "no nvosd store here: copies of a superblock or shard table are left, but " + why;
   else if (readable)
     if (auto what = other_format(first.data()); !what.empty()) f.err += ": the device holds " + what;
   return f;
@@ -4076,7 +4077,7 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
     bool copied;
     found.sb = find_shard_superblock(m.fd, *found.table, shard, false, &why, &copied);
     if (found.table->device_id && shard == 0) m.table = found.table;
-    if (!found.sb) found.err = "no nvosd store here (run mkfs): " + why;
+    if (!found.sb) found.err = "no nvosd store here: " + why;
   }
   if (!found.sb) {
     *err = path + ": " + found.err;
