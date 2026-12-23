@@ -53,7 +53,13 @@ class StagedCommit {
 
   rt::Task<int> run(Txn txn) {
     const ghobject_t &meta = how_.meta, fresh = new_meta(meta), list = new_list(meta);
-    if (!split(txn)) co_return -E2BIG;
+    // Only the store knows how large the record is, and it says so before it
+    // changes anything. (No space for all at once: in steps there may be.)
+    int whole = -E2BIG;
+    if (how_.try_whole) whole = co_await s_.commit(txn);
+    if (whole != -E2BIG && whole != -ENOSPC) co_return whole;
+    if (!split(txn)) co_return whole;
+    if (how_.begins) how_.begins();
     // First what may be there from before; and once this is committed, so is
     // all that was called before it: meta is as txn is to find it.
     {
@@ -114,6 +120,13 @@ class StagedCommit {
           if (s_.omap_get(*on, kGuardName, &n)) {
             guard_name = n.to_str();
             whole = s_.omap_get(*on, kGuardValue, &guard);
+          }
+          // Is it still the PG that this is about? See recover_staged().
+          const OnodeRef mo = s_.lookup(meta);
+          ceph::bufferlist now;
+          if (!mo || s_.omap_get(*mo, guard_name, &now)) {
+            whole = false;
+            return;
           }
           uint64_t bytes = Txn::kRecordBase;
           s_.omap_scan(*on, kObject, false, [&](std::string_view k, std::string_view v) {

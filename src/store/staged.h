@@ -27,20 +27,29 @@ struct Staged {
   ghobject_t meta;    // the object with the large omap (no data)
   std::string guard;  // a key of its omap
   // For tests: after each transaction; false: stop there, as a crash would.
-  std::function<bool()> after_commit;
+  std::function<bool()> after_commit = {};
+  // Called when the store has refused it in one: it goes in several.
+  std::function<void()> begins = {};
+  // For tests: false: in several, also when one would do.
+  bool try_whole = true;
 };
 
-// Whether txn has to go through commit_staged().
+// Whether txn may be too large for one record, and has to go through
+// commit_staged(). By a bound: a large write mostly takes far less.
 bool too_large(const Store& s, const Txn& txn);
 
 // Like Store::commit(), all or nothing. Nobody else may change txn's objects
 // until it returns (commits called before may still run: it lets them finish).
-// -E2BIG, with nothing changed, if what is left of txn without changes to
-// meta's omap and removals is too large still, or a single value is.
+// First it is tried in one, as Store::commit() does: what that takes is never
+// refused here. Else, with nothing changed: -E2BIG, if what is left of txn
+// without changes to meta's omap and removals is too large still, or a single
+// value is; or -ENOSPC.
 rt::Task<int> commit_staged(Store& s, Txn txn, Staged how);
 
 // At the start, before anyone reads the objects: finishes, or removes, what a
-// crash left. How many there were, or -errno.
+// crash left. How many there were, or -errno. A list of removals counts only as
+// long as its meta is there without the guard: an older build may have made
+// the PG again, or removed it, since. Then the list goes, and nothing else.
 rt::Task<int> recover_staged(Store& s);
 
 }  // namespace nvosd::store
