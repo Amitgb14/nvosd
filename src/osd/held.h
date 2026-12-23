@@ -2,6 +2,7 @@
 // (osd.cc), apart from the OSD so that it can be tested by itself.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -38,6 +39,12 @@ class HeldOps {
    public:
     Running(uint64_t seq, const Object& object) : seq_(seq), object_(object) {}
     const Object& object() const { return object_; }
+    // It ends, or is dispatched again. True if later ops may wait for it: then
+    // tell the list, by end().
+    bool leave() {
+      if (is_linked()) unlink();
+      return awaited_;
+    }
 
    private:
     friend class HeldOps;
@@ -48,8 +55,8 @@ class HeldOps {
   void begin(Running& r) { running_.push_back(r); }
   // True if ops held for the object waited for this one only: take them.
   bool end(Running& r) {
-    if (r.is_linked()) r.unlink();
-    if (!std::exchange(r.awaited_, false)) return false;
+    if (!r.leave()) return false;
+    r.awaited_ = false;
     auto it = objects_.find(r.object_);
     if (it == objects_.end() || !it->second.cancelled.erase(r.seq_)) return false;
     if (!it->second.cancelled.empty()) return false;
@@ -119,7 +126,14 @@ class HeldOps {
     for (auto& [o, w] : objects_) n += w.held.size();
     return n;
   }
-  bool empty() const { return size() == 0; }
+  bool empty() const {
+    return pg_.empty() && std::all_of(objects_.begin(), objects_.end(),
+                                      [](auto& o) { return o.second.held.empty(); });
+  }
+  bool any_for(const Object& o) const {  // held for the object
+    auto it = objects_.find(o);
+    return it != objects_.end() && !it->second.held.empty();
+  }
   template <typename F>
   void for_each(F f) const {
     for (auto& [o, w] : objects_)

@@ -83,7 +83,9 @@ struct Pg {
     Pg* pg;
     Held::Running r;
     void begin() { pg->held.begin(r); }
-    void end() { if (pg->held.end(r)) pg->object_readable(r.object()); }
+    void end() {
+      if (r.leave() && pg->held.end(r)) pg->object_readable(r.object());
+    }
     ~Began() { end(); }
   };
   bool logged(const Op& op) const {
@@ -182,6 +184,7 @@ struct Pg {
     if (!missing.count(oid)) object_readable(oid);
   }
   void object_readable(std::string oid) {
+    if (!held.any_for(oid)) return;
     r.post([this, oid] {
       for (auto& op : held.take(oid)) dispatch(std::move(op));
     });
@@ -608,10 +611,15 @@ TEST(Cancelled, TheyComeBackAtDifferentTimes) {
     pg.dispatch({2, "a"});
     pg.replicas = 0us;
     pg.new_interval(true);
+    EXPECT_TRUE(pg.held.empty());  // two to wait for, but nobody waits
+    EXPECT_FALSE(pg.held.any_for("a"));
     pg.dispatch({3, "a"});
     pg.activate();
     co_await pg.sleep(1ms);  // 1 is back, 2 is not
     EXPECT_EQ(pg.held.size(), 2u);  // 1 and 3
+    EXPECT_TRUE(pg.held.any_for("a"));
+    EXPECT_FALSE(pg.held.any_for("b"));
+    EXPECT_FALSE(pg.held.empty());
     EXPECT_EQ(pg.ran["a"], Ids());
     pg.locks["a"].unlock();
     co_await pg.sleep(1ms);

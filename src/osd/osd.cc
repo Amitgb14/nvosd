@@ -1354,7 +1354,7 @@ void Osd::pg_readable(spg_t pgid) {
 }
 
 void Osd::object_readable(spg_t pgid, const hobject_t& oid) {
-  if (auto it = held_.find(pgid); it == held_.end() || it->second.empty()) return;
+  if (auto it = held_.find(pgid); it == held_.end() || !it->second.any_for(oid)) return;
   reactor_.post([this, pgid, oid] {
     run_held(pgid, [&oid](HeldOps<hobject_t, HeldOp>& h) { return h.take(oid); });
   });
@@ -1723,8 +1723,8 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     Osd* osd;
     spg_t spg;
     HeldOps<hobject_t, HeldOp>::Running r;
-    void begin() { osd->held_[spg].begin(r); }
     void end() {
+      if (!r.leave()) return;  // nobody waits for it: the usual case
       auto it = osd->held_.find(spg);
       if (it != osd->held_.end() && it->second.end(r)) osd->object_readable(spg, r.object());
     }
@@ -1762,8 +1762,9 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
       reply(d.rc, d.v, d.uv);
   };
   const epoch_t interval = pg->ps().get_info().history.same_interval_since;
+  auto& held = held_[spg];  // only until the first wait: the PG may go
   if (auto d = find_logged(pg)) {
-    began.begin();
+    held.begin(began.r);
     co_await answer_logged(pg, *d);
     co_return;
   }
@@ -1776,16 +1777,15 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // order, all that come for the object meanwhile. From here to the object's
   // lock nothing may wait: that is what keeps the order of those let go.
   const bool missing = pg->is_missing_anywhere(oid);
-  if (auto held = held_.find(spg);
-      missing || (held != held_.end() && held->second.must_wait_for(oid, missing))) {
+  if (held.must_wait_for(oid, missing)) {
     ++stats_.recovery_waits;
     OPTRACE(op, "held: " << oid << (missing ? " is missing" : " has older ops waiting"));
     op->set_snapid(asked_snap);  // as it came: it runs from the start again
-    if (held_[spg].hold(oid, {seq, std::move(c), std::move(op)}) && missing)
+    if (held.hold(oid, {seq, std::move(c), std::move(op)}) && missing)
       rt::spawn(recover_held(spg, oid));
     co_return;
   }
-  began.begin();
+  held.begin(began.r);
 
   // A pure write pipelines behind the writes still committing on the
   // object; anything that reads its data waits for them (see ObjLock), as
