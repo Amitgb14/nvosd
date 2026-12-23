@@ -361,9 +361,29 @@ struct StoreStats {
   uint64_t log_waits = 0, log_wait_us = 0;  // commits that waited for a checkpoint, and how long
   uint64_t memory_waits = 0;                // ... as the changes took too much memory
 
+  double fullness = 0;                      // Store::fullness()
+
   // As Store::used_ratio().
   double used_ratio() const {
     return data_bytes_total ? double(data_bytes_used + index_bytes) / double(data_bytes_total) : 0;
+  }
+};
+
+// What a transaction takes of a store, about, and at most: blocks for its data,
+// and entries of the index with their bytes.
+struct Need {
+  uint64_t blocks = 0, keys = 0, bytes = 0;
+  bool removes = false;
+  bool clones = false;  // see Store::hold()
+  // Frees space, or takes next to none: runs on a full store too.
+  bool frees() const { return removes && blocks == 0 && bytes <= (16 << 10); }
+  uint64_t size() const { return blocks * 4096 + bytes; }  // to compare
+  // The PG log's part, which goes with it: an entry and the PG's info, and
+  // `trimmed` entries that go away (each may leave a short one, its reqid).
+  uint64_t log_keys = 0, log_bytes = 0;
+  void set_log(uint64_t trimmed) {
+    log_keys = 4 + 3 * trimmed;
+    log_bytes = 4096 + 256 * trimmed;
   }
 };
 
@@ -397,6 +417,24 @@ class Store {
   // Apply and make durable. Returns 0 or -errno (-ENOSPC, -E2BIG, -EIO, and
   // -ESHUTDOWN once close() was called). All but -EIO leave the store as it was.
   rt::Task<int> commit(Txn txn);
+
+  // Is there room for a transaction, and some to spare: for the commits that
+  // cannot be refused (PG logs, peering, recovery, deletes, and what was let in
+  // before)? Of all it will have in it: also the PG log's part, if that is added
+  // later (Need::set_log). commit() keeps less back, so one that comes right after a yes, with
+  // no wait between, finds its space. Commits that wait their turn count as done.
+  // has_room() goes by the store as it is, admit() first waits for what
+  // checkpoints free: 0, or -ENOSPC (-EIO, -ESHUTDOWN).
+  rt::Task<int> admit(Need n);
+  bool has_room(const Need& n) const;
+  // has_room() for any transaction of so many bytes, all its parts together: to
+  // spare looking into it. May say no when there is room.
+  bool has_room_for_any(uint64_t bytes) const;
+  // Keeps that room from others until it is dropped. For a transaction that
+  // clones: commit() counts what it copies only once it has read it.
+  std::shared_ptr<void> hold(const Need& n);
+  // What a transaction needs. (Clones copy omap: this reads the index.)
+  rt::Task<Need> need(const Txn& txn);
 
   // Reads see every committed transaction.
   rt::Task<int> read(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out);
@@ -520,6 +558,10 @@ class Store {
   double used_ratio() const;
   // For commit_staged(): one at a time in a store.
   rt::Mutex& staged_turn();
+  // How full it is for new data, 0..1: also what the index's next pages and the
+  // commits that cannot be refused need, and without what checkpoints will free.
+  // At 1 nothing but small transactions and deletes goes in. As cheap.
+  double fullness() const;
   // Changes StoreOptions::cache_bytes and index_memory.
   void set_memory(uint64_t data_cache, uint64_t index);
 

@@ -5123,6 +5123,401 @@ TEST_F(StoreTest, ReusedHolesMatchModel) {
   EXPECT_GT(done, 4000u);
 }
 
+// ---- a store full of omap (#98)
+
+std::map<std::string, std::string> omap_of(const Store& s, const hobject_t& o) {
+  std::map<std::string, std::string> got;
+  if (auto on = s.lookup(o))
+    s.omap_scan(*on, "", false, [&](std::string_view k, std::string_view v) {
+      got.emplace(k, v);
+      return true;
+    });
+  return got;
+}
+
+// A page with one large value stays when an entry next to it changes: before,
+// each such change needed room for the largest page there was, twice.
+TEST_F(StoreTest, SmallChangesDoNotRewriteLargeOmapValues) {
+  run([&]() -> rt::Task<void> {
+    opts.idle_ckpt_ms = 0;
+    opts.log_size = 16 << 20;
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    std::map<std::string, std::string> model;
+    for (int round = 0; round < 2; ++round) {
+      auto s = co_await open();
+      if (!s) co_return;
+      if (round == 0) {
+        Txn t;
+        std::map<std::string, ceph::bufferlist> kv;
+        // One block with its page's header just fits, one byte more does not.
+        const size_t sizes[] = {1 << 20, 4000, 4096, 5000, 100, 1 << 20, 1 << 20};
+        for (size_t i = 0; i < std::size(sizes); ++i)
+          kv["k" + std::to_string(i) + "5"] = bl(model["k" + std::to_string(i) + "5"] = std::string(sizes[i], char('a' + i)));
+        t.omap_setkeys(obj("o"), kv);
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        co_await s->checkpoint();
+      }
+      auto change = [&](std::vector<std::string> put, std::vector<std::string> rm) -> rt::Task<void> {
+        Txn t;
+        std::map<std::string, ceph::bufferlist> kv;
+        for (auto& k : put) kv[k] = bl(model[k] = "v" + k);
+        if (!kv.empty()) t.omap_setkeys(obj("o"), kv);
+        if (!rm.empty()) t.omap_rmkeys(obj("o"), rm);
+        for (auto& k : rm) model.erase(k);
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        co_await s->checkpoint();
+        EXPECT_LT(s->stats().last_ckpt_bytes, 256u << 10);
+        EXPECT_TRUE(omap_of(*s, obj("o")) == model);
+        for (auto& [k, v] : model) {
+          ceph::bufferlist got;
+          EXPECT_TRUE(s->omap_get(*s->lookup(obj("o")), k, &got) && str(got) == v) << k;
+        }
+        co_await fsck_clean(*s);
+      };
+      co_await change({"k0", "k04", "k051", "k09"}, {});  // before and after it, in its page
+      co_await change({"k5", "k6", "k7"}, {});            // between two of them, and after the last
+      co_await change({"k050", "k0500"}, {"k04", "k051", "none", "k0"});
+      co_await change({"k55 "}, {"k5", "k6"});
+      co_await change({}, {"k050", "k0500", "k09", "k55 ", "k7"});
+      co_await s->close();
+    }
+    auto s = co_await open();
+    // Overwritten and removed ones go.
+    Txn t;
+    t.omap_setkeys(obj("o"), {{"k05", bl(model["k05"] = "small")}});
+    t.omap_rmkeys(obj("o"), {"k55"});
+    model.erase("k55");
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    co_await s->checkpoint();
+    EXPECT_TRUE(omap_of(*s, obj("o")) == model);
+    EXPECT_LT(s->stats().index_bytes, 1300u << 10);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// As an OSD on a store that fills up: each write is let in by admit(), or
+// refused, and goes with a log entry; the log is trimmed; some are deletes. No
+// commit that was let in, no log's and no delete is refused, whatever the omap
+// is like, however many run at once, and with crashes. Then all can be deleted.
+struct FullCase {
+  const char* name;
+  std::vector<size_t> values;  // omap value sizes; 0: data
+  uint64_t size;
+  double least;  // the store gets that full, at least
+};
+void PrintTo(const FullCase& c, std::ostream* o) { *o << c.name; }
+class FullStoreTest : public StoreTest, public ::testing::WithParamInterface<FullCase> {};
+INSTANTIATE_TEST_SUITE_P(
+    Omap, FullStoreTest,
+    ::testing::Values(FullCase{"tiny", {10, 100}, 40 << 20, 0.6},
+                      FullCase{"middle", {3000, 4090, 5000, 65536}, 64 << 20, 0.8},
+                      FullCase{"large", {2 << 20}, 128 << 20, 0.8},
+                      FullCase{"mix", {0, 100, 65536, 1 << 20}, 128 << 20, 0.8},
+                      FullCase{"data", {0}, 64 << 20, 0.8}),
+    [](auto& i) { return std::string(i.param.name); });
+TEST_P(FullStoreTest, MatchesModel) {
+  const FullCase& c = GetParam();
+  opts.idle_ckpt_ms = 0;
+  opts.index_memory = 4 << 20;
+  opts.log_size = 12 << 20;
+  std::mt19937 rng(98);
+  auto rnd = [&](size_t n) { return size_t(rng() % n); };
+  std::map<std::string, std::map<std::string, std::string>> omaps;
+  std::map<std::string, std::string> datas;
+  std::set<std::string> busy;
+  uint64_t log_head = 0, log_tail = 0;
+  size_t refused = 0, written = 0, deleted = 0;
+  double fullest = 0;
+  int next = 0;
+  auto log_key = [](uint64_t v) {
+    char b[24];
+    snprintf(b, sizeof(b), "%016llu", (unsigned long long)v);
+    return std::string(b);
+  };
+  for (int round = 0; round < 3; ++round)
+    run([&]() -> rt::Task<void> {
+      if (round == 0) EXPECT_EQ(co_await Store::mkfs(path, c.size, opts), 0);
+      auto s = co_await open();
+      if (!s) co_return;
+      for (auto& [n, m] : omaps) EXPECT_TRUE(omap_of(*s, obj(n)) == m) << n;
+      for (auto& [n, d] : datas) EXPECT_TRUE(co_await read_all(*s, obj(n)) == d) << n;
+      co_await fsck_clean(*s);
+      rt::WaitGroup wg;
+      int stop = 0;
+      auto client = [&]() -> rt::Task<void> {
+        for (int i = 0; i < 100000 && stop < 30; ++i) {
+          const bool have = !omaps.empty() || !datas.empty();
+          const bool full = refused && stop > 0;
+          // Near the end: overwrites, deletes, clones and new ones.
+          size_t what = full && have ? rnd(8) : 7;
+          std::string n = "o" + std::to_string(next++);
+          if (what < 6 && have) {
+            auto pick = [&](auto& m) { return std::next(m.begin(), rnd(m.size()))->first; };
+            n = datas.empty() || (!omaps.empty() && rnd(2)) ? pick(omaps) : pick(datas);
+          }
+          if (!busy.insert(n).second) continue;
+          Txn t;
+          std::optional<std::map<std::string, std::string>> omap;
+          std::optional<std::string> data;
+          std::string to = n;
+          if (omaps.count(n)) omap = omaps[n];
+          if (datas.count(n)) data = datas[n];
+          const bool del = what < 1 && have;
+          if (del) {
+            t.remove(obj(n));
+            omap.reset();
+            data.reset();
+          } else if (what == 1 && omap) {
+            to = n + "c" + std::to_string(next++);
+            busy.insert(to);
+            t.clone(obj(n), obj(to));
+          } else {
+            const size_t v = c.values[rnd(c.values.size())];
+            if ((v == 0 && !omap) || data) {
+              data = std::string(4096 * (1 + rnd(64)), char('a' + rnd(26)));
+              t.truncate(obj(n), 0);
+              t.write(obj(n), 0, bl(*data));
+            } else {
+              const size_t size = v ? v : 100, keys = size > 100000 ? 1 : 1 + rnd(200000 / (size + 100));
+              std::map<std::string, ceph::bufferlist> kv;
+              if (!omap) omap.emplace();
+              for (size_t k = 0; k < keys; ++k) {
+                const std::string key = "k" + std::to_string(rnd(3 * keys));
+                kv[key] = bl((*omap)[key] = std::string(size, char('a' + rnd(26))));
+              }
+              t.omap_setkeys(obj(n), kv);
+            }
+          }
+          store::Need need = co_await s->need(t);
+          // (The log may be longer once there is room.)
+          int rc = 0;
+          for (;;) {
+            need.set_log(log_head - log_tail >= 120 ? log_head - log_tail - 99 : 0);
+            if (s->has_room(need) || (rc = co_await s->admit(need)) != 0) break;
+          }
+          if (rc == 0) {
+            // The PG log's part, which nobody asks room for.
+            t.omap_setkeys(obj("log"), {{log_key(log_head++), bl(std::string(180, 'l'))},
+                                        {"info", bl(std::string(900, 'i'))}});
+            if (log_head - log_tail > 120) {
+              std::vector<std::string> old;
+              while (log_head - log_tail > 100) old.push_back(log_key(log_tail++));
+              t.omap_rmkeys(obj("log"), old);
+            }
+            if (data) datas[to] = *data; else datas.erase(to);
+            if (omap) omaps[to] = *omap; else omaps.erase(to);
+            std::shared_ptr<void> held;
+            if (need.clones) held = s->hold(need);
+            EXPECT_EQ(co_await s->commit(std::move(t)), 0) << (del ? "a delete" : "a write") << " of " << to
+                                                            << " at " << s->fullness();
+            ++(del ? deleted : written);
+          } else {
+            EXPECT_EQ(rc, -ENOSPC);
+            EXPECT_FALSE(del);
+            ++refused;
+            ++stop;
+          }
+          busy.erase(n);
+          busy.erase(to);
+          fullest = std::max(fullest, s->fullness());
+          if (::testing::Test::HasFailure()) co_return;
+        }
+      };
+      const int clients = round == 1 ? 1 : 16;
+      wg.add(clients);
+      for (int i = 0; i < clients; ++i)
+        rt::spawn_fn([&]() -> rt::Task<void> {
+          co_await client();
+          wg.done();
+        });
+      co_await wg.wait();
+      if (round == 0) co_return;  // a crash
+      if (round == 2) {           // the way out
+        for (auto* m : {&omaps}) {
+          for (auto& [n, v] : *m) {
+            Txn t;
+            t.remove(obj(n));
+            EXPECT_TRUE((co_await s->need(t)).frees());
+            EXPECT_EQ(co_await s->admit(co_await s->need(t)), 0);
+            EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+          }
+          m->clear();
+        }
+        for (auto& [n, v] : datas) {
+          Txn t;
+          t.remove(obj(n));
+          EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        }
+        datas.clear();
+        co_await s->checkpoint();
+        EXPECT_LT(s->fullness(), 0.1);
+        co_await fsck_clean(*s);
+      }
+      co_await s->close();
+    });
+  EXPECT_GT(fullest, c.least);
+  EXPECT_GT(refused, 10u);
+  EXPECT_GT(written, 50u);
+  EXPECT_GT(deleted, 5u);
+  std::cout << c.name << ": " << written << " written, " << refused << " refused, " << deleted << " deleted, "
+            << fullest << " full at most" << std::endl;
+}
+
+// What a store says of itself when small writes are refused: that it is full.
+// used_ratio() did not count what the index needs.
+TEST_F(StoreTest, FullnessCountsWhatTheIndexNeeds) {
+  for (size_t value : {100, 65536, 3 << 20}) {
+    SCOPED_TRACE(value);
+    run([&]() -> rt::Task<void> {
+      opts.idle_ckpt_ms = 0;
+      opts.log_size = 16 << 20;
+      EXPECT_EQ(co_await Store::mkfs(path, 160 << 20, opts), 0);
+      auto s = co_await open();
+      EXPECT_GE(s->fullness(), s->used_ratio());
+      EXPECT_LT(s->fullness(), 0.05);
+      const size_t keys = std::max<size_t>(1, 40000 / value);
+      double before = 0;
+      for (int i = 0;; ++i) {
+        std::map<std::string, ceph::bufferlist> kv;
+        for (size_t k = 0; k < keys; ++k) kv[std::to_string(rand()) + "." + std::to_string(k)] = bl(std::string(value, 'v'));
+        Txn t;
+        t.omap_setkeys(obj("o" + std::to_string(i)), kv);
+        if (co_await s->admit(co_await s->need(t)) != 0) break;
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        if (::testing::Test::HasFailure()) co_return;
+        before = s->fullness();
+      }
+      // The next small ones: refused only when the store says it is full.
+      for (int i = 0;; ++i) {
+        Txn t;
+        t.omap_setkeys(obj("s" + std::to_string(i)), {{"k", bl(std::string(17 << 10, 's'))}});
+        if (co_await s->admit(co_await s->need(t)) != 0) break;
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+      std::cout << value << ": " << before << " when refused, then " << s->fullness() << ", used " << s->used_ratio()
+                << std::endl;
+      EXPECT_GT(s->fullness(), 0.97);
+      EXPECT_DOUBLE_EQ(s->stats().fullness, s->fullness());
+      const double full = s->fullness();
+      co_await s->close();
+      s = co_await open();  // the same for the next build that starts on it
+      EXPECT_NEAR(s->fullness(), full, 0.02);
+      co_await s->close();
+    });
+  }
+}
+
+// A clone copies the omap: that takes room too. It was counted as one entry,
+// and the checkpoint then found no space, which stops the store for good.
+TEST_F(StoreTest, CloneOfALargeOmapNeedsRoom) {
+  run([&]() -> rt::Task<void> {
+    opts.idle_ckpt_ms = 0;
+    opts.log_size = 16 << 20;
+    EXPECT_EQ(co_await Store::mkfs(path, 128 << 20, opts), 0);
+    auto s = co_await open();
+    for (int i = 0; i < 28; ++i) {
+      Txn t;
+      t.omap_setkeys(obj("o"), {{"k" + std::to_string(i), bl(std::string(1 << 20, 'v'))}});
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    int clones = 0, rc = 0;
+    for (; clones < 20 && rc == 0; ++clones) {
+      Txn t;
+      t.clone(obj("o"), obj("c" + std::to_string(clones)));
+      const store::Need n = co_await s->need(t);
+      EXPECT_GT(n.bytes, 28u << 20);
+      EXPECT_FALSE(n.frees());
+      const int may = co_await s->admit(n);
+      rc = co_await s->commit(std::move(t));
+      if (may == 0) EXPECT_EQ(rc, 0);
+    }
+    EXPECT_EQ(rc, -ENOSPC);
+    EXPECT_GE(clones, 2);
+    co_await s->checkpoint();
+    Txn t;
+    t.remove(obj("c0"));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);  // the store still runs
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// A clone of more omap than the index's cache holds: commit() looked for all of
+// it in memory again and again, and the store stood still.
+TEST_F(StoreTest, CloneOfMoreOmapThanTheCacheHolds) {
+  run([&]() -> rt::Task<void> {
+    opts.idle_ckpt_ms = 0;
+    opts.log_size = 4 << 20;
+    opts.index_memory = 2 << 20;
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    std::map<std::string, std::string> model;
+    for (int i = 0; i < 12; ++i) {
+      Txn t;
+      const std::string k = "k" + std::to_string(i + 10);
+      t.omap_setkeys(obj("o"), {{k, bl(model[k] = std::string(500 << 10, char('a' + i)))}});
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    co_await s->checkpoint();
+    rt::WaitGroup wg;  // at once, so that some wait for memory
+    wg.add(3);
+    for (int i = 0; i < 3; ++i)
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        Txn t;
+        t.clone(obj("o"), obj("c" + std::to_string(i)));
+        const int rc = co_await s->commit(std::move(t));
+        EXPECT_EQ(rc, 0);
+        wg.done();
+      });
+    co_await wg.wait();
+    for (int i = 0; i < 3; ++i) EXPECT_TRUE(omap_of(*s, obj("c" + std::to_string(i))) == model);
+    co_await s->close();
+  });
+}
+
+// A store that commit() alone filled to the brim, as older builds do: it says
+// that it is full, lets no write in, and can be emptied.
+TEST_F(StoreTest, StoreAlreadyFullCanBeEmptied) {
+  run([&]() -> rt::Task<void> {
+    opts.idle_ckpt_ms = 0;
+    opts.log_size = 16 << 20;
+    EXPECT_EQ(co_await Store::mkfs(path, 128 << 20, opts), 0);
+    int n = 0;
+    {
+      auto s = co_await open();
+      for (int size : {1 << 20, 65536, 4096, 100})
+        for (;; ++n) {
+          Txn t;
+          t.omap_setkeys(obj("o" + std::to_string(n)), {{"k", bl(std::string(size, 'v'))}});
+          if (co_await s->commit(std::move(t)) != 0) break;
+        }
+      // crash
+    }
+    auto s = co_await open();
+    EXPECT_GT(s->fullness(), 0.97);
+    store::Need w;
+    w.blocks = 1;
+    w.keys = 2;
+    EXPECT_FALSE(s->has_room(w));
+    EXPECT_FALSE(s->has_room_for_any(1));
+    EXPECT_EQ(co_await s->admit(w), -ENOSPC);
+    for (int i = 0; i < n; ++i) {
+      Txn t;
+      t.remove(obj("o" + std::to_string(i)));
+      t.omap_setkeys(obj("log"), {{std::to_string(i), bl(std::string(180, 'l'))}});
+      EXPECT_EQ(co_await s->admit(co_await s->need(t)), 0);
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0) << i;
+      if (::testing::Test::HasFailure()) co_return;
+    }
+    co_await s->checkpoint();
+    EXPECT_LT(s->fullness(), 0.1);
+    EXPECT_EQ(co_await s->admit(w), 0);
+    co_await s->close();
+    EXPECT_EQ(co_await s->admit(w), -ESHUTDOWN);
+  });
+}
+
 // An inverted range, and a clone of the object in the same transaction.
 TEST_F(StoreTest, OmapRmRangeInvertedThenClone) {
   run([&]() -> rt::Task<void> {
