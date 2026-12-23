@@ -21,6 +21,8 @@ namespace nvosd::osd {
 // lets the object's lock go to wait for something. They run in the order they
 // came, per object: an op is held whenever older ones on its object are, also
 // when what those waited for is over and they are only about to run.
+// (The exception: notify acks and pings pass those that wait for a scrub, see
+// WatchRegistry::may_overtake().)
 //
 // So a list is emptied only in the step that runs its ops, not before: take
 // it and dispatch each op, with no wait in between. Until then new ones join.
