@@ -286,6 +286,9 @@ struct BadClient {
       const int r = answer(m->get_tid(), 1s);
       ms->shutdown();
       ms->wait();
+      // What it received holds its connections, which must go before it does.
+      std::lock_guard l(in.m);
+      in.got.clear();
       return r;
     };
     const uint64_t gid = monc.get_global_id();
