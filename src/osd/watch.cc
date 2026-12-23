@@ -30,7 +30,7 @@ void WatchRegistry::apply(const OpCtx& ctx, const entity_name_t& who,
   for (auto& o : ctx.m.ops)
     if (o.op.op == CEPH_OSD_OP_WATCH) seen(ctx.oid, who, o.op.watch.cookie);
   for (auto& nr : ctx.notifies) notify(ctx.oid, who, nr, ctx.user_version, conn);
-  for (auto& a : ctx.notify_acks) ack(who, a);
+  for (auto& a : ctx.notify_acks) ack(ctx.oid, who, a);
 }
 
 void WatchRegistry::unwatch(const hobject_t& oid, const entity_name_t& who, uint64_t cookie) {
@@ -106,9 +106,10 @@ void WatchRegistry::notify(const hobject_t& oid, const entity_name_t& who, const
   });
 }
 
-void WatchRegistry::ack(const entity_name_t& who, const NotifyAck& a) {
+void WatchRegistry::ack(const hobject_t& oid, const entity_name_t& who, const NotifyAck& a) {
   auto it = notifies_.find(a.notify_id);
-  if (it == notifies_.end()) return;
+  // Only through the object it is about: that is what the caps were checked for.
+  if (it == notifies_.end() || it->second->oid != oid) return;
   auto keep = it->second;  // complete() erases it from notifies_
   Notify& n = *keep;
   for (auto p = n.pending.begin(); p != n.pending.end();) {

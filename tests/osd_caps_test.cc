@@ -2,6 +2,9 @@
 // says of class methods, and what a message may do besides its caps.
 #include <gtest/gtest.h>
 
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <thread>
 
 #include "common/ceph_argparse.h"
@@ -11,6 +14,7 @@
 #include "osd/objclass.h"
 #include "osd/op_caps.h"
 #include "osd/op_ctx.h"
+#include "osd/watch.h"
 #include "rt/reactor.h"
 #include "store/store.h"
 
@@ -552,6 +556,53 @@ TEST_F(OpTest, MethodThatWrites) {
           EXPECT_EQ(unmarked, writes && !marked);
           EXPECT_EQ(x->ctx->writes, before || writes);
         }
+    co_return;
+  });
+}
+
+// An ack for a notify, sent to another object (in a pool the client may
+// read, say), completed it with any reply.
+TEST_F(OpTest, NotifyAckThroughAnotherObject) {
+  run([&]() -> rt::Task<void> {
+    net::Msgr2Server srv(g_ctx.get(), nullptr, entity_name_t::OSD(0), entity_addrvec_t(),
+                         [](std::shared_ptr<net::Msgr2Conn>, ceph::ref_t<Message>) {});
+    // A connection, and the other end of its socket.
+    auto conn = [&](int* peer) {
+      int fd[2];
+      EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fd), 0);
+      *peer = fd[1];
+      return std::make_shared<net::Msgr2Conn>(srv, fd[0], addr("10.1.2.3"));
+    };
+    auto got = [](int fd) {  // bytes that arrived
+      char b[65536];
+      return std::max<ssize_t>(0, ::recv(fd, b, sizeof b, 0));
+    };
+    int watcher_fd, notifier_fd;
+    auto watcher = conn(&watcher_fd), notifier = conn(&notifier_fd);
+    const auto w = entity_name_t::CLIENT(1), n = entity_name_t::CLIENT(2);
+    WatchRegistry reg([](double, std::function<void()>) {});  // no notify times out
+
+    auto watch_msg = msg("a");
+    watch_msg->ctx->watch_connects.push_back({11, 30, true});
+    reg.apply(*watch_msg->ctx, w, watcher);
+    auto notify_msg = msg("a");
+    notify_msg->ctx->notifies.push_back({77, 5, 30, data("hello")});
+    reg.apply(*notify_msg->ctx, n, notifier);
+    EXPECT_GT(got(watcher_fd), 0);
+    EXPECT_EQ(got(notifier_fd), 0);
+
+    auto ack = [&](const std::string& name, int64_t pool, std::optional<uint64_t> cookie) {
+      auto x = msg(name, pool);
+      x->ctx->notify_acks.push_back({5, cookie, data("forged")});
+      reg.apply(*x->ctx, w, watcher);
+      return got(notifier_fd) > 0;  // the notify is complete
+    };
+    EXPECT_FALSE(ack("b", 1, 11));
+    EXPECT_FALSE(ack("b", 1, std::nullopt));
+    EXPECT_FALSE(ack("a", 2, 11));  // the same name in another pool
+    EXPECT_TRUE(ack("a", 1, 11));
+    ::close(watcher_fd);
+    ::close(notifier_fd);
     co_return;
   });
 }

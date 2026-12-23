@@ -118,7 +118,7 @@ class WatchTest : public ::testing::Test {
     a.notify_id = id;
     a.watch_cookie = cookie;
     a.reply = bl(reply);
-    reg.ack(who, a);
+    reg.ack(oid, who, a);
   }
   // The notifies' timers fire.
   void time_out() {
