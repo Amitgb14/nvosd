@@ -230,7 +230,8 @@ bool PG::owns(const hobject_t& o) const {
 }
 
 rt::Task<PG::Stored> PG::apply_pushes(const std::vector<PushOp>& pushes,
-                                      ObjectStore::Transaction& t, bool* absent) {
+                                      ObjectStore::Transaction& t, bool* absent,
+                                      std::vector<hobject_t>* pieces) {
   coll_t c(pgid_);
   auto g = [&](const hobject_t& o) { return ghobject_t(o, ghobject_t::NO_GEN, pgid_.shard); };
   std::vector<const PushOp*> good;
@@ -271,6 +272,7 @@ rt::Task<PG::Stored> PG::apply_pushes(const std::vector<PushOp>& pushes,
     const auto then = now();
     auto same_pg = [&] { return *alive && gen == rec_gen_; };
     auto live = [&] { return same_pg() && now() == then; };
+    if (pieces) *pieces = temps;
     co_await osd.pieces_turn().lock();
     int r = -ERESTART;
     if (live()) {

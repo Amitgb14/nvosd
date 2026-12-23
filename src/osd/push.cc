@@ -206,6 +206,12 @@ bool place_pushes(const std::vector<const PushOp*>& pushes, const coll_t& c, sha
   return true;
 }
 
+rt::Task<int> remove_pieces(store::Store& store, std::vector<hobject_t> temps) {
+  Txn t;
+  for (auto& o : temps) t.remove(o);
+  co_return co_await store.commit(std::move(t));
+}
+
 rt::Task<int> store_pieces(store::Store& store, std::vector<T> before,
                            std::vector<hobject_t> temps, std::function<bool()> live) {
   int r = 0;
@@ -218,9 +224,7 @@ rt::Task<int> store_pieces(store::Store& store, std::vector<T> before,
     if (r < 0) break;
   }
   if (r == 0 || r == -ESHUTDOWN) co_return r;
-  Txn rm;
-  for (auto& o : temps) rm.remove(o);
-  const int removed = co_await store.commit(std::move(rm));
+  const int removed = co_await remove_pieces(store, temps);
   // (There is always room to remove something, see Store::Impl::have_room. If not,
   // the caller must not take it for a push without room.)
   co_return removed == -ENOSPC ? -EIO : removed < 0 ? removed : r;
