@@ -1,0 +1,412 @@
+// Our client (src/client) against stand-in OSDs on loopback connections: which
+// replies complete a write. Auth is "none"; there is no
+// monitor.
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <map>
+#include <memory>
+#include <optional>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "auth/KeyRing.h"
+#include "auth/none/AuthNoneProtocol.h"
+#include "client/client.h"
+#include "common/ceph_argparse.h"
+#include "global/global_init.h"
+#include "include/rados.h"
+#include "messages/MOSDOp.h"
+#include "messages/MOSDOpReply.h"
+#include "net/fanout.h"
+
+using namespace nvosd;
+using namespace std::chrono_literals;
+
+namespace {
+namespace net = nvosd::net;  // (some header has a ::net)
+boost::intrusive_ptr<CephContext> g_ctx;
+constexpr int kOsds = 4;
+constexpr uint32_t kAck = CEPH_OSD_FLAG_ACK, kOndisk = CEPH_OSD_FLAG_ONDISK;
+
+AuthAuthorizer* no_auth(int) {
+  auto a = new AuthNoneAuthorizer;
+  EntityName n;
+  n.from_str("client.x");
+  a->build_authorizer(n, 5);
+  return a;
+}
+}  // namespace
+
+namespace nvosd::client {
+struct ClientTester {
+  static int init(Client& c) {
+    std::string err;
+    return c.init(&err);
+  }
+  // The client's side of its OSD connections, counting what it handled.
+  static void serve(Client& c, uint64_t* handled) {
+    entity_addr_t a;
+    a.set_type(entity_addr_t::TYPE_MSGR2);
+    a.set_nonce(1);
+    c.srv_ = std::make_unique<net::Msgr2Server>(
+        g_ctx.get(), nullptr, entity_name_t::CLIENT(5), entity_addrvec_t(a),
+        [&c, handled](std::shared_ptr<net::Msgr2Conn> conn, ceph::ref_t<Message> m) {
+          c.handle_reply(std::move(conn), std::move(m));
+          ++*handled;
+        });
+    c.srv_->set_authorizer_fn(no_auth);
+  }
+  static void set_map(Client& c, std::shared_ptr<const OSDMap> m) {
+    c.map_ = std::move(m);
+    c.have_map_.set();
+  }
+  // Every unanswered write is sent again now.
+  static void resend(Client& c) {
+    for (auto& [tid, p] : c.pending_) c.send_op(tid, *p);
+  }
+  // Every unanswered write was sent long ago.
+  static void age(Client& c) {
+    for (auto& [tid, p] : c.pending_) p->sent -= std::chrono::seconds(10);
+  }
+};
+}  // namespace nvosd::client
+
+namespace {
+using client::Client;
+using client::ClientTester;
+
+// Refreshes the map without a monitor, slowly if asked.
+struct TestClient : Client {
+  using Client::Client;
+  int refresh_map(std::string* err) override {
+    ++started;
+    std::this_thread::sleep_for(delay);
+    ++finished;
+    *err = "no monitor";
+    return -EIO;
+  }
+  std::chrono::milliseconds delay{0};
+  std::atomic<int> started{0}, finished{0};
+};
+
+struct FakeOsd {
+  FakeOsd(rt::Reactor& r, int id) : listener(r, "127.0.0.1", 0) {
+    addr.parse(("v2:127.0.0.1:" + std::to_string(listener.port())).c_str());
+    srv = std::make_unique<net::Msgr2Server>(
+        g_ctx.get(), &keys, entity_name_t::OSD(id), entity_addrvec_t(addr),
+        [this](std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
+          conn = c;
+          if (m->get_type() == CEPH_MSG_OSD_OP) {
+            auto op = ceph::ref_cast<MOSDOp>(m);
+            op->finish_decode();
+            ops.push_back(op);
+          }
+        });
+    rt::spawn(srv->serve(listener));
+  }
+  net::TcpListener listener;
+  KeyRing keys;
+  entity_addr_t addr;
+  std::unique_ptr<net::Msgr2Server> srv;
+  std::shared_ptr<net::Msgr2Conn> conn;  // the client's
+  std::vector<ceph::ref_t<MOSDOp>> ops;
+};
+
+class ClientTest : public ::testing::Test {
+ protected:
+  const eversion_t v1{10, 5}, v2{12, 5};
+
+  // f with acting set {0, 1, 2} on every PG, all connected.
+  template <typename F>
+  void run(F f) {
+    g_ctx->_conf.set_val_or_die("osd_crush_chooseleaf_type", "0");
+    for (int i = 0; i < kOsds; ++i) osds.push_back(std::make_unique<FakeOsd>(r, i));
+    uuid_d fsid;
+    fsid.generate_random();
+    map = std::make_shared<OSDMap>();
+    map->build_simple_with_pool(g_ctx.get(), 1, fsid, kOsds, 0, 0);
+    pool = map->get_pools().begin()->first;
+    apply({0, 1, 2}, [&](OSDMap::Incremental& i) {
+      for (int o = 0; o < kOsds; ++o) {
+        i.new_up_client[o] = i.new_up_cluster[o] = entity_addrvec_t(osds[o]->addr);
+        i.new_hb_back_up[o] = i.new_hb_front_up[o] = entity_addrvec_t(osds[o]->addr);
+        i.new_weight[o] = CEPH_OSD_IN;
+      }
+    });
+    ClientTester::serve(c, &handled);
+    ClientTester::set_map(c, map);
+    bool done = false;
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      co_await c.connect_all();
+      co_await until([&] {
+        for (auto& o : osds)
+          if (!o->conn) return false;
+        return true;
+      });
+      try {
+        co_await f();
+      } catch (const std::exception& e) {
+        ADD_FAILURE() << e.what();
+      }
+      done = true;
+      c.stop();
+      r.stop();
+    });
+    r.run();
+    EXPECT_TRUE(done);
+  }
+
+  // A new epoch where every PG has this acting set, the first its primary.
+  template <typename F>
+  void apply(std::vector<int> acting, F&& f) {
+    auto next = std::make_shared<OSDMap>();
+    next->deepish_copy_from(*map);
+    OSDMap::Incremental i(map->get_epoch() + 1);
+    i.fsid = map->get_fsid();
+    for (unsigned ps = 0; ps < map->get_pg_pool(pool)->get_pg_num(); ++ps) {
+      i.new_pg_temp[pg_t(ps, pool)] = mempool::osdmap::vector<int>(acting.begin(), acting.end());
+      i.new_primary_temp[pg_t(ps, pool)] = acting[0];
+    }
+    f(i);
+    ASSERT_EQ(next->apply_incremental(i), 0);
+    map = next;
+  }
+  void acting(std::vector<int> a) {
+    apply(std::move(a), [](OSDMap::Incremental&) {});
+    ClientTester::set_map(c, map);
+  }
+
+  template <typename F>
+  rt::Task<bool> until(F f, rt::Clock::duration limit = 5s) {
+    auto end = rt::Clock::now() + limit;
+    while (!f() && rt::Clock::now() < end) co_await r.sleep_for(1ms);
+    EXPECT_TRUE(f());
+    co_return f();
+  }
+
+  // A write; its result shows up in `result`.
+  void write(bool fanout = true) {
+    result.reset();
+    rt::spawn_fn([this, fanout]() -> rt::Task<void> {
+      ceph::bufferlist bl;
+      bl.append("data");
+      result = co_await c.write(pool, "o", 0, bl, fanout);
+    });
+  }
+  // The n-th op that reached an OSD.
+  rt::Task<ceph::ref_t<MOSDOp>> op(int osd, size_t n = 1) {
+    if (!co_await until([&] { return osds[osd]->ops.size() >= n; }))
+      throw std::runtime_error("no op");
+    co_return osds[osd]->ops[n - 1];
+  }
+  // From an OSD; returns once the client has handled it.
+  rt::Task<void> reply(int osd, const MOSDOp& to, uint32_t flags, eversion_t v, int res = 0) {
+    auto m = ceph::make_message<MOSDOpReply>(&to, res, map->get_epoch(), flags, true);
+    m->set_reply_versions(v, 0);
+    auto want = handled + 1;
+    osds[osd]->conn->send(std::move(m));
+    co_await until([&] { return handled >= want; });
+    co_await r.yield();
+    co_await r.yield();
+  }
+  // As the OSD sends them (Osd::handle_op, Osd::ack_client).
+  rt::Task<void> early(int osd, const MOSDOp& to, eversion_t v) { return reply(osd, to, kAck, v); }
+  rt::Task<void> usual(int osd, const MOSDOp& to, eversion_t v, int res = 0) {
+    return reply(osd, to, kAck | kOndisk, v, res);
+  }
+  rt::Task<void> replica_ack(int osd, ceph_tid_t tid, eversion_t v) {
+    spg_t none;
+    auto req = ceph::make_message<MOSDOp>(0, tid, hobject_t(), none, 1, net::kOpFanout, 0);
+    co_await reply(osd, *req, kOndisk, v);
+  }
+
+  rt::Reactor r{rt::ReactorOptions{}};
+  std::vector<std::unique_ptr<FakeOsd>> osds;
+  std::shared_ptr<OSDMap> map;
+  int64_t pool = 0;
+  uint64_t handled = 0;
+  std::optional<int> result;
+  TestClient c{g_ctx.get(), r};
+};
+
+TEST_F(ClientTest, UsualReplyCompletes) {
+  run([&]() -> rt::Task<void> {
+    for (bool fanout : {false, true}) {
+      write(fanout);
+      auto m = co_await op(0, fanout ? 2 : 1);
+      EXPECT_EQ(m->get_retry_attempt(), 0);
+      EXPECT_FALSE(m->has_flag(CEPH_OSD_FLAG_RETRY));
+      EXPECT_EQ(bool(m->get_flags() & net::kOpFanout), fanout);
+      EXPECT_FALSE(result);
+      co_await usual(0, *m, v1);
+      EXPECT_EQ(result, 0);
+    }
+    write();
+    auto m = co_await op(0, 3);
+    co_await usual(0, *m, v1, -EAGAIN);  // sent again later
+    EXPECT_FALSE(result);
+    co_await usual(0, *m, v1, -ENOSPC);
+    EXPECT_EQ(result, -ENOSPC);
+    EXPECT_EQ(c.stats().usual, 3u);
+    EXPECT_EQ(c.stats().fanout, 0u);
+  });
+}
+
+// The primary and each replica, in any order; twice from one is not two.
+TEST_F(ClientTest, FanoutNeedsEveryone) {
+  run([&]() -> rt::Task<void> {
+    write();
+    auto m = co_await op(0, 1);
+    co_await early(0, *m, v1);
+    co_await replica_ack(1, m->get_tid(), v1);
+    co_await replica_ack(1, m->get_tid(), v1);
+    co_await replica_ack(3, m->get_tid(), v1);  // not in the acting set
+    EXPECT_FALSE(result);
+    co_await replica_ack(2, m->get_tid(), v1);
+    EXPECT_EQ(result, 0);
+
+    write();
+    m = co_await op(0, 2);
+    co_await replica_ack(2, m->get_tid(), v1);
+    co_await replica_ack(1, m->get_tid(), v1);
+    EXPECT_FALSE(result);
+    co_await early(0, *m, v1);
+    EXPECT_EQ(result, 0);
+    EXPECT_EQ(c.stats().fanout, 2u);
+
+    acting({3});  // one copy: the primary's reply is all
+    write();
+    m = co_await op(3, 1);
+    co_await early(3, *m, v1);
+    EXPECT_EQ(result, 0);
+    co_await usual(3, *m, v1);  // late: no effect
+    EXPECT_EQ(c.stats().fanout, 3u);
+  });
+}
+
+// The ticket's case: osd.1 acked as a replica, and is the primary when the
+// ack arrives.
+TEST_F(ClientTest, OldReplicaAckFromTheNewPrimaryIsNotTheReply) {
+  run([&]() -> rt::Task<void> {
+    write();
+    auto m = co_await op(0);
+    acting({1, 0, 2});
+    ClientTester::resend(c);
+    auto m2 = co_await op(1);
+    EXPECT_EQ(m2->get_tid(), m->get_tid());
+    EXPECT_EQ(m2->get_retry_attempt(), 1);
+    EXPECT_TRUE(m2->has_flag(CEPH_OSD_FLAG_RETRY));
+    co_await replica_ack(1, m->get_tid(), v1);
+    EXPECT_FALSE(result);
+    // Nor is it the primary's half of a fan-out.
+    co_await replica_ack(0, m->get_tid(), v2);
+    co_await replica_ack(2, m->get_tid(), v2);
+    EXPECT_FALSE(result);
+    co_await early(1, *m2, v2);
+    EXPECT_EQ(result, 0);
+    EXPECT_EQ(c.stats().usual, 0u);
+  });
+}
+
+// Acks of the first attempt's write do not count for the second's, whether
+// they come before or after its own.
+TEST_F(ClientTest, AcksOfAnEarlierIntervalDoNotCount) {
+  run([&]() -> rt::Task<void> {
+    write();
+    auto m = co_await op(0);
+    acting({1, 0, 2});
+    ClientTester::resend(c);
+    auto m2 = co_await op(1);
+    co_await replica_ack(2, m->get_tid(), v1);
+    co_await early(1, *m2, v2);
+    co_await replica_ack(0, m->get_tid(), v2);
+    EXPECT_FALSE(result);  // osd.2 has only v1
+    co_await replica_ack(2, m->get_tid(), v2);
+    EXPECT_EQ(result, 0);
+
+    write();  // v2's acks first, then a late v1
+    m = co_await op(1, 2);
+    acting({0, 1, 2});
+    ClientTester::resend(c);
+    m2 = co_await op(0, 2);
+    co_await replica_ack(2, m->get_tid(), v2);
+    co_await replica_ack(2, m->get_tid(), v1);
+    co_await replica_ack(1, m->get_tid(), v2);
+    EXPECT_FALSE(result);
+    co_await early(0, *m2, v2);
+    EXPECT_EQ(result, 0);
+  });
+}
+
+// The primary stays, a replica changes: its reply to the first attempt, late,
+// does not complete the second.
+TEST_F(ClientTest, EarlyReplyOfAnEarlierAttemptDoesNotCount) {
+  run([&]() -> rt::Task<void> {
+    write();
+    auto m = co_await op(0);
+    co_await replica_ack(1, m->get_tid(), v1);
+    acting({0, 1});
+    ClientTester::resend(c);
+    auto m2 = co_await op(0, 2);
+    co_await early(0, *m, v1);
+    co_await replica_ack(1, m->get_tid(), v1);
+    EXPECT_FALSE(result);
+    co_await early(0, *m2, v2);
+    EXPECT_FALSE(result);
+    co_await replica_ack(1, m->get_tid(), v2);
+    EXPECT_EQ(result, 0);
+  });
+}
+
+// The old primary, now a replica: its replies are not a replica's ack.
+TEST_F(ClientTest, OldPrimarysRepliesAreNotAcks) {
+  run([&]() -> rt::Task<void> {
+    write();
+    auto m = co_await op(0);
+    acting({1, 0});
+    ClientTester::resend(c);
+    auto m2 = co_await op(1);
+    co_await early(1, *m2, v2);
+    co_await early(0, *m, v2);
+    co_await usual(0, *m, v2);
+    EXPECT_FALSE(result);
+    co_await replica_ack(0, m->get_tid(), v2);
+    EXPECT_EQ(result, 0);
+  });
+}
+
+// The loop: one refresh at a time, then what is still unanswered goes again.
+TEST_F(ClientTest, UnansweredWritesAreSentAgain) {
+  run([&]() -> rt::Task<void> {
+    write();
+    co_await op(0, 1);
+    for (int i = 2; i <= 3; ++i) {
+      ClientTester::age(c);
+      auto m = co_await op(0, i);
+      EXPECT_EQ(m->get_retry_attempt(), i - 1);
+      EXPECT_EQ(c.started, i - 1);
+      EXPECT_EQ(c.finished, i - 1);
+    }
+    co_await usual(0, *osds[0]->ops.back(), v1);
+    EXPECT_EQ(result, 0);
+    EXPECT_EQ(c.stats().resends, 2u);
+  });
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  ::testing::InitGoogleTest(&argc, argv);
+  std::vector<const char*> args;
+  std::map<std::string, std::string> defaults{
+      {"auth_cluster_required", "none"}, {"auth_service_required", "none"},
+      {"auth_client_required", "none"},  {"mon_host", "127.0.0.1:1"},
+      {"log_file", ""},                  {"admin_socket", ""}};
+  g_ctx = global_init(&defaults, args, CEPH_ENTITY_TYPE_OSD, CODE_ENVIRONMENT_UTILITY,
+                      CINIT_FLAG_NO_DEFAULT_CONFIG_FILE | CINIT_FLAG_NO_MON_CONFIG |
+                          CINIT_FLAG_NO_DAEMON_ACTIONS);
+  common_init_finish(g_ctx.get());
+  return RUN_ALL_TESTS();
+}
