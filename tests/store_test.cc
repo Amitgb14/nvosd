@@ -2671,6 +2671,41 @@ TEST_F(StoreTest, FsckChecksTheIndexAndTheData) {
   });
 }
 
+// Many objects in no collection do not hide another error: it is named too.
+TEST_F(StoreTest, FsckNamesErrorsAmongManyOrphans) {
+  std::vector<uint64_t> at;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    Txn t;
+    for (uint32_t i = 0; i < 60; ++i) t.write(obj_h("o", i << 8), 0, bl(std::string(4096, 'o')));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    for (uint32_t i = 0; i < 60; ++i) at.push_back(s->disk_offset(obj_h("o", i << 8), 0));
+    co_await s->close();
+  });
+  int fd = ::open(path.c_str(), O_RDWR);
+  ASSERT_GE(fd, 0);
+  for (uint64_t a : at) ASSERT_EQ(::pwrite(fd, "X", 1, a), 1);
+  ::close(fd);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    auto count = [](const Store::FsckReport& r, const char* what) {
+      return std::count_if(r.problems.begin(), r.problems.end(),
+                           [&](auto& p) { return p.find(what) != std::string::npos; });
+    };
+    auto r = co_await s->fsck(false);
+    EXPECT_EQ(r.orphans, 60u);
+    EXPECT_EQ(r.errors, 60u);
+    EXPECT_EQ(count(r, "in no collection"), 20);
+    r = co_await s->fsck(true);  // each is damaged as well
+    EXPECT_EQ(r.errors, 120u);
+    EXPECT_EQ(count(r, "in no collection"), 20);
+    EXPECT_EQ(count(r, "crc32c"), 20);
+    EXPECT_EQ(r.problems.size(), 40u);
+    co_await s->close();
+  });
+}
+
 // With verify_reads, every 4 KiB block a read takes from the disk is
 // checked, also when the read covers part of a larger write.
 TEST_F(StoreTest, VerifiedReadsCheckEvery4KiBBlock) {

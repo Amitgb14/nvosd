@@ -3171,7 +3171,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     Store::FsckReport r;
     auto problem = [&](std::string what) {
       ++r.errors;
-      if (r.problems.size() < 20) r.problems.push_back(std::move(what));
+      if (r.problems.size() < 20 + std::min<uint64_t>(r.orphans, 20)) r.problems.push_back(std::move(what));
     };
     auto name = [](const ghobject_t& o) {
       std::ostringstream os;
@@ -3291,7 +3291,9 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
                 return coll_contains(c.second, oid);
               })) {
             ++r.orphans;
-            problem(name(oid) + ": in no collection");
+            // (Many of them leave room to name the other errors.)
+            if (r.orphans <= 20) problem(name(oid) + ": in no collection");
+            else ++r.errors;
             orphans.push_back(oid);
           }
         }
