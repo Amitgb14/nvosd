@@ -285,7 +285,9 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
         }
       }
     }
-    // Let the chunk's writes go.
+    // Let the chunk's writes go. Only after its last repair: that one takes no
+    // object locks, and apply_pushes(), which can wait while it stores a large
+    // object in pieces, relies on nobody writing to it.
     end_scrub_range();
     start = end;
   }
