@@ -28,7 +28,7 @@ def same(what, got, want):
 
 
 def object_map(name):
-    return io.execute(name, "rbd", "object_map_load", b"")[1]
+    return io.execute(name, "rbd", "object_map_load", b"", 2 * SIZE)[1]
 
 
 if cmd == "write":
