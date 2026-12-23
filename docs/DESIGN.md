@@ -563,6 +563,10 @@ Known limits:
   that serves the commits.
 - A store nearly full refuses a transaction whose changes to the index need
   more pages than are left, also a very large delete: delete in smaller ones.
+  With much omap that comes before `osd_failsafe_full_ratio` (at 60% of a 1 GiB
+  store written with 10 MiB values, 72% with 100-byte ones), and an OSD whose
+  store refuses a commit stops: nothing checks this before the write is sent to
+  the replicas yet.
 
 ## Replication and peering
 
