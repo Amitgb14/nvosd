@@ -5,6 +5,9 @@
 #   takeover   the lock of an RBD image is broken while its owner writes, and
 #              taken by librbd from an owner that is frozen and wakes up later:
 #              none of its writes land in the new owner's data
+#   oldlock    a lock that an older build stored, with an address that fences
+#              nobody: taken from a frozen owner that was there since; and one
+#              whose owner died before, which only a person can remove
 #   waits      ops that wait in the OSD when the entry comes, behind others on
 #              their object (a replica is stalled) and for their PG (below
 #              min_size): refused when they get to run, also if the entry has
@@ -33,7 +36,7 @@ clean_up() {
   rm -rf "$tmp"
 } >/dev/null 2>&1
 trap clean_up EXIT
-want=" ${*:-takeover waits listed reconnect fanout} "
+want=" ${*:-takeover oldlock waits listed reconnect fanout} "
 failed=0
 
 for p in fence fence1; do c osd pool rm $p $p --yes-i-really-really-mean-it >/dev/null 2>&1 || true; done
@@ -82,6 +85,7 @@ fi
 # These do not disturb each other.
 parts=()
 [[ $want == *" takeover "* ]] && parts+=("takeover fence broken" "takeover fence frozen")
+[[ $want == *" oldlock "* ]] && parts+=("takeover fence oldlock" "dead-owner fence")
 if [[ $want == *" listed "* ]]; then
   parts+=("listed fence1")
   timeout 60 $bad "${admin[@]}" --pool fence --test fence 2>&1 || failed=1

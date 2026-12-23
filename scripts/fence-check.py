@@ -64,16 +64,48 @@ def finish(ops, limit=60):  # their results; None: not finished
     return [o.get_return_value() if o.is_complete() else None for o in ops]
 
 
+# ---- Locks as older builds stored them: with the address of the owner's
+# socket, IP:port/0. One of today's is changed to that.
+LOCK = "lock.rbd_lock"
+
+
+def make_old(io, header):
+    v, n = re.subn(rb"(\x01\0\0\0)....(\x10\0\0\0\x02\0)\0\0", lambda m: m[1] + bytes(4) + m[2] + b"\x9c\x41", io.get_xattr(header, LOCK), flags=re.S)
+    assert n == 1, "no IPv4 address in the lock"
+    io.set_xattr(header, LOCK, v)
+
+
+def is_old(io, header):
+    return b"\x02\0\x9c\x41" in io.get_xattr(header, LOCK)
+
+
+def lockers(pool, header):  # as get_info shows them
+    out = subprocess.run(["rados", "-p", pool, "lock", "info", header, "rbd_lock", "--format", "json"],
+                         capture_output=True, text=True).stdout
+    return [x["addr"] for x in json.loads(out)["lockers"]]
+
+
+def watchers(pool, header):
+    out = subprocess.run(["rados", "-p", pool, "listwatchers", header], capture_output=True, text=True).stdout
+    return [re.sub(r"^\w+:(?=[\d\[])", "", x) for x in re.findall(r"watcher=(\S+)", out)]
+
+
 # ---- An RBD image's lock is taken over while its owner still writes.
 IMAGE, BLOCK = 32 << 20, 4096
 RBD_CONF = {"rbd_cache": "false"}
 
 
-def old_owner(pool, image):  # writes until its input ends
+def old_owner(pool, image, how=""):  # writes until its input ends
     import rbd
     c, io = connect(pool, RBD_CONF)
     img = rbd.Image(io, image)
     img.lock_acquire(rbd.RBD_LOCK_MODE_EXCLUSIVE)
+    if how == "oldlock":  # and its watch is registered again, as after the upgrade
+        make_old(io, "rbd_header." + img.id())
+        cut(c)
+        end = time.time() + 15
+        while is_old(io, "rbd_header." + img.id()) and time.time() < end:
+            time.sleep(0.2)
     print("locked", flush=True)
     stop = threading.Event()
     threading.Thread(target=lambda: (sys.stdin.read(), stop.set()), daemon=True).start()
@@ -101,18 +133,20 @@ def old_owner(pool, image):  # writes until its input ends
     os._exit(0)  # its image cannot be closed cleanly, and may not be
 
 
-def takeover(pool, how):  # how: broken (rbd lock rm), frozen (librbd breaks it itself)
+# how: broken (by hand), frozen (librbd breaks it itself), oldlock (the same,
+# and the lock was taken from an older build)
+def takeover(pool, how):
     import rbd
     c, io = connect(pool, RBD_CONF)
     image = "img-" + how
     rbd.RBD().create(io, image, IMAGE, order=20, old_format=False,
                      features=rbd.RBD_FEATURE_LAYERING | rbd.RBD_FEATURE_EXCLUSIVE_LOCK)
-    old = subprocess.Popen([sys.executable, __file__, "old-owner", pool, image],
+    old = subprocess.Popen([sys.executable, __file__, "old-owner", pool, image, how],
                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     assert old.stdout.readline() == "locked\n"
     time.sleep(2)
     img = open_image(io, image)
-    if how == "frozen":
+    if how != "broken":
         old.send_signal(signal.SIGSTOP)
     else:
         owner = list(img.lock_get_owners())[0]["owner"]
@@ -123,7 +157,7 @@ def takeover(pool, how):  # how: broken (rbd lock rm), frozen (librbd breaks it 
     want = b"B" * (1 << 20)
     for off in range(0, IMAGE, len(want)):
         img.write(want, off)
-    if how == "frozen":
+    if how != "broken":
         old.send_signal(signal.SIGCONT)
     lost, end = set(), time.time() + 6
     while time.time() < end:
@@ -140,6 +174,54 @@ def takeover(pool, how):  # how: broken (rbd lock rm), frozen (librbd breaks it 
           (how, t - t0, sum(r >= 0 for r in late), len(late)))
     check(any(r == -ESHUTDOWN for _, r in done), "%s: the old owner is told (EBLOCKLISTED)" % how)
     check(any(r >= 0 for _, r in done), "%s: before, its writes worked" % how)
+
+
+# ---- The owner of an old lock has died and will not say its address any more.
+# To break its lock would fence nobody: librbd must not, and a person has to
+# say that this is fine.
+def dead_owner(pool):
+    import rbd
+    c, io = connect(pool, RBD_CONF)
+    image = "img-dead"
+    rbd.RBD().create(io, image, 1 << 20, old_format=False,
+                     features=rbd.RBD_FEATURE_LAYERING | rbd.RBD_FEATURE_EXCLUSIVE_LOCK)
+    old = subprocess.Popen([sys.executable, __file__, "old-owner", pool, image],
+                           stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
+    img = open_image(io, image)
+    header = "rbd_header." + img.id()
+    end = time.time() + 20
+    while error(lambda: io.get_xattr(header, LOCK)) and time.time() < end:
+        time.sleep(0.2)
+    own = lockers(pool, header)
+    make_old(io, header)
+    check(lockers(pool, header) == own and own[0] in watchers(pool, header),
+          "old lock, its owner watches: shown with the owner's address %s" % own)
+    old.kill()
+    old.wait()
+    end = time.time() + 45
+    while own[0] in watchers(pool, header) and time.time() < end:
+        time.sleep(1)
+    s = lockers(pool, header)
+    check(is_old(io, header) and s != own and "40001" not in s[0], "old lock, its owner is gone: no address %s" % s)
+
+    def other():
+        r = subprocess.run([sys.executable, __file__, "try-lock", pool, image], capture_output=True, text=True)
+        return (r.stdout + r.stderr[-300:]).strip()
+
+    def rbd_cmd(*a):
+        r = subprocess.run(["rbd", *a], capture_output=True, text=True)
+        return r.returncode, (r.stdout + r.stderr).strip()
+
+    r = other()
+    check(r in ("refused", "waits") and is_old(io, header), "librbd does not break it (another client %s)" % r)
+    lock = json.loads(rbd_cmd("lock", "ls", "%s/%s" % (pool, image), "--format", "json")[1])[0]
+    rm = "lock", "rm", "%s/%s" % (pool, image), lock["id"], lock["locker"]
+    r = rbd_cmd(*rm)
+    check(r[0] != 0 and is_old(io, header), "nor does 'rbd lock rm' (%d, %s)" % (r[0], r[1].splitlines()[-1:]))
+    r = rbd_cmd(*rm, "--rbd-blocklist-on-break-lock=false")
+    check(r[0] == 0 and error(lambda: lockers(pool, header)[0]) != 0, "'rbd lock rm' does without the blocklist (%d %s)" % r)
+    r = other()
+    check(r == "got it", "then another client gets the lock (%s)" % r)
 
 
 # ---- The ops of one object wait in the OSD when the entry comes. The shell
@@ -261,10 +343,7 @@ def reconnect(pool):
     header = "rbd_header." + img.id()
 
     def shown():
-        w = subprocess.run(["rados", "-p", pool, "listwatchers", header], capture_output=True, text=True).stdout
-        l = subprocess.run(["rados", "-p", pool, "lock", "info", header, "rbd_lock", "--format", "json"],
-                           capture_output=True, text=True).stdout
-        return [re.sub(r"^\w+:(?=[\d\[])", "", x) for x in re.findall(r"watcher=(\S+)", w)], [x["addr"] for x in json.loads(l)["lockers"]]
+        return watchers(pool, header), lockers(pool, header)
 
     check(shown() == ([me], [me]), "watch and lock show the client's own address, %s: %s" % (me, shown()))
     for i in range(3):
@@ -277,7 +356,7 @@ def reconnect(pool):
         check(n > 0 and s == ([me], [me]), "after a reconnect (%d connections cut): %s" % (n, s))
     # Another client: the owner is alive, so its lock is not broken.
     other = subprocess.run([sys.executable, __file__, "try-lock", pool, "img-re"], capture_output=True, text=True)
-    check(other.stdout.strip() == "refused", "another client does not get the lock (%s)" % (other.stdout + other.stderr[-300:]).strip())
+    check(other.stdout.strip() in ("refused", "waits"), "another client does not get the lock (%s)" % (other.stdout + other.stderr[-300:]).strip())
     check(error(lambda: img.write(b"still", 0)) == 0 and img.is_exclusive_lock_owner(), "and its owner goes on writing")
 
 
@@ -285,23 +364,31 @@ def try_lock(pool, image):
     import rbd
     c, io = connect(pool, RBD_CONF)
     img = rbd.Image(io, image)
-    signal.alarm(20)
-    signal.signal(signal.SIGALRM, lambda *a: (print("refused", flush=True), os._exit(0)))
-    try:
-        img.lock_acquire(rbd.RBD_LOCK_MODE_EXCLUSIVE)
-        print("got it", flush=True)
-    except rbd.Error as e:
-        print("refused", flush=True)
+    res = []
+
+    def take():
+        try:
+            img.lock_acquire(rbd.RBD_LOCK_MODE_EXCLUSIVE)
+            res.append("got it")
+        except rbd.Error:
+            res.append("refused")
+
+    t = threading.Thread(target=take, daemon=True)  # librbd may try again for ever
+    t.start()
+    t.join(20)
+    print(res[0] if res else "waits", flush=True)
     os._exit(0)
 
 
 part, pool, args = sys.argv[1], sys.argv[2], sys.argv[3:]
 if part == "old-owner":
-    old_owner(pool, args[0])
+    old_owner(pool, *args)
 elif part == "try-lock":
     try_lock(pool, args[0])
 elif part == "takeover":
     takeover(pool, args[0])
+elif part == "dead-owner":
+    dead_owner(pool)
 elif part == "waits":
     waits(pool, args[0], args[1], args[2] == "removed")
 elif part == "listed":
