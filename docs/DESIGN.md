@@ -27,7 +27,7 @@ in `bench/results/`.
 | Peering, recovery | Ceph's `PeeringState` unchanged | As designed: peering, recovery, backfill, scrub and repair (M4), snapshots and snap trim. |
 | Object classes | Stock `libcls_rbd` and `libcls_lock` | As designed (M3): the object-class host loads the stock libraries; omap, xattrs and watch/notify work, so librbd runs on nvosd. |
 | Placement | CRUSH as classic OSDs | `crush_location` and `osd_crush_update_on_start` honoured at start, so a restarted OSD stays where it was put. |
-| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (18), msgr2 against misbehaving peers (6), OSD placement and full state (8), heartbeats (8), booting (20), objects as recovery sends them (8), which reply answers which recovery or scrub request (18), which OSD an object is pulled from (8), scrub's comparison (5) and store (82: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
+| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (18), msgr2 against misbehaving peers (6), OSD placement and full state (8), heartbeats (8), booting (20), objects as recovery sends them (8), which reply answers which recovery or scrub request (18), which OSD an object is pulled from, and when again (15), scrub's comparison (5) and store (82: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
 | Memory allocator | Not specified | tcmalloc, as `ceph-osd` uses. |
 
 | Milestone | State |
@@ -482,9 +482,12 @@ Known limits:
   waits for it: it repeats the epoch the request carried (`min_epoch`,
   `query_epoch`) or, for a scrub map, the request's message id (tid).
   Anything else is late and dropped.
-- An OSD that turns out not to have an object it should have, or cannot read
-  it, is marked as missing it (as Ceph does): recovery asks the next one,
-  and gives it a copy afterwards. The object is unfound when none is left.
+- An OSD that turns out not to have an object it should have is marked as
+  missing it (as Ceph does): recovery asks the next one, and gives it a copy
+  afterwards. The object is unfound when none is left; recovery goes on when
+  an OSD that has it turns up. An OSD that has the object but could not read
+  it is not marked (Ceph does that too): when only such are left, recovery
+  asks them again every 30 s. Client ops on the object wait until then.
 - Ack only after **all** replicas in the acting set are durable (Ceph's
   rule). No quorum acks: they break the PG log guarantees.
 - Later (M5), without changing the on-disk format:

@@ -24,7 +24,9 @@
 #             nothing counts as recovered while there is no good copy
 #   absent    the OSD a primary recovers an object from does not have it: the
 #             object is unfound while no other is there, then comes from the
-#             other replica, and the OSD that lacked it gets it too
+#             other replica, and the OSD that lacked it gets it too; the same
+#             when that other one is no longer in the PG's acting set and comes
+#             up later, and a client is waiting for the object
 #   resend    writes that librados sends again after a reconnect, while a
 #             replica is stalled, are applied once
 #   thrash    random stops and SIGKILLs of one or two OSDs at a time during
@@ -409,27 +411,34 @@ if [[ $WHAT == all || $WHAT == absent ]]; then
 import json, sys
 print(sum(p["stat_sum"]["num_objects_unfound"] for p in json.load(sys.stdin)["pg_stats"] if p["pgid"] == sys.argv[1]))' "$pg"
   }
-  # osd.$prim misses changes; two of the objects changed go from osd.$lacks.
-  stop "$prim"
-  D mutate 100 >/dev/null || fail "writes while osd.$prim down"
-  stop "$lacks"
-  wait_serving "$other" || fail "$pg not served by osd.$other alone"
-  mapfile -t victims < <(join <(heads "$prim") <(heads "$lacks") | awk '$2 != $3 {print $1}' | in_pg | head -2)
-  [[ ${#victims[@]} == 2 ]] || fail "not enough changed objects in $pg"
-  for o in "${victims[@]}"; do
-    "$T" "build/cluster/osd/$lacks/block" rm "$(pool_id)" "$o" >/dev/null || fail "rm of $o on osd.$lacks"
-  done
-  start_small "$lacks"
-  wait_serving "$r1" "$r2" || fail "$pg not served without osd.$prim"
-  stop "$other"
+  # osd.$prim misses changes; two of the objects changed (victims) go from
+  # osd.$lacks, and osd.$other, which has them, is stopped.
+  lose_two() {
+    stop "$prim"
+    D mutate 100 >/dev/null || fail "writes while osd.$prim down"
+    stop "$lacks"
+    wait_serving "$other" || fail "$pg not served by osd.$other alone"
+    mapfile -t victims < <(join <(heads "$prim") <(heads "$lacks") | awk '$2 != $3 {print $1}' | in_pg | head -2)
+    [[ ${#victims[@]} == 2 ]] || fail "not enough changed objects in $pg"
+    for o in "${victims[@]}"; do
+      "$T" "build/cluster/osd/$lacks/block" rm "$(pool_id)" "$o" >/dev/null || fail "rm of $o on osd.$lacks"
+    done
+    start_small "$lacks"
+    wait_serving "$r1" "$r2" || fail "$pg not served without osd.$prim"
+    stop "$other"
+  }
+  wait_unfound() {  # until $1 objects are unfound
+    for _ in $(seq 40); do
+      n=$(unfound)
+      [[ $n == "$1" ]] && return 0
+      sleep 1
+    done
+    fail "$n objects of $pg unfound (want $1: ${victims[*]})"
+  }
+  lose_two
   start_small "$prim"
   wait_serving "$prim" "$lacks" || fail "osd.$prim does not serve $pg"
-  for _ in $(seq 30); do
-    n=$(unfound)
-    [[ $n == 2 ]] && break
-    sleep 1
-  done
-  [[ $n == 2 ]] || fail "$n objects of $pg unfound (want 2: ${victims[*]})"
+  wait_unfound 2
   start_small "$other"
   wait_clean || fail "no recovery once osd.$other is back"
   [[ $(unfound) == 0 ]] || fail "objects of $pg still unfound"
@@ -440,6 +449,36 @@ print(sum(p["stat_sum"]["num_objects_unfound"] for p in json.load(sys.stdin)["pg
   [[ $e == 0 && $i == 0 ]] || fail "$e errors, $i inconsistent PGs after recovery"
   for v in "$prim" "$lacks"; do verify_alone "$v"; done
   ok "objects that a recovery source (osd.$lacks) does not have"
+
+  # osd.$other has them, but is out and the pool has two copies now: it comes
+  # up outside the PG, which stays in its interval. A client waits meanwhile.
+  interval() {
+    c pg ls-by-pool $POOL -f json | python3 -I -c '
+import json, sys
+print(*[p["mapping_epoch"] for p in json.load(sys.stdin)["pg_stats"] if p["pgid"] == sys.argv[1]])' "$pg"
+  }
+  lose_two
+  c osd out "$other" >/dev/null 2>&1
+  c osd pool set $POOL size 2 >/dev/null 2>&1
+  c osd pool set $POOL min_size 1 >/dev/null 2>&1
+  start_small "$prim"
+  wait_serving "$prim" "$lacks" || fail "osd.$prim does not serve $pg with osd.$lacks"
+  wait_unfound 2
+  e0=$(interval)
+  podman exec nvosd-mon timeout 90 rados -p $POOL get "${victims[0]}" /tmp/m4-held &
+  w=$!
+  sleep 3
+  kill -0 $w 2>/dev/null || fail "a read of ${victims[0]}, which is unfound, was answered"
+  start_small "$other"
+  wait $w || fail "the read of ${victims[0]} still waits, with osd.$other up"
+  wait_unfound 0
+  [[ $(interval) == "$e0" ]] || fail "the interval of $pg changed ($e0, $(interval)): the check shows nothing"
+  c osd in "$other" >/dev/null 2>&1
+  c osd pool set $POOL size 3 >/dev/null 2>&1
+  c osd pool set $POOL min_size 1 >/dev/null 2>&1
+  wait_clean || fail "not clean with osd.$other in again"
+  for v in "$prim" "$lacks"; do verify_alone "$v"; done
+  ok "objects found on an OSD (osd.$other) that is not in the PG any more"
 fi
 
 if [[ $WHAT == all || $WHAT == resend ]]; then

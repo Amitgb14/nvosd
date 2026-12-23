@@ -57,6 +57,7 @@ void PG::cancel_recovery() {
   ++rec_gen_;
   replies_.cancel_all();
   backfill_started_.clear();
+  stuck_.clear();
 }
 
 rt::Task<void> PG::commit(ObjectStore::Transaction t) {
@@ -223,23 +224,28 @@ void PG::on_recovery_reserved() {
   });
 }
 
+std::vector<hobject_t> PG::recoverable_objects() const {
+  std::vector<hobject_t> v;
+  auto add = [&](const auto& missing) {
+    for (auto& [oid, item] : missing.get_items())
+      if (!ps_.get_missing_loc().is_unfound(oid)) v.push_back(oid);
+  };
+  add(ps_.get_pg_log().get_missing());
+  for (auto& peer : ps_.get_acting_recovery_backfill()) {
+    if (peer == whoami_) continue;
+    if (auto pm = ps_.get_peer_missing().find(peer); pm != ps_.get_peer_missing().end())
+      add(pm->second);
+  }
+  std::sort(v.begin(), v.end());
+  v.erase(std::unique(v.begin(), v.end()), v.end());
+  return v;
+}
+
 rt::Task<void> PG::recovery_loop() {
   auto alive = alive_;
   uint64_t gen = rec_gen_;
   auto live = [&] { return *alive && gen == rec_gen_; };
-  for (;;) {
-    std::vector<hobject_t> todo;
-    for (auto& [oid, item] : ps_.get_pg_log().get_missing().get_items())
-      if (!ps_.get_missing_loc().is_unfound(oid)) todo.push_back(oid);
-    for (auto& peer : ps_.get_acting_recovery_backfill()) {
-      if (peer == whoami_) continue;
-      auto pm = ps_.get_peer_missing().find(peer);
-      if (pm == ps_.get_peer_missing().end()) continue;
-      for (auto& [oid, item] : pm->second.get_items()) todo.push_back(oid);
-    }
-    std::sort(todo.begin(), todo.end());
-    todo.erase(std::unique(todo.begin(), todo.end()), todo.end());
-    if (todo.empty()) break;
+  auto round = [&](const std::vector<hobject_t>& todo) -> rt::Task<size_t> {
     size_t recovered = 0;
     for (size_t i = 0; i < todo.size();) {
       size_t n = std::min(kRecoveryParallel, todo.size() - i);
@@ -247,20 +253,34 @@ rt::Task<void> PG::recovery_loop() {
       wg.add(n);
       for (size_t j = 0; j < n; ++j)
         rt::spawn_fn([this, alive, &wg, &recovered, oid = todo[i + j]]() -> rt::Task<void> {
-          if (*alive && co_await recover_object(oid) == 0) ++recovered;
+          if (*alive && co_await recover_object(oid, true) == 0) ++recovered;
           wg.done();
         });
       co_await wg.wait();
-      if (!live()) co_return;
+      if (!live()) break;
       i += n;
     }
-    if (recovered == 0) break;  // what is left cannot be recovered now
-  }
-  if (!live()) co_return;
+    co_return recovered;
+  };
+  // Every copy of what is left had a read error: it may pass.
+  auto pause = [&]() -> rt::Task<void> {
+    std::cerr << "pg " << pgid_ << ": recovery stalled, " << ps_.get_num_unfound()
+              << " unfound; trying again in " << kReadErrorRetry.count() << " s" << std::endl;
+    co_await osd_.reactor().sleep_for(kReadErrorRetry);
+  };
+  if (!co_await recover_in_rounds([this] { return recoverable_objects(); }, round, pause, live))
+    co_return;
   epoch_t e = get_osdmap_epoch();
   if (ps_.needs_recovery()) {
     std::cerr << "pg " << pgid_ << ": recovery stalled, " << ps_.get_num_unfound()
               << " unfound; waiting for a peer that has them" << std::endl;
+    // As Ceph's find_unfound: ask OSDs we have not asked yet what they have,
+    // and leave Recovering, which ignores the DoRecovery that follows when
+    // one of them has an object.
+    PeeringCtx ctx;
+    ps_.discover_all_missing(ctx);
+    dispatch(ctx);
+    queue_event(std::make_shared<PGPeeringEvent>(e, e, PeeringState::UnfoundRecovery()));
     co_return;
   }
   if (ps_.needs_backfill())
@@ -269,21 +289,35 @@ rt::Task<void> PG::recovery_loop() {
     queue_event(std::make_shared<PGPeeringEvent>(e, e, PeeringState::AllReplicasRecovered()));
 }
 
-rt::Task<int> PG::recover_object(const hobject_t& oid) {
+// PeeringState leaves Recovering for want of a source. One that turned up
+// since recovery_loop ended was ignored: start again.
+void PG::on_recovery_cancelled() {
+  if (recoverable_objects().empty()) return;
+  epoch_t e = get_osdmap_epoch();
+  queue_event(std::make_shared<PGPeeringEvent>(e, e, PeeringState::DoRecovery()));
+}
+
+rt::Task<int> PG::recover_object(const hobject_t& oid, bool retry) {
   auto alive = alive_;
   uint64_t gen = rec_gen_;
   for (int tries = 0; is_missing_anywhere(oid); ++tries) {
-    if (tries == 3 || !ps_.is_primary() || !ps_.is_active() ||
-        ps_.get_missing_loc().is_unfound(oid))
+    if (!ps_.is_primary() || !ps_.is_active()) co_return kCancelled;
+    if (tries == 3 || ps_.get_missing_loc().is_unfound(oid) || (!retry && stuck_.count(oid))) {
+      stuck_.insert(oid);
       co_return kCancelled;
+    }
+    int r = 0;
     if (auto it = recovering_.find(oid); it != recovering_.end()) {
       auto ev = it->second;
       co_await ev->wait();
     } else {
-      int r = co_await do_recover_object(oid);
-      if (r < 0) co_return kCancelled;
+      r = co_await do_recover_object(oid);
     }
     if (!*alive || gen != rec_gen_) co_return kCancelled;
+    if (r < 0) {
+      stuck_.insert(oid);
+      co_return kCancelled;
+    }
   }
   co_return 0;
 }
@@ -321,7 +355,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
     if (del) {
       remove_with_clones(oid, t);
     } else {
-      // A source may fail to read its copy, or not have it: try them all.
+      // A source may not have the object, or fail to read it: try them all.
       auto ask = [&](pg_shard_t from) -> rt::Task<PullResult> {
         auto m = ceph::make_message<MOSDPGPull>();
         m->from = whoami_;
@@ -346,7 +380,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
         std::cerr << "pg " << pgid_ << ": osd." << from.osd
                   << (unreadable(pushes) ? " cannot read " : " does not have ") << oid
                   << " to recover" << std::endl;
-        co_return PullResult::kNoCopy;
+        co_return unreadable(pushes) ? PullResult::kReadError : PullResult::kNoCopy;
       };
       // As Ceph's on_failed_pull: that OSD misses the object too. It is no
       // source any more, gets a copy below once we have one, and the object
@@ -407,6 +441,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
   st.num_objects_recovered = 1;
   if (const auto on = osd->store().lookup(oid)) st.num_bytes_recovered = on->size;
   ps_.object_recovered(oid, st);
+  if (stuck_.erase(oid)) osd->pg_readable(pgid_);  // ops held for it
   co_return 0;
 }
 

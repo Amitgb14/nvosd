@@ -1,6 +1,8 @@
-// Which OSD a missing object is pulled from (osd/pull.h), with Ceph's own
-// record of who has it.
+// Which OSD a missing object is pulled from, and when again (osd/pull.h), with
+// Ceph's own record of who has it.
 #include <gtest/gtest.h>
+
+#include <functional>
 
 #include "common/ceph_context.h"
 #include "common/dout.h"
@@ -184,6 +186,140 @@ TEST(Pull, EndsWithSourcesThatStay) {
   r.run();
   EXPECT_EQ(asked, 2);
   EXPECT_EQ(dropped, 2);
+}
+
+// A source that cannot read its copy: the next one is asked, and it stays a
+// source.
+TEST(Pull, ReadErrorThenAnotherSource) {
+  Pg pg({A, B});
+  auto o = pull(pg, [](pg_shard_t s) { return s == A ? PullResult::kReadError : PullResult::kGot; });
+  EXPECT_EQ(o.result, PullResult::kGot);
+  EXPECT_EQ(o.asked, Shards({A, B}));
+  EXPECT_FALSE(pg.peer_missing[A].is_missing(pg.oid));
+}
+
+// One lacks the object, one cannot read it, in either order: not unfound.
+TEST(Pull, ReadErrorAndNoCopy) {
+  for (pg_shard_t bad : {A, B}) {
+    Pg pg({A, B});
+    auto o = pull(pg, [&](pg_shard_t s) {
+      return s == bad ? PullResult::kReadError : PullResult::kNoCopy;
+    });
+    EXPECT_EQ(o.result, PullResult::kReadError);
+    EXPECT_EQ(o.asked, Shards({A, B}));
+    EXPECT_FALSE(pg.loc.is_unfound(pg.oid));
+    EXPECT_EQ(pg.loc.get_locations(pg.oid), std::set<pg_shard_t>({bad}));
+  }
+}
+
+// Recovery of the PG's object as PG::recovery_loop does it. answer(shard, n):
+// to the n-th question of all.
+struct Recovery {
+  bool finished = false;
+  int asked = 0, pauses = 0;
+};
+template <typename Answer>
+Recovery recover(Pg& pg, Answer answer, std::function<bool()> live = [] { return true; },
+                 std::function<void()> paused = [] {}) {
+  Recovery out;
+  rt::Reactor r(rt::ReactorOptions{});
+  rt::spawn_fn([&]() -> rt::Task<void> {
+    out.finished = co_await recover_in_rounds(
+        [&] {
+          std::vector<hobject_t> v;
+          if (pg.missing.is_missing(pg.oid) && !pg.loc.is_unfound(pg.oid)) v.push_back(pg.oid);
+          return v;
+        },
+        [&](const std::vector<hobject_t>& v) -> rt::Task<size_t> {
+          EXPECT_EQ(v.size(), 1u);
+          auto res = co_await pull_from_any(
+              P, [&] { return pg.loc.get_locations(pg.oid); },
+              [&](pg_shard_t s) -> rt::Task<PullResult> { co_return answer(s, ++out.asked); },
+              [&](pg_shard_t s) { pg.drop(s); });
+          if (res != PullResult::kGot) co_return 0;
+          pg.missing.got(pg.oid, pg.need);
+          co_return 1;
+        },
+        [&]() -> rt::Task<void> {
+          ++out.pauses;
+          paused();
+          co_await r.sleep_for(std::chrono::milliseconds(1));
+        },
+        live);
+  });
+  r.run();
+  return out;
+}
+
+// The only source fails once and then answers: asked again after a pause.
+TEST(Recover, ReadErrorThatPasses) {
+  Pg pg({A});
+  auto o = recover(pg, [](pg_shard_t, int n) {
+    return n == 1 ? PullResult::kReadError : PullResult::kGot;
+  });
+  EXPECT_TRUE(o.finished);
+  EXPECT_EQ(o.asked, 2);
+  EXPECT_EQ(o.pauses, 1);
+  EXPECT_FALSE(pg.missing.is_missing(pg.oid));
+}
+
+// The one that lacks the object is not asked again, the other is.
+TEST(Recover, OnlyTheReadErrorIsAskedAgain) {
+  Pg pg({A, B});
+  std::vector<pg_shard_t> asked;
+  auto o = recover(pg, [&](pg_shard_t s, int n) {
+    asked.push_back(s);
+    return s == A ? PullResult::kNoCopy : n < 4 ? PullResult::kReadError : PullResult::kGot;
+  });
+  EXPECT_TRUE(o.finished);
+  EXPECT_EQ(asked, Shards({A, B, B, B}));
+  EXPECT_EQ(o.pauses, 2);
+}
+
+// Unfound: ends at once, with the object still missing.
+TEST(Recover, UnfoundEndsWithoutAPause) {
+  Pg pg({A, B});
+  auto o = recover(pg, [](pg_shard_t, int) { return PullResult::kNoCopy; });
+  EXPECT_TRUE(o.finished);
+  EXPECT_EQ(o.asked, 2);
+  EXPECT_EQ(o.pauses, 0);
+  EXPECT_TRUE(pg.missing.is_missing(pg.oid));
+  EXPECT_TRUE(pg.loc.is_unfound(pg.oid));
+  // Another OSD turns out to have it: recovery, started again, asks that one.
+  pg.peer_info[C] = pg.info;
+  pg.peer_missing[C];
+  pg.loc.add_location(pg.oid, C);
+  EXPECT_EQ(recover(pg, [](pg_shard_t s, int) {
+              EXPECT_EQ(s, C);
+              return PullResult::kGot;
+            }).asked, 1);
+  EXPECT_FALSE(pg.missing.is_missing(pg.oid));
+}
+
+TEST(Recover, NothingToDo) {
+  Pg pg({A});
+  pg.missing.got(pg.oid, pg.need);
+  auto o = recover(pg, [](pg_shard_t, int) { return PullResult::kGot; });
+  EXPECT_TRUE(o.finished);
+  EXPECT_EQ(o.asked, 0);
+}
+
+// The interval changes, or the PG goes: during a question, and in a pause.
+TEST(Recover, StopsWhenThePgChanges) {
+  for (bool in_pause : {false, true}) {
+    Pg pg({A});
+    bool live = true;
+    auto o = recover(
+        pg,
+        [&](pg_shard_t, int) {
+          live = in_pause;
+          return PullResult::kReadError;
+        },
+        [&] { return live; }, [&] { live = false; });
+    EXPECT_FALSE(o.finished);
+    EXPECT_EQ(o.asked, 1);
+    EXPECT_EQ(o.pauses, in_pause ? 1 : 0);
+  }
 }
 
 }  // namespace
