@@ -853,14 +853,24 @@ back after it, has to be removed by hand.** Fence the owner first, unless it is
 certain that its host is down:
 
 ```
-rbd lock ls POOL/IMAGE                 # Locker: client.4123, ID: "auto 1234...",
-                                       # Address: (unrecognized address family 0)/0
-ceph tell mon.\* sessions              # is client.4123 there? With which address?
-ceph osd blocklist add IP:0/NONCE      # that address
+rbd lock ls POOL/IMAGE         # Locker: client.4123, ID: "auto 1234...",
+                               # Address: (unrecognized address family 0)/0
+ceph tell mon.\* sessions      # the one with "global_id": 4123: its "addrs",
+                               # here "addr": "10.0.0.5:0", "nonce": 77
+ceph osd blocklist add 10.0.0.5:0/77
 rbd lock rm --rbd-blocklist-on-break-lock=false POOL/IMAGE "auto 1234..." client.4123
 ```
 
-The option says that nobody is to be blocklisted by the last command. Locks that
+A client that is not among the sessions may still live: the monitors forget one
+that is frozen or cut off after some minutes. The stored lock says on which host
+it ran; make sure there that it does not any more:
+
+```
+rados -p POOL getxattr rbd_header.IMAGE_ID lock.rbd_lock > lock
+ceph-dencoder type rados::cls::lock::lock_info_t import lock decode dump_json
+```
+
+The option of `rbd lock rm` says that it is to blocklist nobody. Locks that
 end by themselves (with a duration) do so as before.
 
 ## Testing correctness
