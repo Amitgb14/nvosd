@@ -1887,8 +1887,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   };
   if (!co_await run_repairing(run, repair, &r)) {
     unlock_obj(oid, l);
-    op->set_snapid(asked_snap);
-    dispatch_op(std::move(c), std::move(op));
+    again();
     co_return;
   }
   eversion_t v(epoch(), w.user_version);
