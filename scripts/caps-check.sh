@@ -4,7 +4,7 @@
 # profile rbd and rbd-read-only. What a key allows must work, what it does
 # not must fail with EPERM. Then what no Ceph client sends (nvosd-bad-client):
 # acks through other objects, a PG's own object, messages cut short, another
-# client's id. Takes about a minute.
+# client's id, writes over a clone. Takes about a minute.
 #   scripts/caps-check.sh
 # Makes and deletes the pools capsa and capsb and the keys client.caps-*.
 # On OSDs with two or more cores it also covers ops passed between cores
@@ -178,7 +178,7 @@ n=0; for i in $(seq 24); do as ro rados -p capsa put "n$i" in >/dev/null 2>&1 &&
 exit $bad
 IN
 printf '%s\n' "$keys" >"$hostkeys"
-for t in ack pgmeta cut gid; do
+for t in ack pgmeta cut gid clone resend; do
   timeout 60 "$bad" -c "$D/etc/ceph.conf" -k "$hostkeys" -n client.caps-one --pool capsa --test $t || failed=1
 done
 timeout 60 "$bad" -c "$D/etc/ceph.conf" -k "$hostkeys" -n client.caps-none --pool capsa --test held || failed=1
