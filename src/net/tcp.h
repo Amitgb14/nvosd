@@ -66,10 +66,15 @@ class TcpStream {
   static constexpr size_t kRbufSize = 64 * 1024;
 };
 
+// The core (of cores) that serves a connection from port. By port / 2: Linux
+// gives connect() even ports (bind() the odd ones), so port % cores would
+// leave the odd cores without clients, and with 2 cores put them all on one.
+inline unsigned port_core(unsigned port, unsigned cores) { return cores <= 1 ? 0 : (port / 2) % cores; }
+
 // Connect to addr (non-blocking, on the reactor); returns a non-blocking fd
 // with TCP_NODELAY set. Throws NetError.
-// port_mod > 1: connect from a local port p with p % port_mod == port_rem
-// (the accepting OSD serves the connection on core p % its cores).
+// port_mod > 1: connect from a local port p with port_core(p, port_mod) ==
+// port_rem (the accepting OSD serves the connection on port_core(p, its cores)).
 rt::Task<int> tcp_connect(rt::Reactor& r, const sockaddr* addr, socklen_t len,
                           unsigned port_mod = 0, unsigned port_rem = 0);
 

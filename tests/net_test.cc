@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -825,6 +826,42 @@ TEST_F(NetTest, CloseSendsWhatWasQueuedAndFreesTheConnection) {
     EXPECT_EQ(got, 1u);
     co_await r.sleep_for(20ms);
     EXPECT_TRUE(w.expired());
+  });
+}
+
+// The core a connection is served on, by its peer's port: Linux gives
+// connect() even ports (since 4.6), so the rule must spread those over all
+// cores, for any number of cores.
+TEST(PortCore, EvenPortsReachEveryCore) {
+  for (unsigned n : {1u, 2u, 3u, 4u, 6u, 8u}) {
+    std::set<unsigned> even, odd;
+    for (unsigned p = 32768; p < 32768 + 4 * n; ++p) {
+      const unsigned c = net::port_core(p, n);
+      EXPECT_LT(c, n);
+      (p % 2 ? odd : even).insert(c);
+    }
+    EXPECT_EQ(even.size(), n) << n << " cores";
+    EXPECT_EQ(odd.size(), n) << n << " cores";
+  }
+  EXPECT_EQ(net::port_core(40001, 0), 0u);
+}
+
+// tcp_connect with a port class binds a local port that names that core.
+TEST_F(NetTest, ConnectFromAPortThatNamesTheCore) {
+  run([&]() -> rt::Task<void> {
+    for (unsigned n : {2u, 3u, 4u}) {
+      for (unsigned core = 0; core < n; ++core) {
+        for (int i = 0; i < 4; ++i) {
+          int fd = co_await net::tcp_connect(r, addr.get_sockaddr(), addr.get_sockaddr_len(), n, core);
+          sockaddr_storage ss{};
+          socklen_t len = sizeof ss;
+          EXPECT_EQ(::getsockname(fd, reinterpret_cast<sockaddr*>(&ss), &len), 0);
+          const unsigned port = ntohs(reinterpret_cast<sockaddr_in*>(&ss)->sin_port);
+          EXPECT_EQ(net::port_core(port, n), core) << "port " << port << ", " << n << " cores";
+          ::close(fd);
+        }
+      }
+    }
   });
 }
 

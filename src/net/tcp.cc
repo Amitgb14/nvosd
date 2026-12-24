@@ -187,7 +187,7 @@ bool TcpStream::try_write(ceph::bufferlist& bl) {
 }
 
 namespace {
-// Bind fd to a free local port p with p % port_mod == port_rem (an
+// Bind fd to a free local port p with port_core(p, port_mod) == port_rem (an
 // ephemeral port, picked at random). False if none was found quickly.
 bool bind_port_class(int fd, int family, unsigned port_mod, unsigned port_rem) {
   int one = 1;
@@ -195,9 +195,10 @@ bool bind_port_class(int fd, int family, unsigned port_mod, unsigned port_rem) {
   static thread_local std::minstd_rand rng(std::random_device{}());
   constexpr unsigned lo = 32768, hi = 60999;
   for (int attempt = 0; attempt < 64; ++attempt) {
-    unsigned p = lo + rng() % (hi - lo);
-    p += (port_rem + port_mod - p % port_mod) % port_mod;
-    if (p > hi) continue;
+    unsigned h = (lo + rng() % (hi - lo)) / 2;  // p / 2
+    h += (port_rem + port_mod - h % port_mod) % port_mod;
+    const unsigned p = 2 * h + (rng() & 1);
+    if (p < lo || p > hi) continue;
     sockaddr_storage ss{};
     socklen_t len;
     if (family == AF_INET6) {

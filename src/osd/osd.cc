@@ -256,11 +256,11 @@ void Osd::run(net::TcpListener* listener) {
     }));
 }
 
-// A socket is served by the core its peer's port names: our peers' cores
-// connect from a port that names the same core here (Peers::set_core);
-// for clients, the port is as good a spread as any.
+// A socket is served by the core its peer's port names (net::port_core):
+// our peers' cores connect from a port that names the same core here
+// (Peers::set_core); for clients, the port is as good a spread as any.
 void Osd::place_conn(int fd, const entity_addr_t& peer) {
-  unsigned c = peer.get_port() % sh_.nshards;
+  unsigned c = net::port_core(peer.get_port(), sh_.nshards);
   if (c == shard_) {
     server_->adopt(fd, peer);
     return;
