@@ -2138,20 +2138,13 @@ void Osd::say_full() {
   for (epoch_t was = sh_.was_full; was < e && !sh_.was_full.compare_exchange_weak(was, e);) {}
 }
 
-uint64_t Osd::room_left() const {
-  return osd::room_left(store_->fullness(), nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio),
-                        store_->data_size(), store_->slack(), pgs_.size());
+int32_t Osd::room_result() const {
+  return room_to_result(room_share(store_->fullness(), nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio),
+                                   store_->data_size(), store_->slack(), pgs_.size()));
 }
-int32_t Osd::room_result() const { return room_to_result(room_left() / (4 * std::max<size_t>(1, pgs_.size()))); }
 
 bool Osd::has_usual_room() const {
   return osd::has_usual_room(*store_, nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio), pgs_.size());
-}
-
-rt::Task<Large> Osd::room_for_large(spg_t pgid, uint64_t size) {
-  return osd::room_for_large(*store_, size, [this, pgid](uint64_t n) {
-    return large_writes_.ask(pgid, n, room_left(), rt::Clock::now());
-  });
 }
 
 bool Osd::backfill_full(uint64_t more) const {

@@ -641,21 +641,34 @@ and the other replicas have the write by then. Hence:
   every PG. The primary keeps what its writes need within that. If it heard
   nothing newer than 2 s it sends one at a time, and one that needs more than the
   share goes alone; writes wait in line, so small ones do not pass that one for
-  ever. One that needs more than the share and more than a 4 MiB write does (a
-  few thousand omap keys all over a large omap take 32 MiB) is asked for: the
-  replica waits for up to two checkpoints if it takes them, and keeps the room for
-  it for 10 s, out of half of what is left, or says
-  that others have it now, or that there is not so much: then the client gets
-  ENOSPC. To a replica that said it is full goes no write at all, of any size,
+  ever. To a replica that said it is full goes no write at all, of any size,
   until it says otherwise: each would come out of what the replica keeps back.
   A client that gets an answer (FULL_TRY, FULL_FORCE, which the MDS sets) has
   ENOSPC at once; for the others the write waits until the OSD map says full too,
   and is dropped then. What a full replica said counts for 2 s. Then, and at the
   first write of an interval, the primary asks: an `MOSDRepOp` of version 0 with
-  nothing in it, which the replica only answers, and asks again after 1 s if no
-  answer came. (The size of a large write goes in `pg_trim_to`, the answer to it
-  comes in `last_complete_ondisk`.) The number is in `result`; `ceph-osd` and older
+  nothing in it, which the replica answers as one it has had, and asks again
+  after 1 s if no answer came. The number is in `result`; `ceph-osd` and older
   builds send 0, which sets no limit, and ignore it.
+- **Large writes**: one that needs more than the share, and more than a 4 MiB
+  write does, does not go to the replica at all, as it could be more than there
+  is. The client gets ENOSPC, also when much of the store is free. Data count by
+  their size; a few thousand omap keys all over a large omap take 32 MiB. (If the
+  primary heard nothing for 2 s it asks first.) From what fill, by the room of one
+  core's store and its PGs (`never`: not even an empty store takes it):
+
+  | Store per core | PGs per core | 8 MiB | 16 MiB | 32 MiB |
+  | --- | --- | --- | --- | --- |
+  | 1 GiB | 16 | 45% | never | never |
+  | 1 GiB | 50 | never | never | never |
+  | 10 GiB | 50 | 81% | 66% | 35% |
+  | 10 GiB | 100 | 65% | 33% | never |
+  | 100 GiB | 50 | 95% | 94% | 91% |
+  | 100 GiB | 100 | 94% | 91% | 84% |
+  | 100 GiB | 200 | 91% | 84% | 72% |
+  | 1000 GiB | 100 | 97% | 96% | 96% |
+  | 1000 GiB | 200 | 96% | 96% | 94% |
+
 - **Order after a drop**: a dropped write comes back after later ones that had
   room, being smaller say, and would undo them. So each leaves a mark, for its
   object and its client's connection, and later writes of that client to the
@@ -680,7 +693,7 @@ and the other replicas have the write by then. Hence:
   that is not enough the OSD stops, as `ceph-osd` does. It would take a small
   store with very many PGs, and a write from most of them at once.
 - **Accepted all the same**: deletes, peering and the PG log. A delete is what
-  only removes: with a key or an attribute set as well it is a write. One
+  only removes: with a key or a client's attribute set as well it is a write. One
   exception: behind a dropped write of the same client to the object a delete is
   dropped too, or gets ENOSPC with FULL_TRY (see the order above). Near full a write
   trims 200 log entries at most. An OSD that an older build filled until it
@@ -698,7 +711,7 @@ and the other replicas have the write by then. Hence:
   (`recovery_toofull`). Both give their reservations back and try again. A
   client's op that waits for a missing object goes on meanwhile: the object is
   tried again for it, after 100 ms to 10 s. One whose read repair is cancelled
-  with the recovery or backfill runs again.
+  with the recovery or backfill runs again, before those that wait for the object.
 - **A pushed object without room**: it needs room beside the old copy, in the
   part that clients' writes may use, also when it is stored in pieces. The store
   is asked once, for at most two checkpoints. Then the push is refused to the

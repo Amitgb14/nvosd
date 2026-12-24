@@ -183,11 +183,6 @@ class Osd {
   rt::Mutex& pieces_turn() { return pieces_turn_; }  // for store_pieces()
   // The room this core's store has for one PG's writes, for a repop's reply.
   int32_t room_result() const;
-  // A primary asks if it may send one write that needs `size` bytes, more than
-  // the share of its PG. Yes: they are kept for it until it is here. (It may wait
-  // for checkpoints.)
-  rt::Task<Large> room_for_large(spg_t pgid, uint64_t size);
-  void large_write_came(spg_t pgid) { large_writes_.came(pgid); }
   // With `more` bytes, and what the backfills that have a reservation will
   // bring, is this core's store past the map's backfillfull ratio?
   bool backfill_full(uint64_t more) const;
@@ -276,10 +271,8 @@ class Osd {
   rt::Task<void> pg_summary_loop();
   rt::Task<void> stats_loop();      // core 0: the OSD's
   void send_full_state(double used, bool room, nvosd::FullReport* report);
-  uint64_t room_left() const;  // in this core's store, for writes
   // Whether it has room for a write from every PG. If not, the OSD is full.
   bool has_usual_room() const;
-  LargeWrites<spg_t> large_writes_;
   void say_full();  // the clients wait for the map to show it: OsdShared::was_full
   rt::Task<void> memory_loop();
   rt::Task<void> report_loop();     // every core: its CoreReport

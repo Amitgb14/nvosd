@@ -13,11 +13,8 @@
 #include "store/store.h"
 
 using nvosd::osd::kPeerWrite;
-using nvosd::osd::Large;
-using nvosd::osd::LargeWrites;
 using nvosd::osd::PeerRoom;
 using nvosd::osd::room_from_result;
-using nvosd::osd::room_left;
 using nvosd::osd::room_share;
 using nvosd::osd::room_to_result;
 
@@ -65,14 +62,31 @@ TEST(PeerRoom, Share) {
   EXPECT_EQ(room_share(0.78, 0.97, 64 * kMiB, 0, 1000), 0u);
 }
 
+// From what fill a write that needs 8, 16 or 32 MiB does not go to a replica any
+// more: the table in DESIGN, "Full OSDs". (0: not to an empty one.)
+TEST(PeerRoom, WhereLargeWritesEnd) {
+  constexpr uint64_t kGiB = 1024 * kMiB, slack = 24 * kMiB;
+  struct { uint64_t gib; int pgs; double from[3]; } rows[] = {
+      {1, 16, {0.45, 0, 0}},       {1, 50, {0, 0, 0}},          {10, 50, {0.81, 0.66, 0.35}},
+      {10, 100, {0.65, 0.33, 0}},  {100, 50, {0.95, 0.94, 0.91}}, {100, 100, {0.94, 0.91, 0.84}},
+      {100, 200, {0.91, 0.84, 0.72}}, {1000, 100, {0.97, 0.96, 0.96}}, {1000, 200, {0.96, 0.96, 0.94}}};
+  for (auto& w : rows)
+    for (int i = 0; i < 3; ++i) {
+      SCOPED_TRACE(std::to_string(w.gib) + " GiB, " + std::to_string(w.pgs) + " PGs, " + std::to_string(8 << i) + " MiB");
+      auto goes = [&](double full) { return room_share(full, 0.97, w.gib * kGiB, slack, w.pgs) >= (8 * kMiB << i); };
+      if (w.from[i] == 0) EXPECT_FALSE(goes(0));
+      else EXPECT_TRUE(goes(w.from[i] - 0.01) && !goes(w.from[i] + 0.01));
+    }
+}
+
 TEST(PeerRoom, NothingKnownAskFirst) {
   Room r;
   for (const bool full : {false, true})
     for (const bool dropped : {false, true}) EXPECT_EQ(r.check(1, 1, full, dropped, t0), Go::kWait);
   EXPECT_TRUE(r.idle());
-  EXPECT_TRUE(r.ask(1, 1, true, false, t0));
-  EXPECT_FALSE(r.ask(1, 1, true, false, t0));
-  EXPECT_TRUE(r.ask(2, 1, true, true, t0));  // (another peer)
+  EXPECT_TRUE(r.ask(1, 1, false, t0));
+  EXPECT_FALSE(r.ask(1, 1, false, t0));
+  EXPECT_TRUE(r.ask(2, 1, true, t0));  // (another peer)
   // One that says nothing (ceph-osd, an older build) looks after itself.
   r.told(1, 0, t0);
   r.sent(1, 1);
@@ -80,7 +94,7 @@ TEST(PeerRoom, NothingKnownAskFirst) {
   for (const bool full : {false, true}) EXPECT_EQ(r.check(1, 100 * kMiB, full, true, t0 + fresh * 9), Go::kYes);
   r.acked(1, 1);
   EXPECT_TRUE(r.idle());
-  EXPECT_FALSE(r.ask(1, 1, true, true, t0 + fresh * 9));
+  EXPECT_FALSE(r.ask(1, 1, true, t0 + fresh * 9));
 }
 
 TEST(PeerRoom, WritesStayWithinTheRoom) {
@@ -96,15 +110,12 @@ TEST(PeerRoom, WritesStayWithinTheRoom) {
   EXPECT_EQ(r.check(1, 1, false, true, t0 + fresh * 2), Go::kWait);
   r.acked(1, 4 * kMiB);
   EXPECT_EQ(r.check(1, 1, false, true, t0 + fresh * 2), Go::kYes);
-  EXPECT_EQ(r.check(1, 30 * kMiB, false, true, t0), Go::kWait);  // larger than all: it is asked for
-  EXPECT_TRUE(r.ask(1, 30 * kMiB, true, false, t0));
-  r.told_large(1, Large::kYes, 30 * kMiB, t0);
-  EXPECT_EQ(r.check(1, 30 * kMiB, false, true, t0), Go::kYes);  // alone
-  r.sent(1, 30 * kMiB);
-  EXPECT_EQ(r.check(1, 0, false, true, t0), Go::kWait);
+  EXPECT_EQ(r.check(1, 10 * kMiB, false, true, t0), Go::kYes);  // all of it, alone
+  r.sent(1, 10 * kMiB);
+  EXPECT_EQ(r.check(1, 1, false, true, t0), Go::kWait);
   // Acks too many, or of a peer we know nothing of, do no harm.
-  r.acked(1, 30 * kMiB);
-  r.acked(1, 30 * kMiB);
+  r.acked(1, 10 * kMiB);
+  r.acked(1, 10 * kMiB);
   r.acked(7, 1);
   EXPECT_EQ(r.check(1, 10 * kMiB, false, true, t0), Go::kYes);
   r.sent(1, 1);
@@ -135,14 +146,14 @@ TEST(PeerRoom, NothingGoesToAFullOne) {
       r.told(1, room_to_result(0), t0);
       EXPECT_EQ(r.check(1, size, true, dropped, t0), Go::kNoRoom) << size;
       EXPECT_EQ(r.check(1, size, true, dropped, t0 + fresh), Go::kNoRoom) << size;
-      EXPECT_FALSE(r.ask(1, 1, true, true, t0 + fresh));
+      EXPECT_FALSE(r.ask(1, 1, true, t0 + fresh));
       for (const bool full : {false, true})
         for (const auto later : {milliseconds(2001), milliseconds(200000)})
           EXPECT_EQ(r.check(1, size, full, dropped, t0 + later), Go::kWait) << size;  // for the answer
       const auto now = t0 + fresh * 2;
-      EXPECT_TRUE(r.ask(1, 1, true, true, now));
-      EXPECT_FALSE(r.ask(1, 1, true, true, now + milliseconds(999)));
-      EXPECT_TRUE(r.ask(1, 1, true, true, now + Room::kAskAgain));  // it was lost
+      EXPECT_TRUE(r.ask(1, 1, true, now));
+      EXPECT_FALSE(r.ask(1, 1, true, now + milliseconds(999)));
+      EXPECT_TRUE(r.ask(1, 1, true, now + Room::kAskAgain));  // it was lost
       r.told(1, room_to_result(0), now + Room::kAskAgain);
       EXPECT_EQ(r.check(1, size, true, dropped, now + Room::kAskAgain), Go::kNoRoom) << size;
       r.told(1, room_to_result(8 * kMiB), now + Room::kAskAgain);
@@ -155,13 +166,13 @@ TEST(PeerRoom, WhoIsAsked) {
   Room r;
   // Room, long ago: with the map full it is asked, else the next write does it.
   r.told(1, room_to_result(8 * kMiB), t0);
-  EXPECT_FALSE(r.ask(1, 1, true, true, t0));
-  EXPECT_FALSE(r.ask(1, 1, true, false, t0 + fresh * 2));
+  EXPECT_FALSE(r.ask(1, 1, true, t0));
+  EXPECT_FALSE(r.ask(1, 1, false, t0 + fresh * 2));
   EXPECT_EQ(r.check(1, 1, false, true, t0 + fresh * 2), Go::kYes);
   EXPECT_EQ(r.check(1, 1, true, true, t0 + fresh * 2), Go::kWait);
-  EXPECT_TRUE(r.ask(1, 1, true, true, t0 + fresh * 2));
+  EXPECT_TRUE(r.ask(1, 1, true, t0 + fresh * 2));
   r.clear();
-  EXPECT_TRUE(r.ask(1, 1, true, false, t0 + fresh * 2));  // a new interval
+  EXPECT_TRUE(r.ask(1, 1, false, t0 + fresh * 2));  // a new interval
 }
 
 // One larger than the room waits until nothing is in flight. Small ones that
@@ -207,68 +218,33 @@ TEST(PeerRoom, ALargeWriteGetsItsTurn) {
   EXPECT_NE(r.stand_in_line(), q);
 }
 
-// One that needs more than the peer said it takes goes only when that said yes to it.
-TEST(PeerRoom, ALargeWriteIsAskedFor) {
-  const uint64_t size = 32 * kMiB;
+// One that needs more than the peer said it takes, and more than every PG may send
+// at once, does not go: not alone either, and not by what was said long ago.
+TEST(PeerRoom, ALargeWriteDoesNotGo) {
   for (const bool full : {false, true})
     for (const bool dropped : {false, true}) {
       Room r;
-      r.told(1, room_to_result(2 * kMiB), t0);
       auto check = [&](uint64_t s, auto now) { return r.check(1, s, full, dropped, now); };
-      // Up to what every PG may send at once: no question.
+      r.told(1, room_to_result(2 * kMiB), t0);
       EXPECT_EQ(check(kPeerWrite, t0), Go::kYes);
-      EXPECT_EQ(check(kPeerWrite + 1, t0), Go::kWait);
-      EXPECT_EQ(check(size, t0), Go::kWait);
-      EXPECT_FALSE(r.ask(1, size, false, full, t0));  // not the first in the line
+      EXPECT_EQ(check(kPeerWrite + 1, t0), Go::kTooLarge);
+      EXPECT_EQ(check(32 * kMiB, t0), Go::kTooLarge);
+      EXPECT_FALSE(r.ask(1, 32 * kMiB, full, t0));
+      // Old: there may be more room by now, or less. It is asked first.
+      const auto t = t0 + fresh * 2;
+      EXPECT_EQ(check(32 * kMiB, t), Go::kWait);
+      EXPECT_TRUE(r.ask(1, 32 * kMiB, full, t));
+      EXPECT_FALSE(r.ask(1, 32 * kMiB, full, t));
+      r.told(1, room_to_result(32 * kMiB), t);
+      EXPECT_EQ(check(32 * kMiB, t), Go::kYes);
+      EXPECT_EQ(check(32 * kMiB + 1, t), Go::kTooLarge);
       r.sent(1, 1);
-      EXPECT_FALSE(r.ask(1, size, true, full, t0));   // it goes alone
+      EXPECT_EQ(check(32 * kMiB, t), Go::kWait);  // when that one is done
       r.acked(1, 1);
-      EXPECT_TRUE(r.ask(1, size, true, full, t0));
-      EXPECT_FALSE(r.ask(1, size, true, full, t0 + std::chrono::milliseconds(999)));
-      EXPECT_TRUE(r.ask(1, size, true, full, t0 + Room::kAskAgain));  // lost
-      // Others have it: again in a while.
-      r.told_large(1, Large::kLater, size, t0 + Room::kAskAgain);
-      EXPECT_EQ(check(size, t0 + Room::kAskAgain), Go::kWait);
-      EXPECT_FALSE(r.ask(1, size, true, full, t0 + Room::kAskAgain));
-      const auto t = t0 + 2 * Room::kAskAgain;
-      EXPECT_TRUE(r.ask(1, size, true, full, t));
-      r.told(1, room_to_result(2 * kMiB), t);
-      r.told_large(1, Large::kNever, size, t);
-      EXPECT_EQ(check(size, t), Go::kTooLarge);
-      EXPECT_EQ(check(size + 1, t), Go::kTooLarge);
-      EXPECT_EQ(check(size - 1, t), Go::kWait);   // that one may have room
-      EXPECT_EQ(check(kPeerWrite, t), Go::kYes);  // the usual ones go on
-      EXPECT_TRUE(r.ask(1, size - 1, true, full, t));
-      r.told_large(1, Large::kYes, size - 1, t);
-      EXPECT_EQ(check(size, t), Go::kWait);       // not for more than was asked
-      EXPECT_EQ(check(size - 1, t + fresh), Go::kYes);
-      EXPECT_NE(check(size - 1, t + fresh * 2), Go::kYes);  // the replica may have given it away
-      r.sent(1, size - 1);
-      r.acked(1, size - 1);
-      EXPECT_EQ(check(size - 1, t), Go::kWait);   // it was for one
-      // Full meanwhile: that is what counts.
-      r.told_large(1, Large::kYes, size, t);
+      EXPECT_EQ(check(32 * kMiB, t + fresh * 2), Go::kWait);  // not by the old answer
       r.told(1, room_to_result(0), t);
-      EXPECT_NE(check(size, t), Go::kYes);
+      EXPECT_NE(check(32 * kMiB, t), Go::kYes);
     }
-}
-TEST(PeerRoom, TheReplicaKeepsRoomForLargeWrites) {
-  LargeWrites<int> l;
-  const uint64_t left = 100 * kMiB;
-  EXPECT_EQ(l.ask(1, 50 * kMiB + 1, left, t0), Large::kNever);
-  EXPECT_EQ(l.ask(1, 1, 0, t0), Large::kNever);
-  EXPECT_EQ(l.ask(1, 30 * kMiB, left, t0), Large::kYes);
-  EXPECT_EQ(l.ask(1, 30 * kMiB, left, t0), Large::kYes);  // asked again: the same one
-  EXPECT_EQ(l.ask(2, 21 * kMiB, left, t0), Large::kLater);
-  EXPECT_EQ(l.ask(2, 20 * kMiB, left, t0), Large::kYes);
-  l.came(1);
-  l.came(7);
-  EXPECT_EQ(l.ask(3, 30 * kMiB, left, t0), Large::kYes);
-  EXPECT_EQ(l.size(), 2u);
-  // Writes that never came (the primary is gone) hold nobody up for long.
-  EXPECT_EQ(l.ask(4, 50 * kMiB, left, t0 + l.kKeep / 2), Large::kLater);
-  EXPECT_EQ(l.ask(4, 50 * kMiB, left, t0 + l.kKeep), Large::kYes);
-  EXPECT_EQ(l.size(), 1u);
 }
 
 // What becomes of a write without room, and who says that it is full.
@@ -348,8 +324,7 @@ TEST_P(ReplicaTest, TakesAllItsPrimariesSend) {
     int next = 0, sent = 0, held = 0, refused = 0, asked = 0;
     double fullest = 0;
     bool stop = false;
-    LargeWrites<Room*> large;     // the replica's
-    int asked_large = 0, too_large = 0;
+    int too_large = 0;
     auto make = [&](store::Txn* t) {
       const std::string n = "o" + std::to_string(next++);
       const int kind = c.kind == 3 ? int(rng() % 4) : c.kind;
@@ -382,18 +357,11 @@ TEST_P(ReplicaTest, TakesAllItsPrimariesSend) {
         full = f;
       });
     };
-    auto answer = [&](Room* room, uint64_t size) -> rt::Task<void> {
+    auto answer = [&](Room* room) -> rt::Task<void> {
       ++asked;
       if (rng() % 10 == 0) co_return;  // lost
       co_await r.sleep_for(microseconds(rng() % 2000));
       room->told(0, room_to_result(room_share(s->fullness(), 0.97, s->data_size(), s->slack(), c.pgs)), now);
-      if (size > kPeerWrite) {
-        ++asked_large;
-        const uint64_t left = room_left(s->fullness(), 0.97, s->data_size(), s->slack(), c.pgs);
-        const Large l = large.ask(room, size, left, now);
-        co_await r.sleep_for(microseconds(rng() % 2000));
-        room->told_large(0, l, size, now);
-      }
       // The map says full on and off, by what else the OSD tells.
       if (rng() % 4 == 0) map(rng() % 2);
     };
@@ -410,8 +378,7 @@ TEST_P(ReplicaTest, TakesAllItsPrimariesSend) {
         Go go = Go::kWait;
         while (!stop && (go = room->check(0, need.size(), full, c.dropped, now)) != Go::kYes) {
           ++(go == Go::kWait ? held : refused);
-          if (room->ask(0, need.size(), true, full, now))
-            rt::spawn_fn([&, room, size = need.size()]() -> rt::Task<void> { return answer(room, size); });
+          if (room->ask(0, need.size(), full, now)) rt::spawn_fn([&, room]() -> rt::Task<void> { return answer(room); });
           // (While all is full it is full for long: some hours in all.)
           now += c.bytes ? microseconds(100000) : microseconds(500);
           co_await r.sleep_for(microseconds(c.bytes ? 50 : 200));
@@ -426,7 +393,6 @@ TEST_P(ReplicaTest, TakesAllItsPrimariesSend) {
         rt::spawn_fn([&, room, n, size = need.size(), t = std::move(t)]() mutable -> rt::Task<void> {
           co_await r.sleep_for(microseconds(rng() % 2000));
           co_await commit(std::move(t), n);
-          large.came(room);
           const uint64_t left = room_share(s->fullness(), 0.97, s->data_size(), s->slack(), c.pgs);
           if ((left == 0) != full) map(left == 0);
           co_await r.sleep_for(microseconds(rng() % 2000));
@@ -485,8 +451,7 @@ TEST_P(ReplicaTest, TakesAllItsPrimariesSend) {
       stop = true;
       co_await wg.wait();
       std::cout << c.name << ": " << sent << " sent, " << held << " times held, " << refused << " refused, " << asked << " questions, " << fullest
-                << " full at most, " << asked_large << " for large ones, " << too_large << " too large" << std::endl;
-      if (c.kind == 4) EXPECT_GT(asked_large, 0);
+                << " full at most, " << too_large << " too large" << std::endl;
       if (c.kind == 4) EXPECT_GT(too_large, 0);
       EXPECT_GT(sent, 20);
       EXPECT_GT(held + refused, 0);
@@ -513,14 +478,14 @@ TEST_P(ReplicaTest, TakesAllItsPrimariesSend) {
 }
 
 // What a checkpoint gives back is no want of room: an OSD whose omap changes all
-// the time must not say that it is full for it, nor that a large write never fits.
+// the time must not say that it is full for it.
 TEST(RoomTest, ACheckpointThatIsDueIsNotFull) {
   namespace store = nvosd::store;
   namespace rt = nvosd::rt;
   constexpr int kPgs = 8;
   const std::string path = "/var/tmp/nvosd-room-due-" + std::to_string(getpid());
   auto obj = [](const std::string& n) { return hobject_t(object_t(n), "", CEPH_NOSNAP, 0, 1, ""); };
-  int due = 0, early = 0, never = 0;
+  int due = 0, early = 0;
   auto main = [&]() -> rt::Task<void> {
     store::StoreOptions opts;
     opts.log_size = 32 * kMiB;
@@ -539,16 +504,11 @@ TEST(RoomTest, ACheckpointThatIsDueIsNotFull) {
       if (s->has_room(usual)) continue;
       // Not now. After the checkpoints that are to come?
       const bool full = !nvosd::osd::has_usual_room(*s, 0.97, kPgs);
-      const Large l = co_await nvosd::osd::room_for_large(*s, kPeerWrite + 4096, [&](uint64_t) { return Large::kYes; });
       if (co_await s->admit(usual) != 0) continue;
       ++due;
       early += full;
-      never += l == Large::kNever;
     }
     std::cout << due << " times a checkpoint was due, up to " << s->fullness() << std::endl;
-    store::Need all;
-    all.blocks = 512 * kMiB / 4096;
-    EXPECT_EQ(co_await nvosd::osd::room_for_large(*s, all.size(), [&](uint64_t) { return Large::kYes; }), Large::kNever);
     co_await s->close();
   };
   rt::Reactor r;
@@ -557,7 +517,6 @@ TEST(RoomTest, ACheckpointThatIsDueIsNotFull) {
   std::remove(path.c_str());
   EXPECT_GT(due, 0);
   EXPECT_EQ(early, 0);
-  EXPECT_EQ(never, 0);
 }
 
 }  // namespace

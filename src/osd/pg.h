@@ -438,8 +438,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   std::set<eversion_t> replica_inflight_;  // repops being committed here
   PeerRoom<pg_shard_t> peer_room_;
   std::shared_ptr<rt::Event> repop_acked_;  // or a place in the line is free
-  void ask_for_room(pg_shard_t peer, uint64_t size);
-  rt::Task<void> answer_large(ceph::ref_t<MOSDRepOp> m);
+  void ask_for_room(pg_shard_t peer);
   void wake_writes() {
     if (auto e = std::move(repop_acked_)) e->set();
   }
