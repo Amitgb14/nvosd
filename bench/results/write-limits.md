@@ -50,10 +50,11 @@ build after #97 and other work on the machine:
 - **New objects: in stretches.** At QD16 most steps of 20,000 objects ran at 13600 to
   19500 IOPS with no write above 5 ms. Around 240,000 it fell to 9200, with one write
   of 853 ms, then went back to 17000. On another cluster the step from 160,000 to
-  200,000 was slow both times (11000 instead of 18000). During such stretches the
-  drive writes up to 307 KiB for each object instead of some 22, and the OSDs use up
-  to twice the CPU time: probably a checkpoint of the store, which was not observed
-  directly.
+  200,000 was slow both times (11000 instead of 18000). The likely cause is found since
+  (#116): during a checkpoint, writes wait for free space that is there, as the store
+  keeps three times what it needs. It hits small stores and nearly full ones. A single
+  store without a cluster shows it (up to 750 ms); on a cluster it is not shown yet.
+  (The raw file's KiB per write are of the whole drive, mostly other jobs' work.)
 - **The drive was not slow before the stages:** 4 KiB writes to a plain file next to it
   reached 53000 to 69000 IOPS at QD1 before each. They were not measured during a slow
   stretch. After the last stage it was 48000, and at QD16 145000 instead of some
