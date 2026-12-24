@@ -263,16 +263,16 @@ if [[ $WHAT == all || $WHAT == divergent ]]; then
 fi
 # What osd.$X alone writes, and what is to be there when it is back.
 write_alone() {  # created | twice
-  local s
-  py make new 20
-  [[ $1 == twice ]] || return 0
-  py again old 20; py again old 20
-  py make new2 20; py again new2 20; py again new2 20
-  py drop dropped 20
-  py drop remade 20; py make remade 20; py again remade 20
-  py make brief 20; py drop brief 20
-  py make newsnap 20; py snap newsnap 20; py snap newsnap 20
-  py snap snapped 20; py snap snapped 20
+  local op ops=("make new")
+  [[ $1 == created ]] || ops+=(
+    "again old" "again old"
+    "make new2" "again new2" "again new2"
+    "drop dropped"
+    "drop remade" "make remade" "again remade"
+    "make brief" "drop brief"
+    "make newsnap" "snap newsnap" "snap newsnap"
+    "snap snapped" "snap snapped")
+  for op in "${ops[@]}"; do py $op 20 || return 1; done  # (set -e is off in here)
 }
 # $1: created | twice. $2: replica | primary, what osd.$X is when it is back.
 # $3: the build of osd.$A and osd.$B then (none: this one).
