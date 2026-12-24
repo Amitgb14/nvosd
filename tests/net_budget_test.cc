@@ -151,6 +151,7 @@ TEST_F(BudgetTest, CancelTheOneInFront) {
     EXPECT_FALSE(a.w.cancel());  // does not wait
     rt::spawn(take(b, a, 900));
     rt::spawn(take(b, c, 300));
+    co_await settle();  // (the stocks have come back: that does not serve c later)
     EXPECT_TRUE(a.w.cancel());
     EXPECT_FALSE(a.w.cancel());
     co_await settle();
@@ -212,6 +213,36 @@ TEST_F(BudgetTest, SharesAfterTheStop) {
   std::thread([&] { all.clear(); }).join();
   EXPECT_EQ(b.used(), Amount());
   EXPECT_FALSE(never.done);
+}
+
+// A core with nothing to do has a stock, and another one needs it.
+TEST(Budget, StockOfAnIdleCore) {
+  ClientBudget b(2);
+  b.set_caps(16, 0);
+  std::atomic<rt::Reactor*> idle{nullptr};
+  std::thread other([&] {
+    rt::Reactor r;
+    r.keep_alive(true);
+    b.attach(1);
+    EXPECT_TRUE(b.try_take(1));  // and back: into its stock
+    idle = &r;
+    r.run();
+  });
+  while (!idle) std::this_thread::yield();
+  EXPECT_GT(b.used().messages, 0);
+  rt::Reactor r;
+  Taker t[16];
+  rt::spawn_fn([&]() -> rt::Task<void> {
+    b.attach(0);
+    for (auto& x : t) rt::spawn(take(b, x, 1));
+    for (int i = 0; i < 1000 && !t[15].done; ++i) co_await r.sleep_for(1ms);
+    r.stop();
+  });
+  r.run();
+  for (auto& x : t) EXPECT_TRUE(x.share);
+  b.stop();
+  (*idle).post([&] { (*idle).stop(); });
+  other.join();
 }
 
 // Several cores: shares are taken on one and freed on another, waits are
