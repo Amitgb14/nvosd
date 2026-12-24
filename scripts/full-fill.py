@@ -180,7 +180,10 @@ elif cmd == "order":
             for n in filler[:some]:
                 op = io.create_write_op()
                 op.remove()
-                io.operate_write_op(op, n, flags=FULL_TRY)
+                try:
+                    io.operate_write_op(op, n, flags=FULL_TRY)
+                except rados.ObjectNotFound:  # its write had no answer
+                    pass
                 op.release()
                 del st["objs"][n]
             del filler[:some]
@@ -199,6 +202,8 @@ elif cmd == "order":
         print(f"FAIL {sum(t.is_alive() for t in threads)} objects' writes got no answer")
         sys.stdout.flush()
         os._exit(1)
+    if filler:
+        sys.exit("FAIL the deletes stopped")
     bad = 0
     for n, rcs in sent.items():
         want = b"".join(piece(n, i) for i, rc in enumerate(rcs) if rc == 0)
