@@ -2779,6 +2779,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // brim could not be emptied. Half of the reserve is for the large ones: what
   // others have logged already (a replica's write) is not to be refused.
   static constexpr uint64_t kSmallGrowth = 16 << 10;
+  // What a commit that removes something may set and still count as one.
+  static constexpr uint64_t kSmallPuts = 4 << 10;
   uint64_t reserve() const {
     return std::max(std::clamp<uint64_t>(nblocks / 64, 64, 4096), 2 * index.blocks_for(8, kSmallGrowth));
   }
@@ -2787,7 +2789,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   bool have_room(const Need& n, uint64_t spare = 0) const {
     const uint64_t free = nblocks - used_blocks;
     uint64_t keep = index.blocks_needed(n.keys, n.bytes + 256 * n.keys) + inline_blocks;
-    if (!n.removes || n.blocks) keep += reserve() / (large(n) ? 2 : 4);
+    if (!n.removes || n.blocks || n.puts > kSmallPuts) keep += reserve() / (large(n) ? 2 : 4);
     return n.blocks + keep + spare <= free;
   }
   // For new transactions (Store::admit()): more is kept, so that no commit let
@@ -2830,6 +2832,17 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     Need n;
     for (auto& op : txn.ops_) {
       n.removes |= op.kind == Txn::kRemove || op.kind == Txn::kOmapRm || op.kind == Txn::kOmapRmRange;
+      n.drops |= op.kind == Txn::kRemove;
+      n.creates |= op.kind == Txn::kTouch || op.kind == Txn::kClone || op.kind == Txn::kCloneRange ||
+                   op.kind == Txn::kRename;
+      // Not the OSD's own: a PG's object, with its log, has no name, and the maps
+      // are in pool -1. It stops if those are refused, so they may go to the brim.
+      if (const auto& o = op.oid.hobj; !o.oid.name.empty() && o.pool != -1) {
+        if (op.kind == Txn::kSetAttr || op.kind == Txn::kOmapHeader) n.puts += 1 + op.name.size() + op.data.length();
+        if (op.kind == Txn::kOmapSet)
+          for (auto& [k, v] : op.kv) n.puts += k.size() + v.length();
+        n.puts_omap |= op.kind == Txn::kOmapHeader || (op.kind == Txn::kOmapSet && !op.kv.empty());
+      }
       n.blocks += blocks_for(op.data.length()) * (op.kind == Txn::kWrite);
       if (exact && op.kv.size() >= kWalk) {
         n.keys += 1 + index.leaves_of(index.find(op.oid).get(), op.kv);
@@ -2880,6 +2893,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     n->blocks += more.blocks;
     n->keys += more.keys;
     n->bytes += more.bytes;
+    n->puts += more.bytes;
   }
   bool unsettled() const {
     return queued.keys || queued.blocks || index.dirty() || index.frozen() || !pending_free.empty() || !limbo.empty();

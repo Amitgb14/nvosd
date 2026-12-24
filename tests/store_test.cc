@@ -5364,6 +5364,76 @@ TEST_P(FullStoreTest, MatchesModel) {
             << fullest << " full at most" << std::endl;
 }
 
+// A transaction that removes a key and sets others is no delete: the room that is
+// kept for those is not for it, and it is refused before its commit would fail.
+TEST_F(StoreTest, ARemovedKeyMakesNoDelete) {
+  run([&]() -> rt::Task<void> {
+    opts.log_size = 16 << 20;
+    EXPECT_EQ(co_await Store::mkfs(path, 256 << 20, opts), 0);
+    auto s = co_await open();
+    auto need = [&](auto fill) -> rt::Task<store::Need> {
+      Txn t;
+      fill(t);
+      co_return co_await s->need(t);
+    };
+    const auto small = bl(std::string(10, 'v')), kib15 = bl(std::string(15000, 'v'));
+    EXPECT_TRUE((co_await need([&](Txn& t) { t.remove(obj("a")); })).frees());
+    EXPECT_TRUE((co_await need([&](Txn& t) { t.omap_rmkeys(obj("a"), {"k"}); })).frees());
+    EXPECT_TRUE((co_await need([&](Txn& t) { t.omap_rmkeyrange(obj("a"), "a", "z"); })).frees());
+    // A delete that leaves the list of its clones.
+    EXPECT_TRUE((co_await need([&](Txn& t) { t.remove(obj("a")); t.touch(obj("a")); t.setattr(obj("a"), "@snapset", small); })).frees());
+    EXPECT_FALSE((co_await need([&](Txn& t) { t.omap_rmkeys(obj("a"), {"k"}); t.omap_setkeys(obj("a"), {{"j", small}}); })).frees());
+    EXPECT_FALSE((co_await need([&](Txn& t) { t.omap_rmkeys(obj("a"), {"k"}); t.setattr(obj("a"), "x", small); })).frees());
+    EXPECT_FALSE((co_await need([&](Txn& t) { t.omap_rmkeys(obj("a"), {"k"}); t.touch(obj("a")); })).frees());
+    EXPECT_FALSE((co_await need([&](Txn& t) { t.omap_rmkeys(obj("a"), {"k"}); t.omap_setheader(obj("a"), small); })).frees());
+    EXPECT_FALSE((co_await need([&](Txn& t) { t.remove(obj("a")); t.omap_setkeys(obj("a"), {{"j", small}}); })).frees());
+    EXPECT_FALSE((co_await need([&](Txn& t) { t.remove(obj("a")); t.write(obj("a"), 0, small); })).frees());
+
+    int n = 0;
+    for (;; ++n) {
+      Txn t;
+      t.write(obj("f" + std::to_string(n)), 0, bl(std::string(1 << 20, 'f')));
+      if (co_await s->admit(co_await s->need(t)) != 0) break;
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    int refused = 0;
+    for (int i = 0; i < 4000 && refused < 20 && !::testing::Test::HasFailure(); ++i) {
+      Txn t;
+      t.omap_rmkeys(obj("m"), {"none"});
+      t.omap_setkeys(obj("m"), {{"k" + std::to_string(i), kib15}});
+      const auto need = co_await s->need(t);
+      if (co_await s->admit(need) != 0) { ++refused; continue; }
+      t.need = need;
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0) << i << " at " << s->fullness();
+    }
+    EXPECT_EQ(refused, 20);
+    // Commits that asked nobody, as a replica's, until one is refused. What is
+    // left then is for deletes: a key that goes as well opens no door to it.
+    int rc = 0;
+    for (int i = 0; rc == 0 && i < 4000; ++i) {
+      Txn t;
+      t.omap_setkeys(obj("m"), {{"n" + std::to_string(i), kib15}});
+      rc = co_await s->commit(std::move(t));
+    }
+    EXPECT_EQ(rc, -ENOSPC);
+    for (int i = 0; i < 5; ++i) {
+      Txn t;
+      t.omap_rmkeys(obj("m"), {"none"});
+      t.omap_setkeys(obj("m"), {{"r" + std::to_string(i), kib15}});
+      EXPECT_EQ(co_await s->commit(std::move(t)), -ENOSPC) << i;
+    }
+    for (int i = 0; i < n; ++i) {
+      Txn t;
+      t.remove(obj("f" + std::to_string(i)));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0) << i;
+    }
+    co_await s->checkpoint();
+    EXPECT_LT(s->fullness(), 0.5);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
 // What a store says of itself when small writes are refused: that it is full.
 // used_ratio() did not count what the index needs.
 TEST_F(StoreTest, FullnessCountsWhatTheIndexNeeds) {
@@ -5776,10 +5846,21 @@ TEST_F(StoreTest, StoreAlreadyFullCanBeEmptied) {
     EXPECT_FALSE(s->has_room(w));
     EXPECT_FALSE(s->has_room(w));
     EXPECT_EQ(co_await s->admit(w), -ENOSPC);
+    // The OSD's maps still go in, each with the removal of an old one
+    // (Osd::store_map()): it stops if not.
+    const hobject_t maps(object_t("nvosd_osdmaps"), "", CEPH_NOSNAP, 0, -1, "");
+    for (int e = 0; e < 5; ++e) {
+      Txn t;
+      t.touch(maps);
+      t.omap_setkeys(maps, {{"m" + std::to_string(e), bl(std::string(10000, 'm'))}});
+      t.omap_rmkeyrange(maps, "m0", "m" + std::to_string(e));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0) << "map " << e;
+    }
+    const ghobject_t log = ghobject_t::make_pgmeta(1, 0, shard_id_t::NO_SHARD);
     for (int i = 0; i < n; ++i) {
       Txn t;
       t.remove(obj("o" + std::to_string(i)));
-      t.omap_setkeys(obj("log"), {{std::to_string(i), bl(std::string(180, 'l'))}});
+      t.omap_setkeys(log, {{std::to_string(i), bl(std::string(180, 'l'))}});
       EXPECT_EQ(co_await s->admit(co_await s->need(t)), 0);
       EXPECT_EQ(co_await s->commit(std::move(t)), 0) << i;
       if (::testing::Test::HasFailure()) co_return;

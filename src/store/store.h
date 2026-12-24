@@ -153,8 +153,16 @@ struct Need {
   uint64_t blocks = 0, keys = 0, bytes = 0;
   bool removes = false;
   bool clones = false;
-  // Frees space, or takes next to none: runs on a full store too.
-  bool frees() const { return removes && blocks == 0 && bytes <= (16 << 10); }
+  bool drops = false;      // it removes an object
+  bool puts_omap = false;  // it sets omap keys, or the header
+  uint64_t puts = 0;       // bytes of the attributes and omap it sets, less the OSD's own (log, maps)
+  bool creates = false;    // it may make an object
+  // Frees space, and adds nothing: runs on a full store too. (What a delete
+  // leaves for the object's snapshots goes with it.) One that removes a key and
+  // sets others is a write.
+  bool frees() const {
+    return removes && blocks == 0 && !puts_omap && bytes <= (16 << 10) && (drops || (puts == 0 && !creates));
+  }
   // In bytes, as the store counts it: a leaf is written as two, half full.
   uint64_t size() const { return (blocks + 2 * keys) * 4096 + 2 * bytes; }
   // The PG log's part, which goes with it: an entry and the PG's info, and
