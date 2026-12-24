@@ -47,6 +47,7 @@ stop() { : >"$T/hang$1"; scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; }
 own_reporters=$(c config get mon mon_osd_min_down_reporters)
 clean_up() {
   c config set mon mon_osd_min_down_reporters "$own_reporters"
+  c config rm mon osd_heartbeat_grace
   for o in "${OSDS[@]}"; do : >"$T/hang$o"; c osd primary-affinity "$o" 1; done
   exec 7>&- || true
   c osd pool rm $POOL $POOL --yes-i-really-really-mean-it
@@ -107,6 +108,7 @@ client_end() {
 }
 podman cp scripts/hung-check.py nvosd-mon:/tmp/hung-check.py
 c config set mon mon_osd_min_down_reporters 2  # (as it is by default)
+c config set mon osd_heartbeat_grace 6  # the monitors go by their own
 restart() { local o; for o in "${OSDS[@]}"; do stop "$o"; done; for o in "${OSDS[@]}"; do start "$o"; done; }
 restart
 c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1 || true
@@ -169,10 +171,13 @@ if want turns; then
   restart; primary "$O"; wait_clean "turns"
   client_begin "turns"
   up=$(logs "$O" "$UP")
+  hang "$O" "all hold"
+  until_down "$O" 60 || fail "turns: osd.$O was not marked down"
   for _ in 1 2 3 4 5 6; do
-    hang "$O" "all hold"; sleep 6
     : >"$T/hang$O"; sleep 2
+    hang "$O" "all hold"; sleep 6
   done
+  : >"$T/hang$O"
   n=$(($(logs "$O" "$UP") - up)) times=$(logs "$O" "$UNFIT")
   ((n == 0)) || fail "turns: it went up $n times"
   ((times >= 2)) || fail "turns: it noticed $times times only"
