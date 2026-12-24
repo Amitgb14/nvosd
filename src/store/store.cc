@@ -720,8 +720,14 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     std::vector<std::pair<uint64_t, uint32_t>> data, meta;
   };
   std::deque<Batch> limbo;
-  uint64_t free_epoch = 0;           // of the newest batch
-  std::map<uint64_t, int> reading;   // the reads running, by the epoch they started in
+  std::atomic<uint64_t> free_epoch{0};  // of the newest batch
+  std::map<uint64_t, int> reading;      // the reads running, by the epoch they started in
+  // The same for read_here() on other threads. One counts itself, under the
+  // index lock, with the object it looked up; a free comes later, in a
+  // batch with a higher epoch, so it waits for the read.
+  std::mutex far_mu;
+  std::map<uint64_t, int> far_reading;
+  bool far_retrying = false;  // one retry_frees() at most
   // A read of blocks the index named when it started.
   class Reading {
    public:
@@ -754,10 +760,13 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   std::shared_ptr<ReadBufPool> read_bufs = std::make_shared<ReadBufPool>();
   DataCache cache;
   uint64_t cache_hits = 0, cache_misses = 0;
-  std::atomic<uint64_t> shared_cache_hits{0};  // by read_cached(), on other threads
+  std::atomic<uint64_t> shared_cache_hits{0};  // by read_cached() and read_here(), on other threads
   uint64_t read_crc_errors = 0, read_io_errors = 0, reread_ok = 0;  // (StoreStats)
   uint64_t data_read = 0;  // bytes, of data blocks
   uint64_t most_reads = 0;
+  // The same, by read_here() on other threads.
+  std::atomic<uint64_t> shared_cache_misses{0}, shared_crc_errors{0}, shared_io_errors{0}, shared_reread_ok{0},
+      shared_data_read{0}, shared_most_reads{0};
 
   // Errors that tests inject (Store::inject_data_error): how many reads are
   // still to fail, or -1 for all.
@@ -766,6 +775,21 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     int64_t left;
   };
   std::map<ghobject_t, Fault> data_faults;
+  // Its objects, for read_here() on other threads: under far_mu, and the
+  // count with no lock (none: nothing to look up).
+  std::set<ghobject_t> far_faults;
+  std::atomic<size_t> far_faults_n{0};
+  void faults_changed() {
+    std::lock_guard g(far_mu);
+    far_faults.clear();
+    for (auto& [o, f] : data_faults) far_faults.insert(o);
+    far_faults_n.store(far_faults.size(), std::memory_order_release);
+  }
+  bool has_fault(const ghobject_t& o) {
+    if (far_faults_n.load(std::memory_order_acquire) == 0) return false;
+    std::lock_guard g(far_mu);
+    return far_faults.count(o) > 0;
+  }
   std::set<ghobject_t> mdata_faults;
   // For the index, whose pages are read on other threads too.
   mutable std::atomic<int64_t> index_faults{0};
@@ -797,6 +821,13 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // data is on disk; a read of such an object waits for the data.
   std::map<ghobject_t, uint64_t> unwritten;
   std::deque<std::pair<uint64_t, ghobject_t>> unwritten_q;
+  // The same for read_here(), with shared_index: changed with the index,
+  // under its lock, and read with it. An entry below written_upto (the
+  // written watermark, for other threads) is written; such entries go as
+  // later commits apply.
+  std::map<ghobject_t, uint64_t> far_unwritten;
+  std::deque<std::pair<uint64_t, ghobject_t>> far_unwritten_q;
+  std::atomic<uint64_t> written_upto{0};
   bool flushing = false;
   uint64_t flushes = 0;
 
@@ -929,7 +960,10 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       if (auto f = data_faults.find(o); f != data_faults.end()) {
         buf[0] ^= 1;
         if (f->second.fault == ReadFault::kError) rc = -EIO;
-        if (f->second.left > 0 && --f->second.left == 0) data_faults.erase(f);
+        if (f->second.left > 0 && --f->second.left == 0) {
+          data_faults.erase(f);
+          faults_changed();
+        }
       }
     if (rc == 0 && check && !blocks_good(e, u.first, u.n, buf)) rc = -EILSEQ;
     if (rc == 0) {
@@ -1559,10 +1593,17 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     pending_free_blocks += n;
     bits_changes.push_back({b, uint32_t(n), false});
   }
-  // Batches no running read may still use.
+  // Batches no running read may still use. One held up only by a read on
+  // another thread is tried again soon (that read cannot call this).
   void release_frees() {
     bool any = false;
-    while (!limbo.empty() && (reading.empty() || reading.begin()->first >= limbo.front().epoch)) {
+    uint64_t oldest = UINT64_MAX, far = UINT64_MAX;
+    if (!reading.empty()) oldest = reading.begin()->first;
+    if (opts.shared_index && !limbo.empty()) {
+      std::lock_guard g(far_mu);
+      if (!far_reading.empty()) far = far_reading.begin()->first;
+    }
+    while (!limbo.empty() && std::min(oldest, far) >= limbo.front().epoch) {
       Batch b = std::move(limbo.front());
       limbo.pop_front();
       for (auto& [block, n] : b.data) {
@@ -1578,6 +1619,20 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       any = true;
     }
     if (any) bump();
+    if (!limbo.empty() && far < limbo.front().epoch && !far_retrying) {
+      far_retrying = true;
+      rt::spawn(retry_frees(weak_from_this()));
+    }
+  }
+  // release_frees() a millisecond from now (which calls this again while
+  // such reads still hold a batch up). Does not keep the store, as
+  // idle_checkpoint() does not.
+  static rt::Task<void> retry_frees(std::weak_ptr<Impl> w) {
+    co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+    auto s = w.lock();
+    if (!s || !*s->alive) co_return;
+    s->far_retrying = false;
+    s->release_frees();
   }
 
   // The first extent that ends after off.
@@ -2009,6 +2064,25 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     return Index::try_read(fn, &pages);
   }
 
+  // far_unwritten: the objects recops make point at data commit lsn
+  // writes (as for unwritten), and those written since go. Under the index
+  // lock, with the change itself.
+  void note_unwritten(const std::vector<RecOp>& recops, uint64_t lsn) {
+    const uint64_t done = written_upto.load(std::memory_order_relaxed);
+    while (!far_unwritten_q.empty() && far_unwritten_q.front().first < done) {
+      auto it = far_unwritten.find(far_unwritten_q.front().second);
+      if (it != far_unwritten.end() && it->second == far_unwritten_q.front().first) far_unwritten.erase(it);
+      far_unwritten_q.pop_front();
+    }
+    for (auto& op : recops) {
+      const bool to2 = op.kind == rCloneOf || op.kind == rCloneRangeOf || op.kind == rRename;
+      if (op.kind != rWrite && op.kind != rWriteInline && !to2) continue;
+      const ghobject_t& o = to2 ? op.oid2 : op.oid;
+      far_unwritten[o] = lsn;
+      far_unwritten_q.emplace_back(lsn, o);
+    }
+  }
+
   void complete(uint64_t lsn) {
     // (fail_store() has moved `written` past the commits that failed: what
     // they were to write stays unwritten.)
@@ -2020,6 +2094,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       ++v;
     }
     written.advance(v);
+    written_upto.store(v, std::memory_order_release);
     while (!unwritten_q.empty() && unwritten_q.front().first < v) {
       auto it = unwritten.find(unwritten_q.front().second);
       if (it != unwritten.end() && it->second == unwritten_q.front().first) unwritten.erase(it);
@@ -3354,6 +3429,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     {
       auto l = lock_index();
       for (auto& op : recops) apply(op, lsn);
+      if (opts.shared_index) note_unwritten(recops, lsn);
     }
     // Objects that now point at data this commit writes, or (clones,
     // renames) that an earlier commit may still be writing.
@@ -3665,15 +3741,47 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     auto buf = ReadBufPool::get(s->read_bufs, pc->span());  // (aligned, for O_DIRECT)
     ceph::buffer::raw* raw = buf.get();
     *out = ceph::bufferptr(std::move(buf));
-    const auto [first, n] = pc->u;
-    const auto* cs = pc->e.csums.get();
-    const bool to_end = first + n == pc->e.alloc_blocks;
     const int rc = co_await s->read_blocks(*o, pc->e, pc->u, out->c_str(), check);
     if (rc < 0) *err = read_error(rc);
-    else if ((to_end || cs) && (first == 0 || cs))
-      raw->set_crc({0, pc->span()},
-                   {first ? (*cs)[first - 1] : uint32_t(-1), to_end ? pc->e.crc : (*cs)[first + n - 1]});
+    else note_crc(*pc, raw);
     g->done();
+  }
+  static void note_crc(const Piece& pc, ceph::buffer::raw* raw) {
+    const auto [first, n] = pc.u;
+    const auto* cs = pc.e.csums.get();
+    const bool to_end = first + n == pc.e.alloc_blocks;
+    if ((to_end || cs) && (first == 0 || cs))
+      raw->set_crc({0, pc.span()}, {first ? (*cs)[first - 1] : uint32_t(-1), to_end ? pc.e.crc : (*cs)[first + n - 1]});
+  }
+  // A unit's buffer b, for each of its pieces: a little of much (a write from
+  // before format 5) is copied, so as not to keep it all until the caller is
+  // done with the little.
+  static void hand_out(const std::vector<uint32_t>& unit, ceph::bufferptr& b, std::vector<Piece>& pieces,
+                       std::vector<ceph::bufferptr>& bufs) {
+    uint64_t used = 0;
+    for (uint32_t p : unit) used += pieces[p].n;
+    const bool copy = b.length() > ReadBufPool::kMin && used < b.length() / 4;
+    for (uint32_t p : unit) {
+      bufs[p] = copy ? ceph::bufferptr(ceph::buffer::copy(b.c_str() + pieces[p].from, pieces[p].n)) : b;
+      if (copy) pieces[p].from = 0;
+    }
+  }
+  // The result of a read of len bytes: its pieces' data, holes as zeros.
+  static void assemble(const std::vector<Piece>& pieces, std::vector<ceph::bufferptr>& bufs, uint64_t len,
+                       ceph::bufferlist* out) {
+    auto zeros = [out](uint64_t n) {
+      if (n == 0) return;
+      ceph::bufferptr z = ceph::buffer::create(n);
+      z.zero();
+      out->append(std::move(z));
+    };
+    uint64_t at = 0;  // in the result
+    for (size_t i = 0; i < pieces.size(); ++i) {
+      zeros(pieces[i].to - at);  // a hole
+      out->append(ceph::bufferptr(std::move(bufs[i]), pieces[i].from, pieces[i].n));
+      at = pieces[i].to + pieces[i].n;
+    }
+    zeros(len - at);
   }
 
   // The most one read has under way at once: bytes (or one unit, if larger),
@@ -3727,31 +3835,11 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         const Piece& pc = pieces[miss[k]->front()];
         // Before the guard goes: a block freed meanwhile drops its entry there.
         if (use_cache && opts.cache_bytes && !in_log(pc.disk())) cache.put(pc.disk(), b);
-        uint64_t used = 0;
-        for (uint32_t p : *miss[k]) used += pieces[p].n;
-        // A little of much (a write from before format 5): do not keep it all
-        // until the caller is done with the little.
-        const bool copy = b.length() > ReadBufPool::kMin && used < b.length() / 4;
-        for (uint32_t p : *miss[k]) {
-          bufs[p] = copy ? ceph::bufferptr(ceph::buffer::copy(b.c_str() + pieces[p].from, pieces[p].n)) : b;
-          if (copy) pieces[p].from = 0;
-        }
+        hand_out(*miss[k], b, pieces, bufs);
       }
       i = j;
     }
-    auto zeros = [out](uint64_t n) {
-      if (n == 0) return;
-      ceph::bufferptr z = ceph::buffer::create(n);
-      z.zero();
-      out->append(std::move(z));
-    };
-    uint64_t at = 0;  // in the result
-    for (size_t i = 0; i < pieces.size(); ++i) {
-      zeros(pieces[i].to - at);  // a hole
-      out->append(ceph::bufferptr(std::move(bufs[i]), pieces[i].from, pieces[i].n));
-      at = pieces[i].to + pieces[i].n;
-    }
-    zeros(len - at);
+    assemble(pieces, bufs, len, out);
     co_return 0;
   }
 
@@ -3801,6 +3889,208 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     return true;
   }
 
+  // Store::read_here(). Under the index lock: the lookup (loading index
+  // pages it misses without the lock, as Store::with_index()), the check
+  // that the data is on the disk and out of the log, the cache, and for
+  // the rest a count in far_reading, which keeps its blocks from reuse.
+  // Then, with no lock, the disk: all the units at once (preads_here()),
+  // each checked and read again as read_blocks() does.
+  int read_here(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
+    if (!opts.shared_index) return -EAGAIN;
+    // Errors tests inject are in the store thread's table: read() has them.
+    if (has_fault(o)) return -EAGAIN;
+    const bool check = opts.verify_reads;
+    OnodeRef found;
+    auto find = [&] { found = index.find(o); };
+    std::vector<Piece> pieces;
+    std::vector<std::vector<uint32_t>> units;
+    std::vector<ceph::bufferptr> bufs;
+    std::vector<size_t> miss;  // units not in the cache
+    uint64_t epoch = 0;
+    for (int tries = 0;; ++tries) {
+      std::vector<PageRef> pages;
+      {
+        std::shared_lock l(index_mu);
+        if (Index::try_read(find, &pages)) {
+          if (!found) return -ENOENT;
+          const Onode& on = *found;
+          if (off >= on.size) return 0;
+          len = std::min(len, on.size - off);
+          pieces = pieces_of(on, off, len, check);
+          for (auto& pc : pieces)
+            if (in_log(pc.disk())) return -EAGAIN;  // (log space is reused without the allocator)
+          units = by_blocks(pieces);
+          bufs.resize(pieces.size());
+          for (size_t k = 0; k < units.size(); ++k) {
+            const Piece& pc = pieces[units[k][0]];
+            ceph::bufferptr b;
+            uint64_t from;
+            if (cache.get(pc.disk(), pc.span(), &b, &from)) {
+              for (uint32_t i : units[k]) {
+                bufs[i] = b;
+                pieces[i].from += from;
+              }
+            } else {
+              miss.push_back(k);
+            }
+          }
+          // What is not in the cache may not be on the disk yet; or never,
+          // if its write failed (written_upto stops then): read() waits, or
+          // says -EIO. What is in the cache is: data in flight is in new
+          // blocks, never in the cache (as for read_cached()).
+          if (!miss.empty())
+            if (auto u = far_unwritten.find(o);
+                u != far_unwritten.end() && u->second >= written_upto.load(std::memory_order_acquire))
+              return -EAGAIN;
+          if (!miss.empty()) {
+            std::lock_guard g(far_mu);
+            epoch = free_epoch.load(std::memory_order_acquire);
+            ++far_reading[epoch];
+          }
+          break;
+        }
+      }
+      if (tries == 16) return -EAGAIN;
+      index.load_now(pages);
+    }
+    shared_cache_hits.fetch_add(units.size() - miss.size(), std::memory_order_relaxed);
+    if (!miss.empty()) {
+      shared_cache_misses.fetch_add(miss.size(), std::memory_order_relaxed);
+      std::vector<ceph::bufferptr> got(miss.size());
+      std::vector<ceph::buffer::raw*> raws(miss.size());
+      std::vector<HereRead> io(miss.size());
+      for (size_t k = 0; k < miss.size(); ++k) {
+        const Piece& pc = pieces[units[miss[k]][0]];
+        auto buf = ReadBufPool::get(read_bufs, pc.span());  // (aligned, for O_DIRECT)
+        raws[k] = buf.get();
+        got[k] = ceph::bufferptr(std::move(buf));
+        io[k] = {got[k].c_str(), pc.span(), pc.disk(), 0};
+      }
+      int err = 0;
+      std::vector<HereRead*> todo;
+      for (auto& r : io) todo.push_back(&r);
+      for (uint32_t tries = 0; !todo.empty() && !err; ++tries) {
+        if (opts.read_here_hook) opts.read_here_hook();
+        uint64_t bytes = 0;
+        for (auto* r : todo) bytes += r->len;
+        shared_data_read.fetch_add(bytes, std::memory_order_relaxed);
+        if (todo.size() == 1) todo[0]->rc = pread_here(todo[0]->buf, todo[0]->len, todo[0]->off);
+        else preads_here(todo);
+        std::vector<HereRead*> again;
+        for (auto* r : todo) {
+          const Piece& pc = pieces[units[miss[r - io.data()]][0]];
+          int rc = r->rc;
+          if (rc == 0 && check && !blocks_good(pc.e, pc.u.first, pc.u.n, r->buf)) rc = -EILSEQ;
+          if (rc == 0) {
+            if (tries) shared_reread_ok.fetch_add(1, std::memory_order_relaxed);
+          } else if (tries < opts.read_retries) {
+            again.push_back(r);
+          } else {
+            (rc == -EILSEQ ? shared_crc_errors : shared_io_errors).fetch_add(1, std::memory_order_relaxed);
+            err = rc;
+          }
+        }
+        todo.swap(again);
+      }
+      if (!err)
+        for (size_t k = 0; k < miss.size(); ++k) {
+          const Piece& pc = pieces[units[miss[k]][0]];
+          note_crc(pc, raws[k]);
+          // Before the count goes: a block freed meanwhile drops its entry
+          // there. (put() keeps nothing at a limit of 0; opts.cache_bytes is
+          // the store thread's, set_memory() changes it.)
+          cache.put(pc.disk(), got[k]);
+          hand_out(units[miss[k]], got[k], pieces, bufs);
+        }
+      {
+        std::lock_guard g(far_mu);
+        if (auto it = far_reading.find(epoch); --it->second == 0) far_reading.erase(it);
+      }
+      if (err) return read_error(err);
+    }
+    assemble(pieces, bufs, len, out);
+    return int(len);
+  }
+  struct HereRead {
+    char* buf;
+    size_t len;
+    uint64_t off;  // in the store
+    int rc;        // 0, or the error
+  };
+  // The most reads one read_here() has under way at once, and bytes (or one
+  // read, if larger), as read_pieces().
+  static constexpr int kHereDepth = 64;
+  // Blocking reads of the device, on any thread, all at once: Linux AIO with
+  // a context of the calling thread's own, waiting for every read it
+  // started. Sets each one's rc. Without a context (io_setup refused), or for
+  // what the kernel would not take or ended short, preads one after another.
+  void preads_here(std::vector<HereRead*>& io) {
+    thread_local struct Ctx {
+      io_context_t c = nullptr;
+      bool tried = false;
+      ~Ctx() {
+        if (c) io_destroy(c);
+      }
+    } t;
+    if (!t.tried) {
+      t.tried = true;
+      if (io_setup(kHereDepth, &t.c) < 0) t.c = nullptr;
+    }
+    for (size_t at = 0; at < io.size();) {
+      size_t n = 0;
+      for (uint64_t bytes = 0; at + n < io.size() && n < size_t(kHereDepth); ++n) {
+        if (n && bytes + io[at + n]->len > kReadAtOnce) break;
+        bytes += io[at + n]->len;
+      }
+      uint64_t most = shared_most_reads.load(std::memory_order_relaxed);
+      while (n > most && !shared_most_reads.compare_exchange_weak(most, n, std::memory_order_relaxed)) {
+      }
+      iocb cbs[kHereDepth];
+      iocb* ptrs[kHereDepth];
+      for (size_t k = 0; k < n; ++k) {
+        HereRead& r = *io[at + k];
+        io_prep_pread(&cbs[k], fd, r.buf, r.len, int64_t(base + r.off));
+        cbs[k].data = reinterpret_cast<void*>(k);
+        ptrs[k] = &cbs[k];
+        r.rc = 1;  // not done
+      }
+      size_t sent = 0;
+      while (t.c && sent < n) {
+        int r = io_submit(t.c, long(n - sent), ptrs + sent);
+        if (r == -EINTR) continue;
+        if (r <= 0) break;  // the rest one by one, below
+        sent += size_t(r);
+      }
+      // Every read sent ends before we return: they write into our buffers.
+      io_event ev[kHereDepth];
+      for (size_t got = 0; got < sent;) {
+        int r = io_getevents(t.c, long(sent - got), long(sent - got), ev, nullptr);
+        if (r == -EINTR) continue;
+        if (r < 0) abort();  // cannot wait for reads into our buffers
+        for (int e = 0; e < r; ++e) {
+          HereRead& h = *io[at + reinterpret_cast<size_t>(ev[e].data)];
+          const long res = long(ev[e].res);
+          h.rc = res == long(h.len) ? 0 : res < 0 ? int(res) : 1;  // short: the rest below
+        }
+        got += size_t(r);
+      }
+      for (size_t k = 0; k < n; ++k)
+        if (io[at + k]->rc == 1) io[at + k]->rc = pread_here(io[at + k]->buf, io[at + k]->len, io[at + k]->off);
+      at += n;
+    }
+  }
+  // A blocking read of the device, on any thread.
+  int pread_here(char* buf, size_t len, uint64_t off) const {
+    size_t done = 0;
+    while (done < len) {
+      ssize_t k = ::pread(fd, buf + done, len - done, base + off + done);
+      if (k < 0 && errno == EINTR) continue;
+      if (k <= 0) return k < 0 ? -errno : -EIO;
+      done += size_t(k);
+    }
+    return 0;
+  }
+
   rt::Task<int> read(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
     // Data not on disk yet: wait for it (commits complete in lsn order),
     // then look again, as the object may have changed meanwhile.
@@ -3841,6 +4131,10 @@ Store::Store(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 bool Store::read_cached(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
   return impl_->read_cached(o, off, len, out);
+}
+
+int Store::read_here(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
+  return impl_->read_here(o, off, len, out);
 }
 
 std::shared_lock<std::shared_mutex> Store::share_index() const {
@@ -4561,6 +4855,7 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
     else ++tries;
   }
   m.written.advance(m.next_lsn);
+  m.written_upto.store(m.next_lsn, std::memory_order_release);
   m.durable.advance(m.next_lsn);
   const bool converted = ck.format < 8;
   if (m.converting)
@@ -4623,8 +4918,9 @@ int64_t Store::disk_offset(const hobject_t& o, uint64_t off) const {
 
 void Store::inject_data_error(const ghobject_t& o, ReadFault fault, int64_t times) {
   impl_->data_faults.erase(o);
+  if (times != 0) impl_->data_faults[o] = {fault, times};
+  impl_->faults_changed();
   if (times == 0) return;
-  impl_->data_faults[o] = {fault, times};
   if (const OnodeRef on = lookup(o))
     for (auto& [off, e] : on->extents) {
       const auto u = blocks_used(e);
@@ -4888,12 +5184,13 @@ StoreStats Store::stats() const {
   for (auto c : m.chunk_cls) (c == Impl::kSmallChunk ? s.small_chunks : c == Impl::kLargeChunk ? s.large_chunks : s.free_chunks)++;
   s.read_buf_allocs = m.read_bufs->allocs();
   s.cache_hits = m.cache_hits + m.shared_cache_hits.load(std::memory_order_relaxed);
-  s.read_crc_errors = m.read_crc_errors;
-  s.read_io_errors = m.read_io_errors;
-  s.data_read = m.data_read;
-  s.most_reads = m.most_reads;
-  s.reread_ok = m.reread_ok + m.index.reread_ok();
-  s.cache_misses = m.cache_misses;
+  auto far = [](const std::atomic<uint64_t>& a) { return a.load(std::memory_order_relaxed); };
+  s.read_crc_errors = m.read_crc_errors + far(m.shared_crc_errors);
+  s.read_io_errors = m.read_io_errors + far(m.shared_io_errors);
+  s.data_read = m.data_read + far(m.shared_data_read);
+  s.most_reads = std::max(m.most_reads, far(m.shared_most_reads));
+  s.reread_ok = m.reread_ok + m.index.reread_ok() + far(m.shared_reread_ok);
+  s.cache_misses = m.cache_misses + far(m.shared_cache_misses);
   s.cache_bytes = m.cache.bytes();
   s.log_used = m.head_v - m.tail_v;
   s.log_size = m.sb.log_size;

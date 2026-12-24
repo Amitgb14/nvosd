@@ -104,6 +104,9 @@ struct StoreOptions {
   // mkfs and open refuse a store whose log is smaller (0: any): the log says
   // how large a transaction can be (Store::max_record()).
   uint64_t min_log = 0;
+  // Tests: read_here() calls it once it has looked its object up, each time
+  // before it reads the disk.
+  std::function<void()> read_here_hook{};
 };
 
 // A piece of an object's data: len bytes at byte skip of an allocation
@@ -493,6 +496,17 @@ class Store {
   // StoreOptions::shared_index any thread may call it under
   // share_index(); without, only the store's thread.
   bool read_cached(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out);
+  // With StoreOptions::shared_index, on any thread and holding no lock: the
+  // same as read(), checked and read again as it is, reading what is not in
+  // the data cache from the disk with blocking reads, all of them at once.
+  // The length read, -ENOENT, or -EIO; -EAGAIN (nothing done) for data not
+  // on the disk yet (or lost: its write failed) or still in the log, for an
+  // object with an error injected (inject_data_error), and without
+  // shared_index: read() it on the store's thread.
+  int read_here(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out);
+  int read_here(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
+    return read_here(ghobject_t(o), off, len, out);
+  }
   // The same, blocking the calling thread (object-class methods, which are
   // synchronous). Only for objects with no write in flight.
   int read_now(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out);

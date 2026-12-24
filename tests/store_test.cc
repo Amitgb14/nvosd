@@ -5908,3 +5908,357 @@ TEST_F(StoreTest, OmapRmRangeInvertedThenClone) {
     co_await s->close();
   });
 }
+
+// read_here() reads on the calling thread what read() reads on the store's:
+// from the disk (no cache here), holes as zeros, parts of objects, nothing
+// past the end; -ENOENT for no object. It gives -EAGAIN, for read() to do
+// it, while the object's new data is not on the disk yet, and for data
+// still in the log (inline writes).
+TEST_F(StoreTest, ReadHereMatchesRead) {
+  opts.shared_index = true;
+  opts.cache_bytes = 0;
+  opts.inline_max = 4096;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    auto a = obj("a"), big = obj("big"), small = obj("small");
+    std::string data(1 << 20, '\0');
+    for (size_t i = 0; i < data.size(); ++i) data[i] = char('a' + i * 7 % 26);
+    Txn t;
+    t.write(a, 0, bl(std::string(8192, 'x')));
+    t.write(a, 5 * 4096 + 100, bl(std::string(10000, 'y')));
+    t.write(big, 0, bl(data));
+    t.write(small, 0, bl("inline"));  // in its log record
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    struct R {
+      hobject_t o;
+      uint64_t off, len;
+    };
+    for (auto& [o, off, len] : std::vector<R>{{a, 0, UINT64_MAX},
+                                              {a, 4000, 3 * 4096},
+                                              {a, 5 * 4096 + 50, 200},
+                                              {a, 1 << 20, 10},
+                                              {big, 0, UINT64_MAX},
+                                              {big, 12345, 300000},
+                                              {big, (1 << 20) - 10, 100}}) {
+      ceph::bufferlist want, got;
+      EXPECT_EQ(co_await s->read(o, off, len, &want), 0);
+      EXPECT_EQ(s->read_here(ghobject_t(o), off, len, &got), int(want.length())) << off;
+      EXPECT_TRUE(str(got) == str(want)) << off;
+    }
+    ceph::bufferlist none;
+    EXPECT_EQ(s->read_here(ghobject_t(obj("none")), 0, 10, &none), -ENOENT);
+    EXPECT_EQ(s->read_here(ghobject_t(small), 0, 10, &none), -EAGAIN);
+    EXPECT_EQ(none.length(), 0u);
+    // In the index, not yet on the disk.
+    Txn t2;
+    t2.write(a, 0, bl(std::string(2 * 4096, 'z')));
+    int during = 1;
+    t2.on_applied = [&] {
+      ceph::bufferlist b;
+      during = s->read_here(ghobject_t(a), 0, 4096, &b);
+    };
+    EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+    EXPECT_EQ(during, -EAGAIN);
+    ceph::bufferlist after;
+    EXPECT_EQ(s->read_here(ghobject_t(a), 0, 4096, &after), 4096);
+    EXPECT_EQ(str(after), std::string(4096, 'z'));
+    co_await s->close();
+  });
+}
+
+namespace {
+// Version n of object i: 16 * (1 + n % 3) blocks, each "i:n:" then dots
+// (64 to 192 KiB: reads long enough for frees to come in the middle).
+std::string stamped(int i, int n) {
+  std::string b = std::to_string(i) + ":" + std::to_string(n) + ":";
+  b.resize(4096, '.');
+  std::string all;
+  for (int k = 0; k < 16 * (1 + n % 3); ++k) all += b;
+  return all;
+}
+// A whole version of object i, as stamped() made it.
+bool one_version(const std::string& got, int i) {
+  if (got.empty() || got.size() % 4096) return false;
+  auto c1 = got.find(':'), c2 = got.find(':', c1 + 1);
+  if (c1 == std::string::npos || c2 == std::string::npos || got.substr(0, c1) != std::to_string(i))
+    return false;
+  return got == stamped(i, std::stoi(got.substr(c1 + 1, c2 - c1 - 1)));
+}
+}  // namespace
+
+// read_here() on four other threads while the store's thread overwrites,
+// removes and checkpoints on a small device, so that freed blocks are soon
+// written again. Each read must give one whole version of its object: a
+// read of blocks not yet written, or written again, shows another object's
+// or version's stamp. (It catches reads of data not yet on the disk; the
+// race with reuse is too narrow to hit this way: ReadHereKeepsItsBlocks-
+// FromReuse holds a read still to test it.)
+TEST_F(StoreTest, ReadsHereWhileFreedBlocksAreReused) {
+  opts.shared_index = true;
+  opts.cache_bytes = 0;  // every read from the disk
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 16 << 20, opts), 0);
+    auto s = co_await open();
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> reads{0}, bad{0}, errors{0};
+    auto reader = [&] {
+      while (!stop.load())
+        for (int i = 0; i < 8; ++i) {
+          ceph::bufferlist out;
+          int r = s->read_here(ghobject_t(obj("o" + std::to_string(i))), 0, UINT64_MAX, &out);
+          if (r == -ENOENT || r == -EAGAIN) continue;
+          if (r < 0) {
+            ++errors;
+            continue;
+          }
+          ++reads;
+          if (!one_version(str(out), i)) ++bad;
+        }
+    };
+    std::thread r1(reader), r2(reader), r3(reader), r4(reader);
+    for (int n = 0; n < 6000; ++n) {
+      int i = n % 8;
+      auto o = obj("o" + std::to_string(i));
+      Txn t;
+      if (n % 11 == 10) {
+        t.remove(o);
+      } else {
+        std::string v = stamped(i, n);
+        t.write(o, 0, bl(v));
+        t.truncate(o, v.size());
+      }
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    stop = true;
+    for (auto* t : {&r1, &r2, &r3, &r4}) t->join();
+    EXPECT_GT(reads.load(), 0u);
+    EXPECT_EQ(bad.load(), 0u);
+    EXPECT_EQ(errors.load(), 0u);
+    EXPECT_GT(s->stats().checkpoints, 0u);
+    co_await s->close();
+  });
+}
+
+// Reads on other threads, without a pause, do not keep freed space from
+// coming back: 1 MiB objects written and removed through a 32 MiB device
+// many times over, while two threads read another object all along.
+TEST_F(StoreTest, FreedSpaceReturnsUnderReadsFromOtherThreads) {
+  opts.shared_index = true;
+  opts.cache_bytes = 0;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 32 << 20, opts), 0);
+    auto s = co_await open();
+    auto keep = obj("keep");
+    Txn t0;
+    t0.write(keep, 0, bl(std::string(64 << 10, 'k')));
+    EXPECT_EQ(co_await s->commit(std::move(t0)), 0);
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> reads{0};
+    auto reader = [&] {
+      while (!stop.load()) {
+        ceph::bufferlist out;
+        if (s->read_here(ghobject_t(keep), 0, UINT64_MAX, &out) == 64 << 10) ++reads;
+      }
+    };
+    std::thread r1(reader), r2(reader);
+    int failed = 0;
+    for (int n = 0; n < 400 && !failed; ++n) {
+      Txn t;
+      t.write(obj("x" + std::to_string(n % 4)), 0, bl(std::string(1 << 20, char('a' + n % 26))));
+      t.remove(obj("x" + std::to_string((n + 2) % 4)));
+      if (int r = co_await s->commit(std::move(t)); r < 0) failed = r;
+    }
+    stop = true;
+    r1.join();
+    r2.join();
+    EXPECT_EQ(failed, 0);
+    EXPECT_GT(reads.load(), 0u);
+    co_await s->close();
+  });
+}
+
+// The blocks a read on another thread looked up stay as they were until it
+// has read them, though meanwhile the object is removed, a checkpoint
+// passes (which frees its space) and new writes take all the space there
+// is, until one waits for more; once the read is done, the space comes back
+// and the writes go on.
+TEST_F(StoreTest, ReadHereKeepsItsBlocksFromReuse) {
+  opts.shared_index = true;
+  opts.cache_bytes = 0;
+  opts.idle_ckpt_ms = 0;
+  std::atomic<int> phase{0};  // 1: the read has looked up; 2: let it read
+  opts.read_here_hook = [&] {
+    phase = 1;
+    while (phase.load() != 2) std::this_thread::yield();
+  };
+  run([&]() -> rt::Task<void> {
+    auto& r = rt::Reactor::current();
+    EXPECT_EQ(co_await Store::mkfs(path, 16 << 20, opts), 0);
+    auto s = co_await open();
+    auto o = obj("o");
+    const std::string old(64 << 10, 'o');
+    Txn t;
+    t.write(o, 0, bl(old));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    ceph::bufferlist got;
+    int rd = 0;
+    std::thread reader([&] { rd = s->read_here(ghobject_t(o), 0, UINT64_MAX, &got); });
+    while (phase.load() != 1) co_await r.sleep_for(std::chrono::milliseconds(1));
+    Txn rm;
+    rm.remove(o);
+    EXPECT_EQ(co_await s->commit(std::move(rm)), 0);
+    co_await s->checkpoint();
+    // More 4 KiB writes than the device holds: they stop where the space
+    // the read keeps would be needed (or fail, if none is kept).
+    struct Fill {
+      int done = 0, failed = 0;
+      bool ended = false;
+    } fill;
+    rt::spawn([](Store* s, Fill* f) -> rt::Task<void> {
+      for (int n = 0; n < 4096 && !f->failed; ++n) {
+        Txn w;
+        w.write(obj("f" + std::to_string(n)), 0, bl(std::string(4096, 'f')));
+        if (int rc = co_await s->commit(std::move(w)); rc < 0) f->failed = rc;
+        else ++f->done;
+      }
+      f->ended = true;
+    }(s.get(), &fill));
+    // Stopped: no commit for a second (long enough that a busy machine's
+    // pause is not taken for it), or ended.
+    for (int seen = -1; seen != fill.done && !fill.ended;) {
+      seen = fill.done;
+      co_await r.sleep_for(std::chrono::seconds(1));
+    }
+    const int stuck_at = fill.done;
+    EXPECT_GT(stuck_at, 0);
+    EXPECT_FALSE(fill.ended);  // waiting for the read's space
+    phase = 2;
+    reader.join();
+    EXPECT_EQ(rd, int(old.size()));
+    EXPECT_TRUE(str(got) == old);
+    while (!fill.ended) co_await r.sleep_for(std::chrono::milliseconds(5));
+    EXPECT_GT(fill.done, stuck_at);  // the space came back
+    co_await s->close();
+  });
+}
+
+// read_here() takes all the pieces of a read that are not in the cache from
+// the disk at once, as read() does, each checked against its csums.
+TEST_F(StoreTest, ReadHereReadsManyPieces) {
+  opts.shared_index = true;
+  opts.cache_bytes = 0;  // every piece from the disk
+  opts.verify_reads = true;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    auto o = obj("o");
+    std::string want(16 * 4096, 'a');
+    Txn t;
+    t.write(o, 0, bl(want));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    // Every other block written again, each by its own commit: 16 pieces,
+    // each in its own place on the disk.
+    for (int b = 1; b < 16; b += 2) {
+      std::string v(4096, char('b' + b));
+      Txn w;
+      w.write(o, b * 4096, bl(v));
+      EXPECT_EQ(co_await s->commit(std::move(w)), 0);
+      want.replace(b * 4096, 4096, v);
+    }
+    ceph::bufferlist all, part;
+    EXPECT_EQ(s->read_here(ghobject_t(o), 0, UINT64_MAX, &all), int(want.size()));
+    EXPECT_TRUE(str(all) == want);
+    EXPECT_EQ(s->read_here(ghobject_t(o), 4096 + 100, 3 * 4096, &part), 3 * 4096);
+    EXPECT_TRUE(str(part) == want.substr(4096 + 100, 3 * 4096));
+    EXPECT_EQ(s->stats().read_crc_errors, 0u);
+    co_await s->close();
+  });
+}
+
+// read_here() with more pieces than one batch of reads takes (64): every
+// piece comes back, in order; and a bad block in a later batch fails the
+// whole read with -EIO rather than giving its data.
+TEST_F(StoreTest, ReadHereReadsMorePiecesThanABatch) {
+  opts.shared_index = true;
+  opts.cache_bytes = 0;
+  opts.verify_reads = true;
+  constexpr int kBlocks = 200;
+  std::string want(kBlocks * 4096, 'a');
+  uint64_t bad_at = 0;
+  auto o = obj("o");
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    Txn t;
+    t.write(o, 0, bl(want));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    for (int b = 1; b < kBlocks; b += 2) {  // 200 pieces, each in its own place
+      std::string v(4096, char('b' + b % 20));
+      Txn w;
+      w.write(o, b * 4096, bl(v));
+      EXPECT_EQ(co_await s->commit(std::move(w)), 0);
+      want.replace(b * 4096, 4096, v);
+    }
+    ceph::bufferlist all;
+    EXPECT_EQ(s->read_here(ghobject_t(o), 0, UINT64_MAX, &all), int(want.size()));
+    EXPECT_TRUE(str(all) == want);
+    auto on = s->lookup(o);
+    EXPECT_GE(on->extents.size(), size_t(kBlocks));
+    bad_at = on->extents.at(151 * 4096).alloc;  // piece 151: the third batch
+    co_await s->close();
+  });
+  int fd = ::open(path.c_str(), O_RDWR);
+  ASSERT_GE(fd, 0);
+  ASSERT_EQ(::pwrite(fd, "X", 1, bad_at + 100), 1);
+  ::close(fd);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    ceph::bufferlist all, before;
+    EXPECT_EQ(s->read_here(ghobject_t(o), 0, UINT64_MAX, &all), -EIO);
+    EXPECT_EQ(s->stats().read_crc_errors, 1u);
+    EXPECT_EQ(s->read_here(ghobject_t(o), 0, 151 * 4096, &before), 151 * 4096);
+    EXPECT_TRUE(str(before) == want.substr(0, 151 * 4096));
+    co_await s->close();
+  });
+}
+
+// A read all in the data cache needs no wait for writes: data in flight is
+// in new blocks, never in the cache. So read_here() gives it while another
+// part of the object, or a clone of it just made, is not on the disk yet;
+// it leaves to read() (-EAGAIN) only a read that would take such blocks.
+TEST_F(StoreTest, ReadHereServesTheCacheWhileWritesAreInFlight) {
+  opts.shared_index = true;
+  opts.cache_bytes = 8 << 20;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    auto o = obj("o"), c = obj("c");
+    const std::string old(16 * 4096, 'o'), more(4096, 'm');
+    Txn t;
+    t.write(o, 0, bl(old));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    ceph::bufferlist warm;  // into the cache
+    EXPECT_EQ(s->read_here(ghobject_t(o), 0, old.size(), &warm), int(old.size()));
+    int cached = 0, takes_new = 0, clone_cached = 0;
+    ceph::bufferlist a, b, d;
+    Txn w;
+    w.write(o, 20 * 4096, bl(more));  // blocks 20: written after on_applied
+    w.on_applied = [&] {
+      cached = s->read_here(ghobject_t(o), 0, old.size(), &a);
+      takes_new = s->read_here(ghobject_t(o), 0, UINT64_MAX, &b);
+    };
+    EXPECT_EQ(co_await s->commit(std::move(w)), 0);
+    EXPECT_EQ(cached, int(old.size()));
+    EXPECT_TRUE(str(a) == old);
+    EXPECT_EQ(takes_new, -EAGAIN);
+    EXPECT_EQ(b.length(), 0u);
+    Txn cl;
+    cl.clone(o, c);  // c shares o's blocks: the cached ones too
+    cl.on_applied = [&] { clone_cached = s->read_here(ghobject_t(c), 0, old.size(), &d); };
+    EXPECT_EQ(co_await s->commit(std::move(cl)), 0);
+    EXPECT_EQ(clone_cached, int(old.size()));
+    EXPECT_TRUE(str(d) == old);
+    co_await s->close();
+  });
+}
