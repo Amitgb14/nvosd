@@ -885,8 +885,9 @@ keep that rule, and do it in several (`src/store/staged.h`):
   store log.
 - *What it leaves free*: the store's slack (`Staged::leave_slack`), like clients' writes and
   recovery. A replica must commit what its primary has logged, and takes it from there: the
-  OSD stopped when the second log had used it up. So a log is refused, and waits, with a
-  little more space free than it would fit in. The switch and the removals may take it.
+  OSD stopped when the second log had used it up. So a log that can wait is refused with a
+  little more space free than it would fit in, also if it goes in one record. The switch, the
+  removals, and what takes a log's place when its PG is removed may take the slack.
 - *Then the PG waits* (`LogWait` in `src/osd/pg_commits.h`), at most 2 minutes from its
   first refusal. The same transaction is tried again when there is more room, once a
   minute, and at the end. Nothing in memory goes back for it: to all others it is a

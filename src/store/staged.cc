@@ -59,7 +59,7 @@ class StagedCommit {
     // Only the store knows how large the record is, and it says so before it
     // changes anything. (No space for all at once: in steps there may be.)
     int whole = -E2BIG;
-    if (how_.try_whole) whole = co_await s_.commit(txn);
+    if (how_.try_whole) whole = co_await commit_new(txn);
     if (whole != -E2BIG && whole != -ENOSPC) co_return whole;
     if (std::none_of(txn.ops_.begin(), txn.ops_.end(), [&](auto& op) { return changes(op, meta); }))
       co_return whole;  // (a large push, say)
@@ -70,7 +70,7 @@ class StagedCommit {
     co_await s_.staged_turn().lock();
     const Turn turn(s_.staged_turn());
     if (waited && whole == -ENOSPC) {  // those before may have made room
-      whole = co_await s_.commit(txn);
+      whole = co_await commit_new(txn);
       if (whole != -E2BIG && whole != -ENOSPC) co_return whole;
     }
     // The new meta and the list, in pages half full, take some three times txn.
@@ -210,13 +210,19 @@ class StagedCommit {
     rt::Mutex& m;
   };
 
-  // A step of the second copy.
-  rt::Task<int> commit_step(Txn t) {
+  // What adds the new omap: all of txn at once, or a step of the second copy.
+  rt::Task<int> commit_new(Txn t) {
     if (how_.leave_slack) {
       const Need n = co_await s_.need(t);
       if (int r = co_await s_.admit(n); r < 0) co_return r;
+      t.need = n;
     }
-    co_return co_await commit(std::move(t));
+    co_return co_await s_.commit(std::move(t));
+  }
+  rt::Task<int> commit_step(Txn t) {
+    int r = co_await commit_new(std::move(t));
+    if (r == 0 && how_.after_commit && !how_.after_commit()) r = -ECANCELED;
+    co_return r;
   }
   rt::Task<int> commit(Txn t) {
     int r = co_await s_.commit(std::move(t));

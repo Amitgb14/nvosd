@@ -1624,11 +1624,16 @@ TEST_F(LogWaitTest, WhatIsBehindItDoesNotHoldUpDeletes) {
 
 // Writes that other OSDs have in their logs already must go in, also while a large log is
 // written: nobody can refuse them any more, and the OSD stops if there is no space.
-TEST_F(LogWaitTest, WhatOthersHaveLoggedGoesInBesideIt) {
+// The log in several transactions, or in one.
+class BesideLogTest : public LogWaitTest, public ::testing::WithParamInterface<bool> {};
+INSTANTIATE_TEST_SUITE_P(InOne, BesideLogTest, ::testing::Bool());
+TEST_P(BesideLogTest, WhatOthersHaveLoggedGoesIn) {
+  const bool one = GetParam();
+  if (one) opts.log_size = 64 << 20;
   wait.every = wait.pause = std::chrono::minutes(10);
   wait.limit = ms(300);
   int in = 0, refused_logs = 0, lost = 0;
-  for (int left = 6; left <= 40; left += 2) run([&]() -> rt::Task<void> {
+  for (int left = 6; left <= 40; left += 1 + !one) run([&]() -> rt::Task<void> {
     auto s = co_await make(256 << 20);
     co_await fill(*s, uint64_t(left) << 20);
     Txn w;
@@ -1637,22 +1642,30 @@ TEST_F(LogWaitTest, WhatOthersHaveLoggedGoesInBesideIt) {
     osd::PgCommits c;
     Result a;
     int steps = 0, written = 1;
+    auto write = [&] {
+      ++running;
+      rt::spawn_fn([&]() -> rt::Task<void> {
+        Txn t;
+        t.write(fill_name(100000 + written++), 0, bl(std::string(1 << 20, 'w')));
+        if (co_await s->commit(std::move(t)) != 0) ++lost;
+        --running;
+      });
+    };
     Staged how;
     how.after_commit = [&] {
-      if (++steps == 8 || steps == 16) {
-        ++running;
-        rt::spawn_fn([&]() -> rt::Task<void> {
-          Txn t;
-          t.write(fill_name(100000 + written++), 0, bl(std::string(1 << 20, 'w')));
-          if (co_await s->commit(std::move(t)) != 0) ++lost;
-          --running;
-        });
-      }
+      if (++steps == 8 || steps == 16) write();
       return true;
     };
-    how.try_whole = false;
-    start(c, *s, kPg, 'a', log_txn(3000, 0, 0, "1", 1000), true, &a, how);
+    how.try_whole = one;
+    Txn log = log_txn(3000, 0, 0, "1", 1000);
+    EXPECT_LE(log.record_bound(), one ? s->max_record() : UINT64_MAX);
+    start(c, *s, kPg, 'a', std::move(log), true, &a, how);
+    if (one) {
+      co_await until([&] { return a.r != 1 || c.refused(kPg); });
+      write();
+    }
     co_await all_done();
+    if (one && a.r == 0) EXPECT_EQ(steps, 0);
     if (a.r == 0) ++in;
     else ++refused_logs;
     std::cerr << left << " MiB free: log " << a.r << ", steps " << steps << ", lost so far " << lost << "\n";
@@ -1660,6 +1673,30 @@ TEST_F(LogWaitTest, WhatOthersHaveLoggedGoesInBesideIt) {
   EXPECT_EQ(lost, 0);
   EXPECT_GT(in, 0);
   EXPECT_GT(refused_logs, 0) << "this tests nothing";
+}
+
+// What takes the place of the log of a PG that is removed makes the room: it may take
+// what the log has to leave.
+TEST_F(LogWaitTest, ARemovalNeedNotLeaveTheSlack) {
+  wait.limit = std::chrono::minutes(2);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    osd::PgCommits c;
+    Result a, b;
+    co_await fill(*s, 4 << 20);
+    start(c, *s, kPg, 'a', log_txn(1000, 0, 0, info_of(1000), 1), true, &a);
+    co_await until([&] { return c.refused(kPg); });
+    Txn t;
+    t.omap_setkeys(kMeta, {{"_biginfo", bl(std::string(64 << 10, 'i'))}});
+    EXPECT_FALSE(s->has_room(co_await s->need(t))) << "this tests nothing";
+    start(c, *s, kPg, 'b', std::move(t), false, &b);
+    removing = true;
+    co_await until([&] { return a.r != 1 && b.r != 1; });
+    EXPECT_EQ(a.r, 0);
+    EXPECT_EQ(b.r, 0);
+    EXPECT_EQ(dropped, 1);
+    EXPECT_EQ(omap(*s, kMeta)["_biginfo"].size(), 64u << 10);
+  });
 }
 
 // One log goes in with its last try, and the PG's next one is refused: it has a clock of

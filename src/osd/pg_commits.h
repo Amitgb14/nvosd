@@ -189,6 +189,7 @@ class PgCommits {
           others.push_back(std::move(n.done));
         }
         txn = store::join_without(std::move(all), meta, kLogKeys, info_without_log);
+        how.leave_slack = false;  // it makes the room
         if (w.dropped) w.dropped();
         if (w.say) w.say("the PG is removed: its log is not written");
       }
