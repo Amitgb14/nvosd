@@ -27,9 +27,11 @@
 #include <vector>
 
 #include "common/perf_counters.h"
+#include "messages/MOSDBackoff.h"
 #include "messages/MOSDOp.h"
 #include "msg/msg_types.h"
 #include "net/msgr2.h"
+#include "osd/backoff.h"
 #include "osd/boot_state.h"
 #include "osd/OSDMap.h"
 #include "osd/boot_retry.h"
@@ -103,6 +105,8 @@ struct OsdShared {
   CephContext* const cct;
   const OsdConfig cfg;
   const unsigned nshards;
+  // What the messages of clients may take. (Before all that can hold one.)
+  net::ClientBudget client_budget;
   std::vector<Osd*> shards;              // core i's Osd
   std::unique_ptr<MonSession> mon;       // thread-safe
   std::unique_ptr<ClassHost> classes;    // thread-safe
@@ -146,6 +150,7 @@ struct OsdShared {
 
 class Osd {
  public:
+  using ClientBackoffs = Backoffs<net::Msgr2Conn, spg_t, hobject_t>;
   Osd(OsdShared& sh, unsigned shard, rt::Reactor& reactor);
   ~Osd();
 
@@ -316,8 +321,9 @@ class Osd {
   void run_pg_event(spg_t pgid, PGPeeringEventRef evt);
   PG* create_pg(const PGCreateInfo& ci);
   void send_pg_temp();
-  // Run fn once our map reaches epoch e.
-  void wait_for_map(epoch_t e, std::function<void()> fn);
+  // Run fn once our map reaches epoch e. op, conn: a client's op that fn runs.
+  void wait_for_map(epoch_t e, std::function<void()> fn, ceph::ref_t<MOSDOp> op = nullptr,
+                    std::shared_ptr<net::Msgr2Conn> conn = nullptr);
 
   // Messages. handle_message runs on the connection's core and passes
   // the message to the core of its PG (or core 0), where
@@ -332,6 +338,33 @@ class Osd {
   // it is dispatched again, or waits.
   void dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
                    std::shared_ptr<AcceptedOp> accepted = nullptr, uint64_t seq = 0);
+  // Answer an op that has not begun with an error.
+  void refuse_op(net::Msgr2Conn& c, MOSDOp& op, int r, const char* why);
+  // Are we the primary of the PG in our map? *spg: its shard here.
+  bool is_primary_of(pg_t pgid, spg_t* spg) const;
+  static bool serves(PG* pg);
+
+  // Limits for clients (docs/DESIGN.md, "Limits").
+  void update_client_limits();
+  // The op has to wait, for the PG (oid null), for the object, or for a map
+  // (else 0). True if it need not be held, as its client keeps it (backoff.h).
+  bool back_off(const std::shared_ptr<net::Msgr2Conn>& c, const MOSDOp& op, const hobject_t* oid,
+                epoch_t map = 0);
+  void handle_backoff_ack(const std::shared_ptr<net::Msgr2Conn>& c, const MOSDBackoff& m);
+  void send_unblock(const ClientBackoffs::Backoff& b);
+  static bool can_keep_ops(const net::Msgr2Conn& c);
+  bool tell_to_wait(std::shared_ptr<net::Msgr2Conn> c, spg_t pgid, hobject_t head, const hobject_t* oid,
+                    epoch_t map);
+  void hand_back_held();
+  // oid: null for all of the PG.
+  void release_backoffs(spg_t pgid, const hobject_t* oid);
+  void release_all_backoffs();
+  void release_backoffs_soon(spg_t pgid, const hobject_t* oid = nullptr);
+  void client_closed(const std::shared_ptr<net::Msgr2Conn>& c);
+  // Forget the held ops for which gone(conn, op) is true.
+  template <typename F>
+  void drop_held(F gone);
+
   // The flags of an object class's method (op_caps.h).
   int method_flags(const std::string& cls, const std::string& method, bool* allowed);
   rt::Task<void> execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
@@ -408,7 +441,12 @@ class Osd {
   std::map<spg_t, std::unique_ptr<PG>> pgs_;
   // What came for a PG that is deleted(), until remove_pg() has erased it.
   std::map<spg_t, std::vector<PGPeeringEventRef>> after_removal_;
-  std::multimap<epoch_t, std::function<void()>> waiting_for_map_;
+  struct MapWait {
+    std::function<void()> fn;
+    ceph::ref_t<MOSDOp> op;                // if it is a client's
+    std::shared_ptr<net::Msgr2Conn> conn;  // the client's
+  };
+  std::multimap<epoch_t, MapWait> waiting_for_map_;
   AcceptedOps accepted_;
   std::map<pg_t, std::vector<int>> pg_temp_wanted_;
   bool pg_temp_dirty_ = false;
@@ -423,6 +461,11 @@ class Osd {
   };
   uint64_t last_op_seq_ = 0;
   std::map<spg_t, HeldOps<hobject_t, HeldOp>> held_;
+  ClientBackoffs backoffs_;
+  RecoveryLoops<std::pair<spg_t, hobject_t>> recovery_loops_;  // recover_held()
+  std::set<spg_t> release_pgs_;  // to look at in the posted function
+  std::set<std::pair<spg_t, hobject_t>> release_objects_;
+  bool release_posted_ = false;
   template <typename Take>
   void run_held(spg_t pgid, Take take);
   // Writes dropped for want of room that are not back: later ones must not pass.
@@ -432,7 +475,9 @@ class Osd {
   bool may_run_after_dropped(spg_t pgid, const hobject_t& oid, const std::shared_ptr<net::Msgr2Conn>& c,
                              const MOSDOp& op);
   // Recover an object that ops are held for, and run them.
-  rt::Task<void> recover_held(spg_t pgid, hobject_t oid);
+  rt::Task<void> recover_held(spg_t pgid, hobject_t oid, uint64_t loop);
+  bool waited_for(spg_t pgid, const hobject_t& oid) const;
+  void recover_for_clients(spg_t pgid, const hobject_t& oid, bool first);
   // One op at a time per object, in arrival order.
   std::map<hobject_t, std::unique_ptr<ObjLock>> object_locks_;
 };

@@ -343,6 +343,7 @@ int main(int argc, const char** argv) {
   on_all([&](unsigned i) -> nvosd::rt::Task<void> { co_await osds[i]->stop(); });
   shared.mon->shutdown();
   shutdown_cores();
+  shared.client_budget.stop();
   nvosd::osd::OsdStats st;
   for (auto& o : osds) st += o->stats();
   std::cout << "ops " << st.ops << " (writes " << st.writes << ", reads " << st.reads

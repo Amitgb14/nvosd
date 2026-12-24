@@ -75,13 +75,26 @@ class WatchRegistry {
             const net::Msgr2Conn& conn, bool answered);
   void notify(const hobject_t& oid, const entity_name_t& who, const NotifyReq& nr,
               uint64_t version, std::shared_ptr<net::Msgr2Conn> conn);
+  // Notifies wait for their watchers without the message they came with, so
+  // they have a limit of their own, on each core: what they carry, with the
+  // answers so far. No room for another: the notifier is refused (-EBUSY). No
+  // room for an answer: that watcher counts as one that has not answered.
+  static constexpr uint64_t kMostBytes = 64 << 20;
+  static constexpr size_t kMostNotifies = 16384;
+  bool room_for(uint64_t bytes) const {
+    return notifies_.size() < kMostNotifies && notify_bytes_ + bytes <= kMostBytes;
+  }
+  uint64_t notify_bytes() const { return notify_bytes_; }
   void ack(const hobject_t& oid, const entity_name_t& who, const NotifyAck& a);
 
   void list(const hobject_t& oid, obj_list_watch_response_t* out) const;
   // The address a client that watches oid is listed with.
   std::optional<entity_addr_t> address_of(const hobject_t& oid, const entity_name_t& who) const;
   // Drop watches past their timeout (called periodically).
-  void sweep();
+  // told_to_wait(conn, oid): the client keeps its pings for now, as we told it
+  // to, and has acknowledged that. It counts as heard of while it is connected.
+  using ToldToWait = std::function<bool(const net::Msgr2Conn&, const hobject_t&)>;
+  void sweep(const ToldToWait& told_to_wait = nullptr);
   // The object is gone: watchers get nothing more (Ceph sends them an
   // error event; librados then re-watches and finds ENOENT).
   void object_removed(const hobject_t& oid);
@@ -130,8 +143,10 @@ class WatchRegistry {
     ceph::bufferlist payload;
     std::set<Key> pending;  // not acked yet, connected or not
     std::map<std::pair<uint64_t, uint64_t>, ceph::bufferlist> replies;  // (gid, cookie)
+    uint64_t bytes = 0;  // of notify_bytes_
     bool done = false;
   };
+  static ceph::bufferlist copy_of(const ceph::bufferlist& bl);
   void send_notify(net::Msgr2Conn& conn, const Key& k, const Notify& n);
   void complete(Notify& n, bool timed_out);
   void watcher_gone(const hobject_t& oid, const Key& k);
@@ -140,6 +155,7 @@ class WatchRegistry {
   std::map<hobject_t, std::map<Key, Watcher>> watches_;
   std::map<uint64_t, std::shared_ptr<Notify>> notifies_;
   uint64_t notify_seq_ = 0;
+  uint64_t notify_bytes_ = 0;  // payloads and replies in notifies_
 };
 
 }  // namespace nvosd::osd

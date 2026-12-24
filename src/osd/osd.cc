@@ -39,6 +39,7 @@
 #include "osd/mixed_pg.h"
 #include "osd/pg.h"
 #include "osd/push.h"
+#include "osd/reply_size.h"
 #include "store/ceph_txn.h"
 #include "store/staged.h"
 
@@ -70,7 +71,7 @@ OsdStats& OsdStats::operator+=(const OsdStats& o) {
 }
 
 OsdShared::OsdShared(CephContext* cct, OsdConfig c, unsigned n)
-    : cct(cct), cfg(std::move(c)), nshards(n), shards(n, nullptr), reports(n), helper(cfg.cpus) {
+    : cct(cct), cfg(std::move(c)), nshards(n), client_budget(n), shards(n, nullptr), reports(n), helper(cfg.cpus) {
   perf_osd = build_osd_logger(cct);
   perf_rs = build_recoverystate_perf(cct);
   // Ceph's class plugins: osd_class_dir, else the Ceph build tree we
@@ -114,7 +115,7 @@ int OsdShared::start_mon(rt::Reactor& core0, std::string* err) {
 }
 
 Osd::Osd(OsdShared& sh, unsigned shard, rt::Reactor& reactor)
-    : sh_(sh), shard_(shard), cct_(sh.cct), cfg_(sh.cfg), reactor_(reactor) {
+    : sh_(sh), shard_(shard), cct_(sh.cct), cfg_(sh.cfg), reactor_(reactor), backoffs_(shard, sh.nshards) {
   watches_ = std::make_unique<WatchRegistry>(
       [this](double delay, std::function<void()> fn) { after(delay, std::move(fn)); });
 }
@@ -192,6 +193,8 @@ void Osd::start() {
   server_->set_authorizer_fn([this](int peer_type) { return mon_->build_authorizer(peer_type); });
   server_->set_sessions(&sh_.sessions);
   server_->set_cut_one_in(cfg_.cut_one_in);
+  sh_.client_budget.attach(shard_, [this] { hand_back_held(); });
+  update_client_limits();
   peers_ = std::make_unique<Peers>(cct_, cfg_.whoami, *server_, reactor_, *mon_, sh_.hb);
   peers_->set_core(shard_, sh_.nshards);
   // Repops to that OSD may be lost (it is of an older build, without sessions):
@@ -213,6 +216,9 @@ rt::Task<void> Osd::memory_loop() {
     const auto s = sh_.memory.update(target, least, st.cache_bytes + st.index_memory, &held, sh_.nshards,
                                      cfg_.data_cache_fixed);
     store_->set_memory(s.data, s.index);
+    update_client_limits();
+    release_all_backoffs();  // (what lets them go is seen at once, usually)
+    hand_back_held();        // (an op held for a scrub, say, when its PG stopped serving)
     co_await reactor_.sleep_for(std::chrono::seconds(1));
   }
 }
@@ -630,14 +636,21 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
     pg->activate_map(ctx);
     pg->dispatch(ctx);
   }
+  // Ops held for a PG that we do not have (remove_pg() keeps them, too), and that is
+  // another OSD's now: no PG is here to drop them, as pg_interval_change() does.
+  std::erase_if(held_, [&](auto& h) {
+    spg_t spg;
+    return !find_pg(h.first) && !is_primary_of(h.first.pgid, &spg);
+  });
   // Whatever waited for these maps.
   epoch_t now = map_->get_epoch();
   std::vector<std::function<void()>> ready;
   for (auto it = waiting_for_map_.begin(); it != waiting_for_map_.end() && it->first <= now;) {
-    ready.push_back(std::move(it->second));
+    ready.push_back(std::move(it->second.fn));
     it = waiting_for_map_.erase(it);
   }
   for (auto& fn : ready) fn();
+  for (auto& pgid : backoffs_.pgs()) release_backoffs_soon(pgid);
   // A large map takes milliseconds to free.
   if (!old.empty()) sh_.helper.post([old = std::move(old)] {});
 }
@@ -686,8 +699,9 @@ void Osd::send_alive(epoch_t want) {
     mon_->send(new MOSDAlive(map_->get_epoch(), up_thru_wanted_));
 }
 
-void Osd::wait_for_map(epoch_t e, std::function<void()> fn) {
-  waiting_for_map_.emplace(e, std::move(fn));
+void Osd::wait_for_map(epoch_t e, std::function<void()> fn, ceph::ref_t<MOSDOp> op,
+                       std::shared_ptr<net::Msgr2Conn> conn) {
+  waiting_for_map_.emplace(e, MapWait{std::move(fn), std::move(op), std::move(conn)});
   // Core 0 asks the monitors, unless it has the map (on its way to us).
   Osd* c0 = &core0();
   auto ask = [c0, e] {
@@ -898,7 +912,12 @@ rt::Task<void> Osd::scrub_sched_loop() {
 rt::Task<void> Osd::watch_sweep_loop() {
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(5));
-    watches_->sweep();
+    // (A client that was told to keep its ops keeps its pings, too.)
+    watches_->sweep([this](const net::Msgr2Conn& c, const hobject_t& o) {
+      if (backoffs_.empty() || !map_ || !map_->have_pg_pool(o.pool)) return false;
+      const spg_t pg(map_->raw_pg_to_pg(pg_t(o.get_hash(), o.pool)));
+      return backoffs_.keeps(&c, pg, o.get_head());
+    });
   }
 }
 
@@ -1026,6 +1045,7 @@ rt::Task<void> Osd::pg_summary_loop() {
     if (held || !waiting_for_map_.empty())
       line += "; ops held: " + std::to_string(held) + " for PGs, " +
               std::to_string(waiting_for_map_.size()) + " for maps";
+    if (!backoffs_.empty()) line += "; clients told to wait: " + std::to_string(backoffs_.size());
     if (line != last) {
       std::cout << "osd." << cfg_.whoami
                 << (sh_.nshards > 1 ? "/" + std::to_string(shard_) : std::string()) << " e"
@@ -1503,6 +1523,7 @@ void Osd::remove_pg(spg_t pgid) {
     std::cerr << "pg " + stringify(pgid) + ": our copy is removed\n";
     if (auto kept = after_removal_.extract(pgid))
       for (auto& evt : kept.mapped()) run_pg_event(pgid, std::move(evt));
+    release_backoffs(pgid, nullptr);  // of those who may ask another OSD now
   });
 }
 
@@ -1518,6 +1539,7 @@ WatchRegistry::InPg objects_of(const PG& pg) {
 // until it is active again (clients resend only when the primary changes).
 // No longer primary: they are dropped, and their clients resend.
 void Osd::pg_interval_change(spg_t pgid) {
+  release_backoffs_soon(pgid);
   PG* pg = find_pg(pgid);
   if (pg && pg->ps().is_primary()) {
     if (auto it = held_.find(pgid); it != held_.end()) it->second.interval_change();
@@ -1545,17 +1567,23 @@ void Osd::drop_blocklisted_watchers(const PG& pg) {
 // The held ops stay where they are until the posted function runs them: one
 // that comes before that has to line up behind them (held.h).
 void Osd::pg_readable(spg_t pgid) {
-  if (auto it = held_.find(pgid); it == held_.end() || it->second.empty()) return;
-  reactor_.post([this, pgid] {
-    run_held(pgid, [](HeldOps<hobject_t, HeldOp>& h) { return h.take_all(); });
-  });
+  if (auto it = held_.find(pgid); it != held_.end() && !it->second.empty())
+    reactor_.post([this, pgid] {
+      run_held(pgid, [](HeldOps<hobject_t, HeldOp>& h) { return h.take_all(); });
+      release_backoffs_soon(pgid);
+    });
+  else
+    release_backoffs_soon(pgid);
 }
 
 void Osd::object_readable(spg_t pgid, const hobject_t& oid) {
-  if (auto it = held_.find(pgid); it == held_.end() || !it->second.any_for(oid)) return;
-  reactor_.post([this, pgid, oid] {
-    run_held(pgid, [&oid](HeldOps<hobject_t, HeldOp>& h) { return h.take(oid); });
-  });
+  if (auto it = held_.find(pgid); it != held_.end() && it->second.any_for(oid))
+    reactor_.post([this, pgid, oid] {
+      run_held(pgid, [&oid](HeldOps<hobject_t, HeldOp>& h) { return h.take(oid); });
+      release_backoffs_soon(pgid, &oid);
+    });
+  else
+    release_backoffs_soon(pgid, &oid);
 }
 
 void Osd::chunk_scrubbed(spg_t pgid, const hobject_t& begin, const hobject_t& end) {
@@ -1572,21 +1600,226 @@ void Osd::run_held(spg_t pgid, Take take) {
     dispatch_op(std::move(h.conn), std::move(h.op), std::move(h.accepted), h.seq);
 }
 
-rt::Task<void> Osd::recover_held(spg_t pgid, hobject_t oid) {
+// ---------------------------------------------------- limits for clients
+
+void Osd::update_client_limits() {
+  const uint64_t messages = cct_->_conf.get_val<uint64_t>("osd_client_message_cap");
+  const uint64_t bytes = cct_->_conf.get_val<Option::size_t>("osd_client_message_size_cap");
+  if (shard_ == 0) sh_.client_budget.set_caps(messages, bytes);
+  net::ClientLimits l;
+  l.budget = &sh_.client_budget;
+  l.all_queued = bytes ? std::max<uint64_t>(1, bytes / sh_.nshards) : 0;
+  server_->set_client_limits(l);
+}
+
+bool Osd::is_primary_of(pg_t pgid, spg_t* spg) const {
+  return map_ && map_->have_pg_pool(pgid.pool()) && map_->get_primary_shard(pgid, spg) &&
+         map_->get_pg_acting_primary(pgid) == cfg_.whoami;
+}
+
+bool Osd::serves(PG* pg) {
+  return pg && pg->ps().is_active() && !pg->ps().state_test(PG_STATE_WAIT) &&
+         !pg->ps().state_test(PG_STATE_LAGGY);
+}
+
+template <typename F>
+void Osd::drop_held(F gone) {
+  for (auto& [pgid, h] : held_)
+    h.drop_if([&](const HeldOp& o) { return gone(o.conn.get(), *o.op); });
+  std::erase_if(waiting_for_map_,
+                [&](auto& w) { return w.second.op && gone(w.second.conn.get(), *w.second.op); });
+}
+
+bool Osd::can_keep_ops(const net::Msgr2Conn& c) {
+  return c.limited() && !c.closed() && (c.features() & CEPH_FEATURE_RADOS_BACKOFF);
+}
+
+// Held ops keep their share of the budget. With half of it in use, or when
+// somebody waits for it, and it is not known when this one can run, others could
+// get nothing because of one PG: the client keeps the op, and all it has for that
+// PG or object.
+bool Osd::back_off(const std::shared_ptr<net::Msgr2Conn>& c, const MOSDOp& op,
+                   const hobject_t* oid, epoch_t map) {
+  return can_keep_ops(*c) && sh_.client_budget.tight() &&
+         tell_to_wait(c, op.get_spg(), op.get_hobj().get_head(), oid, map);
+}
+
+// (By value: the op that head and oid are of can be one that is dropped here.)
+bool Osd::tell_to_wait(std::shared_ptr<net::Msgr2Conn> c, spg_t pgid, hobject_t head,
+                       const hobject_t* oid, epoch_t map) {
+  const pg_pool_t* pool = map_ ? map_->get_pg_pool(pgid.pool()) : nullptr;
+  if (!pool) return false;
+  ClientBackoffs::Backoff n;
+  n.conn = c;
+  n.pg = pgid;
+  n.map = map;
+  const bool crowded = oid && backoffs_.crowded(c.get(), pgid);
+  if (oid && !crowded) {
+    n.begin = n.end = *oid;
+  } else {
+    n.begin = pgid.pgid.get_hobj_start();
+    n.end = pgid.pgid.get_hobj_end(pool->get_pg_num());
+  }
+  if (!n.contains(pgid, head)) return false;  // the client would not keep it
+  if (!n.one())
+    for (auto& o : backoffs_.join(c.get(), pgid)) {
+      send_unblock(o);
+      if (crowded) n.objects.insert(o.begin);
+    }
+  if (crowded) n.objects.insert(*oid);  // it waits for this one, too
+  const auto* added = backoffs_.add(std::move(n));
+  if (!added) return false;
+  const ClientBackoffs::Backoff b = *added;
+  c->send(ceph::make_message<MOSDBackoff>(b.pg, epoch(), CEPH_OSD_BACKOFF_OP_BLOCK, b.id, b.begin, b.end));
+  ldout(cct_, 5) << c->peer_entity() << " is to wait with its ops for " << pgid
+                 << (b.one() ? " " + b.begin.oid.name : std::string()) << dendl;
+  auto keeps = [&](const net::Msgr2Conn* from, const MOSDOp& o) {
+    return from == c.get() && b.contains(o.get_spg(), o.get_hobj().get_head());
+  };
+  accepted_.told_to_keep(c->fence.get(), [&](const MOSDOp& o) { return keeps(c.get(), o); });
+  if (auto it = held_.find(pgid); it != held_.end())
+    hand_back(it->second, [&](const HeldOp& o) { return keeps(o.conn.get(), *o.op); },
+              [&](const HeldOp& o) { refuse_op(*o.conn, *o.op, -EBLOCKLISTED, "blocklisted"); });
+  drop_held(keeps);  // those that wait for a map: none is fenced yet
+  return true;
+}
+
+// Somebody waits for the budget: what is held here for a PG, an object or a map
+// must not keep it. (back_off() looks only when an op comes. But none can, as
+// long as nobody is read from.) Not what is held for a scrub, which ends.
+void Osd::hand_back_held() {
+  if (stopping_ || !sh_.client_budget.waiting()) return;
+  struct Of {
+    std::shared_ptr<net::Msgr2Conn> conn;
+    spg_t pg;
+    hobject_t head;
+    bool one;
+    epoch_t map;
+  };
+  std::vector<Of> all;
+  for (auto& [pgid, held] : held_) {
+    PG* pg = find_pg(pgid);
+    const bool ok = serves(pg);
+    held.for_each([&](const HeldOp& h) {
+      const hobject_t head = h.op->get_hobj().get_head();
+      if (can_keep_ops(*h.conn) && (!ok || pg->is_missing_anywhere(head)))
+        all.push_back({h.conn, h.op->get_spg(), head, ok, 0});
+    });
+  }
+  for (auto& [e, w] : waiting_for_map_)
+    if (w.op && can_keep_ops(*w.conn))
+      all.push_back({w.conn, w.op->get_spg(), w.op->get_hobj().get_head(), false, e});
+  for (auto& o : all)
+    if (!o.conn->closed() && !backoffs_.blocks(o.conn.get(), o.pg, o.head))
+      tell_to_wait(o.conn, o.pg, o.head, o.one ? &o.head : nullptr, o.map);
+}
+
+void Osd::refuse_op(net::Msgr2Conn& c, MOSDOp& op, int r, const char* why) {
+  ++stats_.ops;
+  ++stats_.errors;
+  OPTRACE(&op, "refused: " << why);
+  ldout(cct_, 10) << "refused " << op << " from " << c.peer_entity() << ": " << why << dendl;
+  c.send(ceph::make_message<MOSDOpReply>(&op, r, epoch(), CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, true));
+}
+
+void Osd::handle_backoff_ack(const std::shared_ptr<net::Msgr2Conn>& c, const MOSDBackoff& m) {
+  if (m.op != CEPH_OSD_BACKOFF_OP_ACK_BLOCK) return;
+  if (ClientBackoffs::Backoff b; backoffs_.ack(c.get(), m.id, &b)) send_unblock(b);
+}
+
+void Osd::send_unblock(const ClientBackoffs::Backoff& b) {
+  b.conn->send(ceph::make_message<MOSDBackoff>(b.pg, epoch(), CEPH_OSD_BACKOFF_OP_UNBLOCK, b.id,
+                                               b.begin, b.end));
+}
+
+// Tell the clients whose ops for the PG can run now, or are another OSD's: all
+// of them, or those told to wait for oid.
+void Osd::release_backoffs(spg_t pgid, const hobject_t* oid) {
+  if (!backoffs_.any_in(pgid)) return;
+  PgNow now;
+  spg_t spg;
+  now.ours = is_primary_of(pgid.pgid, &spg);
+  PG* pg = now.ours ? find_pg(spg) : nullptr;
+  now.serves = serves(pg);
+  const auto h = held_.find(spg);
+  now.waits = h != held_.end() && h->second.must_wait_for_pg(true);
+  auto ready = [&](const ClientBackoffs::Backoff& b) {
+    return backoffs_.may_go_on(
+        b, epoch(), now, [pg](const hobject_t& o) { return pg->is_missing_anywhere(o); },
+        [&](const hobject_t& o) { return h != held_.end() && h->second.any_for(o); });
+  };
+  for (auto& b : oid ? backoffs_.release(pgid, *oid, ready) : backoffs_.release(pgid, ready)) send_unblock(b);
+  if (!now.serves) return;
+  // Clients go on waiting for an object when the interval changes, or if it is
+  // missing again. Nothing is held for it that would begin its recovery again.
+  auto go_on = [&](const hobject_t& o) {
+    if (pg->is_missing_anywhere(o)) recover_for_clients(pgid, o, false);
+  };
+  if (!oid)
+    for (auto& o : backoffs_.waited_for(pgid)) go_on(o);
+  else if (backoffs_.waits_for(pgid, *oid))
+    go_on(*oid);
+}
+
+void Osd::release_all_backoffs() {
+  for (auto& pgid : backoffs_.pgs()) release_backoffs(pgid, nullptr);
+}
+
+// Soon, and once for all that happens until then. (Held ops come first: call it
+// when they have run.)
+void Osd::release_backoffs_soon(spg_t pgid, const hobject_t* oid) {
+  if (!backoffs_.any_in(pgid)) return;
+  if (oid) release_objects_.emplace(pgid, *oid);
+  else release_pgs_.insert(pgid);
+  if (std::exchange(release_posted_, true)) return;
+  reactor_.post([this] {
+    release_posted_ = false;
+    for (auto& pg : std::exchange(release_pgs_, {})) release_backoffs(pg, nullptr);
+    for (auto& [pg, o] : std::exchange(release_objects_, {})) release_backoffs(pg, &o);
+  });
+}
+
+// Nobody waits for the answers to its held ops: a client that connects again
+// sends them again.
+void Osd::client_closed(const std::shared_ptr<net::Msgr2Conn>& c) {
+  drop_held([&c](const net::Msgr2Conn* from, const MOSDOp&) { return from == c.get(); });
+  backoffs_.forget(c.get());
+}
+
+// Ops for the object are held here, or by clients that were told to wait for it.
+bool Osd::waited_for(spg_t pgid, const hobject_t& oid) const {
+  auto it = held_.find(pgid);
+  return (it != held_.end() && it->second.any_for(oid)) || backoffs_.waits_for(pgid, oid);
+}
+
+// Somebody waits for this object, which a shard misses. first: nobody did before,
+// so try at once, also if a loop is left that sleeps.
+void Osd::recover_for_clients(spg_t pgid, const hobject_t& oid, bool first) {
   PG* pg = find_pg(pgid);
-  if (!pg) co_return;
+  if (!pg) return;
   const epoch_t interval = pg->ps().get_info().history.same_interval_since;
-  // After an interval change pg_readable() is called, and they come back.
+  const auto key = std::make_pair(pgid, oid);
+  if (!first && recovery_loops_.any(key, interval)) return;
+  rt::spawn(recover_held(pgid, oid, recovery_loops_.begin(key, interval)));
+}
+
+rt::Task<void> Osd::recover_held(spg_t pgid, hobject_t oid, uint64_t loop) {
+  const auto key = std::make_pair(pgid, oid);
+  PG* pg = find_pg(pgid);
+  const epoch_t interval = pg->ps().get_info().history.same_interval_since;
+  // After an interval change pg_readable() is called: held ops come back, and
+  // release_backoffs() begins again for the clients that still wait.
   auto waits = [&] {
     pg = find_pg(pgid);
-    if (!pg || pg->ps().get_info().history.same_interval_since != interval) return false;
-    auto it = held_.find(pgid);
-    return it != held_.end() && it->second.any_for(oid);
+    return !stopping_ && pg && pg->ps().get_info().history.same_interval_since == interval &&
+           recovery_loops_.runs(key, loop) && waited_for(pgid, oid);
   };
   auto missing = [&] { return pg->is_missing_anywhere(oid); };
   auto recover = [&]() -> rt::Task<void> { co_await pg->recover_object(oid); };
   auto sleep = [&](std::chrono::milliseconds d) { return reactor_.sleep_for(d); };
-  if (co_await recover_for_held(waits, missing, recover, sleep)) object_readable(pgid, oid);
+  const bool there = co_await recover_for_held(waits, missing, recover, sleep);
+  recovery_loops_.end(key, loop);
+  if (there) object_readable(pgid, oid);
 }
 
 // -------------------------------------------------------------------- ops
@@ -1631,6 +1864,8 @@ int Osd::target_core(Message& m) const {
     case MSG_OSD_REP_SCRUB:
     case MSG_OSD_REP_SCRUBMAP:
       return sh_.shard_of(static_cast<MOSDFastDispatchOp&>(m).get_spg());
+    case CEPH_MSG_OSD_BACKOFF:
+      return sh_.shard_of(static_cast<MOSDBackoff&>(m).get_spg());
     case MSG_OSD_PG_REMOVE:
       return -1;
     default:
@@ -1658,6 +1893,12 @@ void Osd::handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message>
     c->fence = std::make_shared<ClientFence>(c->peer_ident_addrs(), [w = std::weak_ptr(c)] {
       if (auto c = w.lock()) c->close();
     });
+    if (c->limited())
+      c->set_on_close([this, w = std::weak_ptr(c)] {
+        auto c = w.lock();
+        if (!c || !rt::Reactor::current_or_null()) return;  // (at exit)
+        for (Osd* o : sh_.shards) o->post([o, c] { o->client_closed(c); });
+      });
   }
   int t = target_core(*m);
   if (t == int(shard_)) {
@@ -1689,6 +1930,9 @@ void Osd::handle_local(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m
   switch (m->get_type()) {
     case CEPH_MSG_OSD_OP:
       dispatch_op(std::move(c), ceph::ref_cast<MOSDOp>(m));
+      return;
+    case CEPH_MSG_OSD_BACKOFF:
+      handle_backoff_ack(c, static_cast<MOSDBackoff&>(*m));
       return;
     case MSG_OSD_PING:
       if (from_peer_osd(*c, *m)) peers_->handle_ping(std::move(c), ceph::ref_cast<MOSDPing>(m));
@@ -1817,29 +2061,29 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
     c->close();
     return;
   }
-  auto refuse = [&](int r, const char* why) {
-    ++stats_.ops;
-    ++stats_.errors;
-    OPTRACE(op, "refused: " << why);
-    ldout(cct_, 10) << "refused " << *op << " from " << c->peer_entity() << ": " << why << dendl;
-    c->send(ceph::make_message<MOSDOpReply>(op.get(), r, epoch(),
-                                            CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, true));
-  };
+  auto refuse = [&](int r, const char* why) { refuse_op(*c, *op, r, why); };
   // A client that may do nothing is told so now: none of its ops are held.
   if (!c->osd_caps || c->osd_caps->grants.empty()) return refuse(-EPERM, "no caps");
-  if (!accepted) accepted = accepted_.add(c->fence, op->get_map_epoch());
+  if (!accepted) accepted = accepted_.add(c->fence, op->get_map_epoch(), op);
   OPTRACE(op, "dispatch (our e" << epoch() << ")");
+  net::charge_more(*op, expected_reply(op->ops));
+  if (accepted->sent_again ||
+      (!backoffs_.empty() && backoffs_.blocks(c.get(), op->get_spg(), op->get_hobj().get_head()))) {
+    if (accepted->fenced) return refuse(-EBLOCKLISTED, "blocklisted");  // (see hand_back())
+    OPTRACE(op, "dropped: the client was told to keep it");
+    return;
+  }
   if (!map_ || op->get_map_epoch() > map_->get_epoch()) {
     ++stats_.waited_for_map;
-    wait_for_map(op->get_map_epoch(), [this, c, op, accepted] { dispatch_op(c, op, accepted); });
+    if (back_off(c, *op, nullptr, op->get_map_epoch())) return;
+    wait_for_map(op->get_map_epoch(), [this, c, op, accepted] { dispatch_op(c, op, accepted); }, op, c);
     return;
   }
   // Are we the primary of this PG in our map? If not, drop the op: the
   // client resends when it gets the newer map (as classic OSDs do).
   spg_t spg;
   pg_t pgid = op->get_spg().pgid;
-  if (!map_->have_pg_pool(pgid.pool()) || !map_->get_primary_shard(pgid, &spg) ||
-      map_->get_pg_acting_primary(pgid) != cfg_.whoami) {
+  if (!is_primary_of(pgid, &spg)) {
     ++stats_.misdirected;
     OPTRACE(op, "misdirected");
     return;
@@ -1856,10 +2100,10 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
   // While it waits after that, on_map() sees to it.
   if (accepted->fenced || accepted->client->listed(*map_)) return refuse(-EBLOCKLISTED, "blocklisted");
   if (!seq) seq = ++last_op_seq_;  // its place among the ops, for good
-  const bool serves = pg && pg->ps().is_active() && !pg->ps().state_test(PG_STATE_WAIT) &&
-                      !pg->ps().state_test(PG_STATE_LAGGY);
   auto held = held_.find(spg);
-  if (!serves || (held != held_.end() && held->second.must_wait_for_pg(serves))) {
+  if (const bool ok = serves(pg);
+      !ok || (held != held_.end() && held->second.must_wait_for_pg(ok))) {
+    if (back_off(c, *op, nullptr)) return;
     ++stats_.waited_for_pg;
     OPTRACE(op, "held: pg " << (pg ? pg_state_string(pg->ps().get_state()) : "missing"));
     held_[spg].hold({seq, std::move(c), std::move(op), std::move(accepted)});
@@ -2026,9 +2270,12 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     if (missing || !scrubbed) ++stats_.recovery_waits;
     OPTRACE(op, "held: " << oid << (missing ? " is missing" : scrubbed ? " is being scrubbed"
                                                               : " has older ops waiting"));
-    op->set_snapid(asked_snap);  // as it came: it runs from the start again
-    if (held.hold(oid, {seq, std::move(c), std::move(op), std::move(accepted)}) && missing)
-      rt::spawn(recover_held(spg, oid));
+    const bool first = missing && !waited_for(spg, oid);
+    if (!missing || !back_off(c, *op, &oid)) {
+      op->set_snapid(asked_snap);  // as it came: it runs from the start again
+      held.hold(oid, {seq, std::move(c), std::move(op), std::move(accepted)});
+    }
+    if (missing) recover_for_clients(spg, oid, first);
     co_return;
   }
   held.begin(began.r);
@@ -2087,6 +2334,14 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   if (auto d = find_logged(pg)) {
     unlock_obj(oid, l);
     co_await answer_logged(pg, *d);
+    co_return;
+  }
+  // The client was told to keep it while it waited, and sends it again, as all
+  // behind it here: that copy runs. This one could be refused after the client
+  // has sent the other, which would then run though the client heard that it failed.
+  if (accepted->sent_again) {
+    unlock_obj(oid, l);
+    OPTRACE(op, "dropped: the client was told to keep it while it waited");
     co_return;
   }
   // Nor may it pass an older write of this client that was dropped (dropped.h).
@@ -2161,6 +2416,13 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   if (accepted->stopped()) {
     unlock_obj(oid, l);
     stop("while it ran");
+    co_return;
+  }
+  // Told to keep it only now: if it runs, the copy finds it in the log. But no
+  // answer that it failed, as above, and no mark: all behind it are kept, too.
+  if (accepted->sent_again && (r < 0 || got != Room::kYes)) {
+    unlock_obj(oid, l);
+    OPTRACE(op, "dropped: failed (" << r << "), and the client was told to keep it");
     co_return;
   }
   if (got != Room::kYes) {
@@ -2253,7 +2515,12 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
 }
 
 void Osd::drop_write(spg_t pgid, const hobject_t& oid, const std::shared_ptr<net::Msgr2Conn>& c, const MOSDOp& op) {
-  dropped_[pgid].drop(oid, c, op.get_tid(), op.get_map_epoch(), full_for_clients(*map_, pgid) ? epoch() : 0);
+  // (Of a map older than the last MapStore::kKept we cannot tell, and take it for one without
+  // the flag. If it had it, and the client gives this write up, its later ones wait for
+  // the next flag. The other way they could pass this one.)
+  const OSDMapRef sent = get_map(op.get_map_epoch());
+  dropped_[pgid].drop(oid, c, op.get_tid(), op.get_map_epoch(), full_for_clients(*map_, pgid) ? epoch() : 0,
+                      sent && full_for_clients(*sent, pgid));
 }
 
 bool Osd::may_run_after_dropped(spg_t pgid, const hobject_t& oid, const std::shared_ptr<net::Msgr2Conn>& c,
@@ -2640,6 +2907,10 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
             n.timeout = 0;
           }
           if (!n.timeout) n.timeout = cct_->_conf->osd_default_notify_timeout;
+          if (!watches_->room_for(n.payload.length())) {
+            r = -EBUSY;
+            break;
+          }
           n.cookie = o.op.notify.cookie;
           // Unique in the OSD: each core numbers its own.
           n.notify_id = (uint64_t(epoch()) << 32) |

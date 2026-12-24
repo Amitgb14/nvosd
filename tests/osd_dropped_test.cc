@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "osd/backoff.h"
 #include "osd/dropped.h"
 
 namespace {
@@ -25,7 +26,7 @@ TEST(Dropped, ALaterWriteDoesNotPass) {
   Dropped d;
   const auto a = std::make_shared<Conn>(), b = std::make_shared<Conn>();
   EXPECT_TRUE(d.may_run("o", a, 1, 10));
-  d.drop("o", a, 5, 10, 0);
+  d.drop("o", a, 5, 10, 0, false);
   EXPECT_FALSE(d.may_run("o", a, 6, 10));
   EXPECT_FALSE(d.may_run("o", a, 7, 11));  // (a newer map, without the flag)
   EXPECT_TRUE(d.may_run("o", a, 4, 10));   // an older one that waited
@@ -45,20 +46,20 @@ TEST(Dropped, ALaterWriteDoesNotPass) {
 TEST(Dropped, AgainAndAgain) {
   Dropped d;
   const auto a = std::make_shared<Conn>();
-  d.drop("o", a, 5, 10, 0);
-  d.drop("o", a, 6, 10, 0);  // (past the failsafe ratio, before the lock)
+  d.drop("o", a, 5, 10, 0, false);
+  d.drop("o", a, 6, 10, 0, false);  // (past the failsafe ratio, before the lock)
   EXPECT_EQ(d.size(), 2u);
   d.full_in_map(12);
   // It is back, and there is no room still: it waits for the next flag.
   EXPECT_TRUE(d.may_run("o", a, 5, 13));
-  d.drop("o", a, 5, 13, 0);
+  d.drop("o", a, 5, 13, 0, false);
   EXPECT_FALSE(d.may_run("o", a, 6, 13));
   d.full_in_map(15);
   // Dropped again before it had the lock.
-  d.drop("o", a, 5, 16, 0);
+  d.drop("o", a, 5, 16, 0, false);
   EXPECT_FALSE(d.may_run("o", a, 6, 16));
   // An older one is dropped after a younger one: that is first now.
-  d.drop("o", a, 4, 16, 0);
+  d.drop("o", a, 4, 16, 0, false);
   EXPECT_FALSE(d.may_run("o", a, 5, 16));
   d.full_in_map(17);
   EXPECT_TRUE(d.may_run("o", a, 4, 18));
@@ -72,9 +73,9 @@ TEST(Dropped, AgainAndAgain) {
 TEST(Dropped, EachHasItsMark) {
   Dropped d;
   const auto a = std::make_shared<Conn>();
-  d.drop("o", a, 5, 10, 0);
+  d.drop("o", a, 5, 10, 0, false);
   d.full_in_map(11);
-  d.drop("o", a, 6, 12, 0);
+  d.drop("o", a, 6, 12, 0, false);
   EXPECT_TRUE(d.may_run("o", a, 5, 12));
   EXPECT_FALSE(d.may_run("o", a, 7, 12));
   EXPECT_TRUE(d.may_run("o", a, 6, 14));
@@ -86,16 +87,33 @@ TEST(Dropped, EachHasItsMark) {
 TEST(Dropped, FlagInOurMap) {
   Dropped d;
   const auto a = std::make_shared<Conn>();
-  d.drop("o", a, 5, 10, 11);
+  d.drop("o", a, 5, 10, 11, false);
   EXPECT_FALSE(d.may_run("o", a, 6, 10));
   EXPECT_TRUE(d.may_run("o", a, 6, 12));  // 5 was given up
   EXPECT_TRUE(d.empty());
-  // The client's had it as well: one that is yet to come counts.
-  d.drop("o", a, 7, 11, 11);
-  EXPECT_FALSE(d.may_run("o", a, 8, 11));
-  d.full_in_map(12);
+}
+
+// The client's map had it as well: it was told to wait, and may go on (#13). The
+// flag is there, so perhaps no other comes: the next map counts, whatever is in it.
+TEST(Dropped, FlagInTheClientsMap) {
+  Dropped d;
+  const auto a = std::make_shared<Conn>();
+  for (uint32_t ours : {11, 0}) {  // (0: it is gone from ours)
+    d.drop("o", a, 7, 11, ours, true);
+    EXPECT_FALSE(d.may_run("o", a, 8, 11));  // sent together with it
+    EXPECT_TRUE(d.may_run("o", a, 8, 12));   // 7 was given up
+    EXPECT_TRUE(d.empty());
+  }
+  // Dropped before, and dropped again with the flag.
+  d.drop("o", a, 7, 10, 0, false);
+  d.drop("o", a, 7, 11, 11, true);
   EXPECT_FALSE(d.may_run("o", a, 8, 11));
   EXPECT_TRUE(d.may_run("o", a, 8, 12));
+  d.drop("o", a, 7, 10, 11, false);
+  d.drop("o", a, 7, 11, 11, true);
+  EXPECT_FALSE(d.may_run("o", a, 8, 11));
+  EXPECT_TRUE(d.may_run("o", a, 7, 12));  // it is back
+  EXPECT_TRUE(d.empty());
 }
 
 // What the client gave up, or a client that went, leaves nothing behind.
@@ -103,8 +121,8 @@ TEST(Dropped, NothingIsLeft) {
   Dropped d;
   auto a = std::make_shared<Conn>(), b = std::make_shared<Conn>();
   for (int i = 0; i < 100; ++i) {
-    d.drop("o" + std::to_string(i), a, i, 10, 0);
-    d.drop("o" + std::to_string(i), b, i, 10, 0);
+    d.drop("o" + std::to_string(i), a, i, 10, 0, false);
+    d.drop("o" + std::to_string(i), b, i, 10, 0, false);
   }
   EXPECT_EQ(d.size(), 200u);
   d.op_came(a, 99, idle);  // no flag yet: they are to come
@@ -131,7 +149,13 @@ TEST(Dropped, NothingIsLeft) {
 // once the flag is gone. (FULL_TRY ones it goes on sending meanwhile: those pass by
 // its own doing.) Connections break, writes are given up. In the end each
 // write is there once, in order, or was refused, or given up; nothing hangs.
+//
+// backoffs: clients are also told to wait with an object, or with the PG
+// (osd/backoff.h, #13), and what they send again then is dropped until they know.
+// When they may go on they send all they have for it, in order: also writes that
+// the full flag holds back, which come with a map that has it.
 struct Pg {
+  using Waits = nvosd::osd::Backoffs<Conn, int, std::string>;
   struct Op {
     int client;
     uint64_t tid;
@@ -141,6 +165,9 @@ struct Pg {
     bool resent;  // else FULL_TRY
     Conns conn;
     bool ahead = false;  // FULL_TRY, sent while the client itself held others back
+    uint64_t ack = 0;    // no op: the client knows that it is to wait
+    bool kept = false;   // the client was told to keep it, and sends it again
+    bool started = false;
   };
   struct Client {
     uint32_t epoch = 1;
@@ -149,21 +176,28 @@ struct Pg {
     std::map<uint64_t, Op> open;   // no answer yet
     std::set<uint64_t> unsent;     // of those: paused
     std::deque<Op> wire;           // on their way to the OSD
+    std::deque<std::pair<bool, Waits::Backoff>> told;  // on their way back: wait, or go on
+    std::map<uint64_t, Waits::Backoff> waits;
     std::map<std::string, std::vector<uint64_t>> applied;
   };
   std::mt19937 rng;
   std::vector<Client> clients{3};
   std::vector<bool> flag{false, false};  // by epoch
   std::map<std::string, std::deque<Op>> locks;
-  std::set<std::pair<int, uint64_t>> logged, refused;
+  std::set<std::pair<int, uint64_t>> logged, refused, failed;
   Dropped dropped;
-  uint32_t osd_epoch = 1;
-  int room = 50, drops = 0, behind = 0;
-  bool must_show = false;
+  const bool with_backoffs;
+  Waits backoffs{0, 1, 2};
+  std::set<std::string> missing;
+  bool serves = true;
+  uint32_t osd_epoch = 1, must_show = 0;  // (FullReport: a flag from this epoch on)
+  int room = 50, drops = 0, behind = 0, kept = 0, kept_late = 0, in_flag = 0;
 
-  explicit Pg(int seed) : rng(seed) {}
+  explicit Pg(int seed, bool waits) : rng(seed), with_backoffs(waits) {}
   unsigned roll(unsigned n) { return rng() % n; }
   void send(Client& c, Op op) {
+    for (auto& [id, b] : c.waits)
+      if (b.contains(0, op.oid)) return;
     op.epoch = c.epoch;
     op.conn = c.conn;
     op.ahead = !op.resent && flag[c.epoch];
@@ -190,8 +224,11 @@ struct Pg {
     c.unsent.clear();
   }
   void reset(Client& c) {
+    backoffs.forget(c.conn.get());
     c.conn = std::make_shared<Conn>();
     c.wire.clear();
+    c.told.clear();
+    c.waits.clear();
     for (auto& [tid, op] : c.open)
       if (!op.resent || !flag[c.epoch]) c.unsent.insert(tid);
     if (!flag[c.epoch]) resend(c);
@@ -201,14 +238,61 @@ struct Pg {
   }
   void drop(const Op& op) {
     ++drops;
-    must_show = true;
-    dropped.drop(op.oid, op.conn, op.tid, op.epoch, flag[osd_epoch] ? osd_epoch : 0);
+    must_show = osd_epoch;
+    if (flag[op.epoch]) ++in_flag;
+    dropped.drop(op.oid, op.conn, op.tid, op.epoch, flag[osd_epoch] ? osd_epoch : 0, flag[op.epoch]);
+  }
+  // Osd::tell_to_wait
+  void tell_to_wait(Client& c, const Op& op, bool all) {
+    all = all || backoffs.crowded(op.conn.get(), 0);
+    Waits::Backoff b;
+    b.conn = op.conn;
+    b.pg = 0;
+    b.begin = all ? "" : op.oid;
+    b.end = all ? "~" : op.oid;
+    if (all)
+      for (auto& o : backoffs.join(op.conn.get(), 0)) c.told.push_back({false, o});
+    const auto* n = backoffs.add(b);
+    if (!n) return;
+    c.told.push_back({true, *n});
+    for (auto& [o, q] : locks)
+      for (auto& w : q) w.kept = w.kept || (w.conn == op.conn && n->contains(0, o));
+  }
+  void go_on() {
+    auto ready = [&](const Waits::Backoff& b) { return serves && (!b.one() || !missing.count(b.begin)); };
+    for (auto& b : backoffs.release(ready))
+      for (auto& c : clients)
+        if (c.conn == b.conn) c.told.push_back({false, b});
+  }
+  // Objecter::handle_osd_backoff
+  void hear(Client& c) {
+    if (c.told.empty()) return;
+    auto [wait, b] = c.told.front();
+    c.told.pop_front();
+    if (wait) {
+      c.waits[b.id] = b;
+      Op ack{};
+      ack.epoch = 1;
+      ack.conn = c.conn;
+      ack.ack = b.id + 1;
+      c.wire.push_back(ack);
+    } else if (c.waits.erase(b.id)) {
+      for (auto& [tid, op] : c.open)
+        if (b.contains(0, op.oid)) send(c, op);
+    }
   }
   void arrive(Client& c) {
     if (c.wire.empty() || c.wire.front().epoch > osd_epoch) return;
     Op op = c.wire.front();
     c.wire.pop_front();
+    if (op.ack) {
+      if (Waits::Backoff b; backoffs.ack(op.conn.get(), op.ack - 1, &b)) c.told.push_back({false, b});
+      return;
+    }
+    if (backoffs.blocks(op.conn.get(), 0, op.oid)) return void(++kept);
+    if (!serves) return tell_to_wait(c, op, true);
     if (room <= 0 && op.resent) return drop(op);  // the failsafe ratio
+    if (missing.count(op.oid) && !logged.count({op.client, op.tid})) return tell_to_wait(c, op, false);
     locks[op.oid].push_back(op);
   }
   // (Not over a connection that broke: the client sends it again.)
@@ -217,32 +301,47 @@ struct Pg {
     if (op.conn == c.conn) c.open.erase(op.tid);
   }
   void refuse(const Op& op) {
-    if (op.conn != clients[op.client].conn) refused.insert({op.client, op.tid});
+    (op.conn != clients[op.client].conn ? refused : failed).insert({op.client, op.tid});
     answer(op);
   }
+  // In two steps: between them it reads, or asks for room.
   void run(std::deque<Op>& q) {
     if (q.empty()) return;
-    Op op = q.front();
-    if (logged.count({op.client, op.tid})) answer(op);
-    else if (!dropped.may_run(op.oid, op.conn, op.tid, op.epoch)) {
-      ++behind;
-      if (!op.resent) refuse(op);
-    } else if (op.size > room) {
-      if (op.resent) drop(op);
-      else refuse(op);
-    } else {
-      room -= op.size;
-      logged.insert({op.client, op.tid});
-      auto& a = clients[op.client].applied[op.oid];
-      // (One refused, and sent again as it did not hear of it, comes when it comes.)
-      const bool late = refused.count({op.client, op.tid});
-      EXPECT_TRUE(late || a.empty() || a.back() < op.tid) << op.oid << " of client " << op.client << ": " << a.back()
-                                                  << " before " << op.tid;
-      if (!op.ahead && !late) a.push_back(op.tid);
-      answer(op);
+    Op& op = q.front();
+    if (!op.started && starts(op)) {
+      op.started = true;
+      return;
     }
+    if (op.started) finish(op);
     q.pop_front();
+  }
+  bool starts(const Op& op) {
+    if (logged.count({op.client, op.tid})) return answer(op), false;
+    if (op.kept) return false;
+    const bool may = dropped.may_run(op.oid, op.conn, op.tid, op.epoch);
     dropped.op_came(op.conn, op.epoch, [&](const std::string& o) { return !locks[o].empty(); });
+    if (may) return true;
+    ++behind;
+    if (!op.resent) refuse(op);
+    return false;
+  }
+  void finish(const Op& op) {
+    if (op.size > room) {
+      if (op.kept) ++kept_late;
+      else if (op.resent) drop(op);
+      else refuse(op);
+      return;
+    }
+    room -= op.size;
+    logged.insert({op.client, op.tid});
+    auto& a = clients[op.client].applied[op.oid];
+    // (One refused, and sent again as it did not hear of it, comes when it comes.)
+    const bool late = refused.count({op.client, op.tid});
+    EXPECT_TRUE(late || a.empty() || a.back() < op.tid) << op.oid << " of client " << op.client << ": " << a.back()
+                                                << " before " << op.tid;
+    EXPECT_FALSE(failed.count({op.client, op.tid})) << op.tid << " runs, though its client was told that it failed";
+    if (!op.ahead && !late) a.push_back(op.tid);
+    answer(op);
   }
   void osd_map() {
     if (osd_epoch + 1 >= flag.size()) return;
@@ -250,12 +349,26 @@ struct Pg {
     dropped.remove_closed();
   }
   void monitor() {
-    const bool on = must_show;
-    must_show = false;
-    if (on || flag.back()) flag.push_back(on);
+    // It is said until a map from then on has shown it.
+    const bool on = must_show && std::find(flag.begin() + must_show, flag.end(), true) == flag.end();
+    must_show = 0;
+    // (It stays for a while: what counts here is sent while it is there.)
+    if (on || (flag.back() && (!with_backoffs || roll(10) == 0))) flag.push_back(on);
   }
   void step(bool quiet) {
     auto& c = clients[roll(clients.size())];
+    if (with_backoffs) {
+      hear(clients[roll(clients.size())]);
+      if (!quiet && roll(60) == 0) {
+        if (roll(3) == 0) serves = false;
+        else missing.insert("o" + std::to_string(roll(3)));
+      }
+      if (quiet || roll(20) == 0) {
+        serves = true;
+        missing.clear();
+        go_on();
+      }
+    }
     switch (roll(quiet ? 12 : 16)) {
       case 0: case 1: case 2: arrive(c); break;
       case 3: case 4: case 5: run(locks["o" + std::to_string(roll(3))]); break;
@@ -275,26 +388,49 @@ struct Pg {
     }
   }
 };
-TEST(Dropped, OrderMatchesTheClients) {
-  int drops = 0, behind = 0;
-  for (int seed = 0; seed < 3000 && !HasFailure(); ++seed) {
+void order_matches(bool with_backoffs) {
+  int drops = 0, behind = 0, kept = 0, kept_late = 0, in_flag = 0;
+  for (int seed = 0; seed < 3000 && !::testing::Test::HasFailure(); ++seed) {
     SCOPED_TRACE(seed);
-    Pg pg(seed);
-    for (int i = 0; i < 1500; ++i) pg.step(false);
+    Pg pg(seed, with_backoffs);
+    // Half of them end when a write was dropped that came with the flag in its
+    // client's map, and with the clients giving up all they have (a time limit).
+    for (int i = 0, was = 0; i < 1500 && (seed % 2 == 0 || i < 500 || pg.in_flag == was); ++i) {
+      was = pg.in_flag;
+      pg.step(false);
+    }
+    if (seed % 2)
+      for (auto& c : pg.clients) c.open.clear(), c.unsent.clear();
     // Room for all, and no more writes: every one is answered.
     pg.room = 1 << 20;
     for (int i = 0; i < 20000; ++i) pg.step(true);
     for (auto& c : pg.clients) EXPECT_TRUE(c.open.empty()) << c.open.size() << " hang";
-    // One more write of each client, and nothing is left.
-    for (size_t i = 0; i < pg.clients.size(); ++i) pg.new_op(i);
-    for (int i = 0; i < 2000; ++i) pg.step(true);
+    // More writes of each client: none waits for one that nobody sends again.
+    for (size_t i = 0; i < pg.clients.size(); ++i)
+      for (int n = 0; n < 8; ++n) pg.new_op(i);
+    for (int i = 0; i < 4000; ++i) pg.step(true);
+    for (auto& c : pg.clients) EXPECT_TRUE(c.open.empty()) << c.open.size() << " of the last hang";
+    // And nothing is left once each has sent one with no other on its way.
+    for (size_t i = 0; i < pg.clients.size(); ++i) {
+      pg.new_op(i);
+      for (int n = 0; n < 1000; ++n) pg.step(true);
+    }
     pg.dropped.remove_closed();  // (as with each map)
     EXPECT_EQ(pg.dropped.size(), 0u);
+    EXPECT_TRUE(pg.backoffs.empty());
     drops += pg.drops;
     behind += pg.behind;
+    kept += pg.kept;
+    kept_late += pg.kept_late;
+    in_flag += pg.in_flag;
   }
   EXPECT_GT(drops, 10000);
   EXPECT_GT(behind, 1000);
+  EXPECT_EQ(with_backoffs, kept > 1000);
+  EXPECT_EQ(with_backoffs, kept_late > 100);
+  EXPECT_EQ(with_backoffs, in_flag > 100);
 }
+TEST(Dropped, OrderMatchesTheClients) { order_matches(false); }
+TEST(Dropped, OrderMatchesWhenToldToWaitToo) { order_matches(true); }
 
 }  // namespace

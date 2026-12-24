@@ -5,6 +5,7 @@
 // writes only, one reactor.
 #pragma once
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <optional>
@@ -14,6 +15,7 @@
 #include <utility>
 
 #include "common/async/context_pool.h"
+#include "messages/MOSDBackoff.h"
 #include "messages/MOSDMap.h"
 #include "mon/MonClient.h"
 #include "msg/Dispatcher.h"
@@ -83,12 +85,27 @@ class Client : public Dispatcher {
   struct OsdConn {
     std::shared_ptr<net::Msgr2Conn> conn;
     std::shared_ptr<rt::Event> connecting;  // set when the attempt ends
+    // What the OSD told us to keep, on this connection, by its id (osd/backoff.h).
+    struct Blocked {
+      spg_t pg;
+      hobject_t begin, end;
+      bool contains(const spg_t& p, const hobject_t& o) const {
+        return p == pg && (o == begin || (begin < o && o < end));
+      }
+    };
+    std::map<uint64_t, Blocked> blocked;
+    bool blocks(const spg_t& p, const hobject_t& o) const {
+      return conn && !conn->closed() &&
+             std::any_of(blocked.begin(), blocked.end(), [&](auto& b) { return b.second.contains(p, o); });
+    }
   };
 
   int init(std::string* err);  // start()'s first part: needs no monitor
   void handle_map(ceph::ref_t<MOSDMap> m);
+  void handle_backoff(net::Msgr2Conn& c, const MOSDBackoff& b);
   void handle_reply(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m);
   void send_op(ceph_tid_t tid, Pending& p);
+  hobject_t object_of(const Pending& p, spg_t* pg) const;  // by our map
   rt::Task<std::shared_ptr<net::Msgr2Conn>> conn(int osd);
   rt::Task<void> connect(int osd);
   rt::Task<void> resend_loop();

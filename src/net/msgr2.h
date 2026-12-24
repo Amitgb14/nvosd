@@ -13,6 +13,7 @@
 #include <atomic>
 
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <string>
@@ -27,8 +28,10 @@
 #include "msg/async/crypto_onwire.h"
 #include "msg/async/frames_v2.h"
 #include "msg/msg_types.h"
+#include "net/client_budget.h"
 #include "net/session.h"
 #include "net/tcp.h"
+#include "rt/sync.h"
 #include "rt/task.h"
 
 struct OSDCap;
@@ -96,6 +99,8 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
 
   // It carries a session: what is sent through its OutSession is not lost with it.
   bool lossless() const { return lossless_; }
+  // It is limited by the server's ClientLimits (clients that connected to us).
+  bool limited() const { return limited_; }
   bool closed() const { return closed_.load(std::memory_order_relaxed); }
   // Higher for a later one, among all of this process. A client opens a new
   // connection only when it has given up the one before.
@@ -133,6 +138,7 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   struct RxFrame {
     Tag tag;
     ceph::msgr::v2::segment_bls_t segments;
+    ClientBudget::Share share;  // a client's message
   };
 
   rt::Task<ceph::bufferptr> read_bytes(size_t n, unsigned align = 8);
@@ -151,8 +157,14 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   rt::Task<void> send_bad_method(int r);
   rt::Task<void> read_loop();
   rt::Task<void> client_read();
-  void handle_message(ceph::msgr::v2::segment_bls_t& segments);
+  void handle_message(RxFrame& frame);
   rt::Task<void> flush();
+  // Limited connections (see ClientLimits).
+  rt::Task<void> wait_until_replies_are_read();
+  bool too_much_queued() const;
+  void queue_changed();
+  uint64_t notifies_queued();
+  rt::Task<void> watch_peer();
   void transmit(Message* m, uint64_t seq);
 
   // Sessions, accepting (in_). The peer's OSD number, if it is one and has
@@ -204,12 +216,43 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   ceph::bufferlist outq_;
   bool writing_ = false;
   void kick();
+  bool limited_ = false;
+  bool in_message_ = false;                 // its preamble is here, the rest is not
+  ClientBudget::Waiter share_wait_;
+  std::unique_ptr<rt::Event> room_;         // reading waits for this: too much queued
+  size_t counted_ = 0;                      // of outq_, in srv_.queued_
+  struct QueuedNotify {
+    uint64_t end, bytes;  // end: by stream_.sent()
+  };
+  std::deque<QueuedNotify> notifies_;       // of a limited connection, not sent yet (or not looked at)
+  uint64_t notify_bytes_ = 0;               // theirs
   rt::Reactor* r_;  // the reactor this connection runs on
   std::atomic<bool> closed_{false};
   bool client_ = false;
   ceph::ref_t<CephConnection> ceph_con_;  // made after the handshake
   std::function<void()> on_close_;
 };
+
+// What a client may cost us. For those that connected to us and are not
+// daemons of the cluster (an OSD, a monitor or a manager, as their key says):
+// what the cluster itself needs never waits for clients.
+struct ClientLimits {
+  // Messages received, until they are freed. Reading stops when it is used up.
+  ClientBudget* budget = nullptr;
+  // Replies a client has not read. Reading from it stops when it has more than
+  // `queued`; or more than `small`, and all clients of this core have more than
+  // `all_queued` (0: no such limit). It is closed when a notify finds more than
+  // `queued` of notifies: they do not come from its own requests.
+  uint64_t queued = 64 << 20, small = 64 << 10, all_queued = 0;
+  // Closed after so long without a byte taken by it though there are some to
+  // send, or without one from it in the middle of a message.
+  std::chrono::milliseconds stalled = std::chrono::seconds(60);
+};
+// The message keeps its share until it is freed.
+void hold_share(Message& m, ClientBudget::Share s);
+// A message of a limited connection needs so many bytes besides its own size,
+// until it is freed (the reply to a read). To say it again changes nothing.
+void charge_more(Message& m, uint64_t bytes);
 
 class Msgr2Server {
  public:
@@ -252,6 +295,12 @@ class Msgr2Server {
   // handshake (as Ceph's ms_inject_socket_failures). 0: never.
   void set_cut_one_in(uint32_t n) { cut_one_in_ = n; }
 
+  // For the connections accepted from now on (all_queued: for all, at once).
+  void set_client_limits(const ClientLimits& l) { limits_ = l; }
+  const ClientLimits& client_limits() const { return limits_; }
+  // Bytes that the clients of this server have yet to take.
+  uint64_t clients_queued() const { return queued_; }
+
   CephContext* cct() const { return cct_; }
   const entity_name_t& myname() const { return myname_; }
   const entity_addrvec_t& myaddrs() const { return myaddrs_; }
@@ -270,6 +319,8 @@ class Msgr2Server {
   uint64_t features_supported_;
   InSessions* sessions_ = nullptr;
   uint32_t cut_one_in_ = 0;
+  ClientLimits limits_;
+  uint64_t queued_ = 0;
 };
 
 }  // namespace nvosd::net

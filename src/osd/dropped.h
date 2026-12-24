@@ -36,9 +36,13 @@ class DroppedWrites {
   using Epoch = uint32_t;
 
   // A write was dropped. epoch: of the client's map when it sent it. full: our
-  // map's epoch if that has the flag, else 0.
-  void drop(const Object& o, const std::shared_ptr<Conn>& c, uint64_t tid, Epoch epoch, Epoch full) {
-    if (full <= epoch) full = 0;  // it has yet to see one
+  // map's epoch if that has the flag, else 0. sent_in_full: the client's map had
+  // it. (It sends such writes when it may go on after a backoff (backoff.h).) Then
+  // it sends this one again with its next map, and maybe no other flag comes.
+  void drop(const Object& o, const std::shared_ptr<Conn>& c, uint64_t tid, Epoch epoch, Epoch full,
+            bool sent_in_full) {
+    if (sent_in_full) full = epoch + 1;
+    else if (full <= epoch) full = 0;  // it has yet to see one
     auto& marks = objects_[o];
     auto m = std::find_if(marks.begin(), marks.end(), [&](auto& m) { return m.tid == tid && m.conn.lock() == c; });
     if (m == marks.end()) marks.push_back({c, tid, full});
@@ -94,7 +98,9 @@ class DroppedWrites {
   struct Mark {
     std::weak_ptr<Conn> conn;
     uint64_t tid;
-    Epoch full;    // the first map with the flag that the client gets after it; 0: none yet
+    // A map that the client has only once it saw the flag after this write, or with
+    // it: what it sends then comes after this one, if that comes at all. 0: none yet.
+    Epoch full;
   };
   template <typename F>
   void remove_if(F gone) {
