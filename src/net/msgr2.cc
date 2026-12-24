@@ -877,11 +877,10 @@ void Msgr2Conn::transmit(Message* m, uint64_t seq) {
 // another thread, as at exit, at once.)
 void Msgr2Conn::kick() {
   if (closed_) return;
-  if (writing_) {
-    queue_changed();
-    return;
-  }
-  if (kick_queued_) return;
+  // Counted now, not when written: the limits on what clients have queued
+  // look at it before the next message is read, in this round.
+  queue_changed();
+  if (writing_ || kick_queued_) return;
   if (rt::Reactor::current_or_null() != r_) {
     write_queued();
     return;
@@ -908,8 +907,9 @@ void Msgr2Conn::write_queued() {
   try {
     ++writes_;
     if (g_send_stats_on) g_send_stats.writes++;
-    if (stream_.try_write(outq_)) return;
+    const bool all = stream_.try_write(outq_);
     queue_changed();
+    if (all) return;
   } catch (const std::exception& e) {
     ldout(srv_.cct_, 1) << "write failed: " << e.what() << dendl;
     close();
