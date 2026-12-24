@@ -13,6 +13,10 @@
 #   full-fill.py POOL touch               a small change to it
 #   full-fill.py POOL churn SECONDS       on the full pool, with FULL_TRY:
 #                                         writes the same again, and new objects
+#   full-fill.py POOL order SECONDS       on the full pool: large and small appends
+#                                         to each object, sent without waiting,
+#                                         while deletes make room now and then:
+#                                         they must arrive in the order sent
 #   full-fill.py POOL delete PERCENT [KIND]  deletes that part of the objects (of KIND)
 #   full-fill.py POOL verify              what was acked is there, and nothing else
 # The state (what was acked) is /tmp/full-POOL.json. Exit 2: no op was refused.
@@ -23,7 +27,7 @@ pool, cmd = sys.argv[1], sys.argv[2]
 path = f"/tmp/full-{pool}.json"
 c = rados.Rados(conffile="/etc/ceph/ceph.conf")
 atexit.register(c.shutdown)
-c.conf_set("rados_osd_op_timeout", "5")
+c.conf_set("rados_osd_op_timeout", "5" if cmd != "order" else "0")
 c.connect()
 io = c.open_ioctx(pool)
 atexit.register(io.close)
@@ -152,6 +156,60 @@ elif cmd == "churn":
         pass
     save()
     print(f"churn: {says(res)}")
+elif cmd == "order":
+    end = time.time() + float(sys.argv[3])
+    SIZES = (4 << 20, 4096, 1 << 20, 4096, 64 << 10, 512 << 10, 4096)
+    piece = lambda n, i: random.Random(f"{n}/{i}").randbytes(SIZES[i])
+    filler = sorted(st["objs"])
+    sent, slow, sem = {}, [0], threading.Semaphore(8)
+
+    def one(n):
+        t0, comps = time.time(), []
+        for i in range(len(SIZES)):
+            comps.append(io.aio_append(n, piece(n, i)))
+        for x in comps:
+            x.wait_for_complete()
+        sent[n] = [x.get_return_value() for x in comps]
+        slow[0] += time.time() - t0 > 1
+        sem.release()
+
+    def make_room():  # some at a time, then all, so that what waits gets done
+        while filler:
+            time.sleep(2)
+            some = len(filler) // 20 + 1 if time.time() < end else len(filler)
+            for n in filler[:some]:
+                op = io.create_write_op()
+                op.remove()
+                io.operate_write_op(op, n, flags=FULL_TRY)
+                op.release()
+                del st["objs"][n]
+            del filler[:some]
+
+    threads = [threading.Thread(target=make_room, daemon=True)]
+    threads[0].start()
+    while time.time() < end:
+        sem.acquire()
+        n = f"order-{len(threads)}"
+        threads.append(threading.Thread(target=one, args=(n,), daemon=True))
+        threads[-1].start()
+    until = time.time() + 60
+    for t in threads:
+        t.join(max(0, until - time.time()))
+    if any(t.is_alive() for t in threads):
+        print(f"FAIL {sum(t.is_alive() for t in threads)} objects' writes got no answer")
+        sys.stdout.flush()
+        os._exit(1)
+    bad = 0
+    for n, rcs in sent.items():
+        want = b"".join(piece(n, i) for i, rc in enumerate(rcs) if rc == 0)
+        if any(rcs) or io.read(n, 8 << 20) != want:
+            print(f"differs: {n}, results {rcs}, {io.stat(n)[0]} bytes of {len(want)}")
+            bad += 1
+        io.remove_object(n)
+    save()
+    if bad or not slow[0]:
+        sys.exit(f"FAIL {bad} of {len(sent)} objects differ, {slow[0]} had to wait")
+    print(f"order: {len(sent)} objects, {slow[0]} had to wait")
 elif cmd == "delete":
     names = sorted(n for n, o in st["objs"].items() if len(sys.argv) < 5 or o[0] == sys.argv[4])
     names = names[: len(names) * int(sys.argv[3]) // 100]

@@ -33,7 +33,9 @@
 #include "osd/boot_state.h"
 #include "osd/OSDMap.h"
 #include "osd/boot_retry.h"
+#include "osd/dropped.h"
 #include "osd/fence.h"
+#include "osd/full_state.h"
 #include "osd/held.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/mon_session.h"
@@ -130,7 +132,8 @@ struct OsdShared {
   // A core dropped a write, or told a primary to send none, for want of room:
   // the clients wait for the full flag to come and go, so the monitors must
   // hear of it, also if there is room again by the next report.
-  std::atomic<bool> was_full{false};
+  // This is the epoch of the core's map then (0: none). See FullReport.
+  std::atomic<epoch_t> was_full{0};
 };
 
 class Osd {
@@ -266,7 +269,8 @@ class Osd {
   rt::Task<void> beacon_loop();
   rt::Task<void> pg_summary_loop();
   rt::Task<void> stats_loop();      // core 0: the OSD's
-  void send_full_state(double used, bool was_full, unsigned* sent, rt::Clock::time_point* at);
+  void send_full_state(double used, nvosd::FullReport* report);
+  void say_full();  // the clients wait for the map to show it: OsdShared::was_full
   rt::Task<void> memory_loop();
   rt::Task<void> report_loop();     // every core: its CoreReport
   rt::Task<void> purge_pool(int64_t pool);
@@ -372,6 +376,12 @@ class Osd {
   std::map<spg_t, HeldOps<hobject_t, HeldOp>> held_;
   template <typename Take>
   void run_held(spg_t pgid, Take take);
+  // Writes dropped for want of room that are not back: later ones must not pass.
+  std::map<spg_t, DroppedWrites<hobject_t, net::Msgr2Conn>> dropped_;  // none empty
+  void drop_write(spg_t pgid, const hobject_t& oid, const std::shared_ptr<net::Msgr2Conn>& c, const MOSDOp& op);
+  // False: it must be dropped. Under the object's lock.
+  bool may_run_after_dropped(spg_t pgid, const hobject_t& oid, const std::shared_ptr<net::Msgr2Conn>& c,
+                             const MOSDOp& op);
   // Recover an object that ops are held for, and run them.
   rt::Task<void> recover_held(spg_t pgid, hobject_t oid);
   // One op at a time per object, in arrival order.

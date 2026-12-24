@@ -471,6 +471,15 @@ rt::Task<void> Osd::process_maps() {
   map_busy_ = false;
 }
 
+namespace {
+// Do clients hold back writes to the PG's pool, to send them all again later?
+// (Objecter::target_should_be_paused(), _scan_requests().)
+bool full_for_clients(const OSDMap& m, const spg_t& pgid) {
+  const pg_pool_t* pool = m.get_pg_pool(pgid.pool());
+  return m.test_flag(CEPH_OSDMAP_FULL) || (pool && pool->has_flag(pg_pool_t::FLAG_FULL));
+}
+}  // namespace
+
 // Every core: new maps, oldest first; st is our state in the newest.
 void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
   if (stopping_) return;
@@ -483,6 +492,11 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
     map_ = next;
     accepted_.on_map(*next, prev);
     maps_[next->get_epoch()] = next;
+    for (auto it = dropped_.begin(); it != dropped_.end();) {
+      if (full_for_clients(*next, it->first)) it->second.full_in_map(next->get_epoch());
+      it->second.remove_closed();
+      it = it->second.empty() ? dropped_.erase(it) : std::next(it);
+    }
     while (maps_.size() > kMapsKept) maps_.erase(maps_.begin());
     for (auto& [id, pg] : pgs_) pg->advance_map(next, ctxs[id]);
   }
@@ -795,8 +809,7 @@ rt::Task<void> Osd::stats_loop() {
   uint64_t seq = 0;
   double used = 0;
   uint64_t reread_told = 0;
-  unsigned full_sent = 0;  // the state last sent, and when
-  rt::Clock::time_point full_sent_at{};
+  nvosd::FullReport full_report;
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(1));
     if (!up_ || stopping_) continue;
@@ -832,7 +845,7 @@ rt::Task<void> Osd::stats_loop() {
         reread_told = reread;
       }
     }
-    send_full_state(used, sh_.was_full.exchange(false), &full_sent, &full_sent_at);
+    send_full_state(used, &full_report);
     os.up_from = up_epoch_;
     os.seq = (uint64_t(up_epoch_) << 32) | seq;
     os.num_osds = 1;
@@ -845,30 +858,22 @@ rt::Task<void> Osd::stats_loop() {
 // map's nearfull / backfillfull / full ratios, or drops back below them. The
 // map then carries it: health warnings, and the pools' full flags that stop
 // clients' writes with an answer (without them, writes past the failsafe
-// ratio are dropped and the clients only wait). Sent while the map still
-// differs, at most every 2 s, in case a message is lost.
-void Osd::send_full_state(double used, bool was_full, unsigned* sent, rt::Clock::time_point* at) {
+// ratio are dropped and the clients only wait). See FullReport.
+void Osd::send_full_state(double used, nvosd::FullReport* report) {
+  report->must_show(sh_.was_full.exchange(0));
   if (!map_ || !map_->exists(cfg_.whoami)) return;
-  unsigned want = nvosd::full_state(used, map_->get_nearfull_ratio(), map_->get_backfillfull_ratio(),
-                                    map_->get_full_ratio(),
-                                    cct_->_conf->osd_failsafe_full_ratio);
-  if (was_full) want = CEPH_OSD_FULL;
-  unsigned have = nvosd::full_bits(map_->get_state(cfg_.whoami));
-  auto now = rt::Clock::now();
-  if (want != *sent) {
+  const unsigned by_use = nvosd::full_state(used, map_->get_nearfull_ratio(), map_->get_backfillfull_ratio(),
+                                            map_->get_full_ratio(), cct_->_conf->osd_failsafe_full_ratio);
+  const unsigned before = report->sent();
+  const auto send = report->next(by_use, nvosd::full_bits(map_->get_state(cfg_.whoami)), map_->get_epoch(),
+                                 rt::Clock::now());
+  if (report->sent() != before) {
     std::set<std::string> ss;
-    OSDMap::calc_state_set(want, ss);
+    OSDMap::calc_state_set(report->sent(), ss);
     ldout(cct_, 0) << "full state " << (ss.empty() ? std::string("none") : *ss.begin()) << ", "
             << int(used * 100 + 0.5) << "% used" << dendl;
   }
-  if (want == have) {
-    *sent = want;
-    return;
-  }
-  if (want == *sent && now - *at < std::chrono::seconds(2)) return;
-  mon_->send(new MOSDFull(map_->get_epoch(), want));
-  *sent = want;
-  *at = now;
+  if (send) mon_->send(new MOSDFull(map_->get_epoch(), *send));
 }
 
 // Every few seconds, when it changed: how many of our primary PGs are in
@@ -1356,6 +1361,7 @@ void Osd::remove_pg(spg_t pgid) {
     set_hb_peers((uint64_t(pgid.pool()) << 32) | pgid.ps(), {});
     if (pgs_.erase(pgid)) --sh_.total_pgs;
     held_.erase(pgid);
+    dropped_.erase(pgid);
     ldout(cct_, 5) << "removed pg " << pgid << dendl;
   });
 }
@@ -1375,12 +1381,17 @@ void Osd::pg_interval_change(spg_t pgid) {
   PG* pg = find_pg(pgid);
   if (pg && pg->ps().is_primary()) {
     if (auto it = held_.find(pgid); it != held_.end()) it->second.interval_change();
+    if (auto it = dropped_.find(pgid); it != dropped_.end()) {
+      it->second.keep(objects_of(*pg));
+      if (it->second.empty()) dropped_.erase(it);
+    }
     return;
   }
   if (trace_ops)
     if (auto it = held_.find(pgid); it != held_.end())
       it->second.for_each([](const HeldOp& h) { OPTRACE(h.op, "dropped: no longer primary"); });
   if (auto it = held_.find(pgid); it != held_.end()) it->second.clear();
+  dropped_.erase(pgid);
   // The clients watch at the new primary. What is left here would hold up
   // notifies, should the PG come back to us.
   if (pg && WatchRegistry::moved_away(pg->ps().get_primary().osd, cfg_.whoami))
@@ -1771,7 +1782,8 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
       nvosd::only_deletes(op->ops), op->get_flags());
   if (full == nvosd::FullAction::kDrop) {
     ++stats_.failsafe_drops;
-    sh_.was_full = true;
+    say_full();
+    drop_write(spg, oid, c, *op);
     OPTRACE(op, "dropped: store failsafe full");
     co_return;
   }
@@ -1928,6 +1940,19 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     co_await answer_logged(pg, *d);
     co_return;
   }
+  // Nor may it pass an older write of this client that was dropped (dropped.h).
+  // One that the client would not send again gets an answer.
+  const bool resent = nvosd::sent_again(op->get_flags());
+  if ((is_write || resent) && !may_run_after_dropped(spg, oid, c, *op)) {
+    unlock_obj(oid, l);
+    if (resent) {
+      ++stats_.failsafe_drops;
+      OPTRACE(op, "dropped: after one without room");
+    } else {
+      reply(-ENOSPC, eversion_t(), 0);
+    }
+    co_return;
+  }
   if (snap != CEPH_NOSNAP) {  // a read: check_op_caps refuses writes at a snapshot
     snapid_t target = CEPH_NOSNAP;
     const store::OnodeRef head = store_->lookup(oid);
@@ -1996,10 +2021,11 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     if (got != Room::kYes) {
       const NoRoom no = no_room(got == Room::kNoneHere, store_->could_fit(need), cct_->_conf->osd_failsafe_full_ratio,
                                 op->get_flags());
-      if (no.say_full) sh_.was_full = true;
+      if (no.say_full) say_full();
       if (no.action == nvosd::FullAction::kDrop) {
         ++stats_.failsafe_drops;
         OPTRACE(op, "dropped: no room");
+        drop_write(spg, oid, c, *op);
         unlock_obj(oid, l);
         co_return;
       }
@@ -2077,10 +2103,32 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
         std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - arrived).count());
 }
 
+void Osd::drop_write(spg_t pgid, const hobject_t& oid, const std::shared_ptr<net::Msgr2Conn>& c, const MOSDOp& op) {
+  dropped_[pgid].drop(oid, c, op.get_tid(), op.get_map_epoch(), full_for_clients(*map_, pgid) ? epoch() : 0);
+}
+
+bool Osd::may_run_after_dropped(spg_t pgid, const hobject_t& oid, const std::shared_ptr<net::Msgr2Conn>& c,
+                                const MOSDOp& op) {
+  auto it = dropped_.find(pgid);
+  if (it == dropped_.end()) return true;  // nearly always
+  const bool may = it->second.may_run(oid, c, op.get_tid(), op.get_map_epoch());
+  auto held = held_.find(pgid);
+  it->second.op_came(c, op.get_map_epoch(), [&](const hobject_t& o) {
+    return object_locks_.count(o) || (held != held_.end() && !held->second.empty());
+  });
+  if (it->second.empty()) dropped_.erase(it);
+  return may;
+}
+
+void Osd::say_full() {
+  const epoch_t e = std::max<epoch_t>(1, epoch());
+  for (epoch_t was = sh_.was_full; was < e && !sh_.was_full.compare_exchange_weak(was, e);) {}
+}
+
 int32_t Osd::room_result() {
   const uint64_t room = room_share(store_->fullness(), nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio),
                                    store_->data_size(), store_->slack(), pgs_.size());
-  if (room == 0) sh_.was_full = true;
+  if (room == 0) say_full();
   return room_to_result(room);
 }
 

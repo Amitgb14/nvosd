@@ -13,13 +13,15 @@
 #   noroom    the same two states when only the store says that there is no room:
 #             an object that does not fit beside its old copy, with the OSD far
 #             from any ratio. The other objects arrive all the same
-#   scripts/full-check.sh [KIND... | toofull | noroom | all]   (default all)
+#   order     writes of one client to one object, some without room, arrive in the
+#             order it sent them
+#   scripts/full-check.sh [KIND... | order | toofull | noroom | all]   (default all)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 KINDS=(tiny mid large data small mix)
 WHAT=("$@")
 ((${#WHAT[@]})) || WHAT=(all)
-[[ ${WHAT[*]} != all ]] || WHAT=("${KINDS[@]}" toofull noroom)
+[[ ${WHAT[*]} != all ]] || WHAT=("${KINDS[@]}" order toofull noroom)
 SECONDS_TO_FILL=${FULL_FILL_SECONDS:-120}
 c() { timeout 60 podman exec nvosd-mon ceph "$@"; }
 F() { timeout "$1" podman exec nvosd-mon python3 /tmp/full-fill.py "${@:2}"; }
@@ -101,6 +103,16 @@ fill() {
   alive "$kind: writes again"
   drop_pool "$p"
   ok "full of $kind"
+}
+
+order() {
+  pool full-order 16
+  F $((SECONDS_TO_FILL + 60)) full-order fill data "$SECONDS_TO_FILL" || fail "order: the pool did not get full"
+  F 160 full-order order 30 || fail "order"
+  alive "order"
+  drop_pool full-order
+  until_ 60 "order: the space is back" below 30
+  ok "writes that had to wait for room are in order"
 }
 
 toofull() {
@@ -200,9 +212,9 @@ noroom() {
 }
 
 for w in "${WHAT[@]}"; do
-  if [[ $w == toofull || $w == noroom ]]; then "$w"
+  if [[ $w == order || $w == toofull || $w == noroom ]]; then "$w"
   elif [[ " ${KINDS[*]} " == *" $w "* ]]; then fill "$w"
-  else echo "unknown: $w (one of ${KINDS[*]} toofull noroom all)"; exit 1; fi
+  else echo "unknown: $w (one of ${KINDS[*]} order toofull noroom all)"; exit 1; fi
 done
 if grep -h "store commit failed" build/osd*.log; then fail "a commit failed"; fi
 echo "all checks passed"
