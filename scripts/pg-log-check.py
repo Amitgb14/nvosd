@@ -6,6 +6,7 @@
 #   pg-log-check.py POOL check SET COUNT  each is there, with its xattr
 #   pg-log-check.py POOL gone SET COUNT   none is there
 #   pg-log-check.py POOL drop SET COUNT   removes them
+# With KEY,KEY,... after COUNT: in turn with these locator keys, so in their PGs.
 import atexit
 import sys
 
@@ -16,6 +17,12 @@ cluster = rados.Rados(conffile="/etc/ceph/ceph.conf", conf={"rados_osd_op_timeou
 atexit.register(cluster.shutdown)
 cluster.connect()
 io = cluster.open_ioctx(pool)
+keys = sys.argv[5].split(",") if len(sys.argv) > 5 else []
+
+
+def at(i):
+    if keys:
+        io.set_locator_key(keys[i % len(keys)])
 
 
 def key(i):
@@ -34,6 +41,7 @@ if cmd in ("make", "again", "drop"):
                 op.set_xattr("i", b"again")
             else:
                 op.remove()
+            at(i)
             running.append(io.operate_aio_write_op(op, key(i)))
         if len(running) == 64:
             running.pop(0).wait_for_complete()
@@ -48,6 +56,7 @@ elif cmd in ("check", "gone"):
         sys.exit("%d of %d objects of %s are there" % (n, count, name))
     if cmd == "check":
         for i in range(0, count, max(count // 200, 1)):
+            at(i)
             if io.get_xattr(key(i), "i") != str(i).encode():
                 sys.exit("object %d has another's xattr" % i)
 else:

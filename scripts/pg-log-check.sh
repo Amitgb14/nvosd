@@ -9,26 +9,29 @@
 #              when it is back they go, with their log entries, and it gets the others'
 #              (Not objects that only it had: recovery does not get done with those,
 #              however few: submit_write() logs another prior version than Ceph's.)
+#   several    the same in two PGs of one core, 4000 objects each: they must not
+#              refuse each other for want of space
 #   killed     SIGKILL of the OSD again and again while it writes such a log
 #   strays     backfill of an OSD that has 9000 objects deleted since (with a PG
 #              log of 20 entries): it removes them, more than fit in a transaction
 #   older      (only with OLD_NVOSD_OSD, a build from before this) SIGKILL while the
 #              divergent objects are removed, then a start of the older build: it
 #              stops and takes nothing for complete, and the new build goes on
-# At the end every copy is the same (deep scrub). About six minutes.
-#   scripts/pg-log-check.sh [behind|primary|divergent|killed|strays|older|all] [OLD_NVOSD_OSD]
+# At the end every copy is the same (deep scrub). About eight minutes.
+#   scripts/pg-log-check.sh [behind|primary|divergent|several|killed|strays|older|all] [OLD_NVOSD_OSD]
 # (default all; without an older build: all but that)
 # For a cluster of quickstart.sh --size 2 --cores 8: with fewer cores the log is
 # larger, and what is to be too large for a record fits.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
-[[ $WHAT =~ ^(behind|primary|divergent|killed|strays|older|all)$ ]] || { sed -n '2,24p' "$0"; exit 2; }
+[[ $WHAT =~ ^(behind|primary|divergent|several|killed|strays|older|all)$ ]] || { sed -n '2,26p' "$0"; exit 2; }
 OLD=${2:-}
 [[ $WHAT != older || -x $OLD ]] || { echo "older needs the older build's nvosd-osd"; exit 2; }
 D=${NVOSD_CLUSTER:-build/cluster}
 POOL=nvpglog
 EXTRA=()  # options for a step
+PG_NUM=1  # of the pool
 FAST=(--osd-heartbeat-interval 1 --osd-heartbeat-grace 6)
 c() { timeout 60 podman exec nvosd-mon ceph "$@"; }
 fail() { echo "FAIL $*"; exit 1; }
@@ -59,7 +62,7 @@ logged() { grep -c 'in several transactions' "build/osd$1.log" || true; }
 large() {  # osd.$1 did what this is about
   (($(logged "$1") > 0)) || fail "$2: osd.$1 wrote no large PG log"
 }
-state() { c pg ls-by-pool $POOL -f json 2>/dev/null | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["pg_stats"][0]["state"])'; }
+state() { c pg ls-by-pool $POOL -f json 2>/dev/null | python3 -I -c 'import json,sys; s=[p["state"] for p in json.load(sys.stdin)["pg_stats"]]; print(([x for x in s if not x.startswith("active")] + [x for x in s if x != "active+clean"] + s)[0])'; }
 wait_clean() {
   local s=
   for _ in $(seq 120); do
@@ -77,10 +80,10 @@ wait_active() {
 }
 scrub() {
   local before s
-  before=$(c pg ls-by-pool $POOL -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["pg_stats"][0]["last_deep_scrub_stamp"])')
+  before=$(c pg ls-by-pool $POOL -f json | python3 -I -c 'import json,sys; print(*(p["last_deep_scrub_stamp"] for p in json.load(sys.stdin)["pg_stats"] if p["pgid"] == sys.argv[1]))' "$PG")
   c pg deep-scrub "$PG" >/dev/null 2>&1
   for _ in $(seq 60); do
-    s=$(c pg ls-by-pool $POOL -f json | python3 -I -c 'import json,sys; p=json.load(sys.stdin)["pg_stats"][0]; print(p["last_deep_scrub_stamp"], p["state"], p["stat_sum"]["num_scrub_errors"])')
+    s=$(c pg ls-by-pool $POOL -f json | python3 -I -c 'import json,sys; p=[p for p in json.load(sys.stdin)["pg_stats"] if p["pgid"] == sys.argv[1]][0]; print(p["last_deep_scrub_stamp"], p["state"], p["stat_sum"]["num_scrub_errors"])' "$PG")
     [[ $s == "$before "* ]] || { [[ $s == *" active+clean 0" ]] && return; fail "$1: deep scrub: $s"; }
     sleep 1
   done
@@ -105,7 +108,7 @@ done
 podman cp scripts/pg-log-check.py nvosd-mon:/tmp/pg-log-check.py
 new_pool() {
   c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1 || true
-  c osd pool create $POOL 1 1 replicated nv --autoscale-mode=off >/dev/null 2>&1
+  c osd pool create $POOL "$PG_NUM" "$PG_NUM" replicated nv --autoscale-mode=off >/dev/null 2>&1
   c osd pool set $POOL size 3 >/dev/null 2>&1; c osd pool set $POOL min_size 1 >/dev/null 2>&1
   read -r A B X <<<"$(c osd map $POOL x -f json | python3 -I -c 'import json,sys; print(*json.load(sys.stdin)["up"])')"
   PG=$(c osd map $POOL x -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["pgid"])')
@@ -191,6 +194,39 @@ if [[ $WHAT == all || $WHAT == divergent ]]; then
   py check kept 100 || fail "divergent: objects"
   py check lost 7600 || fail "divergent: objects written by osd.$X alone"
   ok "7600 divergent objects"
+fi
+if [[ $WHAT == all || $WHAT == several ]]; then
+  PG_NUM=16
+  fresh "${LONG[@]}"
+  # Two keys whose PGs are on the same one of 8 cores (OsdShared::shard_of()).
+  first=() keys='' pgs=()
+  for i in $(seq 100); do
+    pg=$(c osd map $POOL "k$i" -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["pgid"])')
+    core=$((0x${pg#*.} % 8))
+    read -r k p <<<"${first[core]:-}" || true
+    if [[ -z $k ]]; then first[core]="k$i $pg"; continue; fi
+    [[ $p != "$pg" ]] && keys=$k,k$i pgs=("$p" "$pg") && break
+  done
+  [[ -n $keys ]] || fail "several: no two PGs of a core"
+  py make lost 8000 "$keys" || fail "writes"
+  stop "$A"; stop "$B"
+  wait_active "osd.$X alone"
+  py again lost 8000 "$keys" || fail "writes to osd.$X alone"
+  stop "$X"
+  start "$A"; start "$B"
+  c osd lost "$X" --yes-i-really-mean-it >/dev/null 2>&1
+  wait_active "without osd.$X"
+  py make kept 100 "$keys" || fail "writes without osd.$X"
+  start "$X"
+  wait_clean several
+  for PG in "${pgs[@]}"; do
+    grep -q "pg $PG: a PG log of .* in several transactions" "build/osd$X.log" || fail "several: osd.$X wrote no large log of $PG"
+    scrub several
+  done
+  py check kept 100 "$keys" || fail "several: objects"
+  py check lost 8000 "$keys" || fail "several: objects written by osd.$X alone"
+  ok "2 x 4000 divergent objects in PGs of one core"
+  PG_NUM=1
 fi
 if [[ $WHAT == all || $WHAT == killed ]]; then
   fresh
