@@ -91,7 +91,15 @@ int MonSession::command(const std::string& json, ceph::bufferlist* out, std::str
 }
 
 void MonSession::subscribe_osdmap(epoch_t from) {
+  if (!started_) return;  // (tests: no monitors)
   if (monc_.sub_want("osdmap", from, 0)) monc_.renew_subs();
+}
+
+void MonSession::resubscribe_osdmap(epoch_t have) {
+  if (!started_) return;
+  monc_.sub_unwant("osdmap");
+  monc_.sub_want("osdmap", have, 0);
+  monc_.renew_subs();
 }
 
 void MonSession::got_osdmap(epoch_t e) { monc_.sub_got("osdmap", e); }
@@ -115,6 +123,10 @@ void MonSession::set_stats(ceph::ref_t<MPGStats> snapshot) {
 }
 
 const KeyStore* MonSession::service_keys() const { return monc_.rotating_secrets.get(); }
+
+void MonSession::ms_handle_connect(Connection* c) {
+  if (c->get_peer_type() == CEPH_ENTITY_TYPE_MON && on_session) reactor_.post([this] { on_session(); });
+}
 
 bool MonSession::ms_dispatch(Message* m) {
   switch (m->get_type()) {

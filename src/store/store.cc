@@ -4821,6 +4821,7 @@ uint64_t Txn::record_bound() const {
   return n;
 }
 bool Store::has_room(const Need& n) const { return impl_->may_enter(n); }
+bool Store::commit_has_room(const Need& n) const { return impl_->have_room(n); }
 rt::Task<Need> Store::need(const Txn& txn) {
   Impl& m = *impl_;
   Need n;

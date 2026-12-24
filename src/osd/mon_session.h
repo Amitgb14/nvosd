@@ -41,14 +41,25 @@ class MonSession : public Dispatcher {
   // Blocking monitor command (startup only). Returns 0 or -errno.
   int command(const std::string& json, ceph::bufferlist* out, std::string* outs);
 
-  // Thread-safe.
-  void subscribe_osdmap(epoch_t from);
-  void got_osdmap(epoch_t e);
+  // Thread-safe. (Virtual: tests have monitors of their own.)
+  // The maps from `from` on (0: the newest), now and as they come. Nothing is
+  // sent if the subscription is there already: the monitors do not send again
+  // what they sent.
+  virtual void subscribe_osdmap(epoch_t from);
+  // Also what they think we have: everything after `have`, the newest map that we
+  // do have (0: none). They forget what they sent only for a subscription from
+  // before that, so it is from `have`, which may come again.
+  virtual void resubscribe_osdmap(epoch_t have);
+  virtual void got_osdmap(epoch_t e);
   // The monitors' newest epoch, to fn on the reactor; none if the session was
   // lost before they answered.
-  void newest_osdmap(std::function<void(std::optional<uint64_t>)> fn);
+  virtual void newest_osdmap(std::function<void(std::optional<uint64_t>)> fn);
   void subscribe_pg_creates(epoch_t from);
-  void send(Message* m);  // takes the reference
+  virtual void send(Message* m);  // takes the reference
+
+  // On the reactor, with each new session: what was sent in the last one may be
+  // lost. Set before start().
+  std::function<void()> on_session;
 
   // PG and OSD stats for the mgr: the reactor publishes a snapshot, the
   // MgrClient (on Ceph's threads) reports the latest one.
@@ -62,6 +73,7 @@ class MonSession : public Dispatcher {
 
   // Dispatcher
   bool ms_dispatch(Message* m) override;
+  void ms_handle_connect(Connection* c) override;
   bool ms_handle_reset(Connection*) override { return false; }
   void ms_handle_remote_reset(Connection*) override {}
   bool ms_handle_refused(Connection*) override { return false; }
