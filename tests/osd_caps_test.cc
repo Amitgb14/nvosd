@@ -906,6 +906,7 @@ TEST_F(OpTest, NotifyAckThroughAnotherObject) {
     auto notify_msg = msg("a");
     notify_msg->ctx->notifies.push_back({77, 5, 30, data("hello")});
     reg.apply(*notify_msg->ctx, n, notifier, true);
+    co_await rt::Reactor::current().yield();  // what this round sent is on the sockets
     EXPECT_GT(got(watcher_fd), 0);
     EXPECT_EQ(got(notifier_fd), 0);
 
@@ -913,15 +914,22 @@ TEST_F(OpTest, NotifyAckThroughAnotherObject) {
       auto x = msg(name, pool);
       x->ctx->notify_acks.push_back({5, cookie, data("forged")});
       reg.apply(*x->ctx, w, watcher, true);
-      return got(notifier_fd) > 0;  // the notify is complete
     };
-    EXPECT_FALSE(ack("b", 1, 11));
-    EXPECT_FALSE(ack("b", 1, std::nullopt));
-    EXPECT_FALSE(ack("a", 2, 11));  // the same name in another pool
-    EXPECT_TRUE(ack("a", 1, 11));
+    auto done = [&] { return got(notifier_fd) > 0; };  // the notify is complete
+    ack("b", 1, 11);
+    co_await rt::Reactor::current().yield();
+    EXPECT_FALSE(done());
+    ack("b", 1, std::nullopt);
+    co_await rt::Reactor::current().yield();
+    EXPECT_FALSE(done());
+    ack("a", 2, 11);  // the same name in another pool
+    co_await rt::Reactor::current().yield();
+    EXPECT_FALSE(done());
+    ack("a", 1, 11);
+    co_await rt::Reactor::current().yield();
+    EXPECT_TRUE(done());
     ::close(watcher_fd);
     ::close(notifier_fd);
-    co_return;
   });
 }
 

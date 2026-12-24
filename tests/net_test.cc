@@ -786,6 +786,48 @@ TEST_F(NetTest, InjectedCuts) {
 }
 
 // A closed connection is freed, though its reader was waiting on the socket.
+// What one pass of the reactor sends on a connection goes out in one write,
+// in order; and also what functions posted from another thread send.
+TEST_F(NetTest, MessagesOfOnePassGoInOneWrite) {
+  run([&]() -> rt::Task<void> {
+    auto c = co_await srv->connect(addr, CEPH_ENTITY_TYPE_OSD);
+    c->start_reading();
+    co_await r.sleep_for(20ms);
+    const uint64_t w0 = c->writes();
+    for (int i = 0; i < 10; ++i) c->send(ceph::make_message<MCommand>(uuid_d()));
+    co_await r.yield();
+    EXPECT_EQ(c->writes() - w0, 1u);
+    for (int i = 0; i < 400 && got < 10; ++i) co_await r.sleep_for(5ms);
+    EXPECT_EQ(got, 10u);
+
+    std::thread t([&] {
+      for (int i = 0; i < 5; ++i) r.post([c] { c->send(ceph::make_message<MCommand>(uuid_d())); });
+    });
+    t.join();
+    for (int i = 0; i < 400 && got < 15; ++i) co_await r.sleep_for(5ms);
+    EXPECT_EQ(got, 15u);
+    c->close();
+  });
+}
+
+// A message sent just before close() still goes out, as one sent earlier
+// does; and the connection is freed.
+TEST_F(NetTest, CloseSendsWhatWasQueuedAndFreesTheConnection) {
+  run([&]() -> rt::Task<void> {
+    auto c = co_await srv->connect(addr, CEPH_ENTITY_TYPE_OSD);
+    c->start_reading();
+    co_await r.sleep_for(20ms);
+    c->send(ceph::make_message<MCommand>(uuid_d()));
+    c->close();
+    std::weak_ptr<net::Msgr2Conn> w = c;
+    c.reset();
+    for (int i = 0; i < 400 && got < 1; ++i) co_await r.sleep_for(5ms);
+    EXPECT_EQ(got, 1u);
+    co_await r.sleep_for(20ms);
+    EXPECT_TRUE(w.expired());
+  });
+}
+
 TEST_F(NetTest, CloseFreesTheConnection) {
   run([&]() -> rt::Task<void> {
     auto c = co_await srv->connect(addr, CEPH_ENTITY_TYPE_OSD);
