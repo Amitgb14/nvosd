@@ -10,6 +10,7 @@
 
 #include "osd/osd_types.h"
 #include "rt/task.h"
+#include "store/staged.h"
 
 namespace nvosd::osd {
 
@@ -22,7 +23,7 @@ inline constexpr uint32_t kMaxRemovals = 1000;
 // be in the store before it. Other PGs do not wait.
 class PgCommits {
  public:
-  // commit: a coroutine function. A large one must call large_done().
+  // commit: a coroutine function. A large one must call commit_large(), or large_done().
   template <typename F>
   void start(const spg_t& pg, bool large, F commit) {
     auto it = running_.find(pg);
@@ -46,6 +47,19 @@ class PgCommits {
       next.go();
     }
     running_.erase(it);
+  }
+  // What a large one does. Its hold ends once the change is in the store's index:
+  // the PG's next ones come after it from then on, and need not wait for the disk.
+  rt::Task<int> commit_large(store::Store& s, spg_t pg, store::Txn txn, store::Staged how) {
+    bool done = false;
+    txn.on_applied = [&, then = std::move(txn.on_applied)] {
+      if (then) then();
+      done = true;
+      large_done(pg);
+    };
+    const int r = co_await store::commit_staged(s, std::move(txn), std::move(how));
+    if (!done) large_done(pg);  // refused
+    co_return r;
   }
   bool waits(const spg_t& pg) const { return running_.count(pg) > 0; }
 

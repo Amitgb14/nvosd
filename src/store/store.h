@@ -518,6 +518,8 @@ class Store {
   // How full the store is, 0..1: the share of the data region that data and
   // index take (cheap: for every write).
   double used_ratio() const;
+  // For commit_staged(): one at a time in a store.
+  rt::Mutex& staged_turn();
   // Changes StoreOptions::cache_bytes and index_memory.
   void set_memory(uint64_t data_cache, uint64_t index);
 

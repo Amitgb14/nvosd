@@ -1272,22 +1272,15 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
     int r;
     const uint64_t bytes = large ? txn.record_bound() : 0;  // (only a large one gets -E2BIG)
     if (large) {
-      // Once it is in the store's index, the PG's next ones come after it.
-      bool several = false, done = false;
-      txn.on_applied = [&, then = std::move(txn.on_applied)] {
-        if (then) then();
-        done = true;
-        pg_commits_.large_done(pgid);
-      };
+      bool several = false;
       store::Staged how{meta, std::string(infover_key)};
       how.begins = [&] {
         several = true;
         std::cout << "pg " + stringify(pgid) + ": a PG log of up to " + std::to_string(bytes >> 20) +
                          " MiB, written in several transactions\n" << std::flush;
       };
-      r = co_await store::commit_staged(*store_, std::move(txn), how);
+      r = co_await pg_commits_.commit_large(*store_, pgid, std::move(txn), how);
       if (r == 0 && several) std::cout << "pg " + stringify(pgid) + ": the PG log in several transactions: done\n" << std::flush;
-      if (!done) pg_commits_.large_done(pgid);
     } else {
       r = co_await store_->commit(std::move(txn));
     }

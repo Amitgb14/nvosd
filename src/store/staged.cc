@@ -61,6 +61,18 @@ class StagedCommit {
     int whole = -E2BIG;
     if (how_.try_whole) whole = co_await s_.commit(txn);
     if (whole != -E2BIG && whole != -ENOSPC) co_return whole;
+    if (std::none_of(txn.ops_.begin(), txn.ops_.end(), [&](auto& op) { return changes(op, meta); }))
+      co_return whole;  // (a large push, say)
+    // One at a time, to the end of the removals: each has its second copy until
+    // its switch, and many at once would refuse each other for want of space, at
+    // each start of the OSD again. Whoever has the turn waits only for the store.
+    const bool waited = s_.staged_turn().locked();
+    co_await s_.staged_turn().lock();
+    const Turn turn(s_.staged_turn());
+    if (waited && whole == -ENOSPC) {  // those before may have made room
+      whole = co_await s_.commit(txn);
+      if (whole != -E2BIG && whole != -ENOSPC) co_return whole;
+    }
     // The new meta and the list, in pages half full, take some three times txn.
     const StoreStats st = s_.stats();
     const uint64_t more = 3 * txn.record_bound(), used = st.data_bytes_used + st.index_bytes;
@@ -182,6 +194,13 @@ class StagedCommit {
   }
 
  private:
+  struct Turn {  // given back whichever way run() ends
+    explicit Turn(rt::Mutex& m) : m(m) {}
+    ~Turn() { m.unlock(); }
+    Turn(const Turn&) = delete;
+    rt::Mutex& m;
+  };
+
   rt::Task<int> commit(Txn t) {
     int r = co_await s_.commit(std::move(t));
     if (r == 0 && how_.after_commit && !how_.after_commit()) r = -ECANCELED;

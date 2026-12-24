@@ -44,6 +44,8 @@ bool too_large(const Store& s, const Txn& txn);
 // refused here. Else, with nothing changed: -E2BIG, if what is left of txn
 // without changes to meta's omap and removals is too large still, or a single
 // value is; or -ENOSPC.
+// Those that go in several take turns, one at a time in a store: the space for
+// the second copy, and for the removals, is needed once.
 rt::Task<int> commit_staged(Store& s, Txn txn, Staged how);
 
 // At the start, before anyone reads the objects: finishes, or removes, what a

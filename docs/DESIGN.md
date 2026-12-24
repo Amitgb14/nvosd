@@ -706,7 +706,14 @@ keep that rule, and do it in several (`src/store/staged.h`):
   objects that belong to it. What is left under the other name goes at the next
   start. Without space it is refused in step 1, and the old log is there; but
   the OSD stops, as with any commit of a PG that finds no space, until there is
-  room for a second log beside the first (some 40 MiB in the example).
+  room: for the second log beside the first, with the list of divergent objects,
+  and for twice the index as it then is (what the store keeps for a checkpoint).
+  That is much more than the log: 6000 divergent objects, a transaction of some
+  50 MiB, were refused with 105 MiB free.
+- *Several PGs*: an OSD mostly diverges in all its PGs. Each would have its second
+  log before the first one switches, and they would refuse each other, at each
+  start again. So large logs of a core are written one at a time, removals included
+  (`Store::staged_turn()`); only PGs with a large log wait for each other.
 - *Divergent objects* to remove can be too many for step 2. Then their names go
   in a list, made like the log; it counts from step 2 on and is worked off in
   batches, also after a crash, and on a store that is full by then (smaller
