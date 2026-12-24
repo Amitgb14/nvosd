@@ -38,10 +38,11 @@ struct Staged {
   // once that is to be tried again. (Not set, or false: -ENOSPC. All is not as before
   // then: the next start goes on with the removals.) It keeps its turn meanwhile.
   std::function<rt::Task<bool>()> again = {};
-  // Leaves free what the store keeps for commits that nobody can refuse any more
-  // (Store::slack()), in one or in several: -ENOSPC before it takes that. For a PG log, which
-  // can wait. (The switch and the removals may take it.)
-  bool leave_slack = false;
+  // If set: leaves free what the store keeps for commits that nobody can refuse any more
+  // (Store::slack()), and so many bytes besides, asked at each step; in one or in several.
+  // -ENOSPC before it takes that. For a PG log, which can wait. (The switch and the removals
+  // may take it.)
+  std::function<uint64_t()> leave = {};
   // For tests: true: the store has no space for the next step of the removals.
   std::function<bool()> refuse_removal = {};
 };
@@ -53,7 +54,7 @@ bool too_large(const Store& s, const Txn& txn);
 // Like Store::commit(), all or nothing. Nobody else may change txn's objects
 // until it returns (commits called before may still run: it lets them finish).
 // First it is tried in one, as Store::commit() does: what that takes is never
-// refused here (but see Staged::leave_slack). Else, with nothing changed: -E2BIG, if what is left of txn
+// refused here (but see Staged::leave). Else, with nothing changed: -E2BIG, if what is left of txn
 // without changes to meta's omap and removals is too large still, or a single
 // value is; or -ENOSPC.
 // Those that go in several take turns, one at a time in a store: the space for

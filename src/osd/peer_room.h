@@ -109,6 +109,15 @@ class Promises {
     });
     return sum_;
   }
+  // What may be on its way by those that count still: with any share at all a primary may
+  // send one usual write (PeerRoom::check()).
+  uint64_t may_come(Time now) {
+    sum(now);
+    uint64_t n = 0;
+    for (auto& [pg, t] : told_)
+      if (t.bytes) n += std::max(t.bytes, kPeerWrite);
+    return n;
+  }
 
  private:
   struct Told {

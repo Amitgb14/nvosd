@@ -825,7 +825,9 @@ rt::Task<void> Osd::report_loop() {
     }
     r.store = store_->stats();
     r.pgs = pgs_.size();
-    r.room = has_usual_room() && !pg_commits_.short_of_room();
+    // (Not at once for a log that waits: it may wait only for shares to run out, and
+    // the full flag stops the clients of all OSDs.)
+    r.room = has_usual_room() && !pg_commits_.short_of_room(kPromised + std::chrono::seconds(3));
     r.valid = true;
     std::lock_guard l(sh_.report_lock);
     sh_.reports[shard_] = std::move(r);
@@ -1335,6 +1337,9 @@ LogWait Osd::log_wait(spg_t pgid, std::optional<store::Need>* need) {
   w.dropped = [this, pgid] {
     if (PG* pg = find_pg(pgid)) pg->log_dropped();
   };
+  // Not leave_free(): that has one write from every PG in it, and clients fill a store up to
+  // there. Only what primaries may send by a share they were told: in 4 s that is over.
+  w.leave = [this] { return promises_.may_come(rt::Clock::now()); };
   w.say = [pgid](const std::string& what) { std::cerr << "pg " + stringify(pgid) + ": " + what + "\n" << std::flush; };
   return w;
 }
@@ -2531,6 +2536,8 @@ void Osd::say_full() {
 }
 
 int32_t Osd::room_result(spg_t pgid) {
+  // A PG log waits: new shares would keep it out. What was promised before counts on.
+  if (pg_commits_.short_of_room()) return room_to_result(0);
   const uint64_t share = room_share(store_->fullness(), nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio),
                                     store_->data_size(), store_->slack(), pgs_.size());
   promises_.told(pgid, share, rt::Clock::now());

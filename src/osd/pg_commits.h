@@ -3,6 +3,7 @@
 // store has no room for.
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <deque>
 #include <functional>
@@ -61,6 +62,9 @@ struct LogWait {
   // Its log on the disk went (the one in memory did not).
   std::function<void()> dropped = {};
   std::function<void(const std::string&)> say = {};
+  // Bytes that it leaves free besides the store's slack: for writes of other PGs that their
+  // primaries may have logged by now. It is tried again once that is less.
+  std::function<uint64_t()> leave = {};
   // Set when it gives up: what the log takes. Not if that is in, and only removals
   // that belong to it found no space.
   std::optional<store::Need>* need = nullptr;
@@ -145,19 +149,19 @@ class PgCommits {
     const uint64_t bytes = txn.record_bound();
     logs_.insert(pg);
     for (auto& n : running_.at(pg)) n.expected.reset();
-    how.leave_slack = true;  // other PGs' writes that their primaries have logged must go in
+    how.leave = [&w] { return w.leave ? w.leave() : 0; };
     bool switched = false;
     std::optional<rt::Clock::time_point> since;  // it waits
     int r;
     for (;;) {
       // Before the try: what a half made log gives back is no new room.
-      Try t{rt::Clock::now(), room(s), std::max<uint64_t>(1 << 20, bytes / 8)};
+      Try t{rt::Clock::now(), room(s), std::max<uint64_t>(1 << 20, bytes / 8), how.leave ? how.leave() : 0};
       t.last = refused_.count(pg) && t.at >= refused_[pg] + w.limit;
       how.again = [&]() -> rt::Task<bool> {  // (removals after the switch: the log is in)
         switched = true;
         first_refusal(pg, bytes, s, w, &since);
         const Then then = co_await wait(s, pg, w, t, false);
-        t = {rt::Clock::now(), room(s), 1, rt::Clock::now() >= refused_[pg] + w.limit};
+        t = {rt::Clock::now(), room(s), 1, 0, rt::Clock::now() >= refused_[pg] + w.limit};
         co_return then == Then::kAgain;
       };
       bool done = false;
@@ -195,7 +199,7 @@ class PgCommits {
           others.push_back(std::move(n.done));
         }
         txn = store::join_without(std::move(all), meta, kLogKeys, info_without_log);
-        how.leave_slack = false;  // it makes the room
+        how.leave = {};  // it makes the room
         if (w.dropped) w.dropped();
         if (w.say) w.say("the PG is removed: its log is not written");
       }
@@ -205,8 +209,11 @@ class PgCommits {
   }
 
   bool waits(const spg_t& pg) const { return running_.count(pg) > 0; }
-  // A PG log waits for room: clients must not fill the store any further.
-  bool short_of_room() const { return !refused_.empty(); }
+  // A PG log waits for room, for so long at least.
+  bool short_of_room(rt::Clock::duration since = {}) const {
+    const auto now = rt::Clock::now();
+    return std::any_of(refused_.begin(), refused_.end(), [&](auto& r) { return now - r.second >= since; });
+  }
   // One of this PG is on its way. What comes behind it must not be announced to the store: the
   // log would have to leave room for it, and once that waits it would hold up the deletes that
   // make the room (Store::admit()).
@@ -224,6 +231,7 @@ class PgCommits {
   struct Try {
     rt::Clock::time_point at;
     uint64_t room, more;  // free then; tried again with so much more
+    uint64_t left = 0;    // LogWait::leave() then
     bool last = false;    // it was at the limit
   };
   enum class Then { kAgain, kGiveUp, kStop, kDrop };
@@ -268,7 +276,10 @@ class PgCommits {
       if (t.last) co_return Then::kGiveUp;
       const auto now = rt::Clock::now();
       if (now >= end || now >= t.at + w.every) co_return Then::kAgain;
-      if (now >= t.at + w.pause && room(s) >= t.room + t.more) co_return Then::kAgain;
+      if (now >= t.at + w.pause) {
+        const uint64_t left = t.left && w.leave ? w.leave() : 0;
+        if (room(s) + t.left >= t.room + left + t.more || (t.left && !left)) co_return Then::kAgain;
+      }
       co_await rt::Reactor::current().sleep_for(w.poll);
     }
   }

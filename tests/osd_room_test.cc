@@ -566,6 +566,12 @@ TEST(Promises, OneForEachPgAndNotForLong) {
   p.told(2, 9, t0 + keep);
   EXPECT_EQ(p.at_most(), 16u);
   EXPECT_EQ(p.sum(t0 + keep + keep / 2), 9u);
+  using nvosd::osd::kPeerWrite;
+  p.told(3, 0, t0 + keep);  // "full": it sends nothing
+  p.told(4, 3 * kPeerWrite, t0 + keep);
+  EXPECT_EQ(p.may_come(t0 + keep), 4 * kPeerWrite);  // (9 bytes are a share: one write)
+  EXPECT_EQ(p.may_come(t0 + 2 * keep), 0u);
+  p.told(2, 9, t0 + keep);
   p.drop(2);
   EXPECT_EQ(p.sum(t0 + keep), 0u);
   EXPECT_EQ(p.at_most(), 0u);

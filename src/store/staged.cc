@@ -212,11 +212,14 @@ class StagedCommit {
 
   // What adds the new omap: all of txn at once, or a step of the second copy.
   rt::Task<int> commit_new(Txn t) {
-    if (how_.leave_slack) {
+    if (how_.leave) {
       const Need n = co_await s_.need(t);
       // (What only frees need not ask, and must not: it would wait for all that is announced.)
-      if (!n.frees())
-        if (int r = co_await s_.admit(n); r < 0) co_return r;
+      if (!n.frees()) {
+        Need all = n;
+        all.blocks += (how_.leave() + 4095) / 4096;
+        if (int r = co_await s_.admit(all); r < 0) co_return r;
+      }
       t.need = n;
     }
     co_return co_await s_.commit(std::move(t));

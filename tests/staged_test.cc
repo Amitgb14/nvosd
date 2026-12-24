@@ -1708,6 +1708,89 @@ TEST_P(BesideLogTest, WhatOthersHaveLoggedGoesIn) {
   EXPECT_GT(refused_logs, 0) << "this tests nothing";
 }
 
+// The same with all the writes that this OSD has promised to take: far more than the slack. They
+// come late in the log, when it was refused, or when it is in. Once the promises
+// are over, a log that fits without them goes in.
+class PromisedTest : public LogWaitTest, public ::testing::WithParamInterface<bool> {};
+INSTANTIATE_TEST_SUITE_P(InOne, PromisedTest, ::testing::Bool());
+TEST_P(PromisedTest, GoesInBesideALog) {
+  const bool one = GetParam();
+  constexpr int kPgs = 4;
+  if (one) opts.log_size = 128 << 20;
+  wait.every = std::chrono::minutes(10);  // (only the promises' end has it tried again)
+  wait.limit = std::chrono::minutes(2);
+  int at_once = 0, later = 0, never = 0, lost = 0, sent = 0;
+  const std::vector<int> sizes = one ? std::vector<int>{4000, 10000, 11500, 12000, 12400, 12800, 13200}
+                                     : std::vector<int>{3000, 8000, 11000, 12800, 13600, 18000};
+  for (const int entries : sizes) {
+    int steps = 0, all = 0;
+    for (const bool dry : {true, false}) run([&]() -> rt::Task<void> {  // dry: how many steps it has
+      said.clear();
+      auto s = co_await make(one ? 384 << 20 : 256 << 20);
+      co_await fill(*s, 60 << 20);
+      osd::Promises<int> promises;
+      rt::Clock::duration skew{};
+      const uint64_t share = osd::room_share(s->fullness(), 0.97, s->data_size(), s->slack(), kPgs);
+      if (!dry)
+        for (int pg = 0; pg < kPgs; ++pg) promises.told(pg, share, rt::Clock::now());
+      wait.leave = [&] { return promises.may_come(rt::Clock::now() + skew); };
+      bool came = dry;
+      auto writes = [&] {
+        if (std::exchange(came, true)) return;
+        for (int n = 0; n < kPgs * int(share >> 20); ++n) {
+          ++running, ++sent;
+          rt::spawn_fn([&, n]() -> rt::Task<void> {
+            Txn t;
+            t.write(fill_name(100000 + n), 0, bl(std::string(1 << 20, 'w')));
+            if (co_await s->commit(std::move(t)) != 0) ++lost;
+            --running;
+          });
+        }
+      };
+      osd::PgCommits c;
+      Result a;
+      Staged how;
+      steps = 0;
+      how.after_commit = [&] {
+        if (++steps == all - 2) writes();
+        return true;
+      };
+      how.try_whole = one;
+      if (dry) wait.limit = ms(0);
+      else wait.limit = std::chrono::minutes(2);
+      start(c, *s, kPg, 'a', log_txn(entries, 0, 0, "1", 1000), true, &a, how);
+      co_await until([&] { return a.r != 1 || c.refused(kPg); });
+      if (dry) {
+        co_await all_done();
+        all = steps;
+        co_return;
+      }
+      const bool waited = a.r == 1;
+      writes();
+      co_await until([&] { return running == int(a.r == 1); });
+      if (a.r == 1) {
+        skew = osd::kPromised;  // they are over
+        // Does it fit now, beside what came? Then it goes in; else it waits on.
+        for (int i = 0; i < 1500 && a.r == 1; ++i) co_await pass(ms(1));
+      }
+      if (a.r == 0) ++(waited ? later : at_once);
+      else ++never;
+      std::cerr << entries << " entries: " << (a.r == 0 ? waited ? "in, later" : "in" : "waits") << ", lost " << lost
+                << " of " << sent << "\n";
+      stopping = true;
+      co_await all_done();
+      stopping = false;
+      EXPECT_EQ(s->stats().ckpt_over, 0u);
+    });
+  }
+  EXPECT_EQ(lost, 0);
+  EXPECT_GT(sent, 10);
+  EXPECT_GT(at_once, 0);
+  EXPECT_GT(later, 0) << "waits on though the promises are over";
+  EXPECT_GT(never, 0) << "this tests nothing";
+  wait.leave = {};
+}
+
 // What takes the place of the log of a PG that is removed makes the room: it may take
 // what the log has to leave.
 TEST_F(LogWaitTest, ARemovalNeedNotLeaveTheSlack) {

@@ -53,6 +53,10 @@ struct OsdTest {
   static bool may_boot(Osd& o) { return o.may_boot(); }
   static bool is_short(Osd& o) { return o.sh_.short_cores > 0; }
   static bool log_waits(Osd& o) { return o.pg_commits_.short_of_room(); }
+  static int32_t room_result(Osd& o, spg_t pg) { return o.room_result(pg); }
+  static uint64_t leave_free(Osd& o) { return o.leave_free(); }
+  static uint64_t promised(Osd& o) { return o.promises_.may_come(rt::Clock::now()); }
+  static bool says_full(Osd& o) { return o.pg_commits_.short_of_room(kPromised + 3s); }
   static net::Msgr2Server& server(Osd& o) { return *o.server_; }
 };
 
@@ -88,7 +92,7 @@ class RemovalTest : public ::testing::Test {
     cfg.store_opts = {.durability = store::Durability::kLab, .log_size = log_size};
     bool done = false;
     rt::spawn_fn([&]() -> rt::Task<void> {
-      EXPECT_EQ(co_await store::Store::mkfs(cfg.store_path, 64 << 20, cfg.store_opts), 0);
+      EXPECT_EQ(co_await store::Store::mkfs(cfg.store_path, store_size, cfg.store_opts), 0);
       if (before) {
         std::string e;
         auto s = co_await store::Store::open(cfg.store_path, cfg.store_opts, &e);
@@ -244,7 +248,7 @@ class RemovalTest : public ::testing::Test {
   };
   std::vector<Fd> ends;
   net::ClientBudget budget{1};
-  uint64_t log_size = 4 << 20;
+  uint64_t log_size = 4 << 20, store_size = 64 << 20;
   std::function<void(OsdConfig&)> configure;
   TempFile file;
   rt::Reactor r;
@@ -737,6 +741,48 @@ TEST_F(LogRoomTest, TheInfoDuringTheRemovalHasNoLog) {
     EXPECT_EQ(i.log_tail, i.last_update);
     EXPECT_EQ(i.last_backfill, hobject_t());
     EXPECT_EQ(entries_on_disk(), 0u);
+  });
+}
+
+// Clients have filled the store as far as they may, and shares are out. A log that fits in what
+// they leave free waits for the shares to run out, not for its 2 minutes, and the OSD does
+// not say that it is full. Clients go on after it.
+TEST_F(LogRoomTest, OnAStoreThatClientsHaveFilled) {
+  constexpr int log_entries = 1400;
+  store_size = 256 << 20;
+  run([&]() -> rt::Task<void> {
+    change_and_apply({1, 0}, 1);
+    log_from_primary(50);
+    EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 50; })) << state();
+    int32_t got = 0;
+    for (int n = 0;; ++n) {
+      store::Txn t;
+      ceph::bufferlist v;
+      v.append(std::string(1 << 20, 'v'));
+      t.write(ghobject_t(mine(n)), 0, v);
+      store::Need need = co_await osd->store().need(t);
+      got = std::max(got, OsdTest::room_result(*osd, pg));  // (the last share is what it goes by)
+      if (co_await osd->store().admit(beside(need, OsdTest::leave_free(*osd))) != 0) break;
+      EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+    }
+    EXPECT_GT(got, 1);
+    if (!OsdTest::promised(*osd)) ADD_FAILURE() << "this tests nothing";
+    change_and_apply({1}, 1);
+    change_and_apply({1, 0}, 1);
+    const auto t0 = rt::Clock::now();
+    log_from_primary(log_entries);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::log_waits(*osd); })) << state() << " " << entries_on_disk();
+    EXPECT_EQ(OsdTest::room_result(*osd, pg), 1) << "a new share, which keeps the log out";
+    EXPECT_GT(OsdTest::promised(*osd), 0u) << "forgot what may be on its way";
+    bool full = false;
+    while (OsdTest::log_waits(*osd) && rt::Clock::now() - t0 < 20s) {
+      full |= OsdTest::says_full(*osd);
+      co_await r.sleep_for(10ms);
+    }
+    std::cerr << "the log was in after " << std::chrono::duration<double>(rt::Clock::now() - t0).count() << " s\n";
+    EXPECT_LT(rt::Clock::now() - t0, 8s);
+    EXPECT_TRUE(co_await until([&] { return entries_on_disk() == size_t(log_entries); })) << entries_on_disk();
+    EXPECT_FALSE(full);
   });
 }
 

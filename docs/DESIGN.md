@@ -883,17 +883,20 @@ keep that rule, and do it in several (`src/store/staged.h`):
   takes a log over a quarter of the core's store log: long object names with small cores
   or 16 and more. 10,000 entries with names of 2 KiB fit in one record of the default
   store log.
-- *What it leaves free*: the store's slack (`Staged::leave_slack`), like clients' writes and
-  recovery. A replica must commit what its primary has logged, and takes it from there: the
+- *What it leaves free*: the store's slack, and what this core has promised to other primaries
+  in the last 4 s (`Staged::leave`), a usual write for each at least. A replica must commit what its primary has logged, and takes it from there: the
   OSD stopped when the second log had used it up. So a log that can wait is refused with a
   little more space free than it would fit in, also if it goes in one record. The switch, the
-  removals, and what takes a log's place when its PG is removed may take the slack.
+  removals, and what takes a log's place when its PG is removed may take the slack. It does
+  not leave one write free for every PG, as clients and recovery do: it would find no
+  room on any store that clients have filled. While it waits the core promises nothing new, so
+  the promises run out, and it is tried again then: some 5 s later.
 - *Then the PG waits* (`LogWait` in `src/osd/pg_commits.h`), at most 2 minutes from its
   first refusal. The same transaction is tried again when there is more room, once a
   minute, and at the end. Nothing in memory goes back for it: to all others it is a
   commit that takes long, and what counts as on the disk is only told after a commit. The
   PG's later transactions wait behind it, so a new interval gives it no more time. The OSD
-  says that it is full meanwhile (OSD_FULL), so clients stop filling it. Only logs of 1 MiB
+  says that it is full once that takes 7 s (OSD_FULL), so clients stop filling it. Only logs of 1 MiB
   and more wait, and only for space; any other commit that fails stops the OSD.
 - *Why not for ever*: a PG is active once all its OSDs have the log. An OSD that is up and
   waits keeps the PG out of service on all of them; one that is down does not. So at the
@@ -934,7 +937,9 @@ keep that rule, and do it in several (`src/store/staged.h`):
   256 MiB was refused at 51% full.) 7600 such objects then need 93% of that core.
 - *Order*: the PG's later transactions wait until it is done (`PgCommits`);
   other PGs go on. What waits counts for the store's room as if it were being
-  committed (`Store::announce()`), or others would take it.
+  committed (`Store::announce()`), or others would take it. Not behind a PG log of 1 MiB
+  and more: that would have to leave the room free, and while it waits for some, so would the
+  deletes that make it.
 - *Formats*: none changes. An older build reads the log, old or new. It ignores
   a half made one, which takes space until a newer build starts. Only when an OSD
   is killed while it works off a list is there no way back at once: an older
