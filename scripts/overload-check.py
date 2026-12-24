@@ -10,9 +10,10 @@
 #        in replies of 4 MiB, data and omap, and is stopped (SIGSTOP) before it reads the
 #        replies. Goes on after SECONDS: every read must come back right
 #   overload-check.py names POOL PREFIX N DATA   writes PREFIX.0 to PREFIX.N-1
-#   overload-check.py order POOL PREFIX N   writes to all of these, which cannot
-#        be done yet. Until they are, numbers are appended to other objects without
-#        a break: each must be there in the end, once and in order
+#   overload-check.py order POOL PREFIX N MOST   writes to all of these, which
+#        cannot be done yet. Until they are (240 s at most), numbers are appended to
+#        other objects without a break, MOST under way at once: each must be there in
+#        the end, once and in order
 import os, signal, sys, threading, time
 import rados
 
@@ -20,10 +21,12 @@ what, pool = sys.argv[1:3]
 OBJECTS, PIECE = 8, 256 << 10
 
 
-def client():
+def client(**more):
     c = rados.Rados(conffile="/etc/ceph/ceph.conf")
     c.conf_set("objecter_inflight_ops", "1000000")
     c.conf_set("objecter_inflight_op_bytes", str(64 << 30))
+    for k, v in more.items():
+        c.conf_set(k, v)
     c.connect()
     return c, c.open_ioctx(pool)
 
@@ -70,11 +73,21 @@ def hold(i):
 
 
 def order():  # (pool with one PG)
-    prefix, n = sys.argv[3], int(sys.argv[4])
-    c, io = client()
+    prefix, n, most = sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+    # As over a slow network: what an OSD says is heard up to 20 ms later, still in
+    # order. So the client sends more before it hears that it is to wait, or may go on.
+    c, io = client(ms_inject_delay_type="osd", ms_inject_delay_max="0.02", ms_inject_delay_probability="1")
     streams, sent, wrong, stop = 16, 0, [], threading.Event()
+    # The even ones from the start: they, too, are then missing on the OSD that is
+    # away. The odd ones only once the client waits, so that they are whole on every
+    # OSD: an append to one need not wait for its recovery.
+    # (The fault of a client with backoffs for a PG and for its objects at once shows
+    # here only now and then: one run of three. osd_held_test always shows it.)
+    count, kinds = [0] * streams, [range(0, streams, 2)]
     # The client numbers its ops as they are submitted (the tid in their request id).
     ids, last, one = {}, 0, threading.Lock()
+    # Not the client's own limit (objecter_inflight_ops): the writes that wait count for that, too.
+    room, give_up, full = threading.Semaphore(most), time.time() + 240, []
 
     def submit(key, op, *args):
         nonlocal last
@@ -86,9 +99,16 @@ def order():  # (pool with one PG)
     def appends():
         nonlocal sent
         done = []
-        while not stop.is_set():
-            k, n = sent % streams, sent // streams
-            done.append(submit((k, n), io.aio_append, f"stream.{k}", b"%09d\n" % n))
+        while not stop.is_set() and time.time() < give_up:
+            if not room.acquire(blocking=False):
+                full.append(sent)
+                room.acquire(timeout=0.5) and room.release()
+                continue
+            now = kinds[-1]
+            k = now[sent % len(now)]
+            n = count[k]
+            count[k] += 1
+            done.append(submit((k, n), io.aio_append, f"stream.{k}", b"%09d\n" % n, lambda _: room.release()))
             sent += 1
             if sent % 8 == 0:
                 time.sleep(0.002)
@@ -97,18 +117,20 @@ def order():  # (pool with one PG)
             if d.get_return_value() != 0:
                 wrong.append(d.get_return_value())
 
-    for k in range(streams):
-        submit((k, None), io.write_full, f"stream.{k}", b"")
     t = threading.Thread(target=appends)
     t.start()
     time.sleep(1)
     writes = [submit((prefix, k), io.aio_write_full, f"{prefix}.{k}", b"last %d" % k) for k in range(n)]
+    time.sleep(2)
+    kinds.append(range(streams))
     print("writes queued", flush=True)
     for d in writes:
         d.wait_for_complete()
         if d.get_return_value() != 0:
             wrong.append(d.get_return_value())
     print("writes done", flush=True)
+    if full:
+        wrong.append(f"no room for more appends after {full[0]}: nothing new was sent while the client waited")
     time.sleep(3)
     stop.set()
     t.join()
@@ -117,7 +139,7 @@ def order():  # (pool with one PG)
         size = io.stat(f"stream.{k}")[0]
         data = b"".join(io.read(f"stream.{k}", 1 << 20, at) for at in range(0, size, 1 << 20))
         got = [int(x) for x in data.split()]
-        want = list(range(len(range(k, sent, streams))))
+        want = list(range(count[k]))
         if got != want:
             at = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
             wrong.append(f"stream.{k}: {len(got)} of {len(want)}, from {at} on: {got[at:at + 6]}")
@@ -129,7 +151,7 @@ def order():  # (pool with one PG)
                     print(f"doubled: stream.{k} number {x} at offsets {at}, {ids.get((k, x))}", flush=True)
             for x in sorted(set(want) - set(where)):
                 print(f"lost: stream.{k} number {x}, {ids[k, x]}", flush=True)
-    print(f"{sent} appends in {streams} objects, {n} writes; {len(wrong)} wrong: {wrong[:4]}", flush=True)
+    print(f"{sent} appends in {streams} objects, {most} at once, {n} writes; {len(wrong)} wrong: {wrong[:4]}", flush=True)
     return not wrong
 
 

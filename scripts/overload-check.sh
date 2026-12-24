@@ -67,6 +67,8 @@ clean_up() {
   podman exec nvosd-mon pkill -9 -f overload-check.py
   c config rm osd osd_client_message_cap
   c config rm osd osd_client_message_size_cap
+  c config rm osd osd_max_pg_log_entries
+  c config rm osd osd_target_pg_log_entries_per_osd
   for p in nvheld nvlive nvorder; do c osd pool rm $p $p --yes-i-really-really-mean-it; done
 } >/dev/null 2>&1
 trap 'clean_up || true' EXIT
@@ -144,6 +146,9 @@ if want order; then
   # Objects that no OSD of the PG has (as in m4-check.sh absent): more than a
   # client is told to wait for one by one (64), so in the end with the whole PG.
   T=build/nvosd/tools/store/nvosd-store N=80
+  # A long log: room for all that the client has under way (see below).
+  c config set osd osd_max_pg_log_entries 400000 >/dev/null
+  c config set osd osd_target_pg_log_entries_per_osd 400000000 >/dev/null
   c osd pool create nvorder 1 1 replicated "$rule" --autoscale-mode=off >/dev/null 2>&1
   c osd pool set nvorder size 3 >/dev/null 2>&1
   c osd pool set nvorder min_size 1 >/dev/null 2>&1
@@ -161,11 +166,37 @@ sys.exit(not (p["acting"] == json.loads(sys.argv[1]) and "active" in p["state"])
     done
     fail "order: $id.0 is not served by $*"
   }
+  # The entries that the PG's log keeps, by the OSD of the three that keeps the
+  # fewest: what an OSD may have for all of its PGs, shared by them, within limits.
+  log_length() {
+    local all min max o n len least=
+    all=$(c config get osd osd_target_pg_log_entries_per_osd)
+    min=$(c config get osd osd_min_pg_log_entries) max=$(c config get osd osd_max_pg_log_entries)
+    for o in "$prim" "$r1" "$r2"; do
+      n=$(c pg ls-by-osd "$o" -f json 2>/dev/null | python3 -I -c 'import json, sys; print(len(json.load(sys.stdin)["pg_stats"]))')
+      ((n > 0)) || return 1
+      len=$((all > 0 ? all / n : min))
+      ((len <= max)) || len=$max
+      ((len >= min)) || len=$min
+      [[ $least && $least -le $len ]] || least=$len
+    done
+    echo "$least"
+  }
+  logged() { c pg ls-by-pool nvorder -f json 2>/dev/null | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["pg_stats"][0]["log_size"])'; }
   osd_stop() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; stopped="${stopped:-} $1"; }
   osd_start() {
     scripts/test-cluster.sh nvosd-start "$1" >/dev/null || fail "osd.$1 start"
     stopped=$(tr ' ' '\n' <<<"$stopped" | grep -vx "$1" | tr '\n' ' ')
   }
+  # The appends under way: a quarter of that at most. After an interval change a
+  # client sends all that is not answered again, and one of them that was done already
+  # is known by its entry in the log. When more writes than the log holds run before
+  # it, it is done twice, on any build: that is #131, not what is looked for here. But
+  # there have to be enough for new ones to be sent all the time that the client
+  # waits, and just when it is told to go on (overload-check.py fails if not).
+  len=$(log_length) && ((len >= 40)) || fail "order: how long is the log of $id.0? (${len:-})"
+  most=$((len / 4))
+  py names nvorder stream 16 "" || fail "order: objects to append to"
   py names nvorder lost $N first || fail "order: writes"
   osd_stop "$prim"
   serving "$r1" "$r2"
@@ -181,7 +212,7 @@ sys.exit(not (p["acting"] == json.loads(sys.argv[1]) and "active" in p["state"])
   serving "$prim" "$r1"
   c config set osd osd_client_message_cap 16 >/dev/null
   sleep 3
-  py order nvorder lost $N >build/overload.order 2>&1 &
+  py order nvorder lost $N $most >build/overload.order 2>&1 &
   h=$!
   for _ in $(seq 60); do grep -q "writes queued" build/overload.order && break; sleep 0.5; done
   sleep 5
@@ -191,6 +222,11 @@ sys.exit(not (p["acting"] == json.loads(sys.argv[1]) and "active" in p["state"])
   wait $h || fail "order: $(tail -60 build/overload.order)"
   c config rm osd osd_client_message_cap >/dev/null
   wait_clean
-  echo "ok   writes in order after the client was told to wait with objects and their PG ($(tail -1 build/overload.order); $told)"
+  # Does it keep that many, or all there were? (The OSDs report it every few seconds.)
+  sent=$(tail -1 build/overload.order | cut -d' ' -f1)
+  need=$((sent < len ? sent : len))
+  for _ in $(seq 30); do has=$(logged || echo 0); ((has >= need)) && break; sleep 1; done
+  ((has >= need)) || fail "order: the log of $id.0 has $has entries, not $need: $most appends at once may be too many"
+  echo "ok   writes in order after the client was told to wait with objects and their PG ($(tail -1 build/overload.order); $told; log of $has entries)"
 fi
 echo "Overload check passed"

@@ -266,7 +266,7 @@ nobody has yet run them from scratch on another machine.
 | Fencing | `scripts/fence-check.sh` | an RBD image's lock is taken over while its owner writes, or wakes up later: none of its writes land in the new owner's data; the same with a lock that an older build stored; ops that wait in the OSD when the blocklist entry comes; every kind of op and entry; a client that reconnects keeps its address and its lock |
 | RBD | `scripts/m3-check.sh` (pools `nvrbd`, `nvsnap`) | librbd, locks, watch/notify, snapshots |
 | Write limits | `scripts/limits-check.sh` | writes that no store's log takes are refused, every OSD stays up; an object with more omap than a log record is recovered, backfilled and scrubbed. Smallest log per core, with room for that object twice: `quickstart.sh --size 6 --cores 16` |
-| Overload | `scripts/overload-check.sh` | 2 GiB of writes for inactive PGs, 4 GiB of replies to clients that do not read: every OSD's memory stays bounded, others are served, no OSD is marked down, and in the end every op is done; also with the caps changed at runtime; writes stay in order when a client is told to wait with many objects, then with their PG. By itself: `net_budget_test`, `net_test`, `osd_held_test` |
+| Overload | `scripts/overload-check.sh` | 2 GiB of writes for inactive PGs, 4 GiB of replies to clients that do not read: every OSD's memory stays bounded, others are served, no OSD is marked down, and in the end every op is done; also with the caps changed at runtime; appends are done once and in order when a client is told to wait with many objects, then with their PG (with fewer under way than the PG log holds: #131). By itself: `net_budget_test`, `net_test`, `osd_held_test` |
 | Different logs | `scripts/small-log-check.sh OLD_NVOSD_OSD` | an object that one OSD's log cannot take: backfill, recovery and repair go on with the others. Needs a build from before the limits, and a cluster of `quickstart.sh --size 3 --cores 1` |
 | Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9 of one OSD and of all at once, scrub, a primary with unreadable copies, client reads of damaged copies, a recovery source without the object, resent writes, thrash (with `mon_osd_min_down_reporters` at 1 meanwhile, put back after); every object checked against a model. With `M4_CUT=100` the OSDs also cut the connections between them at random meanwhile |
 | PG log size | `scripts/pg-log-check.sh` (`quickstart.sh --size 2 --cores 8`) | logs of thousands of entries with names of 2 KiB, on the smallest store log: merged by a replica and by a primary, divergent, written while the OSD is killed; and a backfill that removes 9000 objects |
@@ -799,6 +799,12 @@ monitors and managers never wait for clients (`net/msgr2.h`, `ClientLimits`).
 - **An op that runs** when its client is told to wait may end, but not start again:
   if the interval changed under it, it is dropped, even when the client may go on by
   then. The client sends it again, after older ones that were dropped.
+- **Not solved: a write done twice (#131).** A write that was done, but not answered
+  when the interval changed, is sent again and known by its entry in the PG log. If
+  more writes than the log holds run before it is looked up, it is done once more: a
+  doubled append, for example. `ceph-osd` has the same limit. Backoffs make it more
+  likely: a client that waits sends its ops later, and an op that it was told to keep
+  is dropped before it is looked up, while others write on.
 - **Watches** of a client that was told to wait, and has acknowledged it, do not time
   out while it is connected: it keeps its pings, too.
 - **A closed connection** takes its held ops with it, also those that wait for a
