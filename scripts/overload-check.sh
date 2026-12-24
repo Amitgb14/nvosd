@@ -6,10 +6,11 @@
 # are 500 MB for messages, and as much for replies), clients of other PGs are
 # served meanwhile, no OSD is marked down, and in the end every op is done, and
 # done right. Also with the cap changed at runtime, and lowered below what is
-# held already. About five minutes. The OSDs need two cores or more (quickstart.sh
+# held already. And a client that is told to wait with many objects and then with
+# their whole PG has its writes done in order. About six minutes. The OSDs need two cores or more (quickstart.sh
 # --cores 2): a client's ops then wait on several cores of an OSD at once.
-#   scripts/overload-check.sh [inactive] [stopped] [cap]
-# Makes and deletes the pools nvheld and nvlive.
+#   scripts/overload-check.sh [inactive] [stopped] [cap] [order]
+# Makes and deletes the pools nvheld, nvlive and nvorder.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 MORE=${OVERLOAD_MORE:-1000}  # MiB an OSD may grow by
@@ -22,7 +23,7 @@ for o in "${OSDS[@]}"; do
   n=$(grep -oE '[0-9]+ cores?\b' "build/osd$o.log" | tail -1 | tr -dc 0-9)
   ((${n:-0} >= 2)) || fail "osd.$o has ${n:-?} core(s): at least 2 are needed"
 done
-PARTS=("$@"); [[ $# -gt 0 ]] || PARTS=(inactive stopped cap)
+PARTS=("$@"); [[ $# -gt 0 ]] || PARTS=(inactive stopped cap order)
 want() { [[ " ${PARTS[*]} " == *" $1 "* ]]; }
 rss() { awk '/^VmRSS/ {print int($2 / 1024)}' "/proc/$(cat "build/osd$1.pid")/status" 2>/dev/null || echo 0; }
 wait_clean() {
@@ -62,11 +63,11 @@ stop_watching() {
 }
 clean_up() {
   [[ -z ${watcher:-} ]] || kill "$watcher" 2>/dev/null
-  [[ -z ${stopped:-} ]] || scripts/test-cluster.sh nvosd-start "$stopped"
+  for o in ${stopped:-}; do scripts/test-cluster.sh nvosd-start "$o"; done
   podman exec nvosd-mon pkill -9 -f overload-check.py
   c config rm osd osd_client_message_cap
   c config rm osd osd_client_message_size_cap
-  for p in nvheld nvlive; do c osd pool rm $p $p --yes-i-really-really-mean-it; done
+  for p in nvheld nvlive nvorder; do c osd pool rm $p $p --yes-i-really-really-mean-it; done
 } >/dev/null 2>&1
 trap 'clean_up || true' EXIT
 clean_up || true
@@ -138,5 +139,58 @@ if want cap; then
   sleep 3
   py live nvlive 3 || fail "no caps"
   echo "ok   caps changed at runtime"
+fi
+if want order; then
+  # Objects that no OSD of the PG has (as in m4-check.sh absent): more than a
+  # client is told to wait for one by one (64), so in the end with the whole PG.
+  T=build/nvosd/tools/store/nvosd-store N=80
+  c osd pool create nvorder 1 1 replicated "$rule" --autoscale-mode=off >/dev/null 2>&1
+  c osd pool set nvorder size 3 >/dev/null 2>&1
+  c osd pool set nvorder min_size 1 >/dev/null 2>&1
+  wait_clean
+  id=$(c osd pool ls detail | awk '$3 == "\x27nvorder\x27" {print $2}')
+  read -r prim r1 r2 < <(c pg map "$id.0" | sed 's/.*acting \[\([0-9]*\),\([0-9]*\),\([0-9]*\)\].*/\1 \2 \3/')
+  serving() {  # serving OSD...: the PG is active with these
+    local want="[$*]"
+    for _ in $(seq 60); do
+      c pg ls-by-pool nvorder -f json 2>/dev/null | python3 -I -c '
+import json, sys
+p = json.load(sys.stdin)["pg_stats"][0]
+sys.exit(not (p["acting"] == json.loads(sys.argv[1]) and "active" in p["state"]))' "${want// /,}" && return 0
+      sleep 1
+    done
+    fail "order: $id.0 is not served by $*"
+  }
+  osd_stop() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; stopped="${stopped:-} $1"; }
+  osd_start() {
+    scripts/test-cluster.sh nvosd-start "$1" >/dev/null || fail "osd.$1 start"
+    stopped=$(tr ' ' '\n' <<<"$stopped" | grep -vx "$1" | tr '\n' ' ')
+  }
+  py names nvorder lost $N first || fail "order: writes"
+  osd_stop "$prim"
+  serving "$r1" "$r2"
+  py names nvorder lost $N second || fail "order: writes without osd.$prim"
+  osd_stop "$r1"
+  for k in $(seq 0 $((N - 1))); do
+    "$T" "build/cluster/osd/$r1/block" rm "$id" "lost.$k" >/dev/null || fail "order: rm of lost.$k on osd.$r1"
+  done
+  osd_start "$r1"
+  serving "$r1" "$r2"
+  osd_stop "$r2"
+  osd_start "$prim"
+  serving "$prim" "$r1"
+  c config set osd osd_client_message_cap 16 >/dev/null
+  sleep 3
+  py order nvorder lost $N >build/overload.order 2>&1 &
+  h=$!
+  for _ in $(seq 60); do grep -q "writes queued" build/overload.order && break; sleep 0.5; done
+  sleep 5
+  grep -q "writes done" build/overload.order && fail "order: the writes did not wait"
+  told=$(grep -oE "clients told to wait: [0-9]+" "build/osd$prim.log" | tail -1) || fail "order: no client was told to wait"
+  osd_start "$r2"
+  wait $h || fail "order: $(tail -3 build/overload.order)"
+  c config rm osd osd_client_message_cap >/dev/null
+  wait_clean
+  echo "ok   writes in order after the client was told to wait with objects and their PG ($(tail -1 build/overload.order); $told)"
 fi
 echo "Overload check passed"

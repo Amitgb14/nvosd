@@ -9,7 +9,11 @@
 #   overload-check.py stopped POOL CLIENTS SECONDS   each client asks for 1 GiB
 #        in replies of 4 MiB, data and omap, and is stopped (SIGSTOP) before it reads the
 #        replies. Goes on after SECONDS: every read must come back right
-import os, signal, sys, time
+#   overload-check.py names POOL PREFIX N DATA   writes PREFIX.0 to PREFIX.N-1
+#   overload-check.py order POOL PREFIX N   writes to all of these, which cannot
+#        be done yet. Until they are, numbers are appended to other objects without
+#        a break: each must be there in the end, once and in order
+import os, signal, sys, threading, time
 import rados
 
 what, pool = sys.argv[1:3]
@@ -65,6 +69,52 @@ def hold(i):
     return bool(bad)
 
 
+def order():  # (pool with one PG)
+    prefix, n = sys.argv[3], int(sys.argv[4])
+    c, io = client()
+    streams, sent, wrong, stop = 16, 0, [], threading.Event()
+
+    def appends():
+        nonlocal sent
+        done = []
+        while not stop.is_set():
+            done.append(io.aio_append(f"stream.{sent % streams}", b"%09d\n" % (sent // streams)))
+            sent += 1
+            if sent % 8 == 0:
+                time.sleep(0.002)
+        for d in done:
+            d.wait_for_complete()
+            if d.get_return_value() != 0:
+                wrong.append(d.get_return_value())
+
+    for k in range(streams):
+        io.write_full(f"stream.{k}", b"")
+    t = threading.Thread(target=appends)
+    t.start()
+    time.sleep(1)
+    writes = [io.aio_write_full(f"{prefix}.{k}", b"last %d" % k) for k in range(n)]
+    print("writes queued", flush=True)
+    for d in writes:
+        d.wait_for_complete()
+        if d.get_return_value() != 0:
+            wrong.append(d.get_return_value())
+    print("writes done", flush=True)
+    time.sleep(3)
+    stop.set()
+    t.join()
+    wrong += [f"{prefix}.{k}" for k in range(n) if io.read(f"{prefix}.{k}") != b"last %d" % k]
+    for k in range(streams):
+        size = io.stat(f"stream.{k}")[0]
+        data = b"".join(io.read(f"stream.{k}", 1 << 20, at) for at in range(0, size, 1 << 20))
+        got = [int(x) for x in data.split()]
+        want = list(range(len(range(k, sent, streams))))
+        if got != want:
+            at = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
+            wrong.append(f"stream.{k}: {len(got)} of {len(want)}, from {at} on: {got[at:at + 6]}")
+    print(f"{sent} appends in {streams} objects, {n} writes; {len(wrong)} wrong: {wrong[:4]}", flush=True)
+    return not wrong
+
+
 def live():
     c, io = client()
     end, n, slowest = time.time() + float(sys.argv[3]), 0, 0
@@ -118,6 +168,14 @@ def reader(i):
 
 if what == "hold":
     ok = wait(fork(int(sys.argv[3]), hold))
+elif what == "names":
+    c, io = client()
+    for d in [io.aio_write_full(f"{sys.argv[3]}.{k}", b"%s" % sys.argv[5].encode()) for k in range(int(sys.argv[4]))]:
+        d.wait_for_complete()
+        assert d.get_return_value() == 0
+    ok = True
+elif what == "order":
+    ok = order()
 elif what == "live":
     live()
 else:
