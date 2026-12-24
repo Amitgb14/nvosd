@@ -15,14 +15,15 @@ namespace nvosd::osd {
 // be in another interval, where one of these OSDs can serve it again: nothing
 // goes then. If the PG gets clean again, that has a commit of its own.
 //
-// It returns whether they were told to.
+// It returns whether they were told to. (Not in premerge: purge_strays() does
+// nothing then.)
 // find(): the PG's PeeringState at that time; null if the PG is gone.
 template <class PS, class Find>
 auto purge_strays_once_clean(const PS& ps, Find find) {
   return [interval = ps.get_info().history.same_interval_since, find = std::move(find)](int r) {
     if (r < 0) return false;
     PS* now = find();
-    if (!now || now->is_deleting() || !now->is_primary() || !now->is_clean() ||
+    if (!now || now->is_deleting() || !now->is_primary() || !now->is_clean() || now->is_premerge() ||
         now->get_info().history.same_interval_since != interval)
       return false;
     now->purge_strays();

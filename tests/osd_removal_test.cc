@@ -325,6 +325,28 @@ TEST_F(RemovalTest, AStrayThatWasDownWhenThePgGotClean) {
   });
 }
 
+// With osd_debug_no_purge_strays nobody is told anything, however often it says
+// that it has a copy. Without it, from the next time that the PG gets clean.
+TEST_F(RemovalTest, NoOrderIfStraysAreToStay) {
+  g_ctx->_conf.set_val_or_die("osd_debug_no_purge_strays", "true");
+  run([&]() -> rt::Task<void> {
+    change_and_apply({0}, 0);
+    create();
+    OsdTest::event(*osd, pg, notify(1));
+    EXPECT_TRUE(co_await until([&] { return clean(); })) << state();
+    co_await r.sleep_for(20ms);
+    EXPECT_EQ(sent_to(1), 0u);
+    for (int i = 0; i < 3; ++i) {
+      change_and_apply({0}, 0);
+      OsdTest::event(*osd, pg, notify(1));
+      OsdTest::event(*osd, pg, notify(2));  // heard of when it is clean already
+    }
+    EXPECT_EQ(sent_to(1), 0u);
+    EXPECT_EQ(sent_to(2), 0u);
+  });
+  g_ctx->_conf.set_val_or_die("osd_debug_no_purge_strays", "false");
+}
+
 // "I have no such PG" is an answer, not a copy.
 TEST_F(RemovalTest, NoOrderForNothing) {
   run([&]() -> rt::Task<void> {

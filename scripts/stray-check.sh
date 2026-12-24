@@ -4,7 +4,8 @@
 # nvosd OSDs (quickstart.sh --size 3), with pools of one, two and three copies:
 #   moved     an OSD goes out and comes in again
 #   restarts  old copies are there (made with osd_debug_no_purge_strays) when all
-#             OSDs restart, only the primary, or only the OSD with the old copy
+#             OSDs restart, or only the primary, or all but the OSD with the old
+#             copies while that is down, which then comes back
 #   away      an OSD is down while the PGs that it had get clean elsewhere, and comes
 #             back out of use: it has the only copy of some, and old ones of others
 #   again     an OSD comes in again while it removes its copies
@@ -171,8 +172,11 @@ old_copies() {
   each stop
   EXTRA=(--osd-debug-no-purge-strays true)
   each start
-  c osd out "$O" 2>/dev/null; wait_clean "$1: out"
-  c osd in "$O" 2>/dev/null; wait_clean "$1: in"
+  local o
+  for o in "$O" "${OSDS[1]}"; do  # (two, so that PGs of two primaries have some)
+    c osd out "$o" 2>/dev/null; wait_clean "$1: osd.$o out"
+    c osd in "$o" 2>/dev/null; wait_clean "$1: osd.$o in"
+  done
   copies "$1: old copies made" some
 }
 if [[ $WHAT == all || $WHAT == restarts ]]; then
@@ -183,12 +187,16 @@ if [[ $WHAT == all || $WHAT == restarts ]]; then
   old_copies "the primary restarted"
   P=$(awk '{print $3}' "$T/old" | sort | uniq -c | sort -rn | awk 'NR == 1 {print $2}')
   n=$(awk -v p="$P" '$3 == p' "$T/old" | wc -l)
+  others=$(awk -v p="$P" '$3 != p' "$T/old" | wc -l)
   stop "$P"; EXTRA=(); start "$P"; wait_clean "the primary restarted"
   sleep 8
   EXTRA=(--osd-debug-no-purge-strays true)
   copies "the primary restarted" "but:$P"
+  stayed=$(wc -l <"$T/old")
+  echo "     osd.$P restarted: $n old copies of its PGs went; of PGs of other primaries $stayed of $others stayed"
+  ((stayed > 0)) || fail "the primary restarted: no old copy stayed, so it does not show what the restart did"
   readback "the primary restarted"
-  ok "the primary restarted (osd.$P): $n old copies of its PGs went, $(wc -l <"$T/old") of others stayed"
+  ok "the primary restarted"
   each stop; EXTRA=(); each start; wait_clean "the primary restarted, then all"
   checked "the primary restarted, then all"
 
@@ -212,8 +220,27 @@ if [[ $WHAT == all || $WHAT == away ]]; then
   c osd in "$O" 2>/dev/null; wait_clean "away: in"
 fi
 
+# Adds to $T/again the removals that were given up as the copy is in use again: the
+# last that the OSD logged of the PG is that a removal began, and it serves the PG.
+in_use_again() {
+  c pg dump pgs -f json 2>/dev/null >"$T/pgs"
+  python3 -I - "$T/pgs" "${OSDS[@]}" >>"$T/again" <<'P'
+import json, re, sys
+pgs = {p["pgid"]: p["up"] + p["acting"] for p in json.load(open(sys.argv[1]))["pg_stats"]}
+for o in sys.argv[2:]:
+    began, last = {}, {}
+    for l in open(f"build/osd{o}.log", errors="replace"):
+        if m := re.search(r"pg (\S+): (removing our copy|our copy is removed)", l):
+            last[m[1]] = m[2].startswith("removing")
+            began[m[1]] = began.get(m[1], 0) + last[m[1]]
+    for p in last:
+        if last[p] and int(o) in pgs.get(p, []):
+            print(o, p, began[p])
+P
+}
 if [[ $WHAT == all || $WHAT == again ]]; then
   under_way=0
+  : >"$T/again"
   for i in 1 2 3 4 5 6 7 8; do
     o=${OSDS[i % 3]}
     # Its PGs move away, and it removes its copies: then it gets the PGs back.
@@ -221,18 +248,18 @@ if [[ $WHAT == all || $WHAT == again ]]; then
     c osd out "$o" 2>/dev/null
     until_more removals "$n" && under_way=$((under_way + 1))
     c osd in "$o" 2>/dev/null
-    ((i % 2)) || wait_clean "again, round $i"
+    ((i % 2)) || { wait_clean "again, round $i"; in_use_again; }
   done
   wait_clean "again"
   sleep 8
-  given_up=$(removals)
-  echo "     rounds with a removal under way: $under_way of 8; removals given up, as the copy was in use again: $given_up"
+  given_up=$(sort -u "$T/again" | wc -l)
+  echo "     rounds with a removal under way: $under_way of 8; removals given up: $(removals), of these seen with the copy in use again: $given_up"
   ((given_up > 0)) || fail "again: no copy was in use again while it was removed"
   checked "again" 0
 fi
 
 if [[ $WHAT == all || $WHAT == killed ]]; then
-  before=0 after=0 cut=0
+  before=0 after=0 cut=0 cut_rounds=0
   for i in 1 2 3 4 5 6 7 8 9 10 11 12 13; do
     if ((i == 5)); then
       # Until now a PG's log had all its objects: moves were recovery. With short
@@ -245,9 +272,11 @@ if [[ $WHAT == all || $WHAT == killed ]]; then
       wait_clean "killed, short logs"
       for s in 1 2 3; do R -p stray$s bench 3 write -b 4096 -t 16 --run-name short >/dev/null 2>&1 || fail "killed: writes"; done
     fi
+    ((i > 10)) && sleep 3  # (what the last move left to remove)
+    n=$(removals)
     c osd in "${OSDS[(i + 2) % 3]}" 2>/dev/null; c osd out "${OSDS[i % 3]}" 2>/dev/null
     if ((i > 10)); then  # as soon as a copy is being removed
-      until_more removals "$(removals)" || true
+      until_more removals "$n" || echo "     round $i: no removal began in time"
     elif ((i > 4 && i % 2 == 0)); then  # as soon as the first of the backfills is done
       until_more backfills "$(backfills)" || true
     else
@@ -256,14 +285,16 @@ if [[ $WHAT == all || $WHAT == killed ]]; then
     for o in "${OSDS[@]}"; do kill -9 "$(cat "build/osd$o.pid")"; done
     for o in "${OSDS[@]}"; do while alive "$o"; do sleep 0.02; done; done
     before=$((before + $(backfills)))
-    ((i <= 10)) || cut=$((cut + $(removals)))
+    # Those that began with this move and did not end.
+    n=$(($(removals) - n))
+    if ((i > 10 && n > 0)); then cut=$((cut + n)) cut_rounds=$((cut_rounds + 1)); fi
     each start
     # Every other time the next move comes while they still peer.
     ((i % 2 && i < 10)) || { wait_clean "killed, round $i"; after=$((after + $(backfills))); }
   done
   for o in "${OSDS[@]}"; do c osd in "$o" 2>/dev/null; done
   wait_clean "killed"
-  echo "     backfills done before a kill: $before; that a kill had left to do: $after; removals under way at a kill: $cut"
+  echo "     backfills done before a kill: $before; that a kill had left to do: $after; removals that began with the move and that a kill cut: $cut, in $cut_rounds of 3 rounds"
   ((before > 0 && after > 0)) || fail "killed: no kill was in the middle of the backfills"
   ((cut > 0)) || fail "killed: no kill was in the middle of a removal"
   checked "killed"

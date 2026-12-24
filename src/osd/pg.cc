@@ -472,12 +472,14 @@ Context* PG::on_clean() {
     return pg && !pg->deleted_ ? &pg->ps_ : nullptr;
   });
   return new LambdaContext([purge = std::move(purge), osd = &osd_, pgid = pgid_](int r) {
-    if (purge(r)) osd->find_pg(pgid)->stray_orders_.purged();
+    // With this option purge_strays() tells nobody, and no order may follow later.
+    const bool stay = osd->cct()->_conf.get_val<bool>("osd_debug_no_purge_strays");
+    if (purge(r) && !stay) osd->find_pg(pgid)->stray_orders_.purged();
   });
 }
 
 void PG::on_removal(ObjectStore::Transaction& t) {
-  std::cerr << "pg " << pgid_ << ": removing our copy" << std::endl;
+  std::cerr << "pg " + stringify(pgid_) + ": removing our copy\n";
   Osd* osd = &osd_;
   spg_t pgid = pgid_;
   epoch_t e = get_osdmap_epoch();

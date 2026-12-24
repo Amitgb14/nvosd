@@ -15,12 +15,13 @@ struct FakeState {
       unsigned same_interval_since = 10;
     } history;
   } info;
-  bool primary = true, clean = true, deleting = false;
+  bool primary = true, clean = true, deleting = false, premerge = false;
   int purged = 0;
   const Info& get_info() const { return info; }
   bool is_primary() const { return primary; }
   bool is_clean() const { return clean; }
   bool is_deleting() const { return deleting; }
+  bool is_premerge() const { return premerge; }
   void purge_strays() { ++purged; }
   struct Shard {
     int osd;
@@ -96,6 +97,16 @@ TEST_F(Strays, NoLongerPrimary) {
   pg->primary = false;
   committed(0);
   EXPECT_EQ(pg->purged, 0);
+}
+
+// purge_strays() does nothing then, so nobody counts as told.
+TEST_F(Strays, NotWhileThePgIsToMerge) {
+  pg->premerge = true;
+  EXPECT_FALSE(nvosd::osd::purge_strays_once_clean(*pg, [this] { return pg.get(); })(0));
+  EXPECT_EQ(pg->purged, 0);
+  pg->premerge = false;
+  EXPECT_TRUE(nvosd::osd::purge_strays_once_clean(*pg, [this] { return pg.get(); })(0));
+  EXPECT_EQ(pg->purged, 1);
 }
 
 // The same interval, but an object was found damaged.
