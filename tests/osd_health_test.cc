@@ -247,8 +247,8 @@ TEST_F(HealthTest, ABusyCoreWhileTheOsdStartsOrStops) {
   send();
   run[0] = 0;
   EXPECT_EQ(wait(1000), P(1000, Change::kNone));
-  run[0] = 1;  // now it runs, and there is still no answer
-  EXPECT_EQ(wait(100), P(1, Change::kUnhealthy));
+  run[0] = 1;  // now it runs, but may not have come to its answers yet
+  EXPECT_EQ(wait(100), P(16, Change::kUnhealthy));  // there is none
 }
 
 TEST_F(HealthTest, ABlockingCallCountsAlways) {
@@ -431,7 +431,7 @@ TEST_P(HeldTest, IsNoticedAndGoesOn) {
     rt::g_io_faults.clear();
     co_await wg.wait();
     EXPECT_EQ(order.size(), 8u);
-    if (kind != IoKind::kRead) EXPECT_TRUE(std::is_sorted(order.begin(), order.end()));
+    EXPECT_TRUE(kind == IoKind::kRead || std::is_sorted(order.begin(), order.end()));
     EXPECT_TRUE(co_await until([&] { return good == 1; }));
     EXPECT_TRUE(w->healthy());
     EXPECT_TRUE(co_await until([&] { return w->may_boot(); }));

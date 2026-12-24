@@ -140,7 +140,11 @@ add_test(NAME osd_boot_retry_test COMMAND osd_boot_retry_test)
 add_executable(osd_health_test tests/osd_health_test.cc src/osd/health.cc)
 target_link_libraries(osd_health_test PRIVATE nvosd_store GTest::gtest_main)
 target_compile_definitions(osd_health_test PRIVATE NVOSD_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data")
-add_test(NAME osd_health_test COMMAND osd_health_test)
+foreach(part RANGE 2)  # thirds: some cases have to wait for long
+  add_test(NAME osd_health_test_${part} COMMAND osd_health_test)
+  set_tests_properties(osd_health_test_${part} PROPERTIES
+    ENVIRONMENT "GTEST_TOTAL_SHARDS=3;GTEST_SHARD_INDEX=${part}")
+endforeach()
 add_executable(osd_strays_test tests/osd_strays_test.cc)
 target_include_directories(osd_strays_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(osd_strays_test PRIVATE GTest::gtest_main)

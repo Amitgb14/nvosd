@@ -64,6 +64,9 @@ class HungRule {
   int64_t now_ = 0, since_ = 0;  // since_: nothing older counts
   std::vector<Core> cores_;
   std::vector<int64_t> moved_;  // when each core was last seen to run
+  // Since when each core runs without a long stop. Of its I/O nothing older counts:
+  // the answers may be there, and it has not come to take them yet.
+  std::vector<int64_t> runs_;
 };
 
 // What follows from it.
@@ -75,7 +78,7 @@ class Health {
     // As Ceph's options say it, in seconds. Below 0: off.
     static Limits seconds(int64_t t, int64_t suicide) {
       constexpr int64_t kMax = 1'000'000'000;  // (30 years; no overflow in ns, nor of 4 times it)
-      auto ns = [](int64_t s) { return std::clamp<int64_t>(s, 0, kMax) * 1'000'000'000; };
+      auto ns = [=](int64_t s) { return std::clamp<int64_t>(s, 0, kMax) * 1'000'000'000; };
       return {ns(t), ns(suicide)};
     }
     bool off() const { return !unhealthy && !end; }

@@ -49,9 +49,13 @@ void HungRule::look(int64_t now, std::vector<Core> cores, int64_t late_after) {
   if (cores_.empty() || now - now_ > late_after) {
     since_ = now;
     moved_.assign(cores.size(), now);
+    runs_.assign(cores.size(), now);
   } else {
     for (size_t i = 0; i < cores.size(); ++i)
-      if (cores[i].asleep || cores[i].loops != cores_[i].loops) moved_[i] = now;
+      if (cores[i].asleep || cores[i].loops != cores_[i].loops) {
+        if (now - moved_[i] > late_after) runs_[i] = now;
+        moved_[i] = now;
+      }
   }
   now_ = now;
   cores_ = std::move(cores);
@@ -73,8 +77,8 @@ std::optional<HungRule::Hung> HungRule::hung(int64_t limit, int64_t flush_limit,
       found({Hung::kBlocked, i, {c.blocked, c.blocked_kind}, now_ - c.blocked});
     for (auto* io : {&c.io, &c.flush}) {
       if (!io->sent) continue;
-      const int64_t from = std::max(io->sent, since_);
-      // (A core that does not run has not taken its answers either.)
+      const int64_t from = std::max(io->sent, runs_[i]);
+      // (moved_: a core that does not run has not taken its answers either.)
       if (moved_[i] - std::max(from, last) >= limit)
         found({Hung::kSilence, i, *io, now_ - io->sent});
       else if (newest - from >= (io == &c.flush ? flush_limit : limit))
