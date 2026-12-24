@@ -30,6 +30,7 @@
 #include "messages/MOSDRepOpReply.h"
 #include "osd/backfill.h"
 #include "osd/PGPeeringEvent.h"
+#include "osd/map_flags.h"
 #include "osd/peer_room.h"
 #include "store/store.h"
 #include "osd/PeeringState.h"
@@ -274,7 +275,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void set_not_ready_to_merge_source(pg_t) override {}
   void set_ready_to_merge_target(eversion_t, epoch_t, epoch_t) override {}
   void set_ready_to_merge_source(eversion_t) override {}
-  void on_active_actmap() override {}
+  void on_active_actmap() override { gate_.look_again(); }
   void on_active_advmap(const OSDMapRef&) override {}
   epoch_t cluster_osdmap_trim_lower_bound() override;
   void on_backfill_reserved() override;
@@ -387,6 +388,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // when the PG goes (alive).
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
   uint64_t rec_gen_ = 0;
+  Gate gate_;  // where they wait while the cluster's flags hold them back
   bool recovery_runs_ = false;       // recovery_loop(), in this interval
   bool deferring_recovery_ = false;  // it is to stop, for want of room
   // As a backfill target: the bytes that are to come, from the reservation on.
@@ -404,7 +406,8 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   Refusals refusals_;                                 // by our peers, and by us
 
   // ---- scrub (scrub.cc)
-  rt::Task<void> scrub_loop(bool deep, bool repair);
+  rt::Task<void> scrub_loop(bool deep, bool repair, bool asked);  // asked: not a periodic one
+  bool may_scrub_now(bool deep) const;  // a periodic one
   void end_scrub_range();  // let the ops go that wait for it
   rt::Task<ScrubMap> build_scrub_map(hobject_t start, hobject_t end, bool deep);
   // version: given when only the data of our copy is bad. auth's must be at

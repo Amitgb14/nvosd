@@ -1,0 +1,413 @@
+// The cluster flags (osd/map_flags.h) in an Osd of its own (one core, no monitors): scrub and
+// snapshot trimming, and recovery and backfill to an OSD that only this test plays.
+#include <gtest/gtest.h>
+
+#include <functional>
+#include <map>
+#include <memory>
+
+#include "global/global_init.h"
+#include "messages/MOSDOp.h"
+#include "messages/MOSDPGCreate2.h"
+#include "osd/op_caps.h"
+#include "osd/osd.h"
+#include "rt/reactor.h"
+#include "store/store.h"
+#include "temp_file.h"
+
+using namespace std::chrono_literals;
+
+namespace {
+boost::intrusive_ptr<CephContext> g_ctx;
+}
+
+namespace nvosd::osd {
+
+struct OsdTest {
+  static void apply(Osd& o, OSDMapRef m) { o.apply_maps({std::move(m)}, {.up = true, .up_epoch = 1}); }
+  static void event(Osd& o, spg_t pg, PGPeeringEventRef e) { o.run_pg_event(pg, std::move(e)); }
+  static void op(Osd& o, std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> m) {
+    o.dispatch_op(std::move(c), std::move(m));
+  }
+  static net::Msgr2Server& server(Osd& o) { return *o.server_; }
+  static void trim(Osd& o) { rt::spawn(o.snap_trim_loop()); }
+};
+
+namespace {
+
+constexpr int kOsds = 3;
+
+class QuietTest : public ::testing::Test {
+ protected:
+  // f with the Osd osd.0; the others are up in the map, and nobody is there.
+  void run(int copies, std::function<rt::Task<void>()> f) {
+    g_ctx->_conf.set_val_or_die("osd_crush_chooseleaf_type", "0");
+    g_ctx->_conf.set_val_or_die("osd_pool_default_size", std::to_string(copies));
+    g_ctx->_conf.set_val_or_die("osd_pool_default_min_size", "1");
+    uuid_d fsid;
+    fsid.generate_random();
+    map = std::make_shared<OSDMap>();
+    map->build_simple_with_pool(g_ctx.get(), 1, fsid, kOsds, 0, 0);
+    pg = spg_t(pg_t(0, map->get_pools().begin()->first));
+    change([&](OSDMap::Incremental& i) {
+      for (int o = 0; o < kOsds; ++o) {
+        i.new_up_client[o] = i.new_up_cluster[o] = address(o);
+        i.new_hb_back_up[o] = i.new_hb_front_up[o] = address(o);
+        i.new_weight[o] = CEPH_OSD_IN;
+        i.new_xinfo[o].features = CEPH_FEATURES_ALL;
+      }
+    });
+    OsdConfig cfg;
+    cfg.whoami = 0;
+    cfg.public_addrs = address(0);
+    cfg.store_path = file.path();
+    cfg.store_opts = {.durability = store::Durability::kLab, .log_size = 4 << 20};
+    bool done = false;
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      EXPECT_EQ(co_await store::Store::mkfs(cfg.store_path, 64 << 20, cfg.store_opts), 0);
+      OsdShared shared(g_ctx.get(), cfg, 1);
+      shared.mon = std::make_unique<MonSession>(g_ctx.get(), 0, cfg.public_addrs, r,
+                                                [](ceph::ref_t<Message>) {});
+      auto o = std::make_unique<Osd>(shared, 0, r);
+      shared.shards[0] = o.get();
+      osd = o.get();
+      std::string err;
+      const int m = co_await osd->mount(&err);
+      EXPECT_EQ(m, 0) << err;
+      if (m == 0) {
+        osd->start();
+        OsdTest::apply(*osd, map);
+        on({0});
+        OsdTest::event(*osd, pg, std::make_shared<PGPeeringEvent>(
+                                     now(), now(), NullEvt(), true,
+                                     new PGCreateInfo(pg, now(), history(), PastIntervals(), false)));
+        EXPECT_TRUE(co_await until([&] { return the_pg() && the_pg()->ps().is_active(); })) << state();
+        co_await f();
+        on({0});  // (what waits for osd.1 ends)
+        co_await r.sleep_for(5ms);
+        co_await osd->stop();
+        co_await r.sleep_for(50ms);
+      }
+      o.reset();
+      done = true;
+      r.stop();
+    });
+    r.run();
+    EXPECT_TRUE(done);
+  }
+  static entity_addrvec_t address(int o) {  // nobody listens there
+    entity_addr_t a;
+    a.parse(("v2:127.0.0.1:" + std::to_string(1 + o) + "/1").c_str());
+    return entity_addrvec_t(a);
+  }
+  void change(std::function<void(OSDMap::Incremental&)> f) {
+    auto next = std::make_shared<OSDMap>();
+    next->deepish_copy_from(*map);
+    OSDMap::Incremental i(map->get_epoch() + 1);
+    i.fsid = map->get_fsid();
+    for (int o = 0; o < kOsds; ++o)
+      if (map->is_up(o)) i.new_up_thru[o] = i.epoch;  // as if it had asked for it
+    f(i);
+    ASSERT_EQ(next->apply_incremental(i), 0);
+    map = next;
+    if (osd) OsdTest::apply(*osd, map);
+  }
+  void on(std::vector<int> osds, std::vector<int> temp = {}) {
+    change([&](OSDMap::Incremental& i) {
+      i.new_pg_upmap[pg.pgid] = mempool::osdmap::vector<int32_t>(osds.begin(), osds.end());
+      i.new_primary_temp[pg.pgid] = 0;
+      if (!temp.empty()) i.new_pg_temp[pg.pgid] = mempool::osdmap::vector<int32_t>(temp.begin(), temp.end());
+    });
+  }
+  void flags(uint32_t f) {
+    change([&](OSDMap::Incremental& i) { i.new_flags = f; });
+  }
+  void pool_flags(uint64_t f) {
+    change([&](OSDMap::Incremental& i) {
+      auto& p = i.new_pools[pg.pool()] = *map->get_pg_pool(pg.pool());
+      p.flags = (p.flags & ~uint64_t(pg_pool_t::FLAG_NOSCRUB | pg_pool_t::FLAG_NODEEP_SCRUB)) | f;
+    });
+  }
+  epoch_t now() const { return map->get_epoch(); }
+  pg_history_t history() const {
+    pg_history_t h(now(), utime_t());
+    h.same_interval_since = h.same_up_since = h.same_primary_since = now();
+    h.last_scrub_stamp = h.last_deep_scrub_stamp = ceph_clock_now();  // (none is due by itself)
+    return h;
+  }
+  PG* the_pg() { return osd->find_pg(pg); }
+  rt::Task<bool> until(std::function<bool()> f, rt::Clock::duration in = 3s) {
+    const auto end = rt::Clock::now() + in;
+    while (!f() && rt::Clock::now() < end) co_await r.sleep_for(100us);
+    co_return f();
+  }
+  std::string state() {
+    return the_pg() ? pg_state_string(the_pg()->ps().get_state()) + " " + the_pg()->ps().get_current_state() : "none";
+  }
+  size_t sent() { return osd->peers().held(1); }
+
+  // ---- a client
+  // The i-th object of the PG.
+  hobject_t name(int i) {
+    const pg_pool_t* pool = map->get_pg_pool(pg.pool());
+    for (; int(names.size()) <= i; ++tried) {
+      const std::string n = "o" + std::to_string(tried);
+      const uint32_t hash = pool->hash_key(n, "");
+      if (pool->raw_pg_to_pg(pg_t(hash, pg.pool())) == pg.pgid)
+        names.emplace_back(object_t(n), "", CEPH_NOSNAP, hash, pg.pool(), "");
+    }
+    return names[i];
+  }
+  rt::Task<void> write(int i, std::vector<snapid_t> snaps = {}) {
+    if (!conn) {
+      int fd[2];
+      EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fd), 0);
+      peer_end = fd[1];
+      entity_addr_t a;
+      a.parse("v2:10.1.2.3:1234/5");
+      conn = std::make_shared<net::Msgr2Conn>(OsdTest::server(*osd), fd[0], a);
+      conn->fence = std::make_shared<ClientFence>(entity_addrvec_t(a), [] {});
+      AuthCapsInfo any;
+      ceph::encode(std::string("allow *"), any.caps);
+      conn->osd_caps = parse_caps(any);
+    }
+    auto m = ceph::make_message<MOSDOp>(0, ++tid, name(i), pg, now(), CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_ONDISK,
+                                        CEPH_FEATURES_ALL);
+    m->set_src(entity_name_t::CLIENT(1));
+    ceph::bufferlist b;
+    b.append(std::string(100, 'a' + tid % 26));
+    auto data = b;
+    m->write(0, b.length(), data);
+    m->ops.back().indata = b;  // (as it is once decoded)
+    m->set_mtime(ceph::real_clock::now());
+    if (!snaps.empty()) {
+      m->set_snap_seq(snaps.front());
+      m->set_snaps(snaps);
+    }
+    const auto before = osd->stats();
+    OsdTest::op(*osd, conn, m);
+    EXPECT_TRUE(co_await until([&] { return osd->stats().ops > before.ops; })) << state();
+    EXPECT_EQ(osd->stats().errors, before.errors);
+  }
+  size_t clones() {
+    hobject_t next;
+    size_t n = 0;
+    for (auto& o : osd->store().list_range(hobject_t(), hobject_t::get_max(), 10000, &next))
+      n += o.pool == int64_t(pg.pool()) && !o.oid.name.empty() && o.snap != CEPH_NOSNAP;
+    return n;
+  }
+  rt::Task<bool> scrub_ends() { return until([&] { return !the_pg()->scrubbing(); }); }
+  utime_t scrubbed() { return the_pg()->ps().get_info().history.last_scrub_stamp; }
+  utime_t deep_scrubbed() { return the_pg()->ps().get_info().history.last_deep_scrub_stamp; }
+
+  // ---- osd.1, which has nothing of the PG
+  // backfill: it needs one. Else what it misses is in the log.
+  rt::Task<void> joins(bool backfill) {
+    on({0, 1});
+    auto info = [&] {
+      pg_info_t i(pg);
+      i.history = the_pg()->ps().get_info().history;
+      if (backfill) i.set_last_backfill(hobject_t());
+      return i;
+    };
+    auto say = [&](auto e) { OsdTest::event(*osd, pg, std::make_shared<PGPeeringEvent>(now(), now(), e)); };
+    bool temp = false;
+    const char* end = backfill ? "/Backfilling" : "/Recovering";
+    for (int i = 0; i < 2000 && state().find(end) == std::string::npos; ++i) {
+      const std::string s = state();
+      auto in = [&](const char* w) { return s.find(w) != std::string::npos; };
+      if (in("GetInfo")) {
+        pg_notify_t n(shard_id_t::NO_SHARD, shard_id_t::NO_SHARD, now(), now(), info(), PastIntervals(),
+                      PG_FEATURE_CLASSIC_ALL);
+        say(MNotifyRec(pg, pg_shard_t(1), n, CEPH_FEATURES_ALL));
+      } else if (in("WaitActingChange") && !std::exchange(temp, true)) {
+        on({0, 1}, {0});
+      } else if (in("/Activating")) {
+        auto x = the_pg()->ps().get_info();
+        say(MInfoRec(pg_shard_t(1), x, now(), std::nullopt, std::nullopt));
+      } else if (in("WaitRemoteRecoveryReserved")) {
+        at_start = sent();
+        say(RemoteRecoveryReserved());
+      } else if (in("WaitRemoteBackfillReserved")) {
+        at_start = sent();
+        say(RemoteBackfillReserved());
+      }
+      co_await r.sleep_for(1ms);
+    }
+    EXPECT_NE(state().find(end), std::string::npos) << state();
+  }
+
+  TempFile file;
+  rt::Reactor r;
+  std::shared_ptr<OSDMap> map;
+  spg_t pg;
+  Osd* osd = nullptr;
+  std::shared_ptr<net::Msgr2Conn> conn;
+  size_t at_start = 0;  // sent() when recovery or backfill could begin
+  int peer_end = -1, tid = 0, tried = 0;
+  std::vector<hobject_t> names;
+};
+
+// ---- scrub
+
+// Which periodic scrubs begin under which flags, of the cluster and of the pool. All are due.
+TEST_F(QuietTest, PeriodicScrubs) {
+  run(1, [&]() -> rt::Task<void> {
+    for (int i = 0; i < 3; ++i) co_await write(i);
+    for (bool pool : {false, true}) {
+      auto set = [&](bool shallow, bool deep) {
+        if (pool) pool_flags((shallow ? pg_pool_t::FLAG_NOSCRUB : 0) | (deep ? pg_pool_t::FLAG_NODEEP_SCRUB : 0));
+        else flags((shallow ? CEPH_OSDMAP_NOSCRUB : 0) | (deep ? CEPH_OSDMAP_NODEEP_SCRUB : 0));
+      };
+      const utime_t later = ceph_clock_now() + utime_t(100 * 86400, 0);  // (all are due then)
+      set(true, true);
+      EXPECT_FALSE(the_pg()->maybe_start_scrub(later));
+      EXPECT_TRUE(co_await scrub_ends());
+      set(false, true);
+      const utime_t deep = deep_scrubbed();
+      utime_t before = scrubbed();
+      EXPECT_TRUE(the_pg()->maybe_start_scrub(later));  // the shallow one that is due, too
+      EXPECT_TRUE(co_await scrub_ends());
+      EXPECT_GT(scrubbed(), before);
+      EXPECT_EQ(deep_scrubbed(), deep);
+      set(true, false);
+      EXPECT_TRUE(the_pg()->maybe_start_scrub(later));  // noscrub is not for deep ones
+      EXPECT_TRUE(co_await scrub_ends());
+      EXPECT_GT(deep_scrubbed(), deep);
+      set(false, false);
+      EXPECT_TRUE(the_pg()->maybe_start_scrub(later));
+      EXPECT_TRUE(co_await scrub_ends());
+    }
+  });
+}
+
+// The flag comes while one runs: a periodic one is given up and does not count, one that was
+// asked for goes on; so does one of the kind that the flag is not for.
+TEST_F(QuietTest, ScrubGivenUp) {
+  run(1, [&]() -> rt::Task<void> {
+    for (int i = 0; i < 300; ++i) co_await write(i);  // (a chunk is 64)
+    const uint32_t both = CEPH_OSDMAP_NOSCRUB | CEPH_OSDMAP_NODEEP_SCRUB;
+    const utime_t later = ceph_clock_now() + utime_t(100 * 86400, 0);
+    utime_t before = scrubbed();
+    EXPECT_TRUE(the_pg()->maybe_start_scrub(later));
+    flags(CEPH_OSDMAP_NODEEP_SCRUB);
+    EXPECT_TRUE(co_await scrub_ends());
+    EXPECT_EQ(scrubbed(), before);
+    EXPECT_EQ(state().find("scrubbing"), std::string::npos) << state();
+    co_await write(1);  // no chunk is left blocked
+    flags(0);
+    EXPECT_TRUE(the_pg()->maybe_start_scrub(later));
+    flags(CEPH_OSDMAP_NOSCRUB);  // (it is a deep one)
+    EXPECT_TRUE(co_await scrub_ends());
+    EXPECT_GT(scrubbed(), before);
+    before = scrubbed();
+    flags(both);
+    the_pg()->request_scrub(false, false);
+    EXPECT_TRUE(the_pg()->maybe_start_scrub(ceph_clock_now()));
+    flags(both);
+    EXPECT_TRUE(co_await scrub_ends());
+    EXPECT_GT(scrubbed(), before);
+  });
+}
+
+// ---- snapshots
+
+TEST_F(QuietTest, SnapshotsAreKept) {
+  run(1, [&]() -> rt::Task<void> {
+    for (int i = 0; i < 5; ++i) co_await write(i);
+    for (int i = 0; i < 5; ++i) co_await write(i, {1});
+    EXPECT_EQ(clones(), 5u);
+    change([&](OSDMap::Incremental& i) {
+      i.new_flags = CEPH_OSDMAP_NOSNAPTRIM;
+      i.new_removed_snaps[pg.pool()].insert(1, 1);
+    });
+    OsdTest::trim(*osd);
+    co_await r.sleep_for(2500ms);  // (it looks every 2 s)
+    EXPECT_EQ(clones(), 5u);
+    EXPECT_FALSE(the_pg()->ps().get_info().purged_snaps.contains(1));
+    flags(0);
+    EXPECT_TRUE(co_await until([&] { return clones() == 0; }));
+    EXPECT_TRUE(co_await until([&] { return the_pg()->ps().get_info().purged_snaps.contains(1); }));
+    // In the middle of it: some may be gone, but it is not taken for done.
+    for (int i = 0; i < 200; ++i) co_await write(i);
+    for (int i = 0; i < 200; ++i) co_await write(i, {2});
+    const size_t all = clones();
+    EXPECT_EQ(all, 200u);
+    change([&](OSDMap::Incremental& i) { i.new_removed_snaps[pg.pool()].insert(2, 1); });
+    EXPECT_TRUE(co_await until([&] { return clones() < all; }));
+    flags(CEPH_OSDMAP_NOSNAPTRIM);
+    co_await r.sleep_for(5ms);
+    const size_t held = clones();
+    EXPECT_GT(held, 0u);
+    co_await r.sleep_for(2500ms);
+    EXPECT_EQ(clones(), held);
+    EXPECT_FALSE(the_pg()->ps().get_info().purged_snaps.contains(2));
+    flags(0);
+    EXPECT_TRUE(co_await until([&] { return the_pg()->ps().get_info().purged_snaps.contains(2); }));
+    EXPECT_EQ(clones(), 0u);
+  });
+}
+
+// ---- recovery and backfill
+
+// osd.1 joins under the flag: nothing is sent to it once it could begin, whatever maps come; the
+// PG keeps its place. A flag that is not for it holds nothing. Unset, it begins.
+struct Case { bool backfill; uint32_t flag; bool waits; };
+class QuietPeerTest : public QuietTest, public ::testing::WithParamInterface<Case> {};
+INSTANTIATE_TEST_SUITE_P(Flags, QuietPeerTest, ::testing::Values(
+    Case{false, CEPH_OSDMAP_NORECOVER, true}, Case{false, CEPH_OSDMAP_NOBACKFILL | CEPH_OSDMAP_NOREBALANCE, false},
+    Case{true, CEPH_OSDMAP_NOBACKFILL, true}, Case{true, CEPH_OSDMAP_NORECOVER, true}));
+TEST_P(QuietPeerTest, Waits) {
+  const Case c = GetParam();
+  run(2, [&]() -> rt::Task<void> {
+    for (int i = 0; i < 20; ++i) co_await write(i);
+    flags(c.flag);
+    co_await joins(c.backfill);
+    const std::string at = state();
+    const size_t before = at_start;
+    co_await r.sleep_for(50ms);
+    if (c.waits) {
+      EXPECT_EQ(sent(), before);
+      for (int i = 0; i < 3; ++i) flags(c.flag | (i % 2 ? CEPH_OSDMAP_NOOUT : 0));
+      co_await r.sleep_for(20ms);
+      EXPECT_EQ(sent(), before);
+      EXPECT_EQ(state(), at);
+      flags(0);
+    }
+    EXPECT_TRUE(co_await until([&] { return sent() > before; }, 1s)) << state();
+  });
+}
+
+// Under norecover, an op for an object that osd.1 misses still has it recovered.
+TEST_F(QuietTest, WhatAClientWaitsForIsRecovered) {
+  run(2, [&]() -> rt::Task<void> {
+    for (int i = 0; i < 20; ++i) co_await write(i);
+    flags(CEPH_OSDMAP_NORECOVER);
+    co_await joins(false);
+    co_await r.sleep_for(20ms);
+    const size_t before = at_start;
+    EXPECT_EQ(sent(), before);
+    rt::spawn_fn([this]() -> rt::Task<void> {
+      auto pgp = the_pg();
+      if (pgp) co_await pgp->recover_object(name(3));  // as recover_held() does
+    });
+    EXPECT_TRUE(co_await until([&] { return sent() > before; }, 1s));
+    co_await r.sleep_for(20ms);
+    EXPECT_EQ(sent(), before + 1);  // that one alone
+  });
+}
+
+}  // namespace
+}  // namespace nvosd::osd
+
+int main(int argc, char** argv) {
+  ::testing::InitGoogleTest(&argc, argv);
+  std::vector<const char*> args;
+  std::map<std::string, std::string> defaults{
+      {"mon_host", "127.0.0.1:1"}, {"log_file", ""}, {"admin_socket", ""}};
+  g_ctx = global_init(&defaults, args, CEPH_ENTITY_TYPE_OSD, CODE_ENVIRONMENT_UTILITY,
+                      CINIT_FLAG_NO_DEFAULT_CONFIG_FILE | CINIT_FLAG_NO_MON_CONFIG |
+                          CINIT_FLAG_NO_DAEMON_ACTIONS);
+  common_init_finish(g_ctx.get());
+  return RUN_ALL_TESTS();
+}

@@ -494,6 +494,7 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
   up_epoch_ = st.up_epoch;
   trim_lower_bound_ = st.trim_lower_bound;
   std::map<spg_t, PeeringCtx> ctxs;
+  const uint32_t quiet = map_ ? map_->get_flags() & kQuietFlags : 0;
   for (auto& next : maps) {
     const epoch_t prev = map_ ? map_->get_epoch() : 0;
     map_ = next;
@@ -507,6 +508,10 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
     while (maps_.size() > kMapsKept) maps_.erase(maps_.begin());
     for (auto& [id, pg] : pgs_) pg->advance_map(next, ctxs[id]);
   }
+  // Once for all PGs: why nothing moves, or why it does again.
+  if (const uint32_t f = map_->get_flags() & kQuietFlags; f != quiet && shard_ == 0)
+    std::cerr << "osd." << cfg_.whoami << ": flags in map " << map_->get_epoch() << " that hold work back: "
+              << (f ? OSDMap::get_flag_string(f) : "none") << std::endl;
   peers_->on_map(map_, up_ ? up_epoch_ : 0);
   for (auto& [id, pg] : pgs_) {
     auto& ctx = ctxs[id];
@@ -653,6 +658,7 @@ rt::Task<void> Osd::snap_trim_loop() {
     std::vector<spg_t> pgids;
     for (auto& [pgid, pg] : pgs_) pgids.push_back(pgid);
     for (auto pgid : pgids) {
+      if (!may_trim(map_->get_flags())) break;
       PG* pg = find_pg(pgid);
       if (!pg || !pg->ps().is_primary() || !pg->ps().is_active() || !pg->ps().is_clean() ||
           pg->scrubbing())
@@ -694,6 +700,7 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
     }
   }
   for (auto& head : heads) {
+    if (!may_trim(map_->get_flags())) co_return false;  // (the rest once it is unset)
     ObjLock* l = co_await lock_obj(head, true);
     co_await store_->warm(head);
     int r = 0;

@@ -51,6 +51,7 @@ void PG::deliver(ceph::ref_t<M> m) {
 
 void PG::cancel_recovery() {
   ++rec_gen_;
+  gate_.look_again();
   replies_.cancel_all();
   backfill_reach_.clear();
   refusals_.clear();
@@ -390,8 +391,12 @@ rt::Task<void> PG::recovery_loop() {
   auto round = [&](const std::vector<hobject_t>& todo) -> rt::Task<size_t> {
     size_t recovered = 0;
     for (size_t i = 0; i < todo.size();) {
-      stop_recovery_if_full();
-      if (!live()) break;
+      // (Looked at also while a flag holds it back: it may get full then.)
+      auto may = [this] {
+        stop_recovery_if_full();
+        return deferring_recovery_ || may_recover(ps_.get_osdmap()->get_flags());
+      };
+      if (!co_await gate_.pass(may, live) || !live()) break;
       size_t n = std::min(kRecoveryParallel, todo.size() - i);
       rt::WaitGroup wg;
       wg.add(n);
@@ -804,6 +809,7 @@ rt::Task<void> PG::backfill_loop() {
                                   ps_.get_backfill_targets().end());
   uint64_t pushed = 0, removed = 0;
   using Item = BackfillItem;
+  auto may = [this] { return may_backfill(ps_.get_osdmap()->get_flags(), ps_.is_degraded()); };
   for (auto peer : targets) {
     spg_t tpg(pgid_.pgid, peer.shard);
     BackfillReach& reach = backfill_reach_[peer];  // (use it only while live())
@@ -818,6 +824,7 @@ rt::Task<void> PG::backfill_loop() {
       osd->send_to_osd(peer.osd, rm);
     };
     auto next_batch = [&]() -> rt::Task<std::optional<BackfillBatch<Item>>> {
+      if (!co_await gate_.pass(may, live)) co_return std::nullopt;
       // Ours from there: one batch, through the head of its last object.
       hobject_t next;
       auto raw = co_await store.list(from, pg_end, kBackfillBatch, &next);
@@ -918,7 +925,8 @@ rt::Task<void> PG::backfill_loop() {
     };
     auto push_all = [&](std::vector<Item> items) -> rt::Task<std::vector<Item>> {
       std::vector<Item> failed;
-      for (size_t i = 0; i < items.size() && live();) {
+      for (size_t i = 0; i < items.size();) {
+        if (!co_await gate_.pass(may, live)) break;
         size_t n = std::min(kRecoveryParallel, items.size() - i);
         rt::WaitGroup wg;
         wg.add(n);
