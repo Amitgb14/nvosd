@@ -641,7 +641,7 @@ from the epoch each had when it stopped. A map is stored before any PG sees it.
   is due. Ours is stored only if theirs has not come after 250 epochs.
 - **Missing maps**: the monitors send each map once. `Osd::catch_up()` is the one
   place that asks for them: whenever the OSD knows of an epoch it has not (a
-  message dropped or with a gap, an op or a peer with a newer epoch, the
+  message dropped or with a gap, an op (also one its client is told to keep) or a peer with a newer epoch, the
   monitors' answer to a boot), it subscribes from the epoch it has, and again after
   5 s (up to 80 s apart) until it is there.
 - **A full store**: incrementals go in while anything does, those of a message one

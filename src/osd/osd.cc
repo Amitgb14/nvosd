@@ -702,7 +702,11 @@ void Osd::send_alive(epoch_t want) {
 void Osd::wait_for_map(epoch_t e, std::function<void()> fn, ceph::ref_t<MOSDOp> op,
                        std::shared_ptr<net::Msgr2Conn> conn) {
   waiting_for_map_.emplace(e, MapWait{std::move(fn), std::move(op), std::move(conn)});
-  // Core 0 asks the monitors, unless it has the map (on its way to us).
+  want_map(e);
+}
+
+// Core 0 asks the monitors, unless it has the map (on its way to us).
+void Osd::want_map(epoch_t e) {
   Osd* c0 = &core0();
   auto ask = [c0, e] {
     if (c0->epoch() < e) c0->need_maps(e);
@@ -2075,7 +2079,10 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
   }
   if (!map_ || op->get_map_epoch() > map_->get_epoch()) {
     ++stats_.waited_for_map;
-    if (back_off(c, *op, nullptr, op->get_map_epoch())) return;
+    if (back_off(c, *op, nullptr, op->get_map_epoch())) {
+      want_map(op->get_map_epoch());  // the client goes on once we have it
+      return;
+    }
     wait_for_map(op->get_map_epoch(), [this, c, op, accepted] { dispatch_op(c, op, accepted); }, op, c);
     return;
   }

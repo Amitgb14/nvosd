@@ -14,11 +14,13 @@
 #include "messages/PaxosServiceMessage.h"
 #include "messages/MMonGetOSDMap.h"
 #include "messages/MOSDAlive.h"
+#include "messages/MOSDOp.h"
 #include "messages/MOSDMap.h"
 #include "messages/MOSDPGTemp.h"
 #include "mon/MonSub.h"
 #include "osd/helper.h"
 #include "osd/map_builder.h"
+#include "osd/op_caps.h"
 #include "osd/map_store.h"
 #include "osd/osd.h"
 #include "rt/reactor.h"
@@ -31,6 +33,16 @@ namespace {
 boost::intrusive_ptr<CephContext> g_ctx;
 }
 
+namespace nvosd::net {
+struct Msgr2ConnTest {
+  // A client's connection, as after its handshake.
+  static void client(Msgr2Conn& c) {
+    c.limited_ = true;
+    c.features_ = CEPH_FEATURES_ALL;
+  }
+};
+}  // namespace nvosd::net
+
 namespace nvosd::osd {
 
 struct OsdTest {
@@ -41,6 +53,15 @@ struct OsdTest {
   static bool helping(Osd& o) { return o.map_helping_; }
   static void wait_for(Osd& o, epoch_t e, std::function<void()> fn) { o.wait_for_map(e, std::move(fn)); }
   static void up(Osd& o) { o.up_ = true; }
+  static net::Msgr2Server& server(Osd& o) { return *o.server_; }
+  static void op(Osd& o, std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> m) { o.dispatch_op(std::move(c), std::move(m)); }
+  static size_t clients_waiting(Osd& o) { return o.backoffs_.size(); }
+  static size_t waiting_for_map(Osd& o) { return o.waiting_for_map_.size(); }
+  // The client has heard of all that it was told (one core: ids from 0).
+  static void acked(Osd& o, const std::shared_ptr<net::Msgr2Conn>& c) {
+    for (uint64_t id = 0; id < 100; ++id)
+      if (Osd::ClientBackoffs::Backoff b; o.backoffs_.ack(c.get(), id, &b)) o.send_unblock(b);
+  }
   static void new_session(Osd& o) { o.on_mon_session(); }
   static MapBuilder& builder(Osd& o) { return o.builder_; }
   static void refetch_timeout(Osd& o, rt::Clock::duration d) { o.refetch_timeout_ = d; }
@@ -1636,6 +1657,78 @@ TEST_F(MonitoredTest, LostOnTheWay) {
     EXPECT_GE(n, 2);
     co_await r.sleep_for(300ms);
     EXPECT_EQ(sim->forced, n);
+    co_await end();
+  });
+}
+
+// #13 and lost maps: the budget is tight, and a client's op needs a map that never arrived.
+// Nobody but this op knows of the map. The client is told to keep the op (at once, or when
+// somebody waits for the budget and the op is held already), and is let go once
+// the map is here; also if it comes with those held for a full map.
+TEST_F(MonitoredTest, AClientToldToWaitForALostMapIsLetGo) {
+  go([&]() -> rt::Task<void> {
+    Mon mon;
+    mon.steps(9);
+    std::string err;
+    EXPECT_EQ(co_await start_with(mon, &err), 0) << err;
+    OsdTest::retry(*osd, 20ms);
+    subscribe();
+    EXPECT_TRUE(co_await reaches(10));
+    int fd[2];
+    EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fd), 0);
+    entity_addr_t a;
+    a.parse("v2:10.1.2.3:1234/5");
+    auto c = std::make_shared<net::Msgr2Conn>(OsdTest::server(*osd), fd[0], a);
+    net::Msgr2ConnTest::client(*c);
+    c->fence = std::make_shared<ClientFence>(entity_addrvec_t(a), [] {});
+    AuthCapsInfo any;
+    ceph::encode(std::string("allow *"), any.caps);
+    c->osd_caps = parse_caps(any);
+    auto& budget = shared->client_budget;
+    spg_t pg(pg_t(0, mon.now->get_pools().begin()->first));
+    auto op = [&](int tid) {
+      return ceph::make_message<MOSDOp>(0, tid, hobject_t(object_t("o"), "", CEPH_NOSNAP, pg.pgid.ps(), pg.pool(), ""), pg,
+                                        mon.newest(), 0, 0);
+    };
+    enum { kAtOnce, kHandedBack, kFullMap };
+    int tid = 0;
+    for (int how : {kAtOnce, kHandedBack, kFullMap}) {
+      budget.set_caps(3, 1 << 20);
+      int at = 0;
+      if (how == kFullMap) {
+        OsdTest::builder(*osd).spoil = [&at](OSDMap& m) { if (++at == 1) m.set_flag(CEPH_OSDMAP_NOOUT); };
+        sim->full_takes = 10ms;
+        sim->step();
+        EXPECT_TRUE(co_await until([&] { return OsdTest::want_full(*osd) != 0; }));
+      }
+      sim->lose = 1;
+      sim->step(2);
+      const epoch_t before = osd->epoch();
+      // One of another OSD: once we have the map, its client asks there. (Ours do not exist here.)
+      const auto& [pool, info] = *mon.now->get_pools().begin();
+      for (unsigned p = 0; p < info.get_pg_num(); ++p)
+        if (mon.now->get_pg_acting_primary(pg_t(p, pool)) != 0) { pg = spg_t(pg_t(p, pool)); break; }
+      EXPECT_NE(mon.now->get_pg_acting_primary(pg.pgid), 0);
+      std::vector<net::ClientBudget::Share> used;
+      if (how == kHandedBack) {
+        OsdTest::op(*osd, c, op(++tid));
+        EXPECT_EQ(OsdTest::waiting_for_map(*osd), 1u);
+      }
+      for (int i = 0; i < 2; ++i) used.push_back(budget.try_take(1));
+      EXPECT_TRUE(budget.tight());
+      OsdTest::op(*osd, c, op(++tid));
+      EXPECT_EQ(OsdTest::clients_waiting(*osd), 1u) << how;
+      EXPECT_EQ(OsdTest::waiting_for_map(*osd), 0u) << how;
+      EXPECT_EQ(osd->epoch(), before);
+      OsdTest::acked(*osd, c);
+      EXPECT_EQ(OsdTest::clients_waiting(*osd), 1u) << how;
+      EXPECT_TRUE(co_await reaches(mon.newest())) << how;
+      EXPECT_TRUE(co_await until([&] { return OsdTest::clients_waiting(*osd) == 0; })) << how;
+      if (HasFailure()) break;
+    }
+    c->close();
+    ::close(fd[1]);
+    co_await r.sleep_for(5ms);
     co_await end();
   });
 }

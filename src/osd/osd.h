@@ -324,6 +324,8 @@ class Osd {
   // Run fn once our map reaches epoch e. op, conn: a client's op that fn runs.
   void wait_for_map(epoch_t e, std::function<void()> fn, ceph::ref_t<MOSDOp> op = nullptr,
                     std::shared_ptr<net::Msgr2Conn> conn = nullptr);
+  // Any core: there is a map e, or will be; see to it that we get it.
+  void want_map(epoch_t e);
 
   // Messages. handle_message runs on the connection's core and passes
   // the message to the core of its PG (or core 0), where
