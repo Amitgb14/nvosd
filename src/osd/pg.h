@@ -127,6 +127,8 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
     uint64_t old_size = 0, new_size = 0;
     uint64_t bytes_written = 0;
     version_t old_user_version = 0;
+    // The store had the object, visible or not.
+    bool had_object() const { return existed || old_user_version; }
   };
   // Returned when the write was dropped by an interval change: no reply,
   // the client resends it.

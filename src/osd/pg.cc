@@ -13,6 +13,7 @@
 #include "messages/MOSDPGRemove.h"
 #include "osd/full_state.h"
 #include "osd/osd.h"
+#include "osd/log_handler.h"
 #include "osd/prior_version.h"
 #include "osd/strays.h"
 #include "store/ceph_txn.h"
@@ -538,24 +539,6 @@ std::pair<ghobject_t, bool> PG::do_delete_work(ObjectStore::Transaction& t, ghob
 epoch_t PG::cluster_osdmap_trim_lower_bound() { return osd_.trim_lower_bound(); }
 
 
-namespace {
-struct LogHandler : PGLog::LogEntryHandler {
-  // Removes an object with its clones: one that came to be with a divergent
-  // write has no log entry of its own, and others come back with the head.
-  std::function<void(const hobject_t&)> remove_all;
-  explicit LogHandler(std::function<void(const hobject_t&)> r) : remove_all(std::move(r)) {}
-  void rollback(const pg_log_entry_t&) override {
-    ceph_abort_msg("rollback of a PG log entry: not used by replicated pools");
-  }
-  void rollforward(const pg_log_entry_t&) override {}
-  void trim(const pg_log_entry_t&) override {}
-  void trim_after_remove(const pg_log_entry_t&) override {}
-  void remove(const hobject_t& hoid) override { remove_all(hoid); }
-  void try_stash(const hobject_t&, version_t) override {}
-  void partial_write(pg_info_t*, eversion_t, const pg_log_entry_t&) override {}
-};
-}  // namespace
-
 PGLog::LogEntryHandlerRef PG::get_log_handler(ObjectStore::Transaction& t) {
   return std::make_unique<LogHandler>([this, &t](const hobject_t& o) { remove_with_clones(o, t); });
 }
@@ -644,7 +627,7 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
 
   std::vector<pg_log_entry_t> log;
   log.emplace_back(modify ? pg_log_entry_t::MODIFY : pg_log_entry_t::DELETE, oid, r->v,
-                   prior_version(ps_.get_pg_log().get_log(), oid, w.existed || w.old_user_version),
+                   prior_version(ps_.get_pg_log().get_log(), oid, w.had_object()),
                    *uv, reqid, mtime, 0);
 
   object_stat_sum_t d;

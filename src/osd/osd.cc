@@ -740,11 +740,10 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
         ss.clones.erase(ss.clones.begin() + i);
       }
       if (changed) {
-        PG::WriteInfo w;
-        w.existed = w.exists = !whiteout;
+        PG::WriteInfo w = before_write(on);
+        w.exists = w.existed;
         w.stored = whiteout && !ss.clones.empty();
-        w.old_size = w.new_size = whiteout ? 0 : on->size;
-        w.old_user_version = on->version;
+        w.new_size = w.old_size;
         if (whiteout && ss.clones.empty()) {
           t.remove(c, g(CEPH_NOSNAP));  // nothing left to keep
         } else {

@@ -10,6 +10,7 @@
 #include "common/ceph_context.h"
 #include "common/dout.h"
 #include "osd/PGLog.h"
+#include "osd/log_handler.h"
 #include "osd/prior_version.h"
 
 using namespace nvosd;
@@ -23,7 +24,8 @@ hobject_t obj(const std::string& n) { return hobject_t(object_t(n), "", CEPH_NOS
 struct Copy {
   std::list<pg_log_entry_t> entries;
   eversion_t tail, head;
-  std::map<hobject_t, eversion_t> objects;
+  std::map<hobject_t, eversion_t> objects;  // clones, too; a whiteout is one
+  std::map<hobject_t, SnapSet> snapsets;
   bool old_build = false;  // writes entries as builds before this did
 
   PGLog::IndexedLog log() const {
@@ -36,12 +38,43 @@ struct Copy {
     const eversion_t prior = old_build ? head : osd::prior_version(log(), o, objects.contains(o));
     entries.emplace_back(remove ? pg_log_entry_t::DELETE : pg_log_entry_t::MODIFY, o, v, prior, v.version,
                          osd_reqid_t(entity_name_t::CLIENT(1), 0, v.version), utime_t(), 0);
-    if (remove) objects.erase(o);
-    else objects[o] = v;
+    if (remove) {
+      drop(o);
+    } else {
+      objects[o] = v;
+    }
     head = v;
     return entries.back();
   }
   void remove(const std::string& name, epoch_t epoch) { write(name, epoch, true); }
+  // The first write after a snapshot: one entry, the head's.
+  void clone(const std::string& name, epoch_t epoch, snapid_t snap) {
+    const hobject_t o = obj(name);
+    const eversion_t was = objects.at(o);
+    objects[clone_of(o, snap)] = was;
+    snapsets[o].clones.push_back(snap);
+    write(name, epoch);
+  }
+  static hobject_t clone_of(hobject_t o, snapid_t snap) {
+    o.snap = snap;
+    return o;
+  }
+  // The head and the clones that it lists.
+  void drop(const hobject_t& o) {
+    if (auto it = snapsets.find(o); it != snapsets.end())
+      for (auto s : it->second.clones) objects.erase(clone_of(o, s));
+    snapsets.erase(o);
+    objects.erase(o);
+  }
+  // Recovery, as PG::apply_pushes(): clones that our head does not list stay.
+  void copy(const hobject_t& o, const Copy& from) {
+    drop(o);
+    objects[o] = from.objects.at(o);
+    if (auto it = from.snapsets.find(o); it != from.snapsets.end()) {
+      snapsets[o] = it->second;
+      for (auto s : it->second.clones) objects[clone_of(o, s)] = from.objects.at(clone_of(o, s));
+    }
+  }
   void trim(size_t leave) {
     while (entries.size() > leave) {
       tail = entries.front().version;
@@ -49,17 +82,6 @@ struct Copy {
     }
   }
   eversion_t prior() const { return entries.back().prior_version; }
-};
-
-struct Removes : PGLog::LogEntryHandler {
-  std::set<hobject_t> gone;
-  void rollback(const pg_log_entry_t&) override { ADD_FAILURE() << "rollback"; }
-  void rollforward(const pg_log_entry_t&) override {}
-  void trim(const pg_log_entry_t&) override {}
-  void trim_after_remove(const pg_log_entry_t&) override {}
-  void remove(const hobject_t& o) override { gone.insert(o); }
-  void try_stash(const hobject_t&, version_t) override {}
-  void partial_write(pg_info_t*, eversion_t, const pg_log_entry_t&) override {}
 };
 
 class PriorVersion : public ::testing::Test {
@@ -104,19 +126,29 @@ class PriorVersion : public ::testing::Test {
       }
     }
     pg_info_t oinfo = info(theirs), mine = info(back);
-    Removes h;
+    ceph::os::Transaction t;
+    osd::LogHandler h([&](const hobject_t& o) {
+      const auto it = back.snapsets.find(o);
+      osd::remove_with_clones(t, coll_t(kPg), kPg.shard, o, it == back.snapsets.end() ? SnapSet() : it->second);
+    });
     PGLog log(cct.get());
     load(log, back);
     pg_pool_t pool;
     bool dirty = false, big = false;
     log.merge_log(oinfo, plain(theirs), kAuth, mine, pool, kBack, &h, dirty, big, false);
     EXPECT_EQ(mine.last_update, auth.head);
-    auto has = back.objects;
-    for (auto& o : h.gone) has.erase(o);
+    Copy has = back;
+    for (auto i = t.begin(); i.have_op();) {
+      auto* op = i.decode_op();
+      ASSERT_EQ(op->op, ceph::os::Transaction::OP_REMOVE);
+      const hobject_t o = i.get_oid(op->oid).hobj;
+      has.objects.erase(o);
+      if (o.is_head()) has.snapsets.erase(o);
+    }
     for (auto& [o, item] : log.get_missing().get_items()) {
       if (item.is_delete()) {
         EXPECT_FALSE(auth.objects.contains(o)) << o;
-        has.erase(o);
+        has.drop(o);
         continue;
       }
       const auto it = auth.objects.find(o);
@@ -126,9 +158,9 @@ class PriorVersion : public ::testing::Test {
       }
       EXPECT_TRUE(item.need == it->second || (it->second <= auth.tail && item.need <= auth.tail))
           << o << " needs " << item.need << ", is at " << it->second;
-      has[o] = it->second;
+      has.copy(o, auth);
     }
-    EXPECT_EQ(has, auth.objects);
+    EXPECT_EQ(has.objects, auth.objects);
   }
 
  private:
@@ -142,10 +174,11 @@ class PriorVersion : public ::testing::Test {
   }
 };
 
-// Common to both: a, b, c exist; d was deleted.
-Copy common(bool old_build = false) {
+// Common to both: a, b, c exist; d was deleted. With `cloned` also s, with a clone.
+Copy common(bool old_build = false, bool cloned = false) {
   Copy c;
   c.old_build = old_build;
+  if (cloned) c.write("s", 1), c.clone("s", 1, 6);
   for (auto n : {"a", "b", "c", "d"}) c.write(n, 1);
   c.remove("d", 1);
   return c;
@@ -203,19 +236,24 @@ const Case kCases[] = {
     {"DeletedByBoth", [](Copy& c) { c.remove("a", 2); }, [](Copy& c) { c.remove("a", 3); }},
     {"DeletedMadeAgain", [](Copy& c) { c.remove("a", 2), c.write("a", 2), c.write("a", 2); }, goes_on},
     {"MadeAgainAfterACommonDelete", [](Copy& c) { c.write("d", 2), c.write("d", 2); }, goes_on},
+    {"NewCloned", [](Copy& c) { c.write("n", 2), c.clone("n", 2, 7), c.write("n", 2), c.clone("n", 2, 8); }, goes_on},
+    {"OldCloned", [](Copy& c) { c.clone("a", 2, 7), c.clone("a", 2, 8); }, goes_on},
+    {"ClonedBefore", [](Copy& c) { c.write("s", 2), c.clone("s", 2, 8); }, goes_on},  // s has clone 6
+    {"ClonedByBoth", [](Copy& c) { c.clone("s", 2, 7); }, [](Copy& c) { c.clone("s", 3, 8), c.clone("a", 3, 8); }},
+    {"ClonedDeletedByOthers", [](Copy& c) { c.clone("a", 2, 7); }, [](Copy& c) { c.remove("a", 3); }},
     {"All", [](Copy& c) { for (auto n : {"a", "n", "b", "n", "a", "d", "c"}) c.write(n, 2); c.remove("b", 2); },
      [](Copy& c) { c.write("b", 3), c.write("m", 3), c.remove("c", 3); }},
 };
 class Divergent : public PriorVersion, public ::testing::WithParamInterface<Case> {};
 
 TEST_P(Divergent, LeavesNothingBehind) {
-  Copy back = common(), auth = common();
+  Copy back = common(false, true), auth = back;
   GetParam().alone(back);
   GetParam().others(auth);
   merge(back, auth);
 }
 TEST_P(Divergent, WithATrimmedLog) {
-  Copy back = common(), auth;
+  Copy back = common(false, true), auth;
   back.trim(1);
   auth = back;
   GetParam().alone(back);
@@ -225,7 +263,7 @@ TEST_P(Divergent, WithATrimmedLog) {
 // Logs of a build before this, read or received by this one. Nothing was trimmed:
 // all of it can be told.
 TEST_P(Divergent, WrittenByAnOlderBuild) {
-  Copy back = common(true), auth = common(true);
+  Copy back = common(true, true), auth = back;
   GetParam().alone(back);
   GetParam().others(auth);
   merge(back, auth, true);

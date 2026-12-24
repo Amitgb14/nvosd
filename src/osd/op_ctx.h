@@ -51,6 +51,15 @@ inline SnapSet load_snapset(const store::OnodeRef& on) {
 inline bool is_whiteout(const store::OnodeRef& on) {
   return on && on->xattrs.count(kWhiteoutAttr);
 }
+// What a write is to know of the object as it is (null: none).
+inline PG::WriteInfo before_write(const store::OnodeRef& on) {
+  PG::WriteInfo w;
+  if (!on) return w;
+  w.existed = !is_whiteout(on);
+  w.old_size = w.existed ? on->size : 0;
+  w.old_user_version = on->version;
+  return w;
+}
 // The object at snapshot s: *out = CEPH_NOSNAP for the head, else the
 // clone id; -ENOENT if the object did not exist at s. As Ceph's
 // find_object_context.
@@ -98,9 +107,7 @@ class OpCtx {
     exists = on != nullptr && !whiteout_;
     size = exists ? on->size : 0;
     user_version = on ? on->version : 0;
-    wi.existed = exists;
-    wi.old_size = size;
-    wi.old_user_version = user_version;
+    wi = before_write(on);
   }
 
   store::Store& store;

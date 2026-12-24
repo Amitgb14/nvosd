@@ -529,6 +529,54 @@ TEST_F(LimitsTest, ReadsPastTheEnd) {
   });
 }
 
+// What submit_write() is told of the object before each kind of write: whether
+// there was one, visible or not (the prior version of the log entry).
+TEST_F(LimitsTest, WhatAWriteFinds) {
+  run([&]() -> rt::Task<void> {
+    const coll_t c(spg_t(pg_t(0, 1)));
+    const hobject_t head(object_t("o"), "", CEPH_NOSNAP, 0, 1, "");
+    const ghobject_t g(head, ghobject_t::NO_GEN, shard_id_t::NO_SHARD);
+    uint64_t version = 0;
+    // One message as the OSD runs it; whether it found an object.
+    auto write = [&](std::function<void(OpCtx&)> op, snapid_t snap = 0) -> rt::Task<bool> {
+      auto x = msg();
+      op(*x->ctx);
+      (*x)->finish_snaps(snap ? SnapContext(snap, {snap}) : SnapContext());
+      const bool stored = (*x)->exists || !(*x)->snapset.clones.empty();
+      if (stored) {  // (submit_write())
+        ceph::bufferlist v;
+        encode(++version, v);
+        x->t.setattr(c, g, store::kVersionAttr, v);
+      }
+      EXPECT_EQ(co_await commit(*x), 0);
+      EXPECT_EQ(st->lookup(head) != nullptr, stored);
+      co_return x->wi.had_object();
+    };
+    auto put = [](OpCtx& x) { EXPECT_EQ(x.write(0, data(4096)), 0); };
+    auto rm = [](OpCtx& x) { x.remove(); };
+    EXPECT_FALSE(before_write(st->lookup(head)).had_object()) << "none";
+    EXPECT_FALSE(co_await write(put)) << "new";
+    EXPECT_TRUE(co_await write(put)) << "written over";
+    EXPECT_TRUE(co_await write(put, 5)) << "cloned";
+    EXPECT_TRUE(co_await write([](OpCtx& x) { EXPECT_EQ(x.rollback(5), 0); }, 5)) << "rolled back";
+    EXPECT_TRUE(co_await write(rm, 5)) << "deleted, its clone stays";
+    EXPECT_TRUE(is_whiteout(st->lookup(head)));
+    auto w = before_write(st->lookup(head));  // as a snap trim, too
+    EXPECT_FALSE(w.existed);
+    EXPECT_EQ(w.old_size, 0u);
+    EXPECT_TRUE(w.had_object()) << "a whiteout";
+    EXPECT_TRUE(co_await write(put, 5)) << "made again over a whiteout";
+    EXPECT_FALSE(is_whiteout(st->lookup(head)));
+    EXPECT_TRUE(co_await write(rm, 5));
+    Txn trim;  // of the last clone: the whiteout goes, too
+    trim.remove(g);
+    EXPECT_EQ(co_await st->commit(std::move(trim)), 0);
+    EXPECT_FALSE(co_await write(put)) << "made again";
+    EXPECT_TRUE(co_await write(rm));
+    EXPECT_FALSE(co_await write(put)) << "made again after a delete";
+  });
+}
+
 // fits_in_record's quick answer is never yes where the bound says no, and
 // never wrong otherwise, for transactions of any make.
 TEST(FitsInRecord, AsTheBound) {
