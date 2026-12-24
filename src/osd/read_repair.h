@@ -13,8 +13,20 @@ namespace nvosd::osd {
 enum class Repair {
   kDone,    // our copy was written again from another OSD's
   kNoCopy,  // no other OSD has one, or it cannot be written: the error stands
-  kMoved,   // the PG changed meanwhile: run the ops again in its new interval
+  kMoved,   // the PG changed meanwhile, or the repair was cancelled: run the ops again
 };
+
+// Tries to bring back a copy. That it did not is no answer if it was cancelled:
+// when a backfill or recovery is suspended, in the same interval too, all that
+// waits for other OSDs is.
+//   live()     Not cancelled since the start
+//   restore()  Task<bool>: another OSD's copy is here
+template <typename Live, typename Restore>
+rt::Task<Repair> restore_or_again(Live live, Restore restore) {
+  const bool done = co_await restore();
+  if (!live()) co_return Repair::kMoved;
+  co_return done ? Repair::kDone : Repair::kNoCopy;
+}
 
 // Runs a message's ops; when they come upon data that cannot be read, repairs
 // the object and runs them again from the start: what they did before that is

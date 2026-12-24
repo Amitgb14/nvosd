@@ -224,8 +224,12 @@ struct Pg {
   }
   rt::Task<void> recover_held(std::string oid) {
     ++recoveries;
-    co_await recover(oid);
-    if (!missing.count(oid)) object_readable(oid);
+    const int began = interval;
+    auto waits = [&] { return began == interval && held.any_for(oid); };
+    auto is_missing = [&] { return missing.count(oid) > 0; };
+    auto once = [&]() -> rt::Task<void> { ++tries; co_await recover(oid); };
+    auto pause = [&](std::chrono::microseconds d) { return sleep(d); };
+    if (co_await recover_for_held(waits, is_missing, once, pause)) object_readable(oid);
   }
   void object_readable(std::string oid) {
     if (!held.any_for(oid)) return;
@@ -244,8 +248,9 @@ struct Pg {
     const int began = interval;
     if (!missing.count(oid) || unfound.count(oid)) co_return;
     co_await locks[oid].lock();
+    const int gen = rec_gen;
     co_await sleep(pull);
-    if (began == interval && missing.erase(oid)) {
+    if (gen == rec_gen && began == interval && missing.erase(oid)) {
       at("commit");
       co_await sleep(commit);
       if (began == interval) {
@@ -345,6 +350,8 @@ struct Pg {
   Ids answered;
   Ids dropped;
   int recoveries = 0;  // begun for a held op
+  int tries = 0;
+  int rec_gen = 0;     // PG::cancel_recovery() adds one
   std::map<std::string, std::function<void()>> when;  // at a step, once
   std::multiset<std::string> writes;    // that have begun: scrub waits for them
   std::set<std::string> damaged;        // our copy cannot be read
@@ -392,6 +399,46 @@ TEST(Held, OneOpOnAMissingObject) {
     co_await pg.sleep(1ms);
     EXPECT_EQ(pg.ran["a"], Ids({1}));
     EXPECT_EQ(pg.recoveries, 1);
+  });
+}
+
+// An OSD of the PG is full: recovery is deferred, and what was being recovered is
+// cancelled. No loop comes back to the object; the op that waits for it does.
+TEST(Held, RecoveryIsDeferred) {
+  run([](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+    pg.missing = {"a"};
+    pg.dispatch({1, "a", true});
+    pg.dispatch({2, "a"});  // (a delete, that makes room)
+    co_await pg.sleep(50us);
+    ++pg.rec_gen;
+    co_await pg.sleep(60s);
+    EXPECT_EQ(pg.answered, Ids({1, 2}));
+    EXPECT_EQ(pg.recoveries, 1);
+    EXPECT_EQ(pg.tries, 2);
+  });
+}
+// No copy to be had for an hour: not a try every moment, and then it is there.
+TEST(Held, TriedAgainWithAPause) {
+  run([](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+    pg.missing = pg.unfound = {"a"};
+    pg.dispatch({1, "a"});
+    co_await pg.sleep(3600s);
+    EXPECT_LT(pg.tries, 400);
+    EXPECT_GT(pg.tries, 300);
+    pg.unfound.clear();
+    co_await pg.sleep(11s);
+    EXPECT_EQ(pg.answered, Ids({1}));
+    const int tries = pg.tries;
+    co_await pg.sleep(60s);
+    EXPECT_EQ(pg.tries, tries);  // over
+    // A new interval ends it too: the op comes back by itself.
+    pg.missing = pg.unfound = {"b"};
+    pg.dispatch({2, "b"});
+    co_await pg.sleep(1s);
+    pg.new_interval(false);
+    const int before = pg.tries;
+    co_await pg.sleep(60s);
+    EXPECT_EQ(pg.tries, before);
   });
 }
 

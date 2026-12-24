@@ -155,7 +155,7 @@ rt::Task<bool> PG::restore_own_copy(const hobject_t& o, int* why) {
   co_return false;
 }
 
-rt::Task<bool> PG::repair_unreadable(hobject_t o, bool in_write) {
+rt::Task<Repair> PG::repair_unreadable(hobject_t o, bool in_write) {
   auto alive = alive_;
   const uint64_t gen = rec_gen_;
   auto live = [&] { return *alive && gen == rec_gen_; };
@@ -163,24 +163,24 @@ rt::Task<bool> PG::repair_unreadable(hobject_t o, bool in_write) {
   // done with it. (For an op that writes, it waits already.)
   while (!in_write && repair_must_wait(o)) {
     co_await wait_scrub_range();
-    if (!live()) co_return false;
+    if (!live()) co_return Repair::kMoved;
   }
   const char* why = "no other OSD has a good copy";
-  bool done = false;
+  Repair did = Repair::kNoCopy;
   // As a client's write: what is left is for deletes.
   if (osd_.store().fullness() >= failsafe_ratio(osd_.cct()->_conf->osd_failsafe_full_ratio)) {
     why = "the OSD is too full to write it again";
   } else {
     if (!in_write) write_started(o);
     int refused = 0;
-    done = co_await restore_own_copy(o, &refused);
+    did = co_await restore_or_again(live, [&] { return restore_own_copy(o, &refused); });
     if (*alive && !in_write) write_finished(o);
-    if (!live()) co_return false;
+    if (did == Repair::kMoved) co_return did;
     if (refused == -ENOSPC) why = "no space to write it again";
     if (refused == -ERESTART) why = "it changed while it was written again";
     if (refused == -E2BIG) why = "too large to be written again in one transaction";
   }
-  if (done) {
+  if (did == Repair::kDone) {
     unrepaired_.erase(o);
     get_clog_error() << pgid_ << " osd." << whoami_.osd << " could not read " << o
                      << " for a client: repaired from another copy";
@@ -188,7 +188,7 @@ rt::Task<bool> PG::repair_unreadable(hobject_t o, bool in_write) {
     get_clog_error() << pgid_ << " osd." << whoami_.osd << " cannot read " << o << " for a client: " << why;
     std::cerr << "pg " << pgid_ << ": cannot read " << o << " for a client: " << why << std::endl;
   }
-  co_return done;
+  co_return did;
 }
 
 rt::Task<std::vector<PushOp>> PG::build_good_pushes(const hobject_t& oid, eversion_t v,

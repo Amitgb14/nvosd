@@ -97,4 +97,34 @@ TEST(ReadRepair, ThePgMoved) {
   EXPECT_EQ(c.calls, "rf");
 }
 
+// A suspended backfill, or a recovery that is deferred, cancels the repair in the
+// same interval: no answer to the client, the ops run again.
+TEST(ReadRepair, CancelledIsNotNoCopy) {
+  for (const bool cancelled : {false, true})
+    for (const bool copy : {false, true}) {
+      rt::Reactor r(rt::ReactorOptions{});
+      int gen = 1, result = 1;
+      bool ran = false, done = false;
+      rt::spawn_fn([&]() -> rt::Task<void> {
+        auto run = [&](bool* unreadable) -> rt::Task<int> {
+          *unreadable = !copy || cancelled || !std::exchange(done, true);
+          co_return *unreadable ? -EIO : 0;
+        };
+        auto fix = [&]() -> rt::Task<Repair> {
+          auto live = [&, began = gen] { return gen == began; };
+          auto restore = [&]() -> rt::Task<bool> {
+            co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+            if (cancelled) ++gen;  // PG::cancel_recovery()
+            co_return copy && !cancelled;
+          };
+          co_return co_await restore_or_again(live, restore);
+        };
+        ran = co_await run_repairing(run, fix, &result);
+      });
+      r.run();
+      EXPECT_EQ(ran, !cancelled);
+      if (!cancelled) EXPECT_EQ(result, copy ? 0 : -EIO);
+    }
+}
+
 }  // namespace

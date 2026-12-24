@@ -1435,11 +1435,18 @@ void Osd::run_held(spg_t pgid, Take take) {
 rt::Task<void> Osd::recover_held(spg_t pgid, hobject_t oid) {
   PG* pg = find_pg(pgid);
   if (!pg) co_return;
-  co_await pg->recover_object(oid);
-  // Not recovered: the ops stay. recovery_loop goes on trying, and calls
-  // object_readable; after an interval change pg_readable is called.
-  pg = find_pg(pgid);
-  if (pg && !pg->is_missing_anywhere(oid)) object_readable(pgid, oid);
+  const epoch_t interval = pg->ps().get_info().history.same_interval_since;
+  // After an interval change pg_readable() is called, and they come back.
+  auto waits = [&] {
+    pg = find_pg(pgid);
+    if (!pg || pg->ps().get_info().history.same_interval_since != interval) return false;
+    auto it = held_.find(pgid);
+    return it != held_.end() && it->second.any_for(oid);
+  };
+  auto missing = [&] { return pg->is_missing_anywhere(oid); };
+  auto recover = [&]() -> rt::Task<void> { co_await pg->recover_object(oid); };
+  auto sleep = [&](std::chrono::milliseconds d) { return reactor_.sleep_for(d); };
+  if (co_await recover_for_held(waits, missing, recover, sleep)) object_readable(pgid, oid);
 }
 
 // -------------------------------------------------------------------- ops
@@ -1988,11 +1995,11 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     OPTRACE(op, "cannot read " << op->get_hobj());
     pg = find_pg(spg);
     if (!same_interval(pg)) co_return Repair::kMoved;
-    const bool done = co_await pg->repair_unreadable(op->get_hobj(), is_write);
+    const Repair did = co_await pg->repair_unreadable(op->get_hobj(), is_write);
     pg = find_pg(spg);
     if (!same_interval(pg)) co_return Repair::kMoved;
-    if (done) ++sh_.reads_repaired;
-    co_return done ? Repair::kDone : Repair::kNoCopy;
+    if (did == Repair::kDone) ++sh_.reads_repaired;
+    co_return did;
   };
   if (!co_await run_repairing(run, repair, &r)) {
     unlock_obj(oid, l);
