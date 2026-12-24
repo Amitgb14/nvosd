@@ -17,6 +17,7 @@ Signature copy(uint32_t digest) {
   s.exists = s.deep = true;
   s.size = 4096;
   s.digest = digest;
+  s.attrs[kMtimeAttr] = encode_mtime(utime_t(1, 0), eversion_t(1, 1));
   return s;
 }
 Signature bad() {  // failed its checksums: no digest
@@ -39,6 +40,33 @@ TEST(Scrub, BadCopiesNeverOutvoteAGoodOne) {
   EXPECT_EQ(authoritative({{P, bad()}, {R1, bad()}, {R2, copy(1)}}, P), R2);
   EXPECT_EQ(authoritative({{P, copy(1)}, {R1, bad()}, {R2, bad()}}, P), P);
   EXPECT_EQ(authoritative({{P, Signature{}}, {R1, Signature{}}, {R2, copy(1)}}, P), R2);
+}
+
+// Nor may one whose version cannot be read: it would take no write any more, and
+// after a repair with it no copy would.
+TEST(Scrub, ADamagedVersionIsNoAuthority) {
+  auto damaged = [](unsigned n) {
+    Signature s = copy(1);
+    s.attrs[kMtimeAttr].clear();
+    s.attrs[kMtimeAttr].append_zero(n);
+    return s;
+  };
+  Signature none = copy(1);
+  none.attrs.clear();
+  for (auto& d : {damaged(0), damaged(7), damaged(9), damaged(20), none}) {
+    EXPECT_TRUE(d.damaged());
+    EXPECT_EQ(authoritative({{P, d}, {R1, copy(1)}}, P), R1) << "two copies, ours damaged";
+    EXPECT_EQ(authoritative({{P, copy(1)}, {R1, d}}, P), P);
+    EXPECT_EQ(authoritative({{P, d}, {R1, d}, {R2, copy(1)}}, P), R2);
+    EXPECT_EQ(authoritative({{P, d}, {R1, d}}, P), std::nullopt) << "reported, and left alone";
+    EXPECT_NE(diff(d, copy(1)).find("@mtime is damaged"), std::string::npos);
+    EXPECT_NE(diff(d, d).find("@mtime is damaged"), std::string::npos);
+  }
+  Signature old = copy(1);  // the older form is none
+  old.attrs[kMtimeAttr].splice(kMtimeSize, kMtimeAndVersionSize - kMtimeSize);
+  EXPECT_FALSE(old.damaged());
+  EXPECT_EQ(authoritative({{P, old}, {R1, old}}, P), P);
+  EXPECT_FALSE(Signature{}.damaged());
 }
 
 TEST(Scrub, NoGoodCopyNoAuthority) {

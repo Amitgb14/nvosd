@@ -60,9 +60,9 @@ inline PG::WriteInfo before_write(const store::OnodeRef& on) {
   w.old_size = w.existed ? on->size : 0;
   w.old_user_version = on->version;
   const auto it = on->xattrs.find(kMtimeAttr);
-  const auto prior = prior_version(it == on->xattrs.end() ? nullptr : &it->second, on->version);
-  w.damaged = !prior;
-  if (prior) w.prior = *prior;
+  const auto v = stored_version(it == on->xattrs.end() ? nullptr : &it->second, on->version);
+  w.damaged = !v;
+  if (v) w.old_version = *v;
   return w;
 }
 // The object at snapshot s: *out = CEPH_NOSNAP for the head, else the

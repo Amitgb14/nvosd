@@ -651,7 +651,9 @@ rt::Task<void> Osd::snap_trim_loop() {
     const auto& queue = map_->get_removed_snaps_queue();
     if (queue.empty()) continue;
     std::vector<spg_t> pgids;
-    for (auto& [pgid, pg] : pgs_) pgids.push_back(pgid);
+    std::erase_if(trim_later_, [](auto& p) { return p.second <= rt::Clock::now(); });
+    for (auto& [pgid, pg] : pgs_)
+      if (!trim_later_.count(pgid)) pgids.push_back(pgid);
     for (auto pgid : pgids) {
       PG* pg = find_pg(pgid);
       if (!pg || !pg->ps().is_primary() || !pg->ps().is_active() || !pg->ps().is_clean() ||
@@ -693,7 +695,7 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
       if (on && on->xattrs.count(kSnapsetAttr)) heads.push_back(o);
     }
   }
-  bool all = true;
+  size_t damaged = 0;
   for (auto& head : heads) {
     ObjLock* l = co_await lock_obj(head, true);
     co_await store_->warm(head);
@@ -742,7 +744,7 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
       PG::WriteInfo w = before_write(on);
       if (changed && w.damaged) {
         pg->report_damaged(head);
-        all = false;  // tried again on the next pass
+        ++damaged;
       } else if (changed) {
         w.exists = w.existed;
         w.stored = whiteout && !ss.clones.empty();
@@ -770,7 +772,13 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
     unlock_obj(head, l);
     if (r < 0 || !find_pg(pgid)) co_return false;
   }
-  co_return all;
+  if (damaged) {  // each pass looks at all objects: not again at once
+    constexpr auto kLater = std::chrono::minutes(1);
+    trim_later_[pgid] = rt::Clock::now() + kLater;
+    std::cerr << "pg " << pgid << ": snapshots stay: " << damaged
+              << " objects with a damaged version; trying again in a minute" << std::endl;
+  }
+  co_return damaged == 0;
 }
 
 // Scrubs: one at a time on this OSD; queued requests first, then PGs whose

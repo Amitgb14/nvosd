@@ -83,8 +83,6 @@ extern thread_local std::vector<SlowWrite> g_slowest;
 extern bool g_lat_enabled;
 extern thread_local WriteLat g_write_lat;  // per core
 
-// Our object attr holding the mtime (an encoded utime_t).
-inline constexpr const char* kMtimeAttr = "@mtime";
 
 class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
  public:
@@ -130,9 +128,9 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
     uint64_t old_size = 0, new_size = 0;
     uint64_t bytes_written = 0;
     version_t old_user_version = 0;
-    // The object's version before, 0 if there was none, visible or not (for the
-    // log entry). Damaged: it cannot be read, so there is to be no write.
-    eversion_t prior;
+    // The object's version before (stored_version()), 0 if there was none, visible
+    // or not. Damaged: it cannot be read, so there is to be no write.
+    eversion_t old_version;
     bool damaged = false;
   };
   // Returned when the write was dropped by an interval change: no reply,

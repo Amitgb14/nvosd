@@ -16,11 +16,13 @@
 #include "include/encoding.h"
 #include "include/utime.h"
 #include "osd/PGLog.h"
+#include "store/ceph_txn.h"
 
 namespace nvosd::osd {
 
-// The attribute kMtimeAttr: the mtime, then the version of the object's last
+// Our object attribute: the mtime, then the version of the object's last
 // write. Builds before #113 wrote the mtime alone, and read no further.
+inline constexpr const char* kMtimeAttr = "@mtime";
 inline constexpr unsigned kMtimeSize = 8, kMtimeAndVersionSize = 20;
 inline ceph::bufferlist encode_mtime(utime_t mtime, eversion_t version) {
   ceph::bufferlist bl;
@@ -29,11 +31,9 @@ inline ceph::bufferlist encode_mtime(utime_t mtime, eversion_t version) {
   return bl;
 }
 
-// For a write to an object that is there, a whiteout too; mtime: its attribute,
-// null if it has none. Where the attribute has no version it is 0'user_version:
-// not 0, and as the primary sends it, the same in all logs. None: the attribute
-// is damaged.
-inline std::optional<eversion_t> prior_version(const ceph::bufferlist* mtime, version_t user_version) {
+// The version of an object that is there, a whiteout too, by its attribute (null:
+// it has none). 0'user_version if that has no version. None: it is damaged.
+inline std::optional<eversion_t> stored_version(const ceph::bufferlist* mtime, version_t user_version) {
   eversion_t v;
   if (!mtime) return {};
   if (mtime->length() == kMtimeSize) {
@@ -47,9 +47,35 @@ inline std::optional<eversion_t> prior_version(const ceph::bufferlist* mtime, ve
   return v;
 }
 
+// What the primary logs as the prior version, stored being the object's (0: there
+// is none). Without a version it takes the one of the object's last entry in its
+// log. If that is trimmed, the log's tail: the object can be older, but not newer.
+// That matters, since Ceph takes an OSD whose log ends before the version to
+// recover for one that cannot have it (MissingLoc::add_source_info()).
+inline eversion_t prior_version(const PGLog::IndexedLog& log, const hobject_t& oid, eversion_t stored) {
+  if (stored == eversion_t() || stored.epoch != 0) return stored;
+  if (log.logged_object(oid)) return log.objects.find(oid)->second->version;
+  return std::max(log.tail, stored);
+}
+
+// What a write leaves with its object, and its log entry.
+inline void set_version(ceph::os::Transaction& t, const coll_t& c, const ghobject_t& o,
+                        utime_t mtime, eversion_t v, version_t user_version) {
+  ceph::bufferlist m = encode_mtime(mtime, v), ver;
+  ceph::encode(uint64_t(user_version), ver);
+  t.setattr(c, o, kMtimeAttr, m);
+  t.setattr(c, o, store::kVersionAttr, ver);
+}
+inline pg_log_entry_t log_entry(const PGLog::IndexedLog& log, const hobject_t& oid, bool modify,
+                                eversion_t v, eversion_t stored, version_t user_version,
+                                const osd_reqid_t& reqid, utime_t mtime) {
+  return pg_log_entry_t(modify ? pg_log_entry_t::MODIFY : pg_log_entry_t::DELETE, oid, v,
+                        prior_version(log, oid, stored), user_version, reqid, mtime, 0);
+}
+
 // ---- Logs with entries of builds before #113. They have the version of the PG's
-// last write, of whatever object. And the first entry after them of an object
-// has 0'user_version. For right entries these change nothing.
+// last write, of whatever object. And the first entry after them of an object can
+// have a log's tail. For right entries these change nothing.
 
 // A log from the disk, which was never trimmed (tail 0): an object's first entry
 // made it. How many entries were wrong.

@@ -647,16 +647,10 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   *uv = std::max<version_t>(info.last_user_version, w.old_user_version) + 1;
 
   bool modify = w.exists || w.stored;
-  if (modify) {
-    ceph::bufferlist mt = encode_mtime(mtime, r->v), ver;
-    ceph::encode(uint64_t(*uv), ver);
-    t.setattr(coll, goid, kMtimeAttr, mt);
-    t.setattr(coll, goid, store::kVersionAttr, ver);
-  }
+  if (modify) set_version(t, coll, goid, mtime, r->v, *uv);
 
   std::vector<pg_log_entry_t> log;
-  log.emplace_back(modify ? pg_log_entry_t::MODIFY : pg_log_entry_t::DELETE, oid, r->v,
-                   w.prior, *uv, reqid, mtime, 0);
+  log.push_back(log_entry(ps_.get_pg_log().get_log(), oid, modify, r->v, w.old_version, *uv, reqid, mtime));
 
   object_stat_sum_t d;
   d.num_objects = int(w.exists) - int(w.existed);

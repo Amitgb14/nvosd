@@ -10,6 +10,7 @@
 
 #include "common/ceph_context.h"
 #include "common/dout.h"
+#include "osd/MissingLoc.h"
 #include "osd/PGLog.h"
 #include "osd/log_handler.h"
 #include "osd/prior_version.h"
@@ -40,8 +41,10 @@ struct Copy {
   eversion_t tail, head;
   std::map<hobject_t, Object> objects;  // clones, too; a whiteout is one
   std::map<hobject_t, SnapSet> snapsets;
+  bool old_priors = false;  // of divergent entries, written by an older build
   bool old_build = false;  // writes as builds before #113 did
   bool used_old = false;
+  std::set<hobject_t> stood_in;  // of the older form, not in the log: got its tail
 
   PGLog::IndexedLog log() const {
     auto e = entries;
@@ -54,7 +57,13 @@ struct Copy {
     eversion_t prior;
     if (old_build) prior = head;
     else if (auto it = objects.find(o); it != objects.end())
-      prior = osd::prior_version(&it->second.mtime, it->second.at.version).value();
+    {
+      const auto own = osd::stored_version(&it->second.mtime, it->second.at.version).value();
+      prior = osd::prior_version(log(), o, own);
+      // Never lower than what is there (a stale OSD would count as a source).
+      EXPECT_GE(prior, it->second.at) << o;
+      if (prior != it->second.at) stood_in.insert(o);
+    }
     used_old |= old_build;
     entries.emplace_back(remove ? pg_log_entry_t::DELETE : pg_log_entry_t::MODIFY, o, v, prior, v.version,
                          osd_reqid_t(entity_name_t::CLIENT(1), 0, v.version), utime_t(), 0);
@@ -101,6 +110,7 @@ struct Copy {
     entries.push_back(e);
     head = e.version;
     used_old |= primary.old_build;
+    stood_in = primary.stood_in;
     if (primary.objects.contains(e.soid)) copy(e.soid, primary);
     else drop(e.soid);
   }
@@ -227,6 +237,8 @@ class PriorVersion : public ::testing::Test {
       }
       if (!back.used_old && !auth.used_old) {
         EXPECT_EQ(item.need, it->second.at) << o;
+      } else if (!has.old_priors) {
+        EXPECT_GE(item.need, it->second.at) << o;
       }
       EXPECT_LE(item.need, auth.head) << o;
       has.copy(o, auth);
@@ -235,13 +247,16 @@ class PriorVersion : public ::testing::Test {
   }
 
   // Two return: the primary stops if they need different versions of an object
-  // (MissingLoc::add_active_missing()).
-  void agree(const Copy& x, const Copy& y, const Copy& auth) {
+  // (MissingLoc::add_active_missing()). How many of them.
+  int differ(const Copy& x, const Copy& y, const Copy& auth, const std::set<hobject_t>& except = {}) {
     const Needs a = as_primary(x, auth), b = as_primary(y, auth);
+    int n = 0;
     for (auto& [o, item] : a)
-      if (auto it = b.find(o); it != b.end()) {
-        EXPECT_EQ(item.need, it->second.need) << o;
-      }
+      if (auto it = b.find(o); it != b.end() && !except.contains(o)) n += item.need != it->second.need;
+    return n;
+  }
+  void agree(const Copy& x, const Copy& y, const Copy& auth, const std::set<hobject_t>& except = {}) {
+    EXPECT_EQ(differ(x, y, auth, except), 0);
   }
 
  private:
@@ -260,20 +275,20 @@ class PriorVersion : public ::testing::Test {
 TEST(Attribute, LengthDecides) {
   const auto full = osd::encode_mtime(utime_t(7, 8), eversion_t(3, 9));
   ASSERT_EQ(full.length(), osd::kMtimeAndVersionSize);
-  EXPECT_EQ(osd::prior_version(&full, 5), eversion_t(3, 9));
+  EXPECT_EQ(osd::stored_version(&full, 5), eversion_t(3, 9));
   // An older build reads the mtime, and no further.
   utime_t t;
   auto p = full.cbegin();
   decode(t, p);
   EXPECT_EQ(t, utime_t(7, 8));
   EXPECT_EQ(p.get_off(), osd::kMtimeSize);
-  EXPECT_EQ(osd::prior_version(nullptr, 5), std::nullopt) << "no attribute";
+  EXPECT_EQ(osd::stored_version(nullptr, 5), std::nullopt) << "no attribute";
   for (unsigned n = 0; n <= 28; ++n) {
     ceph::bufferlist b = full;
     b.append_zero(8);
     ceph::bufferlist cut;
     cut.substr_of(b, 0, n);
-    const auto v = osd::prior_version(&cut, 5);
+    const auto v = osd::stored_version(&cut, 5);
     if (n == osd::kMtimeSize) EXPECT_EQ(v, eversion_t(0, 5));
     else if (n == osd::kMtimeAndVersionSize) EXPECT_EQ(v, eversion_t(3, 9));
     else EXPECT_EQ(v, std::nullopt) << n;
@@ -281,11 +296,11 @@ TEST(Attribute, LengthDecides) {
   // What would say that there was no object, or that there is no version.
   for (auto bad : {eversion_t(), eversion_t(0, 9)}) {
     const auto b = osd::encode_mtime(utime_t(7, 8), bad);
-    EXPECT_EQ(osd::prior_version(&b, 5), std::nullopt) << bad;
+    EXPECT_EQ(osd::stored_version(&b, 5), std::nullopt) << bad;
   }
   ceph::bufferlist old;
   old.substr_of(full, 0, osd::kMtimeSize);
-  EXPECT_EQ(osd::prior_version(&old, 0), std::nullopt);
+  EXPECT_EQ(osd::stored_version(&old, 0), std::nullopt);
 }
 
 // ---- one log
@@ -332,9 +347,25 @@ TEST_F(PriorVersion, NewOldNew) {
   EXPECT_EQ(c.write("a", 1).prior_version, eversion_t(1, 2)) << "the PG's";
   EXPECT_EQ(c.objects.at(obj("a")).mtime.length(), osd::kMtimeSize);
   c.old_build = false;
-  EXPECT_EQ(c.write("a", 2).prior_version, eversion_t(0, 3)) << "not known";
+  EXPECT_EQ(c.write("a", 2).prior_version, eversion_t(1, 3)) << "by the log";
   EXPECT_EQ(c.write("a", 2).prior_version, eversion_t(2, 4));
   EXPECT_EQ(c.write("b", 2).prior_version, eversion_t(1, 2)) << "not touched meanwhile";
+  c.old_build = true;
+  c.write("a", 2);  // 2'7
+  c.write("a", 2);
+  c.write("b", 2);
+  c.old_build = false;
+  c.trim(1);
+  EXPECT_EQ(c.tail, eversion_t(2, 8));
+  EXPECT_EQ(c.write("a", 2).prior_version, eversion_t(2, 8)) << "trimmed: the tail";
+  c.old_build = true;
+  c.write("a", 2);
+  c.write("x", 2);
+  c.old_build = false;
+  c.trim(0);
+  EXPECT_EQ(c.write("a", 2).prior_version, c.tail) << "an empty log";
+  EXPECT_EQ(osd::prior_version(PGLog::IndexedLog(), obj("a"), eversion_t(0, 7)), eversion_t(0, 7))
+      << "a log without a tail that does not know the object: not taken for new";
 }
 
 TEST_F(PriorVersion, CreationsInOldLogs) {
@@ -613,7 +644,82 @@ TEST_F(PriorVersion, OldPriorThatNobodyElseHas) {
   merge(x, auth);
 }
 
-// Any history, by both builds in turn, with a second OSD whose log is shorter.
+// Review 2 of #121, 2: X was down when an older build wrote a, and misses it at
+// the version of that write. Y, of this build, writes a alone. Both return.
+TEST_F(PriorVersion, OneBehindAndOneDivergent) {
+  for (size_t leave : {100, 1}) {  // of Y's log: with a's entry
+    SCOPED_TRACE(leave);
+    Copy x = common(true), auth = x;
+    auth.write("a", 1);
+    Copy y = auth;
+    y.trim(leave);
+    y.old_build = auth.old_build = false;
+    y.write("a", 2);
+    y.write("a", 2);
+    EXPECT_EQ(std::prev(y.entries.end(), 2)->prior_version, eversion_t(1, 8));
+    auth.write("other", 3);
+    agree(x, y, auth);
+    merge(x, auth);
+    merge(y, auth);
+  }
+  // Not solved (docs/DESIGN.md): a's entry is trimmed at Y, and not at the others.
+  Copy x = common(true), auth = x;
+  auth.write("a", 1);
+  auth.write("b", 1);
+  Copy y = auth;
+  y.trim(0);
+  y.old_build = auth.old_build = false;
+  y.write("a", 2);
+  auth.write("other", 3);
+  EXPECT_EQ(differ(x, y, auth), 1);
+  EXPECT_EQ(differ(x, y, auth, y.stood_in), 0) << "by the tail only";
+}
+
+// Not solved, for entries of the older build only, as it was: X and Y were each
+// a lone primary, one after the other, and wrote the same object.
+TEST_F(PriorVersion, TwoBranches) {
+  for (bool old : {false, true}) {
+    Copy x = common(true), y = x, auth = x;
+    auth.old_build = false;
+    x.old_build = y.old_build = old;
+    x.write("b", 2), x.write("a", 2);
+    y.write("c", 3), y.write("a", 3);
+    auth.write("other", 4);
+    EXPECT_EQ(differ(x, y, auth), old ? 1 : 0);
+  }
+}
+
+// Review 2 of #121, 1: a stray that is behind must not become a source of an
+// object it only has as it was before.
+TEST_F(PriorVersion, AStaleOsdIsNoSource) {
+  struct Mapping : MissingLoc::MappingInfo {
+    std::set<pg_shard_t> up;
+    const std::set<pg_shard_t>& get_upset() const override { return up; }
+    bool is_ec_pg() const override { return false; }
+    int get_pg_size() const override { return 3; }
+  } mapping;
+  for (bool trimmed : {false, true}) {
+    SCOPED_TRACE(trimmed);
+    Copy stale = common(true), auth = stale;  // has a as of 1'3, and got to 1'7
+    auth.write("a", 1);
+    Copy x = auth;
+    x.old_build = auth.old_build = false;
+    if (trimmed) x.trim(0);
+    x.write("a", 2);
+    auth.write("other", 3);
+    const Needs needs = as_primary(x, auth);
+    ASSERT_TRUE(needs.contains(obj("a")));
+    NoDoutPrefix out(cct.get(), ceph_subsys_osd);
+    MissingLoc loc(kPg, &mapping, &out, cct.get());
+    loc.add_missing(obj("a"), needs.at(obj("a")).need, eversion_t());
+    // (The missing set of a stray is what it says itself: it knows of nothing.)
+    EXPECT_FALSE(loc.add_source_info(kBack, info(stale), pg_missing_t(), nullptr));
+    EXPECT_TRUE(loc.add_source_info(kAuth, info(auth), pg_missing_t(), nullptr));
+  }
+}
+
+// Any history, by both builds in turn, with a second OSD whose log is shorter,
+// and one that missed the end of what the others have.
 TEST_F(PriorVersion, RandomLogs) {
   std::mt19937 rng(113);
   auto some = [&](Copy& c, epoch_t e, int n, bool old, Copy* replica = nullptr) {
@@ -627,13 +733,16 @@ TEST_F(PriorVersion, RandomLogs) {
     }
     c.old_build = false;
   };
-  int divergent = 0;
+  int divergent = 0, behind_too = 0;
   for (int round = 0; round < 4000 && !HasFailure(); ++round) {
     SCOPED_TRACE(round);
     const bool old_before = round % 4 == 1 || round % 4 == 3, old_alone = round % 4 >= 2;
     Copy x;
     some(x, 1, 1 + rng() % 30, old_before);
+    Copy behind = x;
+    some(x, 1, rng() % 10, old_before);
     if (rng() % 2) x.trim(rng() % 10);
+    if (behind.head < x.tail) behind = x;  // (it would be backfilled)
     Copy auth = x, y = x;
     y.trim(rng() % 10);
     some(y, 2, 1 + rng() % 20, old_alone, &x);
@@ -643,12 +752,21 @@ TEST_F(PriorVersion, RandomLogs) {
     std::set<hobject_t> lost;
     if (old_alone)
       for (auto& e : x.entries) lost.insert(e.soid);
+    x.old_priors = y.old_priors = old_alone;
     agree(x, y, auth);
     merge(x, auth, {}, lost);
     merge(y, auth, {}, lost);
+    // (An older build's divergent entries name any write, and a tail is not the
+    // object's version: docs/DESIGN.md, "Not solved".)
+    if (!old_alone) {
+      agree(behind, y, auth, y.stood_in);
+      behind_too += behind.head < x.head && y.stood_in.empty();
+    }
+    merge(behind, auth);
     ++divergent;
   }
   EXPECT_EQ(divergent, 4000);
+  EXPECT_GT(behind_too, 500);
 }
 
 }  // namespace

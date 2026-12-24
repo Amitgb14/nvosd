@@ -400,6 +400,7 @@ class Osd {
   rt::Task<void> snap_trim_loop();
   rt::Task<void> scrub_sched_loop();
   rt::Task<bool> trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim);
+  std::map<spg_t, rt::Clock::time_point> trim_later_;  // held up by damaged objects, until then
   uint64_t trim_tid_ = 0;
 
   std::map<spg_t, std::unique_ptr<PG>> pgs_;
