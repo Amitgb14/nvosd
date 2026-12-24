@@ -651,7 +651,9 @@ rt::Task<void> Osd::snap_trim_loop() {
     const auto& queue = map_->get_removed_snaps_queue();
     if (queue.empty()) continue;
     std::vector<spg_t> pgids;
-    for (auto& [pgid, pg] : pgs_) pgids.push_back(pgid);
+    std::erase_if(trim_later_, [](auto& p) { return p.second <= rt::Clock::now(); });
+    for (auto& [pgid, pg] : pgs_)
+      if (!trim_later_.count(pgid)) pgids.push_back(pgid);
     for (auto pgid : pgids) {
       PG* pg = find_pg(pgid);
       if (!pg || !pg->ps().is_primary() || !pg->ps().is_active() || !pg->ps().is_clean() ||
@@ -693,6 +695,7 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
       if (on && on->xattrs.count(kSnapsetAttr)) heads.push_back(o);
     }
   }
+  size_t damaged = 0;
   for (auto& head : heads) {
     ObjLock* l = co_await lock_obj(head, true);
     co_await store_->warm(head);
@@ -738,12 +741,14 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
         ss.clone_snaps.erase(cid);
         ss.clones.erase(ss.clones.begin() + i);
       }
-      if (changed) {
-        PG::WriteInfo w;
-        w.existed = w.exists = !whiteout;
+      PG::WriteInfo w = before_write(on);
+      if (changed && w.damaged) {
+        pg->report_damaged(head);
+        ++damaged;
+      } else if (changed) {
+        w.exists = w.existed;
         w.stored = whiteout && !ss.clones.empty();
-        w.old_size = w.new_size = whiteout ? 0 : on->size;
-        w.old_user_version = on->version;
+        w.new_size = w.old_size;
         if (whiteout && ss.clones.empty()) {
           t.remove(c, g(CEPH_NOSNAP));  // nothing left to keep
         } else {
@@ -767,7 +772,13 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
     unlock_obj(head, l);
     if (r < 0 || !find_pg(pgid)) co_return false;
   }
-  co_return true;
+  if (damaged) {  // each pass looks at all objects: not again at once
+    constexpr auto kLater = std::chrono::minutes(1);
+    trim_later_[pgid] = rt::Clock::now() + kLater;
+    std::cerr << "pg " << pgid << ": snapshots stay: " << damaged
+              << " objects with a damaged version; trying again in a minute" << std::endl;
+  }
+  co_return damaged == 0;
 }
 
 // Scrubs: one at a time on this OSD; queued requests first, then PGs whose
@@ -3004,6 +3015,10 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
   }
 
   ctx.finish_snaps(snapc);
+  if (int r = ctx.check_object(); r < 0) {
+    if (PG* p = find_pg(m.get_spg())) p->report_damaged(oid);  // (we may have waited)
+    co_return r;
+  }
   if (int r = ctx.check_record(); r < 0) {
     ldout(cct_, 0) << "refused a write of " << m.get_source() << " on " << oid
                    << ": its omap, xattrs and extents are more than an OSD's log takes at once ("

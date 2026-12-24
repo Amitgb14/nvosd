@@ -83,8 +83,6 @@ extern thread_local std::vector<SlowWrite> g_slowest;
 extern bool g_lat_enabled;
 extern thread_local WriteLat g_write_lat;  // per core
 
-// Our object attr holding the mtime (an encoded utime_t).
-inline constexpr const char* kMtimeAttr = "@mtime";
 
 class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
  public:
@@ -107,6 +105,9 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void advance_map(OSDMapRef next, PeeringCtx& ctx);
   void activate_map(PeeringCtx& ctx);
   void do_peering_event(PGPeeringEventRef evt, PeeringCtx& ctx);
+  void link_before_merge(const PGPeeringEvent& evt);
+  // A write was refused since our copy's version cannot be read.
+  void report_damaged(const hobject_t& oid);
   // Send ctx's messages and commit its transaction.
   void dispatch(PeeringCtx& ctx);
 
@@ -127,6 +128,10 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
     uint64_t old_size = 0, new_size = 0;
     uint64_t bytes_written = 0;
     version_t old_user_version = 0;
+    // The object's version before (stored_version()), 0 if there was none, visible
+    // or not. Damaged: it cannot be read, so there is to be no write.
+    eversion_t old_version;
+    bool damaged = false;
   };
   // Returned when the write was dropped by an interval change: no reply,
   // the client resends it.

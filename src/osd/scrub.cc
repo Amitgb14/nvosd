@@ -189,7 +189,7 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
   const hobject_t pg_end = pg_objects_end(pgid_.pgid, pool.get_pg_num());
   std::vector<pg_shard_t> shards(ps_.get_acting_recovery_backfill().begin(),
                                  ps_.get_acting_recovery_backfill().end());
-  uint64_t shallow_errors = 0, deep_errors = 0, fixed = 0, objects = 0;
+  uint64_t shallow_errors = 0, deep_errors = 0, fixed = 0, later = 0, objects = 0;
   for (hobject_t start = pg_begin; start < pg_end;) {
     hobject_t end;
     const auto names = co_await store.list(start, pg_end, kScrubChunk, &end);
@@ -278,7 +278,11 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
           }
           if (const auto on = osd->store().lookup(o)) version = on->version;
         }
-        if (repair && good && co_await repair_copy(o, auth, s, version) == 0) ++fixed;
+        if (repair && good) {
+          const int r = co_await repair_copy(o, auth, s, version);
+          fixed += r == 0;
+          later += r == -EOPNOTSUPP;
+        }
         if (!live()) {
           if (*alive) finish(false);
           co_return;
@@ -329,10 +333,10 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
   publish_stats_to_osd();
   std::cerr << "pg " << pgid_ << (deep ? " deep-scrub" : " scrub") << (repair ? " (repair)" : "")
             << ": " << objects << " objects, " << errors << " errors"
-            << (repair ? ", " + std::to_string(fixed) + " fixed" : "") << std::endl;
+            << (repair ? repair_result(fixed, later) : "") << std::endl;
   if (errors)
     get_clog_error() << pgid_ << (deep ? " deep-scrub " : " scrub ") << errors << " errors"
-                     << (repair ? ", " + std::to_string(fixed) + " fixed" : "");
+                     << (repair ? repair_result(fixed, later) : "");
 }
 
 // Replace bad's copy of o with auth's: 0 when done.
