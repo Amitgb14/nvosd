@@ -69,6 +69,7 @@ struct OsdConfig {
   std::string store_path;
   store::StoreOptions store_opts;
   int64_t data_cache_fixed = -1;  // bytes per core; -1: by osd_memory_target
+  rt::Clock::duration log_wait = LogWait().limit;  // (another one: for tests)
   uint32_t cut_one_in = 0;        // Msgr2Server::set_cut_one_in (tests)
 };
 

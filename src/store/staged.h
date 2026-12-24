@@ -38,6 +38,8 @@ struct Staged {
   // once that is to be tried again. (Not set, or false: -ENOSPC. All is not as before
   // then: the next start goes on with the removals.) It keeps its turn meanwhile.
   std::function<rt::Task<bool>()> again = {};
+  // For tests: true: the store has no space for the next step of the removals.
+  std::function<bool()> refuse_removal = {};
 };
 
 // Whether txn may be too large for one record, and has to go through

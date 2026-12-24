@@ -185,7 +185,8 @@ class StagedCommit {
         if (whole) t.omap_setkeys(meta, {{guard_name, guard}});
         t.on_applied = on_applied_;
       }
-      const int r = co_await commit(std::move(t));
+      int r = -ENOSPC;
+      if (!how_.refuse_removal || !how_.refuse_removal()) r = co_await commit(std::move(t));
       // Others can have filled the store since the list was made. It takes
       // removals then too, but not many at once.
       if (r == -ENOSPC && objects.size() > 1) {

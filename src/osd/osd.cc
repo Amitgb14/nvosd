@@ -1320,6 +1320,7 @@ void Osd::txn_done(PgTxn& t, int r) {
 
 LogWait Osd::log_wait(spg_t pgid, store::Need* need) {
   LogWait w;
+  w.limit = cfg_.log_wait;
   w.need = need;
   w.stopping = [this] { return stopping_; };
   w.removing = [this, pgid] {
@@ -1385,7 +1386,7 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
   // Peering can write a whole PG log: too large for one record of the store's.
   // (A bound: large pushes come here too, and are then committed as any other.)
   const uint64_t bound = txn.record_bound();
-  const bool large = bound > store_->max_record(), log = peering && bound > kLargeLog;
+  const bool large = bound > store_->max_record(), log = is_large_log(bound, peering);
   if (large) job->bytes = bound;
   auto commit = [this, pgid, large, log, meta = pg.pgmeta_oid(), job]() -> rt::Task<void> {
     auto t0 = ceph::mono_clock::now();

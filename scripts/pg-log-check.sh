@@ -377,7 +377,7 @@ full_core() {
   within 60 "$1: osd.$X did not wait for room" said 'no room for a PG log'
   waits_since=$SECONDS
 }
-filled() { timeout 280 podman exec nvosd-mon python3 -I /tmp/pg-log-check.py $FILL "$1" data 145 "$FILL_KEY"; }
+filled() { timeout 280 podman exec nvosd-mon python3 -I /tmp/pg-log-check.py $FILL "$1" data 125 "$FILL_KEY"; }
 said() { grep -q "$1" "build/osd$X.log"; }
 in_map() { c osd dump -f json 2>/dev/null | python3 -I -c 'import json,sys; o=[o for o in json.load(sys.stdin)["osds"] if o["osd"] == int(sys.argv[1])][0]; sys.exit(not o[sys.argv[2]])' "$X" "$1"; }
 not_in_map() { local r=0; in_map "$1" || r=$?; ((r == 1)); }

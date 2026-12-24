@@ -1,5 +1,6 @@
 // Copies of PGs that go, in an Osd of its own (one core, no monitors): what comes
-// for a PG while its removal ends, and whom a clean PG tells to remove a copy.
+// for a PG while its removal ends, and whom a clean PG tells to remove a copy. And
+// PG logs that find no room, as far as it takes an Osd (staged_test has the rest).
 #include <gtest/gtest.h>
 
 #include <functional>
@@ -8,8 +9,10 @@
 
 #include "global/global_init.h"
 #include "messages/MOSDPGCreate2.h"
+#include "messages/MOSDPGLog.h"
 #include "osd/op_caps.h"
 #include "osd/osd.h"
+#include "osd/short_note.h"
 #include "rt/reactor.h"
 #include "store/store.h"
 #include "temp_file.h"
@@ -46,6 +49,10 @@ struct OsdTest {
     return added && !o.backoffs_.ack(c.get(), added->id, &now);
   }
   static size_t clients_waiting(Osd& o) { return o.backoffs_.size(); }
+  static void room_loop(Osd& o) { rt::spawn(o.room_loop()); }
+  static bool may_boot(Osd& o) { return o.may_boot(); }
+  static bool is_short(Osd& o) { return o.sh_.short_cores > 0; }
+  static bool log_waits(Osd& o) { return o.pg_commits_.short_of_room(); }
   static net::Msgr2Server& server(Osd& o) { return *o.server_; }
 };
 
@@ -56,7 +63,8 @@ constexpr int kOsds = 3;
 class RemovalTest : public ::testing::Test {
  protected:
   // f with the Osd osd.0; the others are up in the map, and nobody is there.
-  void run(std::function<rt::Task<void>()> f) {
+  // before: with its store, before it starts.
+  void run(std::function<rt::Task<void>()> f, std::function<rt::Task<void>(store::Store&)> before = {}) {
     g_ctx->_conf.set_val_or_die("osd_crush_chooseleaf_type", "0");
     g_ctx->_conf.set_val_or_die("osd_pool_default_size", "1");
     g_ctx->_conf.set_val_or_die("osd_pool_default_min_size", "1");
@@ -80,6 +88,12 @@ class RemovalTest : public ::testing::Test {
     bool done = false;
     rt::spawn_fn([&]() -> rt::Task<void> {
       EXPECT_EQ(co_await store::Store::mkfs(cfg.store_path, 64 << 20, cfg.store_opts), 0);
+      if (before) {
+        std::string e;
+        auto s = co_await store::Store::open(cfg.store_path, cfg.store_opts, &e);
+        co_await before(*s);
+        co_await s->close();
+      }
       OsdShared shared(g_ctx.get(), cfg, 1);
       shared.mon = std::make_unique<MonSession>(g_ctx.get(), 0, cfg.public_addrs, r,
                                                 [](ceph::ref_t<Message>) {});
@@ -516,6 +530,141 @@ TEST_F(RemovalTest, NoOrderForNothing) {
                                  now(), now(), MNotifyRec(pg, pg_shard_t(1), n, CEPH_FEATURES_ALL)));
     EXPECT_EQ(sent_to(1), 1u);
   });
+}
+
+// ---- PG logs without room
+
+class LogRoomTest : public RemovalTest {
+ protected:
+  LogRoomTest() { g_ctx->_conf.set_val_or_die("osd_target_transaction_size", "1"); }  // slow removals
+  ~LogRoomTest() { g_ctx->_conf.set_val_or_die("osd_target_transaction_size", "30"); }
+  hobject_t mine(int n) {
+    const unsigned pgs = 1 << pg.pgid.get_split_bits(map->get_pg_num(pg.pool()));
+    return hobject_t(object_t("o" + std::to_string(n)), "", CEPH_NOSNAP, pg.ps() + n * 7919 * pgs, pg.pool(), "");
+  }
+  // The PG's objects take all there is.
+  rt::Task<int> fill() {
+    int n = 0;
+    for (int size : {1 << 20, 256 << 10, 32 << 10, 4096})
+      for (;; ++n) {
+        ceph::bufferlist v;
+        v.append(std::string(size, 'v'));
+        store::Txn t;
+        t.write(ghobject_t(mine(n)), 0, v);
+        if (co_await osd->store().commit(std::move(t)) != 0) break;
+      }
+    co_return n;
+  }
+  // osd.1, the primary, starts our backfill from nothing: with its log.
+  void log_from_primary(int entries) {
+    pg_info_t info(pg);
+    info.history = history(now());
+    info.history.last_epoch_started = info.last_epoch_started = 1;
+    info.last_update = info.last_complete = eversion_t(now(), entries);
+    info.set_last_backfill(hobject_t());
+    auto m = ceph::make_message<MOSDPGLog>(shard_id_t::NO_SHARD, shard_id_t::NO_SHARD, now(), info, now());
+    for (int i = 1; i <= entries; ++i) {
+      const std::string name = std::to_string(now()) + "_" + std::to_string(i) + "_";
+      const hobject_t o(object_t(name + std::string(2048 - name.size(), 'n')), "", CEPH_NOSNAP, pg.ps(), pg.pool(), "");
+      m->log.log.push_back(pg_log_entry_t(pg_log_entry_t::MODIFY, o, eversion_t(now(), i), eversion_t(), i,
+                                          osd_reqid_t(entity_name_t::CLIENT(1), 0, i), utime_t(), 0));
+    }
+    m->log.head = info.last_update;
+    OsdTest::event(*osd, pg, std::make_shared<PGPeeringEvent>(
+                                 now(), now(), MLogRec(pg_shard_t(1), m.get()), true,
+                                 new PGCreateInfo(pg, now(), history(now()), PastIntervals(), false)));
+  }
+  size_t entries_on_disk() {
+    auto on = osd->store().lookup(ghobject_t(pg.make_pgmeta_oid()));
+    size_t n = 0;
+    if (on)
+      for (auto& [k, v] : osd->store().omap_all(*on)) n += k[0] >= '0' && k[0] <= '9';
+    return n;
+  }
+  size_t entries_in_memory() { return osd->find_pg(pg)->ps().get_pg_log().get_log().log.size(); }
+  bool removing() { return osd->find_pg(pg) && osd->find_pg(pg)->ps().is_deleting(); }
+};
+
+// The log waits, the PG is to be removed: the log on the disk goes. Then the PG is
+// ours again before it is gone, and goes on with the log that it has in memory. So
+// all of it must be on the disk again.
+TEST_F(LogRoomTest, ANewIntervalEndsTheRemoval) {
+  run([&]() -> rt::Task<void> {
+    change_and_apply({1, 0}, 1);
+    log_from_primary(50);
+    EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 50; })) << state();
+    EXPECT_GT(co_await fill(), 40);
+    change_and_apply({1}, 1);
+    change_and_apply({1, 0}, 1);
+    log_from_primary(1000);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::log_waits(*osd); })) << state();
+    EXPECT_EQ(entries_on_disk(), 50u);
+    EXPECT_EQ(entries_in_memory(), 1000u);
+    change_and_apply({1}, 1);
+    OsdTest::remove(*osd, pg, 1, now());
+    EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 0; })) << state();
+    EXPECT_TRUE(removing()) << state();
+    EXPECT_TRUE(co_await until([&] { return !OsdTest::log_waits(*osd); }));
+    // (Some way on: the log takes room.)
+    EXPECT_TRUE(co_await until([&] { return osd->store().fullness() < 0.7; })) << osd->store().fullness();
+    EXPECT_TRUE(removing()) << state() << ": this tests nothing";
+    change_and_apply({1, 0}, 1);
+    EXPECT_FALSE(removing()) << state();
+    EXPECT_EQ(entries_in_memory(), 1000u);
+    EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 1000; })) << entries_on_disk() << " " << state();
+  });
+}
+
+// An OSD that stopped for want of room does not boot, until there is some: by itself (what
+// others left goes), as its pool is deleted, or as its PG is removed.
+enum { kItself, kPool, kPg };
+class NotedShortTest : public LogRoomTest, public ::testing::WithParamInterface<int> {};
+INSTANTIATE_TEST_SUITE_P(RoomBy, NotedShortTest, ::testing::Values(kItself, kPool, kPg));
+TEST_P(NotedShortTest, BootsOnceThereIsRoom) {
+  const int by = GetParam();
+  store::Need need;
+  need.keys = 100;
+  need.bytes = 10 << 20;
+  run([&]() -> rt::Task<void> {
+    EXPECT_TRUE(OsdTest::is_short(*osd));
+    change_and_apply({0}, 0);
+    create();
+    EXPECT_TRUE(co_await until([&] { return clean(); })) << state();
+    co_await r.sleep_for(20ms);
+    const int n = co_await fill();
+    OsdTest::room_loop(*osd);
+    co_await r.sleep_for(1200ms);  // (it looks every second)
+    EXPECT_FALSE(OsdTest::may_boot(*osd));
+    EXPECT_TRUE(co_await noted_short(osd->store()));
+    // Out, with noin: it may, and has no room yet.
+    change_and_apply({1}, 1, [](OSDMap::Incremental& i) {
+      i.new_weight[0] = CEPH_OSD_OUT;
+      i.new_state[0] = CEPH_OSD_NOIN;
+    });
+    EXPECT_TRUE(OsdTest::may_boot(*osd));
+    change_and_apply({0}, 0, [](OSDMap::Incremental& i) {
+      i.new_weight[0] = CEPH_OSD_IN;
+      i.new_state[0] = CEPH_OSD_NOIN;
+    });
+    EXPECT_FALSE(OsdTest::may_boot(*osd));
+    if (by == kItself) {
+      for (int i = 0; i < n; ++i) {
+        store::Txn t;
+        t.remove(ghobject_t(mine(i)));
+        EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+      }
+    } else if (by == kPool) {
+      change({}, 0, [&](OSDMap::Incremental& i) { i.old_pools.insert(pg.pool()); });
+      OsdTest::apply(*osd, map);
+    } else {
+      change_and_apply({1}, 1);
+      OsdTest::remove(*osd, pg, 1, now());
+    }
+    EXPECT_TRUE(co_await until([&] { return !OsdTest::is_short(*osd); })) << osd->store().fullness();
+    EXPECT_TRUE(OsdTest::may_boot(*osd));
+    EXPECT_FALSE(co_await noted_short(osd->store()));
+    if (by != kItself) EXPECT_TRUE(co_await until([&] { return !osd->find_pg(pg); })) << state();
+  }, [&](store::Store& s) -> rt::Task<void> { EXPECT_EQ(co_await note_short(s, spg_t(pg_t(1, 1)), need), 0); });
 }
 
 }  // namespace

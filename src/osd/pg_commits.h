@@ -43,6 +43,8 @@ uint32_t removals_at_once(const Store& s, uint32_t most) {
 // if one record takes it: the next ones wait for it. (For less the store always
 // keeps room.)
 inline constexpr uint64_t kLargeLog = 1 << 20;
+// bound: Txn::record_bound(). peering: it is from there, not a write or a push.
+inline bool is_large_log(uint64_t bound, bool peering) { return peering && bound >= kLargeLog; }
 
 // How long a PG log waits for room. Its PG serves nobody meanwhile, on no OSD: a
 // PG is active once all its OSDs have the log. So the wait has an end, and then
