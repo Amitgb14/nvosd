@@ -56,7 +56,14 @@ class WatchRegistry {
   static std::optional<WatchConnect> registers(const ceph_osd_op& op, uint32_t default_timeout);
 
   // apply()'s steps, one effect each.
-  void unwatch(const hobject_t& oid, const entity_name_t& who, uint64_t cookie);
+  // These two can come late: the message's write takes time to commit, and the
+  // client can have a new connection by then, and have sent the same cookie
+  // there. So a message changes nothing about a watch that a newer connection
+  // has. And none is registered for a connection that is closed: its client has
+  // no answer yet, and sends the message again if it comes back.
+  // conn: null if it is not a client's message.
+  void unwatch(const hobject_t& oid, const entity_name_t& who, uint64_t cookie,
+               const net::Msgr2Conn* conn = nullptr);
   void connect(const hobject_t& oid, const entity_name_t& who, const WatchConnect& wc,
                std::shared_ptr<net::Msgr2Conn> conn);
   void seen(const hobject_t& oid, const entity_name_t& who, uint64_t cookie);
@@ -99,6 +106,7 @@ class WatchRegistry {
  private:
   struct Watcher {
     std::weak_ptr<net::Msgr2Conn> conn;
+    uint64_t conn_number = 0;  // kept when the connection is gone
     uint32_t timeout = 30;
     entity_addrvec_t addrs;  // the client's own, which it keeps when it reconnects
     // As listed to clients. librbd takes a lock's owner for alive if a watcher

@@ -3,6 +3,7 @@
 // it reconnects. Auth is "none"; no cluster is needed.
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <functional>
 #include <map>
 #include <memory>
@@ -112,6 +113,17 @@ class WatchTest : public ::testing::Test {
   void watch(const entity_name_t& who, Session& s, uint64_t cookie = kCookie, uint32_t timeout = 30,
              bool will_ping = true) {
     reg.connect(oid, who, {cookie, timeout, will_ping}, s.osd);
+  }
+  // The same by a message of w1 whose write is in the PG log.
+  void logged(Session& s, int watch_op, uint64_t cookie = kCookie) {
+    spg_t pg(pg_t(0, 1));
+    auto m = ceph::make_message<MOSDOp>(0, 1, oid, pg, 1, 0, 0);
+    m->get_header().src = w1;
+    m->ops.resize(1);
+    m->ops[0].op.op = CEPH_OSD_OP_WATCH;
+    m->ops[0].op.watch.op = watch_op;
+    m->ops[0].op.watch.cookie = cookie;
+    reg.apply_logged(*m, oid, 30, s.osd);
   }
   uint64_t notify(Session& from, const std::string& payload = "hello", uint32_t timeout = 5) {
     NotifyReq n;
@@ -620,6 +632,97 @@ TEST_F(WatchTest, WatchesOfALoggedMessage) {
     EXPECT_EQ(logged({{CEPH_OSD_WATCH_OP_RECONNECT, 2}, {CEPH_OSD_WATCH_OP_LEGACY_WATCH, 3}}, 7),
               (R{{1, 33}, {2, 7}, {3, 7}}));
     EXPECT_EQ(logged({{CEPH_OSD_WATCH_OP_UNWATCH, 1}, {CEPH_OSD_WATCH_OP_UNWATCH, 9}}), (R{{2, 7}, {3, 7}}));
+  });
+}
+
+// Two messages of one client with the same cookie, on two connections. The first
+// one's write commits late, or it is found in the log late: what it does to the
+// watch comes after the second one's. The newer connection has the watch,
+// whichever comes last, and whether or not we know that the old one is dead.
+TEST_F(WatchTest, TheNewerConnectionKeepsTheWatch) {
+  run([&]() -> rt::Task<void> {
+    auto n = co_await session();
+    size_t done = 0;
+    for (bool known : {true, false})
+      for (bool late : {true, false})
+        for (int how : {0, int(CEPH_OSD_WATCH_OP_WATCH), int(CEPH_OSD_WATCH_OP_RECONNECT), int(CEPH_OSD_WATCH_OP_UNWATCH)}) {
+          SCOPED_TRACE((known ? "old one closed, " : "old one open, ") + std::string(late ? "late, " : "in order, ") +
+                       std::to_string(how));
+          auto a = co_await session(), a2 = co_await session();
+          auto first = [&] { how ? logged(*a, how) : watch(w1, *a); };
+          if (!late) first();
+          if (known) a->osd->close();
+          watch(w1, *a2);
+          if (late) first();
+          EXPECT_EQ(watchers(oid), 1u);
+          auto id = notify(*n);
+          co_await settle();
+          EXPECT_EQ(payloads(*a2), V{"hello"});
+          EXPECT_TRUE(a->got.empty());
+          ceph_osd_op ping{};
+          ping.watch.cookie = kCookie;
+          ping.watch.op = CEPH_OSD_WATCH_OP_PING;
+          EXPECT_EQ(reg.check(oid, w1, ping), 0);
+          ack(w1, id);
+          co_await settle();
+          EXPECT_EQ(results(*n).size(), ++done);
+          reg.unwatch(oid, w1, kCookie);
+        }
+  });
+}
+
+// The newer connection closed as well, before the late one takes effect: the
+// watch is that of the newer one still, and has its timeout to come back.
+TEST_F(WatchTest, NorDoesALateOneTakeOverAClosedOne) {
+  run([&]() -> rt::Task<void> {
+    auto a = co_await session(), a2 = co_await session(), n = co_await session();
+    watch(w1, *a2, kCookie, 1);
+    a2->osd->close();
+    a2->client->close();
+    sessions.erase(std::find(sessions.begin(), sessions.end(), a2));
+    a2.reset();  // nothing is left of it
+    co_await settle();
+    watch(w1, *a, kCookie, 30);
+    notify(*n);
+    co_await settle();
+    EXPECT_TRUE(a->got.empty());
+    EXPECT_TRUE(results(*n).empty());
+    co_await r.sleep_for(1050ms);
+    reg.sweep();
+    EXPECT_EQ(watchers(oid), 0u);
+    co_await settle();
+    EXPECT_EQ(results(*n).size(), 1u);
+  });
+}
+
+// The connection closed before the watch took effect, and the client does not
+// come back: no watch, and no notify waits for one. One that it had before
+// ends after its timeout. (If it comes back, it sends the message again.)
+TEST_F(WatchTest, NoWatchForAClosedConnection) {
+  run([&]() -> rt::Task<void> {
+    auto a = co_await session(), n = co_await session();
+    watch(w1, *a, kCookie, 1);
+    auto a2 = co_await session();
+    a->osd->close();
+    a2->osd->close();
+    watch(w1, *a2, kCookie, 30);
+    watch(w1, *a2, kCookie + 1, 30);
+    reg.connect(obj("other"), w1, {kCookie, 30, true}, a2->osd);
+    EXPECT_EQ(watchers(oid), 1u);
+    EXPECT_EQ(watchers(obj("other")), 0u);
+    EXPECT_FALSE(reg.address_of(obj("other"), w1));
+    notify(*n);
+    co_await r.sleep_for(1050ms);
+    reg.sweep();
+    EXPECT_EQ(watchers(oid), 0u);
+    co_await settle();
+    EXPECT_EQ(results(*n).size(), 1u);
+    // It ended its watch and closed at once: that counts all the same.
+    auto a3 = co_await session();
+    watch(w1, *a3);
+    a3->osd->close();
+    logged(*a3, CEPH_OSD_WATCH_OP_UNWATCH);
+    EXPECT_EQ(watchers(oid), 0u);
   });
 }
 
