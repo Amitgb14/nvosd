@@ -46,27 +46,33 @@ class WatchRegistry {
                     uint32_t flags) const;
 
   // After a message succeeded: its watch, unwatch, notify and ack effects.
-  void apply(const OpCtx& ctx, const entity_name_t& who, std::shared_ptr<net::Msgr2Conn> conn);
+  // answered: conn was open when the reply was sent on it, so its client may
+  // have it, also if conn has closed since.
+  void apply(const OpCtx& ctx, const entity_name_t& who, std::shared_ptr<net::Msgr2Conn> conn,
+             bool answered);
 
   // The same for a message whose write is in the PG log already, so that its
   // ops do not run again: what they did to the client's watches.
   void apply_logged(const MOSDOp& m, const hobject_t& oid, uint32_t default_timeout,
-                    std::shared_ptr<net::Msgr2Conn> conn);
+                    std::shared_ptr<net::Msgr2Conn> conn, bool answered = false);
   // What a WATCH op registers, if it does.
   static std::optional<WatchConnect> registers(const ceph_osd_op& op, uint32_t default_timeout);
 
   // apply()'s steps, one effect each.
-  // These two can come late: the message's write takes time to commit, and the
-  // client can have a new connection by then, and have sent the same cookie
+  // These three can come late: the message's write takes time to commit, and
+  // the client can have a new connection by then, and have sent the same cookie
   // there. So a message changes nothing about a watch that a newer connection
-  // has. And none is registered for a connection that is closed: its client has
-  // no answer yet, and sends the message again if it comes back.
+  // has. And it registers and refreshes none if its own connection has closed
+  // before the answer: the client watches again if it comes back.
+  // (Not covered: the client has ended the watch on the newer connection. A late
+  // WATCH on an older one that still looks open brings it back, until its timeout.)
   // conn: null if it is not a client's message.
   void unwatch(const hobject_t& oid, const entity_name_t& who, uint64_t cookie,
                const net::Msgr2Conn* conn = nullptr);
   void connect(const hobject_t& oid, const entity_name_t& who, const WatchConnect& wc,
-               std::shared_ptr<net::Msgr2Conn> conn);
-  void seen(const hobject_t& oid, const entity_name_t& who, uint64_t cookie);
+               std::shared_ptr<net::Msgr2Conn> conn, bool answered = false);
+  void seen(const hobject_t& oid, const entity_name_t& who, uint64_t cookie,
+            const net::Msgr2Conn& conn, bool answered);
   void notify(const hobject_t& oid, const entity_name_t& who, const NotifyReq& nr,
               uint64_t version, std::shared_ptr<net::Msgr2Conn> conn);
   // Notifies wait for their watchers without the message they came with, so

@@ -902,17 +902,17 @@ TEST_F(OpTest, NotifyAckThroughAnotherObject) {
 
     auto watch_msg = msg("a");
     watch_msg->ctx->watch_connects.push_back({11, 30, true});
-    reg.apply(*watch_msg->ctx, w, watcher);
+    reg.apply(*watch_msg->ctx, w, watcher, true);
     auto notify_msg = msg("a");
     notify_msg->ctx->notifies.push_back({77, 5, 30, data("hello")});
-    reg.apply(*notify_msg->ctx, n, notifier);
+    reg.apply(*notify_msg->ctx, n, notifier, true);
     EXPECT_GT(got(watcher_fd), 0);
     EXPECT_EQ(got(notifier_fd), 0);
 
     auto ack = [&](const std::string& name, int64_t pool, std::optional<uint64_t> cookie) {
       auto x = msg(name, pool);
       x->ctx->notify_acks.push_back({5, cookie, data("forged")});
-      reg.apply(*x->ctx, w, watcher);
+      reg.apply(*x->ctx, w, watcher, true);
       return got(notifier_fd) > 0;  // the notify is complete
     };
     EXPECT_FALSE(ack("b", 1, 11));
@@ -922,6 +922,93 @@ TEST_F(OpTest, NotifyAckThroughAnotherObject) {
     ::close(watcher_fd);
     ::close(notifier_fd);
     co_return;
+  });
+}
+
+// What a message with a watch op does to the timeout of the watch that is there,
+// when it takes effect late: nothing, if a newer connection has the watch, or if
+// its own had closed before it was answered. Each case has an object of its own.
+TEST_F(OpTest, LateMessagesAndTheWatchsTimeout) {
+  run([&]() -> rt::Task<void> {
+    net::Msgr2Server srv(g_ctx.get(), nullptr, entity_name_t::OSD(0), entity_addrvec_t(),
+                         [](std::shared_ptr<net::Msgr2Conn>, ceph::ref_t<Message>) {});
+    auto conn = [&] {
+      int fd[2];
+      EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fd), 0);
+      ::close(fd[1]);
+      return std::make_shared<net::Msgr2Conn>(srv, fd[0], addr("10.1.2.3"));
+    };
+    const entity_name_t me = entity_name_t::CLIENT(5);
+    WatchRegistry reg([](double, std::function<void()>) {});
+    enum { kOlder, kSame, kNewer };
+    const int watch_op = CEPH_OSD_WATCH_OP_WATCH, ping = CEPH_OSD_WATCH_OP_PING;
+    struct Case {
+      std::string name;
+      int on;               // the message's connection, compared with the watch's
+      bool closed, answered;  // that one: when the message takes effect, and before
+      int op;
+      size_t left;  // watches, once the first timeout is over
+      std::shared_ptr<net::Msgr2Conn> c = nullptr;
+    } cases[] = {
+        {"older, open", kOlder, false, true, watch_op, 0},
+        {"older, closed", kOlder, true, false, watch_op, 0},
+        {"older, closed after the answer", kOlder, true, true, watch_op, 0},
+        {"older, ping", kOlder, false, true, ping, 0},
+        {"newer, closed", kNewer, true, false, watch_op, 0},
+        {"same, closed", kSame, true, false, watch_op, 0},
+        {"same, closed, ping", kSame, true, false, ping, 0},
+        // The client knows that it has the watch: it is there for its timeout.
+        {"newer, closed after the answer", kNewer, true, true, watch_op, 1},
+        {"newer, open", kNewer, false, true, watch_op, 1},
+        {"same, open, ping", kSame, false, true, ping, 1},
+        {"same, closed after the answer, ping", kSame, true, true, ping, 1},
+    };
+    auto obj = [](const Case& x) { return hobject_t(object_t(x.name), "", CEPH_NOSNAP, 0, 1, ""); };
+    std::vector<std::shared_ptr<net::Msgr2Conn>> keep;
+    for (auto& x : cases) {
+      auto before = conn(), has = conn(), after = conn();
+      reg.connect(obj(x), me, {11, 1, true}, has);
+      x.c = x.on == kOlder ? before : x.on == kSame ? has : after;
+      keep.insert(keep.end(), {before, has, after});
+    }
+    co_await reactor->sleep_for(std::chrono::milliseconds(700));
+    for (auto& x : cases) {
+      auto m = msg(x.name, 1, x.c);
+      m->m->ops.push_back(watch(x.op));
+      m->m->ops[0].op.watch.cookie = 11;
+      if (x.op == watch_op) m->ctx->watch_connects.push_back({11, 1, true});
+      if (x.closed) x.c->close();
+      reg.apply(*m->ctx, me, x.c, x.answered);
+    }
+    co_await reactor->sleep_for(std::chrono::milliseconds(600));
+    reg.sweep();
+    for (auto& x : cases) {
+      obj_list_watch_response_t l;
+      reg.list(obj(x), &l);
+      EXPECT_EQ(l.entries.size(), x.left) << x.name;
+    }
+    // One that closed after the answer can come back.
+    ceph_osd_op back{};
+    back.watch.cookie = 11;
+    back.watch.op = CEPH_OSD_WATCH_OP_RECONNECT;
+    EXPECT_EQ(reg.check(obj(cases[7]), me, back), 0);
+    back.watch.op = ping;
+    EXPECT_EQ(reg.check(obj(cases[7]), me, back), -ETIMEDOUT);
+    // It had no watch before, and one that is in the log.
+    for (bool answered : {false, true}) {
+      auto c = conn();
+      auto m = msg("new" + std::to_string(answered), 1, c);
+      m->m->ops.push_back(watch(watch_op));
+      m->ctx->watch_connects.push_back({11, 1, true});
+      c->close();
+      reg.apply(*m->ctx, me, c, answered);
+      EXPECT_EQ(reg.address_of(m->ctx->oid, me).has_value(), answered);
+      auto l = msg("logged" + std::to_string(answered), 1, c);
+      l->m->get_header().src = me;
+      l->m->ops.push_back(watch(watch_op));
+      reg.apply_logged(*l->m, l->ctx->oid, 30, c, answered);
+      EXPECT_EQ(reg.address_of(l->ctx->oid, me).has_value(), answered);
+    }
   });
 }
 

@@ -1929,6 +1929,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     OPTRACE(op, "no pg at execute");
     co_return;
   }
+  bool answered = false;  // the connection was open when the answer went to it
   auto reply = [&](int r, eversion_t v, version_t uv) {
     ++stats_.ops;
     if (r == -ENOENT) ++stats_.not_found;  // an answer, not a fault
@@ -1936,6 +1937,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     auto m = ceph::make_message<MOSDOpReply>(op.get(), r, epoch(),
                                             CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, r < 0);
     m->set_reply_versions(v, uv);
+    answered = answered || !c->closed();
     c->send(std::move(m));
   };
   if (!op_in_pg(*map_, *op)) {
@@ -2035,7 +2037,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     reply(d.rc, d.v, d.uv);
     // Its watches, if it was cancelled before they took effect.
     if (const auto on = store_->lookup(oid); d.rc == 0 && !accepted->stopped() && on && !is_whiteout(on))
-      watches_->apply_logged(*op, oid, cct_->_conf->osd_client_watch_timeout, c);
+      watches_->apply_logged(*op, oid, cct_->_conf->osd_client_watch_timeout, c, answered);
   };
   // It may not start any more (fence.h).
   auto stop = [&](const char* when) {
@@ -2208,6 +2210,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
         auto m = ceph::make_message<MOSDOpReply>(op.get(), 0, epoch(), CEPH_OSD_FLAG_ACK, true);
         m->set_reply_versions(v, uv);
         ++stats_.fanout_replies;
+        answered = !c->closed();
         c->send(std::move(m));
         early = true;
       };
@@ -2250,7 +2253,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   if (r >= 0 && w.ctx) {  // watch effects, after the reply (as Ceph orders them)
     if (w.info.existed && !w.ctx->exists) watches_->object_removed(oid);
     // Fenced off while its write committed: its watches are gone already.
-    if (!accepted->stopped()) watches_->apply(*w.ctx, op->get_source(), c);
+    if (!accepted->stopped()) watches_->apply(*w.ctx, op->get_source(), c, answered);
   }
   if (g_lat_enabled && w.writes)
     g_write_lat.total.add(

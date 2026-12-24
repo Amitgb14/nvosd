@@ -133,6 +133,12 @@ struct BadClient {
     auto o = object(n);
     return ask(msg(o, pg_of(o.get_hash()), std::move(ops)));
   }
+  // Before a messenger of our own goes: what it received holds its connections,
+  // which must go before it does.
+  void forget() {
+    std::lock_guard l(in.m);
+    in.got.clear();
+  }
   bool serves() { return on(name("bad"), {op(CEPH_OSD_OP_CREATE)}) == 0; }
 
   // A notify answered through another object.
@@ -294,9 +300,7 @@ struct BadClient {
       const int r = answer(m->get_tid(), 1s);
       ms->shutdown();
       ms->wait();
-      // What it received holds its connections, which must go before it does.
-      std::lock_guard l(in.m);
-      in.got.clear();
+      forget();
       return r;
     };
     const uint64_t gid = monc.get_global_id();
@@ -387,8 +391,7 @@ struct BadClient {
       ms->shutdown();
       ms->wait();
     }
-    std::lock_guard l(in.m);
-    in.got.clear();
+    forget();
   }
 
   // Pings and acks go past the writes that a scrub holds up: not those of a
@@ -432,6 +435,7 @@ struct BadClient {
     entry("rm", a);
     ms->shutdown();
     ms->wait();
+    forget();
   }
 
   // A client watches, in a message that also writes, and its connection breaks
@@ -508,6 +512,7 @@ struct BadClient {
         ms->shutdown();
         ms->wait();
       }
+    forget();
   }
 
   // An op for a map that will never come must not wait here.
