@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <random>
 #include <set>
@@ -868,6 +870,117 @@ TEST(Turns, NotMoreThanTheLimitHang) {
     });
   }
 }
+// Tries that begin, end in any order, also long after they lost their turn, and
+// end_old() at any time, against a model that says who is under way after each step.
+TEST(Turns, RandomStepsMatchModel) {
+  constexpr size_t kMost = RecoveryTurns::kMost;
+  size_t most = 0, ends_late = 0, waited = 0;
+  rt::Reactor r(rt::ReactorOptions{});
+  auto one = [&](unsigned seed) -> rt::Task<void> {
+    SCOPED_TRACE("seed " + std::to_string(seed));
+    RecoveryTurns turns;
+    std::set<int> running;  // as the tries themselves say
+    std::map<int, rt::Event> ends;
+    auto a_try = [&](int id) -> rt::Task<void> {
+      const auto turn = co_await turns.take();
+      EXPECT_TRUE(running.insert(id).second);
+      co_await ends[id].wait();
+      running.erase(id);
+    };
+    struct Model {
+      enum Turn { kNew, kOld, kLost };
+      std::map<int, Turn> under_way;
+      std::deque<int> waiting;
+      size_t turns() const {
+        return std::count_if(under_way.begin(), under_way.end(), [](auto& t) { return t.second != kLost; });
+      }
+      bool free() const { return turns() < size_t(kTurns) && under_way.size() < kMost; }
+      void next() {
+        for (; !waiting.empty() && free(); waiting.pop_front()) under_way[waiting.front()] = kNew;
+      }
+    } model;
+    std::mt19937 rng(seed);
+    auto settle = [&]() -> rt::Task<void> {
+      for (int i = 0; i < 4; ++i) co_await r.yield_idle(1h);
+    };
+    auto check = [&] {
+      EXPECT_EQ(turns.tries(), model.under_way.size());
+      EXPECT_EQ(turns.size(), model.turns());
+      EXPECT_EQ(turns.waiting(), model.waiting.size());
+      EXPECT_LE(turns.tries(), kMost);
+      EXPECT_TRUE(turns.waiting() == 0 || turns.size() == size_t(kTurns) || turns.tries() == kMost);
+    };
+    auto check_who = [&] {
+      std::set<int> who;
+      for (auto& [id, t] : model.under_way) who.insert(id);
+      EXPECT_EQ(running, who);
+    };
+    auto end_one = [&](int id) {
+      ends_late += model.under_way[id] == Model::kLost;
+      model.under_way.erase(id);
+      model.next();
+      ends[id].set();
+    };
+    // How often each kind of step comes changes with the seed, and half way.
+    int last = 0;
+    for (int half = 0; half < 2; ++half) {
+      const unsigned start = 1 + rng() % 10, end = 1 + rng() % 10, old = rng() % 4;
+      for (int step = 0; step < 600 && !::testing::Test::HasFailure(); ++step) {
+        const unsigned dice = rng() % (start + end + old);
+        if (dice < start) {
+          const int id = ++last;
+          model.waiting.push_back(id);
+          model.next();
+          waited += !model.waiting.empty();
+          rt::spawn(a_try(id));
+          check();
+        } else if (dice < start + end) {
+          // (Any that runs; those that have been woken do so first.)
+          co_await settle();
+          // Several in one step, now and then.
+          for (int n = rng() % 4 ? 1 : 5; n > 0 && !running.empty(); --n) {
+            const int id = *std::next(running.begin(), rng() % running.size());
+            if (!model.under_way.count(id) || ends[id].is_set()) continue;
+            end_one(id);
+          }
+          co_await settle();
+          check();
+        } else {
+          for (auto it = model.under_way.begin(); it != model.under_way.end(); ++it)
+            if (it->second != Model::kLost) it->second = it->second == Model::kNew ? Model::kOld : Model::kLost;
+          model.next();
+          turns.end_old();
+          check();
+        }
+        most = std::max(most, turns.tries());
+        if (rng() % 2) {
+          co_await settle();
+          check();
+          check_who();
+        }
+      }
+    }
+    while (!model.under_way.empty() && !::testing::Test::HasFailure()) {
+      co_await settle();
+      check();
+      check_who();
+      end_one(model.under_way.begin()->first);
+    }
+    co_await settle();
+    check();
+    EXPECT_TRUE(running.empty());
+    EXPECT_EQ(turns.tries() + turns.size() + turns.waiting(), 0u);
+  };
+  rt::spawn_fn([&]() -> rt::Task<void> {
+    for (unsigned seed = 0; seed < 300 && !::testing::Test::HasFailure(); ++seed) co_await one(seed);
+  });
+  r.run();
+  // It came to all of that.
+  EXPECT_EQ(most, kMost);
+  EXPECT_GT(ends_late, 1000u);
+  EXPECT_GT(waited, 1000u);
+}
+
 // A replica that stays up, and takes 20 s for each object.
 TEST(Turns, ASlowReplica) {
   run([](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
