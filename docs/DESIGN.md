@@ -338,9 +338,8 @@ only. The order of the work (#80 has the state of each ticket):
    (#90), blocklisted clients (#86), client addresses (#87), a store full of
    omap (#98), a PG log too large for one transaction (#99). Done:
    capabilities (#9).
-2. **Bounded memory and load:** client messages (#13; until then a client
-   can still make an OSD run out of memory), recovery and backfill limits
-   (#12), recovery in pieces (#76), stored OSD maps (#11).
+2. **Bounded memory and load:** recovery and backfill limits (#12), recovery
+   in pieces (#76), stored OSD maps (#11). Done: client messages (#13).
 3. **Running it:** admin commands and slow requests (#75), sharing maps
    (#14), PG split and merge (#15). Until #15 is done `pg_num` must not
    change, so the autoscaler must be off for every pool on nvosd OSDs.
@@ -775,7 +774,9 @@ monitors and managers never wait for clients (`net/msgr2.h`, `ClientLimits`).
   Ceph's `MOSDBackoff`. Those held here are dropped. When they can run, or the
   PG is another OSD's, it is told to go on, and sends all of them again in their
   order; but only after it has acknowledged the first message, else ops sent
-  before that would get between them. This also keeps room for the messages that
+  before that would get between them. A held op that is fenced already is
+  refused then. One that the client keeps is looked at when it comes again, as
+  in `ceph-osd`: by the blocklist as it is then. This also keeps room for the messages that
   held ops wait for: a notify's acks, or the unlock by a lock's owner. Ops that
   wait for a scrub are held: that ends by itself.
 - **A closed connection** takes its held ops with it, also those that wait for a

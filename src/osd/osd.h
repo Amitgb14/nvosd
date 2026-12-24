@@ -296,6 +296,8 @@ class Osd {
   // it is dispatched again, or waits.
   void dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
                    std::shared_ptr<AcceptedOp> accepted = nullptr, uint64_t seq = 0);
+  // Answer an op that has not begun with an error.
+  void refuse_op(net::Msgr2Conn& c, MOSDOp& op, int r, const char* why);
   // Are we the primary of the PG in our map? *spg: its shard here.
   bool is_primary_of(pg_t pgid, spg_t* spg) const;
   static bool serves(PG* pg);

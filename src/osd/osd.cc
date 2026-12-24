@@ -1479,10 +1479,22 @@ bool Osd::back_off(const std::shared_ptr<net::Msgr2Conn>& c, const MOSDOp& op,
   c->send(ceph::make_message<MOSDBackoff>(b.pg, epoch(), CEPH_OSD_BACKOFF_OP_BLOCK, b.id, b.begin, b.end));
   ldout(cct_, 5) << c->peer_entity() << " is to wait with its ops for " << pgid
                  << (oid ? " " + oid->oid.name : std::string()) << dendl;
-  drop_held([&](const net::Msgr2Conn* from, const MOSDOp& o) {
+  auto keeps = [&](const net::Msgr2Conn* from, const MOSDOp& o) {
     return from == c.get() && b.contains(o.get_spg(), o.get_hobj().get_head());
-  });
+  };
+  if (auto it = held_.find(pgid); it != held_.end())
+    hand_back(it->second, [&](const HeldOp& o) { return keeps(o.conn.get(), *o.op); },
+              [&](const HeldOp& o) { refuse_op(*o.conn, *o.op, -EBLOCKLISTED, "blocklisted"); });
+  drop_held(keeps);  // those that wait for a map: none is fenced yet
   return true;
+}
+
+void Osd::refuse_op(net::Msgr2Conn& c, MOSDOp& op, int r, const char* why) {
+  ++stats_.ops;
+  ++stats_.errors;
+  OPTRACE(&op, "refused: " << why);
+  ldout(cct_, 10) << "refused " << op << " from " << c.peer_entity() << ": " << why << dendl;
+  c.send(ceph::make_message<MOSDOpReply>(&op, r, epoch(), CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, true));
 }
 
 void Osd::handle_backoff_ack(const std::shared_ptr<net::Msgr2Conn>& c, const MOSDBackoff& m) {
@@ -1773,20 +1785,14 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
     c->close();
     return;
   }
-  auto refuse = [&](int r, const char* why) {
-    ++stats_.ops;
-    ++stats_.errors;
-    OPTRACE(op, "refused: " << why);
-    ldout(cct_, 10) << "refused " << *op << " from " << c->peer_entity() << ": " << why << dendl;
-    c->send(ceph::make_message<MOSDOpReply>(op.get(), r, epoch(),
-                                            CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, true));
-  };
+  auto refuse = [&](int r, const char* why) { refuse_op(*c, *op, r, why); };
   // A client that may do nothing is told so now: none of its ops are held.
   if (!c->osd_caps || c->osd_caps->grants.empty()) return refuse(-EPERM, "no caps");
   if (!accepted) accepted = accepted_.add(c->fence, op->get_map_epoch());
   OPTRACE(op, "dispatch (our e" << epoch() << ")");
   net::charge_more(*op, expected_reply(op->ops));
   if (!backoffs_.empty() && backoffs_.blocks(c.get(), op->get_spg(), op->get_hobj().get_head())) {
+    if (accepted->fenced) return refuse(-EBLOCKLISTED, "blocklisted");  // (see hand_back())
     OPTRACE(op, "dropped: the client was told to keep it");
     return;
   }

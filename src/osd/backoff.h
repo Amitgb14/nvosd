@@ -18,6 +18,18 @@
 
 namespace nvosd::osd {
 
+// A client keeps those of the held ops (held.h) for which keeps(op) is true:
+// drop them. But one that is fenced (fence.h) is refused, by refuse(op): when it
+// came again nobody would know, if the blocklist entry is gone by then.
+template <typename Held, typename Keeps, typename Refuse>
+void hand_back(Held& held, Keeps keeps, Refuse refuse) {
+  held.drop_if([&](const auto& op) {
+    if (!keeps(op)) return false;
+    if (op.accepted->fenced) refuse(op);
+    return true;
+  });
+}
+
 template <typename Conn, typename Pg, typename Object>
 class Backoffs {
  public:
