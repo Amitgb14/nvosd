@@ -25,19 +25,22 @@
 #   back       (only with that, too) stores that the older build made, then written
 #              by this one, the older one, and this one again; with each two builds at
 #              once, too
+#   missed     (only with that, too) objects of the older build, whose last write one
+#              OSD missed; after the upgrade the primary dies with a write to them
+#              that nobody else has, and then both come back at once
 #   damaged    the attribute with an object's version is damaged in the primary's
 #              copy: writes to it are refused until a repair took another copy
 # At the end every copy is the same (deep scrub). About twelve minutes.
-#   scripts/pg-log-check.sh [behind|primary|divergent|created|twice|several|killed|strays|older|upgrade|back|damaged|all] [OLD_NVOSD_OSD]
+#   scripts/pg-log-check.sh [behind|primary|divergent|created|twice|several|killed|strays|older|upgrade|back|missed|damaged|all] [OLD_NVOSD_OSD]
 # (default all; without an older build: all but that)
 # For a cluster of quickstart.sh --size 2 --cores 8: with fewer cores the log is
 # larger, and what is to be too large for a record fits.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
-[[ $WHAT =~ ^(behind|primary|divergent|created|twice|several|killed|strays|older|upgrade|back|damaged|all)$ ]] || { sed -n '2,34p' "$0"; exit 2; }
+[[ $WHAT =~ ^(behind|primary|divergent|created|twice|several|killed|strays|older|upgrade|back|missed|damaged|all)$ ]] || { sed -n '2,37p' "$0"; exit 2; }
 OLD=${2:-}
-[[ ! $WHAT =~ ^(older|upgrade|back)$ || -x $OLD ]] || { echo "$WHAT needs the older build's nvosd-osd"; exit 2; }
+[[ ! $WHAT =~ ^(older|upgrade|back|missed)$ || -x $OLD ]] || { echo "$WHAT needs the older build's nvosd-osd"; exit 2; }
 D=${NVOSD_CLUSTER:-build/cluster}
 POOL=nvpglog
 EXTRA=()  # options for a step
@@ -133,6 +136,7 @@ scrub() {
 affinity() { for o in "${OSDS[@]}"; do c osd primary-affinity "$o" "$([[ $o == "$1" ]] && echo 1 || echo 0)" >/dev/null 2>&1; done; }
 own_reporters=$(c config get mon mon_osd_min_down_reporters)
 clean_up() {
+  c osd unset noup >/dev/null 2>&1 || true
   rm -f "$D"/osd/*/block.before
   c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1 || true
   c config set mon mon_osd_min_down_reporters "$own_reporters" >/dev/null 2>&1 || true
@@ -362,6 +366,41 @@ if [[ -n $OLD && ( $WHAT == all || $WHAT == back ) ]]; then
   scrub "back"
   for s in kept "${sets[@]}"; do py check "$s" 20 || fail "back: objects"; done
   ok "divergent writes after that"
+fi
+if [[ -n $OLD && ( $WHAT == all || $WHAT == missed ) ]]; then
+  # Enough objects that the one that is behind still misses some when the other is
+  # there: the primary then has to know what both of them need.
+  n=4000
+  export NVOSD_OSD=$OLD
+  fresh "${LONG[@]}"
+  py make old $n || fail "writes"
+  stop "$X"
+  py make old $n || fail "writes that osd.$X misses"
+  stop "$A"; stop "$B"
+  unset NVOSD_OSD
+  start "$B"
+  wait_active "osd.$B alone"
+  py again old $n || fail "writes to osd.$B alone"
+  stop "$B"
+  start "$A"
+  c osd lost "$B" --yes-i-really-mean-it >/dev/null 2>&1
+  wait_active "without osd.$B"
+  py make kept 20 || fail "writes without osd.$B"
+  c osd set noup >/dev/null 2>&1
+  launch "$X"; starters=$starter
+  launch "$B"; starters+=" $starter"
+  sleep 5  # they have the map, and wait
+  c osd unset noup >/dev/null 2>&1
+  # shellcheck disable=SC2086
+  wait $starters || fail "missed: osd.$X and osd.$B did not start"
+  up_from() { c osd dump -f json | python3 -I -c 'import json,sys; print(*(o["up_from"] for o in json.load(sys.stdin)["osds"] if str(o["osd"]) == sys.argv[1]))' "$1"; }
+  x=$(up_from "$X") b=$(up_from "$B")
+  all_up "missed"
+  ((x - b <= 1 && b - x <= 1)) || fail "missed: osd.$X came up in epoch $x and osd.$B in $b: not at once, so this shows nothing"
+  wait_clean "missed"
+  scrub "missed"
+  py check old $n && py check kept 20 || fail "missed: objects"
+  ok "$n objects of the older build: osd.$X behind, osd.$B with writes of its own (epochs $x, $b)"
 fi
 if [[ $WHAT == all || $WHAT == damaged ]]; then
   fresh
