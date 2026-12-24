@@ -245,7 +245,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void on_activate(interval_set<snapid_t>) override {}
   void on_activate_complete() override;
   void on_new_interval() override {}
-  Context* on_clean() override { return nullptr; }
+  Context* on_clean() override;
   void on_activate_committed() override {}
   void on_active_exit() override {}
   void on_removal(ObjectStore::Transaction& t) override;

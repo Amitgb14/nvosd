@@ -11,6 +11,7 @@
 #include "include/Context.h"
 #include "messages/MOSDPGCreated.h"
 #include "osd/osd.h"
+#include "osd/strays.h"
 #include "store/ceph_txn.h"
 #include "store/store.h"
 
@@ -448,6 +449,14 @@ void PG::on_activate_complete() {
   }
   publish_stats_to_osd();
   osd_.pg_readable(pgid_);
+}
+
+// For the commit of the transaction in which the PG became clean.
+Context* PG::on_clean() {
+  return new LambdaContext(purge_strays_once_clean(ps_, [osd = &osd_, pgid = pgid_]() -> PeeringState* {
+    PG* pg = osd->find_pg(pgid);
+    return pg && !pg->deleted_ ? &pg->ps_ : nullptr;
+  }));
 }
 
 void PG::on_removal(ObjectStore::Transaction& t) {
