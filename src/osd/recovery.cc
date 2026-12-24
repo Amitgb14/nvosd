@@ -18,6 +18,7 @@
 #include "common/dout.h"
 #include "common/errno.h"
 #include "include/Context.h"
+#include "osd/log_handler.h"
 #include "osd/full_state.h"
 #include "osd/op_ctx.h"
 #include "osd/osd.h"
@@ -208,14 +209,7 @@ rt::Task<std::vector<PushOp>> PG::build_good_pushes(const hobject_t& oid, eversi
 }
 
 void PG::remove_with_clones(const hobject_t& head, ObjectStore::Transaction& t) {
-  coll_t c(pgid_);
-  SnapSet ss = load_snapset(osd_.store().lookup(head));
-  for (auto cid : ss.clones) {
-    hobject_t co = head;
-    co.snap = cid;
-    t.remove(c, ghobject_t(co, ghobject_t::NO_GEN, pgid_.shard));
-  }
-  t.remove(c, ghobject_t(head, ghobject_t::NO_GEN, pgid_.shard));
+  osd::remove_with_clones(t, coll_t(pgid_), pgid_.shard, head, load_snapset(osd_.store().lookup(head)));
 }
 
 // Recovery and backfill only ever change objects of this PG: anything else
