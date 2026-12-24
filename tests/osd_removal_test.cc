@@ -343,6 +343,55 @@ TEST_F(RemovalTest, AStrayThatSpeaksBeforeItIsUp) {
   });
 }
 
+// The store is full to the brim, more than an OSD lets it get, with the PG's own
+// objects: the order goes through all the same, and gives the space back. In
+// batches as by default, of one, and as large as they can be; large objects, and
+// thousands of small ones, each in another place of the index.
+class RemovalFullTest : public RemovalTest, public ::testing::WithParamInterface<std::pair<int, int>> {};
+INSTANTIATE_TEST_SUITE_P(BatchAndLargest, RemovalFullTest,
+                         ::testing::Values(std::pair(1, 256 << 10), std::pair(30, 256 << 10), std::pair(1000, 256 << 10),
+                                           std::pair(30, 4096), std::pair(1000, 4096)));
+TEST_P(RemovalFullTest, GoesThrough) {
+  g_ctx->_conf.set_val_or_die("osd_target_transaction_size", std::to_string(GetParam().first));
+  run([&]() -> rt::Task<void> {
+    change_and_apply({0}, 0);
+    create();
+    EXPECT_TRUE(co_await until([&] { return clean(); })) << state();
+    co_await r.sleep_for(20ms);
+    auto& s = osd->store();
+    const unsigned pgs = 1 << pg.pgid.get_split_bits(map->get_pg_num(pg.pool()));
+    int n = 0;
+    // Data and omap, large ones first; then what still fits.
+    for (int size : {256 << 10, 32 << 10, 4096, 100})
+      for (; size <= GetParam().second; ++n) {
+        const hobject_t o(object_t("o" + std::to_string(n)), "", CEPH_NOSNAP, pg.ps() + n * 7919 * pgs, pg.pool(), "");
+        ceph::bufferlist v;
+        v.append(std::string(size, 'v'));
+        store::Txn t;
+        if (n % 2) t.write(ghobject_t(o), 0, v);
+        else t.omap_setkeys(ghobject_t(o), {{"k", v}});
+        if (co_await s.commit(std::move(t)) != 0) break;
+      }
+    EXPECT_GT(s.fullness(), 0.97);
+    store::Need w;
+    w.blocks = 1;
+    w.keys = 2;
+    EXPECT_FALSE(s.has_room(w));
+    change_and_apply({1}, 1);
+    OsdTest::remove(*osd, pg, 1, now());
+    EXPECT_TRUE(co_await until([&] { return !osd->find_pg(pg); }));
+    int left = 0;
+    hobject_t next;
+    for (auto& o : s.list_range(hobject_t(), hobject_t::get_max(), 100000, &next)) left += o.pool == int64_t(pg.pool());
+    EXPECT_EQ(left, 0);
+    co_await s.checkpoint();
+    std::cout << n << " objects removed; " << s.fullness() << " full after" << std::endl;
+    EXPECT_LT(s.fullness(), 0.3);
+    EXPECT_EQ(co_await s.admit(w), 0);
+  });
+  g_ctx->_conf.set_val_or_die("osd_target_transaction_size", "30");
+}
+
 // With osd_debug_no_purge_strays nobody is told anything, however often it says
 // that it has a copy. Without it, from the next time that the PG gets clean.
 TEST_F(RemovalTest, NoOrderIfStraysAreToStay) {
