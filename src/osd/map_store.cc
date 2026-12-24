@@ -193,7 +193,9 @@ rt::Task<int> MapStore::put_large(bool full, epoch_t e, ceph::bufferlist bytes, 
       if (first) entries.erase(e);
       first = false;
     }
-    if (r == 0 && how == NoRoom::kPiecesIfRoom) {  // now it shows what they really take
+    if (r == 0 && how == NoRoom::kPiecesIfRoom) {
+      // Once more: the PGs of this core commit between the first look and here, and the
+      // room may be theirs by now. And now it shows what the pieces really take.
       co_await store_.checkpoint();
       if (!leaves_room(0)) r = -ENOSPC;
     }
