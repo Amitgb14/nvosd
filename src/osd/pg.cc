@@ -313,9 +313,10 @@ void PG::prepare_write(pg_info_t& info, pg_info_t& last_written_info,
   // While a waiting log is gone from the disk (LogWait) and the copy goes, the info says that
   // there is none, however often it is written: after a crash the PG would be taken for one
   // that knows what it misses. If a new interval ends the removal, all of the log in memory
-  // is written again. (Not once the PG's object is removed: that would make it again.)
+  // is written again once the PG is on this OSD: else nobody needs it, and it could wait for
+  // room, and stop the OSD, for nothing. (Not once the PG's object is removed: that would make it again.)
   std::optional<pg_info_t> no_log;
-  if (log_dropped_ && !deleted_ && !ps_.is_deleting()) {
+  if (log_dropped_ && !deleted_ && !ps_.is_deleting() && (ps_.is_up(whoami_) || ps_.is_acting(whoami_))) {
     log_dropped_ = false;
     pglog.mark_log_for_rewrite();
     last_written_info = pg_info_t();  // the info goes with it, all of it

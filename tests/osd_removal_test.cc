@@ -646,6 +646,50 @@ TEST_F(LogRoomTest, ANewIntervalEndsTheRemoval) {
   });
 }
 
+// A new interval ends the removal, and the PG is not on this OSD in that one either. Its log
+// is of no use here: it is not written, does not wait for room, and does not stop the OSD.
+// Once the PG is ours again, all of it is there.
+TEST_F(LogRoomTest, AnIntervalWithoutUsWritesNoLog) {
+  int stops = 0;
+  configure = [&](OsdConfig& c) {
+    c.log_wait = 700ms;
+    c.on_stop_short = [&] { ++stops; };
+  };
+  run([&]() -> rt::Task<void> {
+    change_and_apply({1, 0}, 1);
+    log_from_primary(50);
+    EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 50; })) << state();
+    const int n = co_await fill();
+    change_and_apply({1}, 1);
+    change_and_apply({1, 0}, 1);
+    log_from_primary(1000);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::log_waits(*osd); })) << state();
+    change_and_apply({1}, 1);
+    OsdTest::remove(*osd, pg, 1, now());
+    EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 0; })) << state();
+    EXPECT_TRUE(removing()) << state() << ": this tests nothing";
+    for (int primary : {2, 1, 2}) {  // (before there is room for it)
+      change_and_apply({primary}, primary);
+      EXPECT_FALSE(removing()) << state();
+      co_await r.sleep_for(400ms);
+      EXPECT_FALSE(OsdTest::log_waits(*osd)) << state();
+      EXPECT_EQ(entries_on_disk(), 0u);
+      EXPECT_EQ(info_on_disk().log_tail, info_on_disk().last_update);
+      EXPECT_EQ(info_on_disk().last_backfill, hobject_t());
+    }
+    EXPECT_EQ(stops, 0) << "for a log that nobody needs";
+    for (int i = 0; i < n; ++i) {
+      store::Txn t;
+      t.remove(ghobject_t(mine(i)));
+      EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+    }
+    change_and_apply({1, 0}, 1);
+    EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 1000; })) << entries_on_disk() << " " << state();
+    EXPECT_LT(info_on_disk().log_tail, info_on_disk().last_update);
+    EXPECT_EQ(stops, 0);
+  });
+}
+
 // The usual end: nothing of the PG is left, neither of a log that one record takes, nor
 // of a larger one. (The log in memory is still there when the PG's object goes.)
 class DroppedLogTest : public LogRoomTest, public ::testing::WithParamInterface<int> {};
