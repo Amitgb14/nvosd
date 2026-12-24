@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# More than an OSD can hold, on the test cluster's nvosd OSDs (three, in CRUSH
+# class nvosd): 2 GiB of writes to PGs that stay inactive (one OSD is away, and
+# the pool wants three copies), then 4 GiB of replies to clients that do not
+# read. The memory of every OSD stays within 1000 MiB of what it was (the caps
+# are 500 MB for messages, and as much for replies), clients of other PGs are
+# served meanwhile, no OSD is marked down, and in the end every op is done, and
+# done right. Also with the cap changed at runtime. About four minutes.
+#   scripts/overload-check.sh [inactive] [stopped] [cap]
+# Makes and deletes the pools nvheld and nvlive.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+MORE=${OVERLOAD_MORE:-1000}  # MiB an OSD may grow by
+c() { timeout 120 podman exec nvosd-mon ceph "$@"; }
+fail() { echo "FAIL $*"; exit 1; }
+py() { timeout 600 podman exec nvosd-mon python3 -I /tmp/overload-check.py "$@"; }
+read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
+[[ ${#OSDS[@]} == 3 ]] || fail "need exactly 3 nvosd OSDs (found: ${OSDS[*]:-none})"
+PARTS=("$@"); [[ $# -gt 0 ]] || PARTS=(inactive stopped cap)
+want() { [[ " ${PARTS[*]} " == *" $1 "* ]]; }
+rss() { awk '/^VmRSS/ {print int($2 / 1024)}' "/proc/$(cat "build/osd$1.pid")/status" 2>/dev/null || echo 0; }
+wait_clean() {
+  local s
+  for _ in $(seq 180); do
+    s=$(c pg stat 2>/dev/null || true)
+    [[ $s =~ ^([0-9]+)\ pgs:\ ([0-9]+)\ active\+clean\; && ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]] && return 0
+    sleep 1
+  done
+  fail "PGs not clean: $s"
+}
+downs() { cat build/osd*.log | grep -c "marked down in epoch" || true; }
+# The most memory each OSD given has, until `stop_watching`, over what it has now.
+watch_rss() {
+  watched=("$@")
+  : >build/overload.rss
+  for o in "$@"; do echo "$o $(rss "$o")"; done >build/overload.base
+  (while :; do for o in "${watched[@]}"; do echo "$o $(rss "$o")"; done; sleep 0.3; done >>build/overload.rss) &
+  watcher=$!
+}
+stop_watching() {
+  kill "$watcher" 2>/dev/null; wait "$watcher" 2>/dev/null || true; watcher=
+  local o base most bad=0
+  for o in "${watched[@]}"; do
+    base=$(awk -v o="$o" '$1 == o {print $2}' build/overload.base)
+    most=$(awk -v o="$o" '$1 == o && $2 > m {m = $2} END {print m + 0}' build/overload.rss)
+    echo "     osd.$o: $base MiB before, $most MiB at most"
+    ((most - base <= MORE)) || bad=1
+  done
+  ((bad == 0)) || fail "$1: an OSD grew by more than $MORE MiB"
+}
+clean_up() {
+  [[ -z ${watcher:-} ]] || kill "$watcher" 2>/dev/null
+  podman exec nvosd-mon pkill -9 -f overload-check.py
+  c config rm osd osd_client_message_cap
+  c config rm osd osd_client_message_size_cap
+  for p in nvheld nvlive; do c osd pool rm $p $p --yes-i-really-really-mean-it; done
+} >/dev/null 2>&1
+trap 'clean_up || true' EXIT
+clean_up || true
+rule=$(c osd pool get nv3 crush_rule | awk '{print $2}')
+for p in nvheld nvlive; do
+  c osd pool create $p 16 16 replicated "$rule" --autoscale-mode=off
+  c osd pool set $p size 3
+done >/dev/null 2>&1
+c osd pool set nvheld min_size 3 >/dev/null 2>&1
+c osd pool set nvlive min_size 1 >/dev/null 2>&1
+wait_clean
+podman cp scripts/overload-check.py nvosd-mon:/tmp/overload-check.py
+away=${OSDS[2]} here=("${OSDS[@]:0:2}")
+
+inactive() {  # inactive NAME: writes for PGs that are inactive
+  local before h
+  scripts/test-cluster.sh nvosd-stop "$away" >/dev/null
+  for _ in $(seq 60); do c pg ls-by-pool nvheld 2>/dev/null | grep -q " active" || break; sleep 1; done
+  before=$(downs)
+  watch_rss "${here[@]}"
+  py hold nvheld 8 256 >build/overload.hold 2>&1 &
+  h=$!
+  for _ in $(seq 60); do [[ $(grep -c queued build/overload.hold) == 8 ]] && break; sleep 0.5; done
+  py live nvlive 20 || fail "$1: a client of other PGs was not served"
+  stop_watching "$1"
+  kill -0 $h 2>/dev/null || fail "$1: the writes did not wait: $(cat build/overload.hold)"
+  scripts/test-cluster.sh nvosd-start "$away" >/dev/null || fail "osd.$away start"
+  wait $h || fail "$1: the writes that waited: $(tail -3 build/overload.hold)"
+  [[ $(downs) == "$before" ]] || fail "$1: an OSD was marked down"
+  wait_clean
+  echo "ok   $1: memory bounded, other PGs served, then every write done"
+}
+
+if want inactive; then inactive "2 GiB of writes for inactive PGs"; fi
+if want stopped; then
+  before=$(downs)
+  watch_rss "${OSDS[@]}"
+  py stopped nvlive 4 20 >build/overload.stopped 2>&1 &
+  s=$!
+  for _ in $(seq 60); do grep -q "all clients stopped" build/overload.stopped && break; sleep 0.5; done
+  py live nvlive 15 || fail "clients that do not read: another was not served"
+  stop_watching "clients that do not read"
+  wait $s || fail "the reads of clients that were stopped: $(tail -3 build/overload.stopped)"
+  [[ $(downs) == "$before" ]] || fail "clients that do not read: an OSD was marked down"
+  echo "ok   4 GiB of replies to clients that do not read: memory bounded, others served, then every read right"
+fi
+if want cap; then
+  # Small caps while it runs, then none at all, then the usual ones.
+  c config set osd osd_client_message_cap 16 >/dev/null
+  c config set osd osd_client_message_size_cap 4M >/dev/null
+  sleep 3
+  MORE=100 inactive "caps of 16 messages and 4 MiB"
+  py live nvlive 3 || fail "small caps"
+  c config set osd osd_client_message_cap 0 >/dev/null
+  c config set osd osd_client_message_size_cap 0 >/dev/null
+  sleep 3
+  py live nvlive 3 || fail "no caps"
+  echo "ok   caps changed at runtime"
+fi
+echo "Overload check passed"
