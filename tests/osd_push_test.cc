@@ -480,7 +480,7 @@ TEST_F(PushTest, RemovesThePiecesOfARefusedOne) {
       EXPECT_TRUE(place_pushes(ps, kColl, shard_id_t::NO_SHARD, kMiB, s.max_record(), &before,
                                &temps, &last));
       EXPECT_EQ(int(temps.size()), objects);
-      EXPECT_EQ(co_await store_pieces(s, std::move(before), temps, [] { return true; }), 0);
+      EXPECT_EQ(co_await store_pieces(s, std::move(before), temps, [] { return uint64_t(0); }, [] { return true; }), 0);
       for (auto& o : temps) EXPECT_TRUE(s.lookup(o));
       EXPECT_EQ(co_await remove_pieces(s, temps), 0);
       for (auto& o : temps) EXPECT_FALSE(s.lookup(o));
