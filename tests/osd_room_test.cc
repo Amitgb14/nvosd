@@ -353,7 +353,8 @@ TEST_P(ReplicaTest, TakesAllItsPrimariesSend) {
     auto now = t0;                // the primaries' clock: with pauses
     bool full = false;            // in the map
     std::vector<std::string> have, busy;
-    int next = 0, sent = 0, held = 0, refused = 0, asked = 0;
+    int next = 0, sent = 0, own = 0, held = 0, refused = 0, asked = 0;
+    constexpr int kSent = 20;  // the primaries', at least, in each round
     double fullest = 0;
     bool stop = false;
     int too_large = 0;
@@ -441,8 +442,11 @@ TEST_P(ReplicaTest, TakesAllItsPrimariesSend) {
         store::Txn t;
         const std::string n = make(&t);
         const store::Need need = co_await s->need(t);
-        if (s->fullness() < 0.97 && co_await s->admit(need) == 0 && s->has_room(need)) {
+        // (Until the primaries had their turn it must not fill the store alone.)
+        const bool turn = sent > kSent || own < kSent;
+        if (turn && s->fullness() < 0.97 && co_await s->admit(need) == 0 && s->has_room(need)) {
           t.need = need;
+          ++own;
           co_await commit(std::move(t), n);
         }
         co_await r.sleep_for(microseconds(3000));
@@ -452,7 +456,7 @@ TEST_P(ReplicaTest, TakesAllItsPrimariesSend) {
       std::vector<Room> rooms(c.pgs);
       rt::WaitGroup wg;
       stop = false;
-      sent = held = refused = asked = 0;
+      sent = own = held = refused = asked = 0;
       if (c.kind == 4) {
         for (int k = 0; k < 400000 && round == 0;) {
           std::map<std::string, ceph::bufferlist> kv;
@@ -474,18 +478,20 @@ TEST_P(ReplicaTest, TakesAllItsPrimariesSend) {
       rt::spawn_fn([&]() -> rt::Task<void> { co_await client(); wg.done(); });
       const int enough = c.bytes ? 10000 : c.kind == 4 ? 400 : 200;
       auto done = [&] {
-        return s->fullness() > 0.75 && held + refused > enough * c.pgs && (c.kind != 4 || (sent > 40 && too_large > 40));
+        return sent > kSent && s->fullness() > 0.75 && held + refused > enough * c.pgs && (c.kind != 4 || (sent > 40 && too_large > 40));
       };
-      for (int i = 0; i < 400 && !done(); ++i) {
+      // Until all of that has happened, however busy the machine is.
+      const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+      while (!done() && !::testing::Test::HasFailure() && std::chrono::steady_clock::now() < end) {
         co_await r.sleep_for(std::chrono::milliseconds(20));
         fullest = std::max(fullest, s->fullness());
       }
       stop = true;
       co_await wg.wait();
-      std::cout << c.name << ": " << sent << " sent, " << held << " times held, " << refused << " refused, " << asked << " questions, " << fullest
+      std::cout << c.name << ": " << sent << " sent, " << own << " of its own, " << held << " times held, " << refused << " refused, " << asked << " questions, " << fullest
                 << " full at most, " << too_large << " too large" << std::endl;
       if (c.kind == 4) EXPECT_GT(too_large, 0);
-      EXPECT_GT(sent, 20);
+      EXPECT_GT(sent, kSent);
       EXPECT_GT(held + refused, 0);
       EXPECT_GT(fullest, 0.75);
       EXPECT_EQ(s->stats().ckpt_over, 0u);
