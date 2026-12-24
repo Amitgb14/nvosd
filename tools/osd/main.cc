@@ -50,7 +50,7 @@ int main(int argc, const char** argv) {
   auto args = argv_to_vec(argc, argv);
   std::string data, addr = "127.0.0.1";
   int port = 0;
-  bool poll = true, mkfs = false;
+  bool poll = true, mkfs = false, boot_without_room = false;
   unsigned poll_idle_us = 2000;  // 0: never sleeps
   std::string durability = "lab", cpus_arg;
   uint64_t size_gib = 4;
@@ -84,6 +84,7 @@ int main(int argc, const char** argv) {
       }
     }
     else if (ceph_argparse_flag(args, i, "--mkfs", (char*)nullptr)) mkfs = true;
+    else if (ceph_argparse_flag(args, i, "--boot-without-room", (char*)nullptr)) boot_without_room = true;
     else if (ceph_argparse_witharg(args, i, &val, "--size", (char*)nullptr)) size_gib = std::stoull(val);
     else if (ceph_argparse_witharg(args, i, &val, "--durability", (char*)nullptr)) durability = val;
     else if (ceph_argparse_witharg(args, i, &val, "--cores", (char*)nullptr)) mkfs_cores = std::stoul(val);
@@ -92,7 +93,7 @@ int main(int argc, const char** argv) {
     else ++i;  // ceph options, handled by global_init
   }
   if (data.empty()) {
-    std::cerr << "usage: nvosd-osd --osd-data DIR -c ceph.conf [--addr IP] [--port N] [--poll-idle-us N | --poll | --no-poll]\n";
+    std::cerr << "usage: nvosd-osd --osd-data DIR -c ceph.conf [--addr IP] [--port N] [--poll-idle-us N | --poll | --no-poll] [--boot-without-room]\n";
     return 2;
   }
   int id;
@@ -111,6 +112,7 @@ int main(int argc, const char** argv) {
     return 2;
   }
   cfg.cut_one_in = cut_one_in;
+  cfg.boot_without_room = boot_without_room;
   cfg.store_path = (fs::path(data) / "block").string();
   if (cache_mb >= 0) cfg.data_cache_fixed = int64_t(cfg.store_opts.cache_bytes = uint64_t(cache_mb) << 20);
   if (durability == "lab") cfg.store_opts.durability = nvosd::store::Durability::kLab;

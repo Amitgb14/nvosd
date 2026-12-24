@@ -60,7 +60,9 @@ struct LogWait {
   // Its log on the disk went (the one in memory did not).
   std::function<void()> dropped = {};
   std::function<void(const std::string&)> say = {};
-  store::Need* need = nullptr;  // set when it gives up: what the log takes
+  // Set when it gives up: what the log takes. Not if that is in, and only removals
+  // that belong to it found no space.
+  std::optional<store::Need>* need = nullptr;
 };
 
 // The PG's info, once the disk has nothing of its log: as if all were trimmed.
@@ -101,16 +103,14 @@ class PgCommits {
       return;
     }
     auto f = std::make_shared<F>(std::move(commit));
-    it->second.push_back({large, [f, e = std::move(expected)]() mutable {
-      e.reset();
-      rt::spawn_fn(std::move(*f));
-    }, std::move(take)});
+    it->second.push_back({large, [f] { rt::spawn_fn(std::move(*f)); }, std::move(take), std::move(expected)});
   }
   void large_done(const spg_t& pg) {
     auto it = running_.find(pg);
     while (!it->second.empty()) {
       auto next = std::move(it->second.front());
       it->second.pop_front();
+      next.expected.reset();
       if (next.large) {  // the rest wait for this one
         next.go();
         return;
@@ -140,7 +140,8 @@ class PgCommits {
     std::vector<std::function<void(int)>> others;
     const ghobject_t meta = how.meta;
     const uint64_t bytes = txn.record_bound();
-    bool waited = false, switched = false;
+    bool switched = false;
+    std::optional<rt::Clock::time_point> since;  // it waits
     int r;
     for (;;) {
       // Before the try: what a half made log gives back is no new room.
@@ -148,7 +149,7 @@ class PgCommits {
       t.last = refused_.count(pg) && t.at >= refused_[pg] + w.limit;
       how.again = [&]() -> rt::Task<bool> {  // (removals after the switch: the log is in)
         switched = true;
-        first_refusal(pg, bytes, s, w, &waited);
+        first_refusal(pg, bytes, s, w, &since);
         const Then then = co_await wait(s, pg, w, t, false);
         t = {rt::Clock::now(), room(s), 1, rt::Clock::now() >= refused_[pg] + w.limit};
         co_return then == Then::kAgain;
@@ -156,8 +157,7 @@ class PgCommits {
       bool done = false;
       r = co_await commit_once(s, pg, txn, how, &done);
       if (r == 0) {
-        if (waited && w.say) w.say("the PG log found its room after " + seconds(rt::Clock::now() - refused_[pg]));
-        refused_.erase(pg);
+        if (since && w.say) w.say("the PG log found its room after " + seconds(rt::Clock::now() - *since));
         break;
       }
       if (r != -ENOSPC || done) {
@@ -165,7 +165,7 @@ class PgCommits {
         else if (!done) large_done(pg);
         break;
       }
-      first_refusal(pg, bytes, s, w, &waited);
+      first_refusal(pg, bytes, s, w, &since);
       const Then then = co_await wait(s, pg, w, t, !switched);
       if (then == Then::kStop) {
         r = -ESHUTDOWN;
@@ -174,8 +174,8 @@ class PgCommits {
       }
       if (then == Then::kGiveUp) {
         const store::Need need = co_await s.need(txn);
-        if (w.need) *w.need = need;
-        break;
+        if (w.need && !switched) *w.need = need;
+        co_return r;  // (and those joined with it stay, too)
       }
       if (then == Then::kDrop) {
         std::vector<store::Txn> all;
@@ -199,12 +199,16 @@ class PgCommits {
   bool waits(const spg_t& pg) const { return running_.count(pg) > 0; }
   // A PG log waits for room: clients must not fill the store any further.
   bool short_of_room() const { return !refused_.empty(); }
+  // This PG's. What comes behind it now must not be announced to the store: it would hold
+  // up the deletes that make the room (Store::admit()).
+  bool refused(const spg_t& pg) const { return refused_.count(pg) > 0; }
 
  private:
   struct Waiting {
     bool large;
     std::function<void()> go;
     std::function<Taken()> take;
+    std::shared_ptr<void> expected;
   };
   struct Try {
     rt::Clock::time_point at;
@@ -226,16 +230,20 @@ class PgCommits {
     txn.on_applied = [this, pg, done, then = std::move(txn.on_applied)] {
       if (then) then();
       *done = true;
+      refused_.erase(pg);  // (first: the next one may be a log too, with a clock of its own)
       large_done(pg);
     };
     co_return co_await store::commit_staged(s, std::move(txn), std::move(how));
   }
 
-  void first_refusal(const spg_t& pg, uint64_t bytes, const store::Store& s, const LogWait& w, bool* waited) {
+  void first_refusal(const spg_t& pg, uint64_t bytes, const store::Store& s, const LogWait& w,
+                     std::optional<rt::Clock::time_point>* since) {
     refused_.try_emplace(pg, rt::Clock::now());
-    if (!std::exchange(*waited, true) && w.say)
+    for (auto& n : running_.at(pg)) n.expected.reset();  // see refused()
+    if (!*since && w.say)
       w.say("no room for a PG log of up to " + mib(bytes) + " (" + mib(room(s)) + " free). The PG waits for it, at most " +
             seconds(w.limit) + ", then the OSD stops");
+    if (!*since) *since = refused_.at(pg);
   }
 
   // After a refusal, until there is something to do.

@@ -70,6 +70,8 @@ struct OsdConfig {
   store::StoreOptions store_opts;
   int64_t data_cache_fixed = -1;  // bytes per core; -1: by osd_memory_target
   rt::Clock::duration log_wait = LogWait().limit;  // (another one: for tests)
+  std::function<void()> on_stop_short = {};  // for tests: instead of the abort
+  bool boot_without_room = false;  // in spite of a note (short_note.h)
   uint32_t cut_one_in = 0;        // Msgr2Server::set_cut_one_in (tests)
 };
 
@@ -396,10 +398,11 @@ class Osd {
   // A transaction of a PG on its way to the store.
   struct PgTxn;
   void txn_done(PgTxn& t, int r);
-  LogWait log_wait(spg_t pgid, store::Need* need);
+  LogWait log_wait(spg_t pgid, std::optional<store::Need>* need);
   // No room for its log, for too long: stops the OSD.
-  rt::Task<void> stop_short(spg_t pgid, store::Need need);
+  rt::Task<void> stop_short(spg_t pgid, std::optional<store::Need> need);
   rt::Task<void> room_loop();  // while a note of that holds (short_note.h)
+  bool short_ = false;         // it did when we started
   bool may_boot() const;       // core 0
   epoch_t up_epoch_ = 0;
   std::map<pg_t, rt::Clock::time_point> mixed_reported_;  // when last

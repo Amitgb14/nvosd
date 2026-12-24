@@ -175,7 +175,10 @@ rt::Task<int> Osd::mount(std::string* err) {
       if (!maps_.empty()) map_ = maps_.rbegin()->second;
     }
   }
-  if (co_await noted_short(*store_)) ++sh_.short_cores;
+  if (co_await noted_short(*store_)) {
+    short_ = true;
+    ++sh_.short_cores;
+  }
   auto st = store_->stats();
   std::ostringstream line;  // one write: the cores mount at once
   line << "store" << (sh_.nshards > 1 ? " shard " + std::to_string(shard_) : std::string())
@@ -1320,7 +1323,7 @@ void Osd::txn_done(PgTxn& t, int r) {
   finished();
 }
 
-LogWait Osd::log_wait(spg_t pgid, store::Need* need) {
+LogWait Osd::log_wait(spg_t pgid, std::optional<store::Need>* need) {
   LogWait w;
   w.limit = cfg_.log_wait;
   w.need = need;
@@ -1336,10 +1339,14 @@ LogWait Osd::log_wait(spg_t pgid, store::Need* need) {
   return w;
 }
 
-rt::Task<void> Osd::stop_short(spg_t pgid, store::Need need) {
-  std::cerr << "pg " + stringify(pgid) + ": still no room for its PG log: this OSD stops, so that the PG's others go on" +
-                   " without it. It does not boot again before there is room\n" << std::flush;
-  if (int r = co_await note_short(*store_, pgid, need); r < 0)
+// need: of the log. None: that is in, and removals that belong to it are left.
+rt::Task<void> Osd::stop_short(spg_t pgid, std::optional<store::Need> need) {
+  std::cerr << "pg " + stringify(pgid) + (need ? ": still no room for its PG log" : ": still no room to remove what its PG log has as removed") +
+                   ": this OSD stops, so that the PG's others go on without it" +
+                   (need ? ". It does not boot again before there is room\n" : ". The next start goes on with that\n") << std::flush;
+  int r = 0;
+  if (need) r = co_await note_short(*store_, pgid, *need);
+  if (r < 0)
     std::cerr << "pg " + stringify(pgid) + ": cannot note that in the store: " + cpp_strerror(r) + "\n" << std::flush;
   // Or its peers take some 20 s to find out.
   auto down = std::make_shared<rt::Event>();
@@ -1352,6 +1359,10 @@ rt::Task<void> Osd::stop_short(spg_t pgid, store::Need need) {
   });
   co_await down->wait();
   if (stopping_) co_return;  // by hand
+  if (cfg_.on_stop_short) {
+    cfg_.on_stop_short();
+    co_return;
+  }
   ceph_abort_msg("no room for a PG log");
 }
 
@@ -1364,7 +1375,7 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
   job->contexts = {t.get_on_applied(), t.get_on_commit()};
   // While it waits for a large one of its PG, others must not take its room.
   std::shared_ptr<void> expected;
-  if (pg_commits_.waits(pg.pgid())) expected = store_->announce(need ? *need : store::need_at_most(t));
+  if (pg_commits_.waits(pg.pgid()) && !pg_commits_.refused(pg.pgid())) expected = store_->announce(need ? *need : store::need_at_most(t));
   store::Txn& txn = job->txn;
   std::string err;
   auto tr0 = ceph::mono_clock::now();
@@ -1400,10 +1411,11 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
                            " MiB, written in several transactions\n" << std::flush;
       };
       if (log) {
-        store::Need takes;
+        std::optional<store::Need> takes;
         r = co_await pg_commits_.commit_log(*store_, pgid, std::move(job->txn), how, log_wait(pgid, &takes));
         if (r == -ENOSPC) {
           co_await stop_short(pgid, takes);
+          if (!stopping_) co_return;  // (only with on_stop_short)
           r = -ESHUTDOWN;
         }
       } else {
@@ -1427,25 +1439,35 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
         std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - ss0).count());
 }
 
-// Until there is room for the PG logs that the OSD stopped for.
+// Until there is room for the PG logs that the OSD stopped for, or they need none.
 rt::Task<void> Osd::room_loop() {
-  std::string pgs;
+  std::string pgs, now;
   auto need = co_await noted_short(*store_, &pgs);
-  if (!need) co_return;
-  std::cerr << "osd." + std::to_string(cfg_.whoami) + " stays down: it stopped as its store had no room for the PG log of " +
-                   pgs + ", and has none yet. It boots once there is, or if it is out and noin is set for it" +
-                   " (ceph osd add-noin " + std::to_string(cfg_.whoami) + "): then its PGs are removed\n" << std::flush;
-  while (!stopping_ && !store_->has_room(*need)) co_await reactor_.sleep_for(std::chrono::seconds(1));
+  const std::string me = std::to_string(cfg_.whoami);
+  if (need && cfg_.boot_without_room)
+    std::cerr << "osd." + me + " boots though its store has no room yet for the PG log of " + pgs +
+                     ", as --boot-without-room says. Without room it stops again\n" << std::flush;
+  else if (need)
+    std::cerr << "osd." + me + " stays down: it stopped as its store had no room for the PG log of " + pgs +
+                     ", and has none yet. It boots once there is, or if it is out and noin is set for it (ceph osd add-noin " +
+                     me + "): then its PGs are removed; or, for one start, with --boot-without-room\n" << std::flush;
+  while (!stopping_ && need && !store_->has_room(*need)) {
+    co_await reactor_.sleep_for(std::chrono::seconds(1));
+    if (!stopping_) need = co_await noted_short(*store_, &now);
+  }
   if (stopping_) co_return;
-  if (int r = co_await forget_short(*store_); r < 0 && r != -ESHUTDOWN)
-    std::cerr << "cannot remove the note that there was no room: " + cpp_strerror(r) + "\n" << std::flush;
+  if (store_->lookup(short_note_oid()))
+    if (int r = co_await forget_short(*store_); r < 0 && r != -ESHUTDOWN)
+      std::cerr << "cannot remove the note that there was no room: " + cpp_strerror(r) + "\n" << std::flush;
+  if (!std::exchange(short_, false)) co_return;
   --sh_.short_cores;
-  std::cerr << "there is room again for the PG log of " + pgs + "\n" << std::flush;
+  std::cerr << (need ? "there is room again for the PG log of " + pgs : "the PG log of " + pgs + " needs no room any more") + "\n"
+            << std::flush;
 }
 
 bool Osd::may_boot() const {
   const int me = cfg_.whoami;
-  return map_ && osd::may_boot(sh_.short_cores > 0, map_->is_out(me), map_->get_state(me) & CEPH_OSD_AUTOOUT,
+  return map_ && osd::may_boot(sh_.short_cores > 0, cfg_.boot_without_room, map_->is_out(me), map_->get_state(me) & CEPH_OSD_AUTOOUT,
                                map_->is_noin(me));
 }
 
