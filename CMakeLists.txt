@@ -134,6 +134,9 @@ add_test(NAME osd_full_test COMMAND osd_full_test)
 add_executable(osd_room_test tests/osd_room_test.cc src/osd/push.cc)
 target_link_libraries(osd_room_test PRIVATE nvosd_store GTest::gtest_main)
 add_test(NAME osd_room_test COMMAND osd_room_test)
+# It takes about two minutes beside other tests. When a write never ends it waits for that
+# without a limit of its own.
+set_tests_properties(osd_room_test PROPERTIES TIMEOUT 600)
 add_executable(osd_boot_retry_test tests/osd_boot_retry_test.cc)
 target_link_libraries(osd_boot_retry_test PRIVATE nvosd_rt GTest::gtest_main)
 add_test(NAME osd_boot_retry_test COMMAND osd_boot_retry_test)
