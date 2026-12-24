@@ -123,24 +123,25 @@ pgs_too_many() {
   c pg dump -f json 2>/dev/null | python3 -I -c '
 import json, sys
 m = json.load(sys.stdin)["pg_map"]
-if any(p["pgid"].startswith(sys.argv[1] + ".") for p in m["pg_stats"]):
+if len(sys.argv) > 2 and any(p["pgid"].startswith(sys.argv[1] + ".") for p in m["pg_stats"]):
     print("all")  # the pool is still in the map
 else:
-    print(max(0, sum(o["num_pgs"] for o in m["osd_stats"]) - sum(len(p["acting"]) for p in m["pg_stats"])))' "${PG%%.*}"
+    print(max(0, sum(o["num_pgs"] for o in m["osd_stats"]) - sum(len(p["acting"]) for p in m["pg_stats"])))' "${PG%%.*}" "$@"
 }
 # A step's own pool, on OSDs started with these options: these stores are small.
 # All of the pool before has to go, within a minute, also what a large PG log
 # left behind. (Not by the space in use: objects without data free only the
 # index's, and the store gives that back with its next checkpoint.)
 fresh() {
-  local n
+  local n was
+  was=$(pgs_too_many)  # copies of other pools' PGs that their primary has not removed yet
   c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1
   for _ in $(seq 60); do
-    n=$(pgs_too_many)
-    [[ $n == 0 ]] && break
+    n=$(pgs_too_many gone)
+    [[ $n != all ]] && ((n <= was)) && break
     sleep 1
   done
-  [[ $n == 0 ]] || fail "the PG of the pool before is still on OSDs: $n"
+  [[ $n != all ]] && ((n <= was)) || fail "the PG of the pool before is still on OSDs: $n PGs too many, $was before"
   restart_with "$@"
   for o in "${OSDS[@]}"; do
     n=$(grep -oE 'mounted: [0-9]+ objects' "build/osd$o.log" | grep -oE '[0-9]+' | sort -n | tail -1)
