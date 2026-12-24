@@ -448,6 +448,7 @@ class TrimMissingTest : public QuietTest {
     change([&](OSDMap::Incremental& i) { i.new_removed_snaps[pg.pool()].insert(1, 1); });
     OsdTest::trim(*osd);
     EXPECT_TRUE(co_await until([&] { return clones() == 3; }));
+    co_await r.sleep_for(20ms);  // (until that write has returned: a new interval would cancel it)
     co_await f();
     osd->unlock_object(names[1]);
   }
