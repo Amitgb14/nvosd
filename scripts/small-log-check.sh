@@ -8,7 +8,9 @@
 # or wait, and are answered after an interval change; no OSD stops. And the old
 # build as the primary does not take the refusal for "stored". Five minutes.
 #   scripts/small-log-check.sh OLD_NVOSD_OSD
-# For a cluster of quickstart.sh --size 3 --cores 1: it deletes one OSD's store.
+# For a cluster of quickstart.sh --size 7 --cores 1: it deletes one OSD's store. (7 GiB,
+# as the first write to the object after a snapshot needs 41 MiB at once on each OSD, for
+# every one of the 33 PGs on its core: DESIGN, "Large writes". 24 GiB of disk in all.)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ -x ${1:-} ]] || { sed -n '2,13p' "$0"; exit 2; }
