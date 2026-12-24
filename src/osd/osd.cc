@@ -1375,7 +1375,7 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
   job->contexts = {t.get_on_applied(), t.get_on_commit()};
   // While it waits for a large one of its PG, others must not take its room.
   std::shared_ptr<void> expected;
-  if (pg_commits_.waits(pg.pgid()) && !pg_commits_.refused(pg.pgid())) expected = store_->announce(need ? *need : store::need_at_most(t));
+  if (pg_commits_.waits(pg.pgid()) && !pg_commits_.log_runs(pg.pgid())) expected = store_->announce(need ? *need : store::need_at_most(t));
   store::Txn& txn = job->txn;
   std::string err;
   auto tr0 = ceph::mono_clock::now();

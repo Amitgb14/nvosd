@@ -1622,6 +1622,39 @@ TEST_F(LogWaitTest, WhatIsBehindItDoesNotHoldUpDeletes) {
   });
 }
 
+// A log that fits is not refused for what comes behind it, whichever was there first.
+TEST_F(LogWaitTest, WhatIsBehindItIsNotInItsWay) {
+  wait.limit = ms(500);
+  wait.every = std::chrono::minutes(1);
+  for (const bool before : {false, true}) run([&]() -> rt::Task<void> {
+    SCOPED_TRACE(before);
+    said.clear();
+    auto s = co_await make(256 << 20);
+    co_await fill(*s, 40 << 20);
+    osd::PgCommits c;
+    Result w, a, b;
+    Txn log = log_txn(1000, 0, 0, "1", 1000), next = log_txn(6000, 0, 0, "2", 3000);
+    const store::Need n = co_await s->need(next);
+    EXPECT_TRUE(s->has_room(co_await s->need(log)));
+    if (before) {  // a large one, not a log, that both wait for
+      ++running;
+      c.start(kPg, true, [&]() -> rt::Task<void> {
+        co_await pass(ms(20));
+        c.large_done(kPg);
+        --running;
+      });
+    }
+    start(c, *s, kPg, 'a', std::move(log), true, &a);
+    start(c, *s, kPg, 'b', std::move(next), true, &b, {}, s->announce(n));
+    co_await until([&] { return a.r != 1; });
+    EXPECT_EQ(a.r, 0);
+    EXPECT_LT(a.after, 0.4) << "refused at first";
+    stopping = true;
+    co_await all_done();
+    stopping = false;
+  });
+}
+
 // Writes that other OSDs have in their logs already must go in, also while a large log is
 // written: nobody can refuse them any more, and the OSD stops if there is no space.
 // The log in several transactions, or in one.

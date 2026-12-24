@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -91,7 +92,8 @@ class PgCommits {
     std::function<void(int)> done;
   };
   // commit: a coroutine function. A large one must call commit_large(), commit_log() or large_done().
-  // expected: Store::announce() of it, if waits(pg). It is let go right before the commit.
+  // expected: Store::announce() of it, if waits(pg). It is let go right before the commit; at
+  // once behind a PG log that may wait (log_runs()).
   // take: called instead of commit, see Taken.
   template <typename F>
   void start(const spg_t& pg, bool large, F commit, std::shared_ptr<void> expected = nullptr,
@@ -102,6 +104,7 @@ class PgCommits {
       rt::spawn_fn(std::move(commit));
       return;
     }
+    if (log_runs(pg)) expected.reset();
     auto f = std::make_shared<F>(std::move(commit));
     it->second.push_back({large, [f] { rt::spawn_fn(std::move(*f)); }, std::move(take), std::move(expected)});
   }
@@ -140,6 +143,8 @@ class PgCommits {
     std::vector<std::function<void(int)>> others;
     const ghobject_t meta = how.meta;
     const uint64_t bytes = txn.record_bound();
+    logs_.insert(pg);
+    for (auto& n : running_.at(pg)) n.expected.reset();
     how.leave_slack = true;  // other PGs' writes that their primaries have logged must go in
     bool switched = false;
     std::optional<rt::Clock::time_point> since;  // it waits
@@ -162,6 +167,7 @@ class PgCommits {
         break;
       }
       if (r != -ENOSPC || done) {
+        if (!done) logs_.erase(pg);
         if (r == -ESHUTDOWN) stop(pg);
         else if (!done) large_done(pg);
         break;
@@ -201,8 +207,11 @@ class PgCommits {
   bool waits(const spg_t& pg) const { return running_.count(pg) > 0; }
   // A PG log waits for room: clients must not fill the store any further.
   bool short_of_room() const { return !refused_.empty(); }
-  // This PG's. What comes behind it now must not be announced to the store: it would hold
-  // up the deletes that make the room (Store::admit()).
+  // One of this PG is on its way. What comes behind it must not be announced to the store: the
+  // log would have to leave room for it, and once that waits it would hold up the deletes that
+  // make the room (Store::admit()).
+  bool log_runs(const spg_t& pg) const { return logs_.count(pg) > 0; }
+  // It waits for room.
   bool refused(const spg_t& pg) const { return refused_.count(pg) > 0; }
 
  private:
@@ -232,6 +241,7 @@ class PgCommits {
     txn.on_applied = [this, pg, done, then = std::move(txn.on_applied)] {
       if (then) then();
       *done = true;
+      logs_.erase(pg);
       refused_.erase(pg);  // (first: the next one may be a log too, with a clock of its own)
       large_done(pg);
     };
@@ -241,7 +251,6 @@ class PgCommits {
   void first_refusal(const spg_t& pg, uint64_t bytes, const store::Store& s, const LogWait& w,
                      std::optional<rt::Clock::time_point>* since) {
     refused_.try_emplace(pg, rt::Clock::now());
-    for (auto& n : running_.at(pg)) n.expected.reset();  // see refused()
     if (!*since && w.say)
       w.say("no room for a PG log of up to " + mib(bytes) + " (" + mib(room(s)) + " free). The PG waits for it, at most " +
             seconds(w.limit) + ", then the OSD stops");
@@ -272,6 +281,7 @@ class PgCommits {
   }
 
   std::map<spg_t, std::deque<Waiting>> running_;  // PGs with a large one running: those after it
+  std::set<spg_t> logs_;  // PGs with a log running, see log_runs()
   std::map<spg_t, rt::Clock::time_point> refused_;  // PGs whose log waits for room: since when
 };
 
