@@ -159,8 +159,19 @@ new_pool
 if [[ $WHAT == all || $WHAT == behind ]]; then
   stop "$X"
   py make behind 7000 || fail "writes"
+  # Beside it 60 MiB for each of 8 cores, and small writes: nobody may say "full" for these.
+  coproc BESIDE { timeout 280 podman exec -i nvosd-mon python3 -I /tmp/pg-log-check.py nv3 beside beside 120; }
+  exec {bin}>&"${BESIDE[1]}" {bout}<&"${BESIDE[0]}"
+  beside=$BESIDE_PID
+  read -r -t 120 line <&$bout && [[ $line == ready ]] || fail "behind: the data beside it"
   start "$X"
   wait_clean behind; large "$X" behind
+  echo >&$bin
+  read -r -t 120 line <&$bout || fail "behind: the writes beside it"
+  wait $beside || fail "behind: the writes beside it"
+  exec {bin}>&- {bout}<&-
+  echo "     beside it: $line"
+  ! grep -h "no room for a write" build/osd*.log || fail "behind: a write beside it was dropped"
   scrub behind
   py check behind 7000 || fail "behind: objects"
   ok "an OSD that missed 7000 writes"
@@ -239,14 +250,16 @@ if [[ $WHAT == all || $WHAT == killed ]]; then
     wait_logged "$X" killed
     sleep "0.$(printf %03d $((i * 12)))"
     kill_it "$X"
-    grep -q 'transactions: done' "build/osd$X.log" || cut=$((cut + $(logged "$X")))
+    # Once it is whole the next start has none to write.
+    ! grep -q 'transactions: done' "build/osd$X.log" || break
+    cut=$((cut + $(logged "$X")))
   done
   ((cut > 0)) || fail "killed: never while it wrote a log"
   start "$X"
   wait_clean killed
   scrub killed
   py check killed 7000 || fail "killed: objects"
-  ok "SIGKILL while a log is written ($cut of 12)"
+  ok "SIGKILL while a log is written ($cut of $i)"
 fi
 if [[ $WHAT == all || $WHAT == strays ]]; then
   # Few others in the PG: backfill goes by ranges of 64 of the primary's objects,

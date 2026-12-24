@@ -9,10 +9,8 @@
 #   m4-read.py POOL order NAME    a write that has to read the damaged block, and
 #                                 later ones, are applied in the order they came
 #   m4-read.py POOL again NAME    it is written again, and can be read
-#   m4-read.py POOL fill LEFT CORES...
-#                                 fills the pool, which has one PG, until LEFT
-#                                 bytes, or a little more, are free on the fullest
-#                                 core of an OSD. CORES: of osd.0, osd.1, ...
+#   m4-read.py POOL fill          fills the pool until writes are refused for want
+#                                 of room
 #   m4-read.py POOL drain         removes what fill wrote
 # The check damages the byte at DAMAGE of each object between write and check.
 import errno, json, random, struct, sys, time
@@ -21,6 +19,7 @@ import rados
 STATE = "/tmp/m4-read.json"
 SIZE, DAMAGE, LARGE = 100000, 50000, 64 << 20
 FILL = 4 << 20
+FULL_TRY = getattr(rados, "LIBRADOS_OPERATION_FULL_TRY", 64)
 pool, cmd = sys.argv[1:3]
 c = rados.Rados(conffile="/etc/ceph/ceph.conf")
 c.conf_set("rados_osd_op_timeout", "60")
@@ -34,14 +33,6 @@ def data(name):
 
 def omap(name):
     return {"k%04d" % i: random.Random(name + str(i)).randbytes(1000) for i in range(1000)}
-
-
-# Bytes free for the PG where it has the least. An OSD says how full its fullest
-# core is, as a share of all it has: a core has its part of that.
-def free(cores):
-    _, out, _ = c.mgr_command(json.dumps({"prefix": "pg dump", "dumpcontents": ["osds"], "format": "json"}), b"")
-    d = json.loads(out)
-    return min(o["statfs"]["available"] // cores[o["osd"]] for o in d.get("osd_stats", d))
 
 
 def same(what, got, want):
@@ -168,24 +159,27 @@ elif cmd == "again":
     io.write_full(sys.argv[3], data("again"))
     same("written again", io.read(sys.argv[3], SIZE), data("again"))
 elif cmd == "fill":
-    left, cores, i = int(sys.argv[3]), [int(n) for n in sys.argv[4:]], 0
-    # The OSDs' stats get here some seconds late, and a write too many ends an
-    # OSD: only go by what no longer changes.
-    def settled():
-        last, same = free(cores), 0
-        while same < 6:
-            time.sleep(1)
-            now = free(cores)
-            last, same = now, same + 1 if now == last else 0
-        return last
-
-    while (more := settled() - left) > FILL:
-        for _ in range(more // FILL):
-            io.write_full("fill-%d" % i, bytes(FILL))
-            i += 1
-    print(i, "objects,", settled() >> 20, "MiB free")
+    # With FULL_TRY a write without room gets an answer. The OSDs keep more free
+    # than a write takes (DESIGN, "Full OSDs"), so go by that, not by their stats.
+    # Once is not enough: a checkpoint may free some, and what they promised to
+    # each other ends after 4 s.
+    i = refused = 0
+    while refused < 3:
+        with rados.WriteOpCtx() as op:
+            op.write_full(bytes(FILL))
+            try:
+                io.operate_write_op(op, "fill-%d" % i, flags=FULL_TRY)
+                i, refused = i + 1, 0
+            except rados.NoSpace:
+                refused += 1
+                time.sleep(3)
+    if not i:
+        sys.exit("not one write was stored")
+    print(i, "objects")
 elif cmd == "drain":
     for o in [o.key for o in io.list_objects() if o.key.startswith("fill-")]:
-        io.remove_object(o)
+        with rados.WriteOpCtx() as op:
+            op.remove()
+            io.operate_write_op(op, o, flags=FULL_TRY)
 else:
     sys.exit("unknown command")

@@ -51,6 +51,7 @@ until_() {  # SECONDS WHAT COMMAND...
   fail "$what: not within $n s"
 }
 full() { [[ $(c health detail) == *"OSD_FULL"* ]]; }
+not_full() { local h; h=$(c health detail) && [[ $h == HEALTH_* && $h != *"OSD_FULL"* ]]; }
 clean() {
   local s re='^([0-9]+) pgs: ([0-9]+) active\+clean;'
   s=$(c pg stat 2>/dev/null || true)
@@ -98,7 +99,7 @@ fill() {
   F 200 "$p" delete 100 || fail "$kind: deletes on a full pool"
   alive "$kind: deletes"
   until_ 60 "$kind: the space is back" below 30
-  ! full || until_ 20 "$kind: no longer full" eval '! full'
+  until_ 20 "$kind: no longer full" not_full
   F 60 "$p" fill "$kind" 2 || [[ $? == 2 ]] || fail "$kind: writes after the deletes"
   alive "$kind: writes again"
   drop_pool "$p"
@@ -215,7 +216,7 @@ for w in "${WHAT[@]}"; do
   # What ran before may have filled the OSDs, and the flag stays a while: a pool made
   # now would get nothing.
   until_ 90 "$w: the space of what ran before is back" below 30
-  until_ 90 "$w: no OSD is full" eval '! full'
+  until_ 90 "$w: no OSD is full" not_full
   if [[ $w == order || $w == toofull || $w == noroom ]]; then "$w"
   elif [[ " ${KINDS[*]} " == *" $w "* ]]; then fill "$w"
   else echo "unknown: $w (one of ${KINDS[*]} order toofull noroom all)"; exit 1; fi

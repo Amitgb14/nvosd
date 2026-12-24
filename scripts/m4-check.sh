@@ -640,12 +640,10 @@ print(max(o["statfs"]["total"] for o in d.get("osd_stats", d)))')
     echo "     skipped: a repair without space (stores over 4 GiB take long to fill)"
   else
     raise_ratios
-    cores=()  # by OSD id; 1 for those that are not ours
-    for ((o = 0; o <= $(printf '%s\n' "${OSDS[@]}" | sort -n | tail -1); ++o)); do
-      cores+=("$(sed -n 's/^osd\..* listening on .*, \([0-9]*\) cores\{0,1\}$/\1/p' "build/osd$o.log" 2>/dev/null | grep . || echo 1)")
-    done
     pid=$(cat "build/osd$prim.pid")
-    RD fill $((44 << 20)) "${cores[@]}" | sed 's/^/     filled: /' || fail "cannot fill the OSDs"
+    RD fill | sed 's/^/     filled: /' || fail "cannot fill the OSDs"
+    # A repair leaves free what a client's write does: there are less than 4 MiB for it.
+    c osd df | sed -n "s/^ *$prim /     osd.$prim: /p"
     RD eio large || fail "a read of 64 MiB that there is no space to write again"
     kill -0 "$pid" 2>/dev/null || fail "osd.$prim ended"
     tells "cannot read .*:large:head for a client: no space to write it again"
