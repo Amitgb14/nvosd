@@ -1,0 +1,481 @@
+#include "osd/map_store.h"
+
+#include <algorithm>
+#include <set>
+
+#include "common/errno.h"
+
+namespace nvosd::osd {
+
+namespace {
+hobject_t own(const std::string& name) { return hobject_t(object_t(name), "", CEPH_NOSNAP, 0, -1, ""); }
+const hobject_t kDir = own("nvosd_osdmap_dir"), kPartsOid = own("nvosd_osdmap_parts"),
+                kOldOid = own("nvosd_osdmaps"), kStaging = own("nvosd_osdmaps_back");
+constexpr const char* kFormat = "format";  // after all epochs
+
+std::string digits(epoch_t e) {
+  char b[16];
+  snprintf(b, sizeof b, "%010u", e);
+  return b;
+}
+std::string key(bool full, epoch_t e) { return (full ? "f" : "i") + digits(e); }
+hobject_t data_oid(bool full, epoch_t e) { return own("nvosd_osdmap." + key(full, e)); }
+std::string part_key(const std::string& k, uint32_t n) { return k + "." + digits(n); }
+
+// "encoding 255, readable from 255 on", as Ceph's encodings begin.
+ceph::bufferlist marker() {
+  ceph::bufferlist bl;
+  bl.append("\xff\xff\0\0\0\0", 6);
+  bl.append("the OSD's maps are in nvosd_osdmap_dir, written by a newer nvosd-osd "
+            "(nvosd-store PATH maps-to-old-form)");
+  return bl;
+}
+
+rt::Task<std::map<std::string, ceph::bufferlist>> omap(store::Store& s, hobject_t o) {
+  std::map<std::string, ceph::bufferlist> kv;
+  co_await s.read_index([&] {
+    kv.clear();
+    if (auto on = s.lookup(o)) kv = s.omap_all(*on);
+  });
+  co_return kv;
+}
+}  // namespace
+
+uint64_t MapStore::inline_max() const { return std::min<uint64_t>(64 << 10, store_.max_record() / 8); }
+
+std::vector<epoch_t> MapStore::fulls() const {
+  std::vector<epoch_t> v;
+  for (auto& [e, en] : fulls_) v.push_back(e);
+  return v;
+}
+std::vector<epoch_t> MapStore::incrementals() const {
+  std::vector<epoch_t> v;
+  for (auto& [e, en] : incs_) v.push_back(e);
+  return v;
+}
+
+std::pair<unsigned, uint64_t> MapStore::since_full() const {
+  std::pair<unsigned, uint64_t> r{0, 0};
+  for (auto it = incs_.upper_bound(fulls_.empty() ? 0 : fulls_.rbegin()->first); it != incs_.end(); ++it) {
+    ++r.first;
+    r.second += it->second.len;
+  }
+  return r;
+}
+
+bool MapStore::full_due() const {
+  const auto [n, bytes] = since_full();
+  return n >= kDue || (n && !fulls_.empty() && bytes > fulls_.rbegin()->second.len);
+}
+
+void MapStore::erase(store::Txn& t, bool full, epoch_t e, const Entry& en) const {
+  const std::string k = key(full, e);
+  if (en.form == kOld) {
+    t.omap_rmkeys(kOldOid, {digits(e)});
+    return;
+  }
+  t.omap_rmkeys(kDir, {k});
+  if (en.form == kData) t.remove(data_oid(full, e));
+  if (en.form == kParts) t.omap_rmkeyrange(kPartsOid, k + ".", k + "/");
+}
+
+void MapStore::set_entry(store::Txn& t, bool full, epoch_t e, const Entry& en, const ceph::bufferlist* bytes) const {
+  using ceph::encode;
+  ceph::bufferlist v;
+  ENCODE_START(1, 1, v);
+  encode(uint8_t(en.form), v);
+  encode(en.len, v);
+  encode(en.crc, v);
+  if (en.form == kInline) encode(*bytes, v);
+  ENCODE_FINISH(v);
+  t.omap_setkeys(kDir, {{key(full, e), std::move(v)}});
+}
+
+epoch_t MapStore::trim(store::Txn& t, epoch_t newest, epoch_t kept) const {
+  // Also with nothing to remove: a commit that removes something may use the last
+  // of the room (as each map of the older builds came with a removal).
+  t.omap_rmkeyrange(kPartsOid, "", "0");
+  if (newest < kept) return 0;
+  auto it = fulls_.upper_bound(newest - kept + 1);
+  if (it == fulls_.begin()) return 0;
+  const epoch_t base = std::prev(it)->first;
+  // Ranges: the store counts room for each key that is removed by itself, and
+  // would have none for a few hundred.
+  t.omap_rmkeyrange(kDir, key(true, 0), key(true, base));
+  t.omap_rmkeyrange(kDir, key(false, 0), key(false, base + 1));
+  t.omap_rmkeyrange(kOldOid, digits(0), digits(base));
+  for (bool full : {true, false}) {
+    t.omap_rmkeyrange(kPartsOid, key(full, 0), key(full, base + !full));
+    const Entries& m = full ? fulls_ : incs_;
+    for (auto i = m.begin(); i != m.end() && i->first < base + !full; ++i)
+      if (i->second.form == kData) t.remove(data_oid(full, i->first));
+  }
+  return base;
+}
+
+void MapStore::dropped(epoch_t base) {
+  fulls_.erase(fulls_.begin(), fulls_.lower_bound(base));
+  incs_.erase(incs_.begin(), incs_.upper_bound(base));
+}
+
+// With what every commit of ours has: the removals, and the marker. Without room,
+// once more with fewer maps kept.
+rt::Task<int> MapStore::commit(store::Txn t, epoch_t newest) {
+  auto full = [&](store::Txn& x, epoch_t kept) {
+    x.touch(kDir);
+    x.touch(kPartsOid);
+    x.touch(kOldOid);
+    if (!marked_) x.omap_setkeys(kOldOid, {{kFormat, marker()}});
+    return trim(x, newest, kept);
+  };
+  store::Txn first = t;
+  epoch_t base = full(first, kKept);
+  int r = co_await store_.commit(std::move(first));
+  if (r == -ENOSPC) {
+    if (r = co_await make_room(newest); r < 0) co_return r;
+    base = full(t, kKept);
+    r = co_await store_.commit(std::move(t));
+  }
+  if (r < 0) co_return r;
+  marked_ = true;
+  dropped(base);
+  co_return 0;
+}
+
+rt::Task<int> MapStore::make_room(epoch_t newest) {
+  store::Txn t;
+  const epoch_t base = trim(t, newest, kKeptNoRoom);
+  if (!base || (fulls_.begin()->first >= base && (incs_.empty() || incs_.begin()->first > base))) co_return -ENOSPC;
+  if (int r = co_await store_.commit(std::move(t)); r < 0) co_return r;
+  dropped(base);
+  co_return 0;
+}
+
+// One that has a commit of its own (its pieces: several, the entry in the last).
+// 1: stored, 0: put off, else -errno.
+rt::Task<int> MapStore::put_large(bool full, epoch_t e, ceph::bufferlist bytes, bool may_put_off) {
+  const std::string k = key(full, e);
+  Entry en{kData, bytes.length(), bytes.crc32c(-1)};
+  auto& entries = of(full);
+  auto replace = [&](store::Txn& t) {
+    if (auto it = entries.find(e); it != entries.end()) erase(t, full, e, it->second);
+  };
+  store::Txn t;
+  replace(t);
+  t.write(data_oid(full, e), 0, bytes);
+  set_entry(t, full, e, en, nullptr);
+  int r = -ENOSPC;
+  if (t.record_bound() + (64 << 10) <= store_.max_record() && store_.has_room(co_await store_.need(t)))
+    r = co_await commit(std::move(t), e);
+  if (r == -ENOSPC && may_put_off) co_return 0;
+  if (r == -ENOSPC) {
+    en.form = kParts;
+    const uint32_t piece = inline_max();
+    // What is there of it under this name, half written or being replaced, goes
+    // with the first piece; its entry too, so no crash leaves one with
+    // other pieces.
+    bool first = true;
+    uint32_t n = 0;
+    for (uint32_t at = 0; at < bytes.length(); at += piece, ++n) {
+      store::Txn p;
+      if (first) {
+        replace(p);
+        p.omap_rmkeyrange(kPartsOid, k + ".", k + "/");
+      }
+      ceph::bufferlist b;
+      b.substr_of(bytes, at, std::min(piece, bytes.length() - at));
+      p.omap_setkeys(kPartsOid, {{part_key(k, n), std::move(b)}});
+      if (r = co_await commit(std::move(p), e ? e - 1 : 0); r < 0) co_return r;
+      if (first) entries.erase(e);
+      first = false;
+    }
+    store::Txn last;
+    set_entry(last, full, e, en, nullptr);
+    r = co_await commit(std::move(last), e);
+  }
+  if (r < 0) co_return r;
+  entries[e] = en;
+  co_return 1;
+}
+
+rt::Task<int> MapStore::put(std::vector<Item> items) {
+  if (!items.empty() && since_full().first + items.size() > kMost && !items.back().full) co_return -ENOSPC;
+  store::Txn t;
+  std::vector<std::pair<const Item*, Entry>> in_t;
+  auto flush = [&]() -> rt::Task<int> {
+    if (in_t.empty()) co_return 0;
+    if (int r = co_await commit(std::exchange(t, {}), in_t.back().first->epoch); r < 0) co_return r;
+    for (auto& [i, en] : in_t) of(i->full)[i->epoch] = en;
+    in_t.clear();
+    co_return 0;
+  };
+  for (auto& i : items) {
+    if (i.bytes.length() > inline_max()) {
+      if (int r = co_await flush(); r < 0) co_return r;
+      if (int r = co_await put_large(i.full, i.epoch, i.bytes, false); r < 0) co_return r;
+      continue;
+    }
+    if (!in_t.empty() && t.record_bound() + i.bytes.length() > store_.max_record() / 2)
+      if (int r = co_await flush(); r < 0) co_return r;
+    if (auto it = of(i.full).find(i.epoch); it != of(i.full).end()) erase(t, i.full, i.epoch, it->second);
+    const Entry en{kInline, i.bytes.length(), i.bytes.crc32c(-1)};
+    set_entry(t, i.full, i.epoch, en, &i.bytes);
+    in_t.emplace_back(&i, en);
+  }
+  co_return co_await flush();
+}
+
+rt::Task<int> MapStore::put_full(epoch_t e, ceph::bufferlist bytes) {
+  const unsigned n = since_full().first;
+  // In pieces it costs its size in the log and the index: not with every map.
+  const bool overdue = n >= kOverdue && n % 10 == 0;
+  const int r = co_await put_large(true, e, std::move(bytes), !overdue);
+  if (r == -ENOSPC) co_return 0;  // the incrementals are there: go on until kMost
+  if (r == 1) {
+    // Now there may be more to remove; if that fails, the next map does it.
+    store::Txn t;
+    if (int c = co_await commit(std::move(t), e); c < 0 && c != -ENOSPC) co_return c;
+  }
+  co_return r;
+}
+
+rt::Task<int> MapStore::read(bool full, epoch_t e, ceph::bufferlist* out) {
+  using ceph::decode;
+  const Entry en = of(full).at(e);
+  const std::string k = key(full, e);
+  out->clear();
+  if (en.form == kOld) {
+    *out = small_[digits(e)];
+    co_return 0;
+  }
+  if (en.form == kInline) {
+    *out = small_[k];
+  } else if (en.form == kData) {
+    if (int r = co_await store_.read(data_oid(full, e), 0, en.len, out); r < 0) co_return r;
+  } else {
+    co_await store_.read_index([&] {
+      out->clear();
+      if (auto on = store_.lookup(kPartsOid))
+        store_.omap_scan(*on, k + ".", false, [&](std::string_view pk, std::string_view v) {
+          if (pk.substr(0, k.size()) != k) return false;
+          out->append(v.data(), v.size());
+          return true;
+        });
+    });
+  }
+  co_return out->length() == en.len && out->crc32c(-1) == en.crc ? 0 : -EIO;
+}
+
+rt::Task<int> MapStore::load(Loaded* out) {
+  using ceph::decode;
+  fulls_.clear();
+  incs_.clear();
+  auto old = co_await omap(store_, kOldOid);
+  marked_ = old.erase(kFormat) > 0;
+  small_ = co_await omap(store_, kDir);
+  std::set<epoch_t> bad_f, bad_i;  // (their entries cannot be read)
+  for (auto& [k, v] : small_) {
+    const bool full = k[0] == 'f';
+    const epoch_t e = strtoul(k.c_str() + 1, nullptr, 10);
+    Entry en;
+    try {
+      auto p = v.cbegin();
+      ceph::bufferlist b;
+      DECODE_START(1, p);
+      uint8_t form;
+      decode(form, p);
+      decode(en.len, p);
+      decode(en.crc, p);
+      if (form < kInline || form > kParts) throw ceph::buffer::malformed_input("unknown form");
+      en.form = Form(form);
+      if (en.form == kInline) decode(b, p);
+      DECODE_FINISH(p);
+      v = std::move(b);
+    } catch (const ceph::buffer::error&) {
+      (full ? bad_f : bad_i).insert(e);
+      en.form = kData;  // (if it was in pieces, they go below)
+    }
+    of(full)[e] = en;
+  }
+  for (auto& [k, v] : old) {
+    const epoch_t e = strtoul(k.c_str(), nullptr, 10);
+    small_[k] = v;
+    fulls_.try_emplace(e, Entry{kOld, v.length(), 0});
+  }
+  bool staged = false;
+  co_await store_.read_index([&] { staged = bool(store_.lookup(kStaging)); });
+  if (staged) {
+    store::Txn t;  // a way back that was not finished
+    t.remove(kStaging);
+    if (int r = co_await store_.commit(std::move(t)); r < 0) co_return r;
+  }
+  // Pieces without an entry.
+  std::set<std::string> lost;
+  co_await store_.read_index([&] {
+    lost.clear();
+    if (auto on = store_.lookup(kPartsOid))
+      store_.omap_scan(*on, "", false, [&](std::string_view pk, std::string_view) {
+        const std::string k(pk.substr(0, pk.find('.')));
+        const auto& m = of(k[0] == 'f');
+        auto it = m.find(strtoul(k.c_str() + 1, nullptr, 10));
+        if (it == m.end() || it->second.form != kParts) lost.insert(k);
+        return true;
+      });
+  });
+  if (!lost.empty()) {
+    store::Txn t;
+    for (auto& k : lost) t.omap_rmkeyrange(kPartsOid, k + ".", k + "/");
+    if (int r = co_await store_.commit(std::move(t)); r < 0) co_return r;
+  }
+
+  if (fulls_.empty() && incs_.empty()) co_return 0;
+  out->newest = std::max(fulls_.empty() ? 0 : fulls_.rbegin()->first, incs_.empty() ? 0 : incs_.rbegin()->first);
+  const epoch_t from = out->newest >= kKept ? out->newest - kKept + 1 : 1;
+
+  std::shared_ptr<OSDMap> prev;
+  // The map of e, from what is stored of it; *why if it is damaged.
+  auto make = [&](epoch_t e, std::string* why) -> rt::Task<std::shared_ptr<OSDMap>> {
+    for (bool full : {false, true}) {
+      if (!of(full).contains(e) || (!full && (!prev || prev->get_epoch() != e - 1))) continue;
+      std::string what = full ? "the full map" : "the incremental";
+      ceph::bufferlist bl;
+      const int r = (full ? bad_f : bad_i).contains(e) ? -EIO : co_await read(full, e, &bl);
+      if (r == 0) {
+        try {
+          auto m = std::make_shared<OSDMap>();
+          if (full) {
+            m->decode(bl);
+          } else {
+            OSDMap::Incremental i;
+            auto p = bl.cbegin();
+            i.decode(p);
+            if (i.epoch != e) throw ceph::buffer::malformed_input("it is of another epoch");
+            m->deepish_copy_from(*prev);
+            if (m->apply_incremental(i) < 0) throw ceph::buffer::malformed_input("it is of another cluster");
+          }
+          if (m->get_epoch() == e) co_return m;
+          what += " is of another epoch";
+        } catch (const ceph::buffer::error& x) {
+          what += std::string(": ") + x.what();
+        }
+      } else {
+        what += ": " + cpp_strerror(r);
+      }
+      *why += (why->empty() ? "" : "; ") + what;
+    }
+    co_return nullptr;
+  };
+
+  // Where to begin: the newest full map that is old enough, else (it is
+  // damaged) one before it.
+  std::string why;
+  epoch_t e = 0;
+  std::vector<epoch_t> starts;
+  for (auto& [f, en] : fulls_)
+    if (f <= from || starts.empty()) starts.push_back(f);
+  for (auto s = starts.rbegin(); s != starts.rend() && !prev; ++s) {
+    e = *s;
+    prev = co_await make(e, &why);
+  }
+  if (!prev) {
+    out->damaged = std::max(from, starts.empty() ? incs_.begin()->first : starts.back());
+    out->why = starts.empty() ? "no full map" : why;
+    small_.clear();
+    co_return 0;
+  }
+  for (;;) {
+    if (e >= from) out->maps[e] = prev;
+    if (e >= out->newest) break;
+    ++e;
+    if (!incs_.contains(e) && !fulls_.contains(e)) {
+      // The monitors did not have these when we asked: on from the next full map.
+      // It came as one, so it has no incremental; else e was here, and a crash came
+      // while it was being replaced.
+      auto f = fulls_.lower_bound(e);
+      auto i = incs_.lower_bound(e);
+      if (f == fulls_.end() || (i != incs_.end() && i->first <= f->first)) {
+        out->damaged = e;
+        out->why = "it is missing";
+        break;
+      }
+      e = f->first;
+    }
+    why.clear();
+    auto m = co_await make(e, &why);
+    if (!m) {
+      out->damaged = e;
+      out->why = why.empty() ? "the map before it is missing" : why;
+      break;
+    }
+    prev = std::move(m);
+  }
+  small_.clear();
+  co_return 0;
+}
+
+rt::Task<int> MapStore::to_old_form(store::Store& s, size_t* n, std::string* err) {
+  *n = 0;
+  MapStore ms(s);
+  Loaded l;
+  if (int r = co_await ms.load(&l); r < 0) {
+    *err = "cannot read the maps: " + cpp_strerror(r);
+    co_return r;
+  }
+  if (!ms.marked_) co_return 0;
+  if (l.damaged) {
+    *err = "the osdmap of epoch " + std::to_string(*l.damaged) + " is damaged (" + l.why +
+           "): start the OSD once with this version, it gets it from the monitors";
+    co_return -EIO;
+  }
+  // First all of them beside what is there, then the exchange in one commit.
+  std::map<std::string, ceph::bufferlist> kv;
+  store::Need need;
+  need.keys = 2 * l.maps.size();
+  for (auto& [e, m] : l.maps) {
+    auto& bl = kv[digits(e)];
+    m->encode(bl, CEPH_FEATURES_ALL | CEPH_FEATURE_RESERVED);
+    need.bytes += bl.length();
+    store::Txn t;
+    t.omap_setkeys(kStaging, {{digits(e), bl}});
+    if (t.record_bound() > s.max_record()) {
+      *err = "the osdmap of epoch " + std::to_string(e) + " (" + std::to_string(bl.length()) +
+             " bytes) is too large for the log of an older version";
+      co_return -E2BIG;
+    }
+  }
+  int r = s.has_room(need) ? 0 : -ENOSPC;
+  for (auto it = kv.begin(); it != kv.end() && r == 0;) {
+    store::Txn t;
+    t.touch(kStaging);
+    do {
+      t.omap_setkeys(kStaging, {{it->first, it->second}});
+      ++it;
+    } while (it != kv.end() && t.record_bound() + it->second.length() < s.max_record() / 2);
+    r = co_await s.commit(std::move(t));
+  }
+  if (r == 0) {
+    store::Txn t;
+    t.remove(kOldOid);
+    t.touch(kStaging);
+    t.rename(ghobject_t(kStaging), ghobject_t(kOldOid));
+    for (bool full : {false, true})
+      for (auto& [e, en] : ms.of(full))
+        if (en.form == kData) t.remove(data_oid(full, e));
+    t.remove(kPartsOid);
+    t.remove(kDir);
+    r = co_await s.commit(std::move(t));
+  }
+  if (r < 0) {
+    store::Txn t;
+    t.remove(kStaging);
+    co_await s.commit(std::move(t));
+    *err = r == -ENOSPC ? "no room: " + std::to_string(kv.size()) + " full maps need " +
+                              std::to_string(need.bytes >> 20) + " MiB in core 0's store. Nothing was changed"
+                        : cpp_strerror(r) + ". The maps are as they were";
+    co_return r;
+  }
+  *n = kv.size();
+  co_return 0;
+}
+
+}  // namespace nvosd::osd

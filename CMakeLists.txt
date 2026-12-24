@@ -61,6 +61,10 @@ add_library(nvosd_osd STATIC src/osd/mon_session.cc src/osd/osd.cc src/osd/cls_l
   src/osd/peers.cc src/osd/pg.cc src/osd/watch.cc
   src/osd/recovery.cc src/osd/push.cc
   src/osd/scrub.cc)
+# The OSD's maps: made from what the monitors send, and stored (also for nvosd-store).
+add_library(nvosd_maps STATIC src/osd/map_builder.cc src/osd/map_store.cc)
+target_link_libraries(nvosd_maps PUBLIC nvosd_store ceph_osd_reuse)
+target_link_libraries(nvosd_osd PUBLIC nvosd_maps)
 # Our client (benchmarks, tests): fan-out writes.
 add_library(nvosd_client STATIC src/client/client.cc)
 target_link_libraries(nvosd_client PUBLIC nvosd_net ceph_osd_reuse)
@@ -186,6 +190,10 @@ add_executable(osd_removal_test tests/osd_removal_test.cc)
 target_link_libraries(osd_removal_test PRIVATE nvosd_osd nvosd_objclass GTest::gtest)
 set_target_properties(osd_removal_test PROPERTIES ENABLE_EXPORTS ON)  # for class plugins
 add_test(NAME osd_removal_test COMMAND osd_removal_test)
+add_executable(osd_maps_test tests/osd_maps_test.cc)
+target_link_libraries(osd_maps_test PRIVATE nvosd_osd nvosd_objclass GTest::gtest)
+set_target_properties(osd_maps_test PROPERTIES ENABLE_EXPORTS ON)  # for class plugins
+add_test(NAME osd_maps_test COMMAND osd_maps_test)
 add_executable(osd_limits_test tests/osd_limits_test.cc)
 target_link_libraries(osd_limits_test PRIVATE nvosd_osd nvosd_objclass GTest::gtest)
 set_target_properties(osd_limits_test PROPERTIES ENABLE_EXPORTS ON)  # for class plugins

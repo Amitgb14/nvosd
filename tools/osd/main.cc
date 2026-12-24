@@ -278,6 +278,7 @@ int main(int argc, const char** argv) {
   gethostname(host, sizeof host);
   cfg.hostname = host;
 
+  cfg.cpus = cpus;
   nvosd::osd::OsdShared shared(cct.get(), cfg, ncores);
   std::vector<std::unique_ptr<nvosd::osd::Osd>> osds(ncores);
   std::vector<int> mrc(ncores, 0);
@@ -318,6 +319,13 @@ int main(int argc, const char** argv) {
     osds[i]->start();
     co_return;
   });
+  int fetched = 0;
+  on_core(0, [&]() -> nvosd::rt::Task<void> { fetched = co_await osds[0]->refetch_maps(&err); });
+  if (fetched < 0) {
+    std::cerr << "nvosd-osd: " << err << "\n";
+    shutdown_cores();
+    _exit(1);
+  }
   std::cout << name << " listening on " << cfg.public_addrs << ", store " << cfg.store_path
             << " (" << durability << "), " << ncores << (ncores == 1 ? " core" : " cores")
             << std::endl;

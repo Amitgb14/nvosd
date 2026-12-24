@@ -1,0 +1,1189 @@
+// The OSD's maps: made from what the monitors send (MapBuilder), stored and read
+// again (MapStore), on the helper thread, and in an Osd without monitors.
+#include <fcntl.h>
+#include <gtest/gtest.h>
+#include <unistd.h>
+
+#include <functional>
+#include <map>
+#include <memory>
+#include <random>
+#include <set>
+
+#include "global/global_init.h"
+#include "messages/MOSDMap.h"
+#include "osd/helper.h"
+#include "osd/map_builder.h"
+#include "osd/map_store.h"
+#include "osd/osd.h"
+#include "rt/reactor.h"
+#include "store/store.h"
+#include "temp_file.h"
+
+using namespace std::chrono_literals;
+
+namespace {
+boost::intrusive_ptr<CephContext> g_ctx;
+}
+
+namespace nvosd::osd {
+
+struct OsdTest {
+  static void message(Osd& o, ceph::ref_t<MOSDMap> m) { o.handle_mon_message(std::move(m)); }
+  static epoch_t want_full(Osd& o) { return o.want_full_; }
+  static uint64_t full_asked(Osd& o) { return o.full_asked_; }
+  static bool busy(Osd& o) { return o.map_busy_; }
+  static void wait_for(Osd& o, epoch_t e, std::function<void()> fn) { o.wait_for_map(e, std::move(fn)); }
+  static MapBuilder& builder(Osd& o) { return o.builder_; }
+  static void refetch_timeout(Osd& o, rt::Clock::duration d) { o.refetch_timeout_ = d; }
+  static store::Store& store(Osd& o) { return *o.store_; }
+};
+
+namespace {
+
+constexpr uint64_t kFeatures = CEPH_FEATURES_ALL | CEPH_FEATURE_RESERVED;
+hobject_t own(const std::string& n) { return hobject_t(object_t(n), "", CEPH_NOSNAP, 0, -1, ""); }
+std::string key(epoch_t e) {
+  char b[16];
+  snprintf(b, sizeof b, "%010u", e);
+  return b;
+}
+std::string str(const ceph::bufferlist& bl) { return bl.to_str(); }
+
+// The monitors: every epoch as an incremental and as a full map.
+struct Mon {
+  explicit Mon(int osds = 20, unsigned seed = 1) : rng(seed), n(osds) {
+    uuid_d f;
+    f.generate_random();
+    now = std::make_shared<OSDMap>();
+    now->build_simple_with_pool(g_ctx.get(), 1, f, osds, 0, 0);
+    now->encode(fulls[1], kFeatures);
+  }
+  epoch_t newest() const { return now->get_epoch(); }
+  // more: added to the change. bytes: about so much more in the incremental.
+  void step(size_t bytes = 0, std::function<void(OSDMap::Incremental&)> more = {}) {
+    OSDMap::Incremental i(newest() + 1);
+    i.fsid = now->get_fsid();
+    const int o = rng() % n;
+    if (now->is_up(o)) {
+      i.new_state[o] = CEPH_OSD_UP;
+    } else {
+      entity_addr_t a;
+      a.parse(("v2:10.0.0." + std::to_string(o + 1) + ":6800/" + std::to_string(i.epoch)).c_str());
+      i.new_up_client[o] = i.new_up_cluster[o] = i.new_hb_back_up[o] = i.new_hb_front_up[o] = entity_addrvec_t(a);
+      i.new_weight[o] = CEPH_OSD_IN;
+    }
+    if (rng() % 3 == 0) i.new_up_thru[rng() % n] = i.epoch;
+    // (Kept in the map until the next such step.)
+    if (bytes) {
+      std::string junk(bytes, 0);
+      for (auto& c : junk) c = 'a' + rng() % 26;
+      i.new_erasure_code_profiles["p"] = {{"junk", junk}};
+    }
+    if (more) more(i);
+    add(i, kFeatures);
+  }
+  void add(OSDMap::Incremental& i, uint64_t map_features, uint64_t inc_features = kFeatures) {
+    auto next = std::make_shared<OSDMap>();
+    next->deepish_copy_from(*now);
+    ASSERT_EQ(next->apply_incremental(i), 0);
+    next->encode(fulls[i.epoch], map_features);
+    i.full_crc = next->get_crc();
+    i.encode(incs[i.epoch], inc_features);
+    now = next;
+  }
+  void steps(int k) {
+    while (k--) step();
+  }
+  // What a build makes of the map's bytes: for a comparison.
+  std::string truth(epoch_t e) {
+    OSDMap m;
+    ceph::bufferlist copy = fulls.at(e);
+    m.decode(copy);
+    return again(m);
+  }
+  static std::string again(const OSDMap& m) {
+    ceph::bufferlist bl;
+    m.encode(bl, kFeatures);
+    return bl.to_str();
+  }
+  MapBuilder::Maps some(const MapBuilder::Maps& from, epoch_t a, epoch_t b) const {
+    return {from.lower_bound(a), from.upper_bound(b)};
+  }
+  std::vector<MapStore::Item> items(epoch_t a, epoch_t b) const {
+    std::vector<MapStore::Item> v;
+    for (epoch_t e = a; e <= b; ++e) v.push_back({e, false, incs.at(e)});
+    return v;
+  }
+  ceph::ref_t<MOSDMap> message(epoch_t full_a, epoch_t full_b, epoch_t inc_a, epoch_t inc_b, epoch_t oldest = 1) const {
+    auto m = ceph::make_message<MOSDMap>(now->get_fsid(), kFeatures);
+    m->maps = some(fulls, full_a, full_b);
+    m->incremental_maps = some(incs, inc_a, inc_b);
+    m->cluster_osdmap_trim_lower_bound = oldest;
+    m->newest_map = newest();
+    return m;
+  }
+
+  std::mt19937 rng;
+  int n;
+  std::shared_ptr<OSDMap> now;
+  MapBuilder::Maps fulls, incs;
+};
+
+class MapsTest : public ::testing::Test {
+ protected:
+  store::StoreOptions opts{.durability = store::Durability::kLab, .log_size = 4 << 20};
+  uint64_t size = 64 << 20;
+  TempFile file;
+  rt::Reactor r;
+
+  void run(std::function<rt::Task<void>()> f) {
+    bool done = false;
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      EXPECT_EQ(co_await store::Store::mkfs(file.path(), size, opts), 0);
+      co_await f();
+      done = true;
+    });
+    r.run();
+    EXPECT_TRUE(done);
+  }
+  rt::Task<std::unique_ptr<store::Store>> open(std::string path = "") {
+    std::string err;
+    auto s = co_await store::Store::open(path.empty() ? file.path() : path, opts, &err);
+    EXPECT_TRUE(s) << err;
+    co_return s;
+  }
+  // What a start finds is right: every map as the monitors have it, the newest,
+  // and enough of them.
+  rt::Task<MapStore::Loaded> check(store::Store& s, Mon& mon, epoch_t newest, epoch_t oldest) {
+    MapStore ms(s);
+    MapStore::Loaded l;
+    EXPECT_EQ(co_await ms.load(&l), 0);
+    EXPECT_FALSE(l.damaged) << *l.damaged << " " << l.why;
+    EXPECT_EQ(l.newest, newest);
+    if (newest) {
+      EXPECT_EQ(l.maps.empty() ? 0 : l.maps.rbegin()->first, newest);
+      EXPECT_LE(l.maps.empty() ? ~0u : l.maps.begin()->first, oldest);
+    }
+    for (auto& [e, m] : l.maps) {
+      EXPECT_EQ(m->get_epoch(), e);
+      if (Mon::again(*m) != mon.truth(e)) ADD_FAILURE() << "epoch " << e << " is another map";
+    }
+    co_return l;
+  }
+  // As older builds kept them.
+  static void put_old(store::Txn& t, Mon& mon, epoch_t e) {
+    ceph::bufferlist bl = mon.fulls.at(e);
+    t.touch(own("nvosd_osdmaps"));
+    t.omap_setkeys(own("nvosd_osdmaps"), {{key(e), std::move(bl)}});
+  }
+  // Their Osd::mount(): the epochs, or none if it refuses.
+  static std::optional<std::set<epoch_t>> old_build_starts(store::Store& s) {
+    std::set<epoch_t> v;
+    auto on = s.lookup(own("nvosd_osdmaps"));
+    if (!on) return v;
+    try {
+      for (auto& [k, bl] : s.omap_all(*on)) {
+        OSDMap m;
+        ceph::bufferlist copy = bl;
+        m.decode(copy);
+        v.insert(m.get_epoch());
+      }
+    } catch (const ceph::buffer::error&) {
+      return {};
+    }
+    return v;
+  }
+  // Nothing free but what is kept back.
+  rt::Task<void> fill(store::Store& s, bool brim) {
+    int n = 0;
+    for (size_t size : {size_t(512) << 10, size_t(64) << 10, size_t(4) << 10})
+      for (;; ++n) {
+        store::Txn t;
+        ceph::bufferlist b;
+        b.append(std::string(size, 'f'));
+        t.write(hobject_t(object_t("fill" + std::to_string(n)), "", CEPH_NOSNAP, n, 1, ""), 0, std::move(b));
+        if (co_await s.commit(std::move(t)) != 0) break;
+      }
+    if (brim)
+      for (size_t size : {size_t(100000), size_t(3000)})
+        for (;; ++n) {
+          store::Txn t;
+          ceph::bufferlist b;
+          b.append(std::string(size, 'f'));
+          t.omap_setkeys(hobject_t(object_t("fill" + std::to_string(n)), "", CEPH_NOSNAP, n, 1, ""), {{"k", b}});
+          if (co_await s.commit(std::move(t)) != 0) break;
+        }
+    co_await s.checkpoint();
+  }
+  void copy_to(const std::string& to) {
+    int a = ::open(file.path().c_str(), O_RDONLY), b = ::open(to.c_str(), O_RDWR);
+    ASSERT_GE(a, 0);
+    ASSERT_GE(b, 0);
+    ASSERT_EQ(ftruncate(b, 0), 0);
+    ASSERT_EQ(ftruncate(b, size), 0);
+    std::vector<char> buf(1 << 20), zero(1 << 20, 0);
+    for (uint64_t at = 0; at < size; at += buf.size()) {
+      ASSERT_EQ(pread(a, buf.data(), buf.size(), at), ssize_t(buf.size()));
+      if (buf != zero) ASSERT_EQ(pwrite(b, buf.data(), buf.size(), at), ssize_t(buf.size()));
+    }
+    ::close(a);
+    ::close(b);
+  }
+};
+
+// ---------------------------------------------------------------- MapStore
+
+TEST_F(MapsTest, Empty) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    MapStore ms(*s);
+    MapStore::Loaded l;
+    EXPECT_EQ(co_await ms.load(&l), 0);
+    EXPECT_TRUE(l.maps.empty());
+    EXPECT_FALSE(l.damaged);
+    EXPECT_EQ(co_await ms.put({}), 0);
+    EXPECT_FALSE(ms.full_due());
+    EXPECT_EQ(old_build_starts(*s), std::set<epoch_t>{});  // nothing was changed
+    co_await s->close();
+  });
+}
+
+// Messages of any size, gaps, full maps in between and from the OSD itself, small
+// and large ones, with crashes and clean stops: a start always finds the maps of the last
+// put(), the same as the monitors', as far back as promised.
+TEST_F(MapsTest, StoredMatchesTheMonitors) {
+  size = 128 << 20;
+  run([&]() -> rt::Task<void> {
+    for (unsigned seed = 1; seed <= 3; ++seed) {
+      EXPECT_EQ(co_await store::Store::mkfs(file.path(), size, opts), 0);
+      Mon mon(20, seed);
+      auto& rng = mon.rng;
+      auto s = co_await open();
+      auto ms = std::make_unique<MapStore>(*s);
+      MapStore::Loaded l;
+      EXPECT_EQ(co_await ms->load(&l), 0);
+      EXPECT_EQ(co_await ms->put({{1, true, mon.fulls[1]}}), 0);
+      epoch_t had = 1, since = 1;  // since: the last gap
+      size_t puts_off = 0;
+      while (had < 900) {
+        const int k = rng() % 4 ? 1 + rng() % 5 : 40;
+        for (int i = 0; i < k; ++i) mon.step(rng() % 40 == 0 ? rng() % 400000 : 0);
+        std::vector<MapStore::Item> items;
+        epoch_t from = had + 1;
+        if (rng() % 60 == 0) {  // the monitors trimmed
+          from = since = mon.newest();
+          items.push_back({from, true, mon.fulls[from]});
+        } else {
+          items = mon.items(from, mon.newest());
+          if (rng() % 20 == 0) items[rng() % items.size()] = {from, true, mon.fulls[from]};
+          std::map<epoch_t, MapStore::Item> once;
+          for (auto& i : items) once[i.epoch] = i;
+          for (epoch_t e = from; e <= mon.newest(); ++e)
+            if (!once.contains(e)) once[e] = {e, false, mon.incs[e]};
+          items.clear();
+          for (auto& [e, i] : once) items.push_back(i);
+        }
+        EXPECT_EQ(co_await ms->put(std::move(items)), 0);
+        had = mon.newest();
+        if (ms->full_due()) {
+          const int p = co_await ms->put_full(had, mon.fulls[had]);
+          EXPECT_GE(p, 0);
+          puts_off += p == 0;
+        }
+        EXPECT_LE(ms->incrementals().size() + ms->fulls().size(), 200u + 2 * MapStore::kDue + 80);
+        if (rng() % 8 == 0) {
+          if (rng() % 2) co_await s->close();
+          s = nullptr;
+          s = co_await open();
+          const epoch_t oldest = std::max(since, had >= 200 ? had - 199 : 1);
+          co_await check(*s, mon, had, oldest);
+          ms = std::make_unique<MapStore>(*s);
+          l = {};
+          EXPECT_EQ(co_await ms->load(&l), 0);
+        }
+        if (HasFailure()) co_return;
+      }
+      EXPECT_EQ(puts_off, 0u);
+      co_await s->close();
+      s = nullptr;
+      s = co_await open();
+      const auto f = co_await s->fsck(true, false, true);
+      EXPECT_EQ(f.errors - f.orphans, 0u);
+      co_await s->close();
+    }
+  });
+}
+
+// What is kept: 200 epochs, and from the full map that the oldest needs.
+TEST_F(MapsTest, Trim) {
+  run([&]() -> rt::Task<void> {
+    Mon mon(200);  // (a full map is then larger than 50 incrementals)
+    mon.steps(320);
+    auto s = co_await open();
+    MapStore ms(*s);
+    MapStore::Loaded l;
+    EXPECT_EQ(co_await ms.load(&l), 0);
+    EXPECT_EQ(co_await ms.put({{1, true, mon.fulls[1]}}), 0);
+    for (epoch_t e = 2; e <= 320; ++e) {
+      EXPECT_EQ(co_await ms.put(mon.items(e, e)), 0);
+      if (ms.full_due()) EXPECT_EQ(co_await ms.put_full(e, mon.fulls[e]), 1);
+      const auto f = ms.fulls();
+      EXPECT_EQ(f.back(), e < 51 ? 1 : (e - 1) / 50 * 50 + 1);
+      // Of the full ones at 1, 51, 101...: the newest that is 199 or more behind.
+      EXPECT_EQ(f.front(), e < 250 ? 1 : (e - 200) / 50 * 50 + 1) << e;
+      EXPECT_EQ(ms.incrementals().front(), f.front() + 1);
+      if (e >= 198 && e <= 202 || e >= 248 && e <= 252) co_await check(*s, mon, e, e >= 200 ? e - 199 : 1);
+    }
+    // The data of those that went is free.
+    size_t objects = 0;
+    hobject_t next;
+    for (auto& o : s->list_range(hobject_t(), hobject_t::get_max(), 1000, &next)) objects += o.oid.name.starts_with("nvosd_osdmap.");
+    EXPECT_EQ(objects, ms.fulls().size());
+    co_await s->close();
+  });
+}
+
+// Maps larger than a log record (1 MiB here), an incremental and a full one: no
+// refusal. (With maps as omap values that stopped the OSD: #99.)
+TEST_F(MapsTest, LargerThanARecord) {
+  size = 256 << 20;
+  run([&]() -> rt::Task<void> {
+    Mon mon;
+    auto s = co_await open();
+    MapStore ms(*s);
+    MapStore::Loaded l;
+    EXPECT_EQ(co_await ms.load(&l), 0);
+    const size_t at = s->max_record();
+    EXPECT_LE(at, 1u << 20);
+    EXPECT_EQ(co_await ms.put({{1, true, mon.fulls[1]}}), 0);
+    // Around the limits: in the entry, a record, several of them.
+    for (size_t b : {at / 8 - 5000, at / 8 - 100, at / 8, at / 8 + 5000, at - 5000, at, at + 5000, 3 * at}) {
+      mon.step(b);
+      const epoch_t e = mon.newest();
+      EXPECT_EQ(co_await ms.put(mon.items(e, e)), 0) << b;
+      EXPECT_EQ(co_await ms.put_full(e, mon.fulls[e]), 1) << b;
+      co_await check(*s, mon, e, 1);
+    }
+    // All in one message, small ones between.
+    const epoch_t had = mon.newest();
+    for (int i = 0; i < 40; ++i) mon.step(i % 7 == 3 ? at + i : i % 5 ? 0 : at / 9);
+    EXPECT_EQ(co_await ms.put(mon.items(had + 1, mon.newest())), 0);
+    co_await check(*s, mon, mon.newest(), 1);
+    co_await s->close();
+  });
+}
+
+// A store without room. Incrementals go in to the brim; a full map is put off, in the
+// end written in pieces; and the way it ends if there is nothing left at all.
+TEST_F(MapsTest, FullStore) {
+  size = 256 << 20;
+  run([&]() -> rt::Task<void> {
+    Mon mon(200);
+    auto s = co_await open();
+    MapStore ms(*s);
+    MapStore::Loaded l;
+    EXPECT_EQ(co_await ms.load(&l), 0);
+    EXPECT_EQ(co_await ms.put({{1, true, mon.fulls[1]}}), 0);
+    co_await fill(*s, true);
+    size_t put_off = 0, in_pieces = 0;
+    unsigned longest = 0;
+    while (mon.newest() < 700) {
+      mon.step();
+      const epoch_t e = mon.newest();
+      const int p = co_await ms.put(mon.items(e, e));
+      EXPECT_EQ(p, 0) << e;
+      longest = std::max(longest, ms.chain());
+      if (ms.full_due()) {
+        const int f = co_await ms.put_full(e, mon.fulls[e]);
+        EXPECT_GE(f, 0);
+        put_off += f == 0;
+        in_pieces += f == 1;
+      }
+      if (HasFailure()) co_return;
+    }
+    std::cout << "put off " << put_off << ", stored " << in_pieces << ", longest chain " << longest << "\n";
+    EXPECT_GE(put_off, 200u);
+    EXPECT_GE(in_pieces, 2u);
+    EXPECT_LE(longest, MapStore::kOverdue + 10);
+    s = nullptr;  // crash
+    s = co_await open();
+    co_await check(*s, mon, 700, 501);
+    co_await s->close();
+  });
+}
+
+// A store so small that what is kept back is not enough for the chain either: put()
+// says so, and all that it had stored is there.
+TEST_F(MapsTest, NothingLeft) {
+  size = 40 << 20;
+  run([&]() -> rt::Task<void> {
+    Mon mon(200);
+    auto s = co_await open();
+    MapStore ms(*s);
+    MapStore::Loaded l;
+    EXPECT_EQ(co_await ms.load(&l), 0);
+    EXPECT_EQ(co_await ms.put({{1, true, mon.fulls[1]}}), 0);
+    co_await fill(*s, true);
+    int p = 0;
+    while (p == 0 && mon.newest() < 700) {
+      mon.step();
+      const epoch_t e = mon.newest();
+      p = co_await ms.put(mon.items(e, e));
+      if (p == 0 && ms.full_due()) EXPECT_GE(co_await ms.put_full(e, mon.fulls[e]), 0);
+    }
+    EXPECT_EQ(p, -ENOSPC);
+    const epoch_t had = mon.newest() - 1;
+    std::cout << "ends at epoch " << had << "\n";
+    s = nullptr;
+    s = co_await open();
+    co_await check(*s, mon, had, had >= 200 ? had - 199 : 1);
+    // With room again it goes on.
+    hobject_t next;
+    for (auto& o : s->list_range(hobject_t(), hobject_t::get_max(), 10, &next))
+      if (o.pool == 1) {
+        store::Txn t;
+        t.remove(o);
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+    co_await s->checkpoint();
+    MapStore again(*s);
+    l = {};
+    EXPECT_EQ(co_await again.load(&l), 0);
+    EXPECT_EQ(co_await again.put(mon.items(had + 1, had + 1)), 0);
+    co_await check(*s, mon, had + 1, had >= 199 ? had - 198 : 1);
+    co_await s->close();
+  });
+}
+
+// The chain ends: with kMost incrementals after the last full map, no more.
+TEST_F(MapsTest, ChainIsBounded) {
+  run([&]() -> rt::Task<void> {
+    Mon mon(3);
+    mon.steps(MapStore::kMost + 1);
+    auto s = co_await open();
+    MapStore ms(*s);
+    MapStore::Loaded l;
+    EXPECT_EQ(co_await ms.load(&l), 0);
+    EXPECT_EQ(co_await ms.put({{1, true, mon.fulls[1]}}), 0);
+    for (epoch_t e = 2; e <= MapStore::kMost + 1; e += 40)
+      EXPECT_EQ(co_await ms.put(mon.items(e, std::min(e + 39, MapStore::kMost + 1))), 0);
+    EXPECT_EQ(ms.chain(), MapStore::kMost);
+    const epoch_t e = mon.newest();
+    EXPECT_EQ(co_await ms.put(mon.items(e, e)), -ENOSPC);
+    co_await check(*s, mon, MapStore::kMost + 1, MapStore::kMost - 198);
+    EXPECT_EQ(co_await ms.put_full(MapStore::kMost + 1, mon.fulls[MapStore::kMost + 1]), 1);
+    EXPECT_EQ(co_await ms.put(mon.items(e, e)), 0);
+    co_await s->close();
+  });
+}
+
+// A crash at any moment of a put() of large maps, also in pieces: what was stored
+// before is there, and the chain is whole up to some epoch.
+TEST_F(MapsTest, CrashWhileStoring) {
+  for (bool full_store : {false, true}) {
+    size = full_store ? 128 << 20 : 24 << 20;
+    run([&]() -> rt::Task<void> {
+      Mon mon;
+      auto s = co_await open();
+      MapStore ms(*s);
+      MapStore::Loaded l;
+      EXPECT_EQ(co_await ms.load(&l), 0);
+      EXPECT_EQ(co_await ms.put({{1, true, mon.fulls[1]}}), 0);
+      if (full_store) co_await fill(*s, false);
+      for (int i = 0; i < 6; ++i) mon.step(i == 2 ? 300000 : i == 4 ? 200000 : 0);
+      std::set<epoch_t> seen;
+      int crashes = 0, rc = 1;
+      rt::spawn_fn([&]() -> rt::Task<void> {
+        rc = co_await ms.put(mon.items(2, 7));
+        if (rc == 0) rc = std::min(0, co_await ms.put_full(7, mon.fulls[7]));
+      });
+      TempFile c;
+      auto start_on = [&]() -> rt::Task<void> {
+        auto s2 = co_await open(c.path());
+        MapStore m2(*s2);
+        MapStore::Loaded l2;
+        EXPECT_EQ(co_await m2.load(&l2), 0);
+        EXPECT_FALSE(l2.damaged) << l2.why;
+        EXPECT_GE(l2.newest, 1u);
+        seen.insert(l2.newest);
+        co_await check(*s2, mon, l2.newest, 1);
+        // And on from there.
+        if (l2.newest < 7) EXPECT_EQ(co_await m2.put(mon.items(l2.newest + 1, 7)), 0);
+        co_await check(*s2, mon, 7, 1);
+        co_await s2->close();
+      };
+      while (rc == 1 && !HasFailure()) {
+        ++crashes;
+        copy_to(c.path());
+        std::thread([&] {  // (ours stands still meanwhile)
+          rt::Reactor other;
+          rt::spawn_fn([&]() -> rt::Task<void> { co_await start_on(); });
+          other.run();
+        }).join();
+        co_await r.sleep_for(20us);
+      }
+      EXPECT_EQ(rc, 0);
+      std::cout << crashes << " crashes, at " << seen.size() << " different epochs\n";
+      EXPECT_GE(seen.size(), 3u);
+      co_await s->close();
+    });
+  }
+}
+
+// Damaged on the disk: the epoch is named, those before are there, and once the
+// monitors have sent the rest again all is as it was. In every form.
+TEST_F(MapsTest, Damaged) {
+  size = 128 << 20;
+  run([&]() -> rt::Task<void> {
+    Mon mon(200);
+    for (int i = 0; i < 119; ++i) mon.step(i == 30 ? 200000 : i == 32 ? 100 : 0);
+    auto s = co_await open();
+    MapStore ms(*s);
+    MapStore::Loaded l;
+    EXPECT_EQ(co_await ms.load(&l), 0);
+    EXPECT_EQ(co_await ms.put({{1, true, mon.fulls[1]}}), 0);
+    for (epoch_t e = 2; e <= 120; ++e) {
+      EXPECT_EQ(co_await ms.put(mon.items(e, e)), 0);
+      if (ms.full_due()) EXPECT_EQ(co_await ms.put_full(e, mon.fulls[e]), 1);
+    }
+    const auto dir = own("nvosd_osdmap_dir");
+    auto entry = [&](std::string k) { return s->omap_all(*s->lookup(dir)).at(k); };
+    auto damage = [&](std::string k) -> rt::Task<void> {
+      auto v = entry(k).to_str();
+      if (v.size() > 100) v[v.size() / 2] ^= 1;  // in the map
+      else v[v.size() / 2] ^= 0x55;
+      ceph::bufferlist b;
+      b.append(v);
+      store::Txn t;
+      t.omap_setkeys(dir, {{k, b}});
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    };
+    auto refetched = [&](epoch_t at) -> rt::Task<void> {
+      MapStore m(*s);
+      MapStore::Loaded d;
+      EXPECT_EQ(co_await m.load(&d), 0);
+      EXPECT_EQ(d.damaged, at) << d.why;
+      EXPECT_FALSE(d.why.empty());
+      EXPECT_EQ(d.newest, 120u);
+      EXPECT_EQ(d.maps.empty() ? 0 : d.maps.rbegin()->first, at == 1 ? 0 : at - 1);
+      if (at == 1) EXPECT_EQ(co_await m.put({{1, true, mon.fulls[1]}}), 0);
+      else EXPECT_EQ(co_await m.put(mon.items(at, std::min(120u, at + 39))), 0);
+      co_await check(*s, mon, 120, 1);  // (what comes after is still good)
+    };
+    co_await damage("f" + key(32));  // (the large incremental made one due; harmless by itself)
+    co_await check(*s, mon, 120, 1);
+    for (epoch_t e : {2, 20, 32, 60, 119, 120}) {
+      co_await damage("i" + key(e));
+      co_await refetched(e);
+    }
+    co_await damage("f" + key(1));
+    co_await refetched(1);
+    // An entry that is nonsense, and one of nothing.
+    for (std::string v : {"", "x", "\xff\xff\xff\xff\xff\xff\xff\xff"}) {
+      ceph::bufferlist b;
+      b.append(v);
+      store::Txn t;
+      t.omap_setkeys(dir, {{"i" + key(70), b}});
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      co_await refetched(70);
+    }
+    // A large one's data.
+    store::Txn t;
+    ceph::bufferlist b;
+    b.append("damage");
+    t.write(own("nvosd_osdmap.i" + key(32)), 100000, b);
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    co_await refetched(32);
+    // Gone, though the ones around it are there.
+    store::Txn t2;
+    t2.omap_rmkeys(dir, {"i" + key(40)});
+    EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+    co_await refetched(40);
+    // An incremental at a full map that is good: no harm.
+    const epoch_t f = ms.fulls().back();
+    co_await damage("i" + key(f));
+    co_await check(*s, mon, 120, 1);
+    co_await s->close();
+  });
+}
+
+// ------------------------------------------------------- upgrade and way back
+
+TEST_F(MapsTest, UpgradeAndBack) {
+  size = 256 << 20;
+  run([&]() -> rt::Task<void> {
+    Mon mon;
+    mon.steps(500);
+    auto s = co_await open();
+    for (epoch_t e = 51; e <= 250; ++e) {
+      store::Txn t;
+      put_old(t, mon, e);
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    std::set<epoch_t> expect;
+    for (epoch_t e = 51; e <= 250; ++e) expect.insert(e);
+    {
+      MapStore ms(*s);
+      co_await check(*s, mon, 250, 51);
+      // Nothing new stored yet: an older build still starts, and there is no way to go.
+      EXPECT_EQ(old_build_starts(*s), expect);
+      size_t n = 1;
+      std::string err;
+      EXPECT_EQ(co_await MapStore::to_old_form(*s, &n, &err), 0) << err;
+      EXPECT_EQ(n, 0u);
+      MapStore::Loaded l;
+      EXPECT_EQ(co_await ms.load(&l), 0);
+      EXPECT_EQ(co_await ms.put(mon.items(251, 251)), 0);
+    }
+    EXPECT_FALSE(old_build_starts(*s));
+    s = nullptr;  // crash
+    s = co_await open();
+    EXPECT_FALSE(old_build_starts(*s));
+    co_await check(*s, mon, 251, 52);
+    // And on, until no map of the old form is left.
+    MapStore ms(*s);
+    MapStore::Loaded l;
+    EXPECT_EQ(co_await ms.load(&l), 0);
+    for (epoch_t e = 252; e <= 500; ++e) {
+      EXPECT_EQ(co_await ms.put(mon.items(e, e)), 0);
+      if (ms.full_due()) EXPECT_EQ(co_await ms.put_full(e, mon.fulls[e]), 1);
+      if (e == 260 || e == 449 || e == 500) co_await check(*s, mon, e, e - 199);
+    }
+    EXPECT_EQ(s->omap_all(*s->lookup(own("nvosd_osdmaps"))).size(), 1u);  // the marker
+    EXPECT_FALSE(old_build_starts(*s));
+
+    // The way back.
+    size_t n = 0;
+    std::string err;
+    EXPECT_EQ(co_await MapStore::to_old_form(*s, &n, &err), 0) << err;
+    EXPECT_EQ(n, 200u);
+    s = nullptr;
+    s = co_await open();
+    expect.clear();
+    for (epoch_t e = 301; e <= 500; ++e) expect.insert(e);
+    EXPECT_EQ(old_build_starts(*s), expect);
+    hobject_t next;
+    for (auto& o : s->list_range(hobject_t(), hobject_t::get_max(), 1000, &next)) EXPECT_EQ(o.oid.name, "nvosd_osdmaps");
+    // The older build stores one, then up again.
+    mon.steps(2);
+    store::Txn t;
+    put_old(t, mon, 501);
+    t.omap_rmkeyrange(own("nvosd_osdmaps"), key(0), key(302));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    co_await check(*s, mon, 501, 302);
+    MapStore up(*s);
+    l = {};
+    EXPECT_EQ(co_await up.load(&l), 0);
+    EXPECT_EQ(co_await up.put(mon.items(502, 502)), 0);
+    EXPECT_FALSE(old_build_starts(*s));
+    co_await check(*s, mon, 502, 303);
+    co_await s->close();
+  });
+}
+
+// A new OSD's store, which never had maps of the old form, is refused too.
+TEST_F(MapsTest, NewStoreIsRefusedByOlderBuilds) {
+  run([&]() -> rt::Task<void> {
+    Mon mon;
+    auto s = co_await open();
+    MapStore ms(*s);
+    MapStore::Loaded l;
+    EXPECT_EQ(co_await ms.load(&l), 0);
+    EXPECT_EQ(co_await ms.put({{1, true, mon.fulls[1]}}), 0);
+    EXPECT_FALSE(old_build_starts(*s));
+    co_await s->close();
+  });
+}
+
+// A crash at any moment of the way back leaves a store that exactly one of the two
+// starts on.
+TEST_F(MapsTest, CrashOnTheWayBack) {
+  size = 32 << 20;
+  run([&]() -> rt::Task<void> {
+    Mon mon(60);
+    mon.steps(259);
+    auto s = co_await open();
+    MapStore ms(*s);
+    MapStore::Loaded l;
+    EXPECT_EQ(co_await ms.load(&l), 0);
+    EXPECT_EQ(co_await ms.put({{1, true, mon.fulls[1]}}), 0);
+    for (epoch_t e = 2; e <= 260; ++e) {
+      EXPECT_EQ(co_await ms.put(mon.items(e, e)), 0);
+      if (ms.full_due()) EXPECT_EQ(co_await ms.put_full(e, mon.fulls[e]), 1);
+    }
+    std::vector<std::unique_ptr<TempFile>> copies;
+    size_t n = 0;
+    int rc = 1;
+    std::string err;
+    rt::spawn_fn([&]() -> rt::Task<void> { rc = co_await MapStore::to_old_form(*s, &n, &err); });
+    auto snap = [&] {
+      copies.push_back(std::make_unique<TempFile>());
+      copy_to(copies.back()->path());
+    };
+    while (rc == 1) {
+      if (copies.size() < 80) snap();
+      co_await r.sleep_for(20us);
+    }
+    EXPECT_EQ(rc, 0) << err;
+    EXPECT_EQ(n, 200u);
+    snap();
+    int before = 0, after = 0;
+    for (auto& c : copies) {
+      auto s2 = co_await open(c->path());
+      if (auto v = old_build_starts(*s2)) {
+        ++after;
+        EXPECT_EQ(v->size(), 200u);
+        EXPECT_EQ(*v->rbegin(), 260u);
+        EXPECT_FALSE(s2->lookup(own("nvosd_osdmap_dir")));
+      } else {
+        ++before;
+      }
+      co_await check(*s2, mon, 260, 61);  // (this build starts on both)
+      EXPECT_FALSE(s2->lookup(own("nvosd_osdmaps_back")));
+      co_await s2->close();
+      if (HasFailure()) co_return;
+    }
+    std::cout << before << " crashes before, " << after << " after\n";
+    EXPECT_GE(before, 5);
+    EXPECT_GE(after, 1);
+    co_await s->close();
+  });
+}
+
+TEST_F(MapsTest, NoRoomForTheWayBack) {
+  size = 40 << 20;
+  run([&]() -> rt::Task<void> {
+    Mon mon(100);
+    mon.steps(220);
+    auto s = co_await open();
+    MapStore ms(*s);
+    MapStore::Loaded l;
+    EXPECT_EQ(co_await ms.load(&l), 0);
+    EXPECT_EQ(co_await ms.put({{1, true, mon.fulls[1]}}), 0);
+    for (epoch_t e = 2; e <= mon.newest(); ++e) EXPECT_EQ(co_await ms.put(mon.items(e, e)), 0);
+    co_await fill(*s, false);
+    size_t n = 0;
+    std::string err;
+    EXPECT_EQ(co_await MapStore::to_old_form(*s, &n, &err), -ENOSPC);
+    EXPECT_NE(err.find("no room"), std::string::npos) << err;
+    EXPECT_EQ(n, 0u);
+    EXPECT_FALSE(old_build_starts(*s));
+    EXPECT_FALSE(s->lookup(own("nvosd_osdmaps_back")));
+    co_await check(*s, mon, mon.newest(), mon.newest() - 199);
+    co_await s->close();
+  });
+}
+
+// -------------------------------------------------------------- MapBuilder
+
+StoredMapRef decoded(const ceph::bufferlist& bl) {
+  auto m = std::make_shared<OSDMap>();
+  ceph::bufferlist copy = bl;
+  m->decode(copy);
+  return m;
+}
+
+TEST(MapBuilderTest, Messages) {
+  Mon mon;
+  mon.steps(60);
+  MapBuilder b;
+  EXPECT_TRUE(b.build(nullptr, {}, {}).maps.empty());
+  EXPECT_TRUE(b.build(nullptr, {}, mon.some(mon.incs, 2, 5)).maps.empty());
+  // The first: the newest full map, and what follows.
+  auto x = b.build(nullptr, mon.some(mon.fulls, 3, 4), mon.some(mon.incs, 5, 44));
+  ASSERT_EQ(x.maps.size(), 41u);
+  EXPECT_EQ(x.items.size(), 41u);
+  EXPECT_TRUE(x.items[0].full);
+  EXPECT_FALSE(x.items[1].full);
+  for (auto& m : x.maps) EXPECT_EQ(Mon::again(*m), mon.truth(m->get_epoch()));
+  EXPECT_EQ(str(x.newest_full), str(mon.fulls[44]));
+  auto prev = x.maps.back();
+  // Nothing new, some of it new, a hole without a full map, and one with it.
+  EXPECT_TRUE(b.build(prev, {}, mon.some(mon.incs, 30, 44)).maps.empty());
+  EXPECT_EQ(b.build(prev, {}, mon.some(mon.incs, 30, 46)).maps.size(), 2u);
+  EXPECT_TRUE(b.build(prev, {}, mon.some(mon.incs, 46, 50)).maps.empty());
+  x = b.build(prev, mon.some(mon.fulls, 50, 50), mon.some(mon.incs, 51, 55));
+  ASSERT_EQ(x.maps.size(), 6u);
+  EXPECT_EQ(x.maps[0]->get_epoch(), 50u);
+  EXPECT_EQ(x.log.size(), 1u);
+  EXPECT_TRUE(b.checking());
+}
+
+TEST(MapBuilderTest, OurMapIsWrong) {
+  Mon mon;
+  mon.steps(20);
+  MapBuilder b;
+  auto prev = decoded(mon.fulls[5]);
+  int at = 0;
+  b.spoil = [&](OSDMap& m) { if (++at == 3) m.set_flag(CEPH_OSDMAP_NOOUT); };
+  auto x = b.build(prev, {}, mon.some(mon.incs, 6, 15));
+  EXPECT_EQ(x.maps.size(), 2u);
+  EXPECT_EQ(x.need_full, 8u);
+  EXPECT_EQ(x.log.size(), 1u);
+  prev = x.maps.back();
+  // Its incremental would do now, but the full map is what we wait for.
+  EXPECT_TRUE(b.build(prev, {}, mon.some(mon.incs, 8, 15), 8).maps.empty());
+  x = b.build(prev, mon.some(mon.fulls, 8, 8), mon.some(mon.incs, 8, 15), 8);
+  EXPECT_EQ(x.maps.size(), 8u);
+  EXPECT_TRUE(x.items[0].full);
+  EXPECT_EQ(x.need_full, 0u);
+  EXPECT_TRUE(b.checking());
+  for (auto& m : x.maps) EXPECT_EQ(Mon::again(*m), mon.truth(m->get_epoch()));
+}
+
+// Monitors of another release: their full maps have a CRC we do not get. One full
+// map is asked for, not one each time; it is said once; and it ends by itself.
+TEST(MapBuilderTest, MonitorsEncodeOtherwise) {
+  Mon mon;
+  mon.steps(5);
+  const uint64_t other = kFeatures & ~uint64_t(CEPH_FEATURE_SERVER_REEF);
+  const uint64_t says = kFeatures & ~uint64_t(CEPH_FEATURE_SERVER_TENTACLE);  // (not what they do)
+  auto foreign = [&](int k) {
+    while (k--) {
+      OSDMap::Incremental i(mon.newest() + 1);
+      i.fsid = mon.now->get_fsid();
+      i.new_up_thru[1] = i.epoch;
+      mon.add(i, other, says);
+    }
+  };
+  for (int round = 0; round < 2; ++round) {
+    MapBuilder b;
+    StoredMapRef prev = decoded(mon.fulls[mon.newest()]);
+    const epoch_t from = mon.newest() + 1;
+    foreign(50);
+    int asked = 0;
+    size_t said = 0;
+    for (epoch_t e = from, only = 0; e <= mon.newest();) {
+      auto x = b.build(prev, only ? mon.some(mon.fulls, only, only) : MapBuilder::Maps{},
+                       mon.some(mon.incs, e, e + 9), only);
+      said += x.log.size();
+      only = x.need_full;
+      asked += only != 0;
+      if (!x.maps.empty()) prev = x.maps.back();
+      ASSERT_LE(asked, 1);
+      e = prev->get_epoch() + 1;
+    }
+    EXPECT_EQ(asked, 1);
+    EXPECT_EQ(said, 2u);  // asking, and that it is off
+    EXPECT_FALSE(b.checking());
+    // A damaged incremental is not used all the same.
+    foreign(1);
+    MapBuilder::Maps bad = mon.some(mon.incs, mon.newest(), mon.newest());
+    std::string v = bad.begin()->second.to_str();
+    v[v.size() / 2] ^= 4;
+    bad.begin()->second.clear();
+    bad.begin()->second.append(v);
+    auto x = b.build(prev, {}, bad);
+    EXPECT_TRUE(x.maps.empty());
+    EXPECT_EQ(x.need_full, mon.newest());
+    x = b.build(prev, mon.some(mon.fulls, mon.newest(), mon.newest()), {}, mon.newest());
+    ASSERT_EQ(x.maps.size(), 1u);
+    prev = x.maps[0];
+    // They encode as we do again. Our map may lack something that theirs has.
+    const bool lacks = round == 1;
+    if (lacks) {
+      auto other_map = std::make_shared<OSDMap>();
+      other_map->deepish_copy_from(*prev);
+      other_map->set_flag(CEPH_OSDMAP_NOOUT);
+      prev = other_map;
+    }
+    const epoch_t first = mon.newest() + 1;
+    mon.steps(3);
+    x = b.build(prev, {}, mon.some(mon.incs, first, first + 2));
+    if (lacks) {
+      EXPECT_EQ(x.need_full, first);
+      x = b.build(prev, mon.some(mon.fulls, first, first), mon.some(mon.incs, first, first + 2), first);
+    }
+    EXPECT_EQ(x.maps.size(), 3u);
+    EXPECT_EQ(x.need_full, 0u);
+    EXPECT_EQ(x.log.size(), 1u);
+    EXPECT_TRUE(b.checking());
+  }
+}
+
+TEST(MapBuilderTest, DamagedMessages) {
+  Mon mon;
+  mon.steps(10);
+  MapBuilder b;
+  auto prev = decoded(mon.fulls[3]);
+  for (bool full : {false, true})
+    for (int how = 0; how < 4; ++how) {
+      auto bad = mon.some(full ? mon.fulls : mon.incs, 5, 5);
+      std::string v = bad[5].to_str();
+      if (how == 0) v[v.size() / 2] ^= 1;
+      if (how == 1) v.resize(v.size() / 2);
+      if (how == 2) v.clear();
+      if (how == 3) v = (full ? mon.fulls : mon.incs)[6].to_str();  // another epoch's
+      bad[5].clear();
+      bad[5].append(v);
+      auto incs = mon.some(mon.incs, 4, 10);
+      incs.erase(5);
+      if (!full) incs[5] = bad[5];
+      auto x = b.build(prev, full ? bad : MapBuilder::Maps{}, incs);
+      EXPECT_EQ(x.maps.size(), 1u) << full << how;
+      EXPECT_EQ(x.need_full, 5u);
+    }
+  Mon stranger;
+  stranger.steps(10);
+  EXPECT_EQ(b.build(prev, {}, stranger.some(stranger.incs, 4, 4)).need_full, 4u);
+}
+
+// ------------------------------------------------------------------ Helper
+
+TEST(HelperTest, InOrderAndBackOnTheReactor) {
+  Helper h;
+  rt::Reactor r;
+  std::vector<int> ran;
+  int back = 0;
+  rt::WaitGroup wg;
+  rt::spawn_fn([&]() -> rt::Task<void> {
+    const auto me = std::this_thread::get_id();
+    for (int i = 0; i < 200; ++i) {
+      wg.add();
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        std::thread::id where;
+        co_await h.run([&, i] {
+          where = std::this_thread::get_id();
+          ran.push_back(i);
+        });
+        EXPECT_NE(where, me);
+        EXPECT_EQ(std::this_thread::get_id(), me);
+        ++back;
+        wg.done();
+      });
+    }
+    co_await wg.wait();
+    r.stop();
+  });
+  r.keep_alive(true);
+  r.run();
+  EXPECT_EQ(back, 200);
+  for (int i = 0; i < 200; ++i) EXPECT_EQ(ran.at(i), i);
+  // What is queued when it ends still runs.
+  std::atomic<int> n{0};
+  {
+    Helper h2({0, 1, -5, 100000});
+    for (int i = 0; i < 50; ++i) h2.post([&] { ++n; });
+  }
+  EXPECT_EQ(n, 50);
+}
+
+// --------------------------------------------------------------------- Osd
+
+class OsdMapsTest : public MapsTest {
+ protected:
+  OsdConfig config() {
+    OsdConfig cfg;
+    cfg.whoami = 0;
+    entity_addr_t a;
+    a.parse("v2:127.0.0.1:1/1");
+    cfg.public_addrs = entity_addrvec_t(a);
+    cfg.store_path = file.path();
+    cfg.store_opts = opts;
+    return cfg;
+  }
+  std::unique_ptr<OsdShared> shared;
+  std::unique_ptr<Osd> osd;
+  rt::Task<int> start(std::string* err) {
+    auto cfg = config();
+    shared = std::make_unique<OsdShared>(g_ctx.get(), cfg, 1);
+    shared->mon = std::make_unique<MonSession>(g_ctx.get(), 0, cfg.public_addrs, r, [](ceph::ref_t<Message>) {});
+    osd = std::make_unique<Osd>(*shared, 0, r);
+    shared->shards[0] = osd.get();
+    const int m = co_await osd->mount(err);
+    if (m == 0) osd->start();
+    co_return m;
+  }
+  rt::Task<void> stop() {
+    co_await osd->stop();
+    co_await r.sleep_for(20ms);
+    osd.reset();
+    shared.reset();
+  }
+  rt::Task<bool> until(std::function<bool()> f) {
+    const auto end = rt::Clock::now() + 10s;
+    while (!f() && rt::Clock::now() < end) co_await r.sleep_for(1ms);
+    co_return f();
+  }
+  void go(std::function<rt::Task<void>()> f) {
+    r.keep_alive(true);
+    run([&]() -> rt::Task<void> {
+      co_await f();
+      r.stop();
+    });
+  }
+};
+
+// The helper is behind: messages of 40 wait, the reactor goes on, and who waits for
+// an epoch gets it, in order.
+TEST_F(OsdMapsTest, HelperFallsBehind) {
+  go([&]() -> rt::Task<void> {
+    Mon mon;
+    mon.steps(170);
+    std::string err;
+    EXPECT_EQ(co_await start(&err), 0) << err;
+    std::atomic<bool> hold{true};
+    shared->helper.post([&] { while (hold) std::this_thread::sleep_for(1ms); });
+    OsdTest::message(*osd, mon.message(1, 1, 2, 40));
+    for (epoch_t e = 41; e < 171; e += 40) OsdTest::message(*osd, mon.message(0, 0, e, e + 39));
+    std::vector<epoch_t> got;
+    for (epoch_t e : {171, 100, 41, 1})
+      OsdTest::wait_for(*osd, e, [&, e] {
+        EXPECT_GE(osd->epoch(), e);
+        got.push_back(e);
+      });
+    const auto loops = r.loops();
+    co_await r.sleep_for(50ms);
+    EXPECT_GT(r.loops(), loops);
+    EXPECT_EQ(osd->epoch(), 0u);
+    EXPECT_TRUE(got.empty());
+    hold = false;
+    EXPECT_TRUE(co_await until([&] { return !OsdTest::busy(*osd) && osd->epoch() == 171; })) << osd->epoch();
+    EXPECT_EQ(got, (std::vector<epoch_t>{1, 41, 100, 171}));
+    co_await stop();
+    auto s = co_await open();
+    co_await check(*s, mon, 171, 1);
+    co_await s->close();
+  });
+}
+
+// A stop while the helper works, and with more messages waiting.
+TEST_F(OsdMapsTest, StopWhileTheHelperWorks) {
+  go([&]() -> rt::Task<void> {
+    Mon mon;
+    mon.steps(120);
+    std::string err;
+    EXPECT_EQ(co_await start(&err), 0) << err;
+    OsdTest::message(*osd, mon.message(1, 1, 2, 40));
+    EXPECT_TRUE(co_await until([&] { return osd->epoch() == 40; }));
+    std::atomic<bool> hold{true};
+    shared->helper.post([&] { while (hold) std::this_thread::sleep_for(1ms); });
+    OsdTest::message(*osd, mon.message(0, 0, 41, 80));
+    OsdTest::message(*osd, mon.message(0, 0, 81, 120));
+    std::thread let_go([&] {
+      std::this_thread::sleep_for(100ms);
+      hold = false;
+    });
+    co_await stop();
+    let_go.join();
+    auto s = co_await open();
+    co_await check(*s, mon, 40, 1);  // none of them stored, or shown
+    co_await s->close();
+  });
+}
+
+// A map that is not the monitors': one request, others are not used meanwhile, and on.
+TEST_F(OsdMapsTest, AsksForTheFullMapOnce) {
+  go([&]() -> rt::Task<void> {
+    Mon mon;
+    mon.steps(60);
+    std::string err;
+    EXPECT_EQ(co_await start(&err), 0) << err;
+    int at = 0;
+    OsdTest::builder(*osd).spoil = [&](OSDMap& m) { if (++at == 10) m.set_flag(CEPH_OSDMAP_NOOUT); };
+    OsdTest::message(*osd, mon.message(1, 1, 2, 40));
+    EXPECT_TRUE(co_await until([&] { return OsdTest::want_full(*osd) == 11; }));
+    EXPECT_EQ(osd->epoch(), 10u);
+    for (int i = 0; i < 3; ++i) OsdTest::message(*osd, mon.message(0, 0, 11, 50));
+    EXPECT_TRUE(co_await until([&] { return !OsdTest::busy(*osd); }));
+    EXPECT_EQ(osd->epoch(), 10u);
+    EXPECT_EQ(OsdTest::full_asked(*osd), 1u);
+    OsdTest::message(*osd, mon.message(11, 11, 0, 0));
+    OsdTest::message(*osd, mon.message(0, 0, 12, 61));
+    EXPECT_TRUE(co_await until([&] { return osd->epoch() == 61; }));
+    EXPECT_EQ(OsdTest::want_full(*osd), 0u);
+    EXPECT_EQ(OsdTest::full_asked(*osd), 1u);
+    co_await stop();
+    auto s = co_await open();
+    co_await check(*s, mon, 61, 1);
+    co_await s->close();
+  });
+}
+
+// The full map we ask for is trimmed by then: on from the oldest there is.
+TEST_F(OsdMapsTest, TheFullMapIsTrimmed) {
+  go([&]() -> rt::Task<void> {
+    Mon mon;
+    mon.steps(60);
+    std::string err;
+    EXPECT_EQ(co_await start(&err), 0) << err;
+    int at = 0;
+    OsdTest::builder(*osd).spoil = [&](OSDMap& m) { if (++at == 10) m.set_flag(CEPH_OSDMAP_NOOUT); };
+    OsdTest::message(*osd, mon.message(1, 1, 2, 40));
+    EXPECT_TRUE(co_await until([&] { return OsdTest::want_full(*osd) == 11; }));
+    OsdTest::message(*osd, mon.message(0, 0, 0, 0, 30));  // the answer: no such map, 30 is the first
+    EXPECT_TRUE(co_await until([&] { return OsdTest::want_full(*osd) == 30; }));
+    OsdTest::message(*osd, mon.message(30, 30, 0, 0, 30));
+    EXPECT_TRUE(co_await until([&] { return osd->epoch() == 30; }));
+    co_await stop();
+    auto s = co_await open();
+    co_await check(*s, mon, 30, 30);
+    co_await s->close();
+  });
+}
+
+// A stored map is damaged: nothing starts before the monitors sent it again.
+TEST_F(OsdMapsTest, StartsWithADamagedMap) {
+  go([&]() -> rt::Task<void> {
+    Mon mon;
+    mon.steps(99);
+    std::string err;
+    EXPECT_EQ(co_await start(&err), 0) << err;
+    OsdTest::message(*osd, mon.message(1, 1, 2, 100));
+    EXPECT_TRUE(co_await until([&] { return osd->epoch() == 100; }));
+    EXPECT_EQ(co_await osd->refetch_maps(&err), 0);  // nothing to do
+    for (std::string k : {"i" + key(70), "f" + key(1)}) {
+      store::Txn t;
+      ceph::bufferlist b;
+      b.append("nonsense");
+      t.omap_setkeys(own("nvosd_osdmap_dir"), {{k, b}});
+      EXPECT_EQ(co_await OsdTest::store(*osd).commit(std::move(t)), 0);
+      co_await stop();
+      err.clear();
+      EXPECT_EQ(co_await start(&err), 0) << err;
+      const bool first = k[0] == 'f';
+      EXPECT_EQ(osd->epoch(), first ? 0u : 69u);
+      // The monitors do not answer: it says which.
+      OsdTest::refetch_timeout(*osd, 50ms);
+      EXPECT_EQ(co_await osd->refetch_maps(&err), -EIO);
+      EXPECT_NE(err.find(first ? "epoch 1 " : "epoch 70 "), std::string::npos) << err;
+      OsdTest::refetch_timeout(*osd, 5s);
+      int rc = 1;
+      rt::spawn_fn([&]() -> rt::Task<void> { rc = co_await osd->refetch_maps(&err); });
+      co_await r.sleep_for(5ms);
+      if (first) {
+        EXPECT_EQ(OsdTest::want_full(*osd), 1u);
+        OsdTest::message(*osd, mon.message(1, 1, 0, 0));
+        OsdTest::message(*osd, mon.message(0, 0, 2, 41));
+      } else {
+        OsdTest::message(*osd, mon.message(0, 0, 70, 90));
+      }
+      co_await r.sleep_for(50ms);
+      EXPECT_EQ(rc, 1);
+      OsdTest::message(*osd, mon.message(0, 0, first ? 42 : 91, 100));
+      EXPECT_TRUE(co_await until([&] { return rc != 1; }));
+      EXPECT_EQ(rc, 0) << err;
+      EXPECT_EQ(osd->epoch(), 100u);
+    }
+    co_await stop();
+    auto s = co_await open();
+    co_await check(*s, mon, 100, 1);
+    co_await s->close();
+  });
+}
+
+}  // namespace
+}  // namespace nvosd::osd
+
+int main(int argc, char** argv) {
+  ::testing::InitGoogleTest(&argc, argv);
+  std::vector<const char*> args;
+  std::map<std::string, std::string> defaults{
+      {"mon_host", "127.0.0.1:1"}, {"log_file", ""}, {"admin_socket", ""}};
+  g_ctx = global_init(&defaults, args, CEPH_ENTITY_TYPE_OSD, CODE_ENVIRONMENT_UTILITY,
+                      CINIT_FLAG_NO_DEFAULT_CONFIG_FILE | CINIT_FLAG_NO_MON_CONFIG |
+                          CINIT_FLAG_NO_DAEMON_ACTIONS);
+  common_init_finish(g_ctx.get());
+  return RUN_ALL_TESTS();
+}

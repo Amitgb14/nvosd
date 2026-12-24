@@ -91,6 +91,7 @@ int MonSession::command(const std::string& json, ceph::bufferlist* out, std::str
 }
 
 void MonSession::subscribe_osdmap(epoch_t from) {
+  if (!started_) return;  // (tests: no monitors)
   if (monc_.sub_want("osdmap", from, 0)) monc_.renew_subs();
 }
 

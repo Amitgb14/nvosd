@@ -37,6 +37,9 @@
 #include "osd/fence.h"
 #include "osd/full_state.h"
 #include "osd/held.h"
+#include "osd/helper.h"
+#include "osd/map_builder.h"
+#include "osd/map_store.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/mon_session.h"
 #include "osd/peers.h"
@@ -67,6 +70,7 @@ struct OsdConfig {
   std::string store_path;
   store::StoreOptions store_opts;
   int64_t data_cache_fixed = -1;  // bytes per core; -1: by osd_memory_target
+  std::vector<int> cpus;           // of the cores, if they are pinned
   uint32_t cut_one_in = 0;        // Msgr2Server::set_cut_one_in (tests)
 };
 
@@ -136,6 +140,8 @@ struct OsdShared {
   // by the next report.
   // This is the epoch of the core's map then (0: none). See FullReport.
   std::atomic<epoch_t> was_full{0};
+  // Makes the maps, and frees old ones. (Last: it ends first.)
+  Helper helper;
 };
 
 class Osd {
@@ -153,6 +159,10 @@ class Osd {
   // On the core's reactor, after OsdShared::start_mon: our server and
   // peer connections.
   void start();
+  // Core 0, on its reactor, after every core's start() and before run(): if a
+  // stored map is damaged, the maps from there on, from the monitors. PGs may be
+  // at those epochs, so none is loaded without. Returns 0 or -errno.
+  rt::Task<int> refetch_maps(std::string* err);
   // On the core's reactor: load PGs, (core 0: boot, and accept on
   // listener), run until stop().
   void run(net::TcpListener* listener);
@@ -260,7 +270,7 @@ class Osd {
   // applies them to its PGs (apply_maps) in order.
   void handle_mon_message(ceph::ref_t<Message> m);
   rt::Task<void> process_maps();
-  rt::Task<int> store_map(const OSDMap& m);
+  void ask_full(epoch_t e);
   struct UpState {
     bool up = false;
     epoch_t up_epoch = 0;
@@ -352,6 +362,13 @@ class Osd {
   std::map<epoch_t, OSDMapRef> maps_;  // recent maps (also kept in the store)
   std::deque<ceph::ref_t<MOSDMap>> map_queue_;
   bool map_busy_ = false;
+  bool map_helping_ = false;      // the helper has a message of ours
+  std::unique_ptr<MapStore> map_store_;  // core 0
+  MapBuilder builder_;            // core 0; used on the helper
+  epoch_t want_full_ = 0;         // asked for: no incremental is used for it
+  uint64_t full_asked_ = 0;
+  epoch_t refetch_from_ = 0, refetch_to_ = 0;  // see refetch_maps(); 0: nothing is damaged
+  rt::Clock::duration refetch_timeout_ = std::chrono::seconds(60);  // without a new map
   epoch_t trim_lower_bound_ = 1;
   BootState boot_;        // core 0
   BootRetry boot_retry_;  // core 0
