@@ -2903,7 +2903,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     if (!nblocks) return 0;
     const uint64_t freed = pending_free_blocks + limbo_blocks + index.obsolete_blocks();
     const uint64_t taken = used_blocks - std::min(used_blocks, freed) + inline_blocks +
-                           index.layer_bytes() / kBlock + reserve() + spare();
+                           index.bytes_to_tree() / kBlock + reserve() + spare();
     return std::min(1.0, double(taken) / double(nblocks));
   }
   // Releases the next commit in line, whichever way this one ends.

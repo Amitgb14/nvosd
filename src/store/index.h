@@ -204,6 +204,12 @@ class Index : public PageFetcher {
   uint64_t live_bytes() const { return live_.bytes; }
   uint64_t frozen_bytes() const { return frozen_ ? frozen_->bytes : 0; }
   uint64_t layer_bytes() const { return live_.bytes + (frozen_ ? frozen_->bytes : 0); }
+  // What the changes that are not in the tree yet will take there, about. (Those
+  // of a checkpoint under way are partly in it. In memory an omap entry takes
+  // much more: small values several times as much.)
+  uint64_t bytes_to_tree() const {
+    return live_.tree_bytes() + (frozen_ ? uint64_t(double(frozen_->tree_bytes()) * (1 - merge_part())) : 0);
+  }
   uint64_t cache_bytes() const { return pages_.bytes() + onodes_.bytes(); }
   uint64_t page_misses() const { return pages_.misses(); }
   // The most blocks the pages of the checkpoints to come can take, for the
