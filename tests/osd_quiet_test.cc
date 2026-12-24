@@ -435,6 +435,101 @@ TEST_F(QuietTest, MapsDuringATrimPass) {
   });
 }
 
+// #143: an object of which our copy is gone while a pass waits. (Its clone is still there, but
+// without the head nobody sees it.) The pass must not take it for one without clones.
+class TrimMissingTest : public QuietTest {
+ protected:
+  // f while a pass waits for the second of four objects.
+  rt::Task<void> in_a_pass(std::function<rt::Task<void>()> f) {
+    for (int i = 0; i < 4; ++i) co_await write(i);
+    for (int i = 0; i < 4; ++i) co_await write(i, {1});
+    std::sort(names.begin(), names.end());
+    co_await osd->lock_object(names[1]);
+    change([&](OSDMap::Incremental& i) { i.new_removed_snaps[pg.pool()].insert(1, 1); });
+    OsdTest::trim(*osd);
+    EXPECT_TRUE(co_await until([&] { return clones() == 3; }));
+    co_await f();
+    osd->unlock_object(names[1]);
+  }
+  rt::Task<void> new_interval() {
+    const epoch_t before = the_pg()->ps().get_info().history.same_interval_since;
+    on({0, 1});
+    on({0});
+    says_what_it_has(true);
+    EXPECT_TRUE(co_await until([&] { return the_pg()->ps().is_active() && the_pg()->ps().is_clean(); })) << state();
+    EXPECT_GT(the_pg()->ps().get_info().history.same_interval_since, before);
+  }
+  ghobject_t at(const hobject_t& o) { return ghobject_t(o, ghobject_t::NO_GEN, pg.shard); }
+  void lose(const hobject_t& o) {
+    const auto on = osd->store().lookup(o);
+    EXPECT_TRUE(on);
+    if (!on) return;
+    for (auto& [k, v] : on->xattrs) attrs[std::string(k)] = v;
+    need = the_pg()->ps().get_info().last_update;
+    the_pg()->ps().force_object_missing(pg_shard_t(0), o, need);
+    ObjectStore::Transaction t;
+    t.remove(coll_t(pg), at(o));
+    osd->queue_transaction(*the_pg(), std::move(t));
+  }
+  void find_again(const hobject_t& o) {  // as recovery does
+    ObjectStore::Transaction t;
+    t.touch(coll_t(pg), at(o));
+    for (auto& [k, v] : attrs) t.setattr(coll_t(pg), at(o), k, v);
+    the_pg()->ps().recover_got(o, need, false, t);
+    the_pg()->ps().object_recovered(o, object_stat_sum_t());
+    osd->queue_transaction(*the_pg(), std::move(t));
+  }
+  bool purged() { return the_pg()->ps().get_info().purged_snaps.contains(1); }
+
+  std::map<std::string, ceph::bufferlist> attrs;
+  eversion_t need;
+};
+
+// The interval alone: the pass ends, as its listing is of before, and the next one does all.
+TEST_F(TrimMissingTest, AnIntervalChangeAlone) {
+  run(1, [&]() -> rt::Task<void> {
+    co_await in_a_pass([&] { return new_interval(); });
+    co_await r.sleep_for(50ms);
+    EXPECT_EQ(clones(), 3u);
+    EXPECT_FALSE(purged());
+    EXPECT_TRUE(co_await until([&] { return purged(); }));
+    EXPECT_EQ(clones(), 0u);
+  });
+}
+
+TEST_F(TrimMissingTest, AfterAnIntervalChange) {
+  run(1, [&]() -> rt::Task<void> {
+    co_await in_a_pass([&]() -> rt::Task<void> {
+      co_await new_interval();
+      lose(names[3]);
+    });
+    co_await r.sleep_for(50ms);
+    EXPECT_EQ(clones(), 3u);  // the pass has ended, also for those that are there
+    EXPECT_FALSE(purged());
+    co_await r.sleep_for(2500ms);  // and no other begins
+    EXPECT_EQ(clones(), 3u);
+    EXPECT_FALSE(purged());
+    find_again(names[3]);
+    EXPECT_TRUE(co_await until([&] { return purged(); }));
+    EXPECT_EQ(clones(), 0u);
+  });
+}
+
+TEST_F(TrimMissingTest, InTheSameInterval) {
+  run(1, [&]() -> rt::Task<void> {
+    co_await in_a_pass([&]() -> rt::Task<void> {
+      lose(names[3]);
+      co_return;
+    });
+    co_await r.sleep_for(2500ms);
+    EXPECT_EQ(clones(), 3u);
+    EXPECT_FALSE(purged());
+    find_again(names[3]);
+    EXPECT_TRUE(co_await until([&] { return purged(); }));
+    EXPECT_EQ(clones(), 0u);
+  });
+}
+
 // ---- recovery and backfill
 
 // osd.1 joins under the flag: nothing is sent to it once it could begin, whatever maps come; the

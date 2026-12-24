@@ -907,6 +907,17 @@ bool PG::is_missing_anywhere(const hobject_t& oid) const {
   return false;
 }
 
+bool PG::can_trim() const {
+  if (!ps_.is_primary() || !ps_.is_active() || !ps_.is_clean()) return false;
+  if (ps_.get_pg_log().get_missing().num_missing()) return false;
+  for (auto& s : ps_.get_acting_recovery_backfill()) {
+    if (s == whoami_) continue;
+    auto it = ps_.get_peer_missing().find(s);
+    if (it != ps_.get_peer_missing().end() && it->second.num_missing()) return false;
+  }
+  return true;
+}
+
 void PG::reply_repop(const ceph::ref_t<MOSDRepOp>& m, eversion_t lc, bool client_acked) {
   auto r = ceph::make_message<MOSDRepOpReply>(
       m.get(), whoami_, 0, get_osdmap_epoch(), m->get_min_epoch(),

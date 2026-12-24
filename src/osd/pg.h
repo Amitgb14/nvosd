@@ -164,6 +164,8 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // A cluster connection to osd was reset: our repops to it may be lost.
   void resend_repops(int osd);
   bool is_missing_anywhere(const hobject_t& oid) const;
+  // Snapshots can be trimmed: we are the primary, and every OSD has every object.
+  bool can_trim() const;
   // Print the writes in flight for longer than age (once each).
   void report_slow_writes(ceph::timespan age);
 
