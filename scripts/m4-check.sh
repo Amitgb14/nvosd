@@ -643,6 +643,9 @@ print(max(o["statfs"]["total"] for o in d.get("osd_stats", d)))')
     pid=$(cat "build/osd$prim.pid")
     RD fill | sed 's/^/     filled: /' || fail "cannot fill the OSDs"
     # A repair leaves free what a client's write does: there are less than 4 MiB for it.
+    # (If it is this OSD that refuses. The others have the usual failsafe ratio, and stop
+    # earlier with more than 2.5 GiB for each core and fewer than 11 PGs on it; it could
+    # have the 64 MiB then, and this step fails. Not with quickstart's 32 PGs.)
     c osd df | sed -n "s/^ *$prim /     osd.$prim: /p"
     RD eio large || fail "a read of 64 MiB that there is no space to write again"
     kill -0 "$pid" 2>/dev/null || fail "osd.$prim ended"

@@ -152,6 +152,32 @@ fresh() {
   done
   new_pool
 }
+# A client beside step $1: 60 MiB for each of 8 cores, then writes of 4 KiB until
+# beside_end. None may be dropped for want of room, and no OSD may say it is full
+# (the monitor's log has that, also if it was short; the OSDs' logs do not).
+said_full() {
+  local l
+  l=$(podman logs nvosd-mon 2>&1) && [[ $l == *osdmap* ]] || return 1
+  grep -c OSD_FULL <<<"$l" || true
+}
+beside_begin() {
+  full_before=$(said_full) || fail "$1: no log of the monitor"
+  coproc BESIDE { timeout 280 podman exec -i nvosd-mon python3 -I /tmp/pg-log-check.py nv3 beside beside 120; }
+  exec {bin}>&"${BESIDE[1]}" {bout}<&"${BESIDE[0]}"
+  beside=$BESIDE_PID
+  read -r -t 120 line <&$bout && [[ $line == ready ]] || fail "$1: the data beside it"
+}
+beside_end() {
+  local n
+  ! grep -h "no room for a write" build/osd*.log || fail "$1: a write beside it was dropped"
+  n=$(said_full) || fail "$1: no log of the monitor"
+  ((n == full_before)) || fail "$1: an OSD said it is full"
+  echo >&$bin
+  read -r -t 120 line <&$bout || fail "$1: the writes beside it"
+  wait $beside || fail "$1: the writes beside it"
+  exec {bin}>&- {bout}<&-
+  echo "     beside it: $line"
+}
 # All of a step's entries, whatever the number of PGs makes of the default.
 LONG=(--osd-min-pg-log-entries 8000 --osd-max-pg-log-entries 8000)
 new_pool
@@ -159,19 +185,10 @@ new_pool
 if [[ $WHAT == all || $WHAT == behind ]]; then
   stop "$X"
   py make behind 7000 || fail "writes"
-  # Beside it 60 MiB for each of 8 cores, and small writes: nobody may say "full" for these.
-  coproc BESIDE { timeout 280 podman exec -i nvosd-mon python3 -I /tmp/pg-log-check.py nv3 beside beside 120; }
-  exec {bin}>&"${BESIDE[1]}" {bout}<&"${BESIDE[0]}"
-  beside=$BESIDE_PID
-  read -r -t 120 line <&$bout && [[ $line == ready ]] || fail "behind: the data beside it"
+  beside_begin behind
   start "$X"
   wait_clean behind; large "$X" behind
-  echo >&$bin
-  read -r -t 120 line <&$bout || fail "behind: the writes beside it"
-  wait $beside || fail "behind: the writes beside it"
-  exec {bin}>&- {bout}<&-
-  echo "     beside it: $line"
-  ! grep -h "no room for a write" build/osd*.log || fail "behind: a write beside it was dropped"
+  beside_end behind
   scrub behind
   py check behind 7000 || fail "behind: objects"
   ok "an OSD that missed 7000 writes"
@@ -179,9 +196,11 @@ fi
 if [[ $WHAT == all || $WHAT == primary ]]; then
   stop "$X"
   py make primary 7000 || fail "writes"
-  affinity "$X"
+  beside_begin primary
+  affinity "$X"  # also for the client beside it: its writes ask the store with the large log
   start "$X"
   wait_clean primary; large "$X" primary
+  beside_end primary
   scrub primary
   py check primary 7000 || fail "primary: objects"
   ok "a primary that missed 7000 writes"
