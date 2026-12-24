@@ -19,7 +19,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
-[[ $WHAT =~ ^(moved|restarts|away|again|killed|all)$ ]] || { sed -n '2,19p' "$0"; exit 2; }
+[[ $WHAT =~ ^(moved|restarts|away|again|killed|all)$ ]] || { sed -n '2,18p' "$0"; exit 2; }
 D=${NVOSD_CLUSTER:-build/cluster}
 T=$(mktemp -d)
 # (Removals in many small steps, so that something can come in between.)
