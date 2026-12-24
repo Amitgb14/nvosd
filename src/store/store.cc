@@ -3831,8 +3831,10 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         for (size_t k = 0; k < miss.size(); ++k) {
           const Piece& pc = pieces[units[miss[k]][0]];
           note_crc(pc, raws[k]);
-          // Before the count goes: a block freed meanwhile drops its entry there.
-          if (opts.cache_bytes) cache.put(pc.disk(), got[k]);
+          // Before the count goes: a block freed meanwhile drops its entry
+          // there. (put() keeps nothing at a limit of 0; opts.cache_bytes is
+          // the store thread's, set_memory() changes it.)
+          cache.put(pc.disk(), got[k]);
           hand_out(units[miss[k]], got[k], pieces, bufs);
         }
       {
