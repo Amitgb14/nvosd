@@ -2,24 +2,28 @@
 # Copies of a PG on OSDs that no longer serve it (src/osd/strays.h): they go once
 # the PG is clean, and no copy goes that is needed. On a test cluster of three
 # nvosd OSDs (quickstart.sh --size 3), with pools of one, two and three copies:
-#   moved   an OSD goes out and comes in again; then all OSDs restart
-#   away    an OSD is down while the PGs that it had get clean elsewhere, and comes
-#           back out of use: it has the only copy of some, and old ones of others
-#   again   an OSD goes out and in, again and again while its PGs still move: old
-#           copies are in use again
-#   killed  SIGKILL of all OSDs, ten times, while PGs move: four times by recovery,
-#           then by backfill (the OSDs keep the options for short PG logs after)
-# After each: the stores have the copies that the map wants, and no others, of
-# every pool of the cluster, and every object can be read and is as written.
-# About six minutes.
-#   scripts/stray-check.sh [moved|away|again|killed|all]
+#   moved     an OSD goes out and comes in again
+#   restarts  old copies are there (made with osd_debug_no_purge_strays) when all
+#             OSDs restart, only the primary, or only the OSD with the old copy
+#   away      an OSD is down while the PGs that it had get clean elsewhere, and comes
+#             back out of use: it has the only copy of some, and old ones of others
+#   again     an OSD comes in again while it removes its copies
+#   killed    SIGKILL of all OSDs, 13 times: while PGs move by recovery and by
+#             backfill, and while copies are removed (the OSDs keep the options
+#             for short PG logs after)
+# After each: the stores have the PGs that the map wants, and no others, of every
+# pool of the cluster, and every object can be read and is as written. At the end
+# a deep scrub finds all copies the same. About ten minutes.
+#   scripts/stray-check.sh [moved|restarts|away|again|killed|all]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
-[[ $WHAT =~ ^(moved|away|again|killed|all)$ ]] || { sed -n '2,16p' "$0"; exit 2; }
+[[ $WHAT =~ ^(moved|restarts|away|again|killed|all)$ ]] || { sed -n '2,19p' "$0"; exit 2; }
 D=${NVOSD_CLUSTER:-build/cluster}
 T=$(mktemp -d)
-FAST=(--osd-heartbeat-interval 1 --osd-heartbeat-grace 6)
+# (Removals in many small steps, so that something can come in between.)
+FAST=(--osd-heartbeat-interval 1 --osd-heartbeat-grace 6 --osd-target-transaction-size 1)
+EXTRA=()  # options for a step
 c() { timeout 60 podman exec nvosd-mon ceph "$@"; }
 R() { timeout 100 podman exec nvosd-mon rados "$@"; }
 fail() { echo "FAIL $*"; exit 1; }
@@ -35,10 +39,11 @@ clean_up() {
 } >/dev/null 2>&1
 trap clean_up EXIT
 alive() { kill -0 "$(cat "build/osd$1.pid" 2>/dev/null)" 2>/dev/null; }
-start() { scripts/test-cluster.sh nvosd-start "$1" "${FAST[@]}" >/dev/null || fail "osd.$1 did not start"; }
+start() { scripts/test-cluster.sh nvosd-start "$1" "${FAST[@]}" "${EXTRA[@]}" >/dev/null || fail "osd.$1 did not start"; }
 stop() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; }
 each() { local o p=(); for o in "${OSDS[@]}"; do "$1" "$o" & p+=($!); done; for o in "${p[@]}"; do wait "$o" || fail "$1"; done; }
 # Until every PG (of pool $2) is clean, as reported on the map of now or a later one.
+# (Remapped only if there are too few OSDs that are in; else it is yet to move.)
 wait_clean() {
   local e s=
   e=$(c osd dump -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["epoch"])')
@@ -47,42 +52,62 @@ wait_clean() {
 import json, sys
 e, pool = int(sys.argv[1]), sys.argv[2]
 pgs = [p for p in json.load(sys.stdin)["pg_stats"] if not pool or p["pgid"].startswith(pool + ".")]
-bad = [p["pgid"] + " " + p["state"] for p in pgs
-       if p["state"] not in ("active+clean", "active+clean+remapped") or int(p["reported_epoch"]) < e]
+ok = lambda p: p["state"] == "active+clean" or p["state"] == "active+clean+remapped" and len(p["up"]) < len(p["acting"])
+bad = [p["pgid"] + " " + p["state"] for p in pgs if not ok(p) or int(p["reported_epoch"]) < e]
 print(bad[0] if bad else "clean" if pgs else "no PGs")' "$e" "${2:-}" || true)
     [[ $s == clean ]] && return
     sleep 1
   done
   fail "$1: not clean in time: $s"
 }
-# How many the OSDs have finished since they started.
-backfills() { local o; for o in "${OSDS[@]}"; do cat "build/osd$o.log"; done | grep -c "backfill done" || true; }
-# The copies in the stores against those of the map. Stops the OSDs, and starts them.
+# What the OSDs have logged since they started.
+logged() { local o; for o in "${OSDS[@]}"; do cat "build/osd$o.log"; done | grep -c "$1" || true; }
+backfills() { logged "backfill done"; }
+# Removals that began and did not end: under way, or given up.
+removals() { echo $(($(logged "removing our copy") - $(logged "our copy is removed"))); }
+until_more() {  # until $1 gives more than $2, for ten seconds at most
+  local _
+  for _ in $(seq 400); do (($("$1") > $2)) && return; sleep 0.02; done
+  return 1
+}
+# Compares the PGs in the stores with those of the map; $2: what may be.
+#   none     no others
+#   some     others, and there must be some (none may be missing)
+#   but:OSD  others, but not of PGs whose primary is that OSD
+# Stops the OSDs and starts them. Writes the others to $T/old: OSD, PG, primary.
 copies() {
-  sleep 8  # a removal takes some time
   c pg dump pgs -f json 2>/dev/null >"$T/pgs"
   c osd pool ls detail -f json >"$T/pools"
+  local o
   for o in "${OSDS[@]}"; do alive "$o" || fail "$1: osd.$o stopped"; done
   each stop
   for o in "${OSDS[@]}"; do
     build/nvosd/tools/store/nvosd-store "$D/osd/$o/block" list >"$T/list$o" || fail "$1: the store of osd.$o"
   done
-  python3 -I - "$T" "${OSDS[@]}" <<'P' || fail "$1: copies"
-import collections, json, sys
-t, osds = sys.argv[1], [int(o) for o in sys.argv[2:]]
+  python3 -I - "$T" "$2" "${OSDS[@]}" <<'P' || fail "$1: copies"
+import json, sys
+t, may, osds = sys.argv[1], sys.argv[2], [int(o) for o in sys.argv[3:]]
 names = {p["pool_id"]: p["pool_name"] for p in json.load(open(t + "/pools"))}
-want, has = collections.Counter(), collections.Counter()
-for p in json.load(open(t + "/pgs"))["pg_stats"]:
-    for o in set(p["up"]) | set(p["acting"]):
-        want[int(p["pgid"].split(".")[0]), o] += 1
-for o in osds:
-    for l in open(f"{t}/list{o}"):
-        if " <pgmeta> " in l:
-            has[int(l.split()[0]), o] += 1
+pgs = {p["pgid"]: p for p in json.load(open(t + "/pgs"))["pg_stats"]}
+want = {(p, o) for p in pgs for o in set(pgs[p]["up"]) | set(pgs[p]["acting"])}
+has = {(l.split()[-1], o) for o in osds for l in open(f"{t}/list{o}") if " <pgmeta> " in l}
+of = lambda s, pool, o: sum(1 for p, x in s if x == o and int(p.split(".")[0]) == pool)
 for pool in sorted(names):
     print(f"     {names[pool]}: PGs in the store/in the map:",
-          ", ".join(f"osd.{o} {has[pool, o]}/{want[pool, o]}" for o in osds))
-sys.exit(any(has[k] != want[k] for k in set(has) | set(want)))
+          ", ".join(f"osd.{o} {of(has, pool, o)}/{of(want, pool, o)}" for o in osds))
+missing, old = want - has, has - want
+primary = lambda p: pgs[p]["acting_primary"] if p in pgs else -1
+with open(t + "/old", "w") as f:
+    for p, o in sorted(old):
+        print(o, p, primary(p), file=f)
+if missing:
+    print("     missing:", *(f"{p} on osd.{o}" for p, o in sorted(missing)))
+bad = [x for x in sorted(old) if may == "none" or may == f"but:{primary(x[0])}"]
+if bad:
+    print("     old:", *(f"{p} on osd.{o}" for p, o in bad))
+if may == "some" and not old:
+    print("     no old copies")
+sys.exit(bool(missing or bad or (may == "some" and not old)))
 P
   each start
   wait_clean "$1, started again"
@@ -96,7 +121,28 @@ readback() {
   done
   echo "     read back: ${WROTE[1]}, ${WROTE[2]} and ${WROTE[3]} objects"
 }
-checked() { copies "$1"; readback "$1"; ok "$1"; }
+# (A removal takes some time.)
+checked() { sleep "${2:-8}"; copies "$1" none; readback "$1"; ok "$1"; }
+stamps() { c pg dump pgs -f json 2>/dev/null | python3 -I -c '
+import json, sys
+pools = {str(p["pool_id"]) for p in json.load(open(sys.argv[1])) if p["pool_name"].startswith("stray")}
+for p in json.load(sys.stdin)["pg_stats"]:
+    if p["pgid"].split(".")[0] in pools:
+        print(p["pgid"], p["last_deep_scrub_stamp"], p["state"], p["stat_sum"]["num_scrub_errors"])' "$T/pools"; }
+deep_scrub() {
+  local p rest left
+  stamps >"$T/before"
+  while read -r p rest; do c pg deep-scrub "$p" >/dev/null 2>&1; done <"$T/before"
+  for _ in $(seq 100); do
+    stamps >"$T/after"
+    if grep -v ' 0$' "$T/after" || grep inconsistent "$T/after"; then fail "$1: deep scrub"; fi
+    # Those whose stamp is the old one.
+    left=$(awk 'NR == FNR {b[$1] = $2; next} b[$1] == $2' "$T/before" "$T/after" | wc -l)
+    ((left)) || { ok "$1: deep scrub of $(wc -l <"$T/after") PGs, no errors"; return; }
+    sleep 1
+  done
+  fail "$1: $left PGs without a deep scrub in time"
+}
 
 drop_pools >/dev/null 2>&1 || true
 c config set global mon_allow_pool_size_one true >/dev/null
@@ -117,8 +163,43 @@ O=${OSDS[0]}
 if [[ $WHAT == all || $WHAT == moved ]]; then
   c osd out "$O" 2>/dev/null; wait_clean "moved: out"
   c osd in "$O" 2>/dev/null; wait_clean "moved: in"
-  checked "moved"  # (this restarts them all)
-  checked "moved, and all restarted"
+  checked "moved"
+fi
+
+# Moves PGs, and the old copies stay: the OSDs run with an option for that.
+old_copies() {
+  each stop
+  EXTRA=(--osd-debug-no-purge-strays true)
+  each start
+  c osd out "$O" 2>/dev/null; wait_clean "$1: out"
+  c osd in "$O" 2>/dev/null; wait_clean "$1: in"
+  copies "$1: old copies made" some
+}
+if [[ $WHAT == all || $WHAT == restarts ]]; then
+  old_copies "all restarted"
+  each stop; EXTRA=(); each start; wait_clean "all restarted"
+  checked "all restarted"
+
+  old_copies "the primary restarted"
+  P=$(awk '{print $3}' "$T/old" | sort | uniq -c | sort -rn | awk 'NR == 1 {print $2}')
+  n=$(awk -v p="$P" '$3 == p' "$T/old" | wc -l)
+  stop "$P"; EXTRA=(); start "$P"; wait_clean "the primary restarted"
+  sleep 8
+  EXTRA=(--osd-debug-no-purge-strays true)
+  copies "the primary restarted" "but:$P"
+  readback "the primary restarted"
+  ok "the primary restarted (osd.$P): $n old copies of its PGs went, $(wc -l <"$T/old") of others stayed"
+  each stop; EXTRA=(); each start; wait_clean "the primary restarted, then all"
+  checked "the primary restarted, then all"
+
+  # The primaries restart first, without the OSD that has the old copies.
+  old_copies "the stray restarted"
+  S=$(awk '{print $1}' "$T/old" | sort | uniq -c | sort -rn | awk 'NR == 1 {print $2}')
+  stop "$S"; c osd down "$S" 2>/dev/null
+  EXTRA=()
+  for o in "${OSDS[@]}"; do [[ $o == "$S" ]] || { stop "$o"; start "$o"; }; done
+  start "$S"; wait_clean "the stray restarted"
+  checked "the stray restarted"
 fi
 
 if [[ $WHAT == all || $WHAT == away ]]; then
@@ -132,18 +213,27 @@ if [[ $WHAT == all || $WHAT == away ]]; then
 fi
 
 if [[ $WHAT == all || $WHAT == again ]]; then
+  under_way=0
   for i in 1 2 3 4 5 6 7 8; do
     o=${OSDS[i % 3]}
-    c osd out "$o" 2>/dev/null; sleep "$((RANDOM % 3)).$((RANDOM % 10))"
-    c osd in "$o" 2>/dev/null; sleep "$((RANDOM % 2)).$((RANDOM % 10))"
+    # Its PGs move away, and it removes its copies: then it gets the PGs back.
+    n=$(removals)
+    c osd out "$o" 2>/dev/null
+    until_more removals "$n" && under_way=$((under_way + 1))
+    c osd in "$o" 2>/dev/null
+    ((i % 2)) || wait_clean "again, round $i"
   done
   wait_clean "again"
-  checked "again"
+  sleep 8
+  given_up=$(removals)
+  echo "     rounds with a removal under way: $under_way of 8; removals given up, as the copy was in use again: $given_up"
+  ((given_up > 0)) || fail "again: no copy was in use again while it was removed"
+  checked "again" 0
 fi
 
 if [[ $WHAT == all || $WHAT == killed ]]; then
-  before=0 after=0
-  for i in 1 2 3 4 5 6 7 8 9 10; do
+  before=0 after=0 cut=0
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13; do
     if ((i == 5)); then
       # Until now a PG's log had all its objects: moves were recovery. With short
       # logs, which need writes to get so, they are backfills.
@@ -156,23 +246,27 @@ if [[ $WHAT == all || $WHAT == killed ]]; then
       for s in 1 2 3; do R -p stray$s bench 3 write -b 4096 -t 16 --run-name short >/dev/null 2>&1 || fail "killed: writes"; done
     fi
     c osd in "${OSDS[(i + 2) % 3]}" 2>/dev/null; c osd out "${OSDS[i % 3]}" 2>/dev/null
-    if ((i > 4 && i % 2 == 0)); then  # as soon as the first of the backfills is done
-      n=$(backfills)
-      for _ in $(seq 500); do (($(backfills) > n)) && break; sleep 0.02; done
+    if ((i > 10)); then  # as soon as a copy is being removed
+      until_more removals "$(removals)" || true
+    elif ((i > 4 && i % 2 == 0)); then  # as soon as the first of the backfills is done
+      until_more backfills "$(backfills)" || true
     else
       sleep "$((RANDOM % 4)).$((RANDOM % 9 + 1))"
     fi
     for o in "${OSDS[@]}"; do kill -9 "$(cat "build/osd$o.pid")"; done
     for o in "${OSDS[@]}"; do while alive "$o"; do sleep 0.02; done; done
     before=$((before + $(backfills)))
+    ((i <= 10)) || cut=$((cut + $(removals)))
     each start
     # Every other time the next move comes while they still peer.
-    ((i % 2)) || { wait_clean "killed, round $i"; after=$((after + $(backfills))); }
+    ((i % 2 && i < 10)) || { wait_clean "killed, round $i"; after=$((after + $(backfills))); }
   done
   for o in "${OSDS[@]}"; do c osd in "$o" 2>/dev/null; done
   wait_clean "killed"
-  echo "     backfills done before a kill: $before; that a kill had left to do: $after"
+  echo "     backfills done before a kill: $before; that a kill had left to do: $after; removals under way at a kill: $cut"
   ((before > 0 && after > 0)) || fail "killed: no kill was in the middle of the backfills"
+  ((cut > 0)) || fail "killed: no kill was in the middle of a removal"
   checked "killed"
 fi
+deep_scrub "$WHAT"
 echo "stray check passed"
