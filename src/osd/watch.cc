@@ -113,6 +113,16 @@ void WatchRegistry::seen(const hobject_t& oid, const entity_name_t& who, uint64_
       it->second.last_seen = Clock::now();
 }
 
+// Not a part of the message's buffer, which would all stay with it.
+ceph::bufferlist WatchRegistry::copy_of(const ceph::bufferlist& bl) {
+  ceph::bufferlist copy;
+  if (bl.length()) {
+    copy.append(bl);
+    copy.rebuild();
+  }
+  return copy;
+}
+
 void WatchRegistry::notify(const hobject_t& oid, const entity_name_t& who, const NotifyReq& nr,
                            uint64_t version, std::shared_ptr<net::Msgr2Conn> conn) {
   auto n = std::make_shared<Notify>();
@@ -122,7 +132,8 @@ void WatchRegistry::notify(const hobject_t& oid, const entity_name_t& who, const
   n->version = version;
   n->notifier_gid = who.num();
   n->oid = oid;
-  n->payload = nr.payload;
+  n->payload = copy_of(nr.payload);
+  notify_bytes_ += n->bytes = n->payload.length();
   notifies_[n->notify_id] = n;
   if (auto ow = watches_.find(oid); ow != watches_.end()) {
     for (auto& [k, w] : ow->second) {
@@ -159,7 +170,10 @@ void WatchRegistry::ack(const hobject_t& oid, const entity_name_t& who, const No
       ++p;
       continue;
     }
-    n.replies[{who.num(), p->first}] = a.reply;
+    if (notify_bytes_ + a.reply.length() > kMostBytes) return;
+    auto& reply = n.replies[{who.num(), p->first}] = copy_of(a.reply);
+    n.bytes += reply.length();
+    notify_bytes_ += reply.length();
     p = n.pending.erase(p);
   }
   if (n.pending.empty()) complete(n, false);
@@ -181,6 +195,7 @@ void WatchRegistry::complete(Notify& n, bool timed_out) {
     if (timed_out) reply->return_code = -ETIMEDOUT;
     c->send(std::move(reply));
   }
+  notify_bytes_ -= n.bytes;
   uint64_t id = n.notify_id;
   notifies_.erase(id);  // may free n
 }
@@ -210,7 +225,7 @@ std::optional<entity_addr_t> WatchRegistry::address_of(const hobject_t& oid,
   return std::nullopt;
 }
 
-void WatchRegistry::sweep() {
+void WatchRegistry::sweep(const ToldToWait& told_to_wait) {
   auto now = Clock::now();
   std::vector<std::pair<hobject_t, Key>> gone;
   for (auto& [oid, ws] : watches_)
@@ -218,6 +233,8 @@ void WatchRegistry::sweep() {
       // One that never pings was last heard of when it registered: its time
       // to reconnect starts when its connection closes (now, at the latest).
       if (!w.will_ping && !w.connected() && !std::exchange(w.closed_seen, true)) w.last_seen = now;
+      if (told_to_wait && w.will_ping)
+        if (auto c = w.conn.lock(); c && !c->closed() && told_to_wait(*c, oid)) w.last_seen = now;
       if (w.stale(now) && (!w.connected() || w.will_ping)) gone.emplace_back(oid, k);
     }
   for (auto& [oid, k] : gone) {
@@ -262,7 +279,11 @@ void WatchRegistry::drop_blocklisted(const OSDMap& map, const InPg& in_pg) {
 
 void WatchRegistry::discard(const InPg& in_pg) {
   std::erase_if(watches_, [&](auto& kv) { return in_pg(kv.first); });
-  std::erase_if(notifies_, [&](auto& kv) { return in_pg(kv.second->oid); });  // and its timer's
+  std::erase_if(notifies_, [&](auto& kv) {  // and its timer's
+    if (!in_pg(kv.second->oid)) return false;
+    notify_bytes_ -= kv.second->bytes;
+    return true;
+  });
 }
 
 }  // namespace nvosd::osd

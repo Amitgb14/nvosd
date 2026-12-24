@@ -10,7 +10,9 @@
 #include <random>
 #include <set>
 #include <string>
+#include <type_traits>
 
+#include "osd/backoff.h"
 #include "osd/held.h"
 #include "osd/read_repair.h"
 #include "rt/reactor.h"
@@ -34,6 +36,8 @@ struct Op {
   uint64_t seq = 0;  // (as Osd::dispatch_op gives it)
   int epoch = 0;     // the interval it was sent in
   bool ack = false;  // a read that may overtake (WatchRegistry::may_overtake)
+  std::shared_ptr<bool> sent_again = nullptr;  // (AcceptedOp's)
+  int attempt = 0;                             // how often its client has sent it
 };
 Op an_ack(int id, std::string oid) {
   Op op{id, std::move(oid), true};
@@ -42,6 +46,7 @@ Op an_ack(int id, std::string oid) {
 }
 using Held = HeldOps<std::string, Op>;
 using Ids = std::vector<int>;
+using TestBackoffs = Backoffs<Conn, int, std::string>;
 
 // One PG, with what Osd::dispatch_op, execute, recover_held, run_held and
 // PG::do_recover_object, scrub_loop and repair_unreadable do to it, in the same
@@ -84,14 +89,109 @@ struct Pg {
       dropped.push_back(op.id);
       return;
     }
+    if (!op.sent_again) {
+      op.sent_again = std::make_shared<bool>(false);
+      std::erase_if(accepted, [](auto& a) { return a.sent_again.expired(); });
+      accepted.push_back({op.conn, op.oid, op.sent_again});
+    }
+    if (*op.sent_again || backoffs.blocks(op.conn.get(), 0, op.oid)) return;
     if (!op.seq) op.seq = ++last_seq;
     if (!op.epoch) op.epoch = interval;
     if (held.must_wait_for_pg(active && !laggy)) {
+      if (back_off(op, nullptr)) return;
       held.hold(std::move(op));
       return;
     }
     rt::spawn(execute(std::move(op)));
   }
+  void answer(const Op& op) {
+    answered.push_back(op.id);
+    if (on_answer) on_answer(op);
+  }
+  // As Osd::back_off, tell_to_wait, hand_back_held, release_backoffs and
+  // client_closed. Without tight, no client is told to wait.
+  bool back_off(const Op& op, const std::string* oid) {
+    return tight && tight() && tell_to_wait(op.conn, oid);
+  }
+  bool tell_to_wait(std::shared_ptr<Conn> conn, const std::string* oid) {
+    TestBackoffs::Backoff n;
+    n.conn = conn;
+    n.pg = 0;
+    const bool crowded = oid && backoffs.crowded(conn.get(), 0), one = oid && !crowded;
+    crowds += crowded;
+    n.begin = one ? *oid : "";
+    n.end = one ? *oid : "~";
+    if (!one)
+      for (auto& o : backoffs.join(conn.get(), 0)) {
+        tell(o, false);
+        ++joined;
+        if (crowded) n.objects.insert(o.begin);
+      }
+    if (crowded) n.objects.insert(*oid);
+    const auto* added = backoffs.add(n);
+    if (!added) return false;
+    const auto b = *added;
+    for (auto& a : accepted)
+      if (auto s = a.sent_again.lock(); s && a.conn == conn && b.contains(0, a.oid)) *s = true;
+    held.drop_if([&](const Op& o) { return o.conn == conn && b.contains(0, o.oid); });
+    tell(b, true);
+    return true;
+  }
+  void hand_back_held() {
+    std::vector<Op> all;
+    held.for_each([&](const Op& o) {
+      if (!active || laggy || missing.count(o.oid)) all.push_back(o);
+    });
+    for (auto& o : all)
+      if (!o.conn->closed && !backoffs.blocks(o.conn.get(), 0, o.oid))
+        tell_to_wait(o.conn, active && !laggy ? &o.oid : nullptr);
+  }
+  void release_backoffs(const std::string* oid = nullptr) {
+    const PgNow now{true, active && !laggy, held.must_wait_for_pg(true)};
+    auto ready = [&](const TestBackoffs::Backoff& b) {
+      return backoffs.may_go_on(b, 0, now, [this](auto& o) { return missing.count(o) > 0; },
+                                [this](auto& o) { return held.any_for(o); });
+    };
+    for (auto& b : oid ? backoffs.release(0, *oid, ready) : backoffs.release(0, ready)) tell(b, false);
+    if (!now.serves) return;
+    auto go_on = [&](const std::string& o) {
+      if (missing.count(o)) recover_for_clients(o, false);
+    };
+    if (!oid)
+      for (auto& o : backoffs.waited_for(0)) go_on(o);
+    else if (backoffs.waits_for(0, *oid))
+      go_on(*oid);
+  }
+  void release_soon(const std::string* oid = nullptr) {
+    if (!backoffs.any_in(0)) return;
+    if (oid) release_objects.insert(*oid);
+    else release_pg = true;
+    if (std::exchange(release_posted, true)) return;
+    r.post([this] {
+      release_posted = false;
+      if (std::exchange(release_pg, false)) release_backoffs();
+      for (auto& o : std::exchange(release_objects, {})) release_backoffs(&o);
+    });
+  }
+  struct Accepted {
+    std::shared_ptr<Conn> conn;
+    std::string oid;
+    std::weak_ptr<bool> sent_again;
+  };
+  std::vector<Accepted> accepted;
+  RecoveryLoops<std::string> loops;
+  std::set<std::string> release_objects;
+  bool release_pg = false, release_posted = false;
+  int crowds = 0, joined = 0;
+  void client_closed(const Conn* c) {
+    held.drop_if([c](const Op& o) { return o.conn.get() == c; });
+    backoffs.forget(c);
+  }
+  TestBackoffs backoffs{1, 2, 2};  // (at most two objects for a client)
+  std::function<bool()> tight;
+  std::function<void(const TestBackoffs::Backoff&, bool block)> tell;
+  std::function<void(const Op&)> on_answer;
+
   struct Began {
     Pg* pg;
     Held::Running r;
@@ -126,7 +226,7 @@ struct Pg {
       dispatch(std::move(op));
     };
     auto answer_logged = [&]() -> rt::Task<void> {
-      if (co_await replicated(op.id)) answered.push_back(op.id);
+      if (co_await replicated(op.id)) answer(op);
       else again();
     };
     const int began_in = interval;
@@ -138,7 +238,9 @@ struct Pg {
     const bool miss = missing.count(oid);
     const bool passes = op.ack && !miss && scrub_blocks(oid);
     if (!passes && held.must_wait_for(oid, miss || (!op.read && scrub_blocks(oid)))) {
-      if (held.hold(oid, std::move(op)) && miss) rt::spawn(recover_held(oid));
+      const bool first = miss && !waited_for(oid);
+      if (!miss || !back_off(op, &oid)) held.hold(oid, std::move(op));
+      if (miss) recover_for_clients(oid, first);
       co_return;
     }
     began.begin();
@@ -165,6 +267,10 @@ struct Pg {
     if (logged(op)) {
       lock.unlock();
       co_await answer_logged();
+      co_return;
+    }
+    if (*op.sent_again) {
+      lock.unlock();
       co_return;
     }
     int res = 0;
@@ -213,33 +319,44 @@ struct Pg {
       co_await w->done.wait();
       ok = !w->cancelled;
       if (pipelined) {
-        if (ok) answered.push_back(op.id);
+        if (ok) answer(op);
         else again();
         co_return;
       }
     }
     lock.unlock();
-    if (ok) answered.push_back(op.id);
+    if (ok) answer(op);
     else again();
   }
-  rt::Task<void> recover_held(std::string oid) {
+  bool waited_for(const std::string& oid) const { return held.any_for(oid) || backoffs.waits_for(0, oid); }
+  void recover_for_clients(const std::string& oid, bool first) {
+    if (!first && loops.any(oid, interval)) return;
+    rt::spawn(recover_held(oid, loops.begin(oid, interval)));
+  }
+  rt::Task<void> recover_held(std::string oid, uint64_t loop) {
     ++recoveries;
     const int began = interval;
-    auto waits = [&] { return began == interval && held.any_for(oid); };
+    auto waits = [&] { return began == interval && loops.runs(oid, loop) && waited_for(oid); };
     auto is_missing = [&] { return missing.count(oid) > 0; };
     auto once = [&]() -> rt::Task<void> { ++tries; co_await recover(oid); };
     auto pause = [&](std::chrono::microseconds d) { return sleep(d); };
-    if (co_await recover_for_held(waits, is_missing, once, pause)) object_readable(oid);
+    const bool there = co_await recover_for_held(waits, is_missing, once, pause);
+    loops.end(oid, loop);
+    if (there) object_readable(oid);
   }
   void object_readable(std::string oid) {
-    if (!held.any_for(oid)) return;
-    r.post([this, oid] {
-      for (auto& op : held.take(oid)) dispatch(std::move(op));
-    });
+    if (held.any_for(oid))
+      r.post([this, oid] {
+        for (auto& op : held.take(oid)) dispatch(std::move(op));
+        release_soon(&oid);
+      });
+    else
+      release_soon(&oid);
   }
   void pg_readable() {
     r.post([this] {
       for (auto& op : held.take_all()) dispatch(std::move(op));
+      release_soon();
     });
   }
 
@@ -439,6 +556,178 @@ TEST(Held, TriedAgainWithAPause) {
     const int before = pg.tries;
     co_await pg.sleep(60s);
     EXPECT_EQ(pg.tries, before);
+  });
+}
+
+// ---- the same for a client that was told to wait: nothing is held for it here
+
+// A client that hears at once, and knows that it is to wait.
+struct Waiting {
+  explicit Waiting(Pg& p) : pg(p) {
+    pg.tight = [this] { return is_tight; };
+    pg.tell = [this](const TestBackoffs::Backoff& b, bool block) {
+      ++(block ? told : go);
+      if (!block) return;
+      pg.r.post([this, id = b.id, conn = b.conn] {
+        if (TestBackoffs::Backoff out; pg.backoffs.ack(conn.get(), id, &out)) pg.tell(out, false);
+      });
+    };
+  }
+  Op op(int id, std::string oid, std::shared_ptr<Conn> c) {
+    Op o{id, std::move(oid)};
+    o.conn = std::move(c);
+    return o;
+  }
+  Pg& pg;
+  bool is_tight = true;
+  int told = 0, go = 0;
+  const std::shared_ptr<Conn> a = std::make_shared<Conn>(), b = std::make_shared<Conn>();
+};
+
+TEST(Waited, RecoveredForAClientThatWaits) {
+  run([](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+    Waiting w(pg);
+    pg.missing = {"a"};
+    pg.dispatch(w.op(1, "a", w.a));
+    EXPECT_EQ(pg.held.size(), 0u);
+    co_await pg.sleep(1ms);
+    EXPECT_EQ(w.told, 1);
+    EXPECT_EQ(w.go, 1);
+    EXPECT_TRUE(pg.missing.empty());
+    EXPECT_EQ(pg.recoveries, 1);
+    EXPECT_TRUE(pg.loops.empty());
+  });
+}
+
+// An OSD of the PG is full in the map: recovery stops, with the try that is under way
+// (PG::stop_recovery_if_full()), and does not come back.
+TEST(Waited, RecoveryIsDeferred) {
+  run([](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+    Waiting w(pg);
+    pg.missing = {"a"};
+    pg.dispatch(w.op(1, "a", w.a));
+    co_await pg.sleep(50us);
+    ++pg.rec_gen;
+    co_await pg.sleep(50ms);
+    EXPECT_EQ(w.go, 0);
+    co_await pg.sleep(60ms);
+    EXPECT_EQ(w.go, 1);
+    EXPECT_TRUE(pg.missing.empty());
+    EXPECT_EQ(pg.recoveries, 1);
+    EXPECT_EQ(pg.tries, 2);
+  });
+}
+
+// The op was held, and is handed back while its loop sleeps between two tries.
+TEST(Waited, HandedBackDuringThePause) {
+  run([](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+    Waiting w(pg);
+    w.is_tight = false;
+    pg.missing = pg.unfound = {"a"};
+    pg.dispatch(w.op(1, "a", w.a));
+    co_await pg.sleep(50ms);
+    EXPECT_EQ(pg.held.size(), 1u);
+    EXPECT_EQ(pg.tries, 1);
+    pg.hand_back_held();
+    EXPECT_EQ(pg.held.size(), 0u);
+    EXPECT_EQ(w.told, 1);
+    pg.unfound.clear();
+    co_await pg.sleep(60ms);
+    EXPECT_EQ(w.go, 1);
+    EXPECT_EQ(pg.tries, 2);
+    EXPECT_EQ(pg.recoveries, 1);
+  });
+}
+
+// Two clients, and one loop, until the last of them is gone. One that comes while it
+// still sleeps does not wait for that.
+TEST(Waited, OneLoopForAllClients) {
+  run([](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+    Waiting w(pg);
+    pg.missing = pg.unfound = {"a"};
+    pg.dispatch(w.op(1, "a", w.a));
+    pg.dispatch(w.op(2, "a", w.b));
+    w.is_tight = false;
+    pg.dispatch(w.op(3, "a", std::make_shared<Conn>()));  // held
+    co_await pg.sleep(20s);
+    EXPECT_EQ(w.told, 2);
+    EXPECT_EQ(pg.recoveries, 1);
+    EXPECT_LT(pg.tries, 10);
+    pg.held.clear();
+    pg.client_closed(w.a.get());
+    int tries = pg.tries;
+    co_await pg.sleep(11s);
+    EXPECT_GT(pg.tries, tries);  // for the other one
+    pg.client_closed(w.b.get());
+    tries = pg.tries;
+    w.is_tight = true;
+    pg.dispatch(w.op(4, "a", std::make_shared<Conn>()));
+    EXPECT_EQ(pg.recoveries, 2);
+    EXPECT_EQ(pg.tries, tries + 1);
+    pg.unfound.clear();
+    co_await pg.sleep(110ms);  // (its pause is short again)
+    EXPECT_EQ(w.go, 1);
+    EXPECT_EQ(pg.tries, tries + 2);
+    co_await pg.sleep(30s);
+    EXPECT_EQ(pg.tries, tries + 2);
+    EXPECT_TRUE(pg.loops.empty());
+  });
+}
+
+TEST(Waited, EndsWithTheLastClient) {
+  run([](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+    Waiting w(pg);
+    pg.missing = pg.unfound = {"a"};
+    pg.dispatch(w.op(1, "a", w.a));
+    co_await pg.sleep(1s);
+    pg.client_closed(w.a.get());
+    const int tries = pg.tries;
+    co_await pg.sleep(60s);
+    EXPECT_EQ(pg.tries, tries);
+    EXPECT_TRUE(pg.loops.empty());
+  });
+}
+
+// The interval changes, and we stay the primary: the client goes on waiting, as the
+// object is still missing. Its recovery begins again with the PG.
+TEST(Waited, IntervalChange) {
+  run([](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+    Waiting w(pg);
+    pg.missing = pg.unfound = {"a"};
+    pg.dispatch(w.op(1, "a", w.a));
+    co_await pg.sleep(1s);
+    pg.new_interval(true);
+    int tries = pg.tries;
+    co_await pg.sleep(20s);
+    EXPECT_EQ(pg.tries, tries);  // it ended
+    pg.unfound.clear();
+    pg.activate();
+    co_await pg.sleep(1ms);
+    EXPECT_EQ(w.told, 1);
+    EXPECT_EQ(w.go, 1);
+    EXPECT_EQ(pg.tries, tries + 1);
+    EXPECT_EQ(pg.recoveries, 2);
+  });
+}
+
+// So many objects that the client waits with the whole PG: each of them is recovered,
+// also the one that was too many.
+TEST(Waited, WithTheWholePg) {
+  run([](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+    Waiting w(pg);
+    pg.missing = pg.unfound = {"a", "b", "c"};
+    for (auto& o : {"a", "b", "c"}) pg.dispatch(w.op(1, o, w.a));
+    EXPECT_EQ(pg.crowds, 1);
+    EXPECT_EQ(pg.backoffs.size(), 1u);
+    EXPECT_EQ(pg.backoffs.waited_for(0), (std::vector<std::string>{"a", "b", "c"}));
+    co_await pg.sleep(50ms);
+    pg.unfound.clear();
+    co_await pg.sleep(1ms);
+    EXPECT_EQ(pg.missing.size(), 3u);
+    co_await pg.sleep(110ms);
+    EXPECT_TRUE(pg.missing.empty());
+    EXPECT_TRUE(pg.backoffs.empty());
+    EXPECT_EQ(pg.recoveries, 3);
   });
 }
 
@@ -1236,6 +1525,495 @@ TEST(HeldModel, RandomSteps) {
     });
   }
   EXPECT_GT(scrubbed, 1000);
+}
+
+// ------------------------------------------------------------- backoff.h
+
+TestBackoffs::Backoff backoff(std::shared_ptr<Conn> c, int pg, std::string begin, std::string end = "",
+                             uint32_t map = 0, std::set<std::string> objects = {}) {
+  TestBackoffs::Backoff b;
+  b.conn = std::move(c);
+  b.pg = pg;
+  b.end = end.empty() ? begin : end;
+  b.begin = std::move(begin);
+  b.map = map;
+  b.objects = std::move(objects);
+  return b;
+}
+
+TEST(Backoff, OnlyThatClientPgAndRange) {
+  TestBackoffs b(1, 4);
+  auto x = std::make_shared<Conn>(), y = std::make_shared<Conn>();
+  EXPECT_FALSE(b.blocks(x.get(), 0, "m"));
+  EXPECT_EQ(b.add(backoff(x, 0, "m"))->id, 1u);
+  EXPECT_EQ(b.add(backoff(x, 1, "c", "f"))->id, 5u);
+  EXPECT_TRUE(b.blocks(x.get(), 0, "m"));
+  for (auto o : {"l", "n", "", "mm"}) EXPECT_FALSE(b.blocks(x.get(), 0, o)) << o;
+  EXPECT_FALSE(b.blocks(y.get(), 0, "m"));
+  EXPECT_FALSE(b.blocks(x.get(), 1, "m"));
+  for (auto o : {"c", "d", "eee"}) EXPECT_TRUE(b.blocks(x.get(), 1, o)) << o;
+  for (auto o : {"b", "f", "g"}) EXPECT_FALSE(b.blocks(x.get(), 1, o)) << o;
+  EXPECT_FALSE(b.add(backoff(x, 0, "m")));  // it has that one
+  EXPECT_FALSE(b.add(backoff(x, 1, "c", "z")));
+  EXPECT_TRUE(b.add(backoff(y, 0, "m")));
+  EXPECT_TRUE(b.any_in(0));
+  EXPECT_FALSE(b.any_in(2));
+  b.forget(y.get());
+  EXPECT_EQ(b.size(), 2u);
+  b.forget(x.get());
+  EXPECT_TRUE(b.empty());
+  EXPECT_FALSE(b.any_in(0));
+}
+
+// A client has one list of ids for its connection, whichever core they are from.
+// (With the same id twice, Ceph's client never sends what the second one held.)
+TEST(Backoff, IdsOfAllCoresDiffer) {
+  std::set<uint64_t> ids;
+  auto x = std::make_shared<Conn>();
+  for (unsigned core = 0; core < 3; ++core) {
+    TestBackoffs b(core, 3);
+    for (int pg = 0; pg < 10; ++pg) EXPECT_TRUE(ids.insert(b.add(backoff(x, pg, "", "~"))->id).second);
+  }
+  // As the OSD makes them: without a core, there are none.
+  EXPECT_FALSE(std::is_default_constructible_v<TestBackoffs>);
+}
+
+// It goes on only once it has acknowledged, in whichever order that and the end
+// come; until then what comes is dropped.
+TEST(Backoff, NotBeforeTheAck) {
+  auto x = std::make_shared<Conn>(), y = std::make_shared<Conn>();
+  TestBackoffs::Backoff out;
+  auto yes = [](auto&) { return true; };
+  auto no = [](auto&) { return false; };
+  for (std::string end : {"", "z"}) {
+    TestBackoffs b(0, 1);
+    uint64_t id = b.add(backoff(x, 0, "m", end))->id;
+    EXPECT_TRUE(b.release(yes).empty());
+    EXPECT_TRUE(b.blocks(x.get(), 0, "m"));
+    EXPECT_FALSE(b.ack(y.get(), id, &out));  // another client's
+    EXPECT_FALSE(b.ack(x.get(), id + 1, &out));
+    EXPECT_TRUE(b.release(no).empty());  // over once is over
+    EXPECT_TRUE(b.ack(x.get(), id, &out));
+    EXPECT_EQ(out.id, id);
+    EXPECT_FALSE(b.blocks(x.get(), 0, "m"));
+    EXPECT_FALSE(b.ack(x.get(), id, &out));  // twice
+
+    id = b.add(backoff(x, 0, "m", end))->id;
+    EXPECT_FALSE(b.ack(x.get(), id, &out));
+    EXPECT_TRUE(b.release(no).empty());
+    EXPECT_TRUE(b.blocks(x.get(), 0, "m"));
+    EXPECT_EQ(b.release(yes).size(), 1u);
+    EXPECT_TRUE(b.empty());
+    EXPECT_TRUE(b.release(yes).empty());
+  }
+}
+
+// Which are looked at: for one object, for one PG.
+TEST(Backoff, ReleaseOnlyWhatChanged) {
+  TestBackoffs b(0, 1);
+  auto x = std::make_shared<Conn>(), y = std::make_shared<Conn>();
+  TestBackoffs::Backoff out;
+  for (auto& c : {x, y})
+    for (int pg : {0, 1})
+      for (auto o : {"a", "b"}) b.ack(c.get(), b.add(backoff(c, pg, o))->id, &out);
+  int looked = 0;
+  auto yes = [&](auto&) { return ++looked > 0; };
+  EXPECT_EQ(b.release(0, "a", yes).size(), 2u);
+  EXPECT_EQ(looked, 2);
+  EXPECT_TRUE(b.release(0, "a", yes).empty());
+  EXPECT_TRUE(b.release(7, yes).empty());
+  EXPECT_EQ(b.release(1, yes).size(), 4u);
+  EXPECT_EQ(looked, 6);
+  EXPECT_EQ(b.size(), 2u);
+}
+
+// What clients can make us keep is limited, whether they acknowledge or not.
+// Then there is one for the PG, and none for its objects.
+TEST(Backoff, OneForAllAboveANumber) {
+  for (int acks : {0, 2, 4}) {
+    TestBackoffs b(0, 1, 4);
+    auto x = std::make_shared<Conn>(), y = std::make_shared<Conn>();
+    TestBackoffs::Backoff out;
+    const std::set<std::string> objects{"a", "b", "c", "d"};
+    std::set<uint64_t> ids;
+    for (auto& o : objects) {
+      EXPECT_FALSE(b.crowded(x.get(), 0));
+      const auto id = b.add(backoff(x, 0, o))->id;
+      if (int(ids.size()) < acks) b.ack(x.get(), id, &out);
+      ids.insert(id);
+    }
+    const auto others = b.add(backoff(y, 0, "a"))->id;
+    const auto elsewhere = b.add(backoff(x, 1, "a"))->id;
+    b.ack(x.get(), elsewhere, &out);
+    EXPECT_TRUE(b.crowded(x.get(), 0));
+    EXPECT_FALSE(b.crowded(x.get(), 1));
+    EXPECT_FALSE(b.crowded(y.get(), 0));
+    EXPECT_FALSE(b.add(backoff(x, 0, "", "~")));  // not both
+    b.release(0, "a", [](auto&) { return true; });  // (over; told at once if it was acknowledged)
+    const auto ended = b.join(x.get(), 0);
+    EXPECT_EQ(ended.size(), acks ? 3u : 4u);
+    for (auto& e : ended) {
+      EXPECT_TRUE(ids.count(e.id));
+      EXPECT_FALSE(b.ack(x.get(), e.id, &out));  // its ack, if it comes now, is for nothing
+    }
+    EXPECT_TRUE(b.join(x.get(), 0).empty());
+    EXPECT_FALSE(b.crowded(x.get(), 0));
+    const auto all = b.add(backoff(x, 0, "", "~", 0, objects))->id;
+    EXPECT_FALSE(b.add(backoff(x, 0, "a")));  // not both, and not twice
+    EXPECT_FALSE(b.add(backoff(x, 0, "", "~")));
+    for (auto o : {"a", "e"}) EXPECT_TRUE(b.blocks(x.get(), 0, o));
+    EXPECT_FALSE(b.keeps(x.get(), 0, "e"));  // it does not know yet
+    b.ack(x.get(), all, &out);
+    EXPECT_TRUE(b.keeps(x.get(), 0, "e"));
+    EXPECT_FALSE(b.keeps(y.get(), 0, "e"));
+    EXPECT_TRUE(b.keeps(x.get(), 1, "a"));
+    EXPECT_FALSE(b.keeps(x.get(), 1, "b"));
+    // It goes on when half of the objects are there.
+    std::set<std::string> missing = objects;
+    auto there = [&](std::string o) {
+      missing.erase(o);
+      auto go = b.release(0, o, [&](auto& f) {
+        return b.may_go_on(f, 0, {true, true, false}, [&](auto& m) { return missing.count(m) > 0; },
+                           [](auto&) { return false; });
+      });
+      std::set<uint64_t> told;
+      for (auto& f : go) told.insert(f.id);
+      return told;
+    };
+    EXPECT_EQ(there("c"), std::set<uint64_t>{});
+    EXPECT_EQ(there("e"), std::set<uint64_t>{});  // nobody waits for it
+    EXPECT_EQ(there("d"), std::set<uint64_t>{all});
+    EXPECT_FALSE(b.blocks(x.get(), 0, "e"));
+    EXPECT_FALSE(b.keeps(x.get(), 0, "e"));
+    EXPECT_TRUE(b.add(backoff(x, 0, "a")));  // still missing
+    EXPECT_EQ(b.size(), 3u);
+    b.forget(x.get());
+    EXPECT_EQ(b.size(), 1u);
+    EXPECT_TRUE(b.ack(y.get(), others, &out));  // it was over before the ack
+    EXPECT_TRUE(b.empty());
+  }
+  // The connection ends while the whole PG waits.
+  TestBackoffs b(0, 1, 4);
+  auto x = std::make_shared<Conn>();
+  b.add(backoff(x, 0, "", "~", 0, {"a", "b"}));
+  b.forget(x.get());
+  EXPECT_TRUE(b.release(0, "a", [](auto&) { return true; }).empty());
+  EXPECT_FALSE(b.any_in(0));
+}
+
+// When it goes on: also when the PG is not ours any more, or gone.
+// Who waits for an object: not one that has only to acknowledge before it goes on, or
+// that waits with the whole PG for something else.
+TEST(Backoff, WaitedFor) {
+  TestBackoffs b(0, 1, 2);
+  using Names = std::vector<std::string>;
+  auto a = std::make_shared<Conn>(), c = std::make_shared<Conn>();
+  EXPECT_FALSE(b.waits_for(0, "x"));
+  EXPECT_EQ(b.waited_for(0), Names{});
+  b.add(backoff(a, 0, "x"));
+  b.add(backoff(c, 0, "x"));
+  EXPECT_TRUE(b.waits_for(0, "x"));
+  EXPECT_FALSE(b.waits_for(0, "y"));
+  EXPECT_FALSE(b.waits_for(1, "x"));
+  EXPECT_EQ(b.waited_for(0), Names{"x"});
+  b.forget(a.get());
+  EXPECT_TRUE(b.waits_for(0, "x"));
+  EXPECT_TRUE(b.release(0, [](auto&) { return true; }).empty());  // (not acknowledged)
+  EXPECT_EQ(b.size(), 1u);
+  EXPECT_FALSE(b.waits_for(0, "x"));
+  EXPECT_EQ(b.waited_for(0), Names{});
+  b.add(backoff(a, 0, "", "~"));  // the PG is not active, say
+  EXPECT_FALSE(b.waits_for(0, "y"));
+  b.forget(a.get());
+  auto all = backoff(a, 0, "", "~");
+  all.objects = {"x", "y"};
+  b.add(all);
+  EXPECT_EQ(b.waited_for(0), (Names{"x", "y"}));
+  b.release(0, [](auto&) { return true; });
+  EXPECT_EQ(b.waited_for(0), Names{});
+}
+
+TEST(Backoff, WhenItGoesOn) {
+  TestBackoffs b(0, 1, 4);
+  auto x = std::make_shared<Conn>();
+  std::set<std::string> missing;
+  bool held = false;
+  auto go = [&](const TestBackoffs::Backoff& f, PgNow pg, uint32_t epoch = 5) {
+    return b.may_go_on(f, epoch, pg, [&](auto& o) { return missing.count(o) > 0; }, [&](auto&) { return held; });
+  };
+  const auto whole = backoff(x, 0, "a", "z"), one = backoff(x, 0, "m"), map = backoff(x, 0, "a", "z", 7),
+             crowd = backoff(x, 0, "a", "z", 0, {"m", "n", "o", "p"});
+  const PgNow serves{true, true, false}, not_ours{}, inactive{true, false, false}, waits{true, true, true};
+  for (auto& f : {whole, one, crowd}) {
+    EXPECT_TRUE(go(f, serves));
+    EXPECT_TRUE(go(f, not_ours));  // moved, or its pool was deleted
+    EXPECT_FALSE(go(f, inactive));
+  }
+  EXPECT_FALSE(go(whole, waits));  // the held ops are older
+  EXPECT_FALSE(go(map, serves, 6));
+  EXPECT_FALSE(go(map, not_ours, 6));  // it may be ours in that map
+  EXPECT_TRUE(go(map, serves, 7));
+  EXPECT_TRUE(go(map, not_ours, 8));
+  EXPECT_FALSE(go(map, inactive, 8));
+  missing = {"m", "n"};
+  EXPECT_TRUE(go(crowd, serves));
+  EXPECT_FALSE(go(one, serves));
+  EXPECT_TRUE(go(one, not_ours));
+  EXPECT_TRUE(go(whole, serves));
+  missing = {"m", "n", "p"};
+  EXPECT_FALSE(go(crowd, serves));
+  EXPECT_TRUE(go(crowd, not_ours));
+  missing.clear();
+  held = true;
+  EXPECT_FALSE(go(one, serves));
+}
+
+TEST(Held, DropIf) {
+  Held h;
+  Op a{1, "a"}, b{2, "a"}, c{3, "b"};
+  a.seq = 1, b.seq = 2, c.seq = 3;
+  auto x = a.conn;
+  b.conn = c.conn = x;
+  Op other{4, "a"};
+  other.seq = 4;
+  h.hold(a);
+  h.hold("a", b);
+  h.hold("b", c);
+  h.hold("a", other);
+  EXPECT_EQ(h.drop_if([&](const Op& o) { return o.conn == x; }), 3u);
+  EXPECT_EQ(h.size(), 1u);
+  EXPECT_FALSE(h.must_wait_for_pg(true));
+  EXPECT_FALSE(h.must_wait_for("b", false));  // nothing left of it
+  EXPECT_TRUE(h.must_wait_for("a", false));
+  // One that began in an earlier interval still holds up later ones.
+  Op d{5, "c"};
+  d.seq = 5;
+  const std::string oid = "c";
+  Held::Running run(5, oid);
+  h.begin(run);
+  h.interval_change();
+  Op e{6, "c"};
+  e.seq = 6;
+  h.hold("c", e);
+  EXPECT_EQ(h.drop_if([](const Op&) { return true; }), 2u);
+  EXPECT_TRUE(h.must_wait_for("c", false));
+  EXPECT_FALSE(h.end(run));
+  EXPECT_FALSE(h.must_wait_for("c", false));
+}
+
+// Clients as Ceph's are: they keep their ops until those are answered, keep
+// back what they are told to, and send all of it again, in order, when they may
+// go on or have connected again. Messages take time, both ways. Each write runs
+// once, those of one client on one object in their order, and none is forgotten.
+// (Ceph's Objecter: _send_op and handle_osd_backoff.)
+struct CephBackoffs {
+  struct B {
+    uint64_t id;
+    std::string begin, end;
+  };
+  std::map<std::string, B> by_begin;
+  std::map<uint64_t, B*> by_id;
+  // It looks at one only: the last that begins before o, or else the next.
+  bool block(const std::string& o) const {
+    auto q = by_begin.lower_bound(o);
+    if (q != by_begin.begin()) {
+      --q;
+      if (o >= q->second.end) ++q;
+    }
+    return q != by_begin.end() && (o == q->second.begin || (o > q->second.begin && o < q->second.end));
+  }
+  void add(uint64_t id, const std::string& begin, const std::string& end) {
+    B& b = by_begin[begin];
+    by_id.insert({id, &b});  // (one with that id stays)
+    b = {id, begin, end};
+  }
+  bool remove(uint64_t id) {  // false: it knows none, and sends nothing
+    auto p = by_id.find(id);
+    if (p == by_id.end()) return false;
+    by_begin.erase(std::string(p->second->begin));
+    by_id.erase(p);
+    return true;
+  }
+};
+
+// One that runs when its client is told to wait, and only later finds that the
+// interval changed: by then the client may go on. It does not start again here, as
+// an older one was dropped, and comes only now.
+TEST(HeldModel, NotAgainAfterABackoff) {
+  run([](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+    auto conn = std::make_shared<Conn>();
+    std::vector<std::chrono::microseconds> disk{500us, 10us};
+    pg.disk = [&] {
+      auto d = disk.empty() ? 0us : disk.back();
+      if (!disk.empty()) disk.pop_back();
+      return d;
+    };
+    std::vector<std::pair<uint64_t, bool>> told;
+    pg.tell = [&](const TestBackoffs::Backoff& b, bool block) { told.push_back({b.id, block}); };
+    Op one{1, "b"}, two{2, "b"}, other{3, "c"};
+    one.conn = two.conn = other.conn = conn;
+    pg.dispatch(one);
+    pg.dispatch(two);
+    pg.new_interval(true);
+    co_await pg.sleep(20us);  // the first is held now, the second reads
+    EXPECT_EQ(pg.held.size(), 1u);
+    pg.tight = [] { return true; };
+    pg.dispatch(other);
+    EXPECT_EQ(pg.held.size(), 0u);
+    EXPECT_EQ(told.size(), 1u);
+    TestBackoffs::Backoff out;
+    EXPECT_FALSE(pg.backoffs.ack(conn.get(), told.at(0).first, &out));
+    pg.activate();
+    co_await pg.sleep(100us);
+    EXPECT_EQ(told.size(), 2u);
+    EXPECT_TRUE(pg.backoffs.empty());
+    co_await pg.sleep(1ms);
+    EXPECT_EQ(pg.ran["b"], Ids{});
+    for (auto& op : {one, two, other}) pg.dispatch(op);
+    co_await pg.sleep(1ms);
+    EXPECT_EQ(pg.ran["b"], Ids({1, 2}));
+    EXPECT_EQ(pg.ran["c"], Ids({3}));
+  });
+}
+
+// 300 seeds, in parts that can run at the same time.
+constexpr unsigned kSeeds = 50;
+struct HeldModelSeeds : ::testing::TestWithParam<unsigned> {};
+INSTANTIATE_TEST_SUITE_P(From, HeldModelSeeds, ::testing::Range(0u, 6 * kSeeds, kSeeds));
+
+TEST_P(HeldModelSeeds, BackoffRandomSteps) {
+  int told = 0, reconnected = 0, crowds = 0, joined = 0;
+  for (unsigned seed = GetParam(); seed < GetParam() + kSeeds; ++seed) {
+    SCOPED_TRACE(seed);
+    run([&](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+      std::mt19937 rng(seed);
+      // (Backoffs orders by address. So that a seed gives the same run each time,
+      // and all orders come up: from the seed, and not from the heap.)
+      std::vector<std::shared_ptr<Conn>> conns(400);
+      for (auto& c : conns) c = std::make_shared<Conn>();
+      std::sort(conns.begin(), conns.end());
+      std::shuffle(conns.begin(), conns.end(), rng);
+      auto new_conn = [&] {
+        auto c = std::move(conns.back());
+        conns.pop_back();
+        return c;
+      };
+      struct Client {
+        std::shared_ptr<Conn> conn;
+        std::map<int, Op> pending;
+        CephBackoffs backoffs;
+        std::chrono::microseconds to_osd{0}, from_osd{0};  // when the last message arrives
+        std::map<std::string, Ids> writes;
+      };
+      std::vector<Client> clients(3);
+      for (auto& c : clients) c.conn = new_conn();
+      pg.replicas = std::chrono::microseconds(seed % 4 * 40);
+      pg.pipelined = seed % 8 >= 4;
+      if (seed % 3) pg.disk = [&] { return std::chrono::microseconds(rng() % 4 ? 0 : rng() % 200); };
+      // One message after another, each way.
+      auto deliver = [&](std::chrono::microseconds& last, std::shared_ptr<Conn> conn, std::function<void()> fn) {
+        last = std::max(last, pg.now) + std::chrono::microseconds(1 + rng() % 60);
+        rt::spawn_fn([&pg, d = last - pg.now, conn, fn]() -> rt::Task<void> {
+          co_await pg.sleep(d);
+          if (!conn->closed) fn();
+        });
+      };
+      auto send = [&](Client& c, Op& op) {
+        if (c.backoffs.block(op.oid)) return;
+        ++op.attempt;
+        Op o = op;
+        o.conn = c.conn;
+        deliver(c.to_osd, c.conn, [&pg, o] { pg.dispatch(o); });
+      };
+      auto client_of = [&](const Conn* conn) {
+        return std::find_if(clients.begin(), clients.end(), [&](auto& c) { return c.conn.get() == conn; });
+      };
+      pg.tight = [&] { return rng() % 3 == 0; };
+      pg.tell = [&](const TestBackoffs::Backoff& b, bool block) {
+        auto c = client_of(b.conn.get());
+        if (c == clients.end()) return;
+        told += block;
+        deliver(c->from_osd, c->conn, [&, c, id = b.id, begin = b.begin, end = b.end, block] {
+          if (block) {
+            c->backoffs.add(id, begin, end);
+            deliver(c->to_osd, c->conn, [&pg, conn = c->conn, id, &pg_tell = pg.tell] {
+              if (TestBackoffs::Backoff out; pg.backoffs.ack(conn.get(), id, &out)) pg_tell(out, false);
+            });
+            return;
+          }
+          EXPECT_TRUE(c->backoffs.remove(id));
+          for (auto& [i, op] : c->pending)
+            if (op.oid == begin || (begin < op.oid && op.oid < end)) send(*c, op);
+        });
+      };
+      pg.on_answer = [&](const Op& op) {
+        auto c = client_of(op.conn.get());
+        if (c == clients.end()) return;
+        // (An answer to an attempt that is not the last is ignored, as by the Objecter.)
+        deliver(c->from_osd, c->conn, [c, id = op.id, attempt = op.attempt] {
+          if (auto p = c->pending.find(id); p != c->pending.end() && p->second.attempt == attempt) c->pending.erase(p);
+        });
+      };
+      const std::vector<std::string> names{"a", "b", "c"};
+      int last_id = 0;
+      auto ask = [&] {
+        Client& c = clients[rng() % clients.size()];
+        Op op{++last_id, names[rng() % names.size()], rng() % 3 == 0};
+        if (!op.read) c.writes[op.oid].push_back(op.id);
+        send(c, c.pending.emplace(op.id, op).first->second);
+      };
+      for (int step = 0; step < 3000; ++step) {
+        const auto o = names[rng() % names.size()];
+        switch (rng() % 14) {
+          case 0: pg.missing.insert(o); break;
+          case 1: pg.missing.insert(o); pg.unfound.insert(o); break;
+          case 2:
+          case 3: pg.unfound.erase(o); rt::spawn(pg.recover(o)); break;
+          case 4: pg.laggy = true; break;
+          case 5: if (!pg.active || pg.laggy) pg.activate(); break;
+          case 6: co_await pg.sleep(std::chrono::microseconds(rng() % 300)); break;
+          case 7: pg.new_interval(true, rng() % 4); break;
+          case 8:
+            if (rng() % 10 == 0) {
+              Client& c = clients[rng() % clients.size()];
+              c.conn->closed = true;
+              pg.client_closed(c.conn.get());
+              c.conn = new_conn();
+              c.backoffs = {};
+              ++reconnected;
+              for (auto& [i, op] : c.pending) send(c, op);
+            }
+            break;
+          case 9: pg.release_backoffs(); break;
+          case 10: if (rng() % 4 == 0) pg.hand_back_held(); break;
+          default: ask();
+        }
+      }
+      pg.unfound.clear();
+      pg.activate();
+      if (seed % 2)  // else only what somebody waits for, for them
+        for (auto& o : names) co_await pg.recover(o);
+      co_await pg.until([&] {
+        pg.release_backoffs();  // (as every second)
+        return std::all_of(clients.begin(), clients.end(), [](auto& c) { return c.pending.empty(); });
+      });
+      crowds += pg.crowds;
+      joined += pg.joined;
+      EXPECT_TRUE(pg.backoffs.empty());
+      EXPECT_TRUE(pg.held.empty());
+      for (auto& c : clients)
+        for (auto& [o, ids] : c.writes) {
+          Ids ran;
+          for (int id : pg.ran[o])
+            if (std::binary_search(ids.begin(), ids.end(), id)) ran.push_back(id);
+          EXPECT_TRUE(ran == ids) << o << ": " << ran.size() << " ran of " << ids.size();
+        }
+    });
+  }
+  EXPECT_GT(told, 1000);
+  EXPECT_GT(crowds, 100);
+  EXPECT_GT(joined, crowds * 3);  // and for a PG that stops serving
+  EXPECT_GT(reconnected, 100);
 }
 
 }  // namespace

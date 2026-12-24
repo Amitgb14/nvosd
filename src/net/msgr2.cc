@@ -6,6 +6,10 @@
 #include <iostream>
 #include <random>
 
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+
 #include "auth/AuthAuthorizeHandler.h"
 #include "common/ceph_strings.h"
 #include "common/dout.h"
@@ -44,6 +48,27 @@ constexpr auto kAckDelay = std::chrono::milliseconds(100);
 // for the signatures. (Tickets and authorizers are a few KB.)
 constexpr uint64_t kMaxPreAuthBytes = 1 << 20;
 
+// Every frame of a client that is not a message is much smaller.
+constexpr uint64_t kMaxControlFrame = 4096;
+
+// A client's message holds its share until it is freed, wherever that is.
+struct ShareHook final : Message::CompletionHook {
+  ShareHook(Message* m, ClientBudget::Share s) : CompletionHook(m), share(std::move(s)) {}
+  void finish(int) override {}
+  ClientBudget::Share share;
+  uint64_t more = 0;  // of it: charge_more()
+};
+
+// A peer whose host is gone, or the network to it, closes nothing. Only this
+// tells when we have nothing to send.
+void find_dead_peer(int fd) {
+  const int on = 1, idle = 60, every = 10, times = 3;
+  setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);
+  setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+  setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &every, sizeof every);
+  setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &times, sizeof times);
+}
+
 // We never negotiate compression, but any peer can set a frame's
 // "compressed" flag, and Ceph's frame code asserts that there is a receive
 // handler for it. This one refuses: the frame is an error, which closes the
@@ -63,6 +88,16 @@ class NoCompression final : public Compressor {
   }
 };
 }  // namespace
+
+void hold_share(Message& m, ClientBudget::Share s) { m.set_completion_hook(new ShareHook(&m, std::move(s))); }
+
+void charge_more(Message& m, uint64_t bytes) {
+  // (Only we set these hooks.)
+  auto* h = static_cast<ShareHook*>(m.get_completion_hook());
+  if (!h || bytes <= h->more) return;
+  h->share.grow(bytes - h->more);
+  h->more = bytes;
+}
 
 // ------------------------------------------------------- CephConnection
 
@@ -129,6 +164,7 @@ rt::Task<void> Msgr2Server::serve(TcpListener& listener, PlaceFn place) {
 }
 
 void Msgr2Server::adopt(int fd, const entity_addr_t& peer) {
+  find_dead_peer(fd);
   std::shared_ptr<Msgr2Conn> conn;
   try {
     conn = std::make_shared<Msgr2Conn>(*this, fd, peer);
@@ -194,6 +230,10 @@ void Msgr2Conn::close() {
   if (closed_) return;
   closed_ = true;
   stream_.close();
+  outq_.clear();
+  queue_changed();
+  share_wait_.cancel();
+  if (room_) room_->set_if_on_reactor();
   if (auto f = std::move(on_close_)) f();
 }
 
@@ -222,7 +262,22 @@ rt::Task<Msgr2Conn::RxFrame> Msgr2Conn::read_frame() {
     ceph::bufferlist preamble;
     preamble.push_back(co_await read_bytes(rx_asm_.get_preamble_onwire_len()));
     Tag tag = rx_asm_.disassemble_preamble(preamble);
-    RxFrame f{tag, {}};
+    RxFrame f{tag, {}, {}};
+    if (limited_) {
+      if (tag == Tag::MESSAGE) {
+        // Before there is a buffer for it.
+        uint64_t bytes = 0;
+        for (size_t i = 0; i < rx_asm_.get_num_segments(); ++i) bytes += rx_asm_.get_segment_logical_len(i);
+        f.share = srv_.limits_.budget->try_take(bytes);
+        if (!f.share) f.share = co_await srv_.limits_.budget->wait(share_wait_, bytes);
+        if (closed_) throw NetError("connection closed");
+      } else {
+        for (size_t i = 0; i < rx_asm_.get_num_segments(); ++i)
+          if (rx_asm_.get_segment_logical_len(i) > kMaxControlFrame)
+            protocol_error("a frame of type " + std::to_string(static_cast<int>(tag)) + " that is too large");
+      }
+      in_message_ = true;
+    }
     for (size_t i = 0; i < rx_asm_.get_num_segments(); ++i) {
       f.segments.emplace_back();
       if (uint32_t len = rx_asm_.get_segment_onwire_len(i); len > 0)
@@ -232,6 +287,7 @@ rt::Task<Msgr2Conn::RxFrame> Msgr2Conn::read_frame() {
     ceph::bufferlist epilogue;
     if (uint32_t len = rx_asm_.get_epilogue_onwire_len(); len > 0)
       epilogue.push_back(co_await read_bytes(len));
+    in_message_ = false;
     if (rx_asm_.disassemble_segments(preamble, f.segments.data(), epilogue))
       co_return f;
     // The sender aborted this frame (late_flags); read the next one.
@@ -631,7 +687,8 @@ rt::Task<void> Msgr2Conn::client_read() {
   close();
 }
 
-void Msgr2Conn::handle_message(segment_bls_t& segments) {
+void Msgr2Conn::handle_message(RxFrame& f) {
+  auto& segments = f.segments;
   static const long long stall_us = getenv("NVOSD_STALL_US") ? atoll(getenv("NVOSD_STALL_US")) : 0;
   auto t0 = std::chrono::steady_clock::now();
   utime_t recv_stamp = ceph_clock_now();
@@ -675,6 +732,7 @@ void Msgr2Conn::handle_message(segment_bls_t& segments) {
   t0 = std::chrono::steady_clock::now();
   if (stall_us) c0 = cpu_now();
   auto m = ceph::ref_t<Message>(raw, false);
+  if (m && f.share) hold_share(*m, std::move(f.share));
   if (!m && !in_) protocol_error("cannot decode message type " + std::to_string(h2.type));
   if (h2.seq <= in_seq_) return;  // old message, drop
   // A session: held until the handler has it, so that a later connection's
@@ -719,10 +777,11 @@ void Msgr2Conn::handle_message(segment_bls_t& segments) {
 
 rt::Task<void> Msgr2Conn::read_loop() {
   for (;;) {
+    if (too_much_queued()) co_await wait_until_replies_are_read();
     RxFrame f = co_await read_frame();
     switch (f.tag) {
       case Tag::MESSAGE:
-        handle_message(f.segments);
+        handle_message(f);
         break;
       case Tag::KEEPALIVE2: {
         auto ka = KeepAliveFrame::Decode(f.segments.back());
@@ -750,6 +809,10 @@ rt::Task<void> Msgr2Conn::run() {
     limit_handshake_time();
     co_await handshake();
     ready_ = true;
+    // The entity is what its key proves; anybody can say that they are an OSD.
+    limited_ = srv_.limits_.budget && !peer_entity_.is_osd() && !peer_entity_.is_mon() &&
+               !peer_entity_.is_mgr();
+    if (limited_) rt::spawn(watch_peer());
     co_await read_loop();
   } catch (const std::exception& e) {
     ldout(srv_.cct_, 1) << "closing: " << e.what() << dendl;
@@ -767,6 +830,14 @@ void Msgr2Conn::send(ceph::ref_t<Message> m) {
 }
 
 void Msgr2Conn::transmit(Message* m, uint64_t seq) {
+  // (Only what it did not ask for: replies can be many, when it asks for many.)
+  const bool notify = limited_ && m->get_type() == CEPH_MSG_WATCH_NOTIFY;
+  if (notify && notifies_queued() > srv_.limits_.queued) {
+    ldout(srv_.cct_, 1) << "closing: a watcher that does not read, " << notify_bytes_
+                        << " bytes of notifies to send" << dendl;
+    close();
+    return;
+  }
   auto t0 = std::chrono::steady_clock::now();
   m->set_seq(seq);
   m->encode(features_, 0);
@@ -782,7 +853,12 @@ void Msgr2Conn::transmit(Message* m, uint64_t seq) {
                       ft.flags, h.compat_version, h.reserved};
   auto frame = MessageFrame::Encode(h2, m->get_payload(), m->get_middle(),
                                     m->get_data());
+  const uint64_t before = outq_.length();
   outq_.claim_append(frame.get_buffer(tx_asm_));
+  if (notify) {
+    notifies_.push_back({stream_.sent() + outq_.length(), outq_.length() - before});
+    notify_bytes_ += notifies_.back().bytes;
+  }
   if (g_send_stats_on) {
     g_send_stats.frame_us += us_since(t0);
     t0 = std::chrono::steady_clock::now();
@@ -794,7 +870,11 @@ void Msgr2Conn::transmit(Message* m, uint64_t seq) {
 // Send queued frames: straight from the caller while the socket takes them
 // (the usual case), else by the flush task once it is writable again.
 void Msgr2Conn::kick() {
-  if (writing_ || closed_) return;
+  if (closed_) return;
+  if (writing_) {
+    queue_changed();
+    return;
+  }
   if (cut_now()) {
     close();
     return;
@@ -802,6 +882,7 @@ void Msgr2Conn::kick() {
   try {
     if (g_send_stats_on) g_send_stats.writes++;
     if (stream_.try_write(outq_)) return;
+    queue_changed();
   } catch (const std::exception& e) {
     ldout(srv_.cct_, 1) << "write failed: " << e.what() << dendl;
     close();
@@ -819,16 +900,91 @@ rt::Task<void> Msgr2Conn::flush() {
         close();
         break;
       }
-      ceph::bufferlist bl;
-      bl.swap(outq_);
+      // (More can join the queue while this waits. What is written is freed at
+      // once.)
+      co_await stream_.wait_writable();
+      if (closed_) break;
       if (g_send_stats_on) g_send_stats.writes++;
-      co_await stream_.write_all(bl);
+      stream_.try_write(outq_);
+      queue_changed();
     }
   } catch (const std::exception& e) {
     ldout(srv_.cct_, 1) << "write failed: " << e.what() << dendl;
     close();
   }
   writing_ = false;
+}
+
+// --------------------------------------------------- limits for clients
+
+bool Msgr2Conn::too_much_queued() const {
+  if (!limited_) return false;
+  const auto& l = srv_.limits_;
+  const uint64_t n = outq_.length();
+  return n > l.queued || (n > l.small && l.all_queued && srv_.queued_ > l.all_queued);
+}
+
+// Bytes of notifies in outq_.
+uint64_t Msgr2Conn::notifies_queued() {
+  while (!notifies_.empty() && notifies_.front().end <= stream_.sent()) {
+    notify_bytes_ -= notifies_.front().bytes;
+    notifies_.pop_front();
+  }
+  return notify_bytes_;
+}
+
+// outq_ has more or less than when it was last counted. (It is empty nearly
+// always when a message has been sent, then there is nothing to count.)
+void Msgr2Conn::queue_changed() {
+  if (!limited_) return;
+  const size_t n = outq_.length();
+  srv_.queued_ += n;
+  srv_.queued_ -= std::exchange(counted_, n);
+  if (room_ && !too_much_queued()) room_->set_if_on_reactor();
+}
+
+rt::Task<void> Msgr2Conn::wait_until_replies_are_read() {
+  ldout(srv_.cct_, 10) << "not reading: " << outq_.length() << " bytes to send" << dendl;
+  while (!closed_ && too_much_queued()) {
+    room_ = std::make_unique<rt::Event>();
+    co_await room_->wait();
+    room_.reset();
+  }
+}
+
+// Close the connection to a peer that is gone or stuck. A connection that is
+// not read from would not notice.
+rt::Task<void> Msgr2Conn::watch_peer() {
+  std::weak_ptr<Msgr2Conn> w = weak_from_this();
+  auto& r = *r_;
+  const auto limit = srv_.limits_.stalled;
+  uint64_t received = 0, taken = 0;
+  auto moved = rt::Clock::now();
+  for (;;) {
+    co_await r.sleep_for(limit / 30);
+    auto c = w.lock();
+    if (!c || c->closed_) co_return;
+    if (c->stream_.hung_up() && (c->share_wait_.waits() || c->room_)) {
+      ldout(c->srv_.cct_, 1) << "closing: the peer has closed the connection" << dendl;
+      c->close();
+      co_return;
+    }
+    const bool sending = c->outq_.length(), receiving = c->in_message_;
+    const auto now = rt::Clock::now();
+    if (!(sending || receiving) || (sending && c->stream_.acked() != taken) ||
+        (receiving && c->stream_.received() != received))
+      moved = now;
+    received = c->stream_.received();
+    // Not what the socket took: it takes more only when a third of its buffer
+    // is free, and a slow reader needs long for that.
+    taken = c->stream_.acked();
+    if (now - moved > limit) {
+      ldout(c->srv_.cct_, 1) << "closing: nothing " << (sending ? "taken, " : "received, ")
+                             << c->outq_.length() << " bytes to send" << dendl;
+      c->close();
+      co_return;
+    }
+  }
 }
 
 // -------------------------------------------------------------- sessions

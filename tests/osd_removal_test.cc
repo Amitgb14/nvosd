@@ -35,6 +35,17 @@ struct OsdTest {
   static void op(Osd& o, std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> m) {
     o.dispatch_op(std::move(c), std::move(m));
   }
+  // The client was told to wait with the PG, and knows it.
+  static bool told_to_wait(Osd& o, std::shared_ptr<net::Msgr2Conn> c, spg_t pg) {
+    Osd::ClientBackoffs::Backoff b, now;
+    b.conn = c;
+    b.pg = pg;
+    b.begin = pg.pgid.get_hobj_start();
+    b.end = pg.pgid.get_hobj_end(o.map_->get_pg_num(pg.pool()));
+    const auto* added = o.backoffs_.add(b);
+    return added && !o.backoffs_.ack(c.get(), added->id, &now);
+  }
+  static size_t clients_waiting(Osd& o) { return o.backoffs_.size(); }
   static net::Msgr2Server& server(Osd& o) { return *o.server_; }
 };
 
@@ -179,6 +190,40 @@ class RemovalTest : public ::testing::Test {
     co_await r.sleep_for(20ms);
   }
 
+  std::shared_ptr<net::Msgr2Conn> client() {
+    int fd[2];
+    EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fd), 0);
+    ends.emplace_back(fd[1]);  // (it stays connected)
+    entity_addr_t a;
+    a.parse("v2:10.1.2.3:1234/5");
+    auto conn = std::make_shared<net::Msgr2Conn>(OsdTest::server(*osd), fd[0], a);
+    conn->fence = std::make_shared<ClientFence>(entity_addrvec_t(a), [] {});
+    AuthCapsInfo any;
+    ceph::encode(std::string("allow *"), any.caps);
+    conn->osd_caps = parse_caps(any);
+    return conn;
+  }
+  ceph::ref_t<MOSDOp> client_op(int tid = 1) {
+    return ceph::make_message<MOSDOp>(0, tid, hobject_t(object_t("o"), "", CEPH_NOSNAP, 0, pg.pool(), ""), pg, now(),
+                                      0, 0);
+  }
+  // With its part of what clients may use. (The test's own count.)
+  ceph::ref_t<MOSDOp> counted_op(int tid) {
+    auto m = client_op(tid);
+    auto share = budget.try_take(4096);
+    EXPECT_TRUE(share);
+    net::hold_share(*m, std::move(share));
+    return m;
+  }
+
+  struct Fd {
+    explicit Fd(int f) : fd(f) {}
+    Fd(Fd&& o) noexcept : fd(std::exchange(o.fd, -1)) {}
+    ~Fd() { if (fd >= 0) ::close(fd); }
+    int fd;
+  };
+  std::vector<Fd> ends;
+  net::ClientBudget budget{1};
   TempFile file;
   rt::Reactor r;
   std::shared_ptr<OSDMap> map;
@@ -207,18 +252,7 @@ TEST_F(RemovalTest, ANotifyMakesThePgAgain) {
   run([&]() -> rt::Task<void> {
     co_await removal_ends();
     change_and_apply({0}, 0);
-    int fd[2];
-    EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fd), 0);
-    ::close(fd[1]);
-    entity_addr_t client;
-    client.parse("v2:10.1.2.3:1234/5");
-    auto conn = std::make_shared<net::Msgr2Conn>(OsdTest::server(*osd), fd[0], client);
-    conn->fence = std::make_shared<ClientFence>(entity_addrvec_t(client), [] {});
-    AuthCapsInfo any;
-    ceph::encode(std::string("allow *"), any.caps);
-    conn->osd_caps = parse_caps(any);
-    OsdTest::op(*osd, conn, ceph::make_message<MOSDOp>(
-                                0, 1, hobject_t(object_t("o"), "", CEPH_NOSNAP, 0, pg.pool(), ""), pg, now(), 0, 0));
+    OsdTest::op(*osd, client(), client_op());
     EXPECT_EQ(OsdTest::ops_held(*osd, pg), 1u);
     OsdTest::event(*osd, pg, notify(1, true));
     co_await erased();
@@ -226,6 +260,61 @@ TEST_F(RemovalTest, ANotifyMakesThePgAgain) {
     EXPECT_TRUE(co_await until([&] { return osd->stats().ops == 1; }));  // it has run (it has no ops: -EINVAL)
     EXPECT_EQ(OsdTest::ops_held(*osd, pg), 0u);
   });
+}
+
+// Ops that are held then, and clients that were told to wait. They wait for the new
+// PG: the ops keep their part of what clients may use until they have run, and the
+// clients may go on when it is active.
+TEST_F(RemovalTest, HeldOpsKeepTheirPart) {
+  run([&]() -> rt::Task<void> {
+    co_await removal_ends();
+    change_and_apply({0}, 0);
+    auto a = client(), b = client();
+    for (int i = 1; i <= 3; ++i) OsdTest::op(*osd, a, counted_op(i));
+    EXPECT_TRUE(OsdTest::told_to_wait(*osd, b, pg));
+    EXPECT_EQ(budget.used(), (net::ClientBudget::Amount{3, 3 * 4096}));
+    co_await erased();
+    EXPECT_EQ(osd->find_pg(pg), nullptr);
+    EXPECT_EQ(OsdTest::ops_held(*osd, pg), 3u);
+    EXPECT_EQ(OsdTest::clients_waiting(*osd), 1u);
+    EXPECT_EQ(budget.used(), (net::ClientBudget::Amount{3, 3 * 4096}));
+    auto makes_it = notify(1, true);  // (we are the primary since the ops were sent)
+    change_and_apply({0}, 0);  // (a map changes nothing for them)
+    co_await r.sleep_for(5ms);
+    EXPECT_EQ(OsdTest::ops_held(*osd, pg), 3u);
+    EXPECT_EQ(OsdTest::clients_waiting(*osd), 1u);
+    OsdTest::event(*osd, pg, makes_it);
+    EXPECT_TRUE(co_await until([&] { return osd->stats().ops == 3; }))
+        << state() << ", " << osd->stats().ops << " ran, held " << OsdTest::ops_held(*osd, pg);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::clients_waiting(*osd) == 0; }));
+    EXPECT_EQ(OsdTest::ops_held(*osd, pg), 0u);
+    EXPECT_EQ(budget.used(), net::ClientBudget::Amount{});
+  });
+}
+
+// The PG is another OSD's again before its copy is removed here, or after that and
+// before it was made again. The clients send their ops there: none stays here, with
+// its part, and nobody is left waiting.
+TEST_F(RemovalTest, HeldOpsOfAPgThatWentAgain) {
+  for (bool after : {false, true}) {
+    SCOPED_TRACE(after);
+    run([&]() -> rt::Task<void> {
+      co_await removal_ends();
+      change_and_apply({0}, 0);
+      auto a = client(), b = client();
+      for (int i = 1; i <= 3; ++i) OsdTest::op(*osd, a, counted_op(i));
+      EXPECT_TRUE(OsdTest::told_to_wait(*osd, b, pg));
+      if (after) co_await erased();
+      EXPECT_EQ(OsdTest::ops_held(*osd, pg), 3u);
+      change_and_apply({1}, 1);
+      co_await erased();
+      EXPECT_EQ(osd->find_pg(pg), nullptr);
+      EXPECT_EQ(OsdTest::ops_held(*osd, pg), 0u);
+      EXPECT_EQ(OsdTest::clients_waiting(*osd), 0u);
+      EXPECT_EQ(budget.used(), net::ClientBudget::Amount{});
+      EXPECT_EQ(osd->stats().ops, 0u);
+    });
+  }
 }
 
 // So does the monitor's order to create it. What came after it finds it.

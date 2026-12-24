@@ -3,6 +3,7 @@
 // places is checked on a cluster: scripts/fence-check.sh.
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <string>
@@ -12,6 +13,7 @@
 #include "common/ceph_argparse.h"
 #include "common/Clock.h"
 #include "global/global_init.h"
+#include "osd/backoff.h"
 #include "osd/fence.h"
 #include "osd/held.h"
 
@@ -204,6 +206,23 @@ TEST_F(AcceptedTest, TheWaitingOpsOfTheClientOnly) {
   EXPECT_FALSE(b1->fenced);
 }
 
+// Its client is told to keep some: those of this connection, and no later ones.
+TEST_F(AcceptedTest, ToldToKeep) {
+  const epoch_t e = maps.m->get_epoch();
+  auto op = [](const char* name) {
+    hobject_t o(object_t(name), "", CEPH_NOSNAP, 0, 1, "");
+    spg_t pg(pg_t(0, 1));
+    return ceph::make_message<MOSDOp>(0, 1, o, pg, 1, 0, 0);
+  };
+  auto a1 = ops.add(a, e, op("x")), a2 = ops.add(a, e, op("y")), b1 = ops.add(b, e, op("x")),
+       bare = ops.add(a, e);
+  ops.told_to_keep(a.get(), [](const MOSDOp& o) { return o.get_hobj().oid.name == "x"; });
+  auto later = ops.add(a, e, op("x"));
+  EXPECT_TRUE(a1->sent_again);
+  EXPECT_FALSE(a2->sent_again || b1->sent_again || bare->sent_again || later->sent_again);
+  EXPECT_FALSE(a1->stopped());  // it may end
+}
+
 // Held for its object, which is missing or being scrubbed, or for its PG
 // (held.h): it is marked there, comes out in its place, and still marked.
 TEST_F(AcceptedTest, WhileTheyAreHeld) {
@@ -342,6 +361,38 @@ TEST_F(AcceptedTest, OpsThatEndWithTheConnection) {
   maps.other();
   on_map(maps.other());
   EXPECT_TRUE(held.empty() && ops.empty());
+}
+
+// A client is told to keep its ops (backoff.h): those held here are dropped, as
+// they come again. A fenced one is refused then: the entry can be gone when it
+// would come, and the client that took over would not expect its write.
+TEST(Fence, HandedBackOpsThatAreFencedAreRefused) {
+  struct Held {
+    uint64_t seq;
+    std::shared_ptr<AcceptedOp> accepted;
+  };
+  Maps maps;
+  AcceptedOps ops;
+  auto a = std::make_shared<const ClientFence>(addrs("10.0.0.1:0/77"));
+  auto b = std::make_shared<const ClientFence>(addrs("10.0.0.2:0/78"));
+  auto on_map = [&](const OSDMap& m) { ops.on_map(m, m.get_epoch() - 1); };
+  HeldOps<int, Held> held;
+  held.hold({1, ops.add(a, maps.m->get_epoch())});     // for the PG
+  held.hold(5, {2, ops.add(a, maps.m->get_epoch())});  // for an object
+  held.hold({3, ops.add(b, maps.m->get_epoch())});     // another client's
+  on_map(maps.add("10.0.0.1:0/77"));
+  on_map(maps.rm("10.0.0.1:0/77"));
+  held.hold(5, {4, ops.add(a, maps.m->get_epoch())});  // sent since
+  std::vector<uint64_t> refused;
+  auto refuse = [&](const Held& o) { refused.push_back(o.seq); };
+  hand_back(held, [&](const Held& o) { return o.accepted->client == a; }, refuse);
+  std::sort(refused.begin(), refused.end());
+  EXPECT_EQ(refused, (std::vector<uint64_t>{1, 2}));
+  auto left = held.take_all();
+  ASSERT_EQ(left.size(), 1u);
+  EXPECT_EQ(left[0].seq, 3u);
+  left.clear();
+  EXPECT_TRUE(ops.empty());
 }
 
 TEST(Fence, MapsThatMayListMore) {
