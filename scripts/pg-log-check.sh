@@ -368,7 +368,7 @@ if [[ $WHAT == all || $WHAT == damaged ]]; then
   r() { timeout 60 podman exec -i nvosd-mon rados -p $POOL "$@"; }
   r put sound /etc/hostname && r put hurt /etc/hostname || fail "writes"
   stop "$A"
-  build/nvosd/tools/store/nvosd-store "$D/osd/$A/block" setattr $POOL hurt @mtime damaged12 || fail "nvosd-store"
+  build/nvosd/tools/store/nvosd-store "$D/osd/$A/block" setattr "${PG%%.*}" hurt @mtime damaged12 || fail "nvosd-store"
   start "$A"
   wait_clean "damaged"
   r get hurt - >/dev/null || fail "damaged: the data can no more be read"
