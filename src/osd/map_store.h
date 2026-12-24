@@ -102,7 +102,7 @@ class MapStore {
   enum class NoRoom { kPieces, kPutOff, kPiecesIfRoom };
   rt::Task<int> put_large(bool full, epoch_t e, ceph::bufferlist bytes, NoRoom how);
   rt::Task<int> put_small(const std::vector<const Item*>& items, size_t from, size_t to);
-  bool pieces_leave_room(uint64_t len) const;
+  bool leaves_room(uint64_t len) const;
   rt::Task<int> read(bool full, epoch_t e, ceph::bufferlist* out);
 
   store::Store& store_;

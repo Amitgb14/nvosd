@@ -169,7 +169,7 @@ rt::Task<int> MapStore::put_large(bool full, epoch_t e, ceph::bufferlist bytes, 
   int r = -ENOSPC;
   if (t.record_bound() + (64 << 10) <= store_.max_record() && store_.has_room(co_await store_.need(t)))
     r = co_await commit(std::move(t), e);
-  if (r == -ENOSPC && (how == NoRoom::kPutOff || (how == NoRoom::kPiecesIfRoom && !pieces_leave_room(bytes.length()))))
+  if (r == -ENOSPC && (how == NoRoom::kPutOff || (how == NoRoom::kPiecesIfRoom && !leaves_room(bytes.length()))))
     co_return 0;
   if (r == -ENOSPC) {
     en.form = kParts;
@@ -192,6 +192,10 @@ rt::Task<int> MapStore::put_large(bool full, epoch_t e, ceph::bufferlist bytes, 
       if (r = co_await commit(std::move(p), e ? e - 1 : 0); r < 0) break;
       if (first) entries.erase(e);
       first = false;
+    }
+    if (r == 0 && how == NoRoom::kPiecesIfRoom) {  // now it shows what they really take
+      co_await store_.checkpoint();
+      if (!leaves_room(0)) r = -ENOSPC;
     }
     if (r == 0) {
       store::Txn last;
@@ -256,14 +260,17 @@ rt::Task<int> MapStore::put(std::vector<Item> items) {
   co_return co_await flush();
 }
 
-// For pieces of so many bytes, and then for the incrementals until the full map is old
-// enough to be the first: only then something goes.
-bool MapStore::pieces_leave_room(uint64_t len) const {
+// For pieces of so many bytes still to be written, and then for the incrementals until the
+// full map is old enough to be the first: only then something goes. (The store takes
+// every commit for twice its bytes, in pages half full. In the end they are packed:
+// here the pieces are what their bytes are, since put_large() looks once more when they are
+// written, and the incrementals twice theirs.)
+bool MapStore::leaves_room(uint64_t len) const {
   const auto [n, bytes] = since_full();
   store::Need need;
   need.removes = true;
-  need.keys = 2 * (len / inline_max() + 1) + 8;  // (the incrementals go one next to the other)
-  need.bytes = len + kKeptNoRoom * (n ? bytes / n + 128 : 1024);
+  need.keys = 4;
+  need.bytes = (len + kKeptNoRoom * (n ? bytes / n + 64 : 1024) * 2) / 2;
   return store_.commit_has_room(need);
 }
 

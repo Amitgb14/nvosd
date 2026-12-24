@@ -435,36 +435,63 @@ TEST_F(MapsTest, FullStore) {
   });
 }
 
-// Pieces of a full map that does not fit are not left in the last of the room: with the
-// tries the OSD gets as far as without.
+// Pieces of a full map that does not fit are not left in the last of the room, and those that
+// would only just fit are not written: with the tries the OSD gets as far as without.
 TEST_F(MapsTest, PiecesThatDoNotFit) {
   size = 128 << 20;
   run([&]() -> rt::Task<void> {
-    epoch_t ends[2];
-    for (const bool tries : {false, true}) {
-      EXPECT_EQ(co_await store::Store::mkfs(file.path(), size, opts), 0);
-      Mon mon(1000);
-      auto s = co_await open();
-      MapStore ms(*s);
-      MapStore::Loaded l;
-      EXPECT_EQ(co_await ms.load(&l), 0);
-      EXPECT_EQ(co_await ms.put({{1, true, mon.fulls[1]}}), 0);
-      co_await fill(*s, true);
-      int p = 0;
-      size_t left = 0;
-      while (p == 0 && mon.newest() < 1500) {
-        mon.step();
-        const epoch_t e = mon.newest();
-        p = co_await ms.put(mon.items(e, e));
-        if (p == 0 && tries && ms.full_due() && co_await ms.put_full(e, mon.fulls[e]) == 0)
-          if (auto on = s->lookup(own("nvosd_osdmap_parts"))) left = std::max(left, s->omap_all(*on).size());
+    for (const int osds : {100, 175, 250, 325, 400, 475, 550, 700, 850, 1000}) {
+      epoch_t ends[2];
+      for (const bool tries : {false, true}) {
+        EXPECT_EQ(co_await store::Store::mkfs(file.path(), size, opts), 0);
+        Mon mon(osds);
+        auto s = co_await open();
+        MapStore ms(*s);
+        MapStore::Loaded l;
+        EXPECT_EQ(co_await ms.load(&l), 0);
+        EXPECT_EQ(co_await ms.put({{1, true, mon.fulls[1]}}), 0);
+        co_await fill(*s, true);
+        int p = 0;
+        size_t left = 0;
+        while (p == 0 && mon.newest() < 700) {
+          mon.step();
+          const epoch_t e = mon.newest();
+          p = co_await ms.put(mon.items(e, e));
+          // (What could not go at once goes with the next commit.)
+          if (tries && p == 0 && ms.fulls().back() == 1)
+            if (auto on = s->lookup(own("nvosd_osdmap_parts"))) left = std::max(left, s->omap_all(*on).size());
+          if (p == 0 && tries && ms.full_due()) EXPECT_GE(co_await ms.put_full(e, mon.fulls[e]), 0);
+        }
+        ends[tries] = mon.newest();
+        EXPECT_EQ(left, 0u);
+        co_await s->close();
       }
-      ends[tries] = mon.newest();
-      EXPECT_EQ(left, 0u);
-      co_await s->close();
+      std::cout << osds << " OSDs: ends at " << ends[0] << " without tries, " << ends[1] << " with\n";
+      EXPECT_GE(ends[1] + 5, ends[0]) << osds;
     }
-    std::cout << "ends at " << ends[0] << " without tries, " << ends[1] << " with\n";
-    EXPECT_GE(ends[1] + 5, ends[0]);
+  });
+}
+
+// A large incremental that does not go in: nothing of it stays, small ones still go in.
+TEST_F(MapsTest, NothingLeftOfALargeOneThatFailed) {
+  size = 128 << 20;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await store::Store::mkfs(file.path(), size, opts), 0);
+    Mon mon;
+    auto s = co_await open();
+    MapStore ms(*s);
+    MapStore::Loaded l;
+    EXPECT_EQ(co_await ms.load(&l), 0);
+    EXPECT_EQ(co_await ms.put({{1, true, mon.fulls[1]}}), 0);
+    co_await fill(*s, true);
+    ceph::bufferlist large;
+    large.append(std::string(8 << 20, 'x'));
+    EXPECT_EQ(co_await ms.put({{2, false, large}}), -ENOSPC);
+    if (auto on = s->lookup(own("nvosd_osdmap_parts"))) EXPECT_EQ(s->omap_all(*on).size(), 0u);
+    mon.steps(3);
+    EXPECT_EQ(co_await ms.put(mon.items(2, 4)), 0);
+    co_await check(*s, mon, 4, 1);
+    co_await s->close();
   });
 }
 
