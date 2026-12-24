@@ -188,7 +188,7 @@ sys.exit(not (p["acting"] == json.loads(sys.argv[1]) and "active" in p["state"])
   grep -q "writes done" build/overload.order && fail "order: the writes did not wait"
   told=$(grep -oE "clients told to wait: [0-9]+" "build/osd$prim.log" | tail -1) || fail "order: no client was told to wait"
   osd_start "$r2"
-  wait $h || fail "order: $(tail -3 build/overload.order)"
+  wait $h || fail "order: $(tail -60 build/overload.order)"
   c config rm osd osd_client_message_cap >/dev/null
   wait_clean
   echo "ok   writes in order after the client was told to wait with objects and their PG ($(tail -1 build/overload.order); $told)"

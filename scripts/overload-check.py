@@ -73,12 +73,22 @@ def order():  # (pool with one PG)
     prefix, n = sys.argv[3], int(sys.argv[4])
     c, io = client()
     streams, sent, wrong, stop = 16, 0, [], threading.Event()
+    # The client numbers its ops as they are submitted (the tid in their request id).
+    ids, last, one = {}, 0, threading.Lock()
+
+    def submit(key, op, *args):
+        nonlocal last
+        with one:
+            last += 1
+            ids[key] = f"client.{c.get_instance_id()}.0:{last}"
+            return op(*args)
 
     def appends():
         nonlocal sent
         done = []
         while not stop.is_set():
-            done.append(io.aio_append(f"stream.{sent % streams}", b"%09d\n" % (sent // streams)))
+            k, n = sent % streams, sent // streams
+            done.append(submit((k, n), io.aio_append, f"stream.{k}", b"%09d\n" % n))
             sent += 1
             if sent % 8 == 0:
                 time.sleep(0.002)
@@ -88,11 +98,11 @@ def order():  # (pool with one PG)
                 wrong.append(d.get_return_value())
 
     for k in range(streams):
-        io.write_full(f"stream.{k}", b"")
+        submit((k, None), io.write_full, f"stream.{k}", b"")
     t = threading.Thread(target=appends)
     t.start()
     time.sleep(1)
-    writes = [io.aio_write_full(f"{prefix}.{k}", b"last %d" % k) for k in range(n)]
+    writes = [submit((prefix, k), io.aio_write_full, f"{prefix}.{k}", b"last %d" % k) for k in range(n)]
     print("writes queued", flush=True)
     for d in writes:
         d.wait_for_complete()
@@ -111,6 +121,14 @@ def order():  # (pool with one PG)
         if got != want:
             at = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
             wrong.append(f"stream.{k}: {len(got)} of {len(want)}, from {at} on: {got[at:at + 6]}")
+            where = {}
+            for i, x in enumerate(got):
+                where.setdefault(x, []).append(i * 10)
+            for x, at in where.items():
+                if len(at) > 1:
+                    print(f"doubled: stream.{k} number {x} at offsets {at}, {ids.get((k, x))}", flush=True)
+            for x in sorted(set(want) - set(where)):
+                print(f"lost: stream.{k} number {x}, {ids[k, x]}", flush=True)
     print(f"{sent} appends in {streams} objects, {n} writes; {len(wrong)} wrong: {wrong[:4]}", flush=True)
     return not wrong
 
