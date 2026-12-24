@@ -900,13 +900,14 @@ void Osd::send_full_state(double used, bool room, nvosd::FullReport* report) {
   if (send) mon_->send(new MOSDFull(map_->get_epoch(), *send));
 }
 
-// Every few seconds, when it changed: how many of our primary PGs are in
-// which state (and how many replica PGs we hold).
+// Every few seconds: a recovery that hangs gives up its turn. And, when it changed,
+// how many of our primary PGs are in which state (and how many replica PGs we hold).
 rt::Task<void> Osd::pg_summary_loop() {
   std::string last;
   uint64_t lat_ticks = 0;
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(3));
+    recovery_turns_.end_old();
     std::map<std::string, int> states;
     int replicas = 0;
     for (auto& [id, pg] : pgs_) {
@@ -1694,7 +1695,7 @@ rt::Task<void> Osd::recover_held(spg_t pgid, hobject_t oid, uint64_t loop) {
   auto missing = [&] { return pg->is_missing_anywhere(oid); };
   auto recover = [&]() -> rt::Task<void> { co_await pg->recover_object(oid); };
   auto sleep = [&](std::chrono::milliseconds d) { return reactor_.sleep_for(d); };
-  const bool there = co_await recover_for_held(waits, missing, recover, sleep);
+  const bool there = co_await recover_for_held(recovery_turns_, waits, missing, recover, sleep);
   recovery_loops_.end(key, loop);
   if (there) object_readable(pgid, oid);
 }

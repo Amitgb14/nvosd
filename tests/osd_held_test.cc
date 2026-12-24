@@ -180,6 +180,7 @@ struct Pg {
   };
   std::vector<Accepted> accepted;
   RecoveryLoops<std::string> loops;
+  RecoveryTurns turns;
   std::set<std::string> release_objects;
   bool release_pg = false, release_posted = false;
   int crowds = 0, joined = 0;
@@ -336,11 +337,11 @@ struct Pg {
   rt::Task<void> recover_held(std::string oid, uint64_t loop) {
     ++recoveries;
     const int began = interval;
-    auto waits = [&] { return began == interval && loops.runs(oid, loop) && waited_for(oid); };
+    auto waits = [&] { return !stopping && began == interval && loops.runs(oid, loop) && waited_for(oid); };
     auto is_missing = [&] { return missing.count(oid) > 0; };
     auto once = [&]() -> rt::Task<void> { ++tries; co_await recover(oid); };
     auto pause = [&](std::chrono::microseconds d) { return sleep(d); };
-    const bool there = co_await recover_for_held(waits, is_missing, once, pause);
+    const bool there = co_await recover_for_held(turns, waits, is_missing, once, pause);
     loops.end(oid, loop);
     if (there) object_readable(oid);
   }
@@ -365,8 +366,16 @@ struct Pg {
     const int began = interval;
     if (!missing.count(oid) || unfound.count(oid)) co_return;
     co_await locks[oid].lock();
+    if (!missing.count(oid)) {  // another try got it
+      locks[oid].unlock();
+      co_return;
+    }
     const int gen = rec_gen;
-    co_await sleep(pull);
+    most_pulls = std::max(most_pulls, ++pulls);
+    pulled.push_back(oid);
+    if (dead.count(oid)) co_await source_down.wait();
+    else co_await sleep(pull);
+    --pulls;
     if (gen == rec_gen && began == interval && missing.erase(oid)) {
       at("commit");
       co_await sleep(commit);
@@ -448,9 +457,13 @@ struct Pg {
   Held held;
   uint64_t last_seq = 0;
   int primary_since = 0;
-  bool active = true, laggy = false;
+  bool active = true, laggy = false, stopping = false;
   int interval = 1;
   std::set<std::string> missing, unfound;
+  std::set<std::string> dead;  // their source does not answer, until it is marked down
+  rt::Event source_down;
+  int pulls = 0, most_pulls = 0;
+  std::vector<std::string> pulled;
   std::chrono::microseconds pull = 100us, commit = 100us;
   std::map<std::string, rt::Mutex> locks;
   struct Write {
@@ -728,6 +741,177 @@ TEST(Waited, WithTheWholePg) {
     EXPECT_TRUE(pg.missing.empty());
     EXPECT_TRUE(pg.backoffs.empty());
     EXPECT_EQ(pg.recoveries, 3);
+  });
+}
+
+// ---- many objects are waited for at once: their recovery takes turns
+
+std::string nth(int i) { return "o" + std::to_string(10000 + i); }
+constexpr int kTurns = RecoveryTurns::kAtOnce;
+// Ops 1 to n of as many clients, each for an object that is missing. Held here, or their clients wait.
+void many(Pg& pg, int n, const std::function<Op(int, std::string)>& op) {
+  for (int i = 1; i <= n; ++i) {
+    Op o = op(i, nth(i));
+    pg.missing.insert(o.oid);
+    pg.dispatch(std::move(o));
+  }
+}
+Op plain(int id, std::string oid) { return {id, std::move(oid)}; }
+
+TEST(Turns, SomeAtATimeInOrder) {
+  for (const int n : {1, kTurns - 1, kTurns, kTurns + 1, 1000})
+    for (const bool told : {false, true}) {
+      SCOPED_TRACE(std::to_string(n) + (told ? " told to wait" : " held"));
+      run([&](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+        Waiting w(pg);
+        w.is_tight = told;
+        Ids ids;
+        std::vector<std::string> names;
+        for (int i = 1; i <= n; ++i) ids.push_back(i), names.push_back(nth(i));
+        many(pg, n, plain);
+        EXPECT_EQ(pg.pulls, std::min(n, kTurns));
+        co_await pg.sleep(200us * (n / kTurns + 1) + 1ms);
+        EXPECT_TRUE(pg.missing.empty());
+        EXPECT_EQ(pg.most_pulls, std::min(n, kTurns));
+        EXPECT_EQ(pg.pulled, names);
+        EXPECT_EQ(pg.recoveries, n);  // one loop for each
+        EXPECT_EQ(pg.answered, told ? Ids() : ids);
+        EXPECT_EQ(w.told, told ? n : 0);
+        EXPECT_EQ(w.go, w.told);
+        EXPECT_TRUE(pg.held.empty());
+        EXPECT_TRUE(pg.backoffs.empty());
+        EXPECT_TRUE(pg.loops.empty());
+        EXPECT_EQ(pg.turns.size() + pg.turns.waiting(), 0u);
+      });
+    }
+}
+
+// Most of them cannot be had now, the first ones too: the others do not wait for that,
+// nor for the pauses between the tries.
+TEST(Turns, UnfoundOnesDoNotHoldUpOthers) {
+  run([](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+    for (int i = 1; i <= 1000; ++i)
+      if (i <= 500 || i % 2) pg.unfound.insert(nth(i));
+    many(pg, 1000, plain);
+    co_await pg.sleep(200us * (250 / kTurns + 1) + 1ms);
+    EXPECT_EQ(pg.answered.size(), 250u);
+    EXPECT_EQ(pg.turns.size() + pg.turns.waiting(), 0u);  // (all sleep)
+    pg.unfound.clear();
+    co_await pg.sleep(200ms);
+    EXPECT_EQ(pg.answered.size(), 1000u);
+    EXPECT_EQ(pg.most_pulls, kTurns);
+  });
+}
+
+// The source of some has died, and is not marked down yet: their tries hang.
+TEST(Turns, TriesThatHangGiveUpTheirTurn) {
+  run([](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+    for (int i = 1; i <= kTurns + 3; ++i) pg.dead.insert(nth(i));
+    many(pg, 100, plain);
+    co_await pg.sleep(1s);
+    EXPECT_EQ(pg.pulls, kTurns);
+    pg.turns.end_old();  // (not at the first call: these may have begun just now)
+    co_await pg.sleep(1s);
+    EXPECT_EQ(pg.pulls, kTurns);
+    EXPECT_TRUE(pg.answered.empty());
+    pg.turns.end_old();
+    co_await pg.sleep(1s);
+    EXPECT_EQ(pg.answered.size(), size_t(100 - kTurns - 3));
+    EXPECT_EQ(pg.pulls, kTurns + 3);
+    EXPECT_EQ(pg.turns.size(), 3u);
+    // They end after all: a turn that was over is not given back again.
+    pg.dead.clear();
+    pg.source_down.set();
+    co_await pg.sleep(1ms);
+    EXPECT_EQ(pg.answered.size(), 100u);
+    EXPECT_EQ(pg.turns.size() + pg.turns.waiting(), 0u);
+    pg.most_pulls = 0;
+    many(pg, 100, [](int id, std::string o) { return plain(1000 + id, "p" + o); });
+    co_await pg.sleep(1s);
+    EXPECT_EQ(pg.answered.size(), 200u);
+    EXPECT_EQ(pg.most_pulls, kTurns);
+  });
+}
+
+// The interval changes while most of them wait for their turn. Those of the old one do
+// nothing with it.
+TEST(Turns, IntervalChange) {
+  for (const bool primary : {true, false})
+    for (const bool told : {false, true}) {
+      SCOPED_TRACE(std::string(primary ? "primary" : "not primary") + (told ? ", told to wait" : ", held"));
+      run([&](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+        Waiting w(pg);
+        w.is_tight = told;
+        std::vector<std::shared_ptr<Conn>> clients;
+        many(pg, 1000, [&](int id, std::string o) {
+          return w.op(id, o, clients.emplace_back(std::make_shared<Conn>()));
+        });
+        co_await pg.sleep(1050us);
+        const size_t before = pg.pulled.size(), answered = pg.answered.size();
+        EXPECT_GT(before, size_t(kTurns));
+        EXPECT_LT(before, 100u);
+        pg.new_interval(primary);
+        if (!primary)
+          for (auto& c : clients) pg.client_closed(c.get());  // (they send them to the new one)
+        co_await pg.sleep(1ms);
+        EXPECT_EQ(pg.pulled.size(), before);
+        EXPECT_EQ(pg.turns.size() + pg.turns.waiting(), 0u);
+        EXPECT_TRUE(pg.loops.empty());
+        pg.activate();
+        co_await pg.sleep(1s);
+        EXPECT_EQ(pg.most_pulls, kTurns);
+        EXPECT_TRUE(pg.held.empty());
+        EXPECT_TRUE(pg.backoffs.empty());
+        if (primary) EXPECT_TRUE(pg.missing.empty());
+        else EXPECT_EQ(pg.pulled.size(), before);
+        EXPECT_EQ(pg.answered.size(), primary && !told ? 1000u : answered);
+      });
+    }
+}
+// It is active again before the old ones had their turn.
+TEST(Turns, ActiveAgainAtOnce) {
+  run([](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+    many(pg, 1000, plain);
+    co_await pg.sleep(50us);
+    pg.new_interval(true);
+    pg.activate();
+    co_await pg.sleep(1s);
+    EXPECT_EQ(pg.answered.size(), 1000u);
+    EXPECT_EQ(pg.most_pulls, kTurns);
+    EXPECT_EQ(pg.pulled.size(), 1000u + kTurns);
+    EXPECT_EQ(pg.turns.size() + pg.turns.waiting(), 0u);
+  });
+}
+
+// The clients go, or the OSD stops, while most wait for their turn: no more tries.
+TEST(Turns, NobodyWaitsAnyMore) {
+  for (const bool stops : {false, true}) {
+    SCOPED_TRACE(stops ? "the OSD stops" : "the client is gone");
+    run([&](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+      Waiting w(pg);
+      w.is_tight = false;
+      many(pg, 1000, [&](int id, std::string o) { return w.op(id, o, w.a); });
+      co_await pg.sleep(50us);
+      if (stops) pg.stopping = true;
+      else pg.client_closed(w.a.get());
+      co_await pg.sleep(60s);
+      EXPECT_EQ(pg.pulled.size(), size_t(kTurns));
+      EXPECT_EQ(pg.turns.size() + pg.turns.waiting(), 0u);
+      EXPECT_TRUE(pg.loops.empty());
+      pg.held.clear();
+    });
+  }
+}
+
+// The PG's own recovery gets some meanwhile: no try for those.
+TEST(Turns, RecoveredWhileItWaits) {
+  run([](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
+    many(pg, 100, plain);
+    for (int i = 100; i > 50; --i) co_await pg.recover(nth(i));
+    co_await pg.sleep(1s);
+    EXPECT_EQ(pg.answered.size(), 100u);
+    EXPECT_EQ(pg.pulled.size(), 100u);
+    EXPECT_LE(pg.most_pulls, kTurns + 1);
   });
 }
 

@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <coroutine>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <iterator>
 #include <map>
 #include <set>
@@ -14,6 +16,7 @@
 
 #include <boost/intrusive/list.hpp>
 
+#include "rt/reactor.h"
 #include "rt/task.h"
 
 namespace nvosd::osd {
@@ -217,20 +220,96 @@ class RecoveryLoops {
   uint64_t last_ = 0;
 };
 
+// Those loops take turns, some on each core at a time: each try can have a whole
+// object in memory, and many are waited for when a PG becomes active after an outage.
+// In the order they came. A turn is for one try, and is over before the pause that
+// follows.
+//
+// A try can also hang, with nothing in memory yet: its source has died, and is not
+// marked down for some time. The others do not wait for that: end_old().
+class RecoveryTurns {
+ public:
+  static constexpr size_t kAtOnce = 8;
+  explicit RecoveryTurns(size_t at_once = kAtOnce) : at_once_(at_once) {}
+  RecoveryTurns(const RecoveryTurns&) = delete;
+  RecoveryTurns& operator=(const RecoveryTurns&) = delete;
+
+  class Turn {
+   public:
+    Turn(RecoveryTurns& all, uint64_t id) : all_(all), id_(id) {}
+    Turn(const Turn&) = delete;
+    Turn& operator=(const Turn&) = delete;
+    ~Turn() { all_.end(id_); }
+
+   private:
+    RecoveryTurns& all_;
+    const uint64_t id_;
+  };
+  // co_await it for a Turn. What was true before need not be true any more.
+  auto take() {
+    struct A {
+      RecoveryTurns& all;
+      uint64_t id = 0;
+      bool await_ready() {
+        if (all.turns_.size() >= all.at_once_) return false;
+        id = all.begin();
+        return true;
+      }
+      void await_suspend(std::coroutine_handle<> h) { all.waiting_.push_back({h, &id}); }
+      Turn await_resume() { return Turn(all, id); }
+    };
+    return A{*this};
+  }
+  // Call it every few seconds: turns that were there at the last call are over. (Their
+  // tries go on.)
+  void end_old() {
+    std::erase_if(turns_, [](auto& t) { return std::exchange(t.second, true); });
+    next();
+  }
+  size_t size() const { return turns_.size(); }
+  size_t waiting() const { return waiting_.size(); }
+
+ private:
+  uint64_t begin() {
+    turns_.emplace(++last_, false);
+    return last_;
+  }
+  void end(uint64_t id) {
+    if (turns_.erase(id)) next();
+  }
+  void next() {
+    while (!waiting_.empty() && turns_.size() < at_once_) {
+      auto [h, id] = waiting_.front();
+      waiting_.pop_front();
+      *id = begin();
+      rt::Reactor::current().schedule(h);
+    }
+  }
+
+  const size_t at_once_;
+  std::map<uint64_t, bool> turns_;  // true: was there at the last end_old()
+  std::deque<std::pair<std::coroutine_handle<>, uint64_t*>> waiting_;
+  uint64_t last_ = 0;
+};
+
 // Recovers a missing object that ops wait for, until it is there: a try can
 // be cancelled, or fail for now, with nobody else to come back to it, as when
 // recovery waits because an OSD of the PG is full. True: run them.
 //   waits()    some wait still, in the interval the loop began in: held here, or
 //              by a client that was told to keep them (backoff.h)
 //   missing()  after it, with no wait between
-//   recover()  Task<void>: one try
+//   recover()  Task<void>: one try. Nothing, if the object is there meanwhile.
 //   sleep(d)   awaitable
 template <typename Waits, typename Missing, typename Recover, typename Sleep>
-rt::Task<bool> recover_for_held(Waits waits, Missing missing, Recover recover, Sleep sleep) {
+rt::Task<bool> recover_for_held(RecoveryTurns& turns, Waits waits, Missing missing, Recover recover, Sleep sleep) {
   using namespace std::chrono_literals;
   for (std::chrono::milliseconds pause = 100ms; waits(); pause = std::min<std::chrono::milliseconds>(2 * pause, 10s)) {
     if (!missing()) co_return true;
-    co_await recover();
+    {
+      const auto turn = co_await turns.take();
+      if (!waits()) co_return false;
+      co_await recover();
+    }
     if (!waits()) co_return false;
     if (!missing()) co_return true;
     co_await sleep(pause);

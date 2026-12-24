@@ -736,6 +736,10 @@ and the other replicas have the write by then. Hence:
   (`recovery_toofull`). Both give their reservations back and try again. A
   client's op that waits for a missing object goes on meanwhile, held here or kept by
   its client (`MOSDBackoff`): the object is tried again for it, after 100 ms to 10 s.
+  Eight such tries run at a time on each core, beside each PG's own recovery, in the
+  order the objects were asked for: each can have a whole object in memory. A pause
+  between two tries does not count, and a try that hangs does so for 3 to 6 s only:
+  its source may have died without being marked down yet.
   One whose read repair is cancelled
   with the recovery or backfill runs again, before those that wait for the object.
 - **A pushed object without room**: it needs room beside the old copy, in the
