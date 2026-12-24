@@ -10,6 +10,8 @@
 #include "common/ceph_argparse.h"
 #include "global/global_init.h"
 #include "include/rados/objclass.h"
+#include "cls/lock/cls_lock_ops.h"
+#include "cls/lock/cls_lock_types.h"
 #include "osd/cls_lock.h"
 #include "osd/objclass.h"
 #include "osd/op_caps.h"
@@ -20,6 +22,12 @@
 #include "store/store.h"
 
 using namespace nvosd::osd;
+
+namespace nvosd::net {
+struct Msgr2ConnTest {  // a client's side of the handshake
+  static void set_ident(Msgr2Conn& c, entity_addrvec_t a) { c.peer_ident_addrs_ = std::move(a); }
+};
+}  // namespace nvosd::net
 
 namespace {
 boost::intrusive_ptr<CephContext> g_ctx;
@@ -618,6 +626,7 @@ TEST(ClassHostTest, Lists) {
 // ---- a message's view of its object
 
 using namespace nvosd;
+using namespace rados::cls::lock;
 
 class OpTest : public ::testing::Test {
  protected:
@@ -657,12 +666,13 @@ class OpTest : public ::testing::Test {
     PG::WriteInfo wi;
     std::unique_ptr<OpCtx> ctx;
   };
-  std::unique_ptr<Msg> msg(const std::string& name, int64_t pool = 1) {
+  std::unique_ptr<Msg> msg(const std::string& name, int64_t pool = 1,
+                           std::shared_ptr<net::Msgr2Conn> conn = nullptr) {
     auto x = std::make_unique<Msg>();
     spg_t pg(pg_t(0, pool));
     x->m = ceph::make_message<MOSDOp>(0, 1, hobject_t(object_t(name), "", CEPH_NOSNAP, 0, pool, ""), pg,
                                       1, 0, 0);
-    x->ctx = std::make_unique<OpCtx>(*st, g_ctx.get(), map, x->m->get_spg(), *x->m, nullptr, x->t, x->wi);
+    x->ctx = std::make_unique<OpCtx>(*st, g_ctx.get(), map, x->m->get_spg(), *x->m, conn, x->t, x->wi);
     return x;
   }
   rt::Task<void> commit(ObjectStore::Transaction t) {
@@ -911,6 +921,299 @@ TEST_F(OpTest, NotifyAckThroughAnotherObject) {
     EXPECT_TRUE(ack("a", 1, 11));
     ::close(watcher_fd);
     ::close(notifier_fd);
+    co_return;
+  });
+}
+
+// Locks stored by older builds, with the client's socket address: 10.1.2.3:4000N/0.
+TEST_F(OpTest, LocksOfAnOlderBuild) {
+  run([&]() -> rt::Task<void> {
+    net::Msgr2Server srv(g_ctx.get(), nullptr, entity_name_t::OSD(0), entity_addrvec_t(),
+                         [](std::shared_ptr<net::Msgr2Conn>, ceph::ref_t<Message>) {});
+    auto conn = [&](const char* own_addr) {
+      int fd[2];
+      EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fd), 0);
+      ::close(fd[1]);
+      auto c = std::make_shared<net::Msgr2Conn>(srv, fd[0], addr("10.1.2.3"));
+      entity_addr_t own;
+      if (*own_addr) own.parse(own_addr);
+      net::Msgr2ConnTest::set_ident(*c, entity_addrvec_t(own));
+      return c;
+    };
+    ClassHost h(g_ctx.get(), NVOSD_CLASS_DIR, {});
+    entity_name_t me = entity_name_t::CLIENT(5), other = entity_name_t::CLIENT(6), third = entity_name_t::CLIENT(7);
+    auto locker = [](const char* a, const char* d) {
+      entity_addr_t x;
+      x.parse(a);
+      x.set_type(entity_addr_t::TYPE_LEGACY);
+      return locker_info_t(utime_t(7000000000, 0), x, d);
+    };
+    // A shared lock with four lockers, two of them one client's, and a lock
+    // with one; and an attribute that is no lock.
+    auto store_old = [&](std::string name) -> rt::Task<void> {
+      lock_info_t l;
+      l.lock_type = ClsLockType::SHARED;
+      l.tag = "t";
+      l.lockers[locker_id_t(me, "c")] = locker("10.1.2.3:40001/0", "d1");
+      l.lockers[locker_id_t(me, "c2")] = locker("10.1.2.3:40002/0", "d2");
+      l.lockers[locker_id_t(other, "c")] = locker("10.1.2.4:40003/0", "d3");
+      l.lockers[locker_id_t(third, "c")] = locker("10.1.2.5:0/99", "d4");  // since the upgrade
+      lock_info_t one = l;
+      one.lock_type = ClsLockType::EXCLUSIVE;
+      one.lockers = {{locker_id_t(me, "x"), locker("[2001:db8::1]:40001/0", "d5")}};
+      co_await apply(name, {}, [&](OpCtx& ctx) {
+        ceph::bufferlist b, b1;
+        encode(l, b, CEPH_FEATURES_ALL);
+        encode(one, b1, CEPH_FEATURES_ALL);
+        ctx.setattr(user_attr("lock.l"), b);
+        ctx.setattr(user_attr("lock.one"), b1);
+        ctx.setattr(user_attr("lock.no"), data("xx"));
+        ctx.setattr(user_attr("l"), b);
+      });
+    };
+    auto call = [&](Msg& x, const std::string& method, const auto& op, ceph::bufferlist* out) {
+      ceph::bufferlist in;
+      encode(op, in);
+      bool wr;
+      return h.call(*x.ctx, "lock", method, in, out, &wr);
+    };
+    auto from = [&](std::string name, entity_name_t who, const char* own) {
+      auto x = msg(name, 1, *own == '-' ? nullptr : conn(own));
+      x->m->get_header().src = who;
+      return x;
+    };
+    // What get_info shows, as do_ops answers it; watcher: its client's own address.
+    using Shown = std::map<std::string, std::string>;
+    auto info = [&](std::string name, const char* lock, std::map<entity_name_t, const char*> watchers = {}) {
+      auto x = from(name, third, "v2:10.1.2.5:0/99");
+      cls_lock_get_info_op op;
+      op.name = lock;
+      ceph::bufferlist out;
+      EXPECT_EQ(call(*x, "get_info", op, &out), 0);
+      cls_lock_fix_addrs(&out, [&](const entity_name_t& who) -> std::optional<entity_addr_t> {
+        auto it = watchers.find(who);
+        if (it == watchers.end()) return std::nullopt;
+        entity_addr_t a;
+        a.parse(it->second);
+        return a;
+      });
+      cls_lock_get_info_reply r;
+      auto p = out.cbegin();
+      decode(r, p);
+      EXPECT_EQ(r.tag, "t");
+      Shown s;
+      for (auto& [id, l] : r.lockers) {
+        EXPECT_EQ(l.addr.get_type(), unsigned(entity_addr_t::TYPE_LEGACY));
+        EXPECT_EQ(l.expiration, utime_t(7000000000, 0));
+        // (is_blank_ip() is what librbd's GetLockerRequest asks: EBUSY then.)
+        s[l.description] = l.addr.is_blank_ip() ? "blank" : l.addr.get_legacy_str();
+      }
+      return s;
+    };
+    const Shown untouched{{"d1", "blank"}, {"d2", "blank"}, {"d3", "blank"}, {"d4", "10.1.2.5:0/99"}};
+    const Shown mine{{"d1", "10.1.2.3:0/77"}, {"d2", "10.1.2.3:0/77"}, {"d3", "blank"}, {"d4", "10.1.2.5:0/99"}};
+    co_await make_pg();
+
+    // Nobody watches. Then each owner does, or one, without a change to the lock.
+    co_await store_old("a");
+    EXPECT_EQ(info("a", "l"), untouched);
+    EXPECT_EQ(info("a", "one"), (Shown{{"d5", "blank"}}));
+    EXPECT_EQ(info("a", "l", {{me, "v2:10.1.2.3:0/77"}}), mine);
+    EXPECT_EQ(info("a", "l"), untouched);
+
+    // A watch of one client is registered: its lockers are rewritten, in the
+    // message's transaction, and stay right when the watch is gone (it times
+    // out, or the primary restarts: watches are in memory only).
+    {
+      auto x = from("a", me, "v2:10.1.2.3:0/77");
+      ClsObject co = cls_object(*x->ctx);
+      EXPECT_TRUE(cls_lock_own_addr(co));
+      EXPECT_TRUE(x->ctx->writes);
+      EXPECT_EQ(info("a", "l"), untouched);  // not before it is committed
+      x->ctx->finish_snaps(SnapContext());
+      co_await commit(std::move(x->t));
+    }
+    EXPECT_EQ(info("a", "l"), mine);
+    EXPECT_EQ(info("a", "one"), (Shown{{"d5", "10.1.2.3:0/77"}}));
+    {  // no lock, though it looks like one
+      auto x = from("a", me, "v2:10.1.2.3:0/77");
+      EXPECT_EQ(x->ctx->getattr(user_attr("lock.no"))->to_str(), "xx");
+      lock_info_t l;
+      auto bl = *x->ctx->getattr(user_attr("l"));
+      auto p = bl.cbegin();
+      decode(l, p);
+      EXPECT_EQ(l.lockers.begin()->second.addr.get_port(), 40001);
+      // Again: nothing left to do, so the watch writes nothing.
+      ClsObject co = cls_object(*x->ctx);
+      EXPECT_FALSE(cls_lock_own_addr(co));
+      EXPECT_FALSE(x->ctx->writes);
+    }
+    {  // The second owner comes later.
+      auto x = from("a", other, "v2:10.1.2.4:0/88");
+      ClsObject co = cls_object(*x->ctx);
+      EXPECT_TRUE(cls_lock_own_addr(co));
+      co_await commit(std::move(x->t));
+    }
+    auto both = mine;
+    both["d3"] = "10.1.2.4:0/88";
+    EXPECT_EQ(info("a", "l"), both);
+
+    // set_cookie keeps the stored address: it is rewritten in the same message.
+    co_await store_old("b");
+    {
+      auto x = from("b", me, "v2:10.1.2.3:0/77");
+      cls_lock_set_cookie_op op;
+      op.name = "l";
+      op.type = ClsLockType::SHARED;
+      op.cookie = "c";
+      op.new_cookie = "new";
+      op.tag = "t";
+      ceph::bufferlist out;
+      EXPECT_EQ(call(*x, "set_cookie", op, &out), 0);
+      ClsObject co = cls_object(*x->ctx);
+      EXPECT_TRUE(cls_lock_own_addr(co));
+      auto bl = *x->ctx->getattr(user_attr("lock.l"));
+      lock_info_t l;
+      auto p = bl.cbegin();
+      decode(l, p);
+      EXPECT_TRUE(l.lockers.count(locker_id_t(me, "new")) && !l.lockers.count(locker_id_t(me, "c")));
+      co_await commit(std::move(x->t));
+    }
+    EXPECT_EQ(info("b", "l"), mine);
+
+    // An attribute that may not be written (over a limit set since): the lock
+    // stays, still without an address, and the message goes on.
+    co_await store_old("c");
+    {
+      g_ctx->_conf.set_val_or_die("osd_max_attr_size", "10");
+      auto x = from("c", me, "v2:10.1.2.3:0/77");
+      int refused = 0;
+      ClsObject co = cls_object(*x->ctx, &refused);
+      cls_lock_own_addr(co);
+      EXPECT_LT(refused, 0);
+      EXPECT_FALSE(x->ctx->writes);
+      g_ctx->_conf.set_val_or_die("osd_max_attr_size", "0");
+      EXPECT_EQ(info("c", "l"), untouched);
+    }
+
+    // Clients that cannot say an address, and an object that is not there.
+    for (const char* own : {"-", "", "v2:10.1.2.3:50000/0"}) {
+      auto x = from("c", me, own);
+      ClsObject co = cls_object(*x->ctx);
+      EXPECT_FALSE(cls_lock_own_addr(co)) << own;
+      EXPECT_FALSE(x->ctx->writes);
+    }
+    auto x = from("none", me, "v2:10.1.2.3:0/77");
+    ClsObject co = cls_object(*x->ctx);
+    EXPECT_FALSE(cls_lock_own_addr(co));
+    EXPECT_FALSE(x->ctx->exists || x->ctx->writes);
+    co_return;
+  });
+}
+
+// A lock has its owner's own address, also when it renews it on another
+// connection. Locks of older builds have the socket's.
+TEST_F(OpTest, LockHasTheClientsOwnAddress) {
+  run([&]() -> rt::Task<void> {
+    net::Msgr2Server srv(g_ctx.get(), nullptr, entity_name_t::OSD(0), entity_addrvec_t(),
+                         [](std::shared_ptr<net::Msgr2Conn>, ceph::ref_t<Message>) {});
+    auto conn = [&](int port) {
+      int fd[2];
+      EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fd), 0);
+      ::close(fd[1]);
+      auto socket = addr("10.1.2.3");
+      socket.set_port(port);
+      auto c = std::make_shared<net::Msgr2Conn>(srv, fd[0], socket);
+      entity_addr_t own;
+      own.parse("v2:10.1.2.3:0/77");
+      net::Msgr2ConnTest::set_ident(*c, entity_addrvec_t(own));
+      return c;
+    };
+    const auto me = entity_name_t::CLIENT(5);
+    ClassHost h(g_ctx.get(), NVOSD_CLASS_DIR, {});
+    // The plugin's lock class, and the built-in one, as do_ops calls them.
+    auto call = [&](bool plugin, Msg& x, const std::string& method, ceph::bufferlist in, ceph::bufferlist* out) {
+      x.m->get_header().src = me;
+      bool wr;
+      if (plugin) return h.call(*x.ctx, "lock", method, in, out, &wr);
+      ClsObject co;
+      co.exists = x.ctx->exists;
+      co.client = me;
+      co.client_addr = x.ctx->conn->peer_ident_addr();
+      co.getxattr = [&](const std::string& n) { return x.ctx->getattr(user_attr(n)); };
+      co.setxattr = [&](const std::string& n, ceph::bufferlist v) { x.ctx->setattr(user_attr(n), std::move(v)); };
+      return cls_lock_call(method, in, out, co);
+    };
+    auto shown = [](ceph::bufferlist out) {
+      cls_lock_get_info_reply r;
+      auto p = out.cbegin();
+      decode(r, p);
+      EXPECT_EQ(r.lockers.size(), 1u);
+      return r.lockers.empty() ? "" : r.lockers.begin()->second.addr.get_legacy_str();
+    };
+    co_await make_pg();
+    for (bool plugin : {true, false}) {
+      const std::string name = plugin ? "plugin" : "built-in";
+      for (int port : {40001, 40002}) {
+        auto x = msg(name, 1, conn(port));
+        cls_lock_lock_op op;
+        op.name = "l";
+        op.type = ClsLockType::EXCLUSIVE;
+        op.cookie = "c";
+        op.flags = LOCK_FLAG_MAY_RENEW;
+        ceph::bufferlist in, out;
+        encode(op, in);
+        EXPECT_EQ(call(plugin, *x, "lock", in, &out), 0) << name;
+        x->ctx->finish_snaps(SnapContext());
+        co_await commit(std::move(x->t));
+        auto y = msg(name, 1, conn(port));
+        cls_lock_get_info_op info;
+        info.name = "l";
+        ceph::bufferlist in2, out2;
+        encode(info, in2);
+        EXPECT_EQ(call(plugin, *y, "get_info", in2, &out2), 0) << name;
+        EXPECT_EQ(shown(out2), "10.1.2.3:0/77") << name;
+      }
+    }
+    // get_info's reply for a locker with this address, if its client watches
+    // the object at 10.1.2.3:0/77, or does not.
+    auto fixed = [&](const char* stored, bool watches) {
+      cls_lock_get_info_reply r;
+      entity_addr_t a;
+      a.parse(stored);
+      a.set_type(entity_addr_t::TYPE_LEGACY);
+      r.lockers[locker_id_t(const_cast<entity_name_t&>(me), "c")] = locker_info_t(utime_t(), a, "d");
+      r.lock_type = ClsLockType::EXCLUSIVE;
+      r.tag = "t";
+      ceph::bufferlist out;
+      encode(r, out, CEPH_FEATURES_ALL);
+      cls_lock_fix_addrs(&out, [&](const entity_name_t& who) -> std::optional<entity_addr_t> {
+        EXPECT_EQ(who, me);
+        if (!watches) return std::nullopt;
+        entity_addr_t own;
+        own.parse("v2:10.1.2.3:0/77");
+        return own;
+      });
+      cls_lock_get_info_reply after;
+      auto p = out.cbegin();
+      decode(after, p);
+      EXPECT_EQ(after.tag, "t");
+      EXPECT_EQ(after.lock_type, ClsLockType::EXCLUSIVE);
+      EXPECT_EQ(after.lockers.begin()->first.cookie, "c");
+      EXPECT_EQ(after.lockers.begin()->second.description, "d");
+      EXPECT_EQ(after.lockers.begin()->second.addr.get_type(), unsigned(entity_addr_t::TYPE_LEGACY));
+      return shown(out);
+    };
+    EXPECT_EQ(fixed("10.1.2.3:40001/0", true), "10.1.2.3:0/77");
+    EXPECT_EQ(fixed("10.1.2.3:40001/0", false), entity_addr_t().get_legacy_str());  // blank
+    EXPECT_EQ(fixed("10.9.9.9:0/5", true), "10.9.9.9:0/5");  // as Ceph stores it: stays
+    EXPECT_EQ(fixed("10.9.9.9:6800/5", true), "10.9.9.9:6800/5");
+    ceph::bufferlist none, junk = data("xx");
+    auto nobody = [](const entity_name_t&) { return std::optional<entity_addr_t>(); };
+    cls_lock_fix_addrs(&none, nobody);
+    cls_lock_fix_addrs(&junk, nobody);
+    EXPECT_EQ(none.length(), 0u);
+    EXPECT_EQ(junk.to_str(), "xx");
     co_return;
   });
 }

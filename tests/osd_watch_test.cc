@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -85,7 +86,16 @@ class WatchTest : public ::testing::Test {
     EXPECT_TRUE(done);
   }
 
-  rt::Task<std::shared_ptr<Session>> session() {
+  // own: the addresses that the client gives as its own (none: the OSD's).
+  template <typename... S>
+  rt::Task<std::shared_ptr<Session>> session(S... own) {
+    entity_addrvec_t v;
+    for (std::string o : std::initializer_list<std::string>{own...}) {
+      entity_addr_t x;
+      EXPECT_TRUE(x.parse(o.c_str())) << o;
+      v.v.push_back(x);
+    }
+    srv->set_myaddrs(v.v.empty() ? entity_addrvec_t(addr) : v);
     auto s = std::make_shared<Session>();
     s->client = co_await srv->connect(addr, CEPH_ENTITY_TYPE_OSD);
     sessions.push_back(s);
@@ -500,28 +510,100 @@ TEST_F(WatchTest, NeverPingingWatcherHasItsTimeoutToReconnect) {
   });
 }
 
-// A dead, blocklisted client does not hold up a notify, listed by the address
-// we show for it or by the client's own; connected ones are told.
+// A client is listed by its own address, which it keeps when it reconnects
+// (its socket's port does not): librbd compares it with its lock's.
+TEST_F(WatchTest, WatcherKeepsItsAddress) {
+  run([&]() -> rt::Task<void> {
+    auto listed = [&] {
+      obj_list_watch_response_t l;
+      reg.list(oid, &l);
+      EXPECT_EQ(l.entries.size(), 1u);
+      return l.entries.empty() ? entity_addr_t() : l.entries.front().addr;
+    };
+    EXPECT_FALSE(reg.address_of(oid, w1));
+    std::set<entity_addr_t> sockets;
+    std::shared_ptr<Session> s;
+    for (int i = 0; i < 3; ++i) {
+      auto next = co_await session("127.0.0.1:0/77");  // the old one is still there
+      sockets.insert(next->osd->peer_addr());
+      watch(w1, *next);
+      EXPECT_EQ(listed().get_legacy_str(), "127.0.0.1:0/77");
+      EXPECT_EQ(reg.address_of(oid, w1), listed());
+      if (s) s->osd->close();
+      s = next;
+    }
+    EXPECT_EQ(sockets.size(), 3u);
+    s->osd->close();
+    EXPECT_EQ(listed().get_legacy_str(), "127.0.0.1:0/77");  // it has its timeout to come back
+    EXPECT_FALSE(reg.address_of(oid, w2));
+    EXPECT_FALSE(reg.address_of(obj("other"), w1));
+    // Several addresses: the first, as ceph-osd.
+    auto two = co_await session("v2:10.0.0.1:0/5", "v1:10.0.0.2:0/5");
+    watch(w1, *two);
+    EXPECT_EQ(listed().get_legacy_str(), "10.0.0.1:0/5");
+  });
+}
+
+// A watch whose message also wrote (an old lock's address), and was cancelled
+// by a new interval after the write was in the log: its ops do not run again.
+TEST_F(WatchTest, WatchesOfALoggedMessage) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await session("127.0.0.1:0/77");
+    auto logged = [&](std::vector<std::pair<int, uint64_t>> ops, uint32_t timeout = 0) {
+      spg_t pg(pg_t(0, 1));
+      auto m = ceph::make_message<MOSDOp>(0, 1, oid, pg, 1, 0, 0);
+      m->get_header().src = w1;
+      m->ops.resize(ops.size() + 1);
+      m->ops.back().op.op = CEPH_OSD_OP_CREATE;
+      for (size_t i = 0; i < ops.size(); ++i) {
+        m->ops[i].op.op = CEPH_OSD_OP_WATCH;
+        m->ops[i].op.watch.op = ops[i].first;
+        m->ops[i].op.watch.cookie = ops[i].second;
+        m->ops[i].op.watch.timeout = timeout;
+      }
+      reg.apply_logged(*m, oid, 33, s->osd);
+      obj_list_watch_response_t l;
+      reg.list(oid, &l);
+      std::map<uint64_t, uint32_t> r;  // cookie, timeout
+      for (auto& e : l.entries) {
+        EXPECT_EQ(e.name, w1);
+        EXPECT_EQ(e.addr.get_legacy_str(), "127.0.0.1:0/77");
+        r[e.cookie] = e.timeout_seconds;
+      }
+      return r;
+    };
+    using R = std::map<uint64_t, uint32_t>;
+    EXPECT_EQ(logged({}), R{});
+    EXPECT_EQ(logged({{CEPH_OSD_WATCH_OP_PING, 1}}), R{});
+    EXPECT_EQ(logged({{CEPH_OSD_WATCH_OP_WATCH, 1}}), (R{{1, 33}}));
+    EXPECT_EQ(logged({{CEPH_OSD_WATCH_OP_WATCH, 1}}), (R{{1, 33}}));  // twice
+    EXPECT_EQ(logged({{CEPH_OSD_WATCH_OP_RECONNECT, 2}, {CEPH_OSD_WATCH_OP_LEGACY_WATCH, 3}}, 7),
+              (R{{1, 33}, {2, 7}, {3, 7}}));
+    EXPECT_EQ(logged({{CEPH_OSD_WATCH_OP_UNWATCH, 1}, {CEPH_OSD_WATCH_OP_UNWATCH, 9}}), (R{{2, 7}, {3, 7}}));
+  });
+}
+
+// A dead, blocklisted client does not hold up a notify; a connected one is
+// told. Not another client with the same IP, nor one whose socket has the port
+// in the entry.
 TEST_F(WatchTest, BlocklistedWatchersAreDropped) {
   run([&]() -> rt::Task<void> {
-    for (bool own : {false, true}) {
-      auto a = co_await session(), b = co_await session(), n = co_await session();
+    for (bool alive : {false, true}) {
+      auto a = co_await session("127.0.0.1:0/77", "10.0.0.7:0/77"), b = co_await session("127.0.0.1:0/78"),
+           n = co_await session("127.0.0.1:0/79");
       watch(w1, *a);
       watch(w1, *a, 12);
       reg.connect(obj("other"), w1, {kCookie, 30, true}, a->osd);
       watch(w2, *b);
-      auto listed = own ? a->osd->peer_ident_addrs().front() : a->osd->peer_addr();
-      EXPECT_NE(a->osd->peer_ident_addrs().front(), a->osd->peer_addr());
-      auto map = blocklist({listed});
-      if (own) {  // here every session has the same own address
-        reg.unwatch(oid, w2, kCookie);
-      }
-      if (!own) a->osd->close();
+      if (!alive) a->osd->close();
       auto id = notify(*n);
-      if (!own) ack(w2, id, "two");
+      ack(w2, id, "two");
       co_await settle();
       EXPECT_TRUE(results(*n).empty());
+      auto map = blocklist({a->osd->peer_ident_addrs().v[alive]});
       reg.drop_blocklisted(*blocklist({}), everywhere);
+      reg.drop_blocklisted(*blocklist({b->osd->peer_addr()}), everywhere);
+      EXPECT_EQ(watchers(oid), 3u);
       reg.drop_blocklisted(*map, [&](const hobject_t& o) { return o != oid; });  // another PG
       co_await settle();
       EXPECT_TRUE(results(*n).empty());
@@ -530,12 +612,11 @@ TEST_F(WatchTest, BlocklistedWatchersAreDropped) {
       co_await settle();
       auto res = results(*n);
       EXPECT_EQ(res.size(), 1u);
-      EXPECT_TRUE(!res.empty() && res[0].rc == 0 && res[0].missed.empty());
-      EXPECT_TRUE(!res.empty() && res[0].replies.size() == (own ? 0u : 1u));
-      EXPECT_EQ(watchers(oid), own ? 0u : 1u);  // the live one stays
+      EXPECT_TRUE(!res.empty() && res[0].rc == 0 && res[0].missed.empty() && res[0].replies.size() == 1);
+      EXPECT_EQ(watchers(oid), 1u);  // the other client stays
       int told = 0;
       for (auto& m : a->got) told += m->opcode == CEPH_WATCH_EVENT_DISCONNECT;
-      EXPECT_EQ(told, own ? 3 : 0);
+      EXPECT_EQ(told, alive ? 3 : 0);
       reg.unwatch(oid, w2, kCookie);
     }
   });

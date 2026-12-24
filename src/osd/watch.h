@@ -16,6 +16,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -47,6 +48,13 @@ class WatchRegistry {
   // After a message succeeded: its watch, unwatch, notify and ack effects.
   void apply(const OpCtx& ctx, const entity_name_t& who, std::shared_ptr<net::Msgr2Conn> conn);
 
+  // The same for a message whose write is in the PG log already, so that its
+  // ops do not run again: what they did to the client's watches.
+  void apply_logged(const MOSDOp& m, const hobject_t& oid, uint32_t default_timeout,
+                    std::shared_ptr<net::Msgr2Conn> conn);
+  // What a WATCH op registers, if it does.
+  static std::optional<WatchConnect> registers(const ceph_osd_op& op, uint32_t default_timeout);
+
   // apply()'s steps, one effect each.
   void unwatch(const hobject_t& oid, const entity_name_t& who, uint64_t cookie);
   void connect(const hobject_t& oid, const entity_name_t& who, const WatchConnect& wc,
@@ -57,6 +65,8 @@ class WatchRegistry {
   void ack(const hobject_t& oid, const entity_name_t& who, const NotifyAck& a);
 
   void list(const hobject_t& oid, obj_list_watch_response_t* out) const;
+  // The address a client that watches oid is listed with.
+  std::optional<entity_addr_t> address_of(const hobject_t& oid, const entity_name_t& who) const;
   // Drop watches past their timeout (called periodically).
   void sweep();
   // The object is gone: watchers get nothing more (Ceph sends them an
@@ -80,8 +90,10 @@ class WatchRegistry {
   struct Watcher {
     std::weak_ptr<net::Msgr2Conn> conn;
     uint32_t timeout = 30;
-    entity_addr_t addr;         // its socket's, as listed to clients
-    entity_addrvec_t own_addrs; // the client's own
+    entity_addrvec_t addrs;  // the client's own, which it keeps when it reconnects
+    // As listed to clients. librbd takes a lock's owner for alive if a watcher
+    // has the lock's address (cls_get_request_origin gives the same one).
+    entity_addr_t addr() const { return addrs.v.empty() ? entity_addr_t() : addrs.front(); }
     Clock::time_point last_seen;
     bool will_ping = false;
     bool closed_seen = false;  // sweep() found it disconnected

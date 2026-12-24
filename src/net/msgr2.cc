@@ -697,7 +697,7 @@ void Msgr2Conn::handle_message(segment_bls_t& segments) {
     ceph_con_->set_peer_id(peer_name_.num());
     ceph_con_->set_features(features_);
     ceph_con_->set_socket_addr(peer_socket_addr_);
-    ceph_con_->set_peer_addr(peer_socket_addr_);
+    ceph_con_->set_peer_addrs(client_ ? entity_addrvec_t(peer_socket_addr_) : peer_ident_addrs_);
   }
   m->set_connection(ceph_con_);
   m->set_recv_stamp(recv_stamp);

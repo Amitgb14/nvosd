@@ -1,6 +1,5 @@
 #include "client/client.h"
 
-#include <random>
 #include <thread>
 
 #include "common/Cond.h"
@@ -16,13 +15,6 @@
 #define dout_prefix *_dout << "nvosd-client "
 
 namespace nvosd::client {
-
-namespace {
-uint64_t random_nonce() {
-  std::random_device rd;
-  return (uint64_t(rd()) << 32) | rd();
-}
-}  // namespace
 
 Client::Client(CephContext* cct, rt::Reactor& reactor)
     : Dispatcher(cct),
@@ -58,11 +50,10 @@ int Client::start(double timeout, std::string* err) {
     return r;
   }
   // Our msgr2 connections to the OSDs: we accept none, so no service keys.
-  entity_addr_t a;
-  a.set_type(entity_addr_t::TYPE_MSGR2);
-  a.set_nonce(random_nonce());
+  // They give the address that our monitor session has learned, as librados'
+  // connections do: by it we can be blocklisted.
   srv_ = std::make_unique<net::Msgr2Server>(
-      cct_, nullptr, entity_name_t::CLIENT(monc_.get_global_id()), entity_addrvec_t(a),
+      cct_, nullptr, entity_name_t::CLIENT(monc_.get_global_id()), msgr_->get_myaddrs(),
       [this](std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
         handle_reply(std::move(c), std::move(m));
       });

@@ -173,7 +173,7 @@ int cls_log(int level, const char* format, ...) {
 int cls_get_request_origin(cls_method_context_t h, entity_inst_t* origin) {
   OpCtx& c = ctx_of(h);
   origin->name = c.m.get_source();
-  origin->addr = c.conn ? c.conn->peer_addr() : entity_addr_t();
+  origin->addr = c.conn ? c.conn->peer_ident_addr() : entity_addr_t();
   return 0;
 }
 

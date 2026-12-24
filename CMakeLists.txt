@@ -176,6 +176,10 @@ target_link_libraries(osd_limits_test PRIVATE nvosd_osd nvosd_objclass GTest::gt
 set_target_properties(osd_limits_test PROPERTIES ENABLE_EXPORTS ON)  # for class plugins
 target_compile_definitions(osd_limits_test PRIVATE NVOSD_CLASS_DIR="${CEPH_BUILD}/lib")
 add_test(NAME osd_limits_test COMMAND osd_limits_test)
+add_executable(osd_fence_test tests/osd_fence_test.cc)
+target_include_directories(osd_fence_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(osd_fence_test PRIVATE ceph_osd_reuse GTest::gtest)
+add_test(NAME osd_fence_test COMMAND osd_fence_test)
 add_executable(osd_mixed_test tests/osd_mixed_test.cc)
 target_include_directories(osd_mixed_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(osd_mixed_test PRIVATE ceph_osd_reuse GTest::gtest_main)

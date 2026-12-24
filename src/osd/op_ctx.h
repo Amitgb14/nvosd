@@ -19,6 +19,7 @@
 #include "net/msgr2.h"
 #include "os/Transaction.h"
 #include "include/interval_set.h"
+#include "osd/cls_lock.h"
 #include "osd/OSDMap.h"
 #include "osd/osd_types.h"
 #include "osd/pg.h"
@@ -429,6 +430,27 @@ class OpCtx {
   bool omap_cleared_ = false;
   std::map<std::string, std::optional<ceph::bufferlist>> attr_changes_;  // store names
 };
+
+// The object for the built-in lock class. ctx must outlive it, and refused,
+// which gets the error if an attribute is over a limit (nothing is changed then).
+inline ClsObject cls_object(OpCtx& ctx, int* refused = nullptr) {
+  ClsObject co;
+  co.exists = ctx.exists;
+  co.client = ctx.m.get_source();
+  co.client_addr = ctx.conn ? ctx.conn->peer_ident_addr() : entity_addr_t();
+  co.getxattr = [&ctx](const std::string& n) { return ctx.getattr(user_attr(n)); };
+  co.setxattr = [&ctx, refused](const std::string& n, ceph::bufferlist v) {
+    if (int e = ctx.setattr(user_attr(n), std::move(v)); e < 0 && refused) *refused = e;
+  };
+  co.rmxattr = [&ctx](const std::string& n) { ctx.rmattr(user_attr(n)); };
+  co.xattr_names = [&ctx] {
+    std::vector<std::string> names;
+    for (auto& [k, v] : ctx.user_attrs()) names.push_back(k);
+    return names;
+  };
+  co.remove = [&ctx] { if (ctx.exists) ctx.remove(); };
+  return co;
+}
 
 // Runs a class method on ctx: call(&marked_wr) returns its result, and says
 // first whether the method is marked as writing. *unmarked_write: it changed
