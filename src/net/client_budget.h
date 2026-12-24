@@ -1,0 +1,342 @@
+// What the messages of clients may take in one OSD, all cores together: so many
+// messages, and so many bytes. A connection takes a message's share before it
+// reads the message into memory, and waits if there is none: then it does not
+// read, its socket fills, and the client waits. The share goes back when the
+// message is freed, wherever that happens. No OSD in here, so that it can be
+// tested by itself.
+//
+// Several cores without a counter that all of them write for every message:
+// each core has a stock, which only its own thread touches, and gets from the
+// common count (under a lock) and returns to it a batch at a time. What is in
+// stock counts as used. So when somebody has to wait, every core returns its
+// stock. None keeps any while somebody waits, or while more is in use than the
+// cap (a large message, or a cap that was lowered).
+//
+// Those that wait are served in the order they came. Otherwise small messages
+// would pass a large one for ever.
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <coroutine>
+#include <cstdint>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <utility>
+#include <vector>
+
+#include "rt/reactor.h"
+
+namespace nvosd::net {
+
+class ClientBudget {
+ public:
+  struct Amount {
+    int64_t messages = 0, bytes = 0;
+    Amount& operator+=(Amount o) { messages += o.messages; bytes += o.bytes; return *this; }
+    Amount& operator-=(Amount o) { messages -= o.messages; bytes -= o.bytes; return *this; }
+    friend Amount operator+(Amount a, Amount b) { return a += b; }
+    friend Amount operator-(Amount a, Amount b) { return a -= b; }
+    bool operator==(const Amount&) const = default;
+  };
+
+  // One message's part. Given back when it goes, on any thread. It must not
+  // outlive the budget.
+  class Share {
+   public:
+    Share() = default;
+    Share(Share&& o) noexcept : b_(std::exchange(o.b_, nullptr)), n_(o.n_) {}
+    Share& operator=(Share&& o) noexcept {
+      if (this != &o) {
+        reset();
+        b_ = std::exchange(o.b_, nullptr);
+        n_ = o.n_;
+      }
+      return *this;
+    }
+    ~Share() { reset(); }
+    void reset() {
+      if (auto* b = std::exchange(b_, nullptr)) b->give_back(n_);
+    }
+    explicit operator bool() const { return b_ != nullptr; }
+    int64_t bytes() const { return b_ ? n_.bytes : 0; }
+
+   private:
+    friend class ClientBudget;
+    Share(ClientBudget* b, Amount n) : b_(b), n_(n) {}
+    ClientBudget* b_ = nullptr;
+    Amount n_;
+  };
+
+  explicit ClientBudget(unsigned cores) : cores_(std::max(1u, cores)), core_(cores_) {}
+  ClientBudget(const ClientBudget&) = delete;
+  ClientBudget& operator=(const ClientBudget&) = delete;
+
+  // The calling thread runs core i, on its reactor. A thread that is no core
+  // may give back, but not take. The reactors must be there until stop().
+  void attach(unsigned i) {
+    core_[i].reactor.store(&rt::Reactor::current(), std::memory_order_release);
+    mine_ = {this, &core_[i]};
+  }
+  ~ClientBudget() {
+    if (mine_.b == this) mine_ = {nullptr, nullptr};
+  }
+  // The reactors have stopped, and will be gone soon: whoever still waits is
+  // never served. Shares may still come back, until the budget itself goes.
+  void stop() {
+    std::lock_guard l(lock_);
+    for (Waiter* w : waiting_) w->queued_ = false;
+    waiting_.clear();
+  }
+
+  // 0: no limit (what is in use is still counted). At any time, any thread.
+  void set_caps(uint64_t messages, uint64_t bytes) {
+    constexpr uint64_t most = uint64_t(1) << 62;
+    const Amount cap{int64_t(std::min(messages, most)), int64_t(std::min(bytes, most))};
+    std::vector<Waiter*> go;
+    bool lower;
+    {
+      std::lock_guard l(lock_);
+      if (cap == cap_) return;
+      cap_ = cap;
+      batch_messages_.store(part(cap.messages, kMostMessages), std::memory_order_relaxed);
+      batch_bytes_.store(part(cap.bytes, kMostBytes), std::memory_order_relaxed);
+      grant(go);
+      lower = over(used_);
+    }
+    wake(go);
+    if (lower) flush_all();  // stocks may be large for the new caps
+  }
+  Amount caps() const {
+    std::lock_guard l(lock_);
+    return cap_;
+  }
+
+  // The share of a message, if it is there now. Else wait().
+  Share try_take(uint64_t bytes) {
+    const Amount n{1, int64_t(bytes)};
+    Core* c = mine();
+    if (c && !no_stocks_.load(std::memory_order_relaxed) && covers(c->stock, n)) {
+      c->stock -= n;
+      return Share(this, n);
+    }
+    std::lock_guard l(lock_);
+    if (!waiting_.empty()) return {};
+    return take_locked(c, n) ? Share(this, n) : Share();
+  }
+
+  // One that waits. cancel() ends the wait at once, without a share.
+  class Waiter {
+   public:
+    Waiter() = default;
+    Waiter(const Waiter&) = delete;
+    Waiter& operator=(const Waiter&) = delete;
+    // On the thread that waits. True if it did wait (and is to run soon).
+    bool cancel() {
+      if (!b_) return false;
+      {
+        std::lock_guard l(b_->lock_);
+        if (!queued_) return false;  // served: about to run
+        b_->waiting_.erase(at_);
+        queued_ = false;
+      }
+      r_->schedule(h_);
+      std::vector<Waiter*> go;
+      {
+        std::lock_guard l(b_->lock_);  // it may have been the one in front
+        b_->grant(go);
+      }
+      b_->wake(go);
+      return true;
+    }
+
+   private:
+    friend class ClientBudget;
+    ClientBudget* b_ = nullptr;
+    rt::Reactor* r_ = nullptr;
+    Amount n_;
+    std::coroutine_handle<> h_;
+    std::list<Waiter*>::iterator at_;
+    bool queued_ = false, granted_ = false;
+  };
+
+  // co_await wait(w, bytes): the share, or none if cancelled. w lives until then.
+  auto wait(Waiter& w, uint64_t bytes) {
+    struct A {
+      ClientBudget& b;
+      Waiter& w;
+      bool await_ready() const noexcept { return false; }
+      bool await_suspend(std::coroutine_handle<> h) {
+        w.h_ = h;
+        std::vector<Waiter*> go;
+        bool first;
+        {
+          std::lock_guard l(b.lock_);
+          // (Its own stock is of no use to it, but may be to those before it.)
+          if (Core* c = b.mine()) b.used_ -= std::exchange(c->stock, {});
+          first = b.waiting_.empty();
+          w.at_ = b.waiting_.insert(b.waiting_.end(), &w);
+          w.queued_ = true;
+          b.grant(go);
+          first = first && !b.waiting_.empty();
+        }
+        const bool now = std::erase(go, &w);
+        b.wake(go);
+        // (If it is served from here on, that is by a post to this thread.)
+        if (first) b.flush_all();
+        return !now;
+      }
+      Share await_resume() const {
+        w.b_ = nullptr;
+        return w.granted_ ? Share(&b, w.n_) : Share();
+      }
+    };
+    w.b_ = this;
+    w.r_ = &rt::Reactor::current();
+    w.n_ = {1, int64_t(bytes)};
+    w.granted_ = false;
+    return A{*this, w};
+  }
+
+  // Taken from the common count: in use, and in stock.
+  Amount used() const {
+    std::lock_guard l(lock_);
+    return used_;
+  }
+  size_t waiting() const {
+    std::lock_guard l(lock_);
+    return waiting_.size();
+  }
+
+ private:
+  // Each on a cache line of its own: its thread writes it for every message.
+  struct alignas(64) Core {
+    Amount stock;  // its own thread only
+    std::atomic<rt::Reactor*> reactor{nullptr};
+    std::atomic<bool> flushing{false};
+  };
+  struct Mine {
+    const ClientBudget* b;
+    Core* c;
+  };
+  static inline thread_local Mine mine_{nullptr, nullptr};
+  Core* mine() const { return mine_.b == this ? mine_.c : nullptr; }
+
+  static bool covers(Amount have, Amount n) {
+    return have.messages >= n.messages && have.bytes >= n.bytes;
+  }
+  // Stocks (at most two batches each) hold a quarter of the cap at most.
+  int64_t part(int64_t cap, int64_t most) const {
+    return cap == 0 ? most : std::clamp<int64_t>(cap / (8 * int64_t(cores_)), 0, most);
+  }
+  static bool fits(int64_t used, int64_t n, int64_t cap) {
+    // One larger than the cap has to get through as well: alone over it.
+    return cap == 0 || used + n <= cap || (n > cap && used <= cap);
+  }
+  bool fits(Amount n) const {
+    return fits(used_.messages, n.messages, cap_.messages) && fits(used_.bytes, n.bytes, cap_.bytes);
+  }
+  bool over(Amount n) const {
+    return (cap_.messages && n.messages > cap_.messages) || (cap_.bytes && n.bytes > cap_.bytes);
+  }
+
+  // From the stock and the common count; if there is room, with a batch for the
+  // next ones.
+  bool take_locked(Core* c, Amount n) {
+    Amount stock;
+    if (c) used_ -= stock = std::exchange(c->stock, {});
+    if (fits(n)) {
+      used_ += n;
+      if (const Amount more = batch(); c && !over(used_ + more)) {
+        used_ += more;
+        c->stock = more;
+      }
+      look();
+      return true;
+    }
+    look();
+    return false;  // (without its stock: it would only be in the way of the one that waits)
+  }
+
+  void give_back(Amount n) {
+    Core* c = mine();
+    std::vector<Waiter*> go;
+    if (c && !no_stocks_.load(std::memory_order_relaxed)) {
+      c->stock += n;
+      const Amount some = batch();
+      if (covers(some + some, c->stock)) return;
+      std::lock_guard l(lock_);
+      const Amount keep{std::min(c->stock.messages, some.messages),
+                        std::min(c->stock.bytes, some.bytes)};
+      used_ -= c->stock - keep;
+      c->stock = keep;
+      if (over(used_)) used_ -= std::exchange(c->stock, {});
+      grant(go);
+    } else {
+      std::lock_guard l(lock_);
+      used_ -= n;
+      if (c) used_ -= std::exchange(c->stock, {});
+      grant(go);
+    }
+    wake(go);
+  }
+
+  // Serve those in front that fit now. With the lock; wake() them without it.
+  void grant(std::vector<Waiter*>& go) {
+    while (!waiting_.empty() && fits(waiting_.front()->n_)) {
+      Waiter* w = waiting_.front();
+      waiting_.pop_front();
+      used_ += w->n_;
+      w->queued_ = false;
+      w->granted_ = true;
+      go.push_back(w);
+    }
+    look();
+  }
+  // After every change of used_, waiting_ or the caps.
+  void look() {
+    const bool no = !waiting_.empty() || over(used_);
+    if (no != no_stocks_.load(std::memory_order_relaxed)) no_stocks_.store(no, std::memory_order_relaxed);
+  }
+  // (w may be gone as soon as its thread runs it: only the copies are used.)
+  static void wake(const std::vector<Waiter*>& go) {
+    for (Waiter* w : go) w->r_->post([h = w->h_] { h.resume(); });
+  }
+
+  // Every core returns its stock, on its own thread. What it gets back after
+  // that goes to the common count, as it sees no_stocks_ then.
+  void flush_all() {
+    for (auto& c : core_) {
+      auto* r = c.reactor.load(std::memory_order_acquire);
+      if (!r || c.flushing.exchange(true, std::memory_order_acq_rel)) continue;
+      r->post([this, &c] {
+        c.flushing.exchange(false, std::memory_order_acq_rel);
+        std::vector<Waiter*> go;
+        {
+          std::lock_guard l(lock_);
+          if (mine() == &c) used_ -= std::exchange(c.stock, {});
+          grant(go);
+        }
+        wake(go);
+      });
+    }
+  }
+
+  Amount batch() const {
+    return {batch_messages_.load(std::memory_order_relaxed), batch_bytes_.load(std::memory_order_relaxed)};
+  }
+
+  const unsigned cores_;
+  std::vector<Core> core_;
+  std::atomic<bool> no_stocks_{false};  // somebody waits, or the use is over a cap
+  static constexpr int64_t kMostMessages = 64, kMostBytes = 4 << 20;
+  std::atomic<int64_t> batch_messages_{kMostMessages}, batch_bytes_{kMostBytes};
+
+  mutable std::mutex lock_;
+  Amount cap_;
+  Amount used_;
+  std::list<Waiter*> waiting_;
+};
+
+}  // namespace nvosd::net

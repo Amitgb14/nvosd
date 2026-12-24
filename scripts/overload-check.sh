@@ -28,6 +28,7 @@ wait_clean() {
   done
   fail "PGs not clean: $s"
 }
+active() { c pg ls-by-pool "$1" -f json 2>/dev/null | grep -o '"state": *"[^"]*"' | grep -c '"active' || true; }
 downs() { cat build/osd*.log | grep -c "marked down in epoch" || true; }
 # The most memory each OSD given has, until `stop_watching`, over what it has now.
 watch_rss() {
@@ -69,16 +70,18 @@ podman cp scripts/overload-check.py nvosd-mon:/tmp/overload-check.py
 away=${OSDS[2]} here=("${OSDS[@]:0:2}")
 
 inactive() {  # inactive NAME: writes for PGs that are inactive
-  local before h
+  local before h served=1
   scripts/test-cluster.sh nvosd-stop "$away" >/dev/null
-  for _ in $(seq 60); do c pg ls-by-pool nvheld 2>/dev/null | grep -q " active" || break; sleep 1; done
+  for _ in $(seq 60); do [[ $(active nvheld) == 0 && $(active nvlive) == 16 ]] && break; sleep 1; done
+  [[ $(active nvheld) == 0 && $(active nvlive) == 16 ]] || fail "$1: active PGs: nvheld $(active nvheld), nvlive $(active nvlive)"
   before=$(downs)
   watch_rss "${here[@]}"
   py hold nvheld 8 256 >build/overload.hold 2>&1 &
   h=$!
   for _ in $(seq 60); do [[ $(grep -c queued build/overload.hold) == 8 ]] && break; sleep 0.5; done
-  py live nvlive 20 || fail "$1: a client of other PGs was not served"
+  py live nvlive 20 || served=0
   stop_watching "$1"
+  ((served)) || fail "$1: a client of other PGs was not served"
   kill -0 $h 2>/dev/null || fail "$1: the writes did not wait: $(cat build/overload.hold)"
   scripts/test-cluster.sh nvosd-start "$away" >/dev/null || fail "osd.$away start"
   wait $h || fail "$1: the writes that waited: $(tail -3 build/overload.hold)"
@@ -94,8 +97,10 @@ if want stopped; then
   py stopped nvlive 4 20 >build/overload.stopped 2>&1 &
   s=$!
   for _ in $(seq 60); do grep -q "all clients stopped" build/overload.stopped && break; sleep 0.5; done
-  py live nvlive 15 || fail "clients that do not read: another was not served"
+  served=1
+  py live nvlive 15 || served=0
   stop_watching "clients that do not read"
+  ((served)) || fail "clients that do not read: another was not served"
   wait $s || fail "the reads of clients that were stopped: $(tail -3 build/overload.stopped)"
   [[ $(downs) == "$before" ]] || fail "clients that do not read: an OSD was marked down"
   echo "ok   4 GiB of replies to clients that do not read: memory bounded, others served, then every read right"
