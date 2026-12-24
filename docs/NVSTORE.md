@@ -4,6 +4,9 @@ Status: steps 1 to 7 done, with gaps (see "Order of work").
 Written 2026-12-21 against nvosd main 1a43bd2 and Ceph v21.2.0
 (`third_party/ceph`).
 
+Decided on 2026-12-23 (#17): production runs on `nvosd-osd`, see "The path to
+production" in `docs/DESIGN.md`. The comparison below is from before that.
+
 ## Goal
 
 Run nvosd's store under Ceph's own `ceph-osd`, as a third backend beside
@@ -497,5 +500,3 @@ thousand.
   (`COPYING`, added on branch nvosd/goal-find-out-whether-nvosd).
 - Open: one reactor thread per shard as now, or run shards on Ceph's own
   op shard threads (fewer threads, but Ceph's threads block)?
-- Open: should nvosd-osd remain a product, or become nvstore's
-  benchmark only?

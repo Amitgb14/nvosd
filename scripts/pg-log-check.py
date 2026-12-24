@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+# Client side of pg-log-check.sh: objects with the longest names there may be, no
+# data and one xattr. Runs where the test cluster's librados is.
+#   pg-log-check.py POOL make SET COUNT   creates COUNT objects
+#   pg-log-check.py POOL again SET COUNT  gives them another xattr
+#   pg-log-check.py POOL check SET COUNT  each is there, with its xattr
+#   pg-log-check.py POOL gone SET COUNT   none is there
+#   pg-log-check.py POOL drop SET COUNT   removes them
+# With KEY,KEY,... after COUNT: in turn with these locator keys, so in their PGs.
+import atexit
+import sys
+
+import rados
+
+pool, cmd, name, count = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+cluster = rados.Rados(conffile="/etc/ceph/ceph.conf", conf={"rados_osd_op_timeout": "60"})
+atexit.register(cluster.shutdown)
+cluster.connect()
+io = cluster.open_ioctx(pool)
+keys = sys.argv[5].split(",") if len(sys.argv) > 5 else []
+
+
+def at(i):
+    if keys:
+        io.set_locator_key(keys[i % len(keys)])
+
+
+def key(i):
+    n = "%s-%d-" % (name, i)
+    return n + "n" * (2048 - len(n))
+
+
+if cmd in ("make", "again", "drop"):
+    running = []
+    for i in range(count):
+        with rados.WriteOpCtx() as op:
+            if cmd == "make":
+                op.new(rados.LIBRADOS_CREATE_IDEMPOTENT)
+                op.set_xattr("i", str(i).encode())
+            elif cmd == "again":
+                op.set_xattr("i", b"again")
+            else:
+                op.remove()
+            at(i)
+            running.append(io.operate_aio_write_op(op, key(i)))
+        if len(running) == 64:
+            running.pop(0).wait_for_complete()
+    for c in running:
+        c.wait_for_complete()
+        if c.get_return_value() < 0:
+            sys.exit("a write failed: %d" % c.get_return_value())
+elif cmd in ("check", "gone"):
+    there = {o.key for o in io.list_objects()}
+    n = sum(key(i) in there for i in range(count))
+    if n != (count if cmd == "check" else 0):
+        sys.exit("%d of %d objects of %s are there" % (n, count, name))
+    if cmd == "check":
+        for i in range(0, count, max(count // 200, 1)):
+            at(i)
+            if io.get_xattr(key(i), "i") != str(i).encode():
+                sys.exit("object %d has another's xattr" % i)
+else:
+    sys.exit("unknown command")

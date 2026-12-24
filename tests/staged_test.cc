@@ -1,0 +1,963 @@
+// Transactions too large for one record of the store's log (store/staged.h),
+// as peering makes them of a PG's log; and the order of a PG's transactions
+// while one runs (osd/pg_commits.h).
+#include <gtest/gtest.h>
+#include <signal.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <filesystem>
+#include <numeric>
+#include <random>
+
+#include "common/ceph_context.h"
+#include "common/dout.h"
+#include "osd/PGLog.h"
+#include "osd/pg_commits.h"
+#include "rt/reactor.h"
+#include "store/ceph_txn.h"
+#include "store/staged.h"
+#include "temp_file.h"
+
+using namespace nvosd;
+using store::Staged;
+using store::Store;
+using store::Txn;
+using Omap = std::map<std::string, std::string>;
+
+namespace {
+
+const spg_t kPg(pg_t(3, 1));
+const ghobject_t kMeta = kPg.make_pgmeta_oid();
+const coll_t kColl(kPg);
+const std::string kGuard(infover_key);
+
+ceph::bufferlist bl(const std::string& s) {
+  ceph::bufferlist b;
+  b.append(s);
+  return b;
+}
+hobject_t obj(const std::string& n) { return hobject_t(object_t(n), "", CEPH_NOSNAP, 3, 1, ""); }
+std::string long_name(int i) {
+  std::string n = std::to_string(i) + "_";
+  return n + std::string(2048 - n.size(), 'n');
+}
+
+class StagedTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    ASSERT_FALSE(path.empty());
+  }
+  template <typename F>
+  void run(F&& f) {
+    rt::Reactor r(rt::ReactorOptions{});
+    bool done = false;
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      co_await f();
+      done = true;
+    });
+    r.run();
+    ASSERT_TRUE(done);
+  }
+  rt::Task<std::unique_ptr<Store>> open() {
+    std::string err;
+    auto s = co_await Store::open(path, opts, &err);
+    EXPECT_TRUE(s) << err;
+    co_return s;
+  }
+  rt::Task<std::unique_ptr<Store>> make(uint64_t size) {
+    EXPECT_EQ(co_await Store::mkfs(path, size, opts), 0);
+    auto s = co_await open();
+    Txn t;
+    t.create_collection(kColl, 2);
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    co_return s;
+  }
+  static Omap omap(Store& s, const ghobject_t& o) {
+    Omap out;
+    if (auto on = s.lookup(o))
+      for (auto& [k, v] : s.omap_all(*on)) out[k] = v.to_str();
+    return out;
+  }
+  // Objects outside the PG: what commit_staged() must not leave.
+  static int leftovers(Store& s) {
+    hobject_t next;
+    return int(s.list_range(hobject_t(object_t(), "", 0, 0, INT64_MIN, ""),
+                            hobject_t(object_t(), "", 0, 0, 0, ""), 100, &next).size());
+  }
+  static rt::Task<void> sound(Store& s) {
+    auto r = co_await s.fsck(true);
+    EXPECT_EQ(r.errors, 0u);
+    for (auto& p : r.problems) ADD_FAILURE() << p;
+  }
+
+  // What peering writes when it rewrites a PG's log: as PG::prepare_write.
+  Txn log_txn(int entries, int dups, int missing, const std::string& info, int first = 1,
+              const ghobject_t& meta = kMeta) {
+    PGLog::IndexedLog log;
+    pg_missing_tracker_t miss;
+    for (int i = first; i < first + entries; ++i) {
+      const hobject_t o = obj(long_name(i));
+      log.add(pg_log_entry_t(pg_log_entry_t::MODIFY, o, eversion_t(5, i), eversion_t(4, i), i,
+                             osd_reqid_t(entity_name_t::CLIENT(1), 0, i), utime_t(), 0));
+      if (i - first < missing) miss.add(o, eversion_t(5, i), eversion_t(4, i), false);
+    }
+    for (int i = 0; i < dups; ++i)
+      log.dups.push_back(pg_log_dup_t(eversion_t(3, i + 1), i, osd_reqid_t(entity_name_t::CLIENT(2), 0, i), 0));
+    ObjectStore::Transaction t;
+    std::map<std::string, ceph::bufferlist> km;
+    bool deletes = false;
+    const NoDoutPrefix dpp(cct.get(), ceph_subsys_osd);
+    PGLog::write_log_and_missing(t, &km, log, kColl, meta, miss, false, &deletes, &dpp);
+    km[std::string(info_key)] = bl(info);
+    km[kGuard] = bl("v" + info);
+    t.omap_setkeys(kColl, meta, km);
+    Txn out;
+    std::string err;
+    EXPECT_EQ(store::from_ceph(t, &out, &err), 0) << err;
+    return out;
+  }
+  static Staged staged() { return {kMeta, kGuard}; }
+
+  boost::intrusive_ptr<CephContext> cct{new CephContext(CEPH_ENTITY_TYPE_OSD), false};
+  TempFile file;
+  const std::string path = file.path();
+  store::StoreOptions opts{.durability = store::Durability::kLab, .log_size = 4 << 20};
+};
+
+// The bug: the most entries, dups and the longest names of the default options,
+// all missing, on the smallest log. In one transaction the store refuses it,
+// which stopped the OSD, at each start again.
+TEST_F(StagedTest, WholePgLogOnTheSmallestLog) {
+  opts.log_size = 64 << 20;
+  Omap want;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(512 << 20);
+    EXPECT_EQ(co_await s->commit(log_txn(100, 10, 5, "old")), 0);
+    const Omap old = omap(*s, kMeta);
+    EXPECT_EQ(co_await s->commit(log_txn(10000, 3000, 10000, "new", 1000)), -E2BIG);
+    EXPECT_TRUE(omap(*s, kMeta) == old);
+    Txn t = log_txn(10000, 3000, 10000, "new", 1000);
+    EXPECT_TRUE(store::too_large(*s, t));
+    EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), staged()), 0);
+    want = omap(*s, kMeta);
+    EXPECT_EQ(want.size(), 10000u + 3000 + 10000 + 5 + 2);  // (the old missing set is not touched)
+    EXPECT_EQ(want.at(std::string(info_key)), "new");
+    EXPECT_EQ(leftovers(*s), 0);
+  });  // no close: a crash
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_EQ(co_await store::recover_staged(*s), 0);
+    EXPECT_TRUE(omap(*s, kMeta) == want);
+    co_await sound(*s);
+    co_await s->close();
+  });
+}
+
+// A crash after each of its transactions: the log is the old one or the new
+// one, with the info and the objects that belong to it, never a mixture. Seen
+// without recover_staged(), as an older build sees it, a log whose divergent
+// objects are not all gone is not taken for complete.
+// (Removals, and the store's MiB: when space is short they always come after the
+// switch, and all goes in smaller steps.)
+class StagedCrashTest : public StagedTest, public ::testing::WithParamInterface<std::pair<int, uint64_t>> {};
+TEST_P(StagedCrashTest, AtEachStep) {
+  const auto [removals, mib] = GetParam();
+  const bool tight = mib < 200;
+  const TempFile old;
+  Omap before, after;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(mib << 20);
+    EXPECT_EQ(co_await s->commit(log_txn(200, 50, 20, "old")), 0);
+    for (int i = 0; i < removals;) {
+      Txn t;
+      for (int k = 0; k < 100 && i < removals; ++k) t.touch(obj("d" + long_name(i++)));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    Txn w;
+    w.write(obj("w"), 0, bl("old"));
+    EXPECT_EQ(co_await s->commit(std::move(w)), 0);
+    before = omap(*s, kMeta);
+    co_await s->close();
+  });
+  std::filesystem::copy_file(path, old.path(), std::filesystem::copy_options::overwrite_existing);
+  auto change = [&] {
+    Txn t = log_txn(1500, 300, 300, "new", 100);
+    for (int i = 0; i < removals; ++i) t.remove(obj("d" + long_name(i)));
+    t.write(obj("w"), 0, bl("new"));  // a write whose log entry it is
+    return t;
+  };
+  int steps = 0, switched = 0, listed = 0;
+  for (bool ended = false; !ended; ++steps) {
+    std::filesystem::copy_file(old.path(), path, std::filesystem::copy_options::overwrite_existing);
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      int left = steps;
+      Staged how = staged();
+      how.after_commit = [&] { return left-- > 0; };
+      const int r = co_await store::commit_staged(*s, change(), how);
+      ended = r == 0;
+      EXPECT_TRUE(r == 0 || r == -ECANCELED) << r;
+    });  // a crash
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      auto objects = [&] {
+        int n = 0;
+        for (int i = 0; i < removals; ++i) n += s->lookup(obj("d" + long_name(i))) != nullptr;
+        return n;
+      };
+      Omap raw = omap(*s, kMeta);
+      EXPECT_TRUE(steps > 0 || raw == before);
+      const bool fresh = raw.at(std::string(info_key)) == "new";
+      ceph::bufferlist w;
+      EXPECT_EQ(co_await s->read(obj("w"), 0, 3, &w), 0);
+      EXPECT_EQ(w.to_str(), fresh ? "new" : "old") << steps;
+      if (!fresh) {
+        EXPECT_TRUE(raw == before) << steps;
+        EXPECT_EQ(objects(), removals);
+        EXPECT_EQ(switched, 0) << "the old log after the new one";
+      } else if (!raw.count(kGuard)) {
+        ++listed;
+      } else {
+        EXPECT_EQ(objects(), 0) << steps;
+      }
+      switched += fresh;
+      EXPECT_GE(co_await store::recover_staged(*s), 0);
+      const Omap now = omap(*s, kMeta);
+      if (fresh) {
+        if (after.empty()) after = now;
+        EXPECT_TRUE(now == after) << steps;
+        EXPECT_EQ(now.at(kGuard), "vnew");
+        EXPECT_EQ(objects(), 0) << steps;
+      } else {
+        EXPECT_TRUE(now == before) << steps;
+        EXPECT_EQ(objects(), removals);
+        // And then it can be done.
+        EXPECT_EQ(co_await store::commit_staged(*s, change(), staged()), 0);
+        EXPECT_EQ(omap(*s, kMeta).at(std::string(info_key)), "new");
+      }
+      EXPECT_EQ(leftovers(*s), 0);
+      EXPECT_EQ(co_await store::recover_staged(*s), 0);
+      co_await sound(*s);
+      co_await s->close();
+    });
+    if (HasFailure()) return;
+  }
+  EXPECT_GT(steps, 5);
+  EXPECT_GT(switched, 0);
+  EXPECT_LT(switched, steps);
+  if (removals > 1000) EXPECT_GT(listed, 1);  // crashes while it was worked off
+  else if (removals && tight) EXPECT_GT(listed, 0);  // however few there are
+  else EXPECT_EQ(listed, 0);
+}
+// None, with the switch, too many for it.
+INSTANTIATE_TEST_SUITE_P(Removals, StagedCrashTest, ::testing::Values(std::pair(0, 256), std::pair(3, 256), std::pair(1200, 256),
+                                           std::pair(0, 32), std::pair(3, 32), std::pair(1200, 48)));
+
+// A crash while the list of removals is worked off, and again while that is finished.
+TEST_F(StagedTest, CrashWhileRecovering) {
+  const int removals = 2000;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    EXPECT_EQ(co_await s->commit(log_txn(20, 5, 2, "old")), 0);
+    Txn t = log_txn(1500, 0, 0, "new", 100);
+    for (int i = 0; i < removals; ++i) t.remove(obj("d" + long_name(i)));
+    Staged how = staged();
+    how.after_commit = [&] { return omap(*s, kMeta).at(std::string(info_key)) != "new"; };  // right at the switch
+    EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), how), -ECANCELED);
+    EXPECT_EQ(omap(*s, kMeta).count(kGuard), 0u);
+  });
+  // The start ends with the process, in the middle: kill it a little later each time.
+  for (int us = 0; us < 20000; us += 2000) {
+    pid_t p = fork();
+    if (p == 0) {
+      run([&]() -> rt::Task<void> {
+        auto s = co_await open();
+        rt::spawn_fn([&]() -> rt::Task<void> { co_await store::recover_staged(*s); });
+        co_await rt::Reactor::current().sleep_for(std::chrono::microseconds(us));
+        kill(getpid(), SIGKILL);
+      });
+      _exit(1);
+    }
+    int st = 0;
+    waitpid(p, &st, 0);
+    EXPECT_TRUE(WIFSIGNALED(st));
+  }
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_GE(co_await store::recover_staged(*s), 0);
+    EXPECT_EQ(omap(*s, kMeta).at(kGuard), "vnew");
+    EXPECT_EQ(leftovers(*s), 0);
+    co_await sound(*s);
+    co_await s->close();
+  });
+}
+
+// Killed at any moment, not only between its transactions.
+TEST_F(StagedTest, KilledAtAnyTime) {
+  Omap logs[2];
+  auto change = [&](int n) { return log_txn(1200 + n, 100, 100, std::to_string(n), 1); };
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    for (int n : {1, 0}) {
+      EXPECT_EQ(co_await store::commit_staged(*s, change(n), staged()), 0);
+      logs[n] = omap(*s, kMeta);
+    }
+    co_await s->close();
+  });
+  EXPECT_FALSE(logs[0] == logs[1]);
+  std::mt19937 rng(99);
+  int seen[2] = {0, 0};
+  for (int round = 0; round < 25 && !HasFailure(); ++round) {
+    // By its progress, not the time, which a busy host needs more of: some
+    // moment after one of the first two logs' transactions.
+    int commits = 1 + int(rng() % 16);
+    const int us = int(rng() % 3000);
+    pid_t p = fork();
+    if (p == 0) {
+      run([&]() -> rt::Task<void> {
+        auto s = co_await open();
+        co_await store::recover_staged(*s);
+        rt::Event reached;
+        Staged how = staged();
+        how.after_commit = [&] {
+          if (--commits == 0) reached.set();
+          return true;
+        };
+        rt::spawn_fn([&]() -> rt::Task<void> {
+          for (int n = 1;; n ^= 1) co_await store::commit_staged(*s, change(n), how);
+        });
+        co_await reached.wait();
+        co_await rt::Reactor::current().sleep_for(std::chrono::microseconds(us));
+        kill(getpid(), SIGKILL);
+      });
+      _exit(1);
+    }
+    int st = 0;
+    waitpid(p, &st, 0);
+    EXPECT_TRUE(WIFSIGNALED(st));
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      EXPECT_GE(co_await store::recover_staged(*s), 0);
+      const Omap now = omap(*s, kMeta);
+      const int n = now == logs[1];
+      EXPECT_TRUE(now == logs[n]) << "round " << round << ": " << now.size() << " keys";
+      ++seen[n];
+      EXPECT_EQ(leftovers(*s), 0);
+      co_await sound(*s);
+      co_await s->close();
+    });
+  }
+  EXPECT_GT(seen[0], 0);
+  EXPECT_GT(seen[1], 0);
+}
+
+// Any changes to an omap end as they do in one transaction.
+TEST_F(StagedTest, RandomChangesMatchOneTransaction) {
+  opts.log_size = 32 << 20;
+  std::mt19937 rng(7);
+  const ghobject_t twin(obj("twin"));
+  Staged how = staged();
+  how.try_whole = false;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(512 << 20);
+    auto key = [&] { return "k" + std::to_string(rng() % 400); };
+    for (int round = 0; round < 150; ++round) {
+      Txn a, b;
+      auto both = [&](auto&& f) { f(a, kMeta); f(b, twin); };
+      if (round % 20 == 0) both([&](Txn& t, const ghobject_t& o) { t.setattr(o, "x", bl("y")); });
+      for (int n = 1 + int(rng() % 6); n > 0; --n) {
+        const uint32_t what = rng() % 12;
+        if (what < 6) {
+          std::map<std::string, ceph::bufferlist> kv;
+          for (int i = int(rng() % 60); i >= 0; --i) kv[key()] = bl(std::string(rng() % 20000, char('a' + rng() % 26)));
+          both([&](Txn& t, const ghobject_t& o) { t.omap_setkeys(o, kv); });
+        } else if (what < 8) {
+          std::vector<std::string> ks;
+          for (int i = int(rng() % 40); i >= 0; --i) ks.push_back(key());
+          both([&](Txn& t, const ghobject_t& o) { t.omap_rmkeys(o, ks); });
+        } else if (what < 10) {
+          const std::string x = key(), y = key();  // (also the wrong way round)
+          both([&](Txn& t, const ghobject_t& o) { t.omap_rmkeyrange(o, x, y); });
+        } else if (what == 10) {
+          both([&](Txn& t, const ghobject_t& o) { t.omap_setheader(o, bl("h" + std::to_string(round))); });
+        } else if (rng() % 4 == 0) {
+          both([&](Txn& t, const ghobject_t& o) { t.omap_clear(o); });
+        } else {
+          both([&](Txn& t, const ghobject_t& o) { t.touch(o); });
+        }
+      }
+      EXPECT_EQ(co_await store::commit_staged(*s, std::move(a), how), 0);
+      EXPECT_EQ(co_await s->commit(std::move(b)), 0);
+      EXPECT_TRUE(omap(*s, kMeta) == omap(*s, twin)) << round;
+      EXPECT_TRUE(s->lookup(kMeta)->omap_header.contents_equal(s->lookup(twin)->omap_header)) << round;
+      EXPECT_EQ(s->lookup(kMeta)->xattrs.count("x"), 1u);
+      if (HasFailure()) co_return;
+    }
+    EXPECT_EQ(leftovers(*s), 0);
+    co_await sound(*s);
+    co_await s->close();
+  });
+}
+
+// What cannot be done is refused, with nothing changed and nothing left.
+TEST_F(StagedTest, RefusedLeavesAllAsItWas) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    EXPECT_EQ(co_await s->commit(log_txn(100, 10, 5, "old")), 0);
+    const Omap old = omap(*s, kMeta);
+    const std::string big(s->max_record(), 'x');
+    for (int what = 0; what < 5; ++what) {
+      Txn t = log_txn(1500, 0, 0, "new");
+      if (what == 0) t.omap_setkeys(obj("other"), {{"k", bl(big)}});  // not meta's
+      if (what == 1) t.omap_setkeys(kMeta, {{"k", bl(big)}});         // one value
+      if (what == 2) t.write(kMeta, 0, bl("data"));
+      if (what == 3) t.clone(kMeta, ghobject_t(obj("other")));
+      if (what == 4) {
+        t = Txn();  // nothing of meta's
+        t.omap_setkeys(obj("other"), {{"k", bl(big)}});
+      }
+      EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), staged()), -E2BIG) << what;
+      EXPECT_TRUE(omap(*s, kMeta) == old) << what;
+      EXPECT_FALSE(s->lookup(obj("other"))) << what;
+      EXPECT_EQ(leftovers(*s), 0) << what;
+    }
+    co_await sound(*s);
+    co_await s->close();
+  });
+}
+
+// What the store takes in one record is committed, though the bound says that it
+// may be too large: a push of an object with a long name (a write counts as if
+// all its blocks were apart). Refused, that stopped the OSD.
+TEST_F(StagedTest, WhatOneRecordTakesIsNotRefused) {
+  opts.log_size = 64 << 20;
+  struct Row { int name, mib; bool over; };
+  const std::vector<Row> rows = {{2048, 28, false}, {2048, 32, true}, {2048, 90, true}, {700, 90, true}, {300, 128, false}};
+  auto name = [](const Row& w) { return obj(std::to_string(w.mib) + std::string(w.name - 3, 'n')); };
+  std::string data(128 << 20, 'd');
+  for (size_t i = 0; i < data.size(); i += 4096) memcpy(&data[i], &i, sizeof i);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(512 << 20);
+    EXPECT_EQ(co_await s->commit(log_txn(20, 5, 2, "old")), 0);
+    for (auto& w : rows) {
+      const std::string info = std::to_string(w.name) + "/" + std::to_string(w.mib);
+      Txn t;
+      t.write(name(w), 0, bl(data.substr(0, size_t(w.mib) << 20)));
+      t.omap_setkeys(kMeta, {{std::string(info_key), bl(info)}, {"entry", bl(std::string(3000, 'e'))}});
+      int applied = 0;
+      t.on_applied = [&] { ++applied; };
+      EXPECT_EQ(store::too_large(*s, t), w.over) << info;
+      Staged how = staged();
+      how.begins = [&] { ADD_FAILURE() << info << ": in several"; };
+      EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), how), 0) << info;
+      EXPECT_EQ(applied, 1) << info;
+      EXPECT_EQ(omap(*s, kMeta).at(std::string(info_key)), info);
+    }
+  });  // a crash
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_EQ(co_await store::recover_staged(*s), 0);
+    for (auto& w : rows) {
+      ceph::bufferlist b;
+      EXPECT_EQ(co_await s->read(name(w), 0, uint64_t(w.mib) << 20, &b), 0);
+      EXPECT_TRUE(b.to_str() == std::string_view(data).substr(0, size_t(w.mib) << 20)) << w.mib;
+    }
+    co_await sound(*s);
+    co_await s->close();
+  });
+}
+
+// A crash at the switch, then an older build, which does not know the list, then
+// this one. It made the PG again (0: with its guard; and objects of the list
+// were written since), or the PG went (1: also with such an object, of a PG
+// that came after it), or it only looked (2: the list still counts).
+class StagedOlderTest : public StagedTest, public ::testing::WithParamInterface<int> {
+ protected:
+  static constexpr int removals = 1200;
+  const int what = GetParam();
+  static hobject_t listed(int i) { return obj("d" + long_name(i)); }
+  // The store after the crash and the older build, and meta's omap there.
+  Omap older() {
+    run([&]() -> rt::Task<void> {
+      auto s = co_await make(128 << 20);
+      for (int i = 0; i < removals;) {
+        Txn t;
+        for (int k = 0; k < 100 && i < removals; ++k) t.write(listed(i++), 0, bl("divergent"));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+      Txn t = log_txn(1500, 0, 0, "new");
+      for (int i = 0; i < removals; ++i) t.remove(listed(i));
+      Staged how = staged();
+      how.after_commit = [&] { return omap(*s, kMeta).count(std::string(info_key)) == 0; };  // the switch
+      EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), how), -ECANCELED);
+    });
+    Omap left;
+    run([&]() -> rt::Task<void> {  // the older build
+      auto s = co_await open();
+      EXPECT_EQ(omap(*s, kMeta).count(kGuard), 0u);
+      Txn t;
+      if (what == 0) t.omap_setkeys(kMeta, {{std::string(info_key), bl("again")}, {kGuard, bl("vagain")}});
+      if (what == 1) t.remove(kMeta);
+      if (what < 2) t.write(listed(7), 0, bl("acked"));
+      else t.touch(obj("w"));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      left = omap(*s, kMeta);
+    });
+    return left;
+  }
+  rt::Task<void> right(Store& s_, const Omap& left) {
+    Store* s = &s_;
+    int n = 0;
+    for (int i = 0; i < removals; ++i) n += s->lookup(listed(i)) != nullptr;
+    EXPECT_EQ(n, what < 2 ? removals : 0);
+    if (what < 2) {
+      ceph::bufferlist b;
+      EXPECT_EQ(co_await s->read(listed(7), 0, 5, &b), 0);
+      EXPECT_EQ(b.to_str(), "acked");
+      EXPECT_TRUE(omap(*s, kMeta) == left);
+    } else {
+      EXPECT_EQ(omap(*s, kMeta).at(kGuard), "vnew");
+    }
+    EXPECT_EQ(s->lookup(kMeta) != nullptr, what != 1);  // (not made again)
+    EXPECT_EQ(leftovers(*s), 0);
+  }
+};
+TEST_P(StagedOlderTest, ListOfAnotherTime) {
+  const Omap left = older();
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_EQ(co_await store::recover_staged(*s), 1);
+    co_await right(*s, left);
+    EXPECT_EQ(co_await store::recover_staged(*s), 0);
+    co_await sound(*s);
+    co_await s->close();
+  });
+}
+// Killed as it decides about the list, or acts on that: the next start is right.
+TEST_P(StagedOlderTest, KilledAsItDecides) {
+  const Omap left = older();
+  const TempFile old;
+  std::filesystem::copy_file(path, old.path(), std::filesystem::copy_options::overwrite_existing);
+  for (int round = 0; round < 12 && !HasFailure(); ++round) {
+    std::filesystem::copy_file(old.path(), path, std::filesystem::copy_options::overwrite_existing);
+    pid_t p = fork();
+    if (p == 0) {
+      run([&]() -> rt::Task<void> {
+        auto s = co_await open();
+        rt::spawn_fn([&]() -> rt::Task<void> { co_await store::recover_staged(*s); });
+        co_await rt::Reactor::current().sleep_for(std::chrono::microseconds(round * round * 20));
+        kill(getpid(), SIGKILL);
+      });
+      _exit(1);
+    }
+    int st = 0;
+    waitpid(p, &st, 0);
+    EXPECT_TRUE(WIFSIGNALED(st));
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      EXPECT_GE(co_await store::recover_staged(*s), 0) << round;
+      co_await right(*s, left);
+      co_await sound(*s);
+      co_await s->close();
+    });
+  }
+}
+INSTANTIATE_TEST_SUITE_P(MadeAgainGoneSame, StagedOlderTest, ::testing::Values(0, 1, 2));
+
+// No room for a second log beside the first: the old one stays.
+TEST_F(StagedTest, NoSpace) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(48 << 20);
+    EXPECT_EQ(co_await s->commit(log_txn(200, 10, 5, "old")), 0);
+    const Omap old = omap(*s, kMeta);
+    int r = 0;
+    for (int i = 0; r == 0; ++i) {
+      Txn t;
+      t.write(obj("fill" + std::to_string(i)), 0, bl(std::string(64 << 10, 'f')));
+      r = co_await s->commit(std::move(t));
+    }
+    EXPECT_EQ(r, -ENOSPC);
+    EXPECT_EQ(co_await store::commit_staged(*s, log_txn(8000, 0, 0, "new"), staged()), -ENOSPC);
+    EXPECT_TRUE(omap(*s, kMeta) == old);
+    EXPECT_EQ(leftovers(*s), 0);
+    co_await sound(*s);
+    co_await s->close();
+  });
+}
+
+// Half the store is free, and the store keeps room for a checkpoint by how many
+// entries a commit changes: the removals must not be one commit, though one record
+// takes them, nor the log's steps large. (It stopped an OSD, 51% and 78% full.)
+// Nor may several PGs refuse each other, that each have a second copy at once.
+class StagedTightTest : public StagedTest, public ::testing::WithParamInterface<std::pair<int, int>> {};
+TEST_P(StagedTightTest, DivergentObjects) {
+  const auto [pgs, n] = GetParam();
+  opts.log_size = 64 << 20;  // as an OSD's of 2 GiB on 8 cores
+  auto meta = [](int p) { return spg_t(pg_t(3 + 4 * p, 1)).make_pgmeta_oid(); };
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    for (int i = 0; i < pgs * n; i += 16) {  // (n / 16 of them for each PG)
+      const int end = std::min(i + 16, (i / n + 1) * n);
+      Txn t = log_txn(end - i, 0, 0, "old", 1 + i, meta(i / n));
+      for (int k = i; k < end; ++k) t.setattr(obj(long_name(1 + k)), "_", bl(std::string(2300, 'o')));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      i = end - 16;
+    }
+    rt::WaitGroup wg;
+    int running = 0;
+    for (int p = 0; p < pgs; ++p) {
+      wg.add();
+      rt::spawn_fn([&, p]() -> rt::Task<void> {
+        Txn t = log_txn(n, 0, n, "new", 20000 + p * n, meta(p));  // beside the entries there are
+        for (int i = 1; i <= n; ++i) t.remove(obj(long_name(p * n + i)));
+        Staged how{meta(p), kGuard};
+        bool mine = false;
+        how.begins = [&] {
+          mine = true;
+          EXPECT_EQ(++running, 1);
+        };
+        EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), how), 0) << p;
+        running -= mine;
+        wg.done();
+      });
+    }
+    co_await wg.wait();
+    for (int p = 0; p < pgs; ++p) {
+      const Omap now = omap(*s, meta(p));
+      EXPECT_EQ(now.count(std::string(info_key)) ? now.at(std::string(info_key)) : "", "new") << p;
+      EXPECT_EQ(now.count(kGuard) ? now.at(kGuard) : "", "vnew") << p;
+    }
+    int left = 0;
+    for (int i = 1; i <= pgs * n; ++i) left += s->lookup(obj(long_name(i))) != nullptr;
+    EXPECT_EQ(left, 0);
+    EXPECT_EQ(leftovers(*s), 0);
+    co_await sound(*s);
+    co_await s->close();
+  });
+}
+INSTANTIATE_TEST_SUITE_P(Objects, StagedTightTest,
+                         ::testing::Values(std::pair(1, 5000), std::pair(1, 7600), std::pair(2, 5000), std::pair(4, 2500)));
+
+// The turn is given back whichever way one ends, and those that wait get theirs:
+// refused, stopped, done; then with the store closed, or failed, meanwhile.
+class StagedTurnTest : public StagedTest, public ::testing::WithParamInterface<int> {};
+TEST_P(StagedTurnTest, GivenBack) {
+  const int how_ends = GetParam();  // 0: nothing happens, 1: the store closes, 2: a write fails
+  auto meta = [](int p) { return spg_t(pg_t(3 + 4 * p, 1)).make_pgmeta_oid(); };
+  rlimit before;
+  getrlimit(RLIMIT_FSIZE, &before);
+  signal(SIGXFSZ, SIG_IGN);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    rt::WaitGroup wg;
+    rt::Event closed;
+    std::vector<int> r(5, 1);
+    for (int p = 0; p < 5; ++p) {
+      wg.add();
+      rt::spawn_fn([&, p]() -> rt::Task<void> {
+        Txn t;
+        std::map<std::string, ceph::bufferlist> kv;
+        for (int k = 0; k < 1500; ++k) kv[std::to_string(k)] = bl(std::string(2000, 'x'));
+        if (p == 1) kv["large"] = bl(std::string(3 << 20, 'l'));  // no record takes it
+        t.omap_setkeys(meta(p), std::move(kv));
+        Staged how{meta(p), kGuard};
+        int left = 3;
+        how.after_commit = [&, p] {
+          if (--left) return true;
+          if (p == 2) return false;
+          if (p == 0 && how_ends == 1)
+            rt::spawn_fn([&]() -> rt::Task<void> {
+              co_await s->close();
+              closed.set();
+            });
+          if (p == 0 && how_ends == 2) {
+            const rlimit none{0, before.rlim_max};
+            setrlimit(RLIMIT_FSIZE, &none);
+          }
+          return true;
+        };
+        r[p] = co_await store::commit_staged(*s, std::move(t), how);
+        wg.done();
+      });
+    }
+    co_await wg.wait();
+    setrlimit(RLIMIT_FSIZE, &before);
+    EXPECT_TRUE(s->staged_turn().idle());
+    const std::vector<int> want = how_ends == 0   ? std::vector<int>{0, -E2BIG, -ECANCELED, 0, 0}
+                                  : how_ends == 1 ? std::vector<int>(5, -ESHUTDOWN)
+                                                  : std::vector<int>(5, -EIO);
+    EXPECT_EQ(r, want);
+    if (how_ends == 1) co_await closed.wait();
+  });
+  setrlimit(RLIMIT_FSIZE, &before);
+}
+INSTANTIATE_TEST_SUITE_P(DoneClosedFailed, StagedTurnTest, ::testing::Values(0, 1, 2));
+
+// The store fills up, by others, while a list of removals is still to be worked
+// off: that must go on, or the OSD would not start again.
+TEST_F(StagedTest, FullBeforeTheRemovals) {
+  const int removals = 2000;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(128 << 20);
+    for (int i = 0; i < removals;) {
+      Txn t;
+      for (int k = 0; k < 100 && i < removals; ++k) t.touch(obj("d" + long_name(i++)));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    Txn t = log_txn(1500, 0, 0, "new");
+    for (int i = 0; i < removals; ++i) t.remove(obj("d" + long_name(i)));
+    Staged how = staged();
+    how.after_commit = [&] { return omap(*s, kMeta).count(std::string(info_key)) == 0; };  // the switch
+    EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), how), -ECANCELED);
+    for (uint64_t size : {64 << 10, 4 << 10, 0}) {  // to the brim: also small ones without data
+      int r = 0;
+      for (int i = 0; r == 0 && i < 100000; ++i) {
+        Txn f;
+        const ghobject_t o(obj("fill" + std::to_string(size) + "_" + std::to_string(i)));
+        if (size) f.write(o, 0, bl(std::string(size, 'f')));
+        else f.omap_setkeys(o, {{"k", bl(std::string(8000, 'k'))}});
+        r = co_await s->commit(std::move(f));
+      }
+      EXPECT_EQ(r, -ENOSPC) << size;
+    }
+  });  // a crash
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_EQ(co_await store::recover_staged(*s), 1);
+    EXPECT_EQ(omap(*s, kMeta).at(kGuard), "vnew");
+    for (int i = 0; i < removals; ++i) EXPECT_FALSE(s->lookup(obj("d" + long_name(i)))) << i;
+    EXPECT_EQ(leftovers(*s), 0);
+    co_await sound(*s);
+    co_await s->close();
+  });
+}
+
+// At the limit one record does, and one byte more is too large for it.
+TEST_F(StagedTest, AroundTheLimit) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    for (int more : {-1, 0, 1}) {
+      auto txn = [&](uint64_t n) {
+        Txn t;
+        t.omap_setkeys(kMeta, {{kGuard, bl("v")}, {"k", bl(std::string(n, 'v'))}});
+        return t;
+      };
+      const uint64_t n = s->max_record() - txn(0).record_bound() + more;
+      EXPECT_EQ(store::too_large(*s, txn(n)), more > 0);
+      if (more <= 0) {  // (it is a bound: one a little larger may fit)
+        EXPECT_EQ(co_await s->commit(txn(n)), 0);
+      }
+    }
+    // Two values that only fit apart.
+    Txn t;
+    t.omap_setkeys(kMeta, {{"a", bl(std::string(700 << 10, 'a'))}, {"b", bl(std::string(700 << 10, 'b'))}});
+    EXPECT_TRUE(store::too_large(*s, t));
+    EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), staged()), 0);
+    EXPECT_EQ(omap(*s, kMeta).size(), 4u);
+    co_await s->close();
+  });
+}
+
+// Several PGs at once, with others' commits in between, little memory for the
+// index and a small log: all are there after a crash. A PG that is new too.
+TEST_F(StagedTest, SeveralAtOnce) {
+  opts.index_memory = 16 << 20;
+  std::map<int, Omap> want;
+  auto meta = [](int i) { return spg_t(pg_t(3 + 4 * i, 1)).make_pgmeta_oid(); };
+  const int n = 6;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(512 << 20);
+    rt::WaitGroup wg;
+    bool stop = false;
+    rt::Event ended;
+    int others = 0;
+    for (int i = 0; i < n; ++i) {
+      wg.add();
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        std::map<std::string, ceph::bufferlist> kv;
+        for (int k = 0; k < 1500; ++k)
+          want[i][std::to_string(k)] = std::string(2000, char('a' + i)), kv[std::to_string(k)] = bl(want[i][std::to_string(k)]);
+        Txn t;
+        t.omap_setkeys(meta(i), std::move(kv));
+        EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), {meta(i), kGuard}), 0);
+        wg.done();
+      });
+    }
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      while (!stop) {
+        Txn t;
+        t.write(obj("w"), 0, bl(std::to_string(++others)));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+      ended.set();
+    });
+    co_await wg.wait();
+    stop = true;
+    co_await ended.wait();
+    EXPECT_GT(others, 3);
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_EQ(co_await store::recover_staged(*s), 0);
+    for (int i = 0; i < n; ++i) EXPECT_TRUE(omap(*s, meta(i)) == want[i]) << i;
+    co_await s->close();
+  });
+}
+
+// Called when commits of the same objects are still under way: it finds what they leave.
+TEST_F(StagedTest, AfterCommitsThatStillRun) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    int done = 0;  // (more than the log takes: some wait for a checkpoint)
+    for (int i = 0; i < 400; ++i)
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        Txn t;
+        // The PG is new: its first commits wait behind the others.
+        t.omap_setkeys(i < 350 ? ghobject_t(obj("other")) : kMeta, {{"early" + std::to_string(i), bl(std::string(20000, 'e'))}});
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        ++done;
+      });
+    bool applied = false;
+    Txn t = log_txn(1500, 0, 0, "new");
+    t.on_applied = [&] { applied = true; };
+    Staged how = staged();
+    how.try_whole = false;  // (that would wait for the others, too)
+    EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), how), 0);
+    EXPECT_TRUE(applied);
+    EXPECT_GT(s->stats().log_waits, 0u);
+    EXPECT_EQ(done, 400);
+    const Omap now = omap(*s, kMeta);
+    for (int i = 350; i < 400; ++i) EXPECT_EQ(now.count("early" + std::to_string(i)), 1u) << i;
+    co_await s->close();
+  });
+}
+
+// Closed in the middle: refused, and the next start has the old one.
+TEST_F(StagedTest, StoreClosesMeanwhile) {
+  Omap old;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    EXPECT_EQ(co_await s->commit(log_txn(100, 10, 5, "old")), 0);
+    old = omap(*s, kMeta);
+    int left = 3, r = 1;
+    rt::Event closed;
+    Staged how = staged();
+    how.after_commit = [&] {
+      if (--left == 0)
+        rt::spawn_fn([&]() -> rt::Task<void> {
+          co_await s->close();
+          closed.set();
+        });
+      return true;
+    };
+    r = co_await store::commit_staged(*s, log_txn(1500, 0, 0, "new"), how);
+    EXPECT_EQ(r, -ESHUTDOWN);
+    co_await closed.wait();
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_GT(co_await store::recover_staged(*s), 0);
+    EXPECT_TRUE(omap(*s, kMeta) == old);
+    EXPECT_EQ(leftovers(*s), 0);
+    co_await s->close();
+  });
+}
+
+// With a real store: a PG's transactions, some of them large (in one record, in
+// several, with a list of removals), are applied and acked in the order they
+// came; and those after a large one start once it is applied, before it is acked.
+TEST_F(StagedTest, AppliedInThePgsOrder) {
+  const int n = 12, removals = 1200;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    for (int i = 0; i < removals;) {
+      Txn t;
+      for (int k = 0; k < 100 && i < removals; ++k) t.touch(obj("d" + long_name(i++)));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    osd::PgCommits c;
+    rt::WaitGroup wg;
+    std::vector<int> started, applied, acked;
+    int at_once = 0;  // the next one started right after a large one was applied
+    for (int i = 0; i < n; ++i) {
+      Txn t;
+      const bool large = i % 3 == 1;
+      if (large) t = log_txn(i == 1 ? 100 : 1500, 0, 0, "new", 1 + 2000 * i);
+      if (i == 7)
+        for (int k = 0; k < removals; ++k) t.remove(obj("d" + long_name(k)));
+      t.omap_setkeys(kMeta, {{"v", bl(std::to_string(i))}});
+      t.on_applied = [&, i, large] {
+        applied.push_back(i);
+        EXPECT_EQ(omap(*s, kMeta)["v"], std::to_string(i));
+        if (large)
+          rt::Reactor::current().post([&, i] {  // (what it wrote is not on the disk yet)
+            at_once += started.back() > i && std::find(acked.begin(), acked.end(), i) == acked.end();
+          });
+      };
+      wg.add();
+      c.start(kPg, large, [&, i, large, t = std::move(t)]() mutable -> rt::Task<void> {
+        started.push_back(i);
+        const int r = large ? co_await c.commit_large(*s, kPg, std::move(t), staged()) : co_await s->commit(std::move(t));
+        EXPECT_EQ(r, 0) << i;
+        acked.push_back(i);
+        wg.done();
+      });
+    }
+    co_await wg.wait();
+    std::vector<int> all(n);
+    std::iota(all.begin(), all.end(), 0);
+    EXPECT_EQ(started, all);
+    EXPECT_EQ(applied, all);
+    EXPECT_EQ(acked, all);
+    EXPECT_EQ(at_once, 4) << "waited for the ack of a large one";
+    EXPECT_FALSE(c.waits(kPg));
+    EXPECT_FALSE(s->lookup(obj("d" + long_name(0))));
+    co_await sound(*s);
+    co_await s->close();
+  });
+}
+
+// The PG's order, whatever is large; other PGs do not wait.
+TEST(PgCommits, LaterOnesWaitForALargeOne) {
+  rt::Reactor r(rt::ReactorOptions{});
+  std::string order;
+  rt::spawn_fn([&]() -> rt::Task<void> {
+    osd::PgCommits c;
+    const spg_t a(pg_t(1, 1)), b(pg_t(2, 1));
+    std::map<char, rt::Event> go;
+    auto add = [&](const spg_t& pg, char name, bool large) {
+      c.start(pg, large, [&, pg, name, large]() -> rt::Task<void> {
+        order += name;  // the store's order: when commit() is called
+        if (!large) co_return;
+        co_await go[name].wait();
+        c.large_done(pg);
+      });
+    };
+    add(a, '1', false);
+    add(a, 'L', true);
+    add(a, '2', false);
+    add(b, 'x', false);
+    add(a, '3', false);
+    add(a, 'M', true);
+    add(a, '4', false);
+    EXPECT_EQ(order, "1Lx");
+    EXPECT_TRUE(c.waits(a));
+    EXPECT_FALSE(c.waits(b));
+    go['L'].set();
+    co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(order, "1Lx23M");
+    add(a, '5', false);
+    go['M'].set();
+    co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(order, "1Lx23M45");
+    EXPECT_FALSE(c.waits(a));
+    add(a, '6', false);
+    EXPECT_EQ(order, "1Lx23M456");
+  });
+  r.run();
+  EXPECT_EQ(order.size(), 9u);
+}
+
+}  // namespace

@@ -1,0 +1,57 @@
+// A transaction too large for one record of the log, whose bulk is one
+// object's omap: a PG's log, missing set and info, when peering rewrites them.
+//
+// The object is not changed bit by bit: a crash in between would leave half of
+// the old omap and half of the new. The new one is made under another name, by
+// as many transactions as it takes. Then one small transaction removes the old
+// object, renames the new one, and has everything else that belongs to it. A
+// crash leaves the old object or the new one, and at worst an unfinished one
+// under the other name, which the next start removes.
+//
+// Removals of other objects (divergent ones) can be too many for that last
+// transaction. Then a list of them is made in the same way, takes effect with
+// the switch, and is worked off after it, also after a crash. Until that is
+// done the object lacks the key `guard`, without which nobody takes it for
+// complete: not an older build either, which does not know the list.
+#pragma once
+
+#include <functional>
+#include <string>
+
+#include "rt/task.h"
+#include "store/store.h"
+
+namespace nvosd::store {
+
+struct Staged {
+  ghobject_t meta;    // the object with the large omap (no data)
+  std::string guard;  // a key of its omap
+  // For tests: after each transaction; false: stop there, as a crash would.
+  std::function<bool()> after_commit = {};
+  // Called when the store has refused it in one: it goes in several.
+  std::function<void()> begins = {};
+  // For tests: false: in several, also when one would do.
+  bool try_whole = true;
+};
+
+// Whether txn may be too large for one record, and has to go through
+// commit_staged(). By a bound: a large write mostly takes far less.
+bool too_large(const Store& s, const Txn& txn);
+
+// Like Store::commit(), all or nothing. Nobody else may change txn's objects
+// until it returns (commits called before may still run: it lets them finish).
+// First it is tried in one, as Store::commit() does: what that takes is never
+// refused here. Else, with nothing changed: -E2BIG, if what is left of txn
+// without changes to meta's omap and removals is too large still, or a single
+// value is; or -ENOSPC.
+// Those that go in several take turns, one at a time in a store: the space for
+// the second copy, and for the removals, is needed once.
+rt::Task<int> commit_staged(Store& s, Txn txn, Staged how);
+
+// At the start, before anyone reads the objects: finishes, or removes, what a
+// crash left. How many there were, or -errno. A list of removals counts only as
+// long as its meta is there without the guard: an older build may have made
+// the PG again, or removed it, since. Then the list goes, and nothing else.
+rt::Task<int> recover_staged(Store& s);
+
+}  // namespace nvosd::store
