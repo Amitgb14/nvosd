@@ -47,7 +47,7 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-unknown-pragmas
   -Wno-ignored-qualifiers -Wno-calloc-transposed-args -Wno-array-bounds)  # last three: Ceph headers
 
 # Runtime: coroutine tasks and the per-core reactor (no Ceph dependency).
-add_library(nvosd_rt STATIC src/rt/reactor.cc)
+add_library(nvosd_rt STATIC src/rt/reactor.cc src/rt/io_faults.cc)
 target_include_directories(nvosd_rt PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(nvosd_rt PUBLIC aio)
 

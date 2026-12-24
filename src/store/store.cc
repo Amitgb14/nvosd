@@ -36,6 +36,22 @@ namespace nvosd::store {
 
 namespace {
 
+// Calls that wait for the disk on this thread. What watches the reactor sees them.
+namespace disk {
+ssize_t pread(int fd, void* buf, size_t n, off_t off) {
+  rt::Reactor::Blocking b(rt::IoKind::kRead);
+  return ::pread(fd, buf, n, off);
+}
+ssize_t pwrite(int fd, const void* buf, size_t n, off_t off) {
+  rt::Reactor::Blocking b(rt::IoKind::kWrite);
+  return ::pwrite(fd, buf, n, off);
+}
+int fdatasync(int fd) {
+  rt::Reactor::Blocking b(rt::IoKind::kFlush);
+  return ::fdatasync(fd);
+}
+}  // namespace disk
+
 constexpr uint64_t kBlock = 4096;
 constexpr uint64_t kSbMagic = 0x3142535344564f4eull;    // "NVODSSB1"
 constexpr uint64_t kCkptMagic1 = 0x3154504b43564f4eull;  // "NVOCKPT1" (no omap)
@@ -954,7 +970,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     const uint64_t n = u.n * kBlock;
     for (uint32_t tries = 0;; ++tries) {
       data_read += n;
-      const ssize_t got = ::pread(fd, buf, n, off_t(base + e.alloc + u.first * kBlock));
+      const ssize_t got = disk::pread(fd, buf, n, off_t(base + e.alloc + u.first * kBlock));
       const int rc = judge(o, e, u, buf, got == ssize_t(n) ? 0 : got < 0 ? -errno : -EIO, check, tries);
       if (rc <= 0) return rc;
     }
@@ -1256,7 +1272,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     for (auto& [block, n] : p.runs) {
       const uint64_t len = uint64_t(n) * kBlock;
       if (block + n > nblocks) return -EINVAL;
-      ssize_t k = ::pread(fd, buf, len, base + sb.data_off + block * kBlock);
+      ssize_t k = disk::pread(fd, buf, len, base + sb.data_off + block * kBlock);
       if (k != ssize_t(len)) return k < 0 ? -errno : -EIO;
       buf += len;
     }
@@ -2052,7 +2068,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   rt::Task<int> device_flush() {
     if (!*alive) co_return -EBADF;
     long res = co_await r.fdatasync(fd);
-    if (res == -EINVAL || res == -EOPNOTSUPP) res = ::fdatasync(fd) < 0 ? -errno : 0;  // no aio fsync
+    if (res == -EINVAL || res == -EOPNOTSUPP) res = disk::fdatasync(fd) < 0 ? -errno : 0;  // no aio fsync
     co_return int(res);
   }
 
@@ -3876,10 +3892,10 @@ int lock_range(int fd, uint64_t off, uint64_t len) {
 }
 
 bool read_block(int fd, uint64_t off, rt::AlignedBuf& b) {
-  return ::pread(fd, b.data(), kBlock, off) == ssize_t(kBlock);
+  return disk::pread(fd, b.data(), kBlock, off) == ssize_t(kBlock);
 }
 bool write_block(int fd, uint64_t off, const rt::AlignedBuf& b) {
-  return ::pwrite(fd, b.data(), kBlock, off) == ssize_t(kBlock);
+  return disk::pwrite(fd, b.data(), kBlock, off) == ssize_t(kBlock);
 }
 
 // A sign in the first block that something else has the device: a name for
@@ -3913,7 +3929,7 @@ Gap look_in_gap(int fd, uint64_t base) {
   constexpr uint64_t kGap = kNearCopy - kBlock;
   rt::AlignedBuf all(kGap);
   Gap g;
-  if (::pread(fd, all.data(), kGap, base + kBlock) == ssize_t(kGap) && all_zero(all.data(), kGap)) return g;
+  if (disk::pread(fd, all.data(), kGap, base + kBlock) == ssize_t(kGap) && all_zero(all.data(), kGap)) return g;
   for (uint64_t at = base + kBlock; at < base + kNearCopy; at += kBlock) {
     if (!read_block(fd, at, all)) g.unreadable.push_back(at);
     else if (!all_zero(all.data(), kBlock)) g.written.push_back(at);
@@ -4178,7 +4194,7 @@ int wipe_copies(int fd, uint64_t size, uint64_t end, const ShardTable& table) {
   // The gap is empty (look_in_gap()), and no first block of a shard is left.
   const rt::AlignedBuf start(kReserved);
   for (unsigned i = 0; i <= (table.region ? table.shards : 0); ++i)
-    if (::pwrite(fd, start.data(), kReserved, i ? table.base(i - 1) : 0) != ssize_t(kReserved))
+    if (disk::pwrite(fd, start.data(), kReserved, i ? table.base(i - 1) : 0) != ssize_t(kReserved))
       return errno ? -errno : -EIO;
   return ::fsync(fd) < 0 ? -errno : 0;
 }
@@ -4801,6 +4817,12 @@ rt::Task<void> Store::close() {
     impl_->ckpt_lock.unlock();
   }
   impl_->shut();
+}
+
+rt::Task<bool> Store::probe() {
+  auto m = impl_;
+  rt::AlignedBuf b(kBlock);
+  co_return co_await m->pread_all(b.data(), kBlock, 0) == 0;
 }
 
 uint64_t Store::max_record() const { return impl_->max_record(); }
