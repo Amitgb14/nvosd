@@ -1,0 +1,56 @@
+# Overwrites with an empty and a filled pool; one cluster, stages in order
+31s empty: without nvosd: cpu  200 ms  file QD1  68651 QD16 337739 IOPS, load 1.91
+31s empty: overwrites QD1 759 836, QD16 18216 17916, QD64 27617 25842
+  new objects 0k to 40k: 15369 IOPS
+  new objects 40k to 80k: 15968 IOPS
+  new objects 80k to 120k: 16729 IOPS
+  new objects 120k to 160k: 17126 IOPS
+  new objects 160k to 200k: 10600 IOPS
+127s 200k: without nvosd: cpu  180 ms  file QD1  69452 QD16 336739 IOPS, load 4.23
+127s 200k: overwrites QD1 8333 5128, QD16 20135 21493, QD64 27450 29567
+  objects now: 0
+220s empty again: without nvosd: cpu  206 ms  file QD1  65934 QD16 341110 IOPS, load 4.79
+220s empty again: overwrites QD1 7425 8092, QD16 19929 22236, QD64 27018 27015
+  new objects 0k to 40k: 19322 IOPS
+  new objects 40k to 80k: 18890 IOPS
+  new objects 80k to 120k: 18084 IOPS
+  new objects 120k to 160k: 18307 IOPS
+  new objects 160k to 200k: 11164 IOPS
+314s 200k again: without nvosd: cpu  188 ms  file QD1  67312 QD16 317786 IOPS, load 5.42
+314s 200k again: overwrites QD1 7989 6998, QD16 22212 20740, QD64 28340 27221
+  objects now: 0
+403s empty, third: without nvosd: cpu  192 ms  file QD1  53584 QD16 308749 IOPS, load 4.98
+403s empty, third: overwrites QD1 8022 7115, QD16 23887 18949, QD64 29729 26161
+484s end: without nvosd: cpu  191 ms  file QD1  48198 QD16 145208 IOPS, load 6.45
+
+# QD1, OSDs restarted before each pair; new objects 20000 at a time; another cluster
+== QD1
+as usual  | iops=6867 avg=145.5us p50=128.7us p99=745.3us | in 2 s, ms: OSDs ran 4959 waited for a CPU 814; client ran 159 waited 0 | load 3.59
+no-poll   | iops=5586 avg=178.8us p50=161.7us p99=829.9us | in 2 s, ms: OSDs ran 2277 waited for a CPU 80; client ran 175 waited 2 | load 3.16
+no-poll, pinned | iops=6395 avg=156.3us p50=141.8us p99=410.7us | in 2 s, ms: OSDs ran 2311 waited for a CPU 81; client ran 144 waited 1 | load 3.14
+pinned    | iops=4133 avg=241.8us p50=132.2us p99=2131.5us | in 2 s, ms: OSDs ran 5349 waited for a CPU 520; client ran 89 waited 24 | load 3.38
+as usual  | iops=4472 avg=223.5us p50=139.1us p99=1994.1us | in 2 s, ms: OSDs ran 5144 waited for a CPU 648; client ran 137 waited 23 | load 3.31
+no-poll   | iops=5630 avg=177.5us p50=151.2us p99=956.5us | in 2 s, ms: OSDs ran 2156 waited for a CPU 60; client ran 151 waited 0 | load 3.00
+no-poll, pinned | iops=6008 avg=166.3us p50=140.3us p99=941.8us | in 2 s, ms: OSDs ran 2186 waited for a CPU 214; client ran 126 waited 13 | load 4.36
+pinned    | iops=3757 avg=266.1us p50=134.4us p99=2128.9us | in 2 s, ms: OSDs ran 5474 waited for a CPU 477; client ran 86 waited 31 | load 4.33
+as usual  | iops=6500 avg=153.7us p50=129.2us p99=1289.4us | in 2 s, ms: OSDs ran 4978 waited for a CPU 777; client ran 163 waited 16 | load 4.77
+no-poll   | iops=6069 avg=164.6us p50=148.8us p99=749.1us | in 2 s, ms: OSDs ran 2324 waited for a CPU 64; client ran 167 waited 0 | load 4.08
+no-poll, pinned | iops=6250 avg=159.9us p50=138.2us p99=939.7us | in 2 s, ms: OSDs ran 2173 waited for a CPU 219; client ran 124 waited 17 | load 4.08
+pinned    | iops=8104 avg=123.3us p50=106.9us p99=398.7us | in 2 s, ms: OSDs ran 5464 waited for a CPU 240; client ran 153 waited 35 | load 3.95
+== new objects, 20000 at a time, QD16
+to  20k:  19532 IOPS (slowest second  19541), latency avg 0.82 ms max 3 ms, OSD CPU 131 us and wait 6 us per write, drive 16 KiB per write
+to  40k:  18235 IOPS (slowest second  18191), latency avg 0.88 ms max 5 ms, OSD CPU 141 us and wait 6 us per write, drive 22 KiB per write
+to  60k:  15212 IOPS (slowest second  16055), latency avg 1.05 ms max 4 ms, OSD CPU 159 us and wait 13 us per write, drive 23 KiB per write
+to  80k:  13596 IOPS (slowest second  13475), latency avg 1.18 ms max 5 ms, OSD CPU 167 us and wait 19 us per write, drive 22 KiB per write
+to 100k:  14663 IOPS (slowest second  14599), latency avg 1.09 ms max 4 ms, OSD CPU 158 us and wait 19 us per write, drive 22 KiB per write
+to 120k:  14774 IOPS (slowest second  14986), latency avg 1.08 ms max 5 ms, OSD CPU 158 us and wait 18 us per write, drive 22 KiB per write
+to 140k:  16838 IOPS (slowest second  17302), latency avg 0.95 ms max 5 ms, OSD CPU 143 us and wait 18 us per write, drive 23 KiB per write
+to 160k:  16777 IOPS (slowest second  16515), latency avg 0.95 ms max 5 ms, OSD CPU 143 us and wait 18 us per write, drive 22 KiB per write
+to 180k:  17211 IOPS (slowest second  17323), latency avg 0.93 ms max 4 ms, OSD CPU 140 us and wait 18 us per write, drive 48 KiB per write
+to 200k:  14418 IOPS (slowest second  13427), latency avg 1.11 ms max 4 ms, OSD CPU 172 us and wait 19 us per write, drive 135 KiB per write
+to 220k:  16521 IOPS (slowest second  16347), latency avg 0.97 ms max 3 ms, OSD CPU 146 us and wait 18 us per write, drive 42 KiB per write
+to 240k:  13194 IOPS (slowest second  13743), latency avg 1.21 ms max 11 ms, OSD CPU 189 us and wait 17 us per write, drive 307 KiB per write
+to 260k:   9213 IOPS (slowest second   6368), latency avg 1.74 ms max 853 ms, OSD CPU 296 us and wait 14 us per write, drive 57 KiB per write
+to 280k:  17857 IOPS (slowest second  17760), latency avg 0.90 ms max 3 ms, OSD CPU 135 us and wait 17 us per write, drive 16 KiB per write
+to 300k:  17379 IOPS (slowest second  17611), latency avg 0.92 ms max 3 ms, OSD CPU 139 us and wait 17 us per write, drive 30 KiB per write
+to 320k:  16376 IOPS (slowest second  16642), latency avg 0.98 ms max 5 ms, OSD CPU 147 us and wait 18 us per write, drive 26 KiB per write

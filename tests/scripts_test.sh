@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# scripts/test-cluster.sh and scripts/m4-check.sh against stubs of podman, of
-# the ceph command and of nvosd-osd: no cluster, no container, no root.
+# scripts/test-cluster.sh, scripts/m4-check.sh and bench/write-cost.sh against
+# stubs of podman, of the ceph and rados commands, of nvosd-osd and of
+# nvosd-bench: no cluster, no container, no root.
 #   tests/scripts_test.sh [CASE...]     (default: every case)
 # Each case runs copies of the scripts in a directory of its own. SCRIPTS=DIR
-# takes them from there instead of this tree.
+# takes them from there instead of this tree, WRITE_COST=FILE write-cost.sh.
 set -uo pipefail
 src=$(cd "$(dirname "$0")/.." && pwd)
-SCRIPTS=${SCRIPTS:-$src/scripts}
+SCRIPTS=${SCRIPTS:-$src/scripts} WRITE_COST=${WRITE_COST:-$src/bench/write-cost.sh}
 top=$(mktemp -d)
 trap 'for f in "$top"/*/root/build/osd*.pid "$top"/*/st/procs; do [[ -f $f ]] && kill -9 $(<"$f"); done 2>/dev/null; rm -rf "$top"' EXIT
 
@@ -69,6 +70,7 @@ case $cmd in
     case $prog in
       ceph) [[ $1 == --connect-timeout ]] && shift 2; exec "$STUBS/ceph" "$@" ;;
       python3) exec "$STUBS/m4-data" "$@" ;;
+      rados) exec "$STUBS/rados" "$@" ;;
     esac ;;
 esac
 STUB
@@ -146,12 +148,62 @@ exit 0
 STUB
 cat >"$top/bin/nvosd-osd" <<'STUB'
 #!/usr/bin/python3 -I
-import os, signal, sys
+import os, signal, sys, time
 data = sys.argv[sys.argv.index("--osd-data") + 1]
 if not os.path.exists(os.environ["ST"] + "/no_open"):
     f = open(data + "/block", "a")
 print("osd.%s is up in epoch 5" % os.path.basename(data), flush=True)
-signal.pause()
+again = os.environ["ST"] + "/signal_again"  # to write-cost.sh, while it starts them
+if os.path.exists(again):
+    sig = int(open(again).read())
+    os.unlink(again)
+    os.killpg(int(open(os.environ["ST"] + "/wc.pid").read()), sig)
+while True:
+    time.sleep(0.002)  # (uses some CPU time)
+STUB
+cat >"$top/bin/rados" <<'STUB'
+#!/bin/bash
+# rados -p POOL ls | rm NAME...: the objects are files in ST/objects.
+shift 2; cmd=$1; shift
+if [[ $(cat "$ST/signal_at" 2>/dev/null) == "$cmd "* ]]; then  # "CMD SIG": to write-cost.sh
+  read -r _ sig <"$ST/signal_at"; rm "$ST/signal_at"
+  kill -"$sig" -- -"$(<"$ST/wc.pid")"; /usr/bin/sleep 0.1
+fi
+case $cmd in
+  ls) ls "$ST/objects" ;;
+  rm) [[ -f $ST/rm_fails ]] && exit 1; cd "$ST/objects" && rm "$@" ;;
+esac
+STUB
+cat >"$top/bin/nvosd-bench" <<'STUB'
+#!/bin/bash
+# As "SECS seconds" of writes: 1000 IOPS, 900 with a build named "after". Call N:
+# ST/signal "N SIG [again]" sends it to write-cost.sh and what is in its process
+# group, ST/kill_osd, ST/short, ST/errors "N": what goes wrong then.
+echo "$*" >>"$ST/bench"
+n=$(wc -l <"$ST/bench") iops=1000 secs=0
+for ((i = 1; i <= $#; ++i)); do
+  j=$((i + 1))
+  case ${!i} in
+    --fill) touch "$ST"/objects/nvb_{0..63} ;;
+    --seconds) secs=${!j} ;;
+  esac
+done
+osd=$(tr '\0' ' ' <"/proc/$(<build/osd0.pid)/cmdline")
+echo "$osd" >>"$ST/measured"
+[[ $osd == */after\ * ]] && iops=900
+[[ $iops == 900 && $n -gt 5 && -f $ST/vary ]] && iops=800  # at one depth: from round 2 on
+/usr/bin/sleep 0.03
+at() { [[ $(cut -d' ' -f1 "$ST/$1" 2>/dev/null) == "$n" ]]; }
+if at signal; then
+  read -r _ sig again <"$ST/signal"
+  [[ $again ]] && echo "$sig" >"$ST/signal_again"
+  kill -"$sig" -- -"$(<"$ST/wc.pid")"
+  /usr/bin/sleep 0.2
+fi
+at kill_osd && { kill -9 "$(<build/osd1.pid)"; /usr/bin/sleep 0.05; }
+at short && secs=0.1
+at errors && { echo "write nvb_1: -5"; exit 1; }
+awk -v i=$iops -v s="$secs" 'BEGIN {printf "usual   ops=%d iops=%d avg=1.0us\n", i * s, i}'
 STUB
 chmod +x "$top"/bin/*
 
@@ -169,7 +221,7 @@ fresh() {  # a new root, with an empty stub cluster
   echo 1 >"$ST/mgr_epoch"; echo false >"$ST/mgr_available"; : >"$ST/config"; : >"$ST/calls"
 }
 export PATH=$top/bin:$PATH
-unset RT IMAGE MON_PORT M4_OSDS THRASH SEED M4_CUT
+unset RT IMAGE MON_PORT M4_OSDS THRASH SEED M4_CUT WARM SECS DEPTHS OBJECTS POOL BENCH
 tc() { timeout 60 "$R/scripts/test-cluster.sh" "$@" >"$ST/out" 2>&1; rc=$?; }
 m4() {
   { (echo "$BASHPID" >"$ST/m4.pid"; exec "$R/scripts/m4-check.sh" "$@") >"$ST/out" 2>&1; } 2>/dev/null  # ("Terminated")
@@ -490,6 +542,156 @@ t_quickstart_size_for_cores() {  # before it makes anything
     "$R/scripts/quickstart.sh" --no-build --size ${s% *} --cores ${s#* } >"$ST/out" 2>&1; rc=$?
     expect 1 "size and cores $s"; says "already exists"
   done
+}
+
+# ---- write-cost ----
+wc_setup() {  # a stub cluster with three OSDs that run, the first one pinned
+  local i
+  mkdir -p "$R/bench" "$R/build/nvosd/tools/bench" "$ST/objects" "$ST/builds"
+  cp "$WRITE_COST" "$R/bench/write-cost.sh"
+  cp "$top/bin/nvosd-bench" "$R/build/nvosd/tools/bench/"
+  for i in before after mine; do cp "$top/bin/nvosd-osd" "$ST/builds/$i"; done
+  tc up; stores 0 1 2; touch "$ST/objects/theirs"
+  tc nvosd-start 0 --cpus 2-2; expect 0 "start osd.0"
+  tc nvosd-start 1 --durability "flush"; NVOSD_OSD=$ST/builds/mine tc nvosd-start 2; expect 0 "start osd.2"
+  osds_as_before "the setup"
+}
+run_wc() {  # in a process group of its own, as in a terminal
+  # shellcheck disable=SC2016
+  SECS=${SECS:-2} timeout 100 setsid -w env --default-signal=INT,TERM,HUP bash -c \
+    'echo $$ >"$ST/wc.pid"; exec "$R/bench/write-cost.sh" "$@"' wc "$@" >"$ST/out" 2>&1
+  rc=$?
+}
+cost() { run_wc "$1" "$ST/builds/before" "$ST/builds/after" "${@:2}"; }
+osds_as_before() {  # each with its own build and options
+  local i got want bin=$R/build/nvosd/tools/osd/nvosd-osd
+  for i in 0 1 2; do
+    want=
+    [[ $i == 0 ]] && want="--cpus 2-2 "
+    [[ $i == 1 ]] && want="--durability flush "
+    [[ $i == 2 ]] && bin=$ST/builds/mine
+    got=$(tr '\0' ' ' 2>/dev/null <"/proc/$(cat "$R/build/osd$i.pid" 2>/dev/null)/cmdline")
+    [[ $got == *" $bin --osd-data $NVOSD_CLUSTER/osd/$i -c $NVOSD_CLUSTER/etc/ceph.conf $want" ]] || no "$1: osd.$i runs '$got'"
+  done
+}
+wc_clean() {  # and nothing of ours is left in the pool, nor anything else removed
+  osds_as_before "$1"
+  [[ $(ls "$ST/objects") == theirs ]] || no "$1: the pool has $(ls "$ST/objects" | wc -l) objects"
+  rm -f "$ST"/{bench,measured,signal,kill_osd,short,errors}
+}
+t_write_cost_options() {
+  wc_setup
+  local b=$ST/builds/before a=$ST/builds/after v
+  run_wc; expect 2 "no arguments"; says "bench/write-cost.sh cpu|iops"
+  run_wc speed "$b" "$a"; expect 2 "another mode"
+  run_wc cpu "$b"; expect 2 "one build"
+  run_wc cpu "$b" "$ST/nothing"; expect 2 "a build that is not there"; says "not a program"
+  run_wc cpu "$ST" "$a"; expect 2 "a directory"; says "not a program"
+  run_wc cpu "$b" "$a" 1 2; expect 2 "too many"
+  for v in 0 -1 many 1.5 1000000 ""; do [[ ! $v ]] || { run_wc cpu "$b" "$a" "$v"; expect 2 "ROUNDS=$v"; }; done
+  for v in 0 -1 x 1.5; do
+    SECS=$v run_wc cpu "$b" "$a"; expect 2 "SECS=$v"; says "whole numbers"
+    WARM=$v run_wc cpu "$b" "$a"; expect 2 "WARM=$v"
+    OBJECTS=$v run_wc cpu "$b" "$a"; expect 2 "OBJECTS=$v"
+    DEPTHS="1 $v" run_wc cpu "$b" "$a"; expect 2 "DEPTHS=1 $v"
+  done
+  DEPTHS=" " run_wc cpu "$b" "$a"; expect 2 "no DEPTHS"
+  BENCH=$ST/nothing run_wc cpu "$b" "$a"; expect 1 "no nvosd-bench"; says "build it"
+  [[ ! -e $ST/bench ]] || no "it wrote"
+  wc_clean "bad options"
+}
+t_write_cost_iops() {
+  wc_setup
+  cost iops 2; expect 0 "two rounds"
+  for d in 1 16 64; do
+    says "QD$d  *1000.0 ->  *900.0  -10.0 %  (-10.0 to -10.0)  2 rounds"
+  done
+  grep -q no-poll "$ST/measured" && no "it measured with --no-poll"
+  [[ $(sed 's/.*--cpus 2-2 $/x/' "$ST/measured" | sort -u) == x ]] || no "osd.0 was not pinned"
+  [[ $(grep -c -- --fill "$ST/bench") == 1 ]] || no "it made the objects more than once"
+  grep -q -- "--qd 16 --seconds 2 " "$ST/bench" || no "it did not write for SECS"
+  wc_clean "two rounds"
+  DEPTHS=8 cost iops 1; expect 0 "one round"; says "QD8  *1000.0 ->  *900.0  -10.0 %  1 round$"
+  wc_clean "one round"
+  touch "$ST/vary"  # -10 % and then -20 %, with a t of 12.71
+  DEPTHS=1 cost iops 2; expect 0 "rounds that differ"
+  says "QD1  *1000.0 ->  *850.0  -15.1 %  (-59.9 to +79.4)  2 rounds"
+  [[ $(grep -o 'before --\|after --' "$ST/measured" | uniq | tr -d '\n -') == beforeafterbefore ]] || no "not in alternating order"
+  wc_clean "rounds that differ"
+}
+t_write_cost_cpu() {
+  wc_setup
+  DEPTHS=1 cost cpu 2; expect 0 "two rounds"; says "ns of CPU per write (900 IOPS)"; says "2 rounds"
+  [[ $(sed 's/.*--cpus 2-2 --no-poll $/x/' "$ST/measured" | sort -u) == x ]] || no "it measured without --no-poll"
+  wc_clean "cpu"
+}
+# At depth 1 the 4th call is the first of the second build. Once in a round that is
+# not whole, once after one; the second signal comes while the OSDs start again.
+t_write_cost_interrupted() {
+  wc_setup
+  local sig again
+  for sig in 2 15 1; do
+    for again in "" again; do
+      echo "4 $sig $again" >"$ST/signal"
+      DEPTHS=1 cost iops 3; expect 130 "signal $sig $again"; says "round 1 before"
+      [[ ! -e $ST/signal_again ]] || no "the second signal was not sent"
+      wc_clean "signal $sig $again"
+    done
+  done
+  # While it removes the objects: after an interruption, and after a whole run.
+  for sig in 2 15 1; do
+    for again in ls rm; do
+      echo "$again $sig" >"$ST/signal_at"; echo "4 $sig" >"$ST/signal"
+      DEPTHS=1 cost iops 3; expect 130 "signal $sig, and at rados $again"
+      [[ ! -e $ST/signal_at ]] || no "no second signal at $again"
+      wc_clean "signal $sig, and at rados $again"
+      echo "$again $sig" >"$ST/signal_at"
+      DEPTHS=1 cost iops 1; expect 0 "signal $sig at rados $again"; says "1 round$"
+      wc_clean "signal $sig at rados $again"
+    done
+  done
+  echo "7 15 again" >"$ST/signal"
+  DEPTHS=1 cost iops 3; expect 130 "in round 2"; says "-10.0 %  1 round$"
+  wc_clean "in round 2"
+}
+t_write_cost_build_does_not_start() {
+  wc_setup
+  printf '#!/bin/sh\necho no; exit 1\n' >"$ST/builds/after"
+  DEPTHS=1 cost iops 2; expect 1 "it exits"; says "do not start with .*after"; says "no whole round"
+  wc_clean "a build that does not start"
+}
+t_write_cost_osd_dies() {
+  wc_setup
+  local mode
+  for mode in iops cpu; do
+    echo 5 >"$ST/kill_osd"
+    DEPTHS=1 cost $mode 2; expect 1 "an OSD dies, $mode"; says "osd.1 died"
+    wc_clean "an OSD dies, $mode"
+  done
+}
+t_write_cost_bad_measurement() {
+  wc_setup
+  echo 3 >"$ST/short"
+  DEPTHS=1 cost iops 1; expect 1 "a short one"; says "much less than 2 s"; wc_clean "a short one"
+  echo 3 >"$ST/errors"
+  DEPTHS=1 cost iops 1; expect 1 "a failed write"; says "nvb_1: -5"; wc_clean "a failed write"
+  echo 1 >"$ST/errors"
+  DEPTHS=1 cost iops 1; expect 1 "a failed fill"; wc_clean "a failed fill"
+}
+t_write_cost_objects_left() {
+  wc_setup
+  touch "$ST/rm_fails"
+  DEPTHS=1 cost iops 1; expect 1 "rm fails"; says "are left in pool"
+  osds_as_before "rm fails"
+  rm "$ST/rm_fails"  # the next run removes them, too
+  DEPTHS=1 cost iops 1; expect 0 "the next run"; wc_clean "the next run"
+}
+t_write_cost_osd_not_running() {
+  wc_setup
+  tc nvosd-stop 2
+  cost iops 1; expect 1 "an OSD does not run"; says "osd.2 does not run"
+  [[ ! -e $ST/bench ]] || no "it wrote"
+  NVOSD_OSD=$ST/builds/mine tc nvosd-start 2; wc_clean "an OSD does not run"
 }
 
 run_case() {
