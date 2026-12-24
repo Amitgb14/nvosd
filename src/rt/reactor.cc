@@ -298,6 +298,14 @@ void Reactor::poll_events(bool block) {
   }
 }
 
+void Reactor::run_deferred() {
+  while (!deferred_.empty()) {
+    deferred_now_.swap(deferred_);  // (both keep their capacity)
+    for (auto& fn : deferred_now_) fn();
+    deferred_now_.clear();
+  }
+}
+
 void Reactor::run() {
   // A stop() requested before run() (e.g. by a coroutine that failed
   // before its first suspension) makes run() return at once.
@@ -315,16 +323,20 @@ void Reactor::run() {
     ++loops_;
     bool worked = !ready_.empty();
     while (!ready_.empty()) {
-      auto h = ready_.front();
-      ready_.pop_front();
-      if (stall_us_) {
-        auto t0 = Clock::now();
-        void* fn = *static_cast<void**>(h.address());  // the frame's resume function
-        h.resume();
-        note_stall(t0, fn, "resume");
-      } else {
-        h.resume();
+      // Those ready now, then what they deferred; then those they made ready.
+      for (size_t n = ready_.size(); n > 0; --n) {
+        auto h = ready_.front();
+        ready_.pop_front();
+        if (stall_us_) {
+          auto t0 = Clock::now();
+          void* fn = *static_cast<void**>(h.address());  // the frame's resume function
+          h.resume();
+          note_stall(t0, fn, "resume");
+        } else {
+          h.resume();
+        }
       }
+      run_deferred();
     }
     submit_pending_aio();  // the I/O those tasks started, in one batch
     // (ready_ has the tasks whose I/O was refused just now.)
@@ -362,6 +374,7 @@ void Reactor::run() {
     run_timers();
     run_posted();
     if (!idle_.empty()) resume_idle();
+    run_deferred();  // what posted functions and idle tasks deferred
   }
   stopping_ = false;  // the reactor may run again
 }

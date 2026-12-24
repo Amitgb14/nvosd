@@ -100,6 +100,12 @@ class Reactor {
   // must outlive the call.
   bool post(std::function<void()> fn);
 
+  // On this reactor's thread: run fn once the tasks ready now have run, in
+  // order (e.g. to send in one write what several of them queued); the
+  // tasks they made ready run after it. What fn defers runs then too. Runs
+  // before run() returns.
+  void defer(std::function<void()> fn) { deferred_.push_back(std::move(fn)); }
+
   // Keep run() alive with no other work (a daemon's main reactor).
   void keep_alive(bool on) { keep_alive_ = on; }
 
@@ -202,6 +208,8 @@ class Reactor {
   void note_stall(Clock::time_point t0, void* fn, const char* what);
 
   std::deque<std::coroutine_handle<>> ready_;
+  std::vector<std::function<void()>> deferred_, deferred_now_;
+  void run_deferred();
   struct IdleWaiter {
     Clock::time_point due;  // resume by then even under load
     std::coroutine_handle<> h;
