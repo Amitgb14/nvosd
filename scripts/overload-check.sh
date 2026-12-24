@@ -28,8 +28,13 @@ wait_clean() {
   done
   fail "PGs not clean: $s"
 }
-active() { c pg ls-by-pool "$1" -f json 2>/dev/null | grep -o '"state": *"[^"]*"' | grep -c '"active' || true; }
-downs() { cat build/osd*.log | grep -c "marked down in epoch" || true; }
+# PGs of the pool that serve. (+wait: until reads that the OSD that went away may
+# still have answered are over.)
+active() {
+  c pg ls-by-pool "$1" -f json 2>/dev/null | grep -o '"state": *"[^"]*"' | grep '"active' | grep -vcE 'wait|laggy' || true
+}
+# By the logs of the OSDs that run all the time: a start empties the log.
+downs() { cat "build/osd${OSDS[0]}.log" "build/osd${OSDS[1]}.log" | grep -c "marked down in epoch" || true; }
 # The most memory each OSD given has, until `stop_watching`, over what it has now.
 watch_rss() {
   watched=("$@")
