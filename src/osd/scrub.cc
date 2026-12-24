@@ -361,6 +361,7 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
     if (!live() || !reply) co_return -EAGAIN;
     ObjectStore::Transaction t;
     bool absent = false;
+    std::vector<hobject_t> pieces;
     auto& pushes = static_cast<MOSDPGPush*>(reply.get())->pushes;
     // Only the object itself (a pulled head comes with its clones).
     std::vector<PushOp> mine;
@@ -369,9 +370,10 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
     if (version && !mine.empty() && !is_absent(mine.back())) {
       replace_data(mine.back(), coll_t(pgid_), ghobject_t(o, ghobject_t::NO_GEN, pgid_.shard), t);
     } else {
-      const Stored s = co_await apply_pushes(mine, t, &absent);
+      const Stored s = co_await apply_pushes(mine, t, &absent, &pieces);
       if (s == Stored::kCancelled) co_return -EAGAIN;
       // (Nor would it take another's.)
+      if (s == Stored::kChanged) co_return -ERESTART;
       if (s != Stored::kYes) co_return s == Stored::kNotNow ? -ENOSPC : -E2BIG;
     }
     if (absent || mine.empty()) co_return -ENOENT;
@@ -380,7 +382,13 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
                 << ": not taken" << std::endl;
       co_return -ESTALE;
     }
+    // (Refused, it leaves the pieces: a removal of the PG waits until they are gone.)
+    if (!pieces.empty()) ++placing_;
     const int r = co_await try_commit(std::move(t));
+    if (!pieces.empty()) {
+      if (r < 0) co_await remove_pieces(osd->store(), pieces);
+      if (*alive) --placing_;
+    }
     if (!live()) co_return -EAGAIN;
     if (r < 0)
       std::cerr << "pg " << pgid_ << ": cannot write " << o << " again: " << cpp_strerror(r) << std::endl;

@@ -148,7 +148,7 @@ rt::Task<bool> PG::restore_own_copy(const hobject_t& o, int* why) {
       std::cerr << "pg " << pgid_ << ": restored " << o << " from osd." << s.osd << std::endl;
       co_return true;
     }
-    if (r == -E2BIG || r == -ENOSPC) {  // so it would be from any other
+    if (r == -E2BIG || r == -ENOSPC || r == -ERESTART) {  // so it would be from any other
       if (why) *why = r;
       break;
     }
@@ -178,6 +178,7 @@ rt::Task<bool> PG::repair_unreadable(hobject_t o, bool in_write) {
     if (*alive && !in_write) write_finished(o);
     if (!live()) co_return false;
     if (refused == -ENOSPC) why = "no space to write it again";
+    if (refused == -ERESTART) why = "it changed while it was written again";
     if (refused == -E2BIG) why = "too large to be written again in one transaction";
   }
   if (done) {
@@ -230,7 +231,8 @@ bool PG::owns(const hobject_t& o) const {
 }
 
 rt::Task<PG::Stored> PG::apply_pushes(const std::vector<PushOp>& pushes,
-                                      ObjectStore::Transaction& t, bool* absent) {
+                                      ObjectStore::Transaction& t, bool* absent,
+                                      std::vector<hobject_t>* pieces) {
   coll_t c(pgid_);
   auto g = [&](const hobject_t& o) { return ghobject_t(o, ghobject_t::NO_GEN, pgid_.shard); };
   std::vector<const PushOp*> good;
@@ -271,6 +273,7 @@ rt::Task<PG::Stored> PG::apply_pushes(const std::vector<PushOp>& pushes,
     const auto then = now();
     auto same_pg = [&] { return *alive && gen == rec_gen_; };
     auto live = [&] { return same_pg() && now() == then; };
+    if (pieces) *pieces = temps;
     co_await osd.pieces_turn().lock();
     int r = -ERESTART;
     if (live()) {
@@ -296,7 +299,7 @@ rt::Task<PG::Stored> PG::apply_pushes(const std::vector<PushOp>& pushes,
     } else if (r < 0) {
       std::cerr << "pg " << pgid << ": " << pushes.back().soid
                 << " changed while a copy of it was being stored: that copy is dropped" << std::endl;
-      co_return Stored::kNotNow;
+      co_return Stored::kChanged;
     }
   }
   if (why) {
@@ -465,6 +468,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
     eversion_t need = it->second.need;
     bool del = it->second.is_delete();
     ObjectStore::Transaction t;
+    std::vector<hobject_t> got{oid};  // its clones come with it
     if (del) {
       remove_with_clones(oid, t);
     } else {
@@ -489,9 +493,13 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
         const auto& pushes = static_cast<MOSDPGPush*>(reply.get())->pushes;
         if (carries_object(pushes)) {
           const Stored s = co_await apply_pushes(pushes, t);
-          if (s == Stored::kYes) co_return PullResult::kGot;
+          if (s == Stored::kYes) {
+            for (auto& p : pushes)
+              if (!is_absent(p)) got.push_back(p.soid);
+            co_return PullResult::kGot;
+          }
           if (s == Stored::kCancelled) co_return PullResult::kCancelled;
-          refusals_.refused(oid, whoami_.osd, ceph::mono_clock::now(), s == Stored::kNotNow);
+          refusals_.refused(oid, whoami_.osd, ceph::mono_clock::now(), s != Stored::kTooLarge);
           co_return PullResult::kNotStored;  // tried again later
         }
         const bool bad = unreadable(pushes);
@@ -520,7 +528,8 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
     ps_.recover_got(oid, need, del, t);
     co_await commit(std::move(t));
     if (!live()) co_return kCancelled;
-    read_errors_.repaired(oid, whoami_.osd);  // (the others' only once they have it, too)
+    // (The others' only once they have it, too.)
+    for (auto& o : got) read_errors_.repaired(o, whoami_.osd);
   }
 
   // 2. Each replica that misses it. (One that cannot store it does not keep it
@@ -635,7 +644,7 @@ rt::Task<void> PG::store_push(ceph::ref_t<MOSDPGPush> m) {
   if (s == Stored::kCancelled) co_return;
   if (s != Stored::kYes) {
     osd_.send_to_osd(m->from.osd,
-                     refusal(*m, whoami_, get_osdmap_epoch(), s == Stored::kNotNow));
+                     refusal(*m, whoami_, get_osdmap_epoch(), s != Stored::kTooLarge));
     co_return;
   }
   // (With no wait from here to the queue: our missing set and the object.)
@@ -710,30 +719,35 @@ rt::Task<void> PG::backfill_loop() {
   std::vector<pg_shard_t> targets(ps_.get_backfill_targets().begin(),
                                   ps_.get_backfill_targets().end());
   uint64_t pushed = 0, removed = 0;
-  // An object of ours (by its head: its clones go with it), and what the target
-  // had of it when we listed its objects.
-  struct Item {
-    hobject_t head;
-    std::vector<std::pair<hobject_t, eversion_t>> theirs;
-  };
+  using Item = BackfillItem;
   for (auto peer : targets) {
     spg_t tpg(pgid_.pgid, peer.shard);
     BackfillReach& reach = backfill_reach_[peer];  // (use it only while live())
     // The target has everything up to last_backfill (inclusive).
     hobject_t done = ps_.get_peer_info(peer).last_backfill;
-    hobject_t from = done.is_min() ? pg_begin : done;  // list from (inclusive)
+    hobject_t from = done.is_min() ? pg_begin : list_after(done);
+    // (With no wait since we looked, under the objects' locks.)
+    auto remove = [&](std::vector<std::pair<hobject_t, eversion_t>> gone) {
+      removed += gone.size();
+      auto rm = ceph::make_message<MOSDPGBackfillRemove>(tpg, get_osdmap_epoch());
+      rm->ls.assign(gone.begin(), gone.end());
+      osd->send_to_osd(peer.osd, rm);
+    };
     auto next_batch = [&]() -> rt::Task<std::optional<BackfillBatch<Item>>> {
-      // Ours in [from, next): one batch.
+      // Ours from there: one batch, through the head of its last object.
       hobject_t next;
       auto raw = co_await store.list(from, pg_end, kBackfillBatch, &next);
       if (!live()) co_return std::nullopt;
       BackfillBatch<Item> batch;
       batch.last = next == pg_end;
+      if (!batch.last) next = list_after(head_of(raw.back()));
       // Ours, by head: each head with its clones as they are when pushed
       // (under the head's lock). A write since we listed the batch may
       // have made a clone the listing does not have; it travels too, as
       // does any write to the object before that.
-      for (auto& h : reach.listed(raw, done, batch.last)) batch.items.push_back({h, {}});
+      std::vector<hobject_t> writing;
+      for (auto& [tid, r] : repops_) writing.push_back(r->oid);
+      for (auto& h : reach.listed(raw, done, batch.last, writing)) batch.items.push_back({h, {}});
       // Theirs in the same range: remove what we do not have.
       auto sm = ceph::make_message<MOSDPGScan>(MOSDPGScan::OP_SCAN_GET_DIGEST, whoami_,
                                                get_osdmap_epoch(), get_osdmap_epoch(), tpg, from,
@@ -749,19 +763,32 @@ rt::Task<void> PG::backfill_loop() {
       } catch (const ceph::buffer::error&) {
         co_return std::nullopt;
       }
-      auto rm = ceph::make_message<MOSDPGBackfillRemove>(tpg, get_osdmap_epoch());
-      for (auto& [o, v] : theirs) {
-        co_await store.warm(o);
-        if (!live()) co_return std::nullopt;
-        if (!is_pgmeta(o) && !store.lookup(o)) rm->ls.emplace_back(o, v);
-      }
-      removed += rm->ls.size();
-      if (!rm->ls.empty()) osd->send_to_osd(peer.osd, rm);
       std::map<hobject_t, Item*> by_head;
       for (auto& i : batch.items) by_head[i.head] = &i;
-      for (auto& [o, v] : theirs)
-        if (auto i = by_head.find(head_of(o)); i != by_head.end())
-          i->second->theirs.emplace_back(o, v);
+      std::map<hobject_t, Item> unlisted;
+      for (auto& [o, v] : theirs) {
+        if (is_pgmeta(o)) continue;
+        const hobject_t h = head_of(o);
+        auto i = by_head.find(h);
+        Item& item = i != by_head.end() ? *i->second
+                                        : unlisted.try_emplace(h, Item{h, {}}).first->second;
+        item.theirs.emplace_back(o, v);
+      }
+      std::vector<Item> others;
+      for (auto& [h, i] : unlisted) others.push_back(std::move(i));
+      auto look = [&store](const std::vector<hobject_t>& v) -> rt::Task<std::vector<bool>> {
+        std::vector<bool> have;
+        co_await store.read_index([&] {
+          have.clear();
+          for (auto& o : v) have.push_back(store.lookup(o) != nullptr);
+        });
+        co_return have;
+      };
+      auto there = co_await remove_unlisted(
+          std::move(others), [osd](const hobject_t& h) { return osd->lock_object(h); },
+          [osd](const hobject_t& h) { osd->unlock_object(h); }, look, remove, live);
+      if (!live()) co_return std::nullopt;
+      for (auto& i : there) batch.items.push_back(std::move(i));
       if (!batch.last) {
         done = head_of(raw.back());
         from = next;
@@ -777,12 +804,15 @@ rt::Task<void> PG::backfill_loop() {
       reach.sent(h);
       if (is_absent(pushes.back())) {
         // Deleted since we listed it: theirs goes, clones too.
-        auto rm = ceph::make_message<MOSDPGBackfillRemove>(tpg, get_osdmap_epoch());
-        for (auto& x : i.theirs) rm->ls.push_back(x);
-        if (rm->ls.empty() || rm->ls.back().first != h) rm->ls.emplace_back(h, eversion_t());
-        osd->send_to_osd(peer.osd, rm);
+        auto gone = i.theirs;
+        if (gone.empty() || gone.back().first != h) gone.emplace_back(h, eversion_t());
+        remove(std::move(gone));
         co_return true;
       }
+      std::vector<hobject_t> sent;
+      for (auto& p : pushes)
+        if (!is_absent(p)) sent.push_back(p.soid);
+      if (auto gone = only_theirs(i.theirs, sent); !gone.empty()) remove(std::move(gone));
       const size_t count = pushes.size();
       auto m = ceph::make_message<MOSDPGPush>();
       m->from = whoami_;

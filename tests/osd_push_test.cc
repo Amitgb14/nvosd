@@ -458,6 +458,42 @@ rt::Task<int> store_large(Store& s, rt::Mutex& turn, const PushOp& p, std::funct
   co_return 0;
 }
 
+// The transaction that puts the pieces in place is refused: they go, and the old
+// object stays as it was.
+TEST_F(PushTest, RemovesThePiecesOfARefusedOne) {
+  run([&](Store& s) -> rt::Task<void> {
+    for (int objects : {1, 3}) {
+      std::vector<PushOp> pushes;
+      std::vector<const PushOp*> ps;
+      for (int i = 0; i < objects; ++i) {
+        Txn t;
+        t.write(obj("r" + std::to_string(i)), 0, bl("old"));
+        EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+        pushes.push_back(
+            push_of(obj("r" + std::to_string(i)), "new",
+                    {{"k1", bl(std::string(700000, '1'))}, {"k2", bl(std::string(700000, '2'))}}));
+      }
+      for (auto& p : pushes) ps.push_back(&p);
+      std::vector<ceph::os::Transaction> before;
+      std::vector<hobject_t> temps;
+      ceph::os::Transaction last;
+      EXPECT_TRUE(place_pushes(ps, kColl, shard_id_t::NO_SHARD, kMiB, s.max_record(), &before,
+                               &temps, &last));
+      EXPECT_EQ(int(temps.size()), objects);
+      EXPECT_EQ(co_await store_pieces(s, std::move(before), temps, [] { return true; }), 0);
+      for (auto& o : temps) EXPECT_TRUE(s.lookup(o));
+      EXPECT_EQ(co_await remove_pieces(s, temps), 0);
+      for (auto& o : temps) EXPECT_FALSE(s.lookup(o));
+      EXPECT_EQ(co_await remove_recovery_temps(s), 0);
+      for (auto& p : pushes) {
+        ceph::bufferlist out;
+        EXPECT_EQ(co_await s.read(p.soid, 0, UINT64_MAX, &out), 0);
+        EXPECT_EQ(out.to_str(), "old");
+      }
+    }
+  });
+}
+
 PushOp large(const hobject_t& o, int mib, int round) {
   std::map<std::string, ceph::bufferlist> kv;
   for (int i = 0; i < mib; ++i) kv["k" + std::to_string(i)] = bl(std::string(kMiB, char('a' + (i + round) % 26)));

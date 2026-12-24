@@ -342,12 +342,14 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // all, with no wait. Else it is committed in pieces first, under another name
   // (store_pieces), while the PG goes on with others. Then t is what puts it in
   // place, as the PG is by now: queue it at once. Only for kYes; the others leave
-  // nothing (kCancelled: the PG changed, touch nothing).
-  // kNotNow: no room, or the object changed meanwhile.
-  enum class Stored { kYes, kTooLarge, kNotNow, kCancelled };
+  // nothing (kCancelled: the PG changed, touch nothing). *pieces: those names, to
+  // remove if t can be refused (remove_pieces).
+  // kNotNow: no room. kChanged: the object changed meanwhile.
+  enum class Stored { kYes, kTooLarge, kNotNow, kChanged, kCancelled };
   bool owns(const hobject_t& o) const;
   rt::Task<Stored> apply_pushes(const std::vector<PushOp>& pushes, ObjectStore::Transaction& t,
-                                bool* absent = nullptr);
+                                bool* absent = nullptr,
+                                std::vector<hobject_t>* pieces = nullptr);
   void remove_with_clones(const hobject_t& head, ObjectStore::Transaction& t);
   rt::Task<void> store_push(ceph::ref_t<MOSDPGPush> m);
   void send_push_reply(ceph::ref_t<MOSDPGPush> m);
@@ -390,7 +392,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   PeeringState ps_;
   std::optional<pg_stat_t> pg_stats_;
   int inflight_ = 0;
-  int placing_ = 0;  // apply_pushes() that have, or may have, an object under another name
+  int placing_ = 0;  // stores of pushes that have, or may have, an object under another name
   uint64_t renew_gen_ = 0, readable_gen_ = 0;
   bool flush_waiting_ = false;
   bool deleted_ = false;

@@ -9,7 +9,11 @@
 # other two and checks every object, xattr, omap value, snapshot read and
 # the listing against the model (scripts/m4-data.py) from that OSD alone.
 #   recovery  each OSD in turn: log-based recovery (it missed a few writes)
-#   backfill  each OSD in turn: it missed more writes than the PG log keeps
+#   backfill  each OSD in turn: it missed more writes than the PG log keeps;
+#             meanwhile objects are deleted, made again and changed in part
+#             without a break, each up to a random moment (later changes would
+#             hide what the backfill got wrong); then a deep scrub compares all
+#             copies
 #   crash     SIGKILL of an OSD during writes; then SIGKILL of a recovery
 #             source while another OSD recovers from it
 #   outage    SIGKILL of all OSDs at once during writes: they come up again
@@ -127,19 +131,58 @@ backfills() {
   local o
   for o; do cat "build/osd$o.log"; done | grep -c "backfill done" || true
 }
+CHURN_SECS=2  # what the backfills of a round take, with the stalls
 # Take osd.$1 away, change data while it is away, bring it back while
-# $3 more changes run, then check it alone. $5: "backfill" if backfill must
+# more changes run ($3; or in a backfill round without a break until it is
+# clean: churn), then check it alone. $5: "backfill" if backfill must
 # have run (the primaries' logs say so; checked before verify_alone
 # restarts them).
 round() {
-  local v=$1 n=$2 during=$3 snap=$4 want=${5:-} t0 o others=() old
+  local v=$1 n=$2 during=$3 snap=$4 want=${5:-} t0 o others=() old w e i pid t1
   for o in "${OSDS[@]}"; do [[ $o == "$v" ]] || others+=("$o"); done
   stop "$v"
   old=$(backfills "${others[@]}")  # of earlier rounds
   D mutate "$n" "$snap" >/dev/null || fail "writes while osd.$v down"
   t0=$(date +%s)
-  start_small "$v"
-  D mutate "$during" >/dev/null || fail "writes during recovery of osd.$v"
+  if [[ $want == backfill ]]; then
+    podman exec nvosd-mon rm -f /tmp/m4-churn.{ready,go,stop}
+    churning=1
+    trap put_back EXIT
+    D churn /tmp/m4-churn $CHURN_SECS | sed 's/^/     meanwhile: /' &
+    w=$!
+    for _ in $(seq 60); do
+      podman exec nvosd-mon test -e /tmp/m4-churn.ready && break
+      sleep 1
+    done
+    podman exec nvosd-mon test -e /tmp/m4-churn.ready || fail "churn did not begin"
+    start_small "$v"
+    podman exec nvosd-mon touch /tmp/m4-churn.go
+    t1=$(date +%s%N)
+    # It stalls now and then: objects are made again while the primary waits
+    # for its listing.
+    pid=$(cat "build/osd$v.pid")
+    for _ in $(seq 200); do
+      stalled=$pid
+      kill -STOP "$pid" || fail "osd.$v ended during its backfill"
+      sleep 0.2
+      kill -CONT "$pid"
+      unset stalled
+      sleep 0.1
+      [[ $(backfills "${OSDS[@]}") -ge $((old + 8)) ]] && break
+    done
+    t1=$((($(date +%s%N) - t1) / 1000000))
+    echo "     backfilled after $t1 ms"
+    # (The last changes are spread over CHURN_SECS.)
+    ((t1 >= CHURN_SECS * 500)) ||
+      echo "     WARNING: over before half of the objects had their last change: lower CHURN_SECS"
+    wait_clean || fail "osd.$v did not recover"
+    podman exec nvosd-mon touch /tmp/m4-churn.stop
+    unset churning
+    wait $w || fail "writes during the backfill of osd.$v"
+  else
+    start_small "$v"
+    D mutate "$during" >/dev/null || fail "writes during recovery of osd.$v"
+  fi
   wait_clean || fail "osd.$v did not recover"
   echo "     osd.$v back to clean in $(($(date +%s) - t0)) s"
   if [[ $want == backfill ]]; then
@@ -147,6 +190,9 @@ round() {
     b=$(($(backfills "${OSDS[@]}") - old))
     [[ $b -gt 0 ]] || fail "no backfill ran for osd.$v"
     echo "     $b PGs backfilled"
+    scrub_pool || fail "deep scrub after the backfill of osd.$v"
+    read -r e i < <(scrub_errors)
+    [[ $e == 0 && $i == 0 ]] || fail "copies differ after the backfill of osd.$v: $e errors, $i PGs"
   fi
   verify_alone "$v"
 }
@@ -203,6 +249,8 @@ put_reporters_back() {
 
 # What the cluster had before: at the end of a check, or the script's.
 put_back() {
+  [[ ! -v stalled ]] || kill -CONT "$stalled" 2>/dev/null || true  # (else it does not even end)
+  [[ ! -v churning ]] || podman exec nvosd-mon touch /tmp/m4-churn.stop 2>/dev/null || true
   put_ratios_back || true
   put_reporters_back
 }
@@ -279,7 +327,7 @@ fi
 if [[ $WHAT == all || $WHAT == backfill ]]; then
   for v in "${OSDS[@]}"; do
     k=$((k + 1))
-    round "$v" 800 100 "r$k" backfill
+    round "$v" 800 - "r$k" backfill
     ok "backfill of osd.$v"
   done
 fi
