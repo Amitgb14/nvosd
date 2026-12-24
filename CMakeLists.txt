@@ -57,7 +57,7 @@ target_link_libraries(nvosd_net PUBLIC nvosd_rt ceph_deps)
 
 # The OSD: monitor session, OSDMap, boot, client op handling.
 add_library(nvosd_osd STATIC src/osd/mon_session.cc src/osd/osd.cc src/osd/cls_lock.cc
-  src/osd/crush_update.cc src/osd/op_caps.cc
+  src/osd/crush_update.cc src/osd/op_caps.cc src/osd/health.cc
   src/osd/peers.cc src/osd/pg.cc src/osd/watch.cc
   src/osd/recovery.cc src/osd/push.cc
   src/osd/scrub.cc)
@@ -137,6 +137,10 @@ add_test(NAME osd_room_test COMMAND osd_room_test)
 add_executable(osd_boot_retry_test tests/osd_boot_retry_test.cc)
 target_link_libraries(osd_boot_retry_test PRIVATE nvosd_rt GTest::gtest_main)
 add_test(NAME osd_boot_retry_test COMMAND osd_boot_retry_test)
+add_executable(osd_health_test tests/osd_health_test.cc src/osd/health.cc)
+target_link_libraries(osd_health_test PRIVATE nvosd_store GTest::gtest_main)
+target_compile_definitions(osd_health_test PRIVATE NVOSD_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data")
+add_test(NAME osd_health_test COMMAND osd_health_test)
 add_executable(osd_strays_test tests/osd_strays_test.cc)
 target_include_directories(osd_strays_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(osd_strays_test PRIVATE GTest::gtest_main)

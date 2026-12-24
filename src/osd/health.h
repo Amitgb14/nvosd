@@ -1,0 +1,150 @@
+// Whether the OSD's disk still answers, and its cores still run (#144). As
+// ceph-osd with its op threads: after osd_op_thread_timeout the OSD answers no
+// heartbeats, so the others report it, and does not boot; after
+// osd_op_thread_suicide_timeout it ends. Unlike there, each I/O counts, also
+// writes and flushes, which no thread waits for.
+//
+// A device is slow, not hung, as long as it answers: the age of an I/O says little,
+// a full queue of large ones takes long. It hangs if for its oldest I/O
+//   - nothing at all was answered for the time: silence, or
+//   - one that was sent that much later was answered: it was overtaken, so this
+//     one is lost. A flush may take long while writes go on: 4 times as much.
+// A lost I/O meets one of the two, whether others follow it or not.
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "rt/io_sign.h"
+
+namespace nvosd::osd {
+
+// The rule, without a clock or threads of its own. Times in ns.
+class HungRule {
+ public:
+  // A core's IoSign, as read at one moment.
+  struct Core {
+    struct Io {
+      int64_t sent = 0;  // 0: none under way
+      rt::IoKind kind = rt::IoKind::kRead;
+      uint64_t off = 0, len = 0;
+    };
+    Io io, flush;
+    int64_t last_answer = 0, newest_answered = 0;
+    int64_t blocked = 0;
+    rt::IoKind blocked_kind = rt::IoKind::kSubmit;
+    uint64_t loops = 0;
+    bool asleep = false;
+    static Core read(const rt::IoSign& s);
+  };
+  struct Hung {
+    enum Why { kSilence, kOvertaken, kBlocked, kCore } why;
+    unsigned core;
+    Core::Io io;  // not for kCore
+    int64_t age;
+    std::string text() const;
+  };
+
+  // Looks at the cores, `now`. Of times before a gap between two looks longer than
+  // late_after nothing is known: we may have been stopped, and answers wait.
+  void look(int64_t now, std::vector<Core> cores, int64_t late_after);
+  // Does something hang, for `limit` or longer? A flush that was overtaken may
+  // take flush_limit. cores_too: a core that stands still counts as well.
+  std::optional<Hung> hung(int64_t limit, int64_t flush_limit, bool cores_too) const;
+
+ private:
+  int64_t now_ = 0, since_ = 0;  // since_: nothing older counts
+  std::vector<Core> cores_;
+  std::vector<int64_t> moved_;  // when each core was last seen to run
+};
+
+// What follows from it.
+class Health {
+ public:
+  enum class Change { kNone, kUnhealthy, kHealthy, kEnd };
+  struct Limits {
+    int64_t unhealthy = 0, end = 0;  // ns; 0: off
+    // As Ceph's options say it, in seconds. Below 0: off.
+    static Limits seconds(int64_t t, int64_t suicide) {
+      constexpr int64_t kMax = 1'000'000'000;  // (30 years; no overflow in ns, nor of 4 times it)
+      auto ns = [](int64_t s) { return std::clamp<int64_t>(s, 0, kMax) * 1'000'000'000; };
+      return {ns(t), ns(suicide)};
+    }
+    bool off() const { return !unhealthy && !end; }
+    int64_t flush() const {  // unhealthy, for a flush that was overtaken
+      return end ? std::max(unhealthy, std::min(4 * unhealthy, end)) : 4 * unhealthy;
+    }
+    // How often to look: a fifth of the shorter one, at most each second.
+    int64_t every() const {
+      int64_t n = 5'000'000'000;
+      if (unhealthy) n = std::min(n, unhealthy);
+      if (end) n = std::min(n, end);
+      return n / 5;
+    }
+    int64_t late() const {
+      const int64_t least = !end || (unhealthy && unhealthy < end) ? unhealthy : end;
+      return std::max(2 * every() + every() / 2, least / 3);
+    }
+  };
+
+  Change look(int64_t now, std::vector<HungRule::Core> cores, const Limits& l, bool cores_too);
+  bool healthy() const { return healthy_; }
+  // Once unhealthy, only after the device has answered for as long again: one
+  // that hangs now and then must not take the OSD up and down all the time.
+  bool may_boot() const { return may_boot_; }
+  uint64_t times() const { return times_; }  // unhealthy, since the start
+  const HungRule::Hung& why() const { return why_; }  // the last one
+  int64_t lasted() const { return lasted_; }  // the last time, once healthy again
+
+ private:
+  HungRule rule_;
+  bool healthy_ = true, may_boot_ = true, ended_ = false;
+  uint64_t times_ = 0;
+  int64_t since_ = 0, lasted_ = 0, good_since_ = 0;
+  HungRule::Hung why_{};
+};
+
+// The thread that looks.
+class HealthWatch {
+ public:
+  struct Env {
+    std::function<Health::Limits()> limits;  // asked before each look
+    std::function<void(const std::string&, bool bad)> tell;
+    std::function<void(const std::string&)> end;  // of the process
+  };
+  // The signs live longer than this.
+  HealthWatch(std::vector<const rt::IoSign*> cores, Env env);
+  ~HealthWatch() { stop(); }
+  HealthWatch(const HealthWatch&) = delete;
+
+  // Do cores that stand still count? Not while the OSD starts or stops: opening a
+  // store may keep one busy for as long as it takes. I/O always counts.
+  void cores_count(bool on) { cores_count_ = on; }
+  // For any thread.
+  bool healthy() const { return healthy_.load(std::memory_order_relaxed); }
+  bool may_boot() const { return may_boot_.load(std::memory_order_relaxed); }
+  uint64_t times() const { return times_.load(std::memory_order_relaxed); }
+  void stop();
+
+ private:
+  void run();
+
+  const std::vector<const rt::IoSign*> cores_;
+  const Env env_;
+  std::atomic<bool> cores_count_{false}, healthy_{true}, may_boot_{true};
+  std::atomic<uint64_t> times_{0};
+  std::mutex lock_;
+  std::condition_variable wake_;
+  bool stopping_ = false;
+  std::thread thread_;
+};
+
+}  // namespace nvosd::osd

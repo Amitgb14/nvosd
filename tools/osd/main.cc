@@ -19,6 +19,11 @@
 //   --inject-socket-failures N, for tests: cut a connection to or from another
 //   OSD one in N times that it is read or written. Default 0: never. (Ceph's
 //   own option ms_inject_socket_failures cuts the one to the monitors.)
+//   --inject-hung-io FILE, for tests: the disk does not answer what the lines of
+//   FILE say, as long as they are there (looked at 10 times a second):
+//   "read|write|flush|all hold|hold-answer|delay=MS [TIMES]", see rt/io_faults.h.
+//   Ceph's osd_op_thread_timeout and osd_op_thread_suicide_timeout say when a disk
+//   that does not answer counts as hung (osd/health.h).
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -55,6 +60,7 @@ int main(int argc, const char** argv) {
   std::string durability = "lab", cpus_arg;
   uint64_t size_gib = 4;
   uint32_t cut_one_in = 0;
+  std::string hung_io;
   long cache_mb = -1;  // data cache per OSD core; -1: by osd_memory_target
   unsigned mkfs_cores = 1;
   for (auto i = args.begin(); i != args.end();) {
@@ -83,6 +89,7 @@ int main(int argc, const char** argv) {
         return 2;
       }
     }
+    else if (ceph_argparse_witharg(args, i, &val, "--inject-hung-io", (char*)nullptr)) hung_io = val;
     else if (ceph_argparse_flag(args, i, "--mkfs", (char*)nullptr)) mkfs = true;
     else if (ceph_argparse_witharg(args, i, &val, "--size", (char*)nullptr)) size_gib = std::stoull(val);
     else if (ceph_argparse_witharg(args, i, &val, "--durability", (char*)nullptr)) durability = val;
@@ -278,7 +285,28 @@ int main(int argc, const char** argv) {
   gethostname(host, sizeof host);
   cfg.hostname = host;
 
+  std::jthread faults;
+  if (!hung_io.empty())
+    faults = std::jthread([hung_io](std::stop_token stop) {
+      std::string had;
+      while (!stop.stop_requested()) {
+        std::ifstream f(hung_io);
+        std::string text{std::istreambuf_iterator<char>(f), {}};
+        if (text != had) {
+          const bool ok = nvosd::rt::g_io_faults.parse(text);
+          std::cerr << "injected: " + (ok ? text.empty() ? "nothing\n" : text : "not understood: " + text) << std::flush;
+          had = std::move(text);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      }
+    });
+
   nvosd::osd::OsdShared shared(cct.get(), cfg, ncores);
+  {
+    std::vector<const nvosd::rt::IoSign*> signs;
+    for (auto& c : cores) signs.push_back(&c.reactor->sign());
+    shared.watch(std::move(signs));
+  }
   std::vector<std::unique_ptr<nvosd::osd::Osd>> osds(ncores);
   std::vector<int> mrc(ncores, 0);
   std::vector<std::string> merr(ncores);
@@ -325,15 +353,18 @@ int main(int argc, const char** argv) {
     osds[i]->run(i == 0 ? listener.get() : nullptr);
     co_return;
   });
+  shared.health->cores_count(true);
 
   // SIGINT/SIGTERM (blocked in every thread): a clean stop (mark down,
   // checkpoint every store).
   int sig;
   sigwait(&sigs, &sig);
   std::cout << "stopping" << std::endl;
+  shared.health->cores_count(false);
   on_core(0, [&]() -> nvosd::rt::Task<void> { co_await osds[0]->mark_down(); });
   on_all([&](unsigned i) -> nvosd::rt::Task<void> { co_await osds[i]->stop(); });
-  shared.mon->shutdown();
+  shared.health->stop();
+  shared.end_mon();
   shutdown_cores();
   shared.client_budget.stop();
   nvosd::osd::OsdStats st;
