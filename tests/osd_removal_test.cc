@@ -325,6 +325,24 @@ TEST_F(RemovalTest, AStrayThatWasDownWhenThePgGotClean) {
   });
 }
 
+// An OSD that starts says what it has with the last map of its store, in which it
+// can be down: an order would not reach it then. It gets it when it is up.
+TEST_F(RemovalTest, AStrayThatSpeaksBeforeItIsUp) {
+  run([&]() -> rt::Task<void> {
+    change_and_apply({0}, 0);
+    create();
+    OsdTest::event(*osd, pg, notify(1));
+    change_and_apply({0}, 0, [](OSDMap::Incremental& i) { i.new_state[1] = CEPH_OSD_UP; });
+    EXPECT_TRUE(co_await until([&] { return clean(); })) << state();
+    co_await r.sleep_for(20ms);
+    OsdTest::event(*osd, pg, notify(1));
+    EXPECT_EQ(sent_to(1), 0u);
+    change_and_apply({0}, 0, [](OSDMap::Incremental& i) { up(i, 1); });
+    OsdTest::event(*osd, pg, notify(1));
+    EXPECT_EQ(sent_to(1), 1u);
+  });
+}
+
 // With osd_debug_no_purge_strays nobody is told anything, however often it says
 // that it has a copy. Without it, from the next time that the PG gets clean.
 TEST_F(RemovalTest, NoOrderIfStraysAreToStay) {

@@ -269,7 +269,8 @@ void PG::do_peering_event(PGPeeringEventRef evt, PeeringCtx& ctx) {
   ldout(osd_.cct(), 10) << "handling " << evt->get_desc() << dendl;
   ps_.handle_event(evt, &ctx);
   if (const auto* n = dynamic_cast<const MNotifyRec*>(evt->evt.get());
-      n && !n->notify.info.dne() && stray_orders_.owed(ps_, n->from)) {
+      n && !n->notify.info.dne() && ps_.get_osdmap()->is_up(n->from.osd) && stray_orders_.owed(ps_, n->from)) {
+    // (One that starts speaks before it is up: nothing would reach it yet.)
     std::vector<spg_t> copy{spg_t(pgid_.pgid, n->from.shard)};
     send_cluster_message(n->from.osd, ceph::make_message<MOSDPGRemove>(get_osdmap_epoch(), copy), 0, false);
   }
