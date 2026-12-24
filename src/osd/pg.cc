@@ -730,7 +730,7 @@ void PG::repop_ack(ceph_tid_t tid, pg_shard_t from, eversion_t lcod, bool client
   if (from != whoami_) {
     ps_.update_peer_last_complete_ondisk(from, lcod);
     peer_room_.acked(from, r.size);
-    if (auto e = std::move(repop_acked_)) e->set();
+    wake_writes();
   }
   if (g_lat_enabled) {
     auto now = ceph::mono_clock::now();
@@ -761,8 +761,10 @@ void PG::repop_ack(ceph_tid_t tid, pg_shard_t from, eversion_t lcod, bool client
 void PG::handle_repop_reply(ceph::ref_t<MOSDRepOpReply> m) {
   m->finish_decode();
   if (!(m->ack_type & CEPH_OSD_FLAG_ONDISK)) return;
-  if (m->map_epoch >= ps_.get_info().history.same_interval_since)
+  if (m->map_epoch >= ps_.get_info().history.same_interval_since) {
     peer_room_.told(m->from, m->result, std::chrono::steady_clock::now());
+    if (m->get_tid() == 0) wake_writes();  // the answer to ask_for_room()
+  }
   if (g_lat_enabled) {
     if (auto it = repops_.find(m->get_tid()); it != repops_.end())
       for (auto& [s, t] : it->second->sent_at)
@@ -787,29 +789,54 @@ void PG::cancel_repops() {
   }
   repops_.clear();
   peer_room_.clear();
-  if (auto e = std::move(repop_acked_)) e->set();
+  wake_writes();
 }
 
-PeerRoom<pg_shard_t>::Go PG::peers_have_room(const hobject_t& oid, uint64_t size, bool dropped) const {
+PeerRoom<pg_shard_t>::Go PG::peers_have_room(const hobject_t& oid, uint64_t size, bool dropped,
+                                             uint64_t* place) {
   using Go = PeerRoom<pg_shard_t>::Go;
   auto go = Go::kYes;
   const auto now = std::chrono::steady_clock::now();
   const auto& map = ps_.get_osdmap();
   for (auto& s : ps_.get_acting_recovery_backfill()) {
     if (s == whoami_ || !should_send_op(s, oid)) continue;  // (such gets a log entry only)
-    const auto r = peer_room_.check(s, size, map->exists(s.osd) && (map->get_state(s.osd) & CEPH_OSD_FULL), dropped, now);
+    const bool full = map->exists(s.osd) && (map->get_state(s.osd) & CEPH_OSD_FULL);
+    const auto r = peer_room_.check(s, size, full, dropped, now);
     if (r == Go::kNoRoom) return r;
-    if (r == Go::kWait) go = r;
+    if (r != Go::kWait) continue;
+    go = r;
+    if (peer_room_.ask(s, full, now)) ask_for_room(s);
   }
+  if (!peer_room_.first_in_line(*place)) go = Go::kWait;
+  if (go == Go::kWait && *place == 0) *place = peer_room_.stand_in_line();
   return go;
 }
+// A write the replica has long had, version 0: it does nothing but answer, as
+// for one that is sent again (handle_repop); so does an older nvosd-osd.
+// (ceph-osds are not in a PG with us: refuse_mixed().)
+void PG::ask_for_room(pg_shard_t peer) {
+  Repop r;
+  r.tid = 0;  // of no write
+  r.epoch = get_osdmap_epoch();
+  r.lpr = ps_.get_last_peering_reset();
+  ObjectStore::Transaction().encode(r.txn_p, r.txn_d, ps_.get_min_peer_features());
+  ceph::encode(std::vector<pg_log_entry_t>(), r.logbl);
+  osd_.send_to_osd(peer.osd, make_repop(r, peer));
+}
+void PG::leave_line(uint64_t place) {
+  if (place == 0) return;
+  peer_room_.leave_line(place);
+  wake_writes();  // the next one
+}
 rt::Task<void> PG::wait_for_peers() {
-  if (peer_room_.idle()) {
-    co_await osd_.reactor().sleep_for(std::chrono::milliseconds(50));
-    co_return;
-  }
   if (!repop_acked_) repop_acked_ = std::make_shared<rt::Event>();
   auto acked = repop_acked_;
+  // Without a write in flight nothing may come: what we wait for is the OSD map,
+  // or the time to ask again.
+  if (peer_room_.idle())
+    osd_.after(0.05, [osd = &osd_, pgid = pgid_, acked] {
+      if (PG* pg = osd->find_pg(pgid); pg && pg->repop_acked_ == acked) pg->wake_writes();
+    });
   co_await acked->wait();
 }
 

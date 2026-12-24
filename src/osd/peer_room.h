@@ -6,10 +6,14 @@
 // So a primary sends no more than a replica has room for. The replica says in
 // every MOSDRepOpReply how much more it takes from this PG: a share of its room
 // up to the failsafe ratio. It goes in `result`, which ceph-osd and older builds
-// send as 0 and do not look at (they are not asked for room: a ceph-osd that is
-// full stops itself). A PG whose primary knows nothing, or nothing new, has one
-// write on its way at most; the replica says that it is full early enough for
-// one more from every PG.
+// send as 0 and do not look at (what goes to them has no limit). A PG whose
+// primary heard nothing new has one write on its way at most; the replica says
+// that it is full early enough for one more from every PG.
+//
+// One that said "full" gets no write at all until it says otherwise, however
+// small the write and however long ago that was; nor does one that has not said
+// a thing in this interval. Each would be committed from the reserve, and in the
+// end that is gone too. The primary asks it, with a message that writes nothing.
 #pragma once
 
 #include <algorithm>
@@ -17,6 +21,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <set>
 
 #include "osd/full_state.h"
 
@@ -70,15 +75,14 @@ class PeerRoom {
  public:
   using Time = std::chrono::steady_clock::time_point;
   // What a peer said counts for so long; then others may have filled its store,
-  // or, if it was full, made room.
-  static constexpr auto kFresh = std::chrono::seconds(2), kFull = std::chrono::seconds(10);
-  // A write this small may go to a peer that is full in the OSD map, to hear how
-  // it is now.
-  static constexpr uint64_t kSmall = 256 << 10;
+  // or made room there.
+  static constexpr auto kFresh = std::chrono::seconds(2);
+  // A question, or its answer, can be lost: ask again.
+  static constexpr auto kAskAgain = std::chrono::seconds(1);
 
   enum class Go {
     kYes,
-    kWait,    // a little, or for an answer to one of those in flight
+    kWait,    // a little, or for an answer
     kNoRoom,
   };
 
@@ -100,7 +104,10 @@ class PeerRoom {
     s.at = now;
   }
   // The interval is over: nothing is in flight, and all may be different.
-  void clear() { peers_.clear(); }
+  void clear() {
+    peers_.clear();
+    line_.clear();
+  }
 
   // May a write of `size` bytes go to p? full: in the OSD map. dropped: without
   // room the client gets no answer. That has to wait until the map says so too:
@@ -110,11 +117,30 @@ class PeerRoom {
     static const State none;
     const State& s = it == peers_.end() ? none : it->second;
     if (s.heard && !s.says) return Go::kYes;
-    const bool known = s.heard && now - s.at <= (s.room ? kFresh : kFull);
-    if (full && (!known || !s.room) && size > kSmall) return Go::kNoRoom;
-    if (known && !s.room && !full) return dropped ? Go::kWait : Go::kNoRoom;
-    return s.n == 0 || (known && s.inflight + size <= s.room) ? Go::kYes : Go::kWait;
+    if (unsure(s, full, now)) return Go::kWait;
+    if (!s.room) return full || !dropped ? Go::kNoRoom : Go::kWait;
+    return s.n == 0 || (fresh(s, now) && s.inflight + size <= s.room) ? Go::kYes : Go::kWait;
   }
+  // After a kWait: is p to be asked now how much room it has? (Then do.)
+  bool ask(const Peer& p, bool full, Time now) {
+    auto& s = peers_[p];
+    if (!unsure(s, full, now)) return false;
+    if (s.asked && now - s.asked_at < kAskAgain) return false;
+    s.asked = true;
+    s.asked_at = now;
+    return true;
+  }
+
+  // Writes that wait stand in line, so that a large one, which may have to wait
+  // until nothing is in flight, is not passed by small ones for ever. A place is
+  // for one interval; 0 is none.
+  uint64_t stand_in_line() {
+    line_.insert(++last_place_);
+    return last_place_;
+  }
+  void leave_line(uint64_t place) { line_.erase(place); }
+  bool first_in_line(uint64_t place) const { return line_.empty() || *line_.begin() == place; }
+
   bool idle() const {
     return std::all_of(peers_.begin(), peers_.end(), [](auto& p) { return p.second.n == 0; });
   }
@@ -126,8 +152,17 @@ class PeerRoom {
     Time at{};
     uint64_t inflight = 0;  // bytes of the writes it has not acked
     unsigned n = 0;         // how many
+    bool asked = false;
+    Time asked_at{};
   };
+  static bool fresh(const State& s, Time now) { return s.heard && now - s.at <= kFresh; }
+  // It has said nothing yet; or it said "full", or the map does, and that is old.
+  static bool unsure(const State& s, bool full, Time now) {
+    return !s.heard || (s.says && (full || !s.room) && !fresh(s, now));
+  }
   std::map<Peer, State> peers_;
+  std::set<uint64_t> line_;
+  uint64_t last_place_ = 0;
 };
 
 }  // namespace nvosd::osd

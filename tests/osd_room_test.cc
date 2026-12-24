@@ -61,21 +61,22 @@ TEST(PeerRoom, Share) {
   EXPECT_EQ(room_share(0.78, 0.97, 64 * kMiB, 0, 1000), 0u);
 }
 
-TEST(PeerRoom, NothingKnownOneAtATime) {
+TEST(PeerRoom, NothingKnownAskFirst) {
   Room r;
-  for (const bool full : {false, true}) {
-    EXPECT_EQ(r.check(1, Room::kSmall, full, true, t0), Go::kYes);
-    EXPECT_EQ(r.check(1, 100 * kMiB, full, true, t0), full ? Go::kNoRoom : Go::kYes);
-  }
+  for (const bool full : {false, true})
+    for (const bool dropped : {false, true}) EXPECT_EQ(r.check(1, 1, full, dropped, t0), Go::kWait);
+  EXPECT_TRUE(r.idle());
+  EXPECT_TRUE(r.ask(1, false, t0));
+  EXPECT_FALSE(r.ask(1, false, t0));
+  EXPECT_TRUE(r.ask(2, true, t0));  // (another peer)
+  // One that says nothing (ceph-osd, an older build) looks after itself.
+  r.told(1, 0, t0);
   r.sent(1, 1);
   EXPECT_FALSE(r.idle());
-  EXPECT_EQ(r.check(1, 1, false, true, t0), Go::kWait);
-  EXPECT_EQ(r.check(2, 1, false, true, t0), Go::kYes);  // (another peer)
-  // One that says nothing (ceph-osd) looks after itself.
-  r.told(1, 0, t0);
   for (const bool full : {false, true}) EXPECT_EQ(r.check(1, 100 * kMiB, full, true, t0 + fresh * 9), Go::kYes);
   r.acked(1, 1);
   EXPECT_TRUE(r.idle());
+  EXPECT_FALSE(r.ask(1, true, t0 + fresh * 9));
 }
 
 TEST(PeerRoom, WritesStayWithinTheRoom) {
@@ -102,7 +103,7 @@ TEST(PeerRoom, WritesStayWithinTheRoom) {
   r.sent(1, 1);
   r.clear();  // another interval: nothing is known
   EXPECT_TRUE(r.idle());
-  EXPECT_EQ(r.check(1, 1, false, true, t0), Go::kYes);
+  EXPECT_EQ(r.check(1, 1, false, true, t0), Go::kWait);
 }
 
 TEST(PeerRoom, FullWaitsForTheMapThenClientsDo) {
@@ -111,19 +112,92 @@ TEST(PeerRoom, FullWaitsForTheMapThenClientsDo) {
   // The map does not say it yet: a client that is told to go away now might
   // never hear when to come back.
   EXPECT_EQ(r.check(1, 1, false, true, t0), Go::kWait);
-  EXPECT_EQ(r.check(1, 1, false, true, t0 + Room::kFull), Go::kWait);
   // One that gets an answer (FULL_TRY) has it at once, but only if it is full.
   EXPECT_EQ(r.check(1, 1, false, false, t0), Go::kNoRoom);
+  r.told(2, room_to_result(4 * kMiB), t0);
   EXPECT_EQ(r.check(2, 4 * kMiB, false, false, t0), Go::kYes);
-  EXPECT_EQ(r.check(1, 4 * kMiB, true, true, t0), Go::kNoRoom);
-  EXPECT_EQ(r.check(1, Room::kSmall, true, true, t0), Go::kYes);  // asks
-  // The map never says it: one asks again, in the end.
-  const auto later = t0 + Room::kFull + std::chrono::milliseconds(1);
-  EXPECT_EQ(r.check(1, 4 * kMiB, false, true, later), Go::kYes);
-  r.sent(1, 4 * kMiB);
-  EXPECT_EQ(r.check(1, 1, false, true, later), Go::kWait);
-  r.told(1, room_to_result(8 * kMiB), later);
-  EXPECT_EQ(r.check(1, 4 * kMiB, true, true, later), Go::kYes);
+}
+
+// To one that said "full" nothing goes, of any size, whatever the map says and
+// however long ago it was: only the answer to a question changes that.
+TEST(PeerRoom, NothingGoesToAFullOne) {
+  using std::chrono::milliseconds;
+  for (const uint64_t size : {uint64_t(0), uint64_t(1), uint64_t(4096), kMiB / 4, 4 * kMiB}) {
+    for (const bool dropped : {false, true}) {
+      Room r;
+      r.told(1, room_to_result(0), t0);
+      EXPECT_EQ(r.check(1, size, true, dropped, t0), Go::kNoRoom) << size;
+      EXPECT_EQ(r.check(1, size, true, dropped, t0 + fresh), Go::kNoRoom) << size;
+      EXPECT_FALSE(r.ask(1, true, t0 + fresh));
+      for (const bool full : {false, true})
+        for (const auto later : {milliseconds(2001), milliseconds(200000)})
+          EXPECT_EQ(r.check(1, size, full, dropped, t0 + later), Go::kWait) << size;  // for the answer
+      const auto now = t0 + fresh * 2;
+      EXPECT_TRUE(r.ask(1, true, now));
+      EXPECT_FALSE(r.ask(1, true, now + milliseconds(999)));
+      EXPECT_TRUE(r.ask(1, true, now + Room::kAskAgain));  // it was lost
+      r.told(1, room_to_result(0), now + Room::kAskAgain);
+      EXPECT_EQ(r.check(1, size, true, dropped, now + Room::kAskAgain), Go::kNoRoom) << size;
+      r.told(1, room_to_result(8 * kMiB), now + Room::kAskAgain);
+      EXPECT_EQ(r.check(1, size, true, dropped, now + Room::kAskAgain), Go::kYes) << size;
+    }
+  }
+}
+
+TEST(PeerRoom, WhoIsAsked) {
+  Room r;
+  // Room, long ago: with the map full it is asked, else the next write does it.
+  r.told(1, room_to_result(8 * kMiB), t0);
+  EXPECT_FALSE(r.ask(1, true, t0));
+  EXPECT_FALSE(r.ask(1, false, t0 + fresh * 2));
+  EXPECT_EQ(r.check(1, 1, false, true, t0 + fresh * 2), Go::kYes);
+  EXPECT_EQ(r.check(1, 1, true, true, t0 + fresh * 2), Go::kWait);
+  EXPECT_TRUE(r.ask(1, true, t0 + fresh * 2));
+  r.clear();
+  EXPECT_TRUE(r.ask(1, false, t0 + fresh * 2));  // a new interval
+}
+
+// One larger than the room waits until nothing is in flight. Small ones that
+// come all the time do not pass it.
+TEST(PeerRoom, ALargeWriteGetsItsTurn) {
+  Room r;
+  r.told(1, room_to_result(2 * kMiB), t0);
+  std::vector<uint64_t> flight;
+  uint64_t large = 0, small = 0;  // places
+  auto go = [&](uint64_t size, uint64_t* place) {  // as PG::peers_have_room()
+    auto g = r.check(1, size, false, true, t0);
+    if (!r.first_in_line(*place)) g = Go::kWait;
+    if (g == Go::kWait && !*place) *place = r.stand_in_line();
+    if (g != Go::kYes) return false;
+    r.leave_line(*place);
+    *place = 0;
+    r.sent(1, size);
+    flight.push_back(size);
+    return true;
+  };
+  EXPECT_TRUE(go(4096, &small));
+  EXPECT_FALSE(go(4 * kMiB, &large));
+  bool sent = false;
+  for (int i = 0; i < 100 && !sent; ++i) {
+    go(4096, &small);  // one more comes, and then an ack
+    r.acked(1, flight.front());
+    flight.erase(flight.begin());
+    r.told(1, room_to_result(2 * kMiB), t0);
+    sent = go(4 * kMiB, &large);
+  }
+  EXPECT_TRUE(sent);
+  r.acked(1, 4 * kMiB);
+  EXPECT_TRUE(go(4096, &small));  // which waited behind it
+  EXPECT_TRUE(r.first_in_line(0));
+  // A place given up, or of another interval, holds nobody up.
+  const auto p = r.stand_in_line(), q = r.stand_in_line();
+  EXPECT_FALSE(r.first_in_line(0));
+  EXPECT_FALSE(r.first_in_line(q));
+  r.leave_line(p);
+  EXPECT_TRUE(r.first_in_line(q));
+  r.clear();
+  EXPECT_TRUE(r.first_in_line(0));
+  EXPECT_NE(r.stand_in_line(), q);
 }
 
 // What becomes of a write without room, and who says that it is full.
@@ -154,13 +228,20 @@ struct ReplicaCase {
   int pgs;
   uint64_t size;
   int kind;  // 0: data, 1: large omap values, 2: many omap keys, 3: all, and clones
+  uint64_t bytes = 0;    // of data in each write (0: 4 MiB)
+  bool dropped = true;   // else FULL_TRY, FULL_FORCE: the map's flag does not stop the client
 };
 void PrintTo(const ReplicaCase& c, std::ostream* o) { *o << c.name; }
 class ReplicaTest : public ::testing::TestWithParam<ReplicaCase> {};
 INSTANTIATE_TEST_SUITE_P(Room, ReplicaTest,
                          ::testing::Values(ReplicaCase{"one", 1, 256 * kMiB, 3}, ReplicaCase{"data", 40, 1024 * kMiB, 0},
                                            ReplicaCase{"omap", 40, 1024 * kMiB, 1}, ReplicaCase{"keys", 4, 192 * kMiB, 2},
-                                           ReplicaCase{"mix", 16, 768 * kMiB, 3}),
+                                           ReplicaCase{"mix", 16, 768 * kMiB, 3},
+                                           // Writes that go on when it is full, as the MDS's.
+                                           ReplicaCase{"small", 1, 256 * kMiB, 0, 4096, false},
+                                           ReplicaCase{"middle", 4, 256 * kMiB, 0, 64 << 10, false},
+                                           ReplicaCase{"middlePlain", 4, 256 * kMiB, 0, 64 << 10, true},
+                                           ReplicaCase{"upTo256K", 4, 256 * kMiB, 0, 248 << 10, false}),
                          [](auto& i) { return std::string(i.param.name); });
 TEST_P(ReplicaTest, TakesAllItsPrimariesSend) {
   const ReplicaCase c = GetParam();
@@ -189,13 +270,13 @@ TEST_P(ReplicaTest, TakesAllItsPrimariesSend) {
     auto now = t0;                // the primaries' clock: with pauses
     bool full = false;            // in the map
     std::vector<std::string> have, busy;
-    int next = 0, sent = 0, held = 0, refused = 0;
+    int next = 0, sent = 0, held = 0, refused = 0, asked = 0;
     double fullest = 0;
     bool stop = false;
     auto make = [&](store::Txn* t) {
       const std::string n = "o" + std::to_string(next++);
       const int kind = c.kind == 3 ? int(rng() % 4) : c.kind;
-      if (kind == 0) t->write(obj(n), 0, bl(4 * kMiB, 'd'));
+      if (kind == 0) t->write(obj(n), 0, bl(c.bytes ? c.bytes : 4 * kMiB, 'd'));
       if (kind == 1) t->omap_setkeys(obj(n), {{"k", bl(2 * kMiB - 100, 'v')}});
       if (kind == 2) {
         std::map<std::string, ceph::bufferlist> kv;
@@ -218,6 +299,14 @@ TEST_P(ReplicaTest, TakesAllItsPrimariesSend) {
         full = f;
       });
     };
+    auto answer = [&](Room* room) -> rt::Task<void> {
+      ++asked;
+      if (rng() % 10 == 0) co_return;  // lost
+      co_await r.sleep_for(microseconds(rng() % 2000));
+      room->told(0, room_to_result(room_share(s->fullness(), 0.97, s->data_size(), s->slack(), c.pgs)), now);
+      // The map says full on and off, by what else the OSD tells.
+      if (rng() % 4 == 0) map(rng() % 2);
+    };
     auto pg = [&](Room* room) -> rt::Task<void> {
       rt::WaitGroup wg;
       for (int i = 0; !stop && !::testing::Test::HasFailure(); ++i) {
@@ -228,12 +317,17 @@ TEST_P(ReplicaTest, TakesAllItsPrimariesSend) {
         store::Txn t;
         const std::string n = make(&t);
         const store::Need need = co_await s->need(t);  // (the primary's store has the same)
-        for (Go go; !stop && (go = room->check(0, need.size(), full, true, now)) != Go::kYes;) {
+        Go go = Go::kWait;
+        while (!stop && (go = room->check(0, need.size(), full, c.dropped, now)) != Go::kYes) {
           ++(go == Go::kWait ? held : refused);
-          now += microseconds(500);
-          co_await r.sleep_for(microseconds(200));
+          if (room->ask(0, full, now)) rt::spawn_fn([&, room]() -> rt::Task<void> { return answer(room); });
+          // (While all is full it is full for long: some hours in all.)
+          now += c.bytes ? microseconds(100000) : microseconds(500);
+          co_await r.sleep_for(microseconds(c.bytes ? 50 : 200));
+          if (go == Go::kNoRoom && !c.dropped) break;  // the client is told so, and sends another
         }
         if (stop) break;
+        if (go != Go::kYes) continue;
         ++sent;
         room->sent(0, need.size());
         wg.add();
@@ -267,18 +361,25 @@ TEST_P(ReplicaTest, TakesAllItsPrimariesSend) {
       std::vector<Room> rooms(c.pgs);
       rt::WaitGroup wg;
       stop = false;
-      sent = held = refused = 0;
+      sent = held = refused = asked = 0;
+      while (c.bytes && s->fullness() < 0.9) {  // (small ones take long)
+        store::Txn t;
+        const std::string n = "f" + std::to_string(next++);
+        t.write(obj(n), 0, bl(4 * kMiB, 'f'));
+        co_await commit(std::move(t), n);
+      }
       wg.add(c.pgs + 1);
       for (auto& room : rooms)
         rt::spawn_fn([&]() -> rt::Task<void> { co_await pg(&room); wg.done(); });
       rt::spawn_fn([&]() -> rt::Task<void> { co_await client(); wg.done(); });
-      for (int i = 0; i < 400 && !(s->fullness() > 0.75 && held + refused > 200 * c.pgs); ++i) {
+      const int enough = c.bytes ? 10000 : 200;
+      for (int i = 0; i < 400 && !(s->fullness() > 0.75 && held + refused > enough * c.pgs); ++i) {
         co_await r.sleep_for(std::chrono::milliseconds(20));
         fullest = std::max(fullest, s->fullness());
       }
       stop = true;
       co_await wg.wait();
-      std::cout << c.name << ": " << sent << " sent, " << held << " times held, " << refused << " refused, " << fullest
+      std::cout << c.name << ": " << sent << " sent, " << held << " times held, " << refused << " refused, " << asked << " questions, " << fullest
                 << " full at most" << std::endl;
       EXPECT_GT(sent, 20);
       EXPECT_GT(held + refused, 0);

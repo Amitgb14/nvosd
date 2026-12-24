@@ -147,7 +147,10 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void handle_repop_reply(ceph::ref_t<MOSDRepOpReply> m);
   // Before submit_write: may a write that needs so many bytes (Need::size()) go
   // to the replicas, or is one's store full? (Not for deletes: they free space.)
-  PeerRoom<pg_shard_t>::Go peers_have_room(const hobject_t& oid, uint64_t size, bool dropped) const;
+  // *place: of the write among those that wait, 0 at first. It leaves the line
+  // with leave_line(), in the same interval, whatever became of it.
+  PeerRoom<pg_shard_t>::Go peers_have_room(const hobject_t& oid, uint64_t size, bool dropped, uint64_t* place);
+  void leave_line(uint64_t place);
   rt::Task<void> wait_for_peers();  // for an ack, a while, or until the writes are cancelled
   // How many log entries the next write trims.
   uint64_t log_to_trim() const;
@@ -431,7 +434,11 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   eversion_t trim_to_;  // as PeeringState's pg_trim_to: never moves back
   std::set<eversion_t> replica_inflight_;  // repops being committed here
   PeerRoom<pg_shard_t> peer_room_;
-  std::shared_ptr<rt::Event> repop_acked_;
+  std::shared_ptr<rt::Event> repop_acked_;  // or a place in the line is free
+  void ask_for_room(pg_shard_t peer);
+  void wake_writes() {
+    if (auto e = std::move(repop_acked_)) e->set();
+  }
   std::string last_state_;
 };
 

@@ -2096,6 +2096,7 @@ bool Osd::backfill_full(uint64_t more) const {
 rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t oid, ObjectStore::Transaction& t,
                                         bool dropped, store::Need* need) {
   using Go = PeerRoom<pg_shard_t>::Go;
+  uint64_t place = 0;  // in the line of writes that wait for replicas
   auto find = [&]() -> PG* {
     PG* pg = find_pg(spg);
     return pg && pg->ps().is_active() && pg->ps().get_info().history.same_interval_since == interval ? pg : nullptr;
@@ -2105,25 +2106,31 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
   *need = store::need_at_most(t);
   need->set_log(pg->log_to_trim());
   // Nearly always: plenty.
-  if (store_->has_room(*need) && (need->frees() || pg->peers_have_room(oid, need->size(), dropped) == Go::kYes))
+  if (store_->has_room(*need) && (need->frees() || pg->peers_have_room(oid, need->size(), dropped, &place) == Go::kYes))
     co_return Room::kYes;
+  // (In another interval the line is a new one.)
+  auto done = [&](Room r) {
+    if (PG* p = find()) p->leave_line(place);
+    return r;
+  };
   store::Txn txn;
   std::string err;
-  if (store::from_ceph(t, &txn, &err) < 0) co_return Room::kYes;  // queue_transaction() says so
+  if (store::from_ceph(t, &txn, &err) < 0) co_return done(Room::kYes);  // queue_transaction() says so
   for (;;) {
     *need = co_await store_->need(txn);  // (again after each wait: the tree changes)
-    if (!(pg = find())) co_return Room::kYes;
+    if (!(pg = find())) co_return done(Room::kYes);
     need->set_log(pg->log_to_trim());
-    const Go go = need->frees() ? Go::kYes : pg->peers_have_room(oid, need->size(), dropped);
-    if (go == Go::kNoRoom) co_return Room::kNoPeer;
+    const Go go = need->frees() ? Go::kYes : pg->peers_have_room(oid, need->size(), dropped, &place);
+    if (go == Go::kNoRoom) co_return done(Room::kNoPeer);
     if (go == Go::kWait) {
       co_await pg->wait_for_peers();
       continue;
     }
-    if (store_->has_room(*need)) co_return Room::kYes;
+    if (store_->has_room(*need)) co_return done(Room::kYes);
     const int r = co_await store_->admit(*need);
-    if (r == -ENOSPC) co_return Room::kNoneHere;
-    if (r < 0) co_return Room::kYes;  // the commit will say it
+    if (!find()) co_return done(Room::kYes);
+    if (r == -ENOSPC) co_return done(Room::kNoneHere);
+    if (r < 0) co_return done(Room::kYes);  // the commit will say it
   }
 }
 
