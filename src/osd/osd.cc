@@ -940,14 +940,19 @@ rt::Task<void> Osd::pg_summary_loop() {
                 << epoch() << " primary PGs:" << line << std::endl;
       last = line;
     }
-    if (g_lat_enabled && (g_write_lat.total.count || g_write_lat.replica.count) &&
+    if (g_lat_enabled && (g_write_lat.total.count || g_write_lat.replica.count || g_read_lat.total.count) &&
         ++lat_ticks % 3 == 0) {
       auto line = [](const char* name, const LatHist& h) {
+        if (!h.count) return;
         std::cerr << "  " << name << ": n=" << h.count << " avg=" << int(h.sum_us / h.count)
                   << " p50<" << int(h.pct(0.5)) << " p99<" << int(h.pct(0.99))
                   << " p99.9<" << int(h.pct(0.999)) << " us\n";
       };
-      std::cerr << "osd." << cfg_.whoami << " write latency (primary):\n";
+      std::cerr << "osd." << cfg_.whoami << (sh_.nshards > 1 ? "/" + std::to_string(shard_) : std::string())
+                << " timing at " << ceph_clock_now() << "\n";
+      if (g_write_lat.total.count || g_write_lat.replica.count)
+        std::cerr << "osd." << cfg_.whoami << " write latency (primary):\n";
+      line("received->arrival (hop to the PG's core)", g_write_lat.hop);
       line("arrival->submit", g_write_lat.queue);
       line("submit->local commit", g_write_lat.local);
       line("submit->last replica", g_write_lat.replicas);
@@ -983,11 +988,31 @@ rt::Task<void> Osd::pg_summary_loop() {
                   << " us each\n";
         as = rt::AioStats();
         auto& cp = store::g_commit_prof;
+        auto per = [](uint64_t ns, uint64_t n) { return n ? double(ns) / n / 1000.0 : 0.0; };
         if (cp.n)
           std::cerr << "  commit cpu: ops " << cp.ops_ns / cp.n / 1000.0 << " record "
                     << cp.rec_ns / cp.n / 1000.0 << " apply " << cp.apply_ns / cp.n / 1000.0
-                    << " us\n";
+                    << " us; applied->durable " << per(cp.durable_ns, cp.n) << " us; "
+                    << cp.groups << " log writes, " << per(cp.group_write_ns, cp.groups) << " us each; "
+                    << cp.flushes << " flushes, " << per(cp.flush_ns, cp.flushes) << " us each\n";
         cp = store::CommitProf();
+        if (g_read_lat.total.count) {
+          std::cerr << "osd." << cfg_.whoami << " read latency:\n";
+          line("received->arrival (hop to the PG's core)", g_read_lat.hop);
+          line("arrival->reply", g_read_lat.total);
+          line("store reads in it", g_read_lat.store);
+        }
+        g_read_lat = ReadLat();
+        auto& rp = store::g_read_prof;
+        if (rp.n)
+          std::cerr << "  store read: " << rp.n << " reads, " << per(rp.total_ns, rp.n) << " us each; "
+                    << rp.hits << " units from the cache, " << rp.misses << " from the disk, "
+                    << per(rp.disk_ns, rp.n) << " us per read waiting for it; checksums "
+                    << per(rp.check_ns, rp.n) << " us per read; " << rp.index_reads
+                    << " waited for index pages (" << per(rp.index_ns, rp.index_reads) << " us each), "
+                    << rp.unwritten_waits << " for data being written (" << per(rp.unwritten_ns, rp.unwritten_waits)
+                    << " us each)\n";
+        rp = store::ReadProf();
         auto st = store_->stats();
         std::cerr << "  store: " << st.checkpoints << " checkpoints, last " << st.last_ckpt_bytes / 1024
                   << " KiB in " << st.last_ckpt_us / 1000 << " ms; log " << st.log_used / 1048576
@@ -2019,6 +2044,8 @@ int Osd::method_flags(const std::string& cls, const std::string& method, bool* a
 rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
                             std::shared_ptr<AcceptedOp> accepted, uint64_t seq) {
   auto arrived = ceph::mono_clock::now();
+  // (The receive stamp is the real clock's, taken on the connection's core.)
+  const double hop_us = g_lat_enabled ? double(ceph_clock_now() - op->get_recv_stamp()) * 1e6 : 0;
   spg_t spg = op->get_spg();
   PG* pg = find_pg(spg);
   if (!pg) {
@@ -2406,9 +2433,17 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     // Fenced off while its write committed: its watches are gone already.
     if (!accepted->stopped()) watches_->apply(*w.ctx, op->get_source(), c, answered);
   }
-  if (g_lat_enabled && w.writes)
-    g_write_lat.total.add(
-        std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - arrived).count());
+  if (g_lat_enabled && w.ctx) {
+    const double us = std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - arrived).count();
+    if (w.writes) {
+      g_write_lat.total.add(us);
+      g_write_lat.hop.add(hop_us);
+    } else {
+      g_read_lat.total.add(us);
+      g_read_lat.hop.add(hop_us);
+      g_read_lat.store.add(w.ctx->store_read_us);
+    }
+  }
 }
 
 void Osd::drop_write(spg_t pgid, const hobject_t& oid, const std::shared_ptr<net::Msgr2Conn>& c, const MOSDOp& op) {
@@ -2567,7 +2602,10 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           ceph::bufferlist d;
           if (on) {
             uint64_t len = x.length ? x.length : UINT64_MAX;
+            const auto s0 = ceph::mono_clock::now();
             r = co_await store_->read(oid, x.offset, len, &d);
+            if (g_lat_enabled)
+              ctx.store_read_us += std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - s0).count();
             ctx.read_error |= r == -EIO;
             if (r < 0) break;
           }

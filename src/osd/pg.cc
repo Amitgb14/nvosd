@@ -58,6 +58,7 @@ ClogSink clog_sink;
 
 bool g_lat_enabled = getenv("NVOSD_LAT") != nullptr;
 thread_local WriteLat g_write_lat;
+thread_local ReadLat g_read_lat;
 thread_local std::vector<SlowWrite> g_slowest;
 
 void LatHist::add(double us) {

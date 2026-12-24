@@ -131,6 +131,7 @@ class OpCtx {
   bool writes = false;
   uint64_t data_writes = 0;  // write ops, for stats
   bool read_error = false;   // some of the object's data could not be read
+  double store_read_us = 0;  // in the store's read() (with g_lat_enabled)
 
   // Effects that take place once the message has succeeded.
   std::vector<WatchConnect> watch_connects;
