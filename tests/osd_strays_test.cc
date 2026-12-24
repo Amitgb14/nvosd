@@ -22,6 +22,12 @@ struct FakeState {
   bool is_clean() const { return clean; }
   bool is_deleting() const { return deleting; }
   void purge_strays() { ++purged; }
+  struct Shard {
+    int osd;
+  };
+  int up = 1, acting = 2;
+  bool is_up(const Shard& s) const { return s.osd == up; }
+  bool is_acting(const Shard& s) const { return s.osd == acting; }
 };
 
 struct Strays : ::testing::Test {
@@ -98,6 +104,57 @@ TEST_F(Strays, NoLongerClean) {
   pg->clean = false;
   committed(0);
   EXPECT_EQ(pg->purged, 0);
+}
+
+// ---- one that counts as told, and is not
+
+struct Orders : Strays {
+  nvosd::osd::StrayOrders orders;
+  bool owed(int osd) { return orders.owed(*pg, FakeState::Shard{osd}); }
+};
+
+TEST_F(Orders, OwedToWhomWasNotTold) {
+  EXPECT_FALSE(owed(5));  // no purge yet: that will see to it
+  orders.told(6);
+  orders.purged();
+  EXPECT_TRUE(owed(5));
+  EXPECT_FALSE(owed(6));
+  orders.told(5);
+  EXPECT_FALSE(owed(5));
+}
+
+TEST_F(Orders, NeverToOneThatServesThePg) {
+  orders.purged();
+  EXPECT_FALSE(owed(pg->up));
+  EXPECT_FALSE(owed(pg->acting));
+}
+
+TEST_F(Orders, OnlyByAPrimaryThatIsClean) {
+  orders.purged();
+  pg->clean = false;
+  EXPECT_FALSE(owed(5));
+  pg->clean = true;
+  pg->primary = false;
+  EXPECT_FALSE(owed(5));
+}
+
+TEST_F(Orders, ANewIntervalBeginsAnew) {
+  orders.purged();
+  orders.told(5);
+  orders.new_interval();
+  EXPECT_FALSE(owed(6));
+  orders.purged();
+  EXPECT_TRUE(owed(5));
+}
+
+// It may have gone down before the order came.
+TEST_F(Orders, AgainAfterItWasDown) {
+  orders.purged();
+  orders.told(5);
+  orders.told(6);
+  orders.on_map([](int osd) { return osd != 5; });
+  EXPECT_TRUE(owed(5));
+  EXPECT_FALSE(owed(6));
 }
 
 }  // namespace

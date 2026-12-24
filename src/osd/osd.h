@@ -234,6 +234,7 @@ class Osd {
 
  private:
   friend struct OsdShared;
+  friend struct OsdTest;
   Osd& core(unsigned i) { return *sh_.shards[i]; }
   Osd& core0() { return core(0); }
   // Maps. Core 0 receives, stores and hands out every map; each core
@@ -338,6 +339,8 @@ class Osd {
   uint64_t trim_tid_ = 0;
 
   std::map<spg_t, std::unique_ptr<PG>> pgs_;
+  // What came for a PG that is deleted(), until remove_pg() has erased it.
+  std::map<spg_t, std::vector<PGPeeringEventRef>> after_removal_;
   std::multimap<epoch_t, std::function<void()>> waiting_for_map_;
   AcceptedOps accepted_;
   std::map<pg_t, std::vector<int>> pg_temp_wanted_;

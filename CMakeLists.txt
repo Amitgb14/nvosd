@@ -175,6 +175,10 @@ add_executable(osd_peers_test tests/osd_peers_test.cc src/osd/peers.cc)
 target_include_directories(osd_peers_test BEFORE PRIVATE ${CMAKE_SOURCE_DIR}/tests/fake)
 target_link_libraries(osd_peers_test PRIVATE nvosd_net ceph_osd_reuse GTest::gtest)
 add_test(NAME osd_peers_test COMMAND osd_peers_test)
+add_executable(osd_removal_test tests/osd_removal_test.cc)
+target_link_libraries(osd_removal_test PRIVATE nvosd_osd nvosd_objclass GTest::gtest)
+set_target_properties(osd_removal_test PROPERTIES ENABLE_EXPORTS ON)  # for class plugins
+add_test(NAME osd_removal_test COMMAND osd_removal_test)
 add_executable(osd_limits_test tests/osd_limits_test.cc)
 target_link_libraries(osd_limits_test PRIVATE nvosd_osd nvosd_objclass GTest::gtest)
 set_target_properties(osd_limits_test PROPERTIES ENABLE_EXPORTS ON)  # for class plugins
