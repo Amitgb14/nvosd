@@ -250,7 +250,6 @@ TEST(PeerRoom, ALargeWriteDoesNotGo) {
     }
 }
 
-// What becomes of a write without room, and who says that it is full.
 // For the log: who has the least room.
 TEST(PeerRoom, Least) {
   PeerRoom<int> p;
@@ -280,6 +279,7 @@ TEST(NowAndThen, Counts) {
   EXPECT_EQ(n.next(t0 + 101 * every), 0u);
 }
 
+// What becomes of a write without room, and who says that it is full.
 TEST(PeerRoom, NoRoom) {
   using nvosd::FullAction;
   using nvosd::osd::no_room;

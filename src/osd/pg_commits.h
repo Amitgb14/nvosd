@@ -8,7 +8,6 @@
 #include <memory>
 #include <utility>
 
-#include "osd/PGLog.h"
 #include "osd/osd_types.h"
 #include "rt/task.h"
 #include "store/staged.h"
@@ -18,30 +17,6 @@ namespace nvosd::osd {
 // The most objects that one transaction removes, whatever
 // osd_target_transaction_size says: with the longest names some 4 MiB of log.
 inline constexpr uint32_t kMaxRemovals = 1000;
-
-// The room for a second copy of a PG's log, if that does not fit in one record of
-// `max_record` bytes: commit_staged() then writes it beside the old one. 0 if it
-// fits, and that is written as any other. The pages of a new omap are half full in
-// the worst case, and the next checkpoint wants as much again as it writes.
-inline uint64_t room_for_log(const PGLog& pglog, uint64_t max_record) {
-  constexpr uint64_t kEntry = 420, kDup = 250;  // without the name
-  const auto& log = pglog.get_log();
-  const auto& missing = pglog.get_missing().get_items();
-  uint64_t bytes = (log.log.size() + missing.size()) * kEntry + log.dups.size() * kDup;
-  // (Nearly always: too short, whatever the names.)
-  if (bytes + (log.log.size() + missing.size()) * 2 * 2048 <= max_record) return 0;
-  for (auto& e : log.log) bytes += e.soid.oid.name.size() + e.soid.get_key().size();
-  for (auto& [o, item] : missing) bytes += 2 * o.oid.name.size() + o.get_key().size();
-  return bytes <= max_record ? 0 : 3 * bytes;
-}
-
-// What to keep free of a store of `size` bytes, for the largest of these (one is
-// written at a time): at most half of it.
-inline uint64_t kept_for_logs(const std::map<spg_t, uint64_t>& rooms, uint64_t size) {
-  uint64_t most = 0;
-  for (auto& [pg, room] : rooms) most = std::max(most, room);
-  return std::min(most, size / 2);
-}
 
 // The store commits in the order it is called, so usually a transaction just
 // starts. While a large one of the PG runs, those after it wait, or they would

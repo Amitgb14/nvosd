@@ -42,6 +42,7 @@
 #include "osd/peers.h"
 #include "osd/pg.h"
 #include "osd/pg_commits.h"
+#include "osd/push.h"
 #include "rt/reactor.h"
 #include "rt/sync.h"
 #include "store/memory_target.h"
@@ -180,12 +181,12 @@ class Osd {
   // Heartbeat peers for owner (a PG): kept by core 0.
   void set_hb_peers(uint64_t owner, std::set<int> peers);
   store::Store& store() { return *store_; }
-  rt::Mutex& pieces_turn() { return pieces_turn_; }  // for store_pieces()
+  PiecesTurn& pieces_turn() { return pieces_turn_; }  // for store_pieces()
   // The room this core's store has for one PG's writes, for a repop's reply.
   int32_t room_result(spg_t pgid);
   // The bytes that everything but those writes leaves free in this core's store: our
   // own clients' and what recovery and repair bring. quick: or some more.
-  uint64_t leave_free(For who, bool quick = false);
+  uint64_t leave_free(bool quick = false);
   // With `more` bytes, and what the backfills that have a reservation will
   // bring, is this core's store past the map's backfillfull ratio?
   bool backfill_full(uint64_t more) const;
@@ -198,10 +199,6 @@ class Osd {
   // carries create info. Waits for our map to reach the event's epoch.
   void queue_pg_event(spg_t pgid, PGPeeringEventRef evt, float delay = 0);
   PgCommits pg_commits_;
-  void keep_room_for_logs();
-  std::map<spg_t, uint64_t> large_logs_;  // room_for_log(), where it is not 0
-  uint64_t for_logs_ = 0;                 // kept_for_logs() of them
-  spg_t log_seen_;                        // the last PG looked at
   // Commit a PG's transaction; runs its on-commit callbacks when durable.
   // refused: called, instead of an abort, when the store does not take t for its
   // size (-E2BIG) or for want of space (-ENOSPC). It says so before it changes
@@ -348,7 +345,7 @@ class Osd {
   MonSession* mon_ = nullptr;  // sh_.mon
   std::unique_ptr<net::Msgr2Server> server_;
   std::unique_ptr<store::Store> store_;
-  rt::Mutex pieces_turn_;
+  PiecesTurn pieces_turn_;
   std::unique_ptr<Peers> peers_;
   OSDMapRef map_;
   std::map<epoch_t, OSDMapRef> maps_;  // recent maps (also kept in the store)

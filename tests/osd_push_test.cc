@@ -597,14 +597,11 @@ rt::Task<int> store_small(Store& s, const PushOp& p, std::function<bool()> live)
   co_return r;
 }
 
-// Pushes of any size, by the thousand, to a store with no room: each is refused
-// with the old object as it was. They take nothing of what is kept for deletes
-// and for the writes that the PG log has.
 // On a full store those that wait for their turn are refused with the first one,
 // not each after a wait of its own.
 TEST_F(PushTest, ThoseInLineAreRefusedTogether) {
   run([&](Store& s) -> rt::Task<void> {
-    rt::Mutex turn;
+    PiecesTurn turn;
     const auto wait = std::chrono::milliseconds(600);
     std::vector<rt::Clock::duration> took;
     const auto began = rt::Clock::now();
@@ -623,18 +620,32 @@ TEST_F(PushTest, ThoseInLineAreRefusedTogether) {
         // (No room: all of the store is to stay free.)
         EXPECT_EQ(co_await store_pieces(s, std::move(before), std::move(temps), [&] { return s.data_size(); },
                                         [] { return true; }, left), -ENOSPC);
-        turn.unlock();
+        turn.unlock(true);
         took.push_back(rt::Clock::now() - began);
         g.done();
       });
     co_await g.wait();
     EXPECT_GE(took.front(), wait);                                        // the first one has its time
     EXPECT_LT(took.back(), wait + std::chrono::milliseconds(500));        // 2.4 s one by one
-    EXPECT_EQ((co_await wait_for_turn(turn, wait)).count() > 0, true);    // free again, with all its time
-    turn.unlock();
+    EXPECT_GT(co_await wait_for_turn(turn, wait), wait - std::chrono::milliseconds(50));  // no wait: all its time
+    // Behind one that was stored it has all its time as well, however long that took.
+    bool second = false;
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      EXPECT_EQ(co_await wait_for_turn(turn, wait), wait);
+      turn.unlock(false);
+      second = true;
+    });
+    co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(100));
+    EXPECT_FALSE(second);
+    turn.unlock(false);
+    co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(10));
+    EXPECT_TRUE(second);
   }, 64 * kMiB);
 }
 
+// Pushes of any size, by the thousand, to a store with no room: each is refused
+// with the old object as it was. They take nothing of what is kept for deletes
+// and for the writes that the PG log has.
 TEST_F(PushTest, NoRoomForASmallOne) {
   run([&](Store& s) -> rt::Task<void> {
     auto yes = [] { return true; };

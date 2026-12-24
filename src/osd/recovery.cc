@@ -253,7 +253,7 @@ rt::Task<PG::Stored> PG::apply_pushes(const std::vector<PushOp>& pushes,
                     &temps, &last)) {
     why = "an omap value or xattr of it is larger than its log takes";
     result = Stored::kTooLarge;
-  } else if (!before.empty() || !room_now(osd_.store(), last, osd_.leave_free(For::kPush))) {
+  } else if (!before.empty() || !room_now(osd_.store(), last, osd_.leave_free())) {
     const bool in_pieces = !before.empty();
     auto alive = alive_;
     const uint64_t gen = rec_gen_, ended = reservations_ended_;
@@ -273,7 +273,7 @@ rt::Task<PG::Stored> PG::apply_pushes(const std::vector<PushOp>& pushes,
     const auto then = now();
     auto same_pg = [&] { return *alive && gen == rec_gen_; };
     auto live = [&] { return same_pg() && ended == reservations_ended_ && now() == then; };
-    const Leave leave = [&osd] { return osd.leave_free(For::kPush); };
+    const Leave leave = [&osd] { return osd.leave_free(); };
     if (pieces) *pieces = temps;
     std::chrono::milliseconds wait = kPromised;
     if (in_pieces) wait = co_await wait_for_turn(osd.pieces_turn());
@@ -290,7 +290,7 @@ rt::Task<PG::Stored> PG::apply_pushes(const std::vector<PushOp>& pushes,
         commit_finished();
       }
     }
-    if (in_pieces) osd.pieces_turn().unlock();
+    if (in_pieces) osd.pieces_turn().unlock(r == -ENOSPC);
     if (r < 0 && r != -ENOSPC && r != -ERESTART && r != -ESHUTDOWN) {
       std::cerr << "pg " << pgid << ": store commit failed: " << cpp_strerror(r) << std::endl;
       ceph_abort_msg("store commit failed");

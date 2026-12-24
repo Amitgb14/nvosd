@@ -121,15 +121,9 @@ class Promises {
 
 // What all others leave free in a store for the writes that its PGs' primaries
 // send: one usual write from every PG, and what they were promised.
-// Clients' writes leave the room for a second copy of a large PG log too
-// (kept_for_logs()). Recovery does not: what is missing makes the log large, and only
-// recovery makes it shorter.
-enum class For { kClient, kPush };
 template <typename Store>
-uint64_t leave_free(const Store& s, double failsafe, size_t pgs, uint64_t promised, For who = For::kPush,
-                    uint64_t for_logs = 0) {
-  return uint64_t((1 - room_end(failsafe, s.data_size(), s.slack(), pgs)) * double(s.data_size())) + promised +
-         (who == For::kClient ? for_logs : 0);
+uint64_t leave_free(const Store& s, double failsafe, size_t pgs, uint64_t promised) {
+  return uint64_t((1 - room_end(failsafe, s.data_size(), s.slack(), pgs)) * double(s.data_size())) + promised;
 }
 // The need of a write that leaves so many bytes free.
 template <typename Need>

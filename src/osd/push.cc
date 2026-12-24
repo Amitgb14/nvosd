@@ -248,9 +248,10 @@ int64_t bytes_added(const store::Store& store, const std::vector<PushOp>& pushes
   return n;
 }
 
-rt::Task<std::chrono::milliseconds> wait_for_turn(rt::Mutex& turn, std::chrono::milliseconds wait) {
+rt::Task<std::chrono::milliseconds> wait_for_turn(PiecesTurn& turn, std::chrono::milliseconds wait) {
   const auto until = rt::Clock::now() + wait;
-  co_await turn.lock();
+  co_await turn.mutex.lock();
+  if (!turn.refused) co_return wait;
   co_return std::max(std::chrono::milliseconds(0),
                      std::chrono::duration_cast<std::chrono::milliseconds>(until - rt::Clock::now()));
 }

@@ -16,7 +16,6 @@
 #include "osd/PGLog.h"
 #include "osd/peer_room.h"
 #include "osd/pg_commits.h"
-#include "osd/push.h"
 #include "rt/reactor.h"
 #include "store/ceph_txn.h"
 #include "store/staged.h"
@@ -589,79 +588,33 @@ TEST_F(StagedTest, NoSpace) {
   });
 }
 
-// The store is full for clients. What room_for_log() says is enough for a new copy
-// of the log beside the old one; without it the OSD would stop.
-class StagedFullTest : public StagedTest, public ::testing::WithParamInterface<std::tuple<int, bool>> {};
-TEST_P(StagedFullTest, SecondCopy) {
-  const auto [entries, kept] = GetParam();
+// A small store with a large PG log, as when an OSD comes back that missed many writes:
+// clients and recovery go on beside it, and nobody says that it is full. (Room kept for
+// a second copy of the log did both, and recovery, which makes it shorter, stopped.)
+TEST_F(StagedTest, ALargeLogStopsNobody) {
   opts.log_size = 64 << 20;
   run([&]() -> rt::Task<void> {
-    auto s = co_await make(512 << 20);
-    PGLog log(cct.get());
-    for (int i = 1; i <= entries; ++i) {
-      log.add(pg_log_entry_t(pg_log_entry_t::MODIFY, obj(long_name(i)), eversion_t(5, i), eversion_t(4, i), i,
-                             osd_reqid_t(entity_name_t::CLIENT(1), 0, i), utime_t(), 0));
-      if (i <= entries / 2) log.missing_add(obj(long_name(i)), eversion_t(5, i), eversion_t(4, i), false);
-    }
-    const uint64_t room = osd::room_for_log(log, s->max_record());
-    EXPECT_GT(room, 0u);
-    EXPECT_EQ(osd::kept_for_logs({{kPg, room}}, s->data_size()), room);
-    EXPECT_EQ(co_await store::commit_staged(*s, log_txn(entries, 3000, entries / 2, "old"), staged()), 0);
-    // As the OSD does it for its own clients, and for recovery.
-    auto leave = [&](osd::For who) { return osd::leave_free(*s, 0.97, 1, 0, who, kept ? room : 0); };
-    int n = 0;
-    for (int r = 0; r == 0; ++n) {
+    auto s = co_await make(256 << 20);
+    EXPECT_EQ(co_await store::commit_staged(*s, log_txn(7000, 3000, 5000, "log"), staged()), 0);
+    for (int i = 0; i < 15; ++i) {
       Txn t;
-      t.write(obj("fill" + std::to_string(n)), 0, bl(std::string(1 << 20, 'f')));
-      const store::Need need = co_await s->need(t);
-      if ((r = co_await s->admit(osd::beside(need, leave(osd::For::kClient)))) == 0) r = co_await s->commit(std::move(t));
+      t.write(obj("data" + std::to_string(i)), 0, bl(std::string(4 << 20, 'd')));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
     }
-    // Clients stop here, recovery must not: only it makes such a log shorter.
-    ObjectStore::Transaction push;
-    ceph::bufferlist data = bl(std::string(4 << 20, 'p'));
-    push.write(kColl, ghobject_t(obj("push")), 0, data.length(), data);
-    EXPECT_FALSE(osd::room_now(*s, push, leave(osd::For::kClient)));
-    EXPECT_EQ(osd::room_now(*s, push, leave(osd::For::kPush)), kept);
-    const int r = co_await store::commit_staged(*s, log_txn(entries, 3000, entries / 2, "new"), staged());
-    std::cout << entries << " entries, " << (room >> 20) << " MiB kept: " << n << " MiB of fills, then " << r << std::endl;
-    EXPECT_EQ(r, kept ? 0 : -ENOSPC);
-    EXPECT_EQ(omap(*s, kMeta)[std::string(info_key)], kept ? "new" : "old");
-    // The next one: the first copy is free after a checkpoint.
-    if (kept) EXPECT_EQ(co_await store::commit_staged(*s, log_txn(entries, 3000, entries / 2, "newer"), staged()), 0);
-    co_await sound(*s);
+    for (size_t pgs : {1, 8}) {
+      EXPECT_TRUE(osd::has_usual_room(*s, 0.97, pgs)) << s->fullness();
+      auto leave = [&] { return osd::leave_free(*s, 0.97, pgs, 0); };
+      for (int size : {4 << 10, 4 << 20}) {  // a client's write, and a push
+        Txn t;
+        t.write(obj("more" + std::to_string(size)), 0, bl(std::string(size, 'm')));
+        std::optional<rt::Clock::time_point> until;
+        const int r = co_await osd::own_room(*s, co_await s->need(t), leave, rt::Clock::now(), &until,
+                                             [](auto d) { return rt::Reactor::current().sleep_for(d); });
+        EXPECT_EQ(r, 0) << size << " bytes, " << pgs << " PGs, " << s->fullness();
+      }
+    }
     co_await s->close();
   });
-}
-INSTANTIATE_TEST_SUITE_P(Entries, StagedFullTest,
-                         ::testing::Combine(::testing::Values(7000, 10000), ::testing::Bool()));
-
-TEST(PgCommits, KeptForLogs) {
-  const spg_t a(pg_t(1, 1)), b(pg_t(2, 1));
-  EXPECT_EQ(osd::kept_for_logs({}, 800), 0u);
-  EXPECT_EQ(osd::kept_for_logs({{a, 1}}, 0), 0u);
-  EXPECT_EQ(osd::kept_for_logs({{a, 99}}, 800), 99u);
-  EXPECT_EQ(osd::kept_for_logs({{a, 60}, {b, 70}}, 800), 70u);  // the largest: one at a time
-  EXPECT_EQ(osd::kept_for_logs({{a, 400}}, 800), 400u);
-  EXPECT_EQ(osd::kept_for_logs({{a, 401}, {b, UINT64_MAX}}, 800), 400u);  // half at most
-}
-
-// room_for_log(): only for a log that does not fit in one record.
-TEST_F(StagedTest, RoomForALog) {
-  PGLog log(cct.get());
-  EXPECT_EQ(osd::room_for_log(log, 1 << 20), 0u);
-  int i = 0;
-  uint64_t room = 0;
-  while (!room && i < 1000) {
-    ++i;
-    log.add(pg_log_entry_t(pg_log_entry_t::MODIFY, obj(long_name(i)), eversion_t(5, i), eversion_t(4, i), i,
-                           osd_reqid_t(entity_name_t::CLIENT(1), 0, i), utime_t(), 0));
-    room = osd::room_for_log(log, 1 << 20);
-  }
-  EXPECT_GT(room, 3u << 20);
-  EXPECT_LT(room, (3u << 20) + 3 * 4096);
-  // It says so no later than the record is too large indeed.
-  EXPECT_LE(log_txn(i - 1, 0, 0, "x").record_bound(), 1u << 20);
-  EXPECT_EQ(osd::room_for_log(log, 64 << 20), 0u);
 }
 
 // While one PG's large log is written, the PG's writes wait. Others, that fill the

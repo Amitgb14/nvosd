@@ -150,10 +150,10 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // to the replicas, or is one's store full? (Not for deletes: they free space.)
   // *place: of the write among those that wait, 0 at first. It leaves the line
   // with leave_line(), in the same interval, whatever became of it.
-  // The replica that said it has the least room for this PG, and how much.
-  std::optional<std::pair<pg_shard_t, uint64_t>> least_room() const { return peer_room_.least(); }
   PeerRoom<pg_shard_t>::Go peers_have_room(const hobject_t& oid, uint64_t size, bool dropped, uint64_t* place);
   void leave_line(uint64_t place);
+  // The replica that said it has the least room for this PG, and how much.
+  std::optional<std::pair<pg_shard_t, uint64_t>> least_room() const { return peer_room_.least(); }
   rt::Task<void> wait_for_peers();  // for an ack, a while, or until the writes are cancelled
   // How many log entries the next write trims.
   uint64_t log_to_trim() const;

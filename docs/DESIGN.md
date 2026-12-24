@@ -863,18 +863,11 @@ keep that rule, and do it in several (`src/store/staged.h`):
   and for twice the index as it then is (what the store keeps for a checkpoint).
   That is much more than the log: 6000 divergent objects, a transaction of some
   50 MiB, were refused with 105 MiB free.
-- *A full store*: so the clients of a core's own primaries leave room for the second
-  copy of its largest log, if that does not fit in one record: three times its size,
-  at most half of the store (`Osd::keep_room_for_logs()`). Each second one PG's log
-  is looked at. Usual logs change nothing: 10,000 entries with names of 2 KiB fit in
-  one record of the default store log (with 16 cores and more their logs are
-  smaller). Recovery and repair do not leave that room, and it does not count as
-  taken: what is missing makes a log large, and only recovery makes it shorter (a
-  core of 256 MiB with a log of 43 MiB said it was full, and recovery stopped for
-  good). So on a full store an OSD can still stop: when recovery, or writes that
-  other primaries send, took that room; when a log grows by more than that at once,
-  as when an OSD with a short log gets a long one; or for a long list of divergent
-  objects.
+- *A full store*: nothing is kept free for the second log. On a store as full as
+  clients may fill it, a log too large for one record can find no space, and the OSD
+  stops (#126). That takes a log over a quarter of the core's store log: long object
+  names with small cores or 16 and more. 10,000 entries with names of 2 KiB fit in
+  one record of the default store log.
 - *Several PGs*: an OSD mostly diverges in all its PGs. Each would have its second
   log before the first one switches, and they would refuse each other, at each
   start again. So large logs of a core are written one at a time, removals included

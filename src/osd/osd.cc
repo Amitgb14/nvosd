@@ -796,7 +796,6 @@ rt::Task<void> Osd::report_loop() {
       epoch_t lec = pg->ps().get_info().history.last_epoch_clean;
       r.min_lec = r.primary_pgs.size() == 1 ? lec : std::min(r.min_lec, lec);
     }
-    keep_room_for_logs();
     r.store = store_->stats();
     r.pgs = pgs_.size();
     r.room = has_usual_room();
@@ -804,21 +803,6 @@ rt::Task<void> Osd::report_loop() {
     std::lock_guard l(sh_.report_lock);
     sh_.reports[shard_] = std::move(r);
   }
-}
-
-// Peering may write a PG's whole log anew, beside the old one: that must not be
-// refused. One PG a second, as this goes through its log.
-void Osd::keep_room_for_logs() {
-  auto it = pgs_.upper_bound(log_seen_);
-  if (it == pgs_.end()) it = pgs_.begin();
-  std::erase_if(large_logs_, [&](auto& l) { return !pgs_.count(l.first); });
-  if (it != pgs_.end()) {
-    log_seen_ = it->first;
-    const uint64_t room = room_for_log(it->second->ps().get_pg_log(), store_->max_record());
-    if (room) large_logs_[it->first] = room;
-    else large_logs_.erase(it->first);
-  }
-  for_logs_ = kept_for_logs(large_logs_, store_->data_size());
 }
 
 // Core 0, every second: the OSD's PG and OSD stats, for the mgr.
@@ -2162,9 +2146,9 @@ int32_t Osd::room_result(spg_t pgid) {
   return room_to_result(share);
 }
 
-uint64_t Osd::leave_free(For who, bool quick) {
+uint64_t Osd::leave_free(bool quick) {
   return osd::leave_free(*store_, nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio), pgs_.size(),
-                         quick ? promises_.at_most() : promises_.sum(rt::Clock::now()), who, for_logs_);
+                         quick ? promises_.at_most() : promises_.sum(rt::Clock::now()));
 }
 
 bool Osd::has_usual_room() const {
@@ -2179,7 +2163,6 @@ bool Osd::backfill_full(uint64_t more) const {
   return s == CEPH_OSD_BACKFILLFULL || s == CEPH_OSD_FULL;
 }
 
-// (kYes also when the PG has changed: what follows looks at that.)
 // Why a client's write does not go: what it needs, and what there is.
 void Osd::log_no_room(PG* pg, const hobject_t& oid, uint64_t need, bool here, bool dropped) {
   const auto n = no_room_said_.next(rt::Clock::now());
@@ -2191,13 +2174,14 @@ void Osd::log_no_room(PG* pg, const hobject_t& oid, uint64_t need, bool here, bo
   const auto least = pg && !here ? pg->least_room() : std::nullopt;
   if (least) o << "osd." << least->first.osd << " has room for " << kib(least->second) << " at once from pg " << pg->pgid();
   else if (here) o << "the store here is " << int(100 * store_->fullness()) << "% full, and "
-                   << kib(leave_free(For::kClient)) << " of it are kept";
+                   << kib(leave_free()) << " of it are kept";
   else o << "a replica has none";
   o << (dropped ? ". It waits for the full flag" : ". Refused with ENOSPC");
   if (*n) o << " (" << *n << " more since the last such line)";
   std::cerr << o.str() << std::endl;
 }
 
+// (kYes also when the PG has changed: what follows looks at that.)
 rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t oid, ObjectStore::Transaction& t,
                                         bool dropped, store::Need* need) {
   using Go = PeerRoom<pg_shard_t>::Go;
@@ -2212,11 +2196,11 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
   need->set_log(pg->log_to_trim());
   std::optional<rt::Clock::time_point> until;
   auto own = [&] {
-    return own_room(*store_, *need, [this] { return leave_free(For::kClient); }, rt::Clock::now(), &until,
+    return own_room(*store_, *need, [this] { return leave_free(); }, rt::Clock::now(), &until,
                     [&](std::chrono::milliseconds d) { return reactor_.sleep_for(d); });
   };
   // Nearly always: plenty.
-  if (store_->has_room(beside(*need, leave_free(For::kClient, true))) &&
+  if (store_->has_room(beside(*need, leave_free(true))) &&
       (need->frees() || pg->peers_have_room(oid, need->size(), dropped, &place) == Go::kYes))
     co_return Room::kYes;
   // (In another interval the line is a new one.)
