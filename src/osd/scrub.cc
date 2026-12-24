@@ -26,7 +26,7 @@
 namespace nvosd::osd {
 
 namespace {
-constexpr uint32_t kScrubChunk = 64;
+constexpr uint32_t kScrubChunk = 64;  // names; more only for one object's clones
 
 bool is_pgmeta_obj(const hobject_t& o) { return o.pool >= 0 && o.oid.name.empty(); }
 }  // namespace
@@ -64,6 +64,13 @@ bool PG::scrub_blocks(const hobject_t& oid) const {
 
 rt::Task<void> PG::wait_scrub_range() {
   if (auto ev = scrub_range_done_) co_await ev->wait();
+}
+
+void PG::end_scrub_range() {
+  auto ev = std::exchange(scrub_range_done_, nullptr);
+  if (!ev) return;
+  ev->set();
+  osd_.chunk_scrubbed(pgid_, scrub_begin_, scrub_end_);
 }
 
 void PG::write_started(const hobject_t& oid) { writes_inflight_.insert(oid); }
@@ -172,7 +179,7 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
   publish_stats_to_osd();
   auto finish = [&](bool done) {
     scrub_active_ = false;
-    if (auto ev = std::exchange(scrub_range_done_, nullptr)) ev->set();
+    end_scrub_range();
     ps_.state_clear(PG_STATE_SCRUBBING | PG_STATE_DEEP_SCRUB | PG_STATE_REPAIR);
     if (!done) publish_stats_to_osd();
   };
@@ -185,15 +192,17 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
   uint64_t shallow_errors = 0, deep_errors = 0, fixed = 0, objects = 0;
   for (hobject_t start = pg_begin; start < pg_end;) {
     hobject_t end;
-    co_await store.list(start, pg_end, kScrubChunk, &end);
+    const auto names = co_await store.list(start, pg_end, kScrubChunk, &end);
     if (!live()) {
       if (*alive) finish(false);
       co_return;
     }
-    // Block writes to [start, end), then wait for those in flight.
+    end = chunk_end(names.empty() ? start : names.front(), end, pg_end);
+    // Hold new writes to [start, end), and wait for those that have begun.
     scrub_begin_ = start;
     scrub_end_ = end;
     scrub_range_done_ = std::make_shared<rt::Event>();
+    scrub_draining_ = true;
     for (;;) {
       auto it = writes_inflight_.lower_bound(start);
       if (it == writes_inflight_.end() || !(*it < end)) break;
@@ -204,6 +213,7 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
       if (*alive) finish(false);
       co_return;
     }
+    scrub_draining_ = false;
     // Every copy's map of the chunk.
     std::map<pg_shard_t, PendingReplies::Request> requests;
     for (auto& s : shards) {
@@ -275,8 +285,10 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
         }
       }
     }
-    // Let the chunk's writes go.
-    if (auto ev = std::exchange(scrub_range_done_, nullptr)) ev->set();
+    // Let the chunk's writes go. Only after its last repair: that one takes no
+    // object locks, and apply_pushes(), which can wait while it stores a large
+    // object in pieces, relies on nobody writing to it.
+    end_scrub_range();
     start = end;
   }
 

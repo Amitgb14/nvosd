@@ -217,9 +217,11 @@ class Osd {
   void pg_interval_change(spg_t pgid);
   // The PG's map has new blocklist entries: their watches go.
   void drop_blocklisted_watchers(const PG& pg);
-  // Run the ops held for the PG, or for one object of it that is recovered.
+  // Run the ops held for the PG, for one object of it that is recovered, or for
+  // those of a chunk that is scrubbed.
   void pg_readable(spg_t pgid);
   void object_readable(spg_t pgid, const hobject_t& oid);
+  void chunk_scrubbed(spg_t pgid, const hobject_t& begin, const hobject_t& end);
   // Ask the monitors to raise our up_thru to want (MOSDAlive).
   void send_alive(epoch_t want);
   epoch_t trim_lower_bound() const { return trim_lower_bound_; }

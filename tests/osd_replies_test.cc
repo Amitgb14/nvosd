@@ -391,6 +391,21 @@ TEST(ReplyMessages, PushAndItsRefusal) {
   EXPECT_FALSE(push_refused(*ceph::make_message<MOSDPGPushReply>()));
 }
 
+// An OSD that stops: its PGs go on the main thread, once the reactors have
+// stopped. What still waits is not woken.
+TEST(PendingRepliesAtTheEnd, NoReactorLeft) {
+  auto p = std::make_unique<PendingReplies>();
+  Result a;
+  {
+    rt::Reactor r(rt::ReactorOptions{});
+    wait_in_background(p->request(pull("a"), kInterval), a);
+    r.run();
+  }
+  ASSERT_EQ(rt::Reactor::current_or_null(), nullptr);
+  p.reset();
+  EXPECT_FALSE(a.done);
+}
+
 TEST(ReplyMessages, DeleteAndItsReply) {
   auto q = ceph::make_message<MOSDPGRecoveryDelete>(primary, pgid, kAsked, kInterval);
   q->objects.push_back({obj("a"), eversion_t(5, 9)});

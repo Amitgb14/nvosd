@@ -222,7 +222,7 @@ class PendingReplies {
  private:
   static void end(Wait& w) {
     w.owner = nullptr;
-    w.done.set();
+    w.done.set_if_on_reactor();  // (also called by the destructor)
   }
   std::map<ReplyKey, std::shared_ptr<Wait>> waits_;
 };

@@ -12,6 +12,7 @@
 #include <string>
 
 #include "osd/held.h"
+#include "osd/read_repair.h"
 #include "rt/reactor.h"
 #include "rt/sync.h"
 #include "rt/task.h"
@@ -32,12 +33,19 @@ struct Op {
   std::shared_ptr<Conn> conn = std::make_shared<Conn>();
   uint64_t seq = 0;  // (as Osd::dispatch_op gives it)
   int epoch = 0;     // the interval it was sent in
+  bool ack = false;  // a read that may overtake (WatchRegistry::may_overtake)
 };
+Op an_ack(int id, std::string oid) {
+  Op op{id, std::move(oid), true};
+  op.ack = true;
+  return op;
+}
 using Held = HeldOps<std::string, Op>;
 using Ids = std::vector<int>;
 
 // One PG, with what Osd::dispatch_op, execute, recover_held, run_held and
-// PG::do_recover_object do to it, in the same steps.
+// PG::do_recover_object, scrub_loop and repair_unreadable do to it, in the same
+// steps.
 struct Pg {
   explicit Pg(rt::Reactor& r) : r(r) {}
 
@@ -61,6 +69,11 @@ struct Pg {
       next->second->set();
       timers.erase(next);
     }
+  }
+  // At most 20 s: a timer is always left then, and the clock would go on.
+  rt::Task<void> until(std::function<bool()> done) {
+    for (int i = 0; i < 1000 && !done(); ++i) co_await sleep(20ms);
+    EXPECT_TRUE(done()) << "an op never ran";
   }
   std::chrono::microseconds now{0};
   std::multimap<std::chrono::microseconds, std::shared_ptr<rt::Event>> timers;
@@ -123,11 +136,17 @@ struct Pg {
       co_return;
     }
     const bool miss = missing.count(oid);
-    if (held.must_wait_for(oid, miss)) {
+    const bool passes = op.ack && !miss && scrub_blocks(oid);
+    if (!passes && held.must_wait_for(oid, miss || (!op.read && scrub_blocks(oid)))) {
       if (held.hold(oid, std::move(op)) && miss) rt::spawn(recover_held(oid));
       co_return;
     }
     began.begin();
+    struct Counted {
+      Pg* pg;
+      std::multiset<std::string>::iterator it;
+      ~Counted() { if (it != pg->writes.end()) pg->writes.erase(it); }
+    } counted{this, op.read ? writes.end() : writes.insert(oid)};
     auto& lock = locks[oid];
     co_await lock.lock();
     while (op.read) {  // (lock_obj, drain) no write is committing
@@ -148,13 +167,38 @@ struct Pg {
       co_await answer_logged();
       co_return;
     }
-    co_await read_disk();  // (do_ops)
+    int res = 0;
+    auto do_ops = [&](bool* unreadable) -> rt::Task<int> {
+      co_await read_disk();
+      *unreadable = damaged.count(oid);
+      co_return 0;
+    };
+    auto repair = [&]() -> rt::Task<Repair> {
+      while (op.read && repair_must_wait(oid)) {
+        co_await std::shared_ptr<rt::Event>(range_done)->wait();
+        if (began_in != interval) co_return Repair::kMoved;
+      }
+      auto w = op.read ? writes.insert(oid) : writes.end();
+      co_await sleep(pull);
+      if (w != writes.end()) writes.erase(w);
+      if (!active || began_in != interval) co_return Repair::kMoved;
+      if (hopeless.count(oid)) co_return Repair::kNoCopy;
+      damaged.erase(oid);
+      ++changes[oid];
+      co_return Repair::kDone;
+    };
+    if (!co_await run_repairing(do_ops, repair, &res)) {
+      lock.unlock();
+      again();
+      co_return;
+    }
     if (!op.read && (!active || began_in != interval)) {
       lock.unlock();
       again();
       co_return;
     }
     ran[oid].push_back(op.id);
+    if (!op.read) ++changes[oid];
     bool ok = true;
     if (op.read) {
       co_await sleep(10us);
@@ -213,6 +257,39 @@ struct Pg {
     at("unlocked");
   }
 
+  // ---- as scrub.cc: one chunk, [from, to). Nothing in it changes while it is read.
+  bool scrub_blocks(const std::string& o) const { return range_done && begin <= o && o < end; }
+  bool repair_must_wait(const std::string& o) const {
+    return scrub_blocks(o) && !(draining && writes.count(o));
+  }
+  rt::Task<void> scrub(std::string from, std::string to, std::chrono::microseconds t) {
+    const int began = interval;
+    begin = from, end = to;
+    range_done = std::make_shared<rt::Event>();
+    draining = true;
+    auto busy = [&] {
+      auto it = writes.lower_bound(from);
+      return it != writes.end() && *it < to;
+    };
+    for (int i = 0; i < 200000 && began == interval && busy(); ++i) co_await sleep(poll);
+    if (began == interval) {
+      EXPECT_FALSE(busy()) << "a write that scrub waits for never ends";
+      draining = false;
+      const auto before = changes;
+      co_await sleep(t);
+      if (began == interval)
+        for (auto& [o, n] : changes)
+          if (from <= o && o < to) {
+            auto was = before.find(o);
+            EXPECT_EQ(n, was == before.end() ? 0 : was->second) << o << " changed under the scrub";
+          }
+      ++scrubbed;
+    }
+    std::exchange(range_done, nullptr)->set();
+    for (auto& o : held.any_in(from, to)) object_readable(o);
+    at("scrubbed");
+  }
+
   // As Osd::apply_maps: writes in flight are cancelled, which they find out
   // later; then, in the same step, what waited for the map is dispatched.
   // keep: how many of those writes peering leaves in the log.
@@ -269,6 +346,15 @@ struct Pg {
   Ids dropped;
   int recoveries = 0;  // begun for a held op
   std::map<std::string, std::function<void()>> when;  // at a step, once
+  std::multiset<std::string> writes;    // that have begun: scrub waits for them
+  std::set<std::string> damaged;        // our copy cannot be read
+  std::set<std::string> hopeless;       // nor another's
+  std::chrono::microseconds poll = 20us;  // how often scrub looks for these writes
+  std::map<std::string, int> changes;   // of the object, by writes and repairs
+  std::shared_ptr<rt::Event> range_done;
+  std::string begin, end;
+  bool draining = false;
+  int scrubbed = 0;
 };
 
 void run(std::function<rt::Task<void>(rt::Reactor&, Pg&)> test) {
@@ -396,7 +482,7 @@ TEST(Held, ManyOnOneObjectReadsAmongWrites) {
       all.push_back(i);
     }
     EXPECT_EQ(pg.held.size(), size_t(kOps));
-    while (pg.ran["a"].size() < all.size()) co_await pg.sleep(1ms);
+    co_await pg.until([&] { return pg.ran["a"].size() == all.size(); });
     EXPECT_EQ(pg.ran["a"], all);  // each once, in order
     EXPECT_EQ(pg.recoveries, 1);
   });
@@ -568,7 +654,7 @@ TEST(Cancelled, ManyComeBackAmongNewOnes) {
       send();
       co_await r.yield();
     }
-    while (pg.answered.size() < all.size() + other.size()) co_await pg.sleep(1ms);
+    co_await pg.until([&] { return pg.answered.size() == all.size() + other.size(); });
     EXPECT_EQ(pg.ran["a"], all);
     EXPECT_EQ(pg.ran["b"], other);
   });
@@ -598,7 +684,6 @@ TEST(Cancelled, ActiveBeforeTheyGetTheLock) {
   });
 }
 
-// The same with the object missing in the new interval.
 // One is back while another still waits for the lock, whose owner reads from
 // the disk: the later op waits for both.
 TEST(Cancelled, TheyComeBackAtDifferentTimes) {
@@ -628,6 +713,7 @@ TEST(Cancelled, TheyComeBackAtDifferentTimes) {
   });
 }
 
+// As ActiveBeforeTheyGetTheLock, with the object missing in the new interval.
 TEST(Cancelled, ObjectMissingInTheNewInterval) {
   for (bool unfound : {false, true})
     run([&](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
@@ -770,8 +856,282 @@ TEST(Cancelled, EndsAfterTheListsAreGone) {
   EXPECT_FALSE(three.is_linked());
 }
 
+// Writes wait for the end of the chunk, and reads that came after them on the
+// same object; other reads do not. More come in the step in which it ends.
+TEST(Scrub, LaterOpsAtTheEndOfTheChunk) {
+  run([](rt::Reactor&, Pg& pg) -> rt::Task<void> {
+    rt::spawn(pg.scrub("a", "c", 1ms));
+    pg.dispatch({10, "a", true});
+    EXPECT_EQ(pg.ran["a"], Ids({10}));
+    co_await pg.sleep(20us);
+    pg.dispatch({1, "a"});
+    pg.dispatch({2, "a"});
+    pg.dispatch({3, "a", true});
+    pg.dispatch({4, "b", true});
+    pg.dispatch({5, "c"});  // not in the chunk
+    pg.when["scrubbed"] = [&] {
+      pg.dispatch({6, "a"});
+      pg.dispatch({7, "a", true});
+    };
+    co_await pg.sleep(500us);
+    EXPECT_EQ(pg.held.size(), 3u);
+    EXPECT_EQ(pg.ran["b"], Ids({4}));
+    EXPECT_EQ(pg.ran["c"], Ids({5}));
+    co_await pg.sleep(1ms);
+    pg.dispatch({8, "a"});
+    co_await pg.sleep(1ms);
+    EXPECT_EQ(pg.ran["a"], Ids({10, 1, 2, 3, 6, 7, 8}));
+    EXPECT_EQ(pg.scrubbed, 1);
+  });
+}
+
+// Those that have begun go on, and scrub waits for them: it reads the object
+// as they leave it. Pipelined, 1 is in flight; 2 and 3 want the lock.
+TEST(Scrub, BegunBeforeTheChunk) {
+  for (bool pipelined : {false, true})
+    run([&](rt::Reactor&, Pg& pg) -> rt::Task<void> {
+      pg.replicas = 1ms;
+      pg.pipelined = pipelined;
+      pg.dispatch({1, "a"});
+      co_await pg.sleep(10us);
+      co_await pg.locks["b"].lock();
+      pg.dispatch({2, "b"});
+      pg.dispatch({3, "b"});
+      rt::spawn(pg.scrub("a", "c", 1ms));
+      pg.dispatch({4, "a"});
+      pg.dispatch({5, "b"});
+      co_await pg.sleep(5ms);
+      EXPECT_EQ(pg.ran["a"], Ids({1}));
+      EXPECT_EQ(pg.scrubbed, 0);
+      pg.locks["b"].unlock();
+      co_await pg.sleep(10ms);
+      EXPECT_EQ(pg.ran["a"], Ids({1, 4}));
+      EXPECT_EQ(pg.ran["b"], Ids({2, 3, 5}));
+      EXPECT_EQ(pg.scrubbed, 1);
+    });
+}
+
+// A read that repairs our copy has the lock. If scrub waits for a write behind
+// it, the repair must not wait for scrub; once scrub reads, it must.
+TEST(Scrub, ReadRepairBeforeAWrite) {
+  for (bool begun : {false, true})
+    run([&](rt::Reactor&, Pg& pg) -> rt::Task<void> {
+      pg.damaged = {"a"};
+      pg.disk = [] { return 100us; };
+      if (!begun) {
+        rt::spawn(pg.scrub("a", "b", 1ms));
+        co_await pg.sleep(20us);
+      }
+      pg.dispatch({1, "a", true});
+      pg.dispatch({2, "a"});
+      if (begun) rt::spawn(pg.scrub("a", "b", 1ms));
+      pg.dispatch({3, "a"});
+      co_await pg.until([&] { return pg.answered.size() == 3; });
+      EXPECT_EQ(pg.ran["a"], Ids({1, 2, 3}));
+      EXPECT_TRUE(pg.damaged.empty());
+      EXPECT_EQ(pg.scrubbed, 1);
+    });
+}
+
+// Objects without a good copy, read again after each error: the chunk starts all
+// the same, and a write to another object in it waits for the chunk only.
+TEST(Scrub, BadObjectsReadAgainAndAgain) {
+  for (int bad : {1, 4, 8, 32})
+    for (unsigned seed = 0; seed < 5; ++seed) {
+      SCOPED_TRACE(std::to_string(bad) + " bad, seed " + std::to_string(seed));
+      run([&](rt::Reactor&, Pg& pg) -> rt::Task<void> {
+        std::mt19937 rng(seed);
+        pg.poll = 1ms;  // as scrub_loop
+        pg.pull = 300us;
+        pg.disk = [&] { return std::chrono::microseconds(30 + rng() % 40); };
+        bool stop = false;
+        int id = 1000, reading = bad;
+        for (int i = 0; i < bad; ++i) {
+          const std::string o = "a" + std::to_string(i);
+          pg.damaged.insert(o);
+          pg.hopeless.insert(o);
+          rt::spawn_fn([&, o]() -> rt::Task<void> {
+            while (!stop) {
+              const int me = id++;
+              pg.dispatch({me, o, true});
+              while (std::find(pg.answered.rbegin(), pg.answered.rend(), me) == pg.answered.rend())
+                co_await pg.sleep(10us);
+            }
+            --reading;
+          });
+        }
+        co_await pg.sleep(5ms);
+        for (int i = 1; i <= 20 && !testing::Test::HasFailure(); ++i) {
+          rt::spawn(pg.scrub("a", "b", 1ms));
+          co_await pg.sleep(10us);
+          pg.dispatch({i, "az"});
+          EXPECT_EQ(pg.ran["az"].size(), size_t(i - 1));  // held
+          co_await pg.sleep(4ms);  // the repairs that had begun, a poll, the chunk
+          EXPECT_EQ(pg.ran["az"].size(), size_t(i));
+          co_await pg.until([&] { return !pg.range_done; });
+        }
+        stop = true;
+        co_await pg.until([&] { return !reading; });
+        EXPECT_EQ(pg.damaged.size(), size_t(bad));
+      });
+    }
+}
+
+// Notify acks and pings go ahead of ops held for a scrub, not of those held for
+// a missing object or for the PG; an interval change in between loses none.
+TEST(Scrub, AcksGoAhead) {
+  run([](rt::Reactor&, Pg& pg) -> rt::Task<void> {
+    pg.dispatch({1, "a"});
+    rt::spawn(pg.scrub("a", "b", 1ms));
+    co_await pg.sleep(100us);
+    pg.dispatch({2, "a"});
+    pg.dispatch({3, "a", true});
+    pg.dispatch(an_ack(4, "a"));
+    co_await pg.sleep(100us);
+    EXPECT_EQ(pg.ran["a"], Ids({1, 4}));
+    // Between the end of the chunk and the held ones' turn: with the others.
+    pg.when["scrubbed"] = [&] { pg.dispatch(an_ack(5, "a")); };
+    co_await pg.sleep(2ms);
+    EXPECT_EQ(pg.ran["a"], Ids({1, 4, 2, 3, 5}));
+
+    rt::spawn(pg.scrub("a", "b", 1ms));
+    pg.missing = {"a"};
+    pg.dispatch({6, "a"});
+    pg.dispatch(an_ack(7, "a"));
+    EXPECT_EQ(pg.held.size(), 2u);
+    co_await pg.sleep(5ms);
+    EXPECT_EQ(pg.ran["a"], Ids({1, 4, 2, 3, 5, 7, 6}));  // recovered, and 6 waits for the scrub still
+
+    co_await pg.locks["a"].lock();
+    rt::spawn(pg.scrub("a", "b", 1ms));
+    pg.dispatch({8, "a"});
+    pg.dispatch(an_ack(9, "a"));  // begins, and waits for the lock
+    EXPECT_EQ(pg.held.size(), 1u);
+    pg.new_interval(true);
+    pg.dispatch(an_ack(10, "a"));
+    pg.activate();
+    pg.locks["a"].unlock();
+    co_await pg.sleep(5ms);
+    EXPECT_EQ(pg.ran["a"], Ids({1, 4, 2, 3, 5, 7, 6, 9, 10, 8}));
+    EXPECT_EQ(pg.answered.size(), 10u);
+  });
+}
+
+// The next chunk begins in the same step, and then the same chunk again and
+// again: a write waits for its own chunk, not for the whole scrub.
+TEST(Scrub, ChunksWithoutABreak) {
+  run([](rt::Reactor&, Pg& pg) -> rt::Task<void> {
+    rt::spawn(pg.scrub("a", "b", 1ms));
+    pg.dispatch({1, "a"});
+    pg.dispatch({2, "a", true});
+    pg.when["scrubbed"] = [&] { rt::spawn(pg.scrub("b", "c", 10s)); };
+    co_await pg.sleep(2ms);
+    pg.dispatch({3, "a"});
+    pg.dispatch({4, "b"});
+    EXPECT_EQ(pg.ran["a"], Ids({1, 2, 3}));
+    EXPECT_EQ(pg.ran["b"], Ids());
+    co_await pg.sleep(11s);
+    EXPECT_EQ(pg.ran["b"], Ids({4}));
+    Ids sent{1, 2, 3};
+    for (int i = 5; i < 100; ++i) {
+      rt::spawn(pg.scrub("a", "b", 1ms));
+      co_await pg.sleep(100us);
+      sent.push_back(i);
+      pg.dispatch({i, "a"});
+      co_await pg.sleep(1ms);  // (the end, then a commit of the PG's stats)
+      EXPECT_EQ(pg.ran["a"], sent);
+    }
+  });
+}
+
+// The scrub ends late after an interval change: the new interval is active.
+TEST(Scrub, IntervalChange) {
+  for (bool primary : {true, false})
+    for (bool draining : {false, true}) {
+      SCOPED_TRACE(std::to_string(primary) + std::to_string(draining));
+      run([&](rt::Reactor&, Pg& pg) -> rt::Task<void> {
+        co_await pg.locks["a"].lock();
+        if (draining) pg.dispatch({1, "a"});
+        rt::spawn(pg.scrub("a", "b", 1ms));
+        if (!draining) {
+          co_await pg.sleep(20us);
+          pg.dispatch({1, "a"});
+        }
+        pg.dispatch({2, "a"});
+        pg.when["map"] = [&] { pg.dispatch({3, "a"}); };
+        pg.new_interval(primary);
+        if (!primary) pg.new_interval(true);
+        pg.activate();
+        pg.dispatch({4, "a"});
+        pg.locks["a"].unlock();
+        co_await pg.sleep(5ms);
+        pg.dispatch({5, "a"});
+        co_await pg.sleep(1ms);
+        // Not primary for a while: the clients send 1 to 3 again.
+        EXPECT_EQ(pg.ran["a"], primary ? Ids({1, 2, 3, 4, 5}) : Ids({4, 5}));
+        EXPECT_EQ(pg.scrubbed, draining ? 0 : 1);
+      });
+    }
+}
+
+// The chunk ends while the PG may not serve, or the object is missing.
+TEST(Scrub, OtherWaitsAtTheEndOfTheChunk) {
+  for (bool laggy : {false, true})
+    run([&](rt::Reactor&, Pg& pg) -> rt::Task<void> {
+      rt::spawn(pg.scrub("a", "b", 1ms));
+      pg.dispatch({1, "a"});
+      if (laggy) pg.laggy = true;
+      else pg.missing = pg.unfound = {"a"};
+      pg.dispatch({2, "a"});
+      co_await pg.sleep(2ms);
+      pg.dispatch({3, "a"});
+      EXPECT_EQ(pg.ran["a"], Ids());
+      pg.unfound.clear();
+      if (laggy) pg.activate();
+      else co_await pg.recover("a");
+      co_await pg.sleep(1ms);
+      EXPECT_EQ(pg.ran["a"], Ids({1, 2, 3}));
+    });
+}
+
+// The interval changes during a read's repair (or a write's): it starts again
+// before the later ones.
+TEST(Scrub, IntervalChangeDuringARepair) {
+  for (bool read : {true, false})
+    for (bool scrub : {false, true})
+      run([&](rt::Reactor&, Pg& pg) -> rt::Task<void> {
+        pg.damaged = {"a"};
+        pg.dispatch({1, "a", read});
+        pg.dispatch({2, "a"});
+        if (scrub) rt::spawn(pg.scrub("a", "b", 1ms));
+        co_await pg.sleep(20us);
+        pg.dispatch({3, "a"});
+        pg.new_interval(true);
+        pg.dispatch({4, "a"});
+        pg.activate();
+        co_await pg.until([&] { return pg.answered.size() == 4; });
+        EXPECT_EQ(pg.ran["a"], Ids({1, 2, 3, 4}));
+      });
+}
+
+TEST(Scrub, AnyIn) {
+  Held h;
+  EXPECT_TRUE(h.any_in("a", "z").empty());
+  for (auto o : {"a", "b", "c"}) h.hold(o, Op{1, o, false, nullptr, 1});
+  const std::string d = "d";
+  Held::Running r(9, d);
+  h.begin(r);
+  h.interval_change();  // d is waited for, but none is held for it
+  using Names = std::vector<std::string>;
+  EXPECT_EQ(h.any_in("a", "z"), Names({"a", "b", "c"}));
+  EXPECT_EQ(h.any_in("a", "c"), Names({"a", "b"}));
+  EXPECT_EQ(h.any_in("aa", "b"), Names());
+  EXPECT_EQ(h.any_in("b", "b"), Names());
+}
+
 // Anything in any order: the ops on each object run once each, as they came.
 TEST(HeldModel, RandomSteps) {
+  int scrubbed = 0;
   for (unsigned seed = 0; seed < 40; ++seed) {
     SCOPED_TRACE(seed);
     run([&](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
@@ -791,9 +1151,9 @@ TEST(HeldModel, RandomSteps) {
       };
       for (int step = 0; step < 5000; ++step) {
         const auto o = names[rng() % names.size()];
-        for (auto s : {"commit", "released", "unlocked", "active", "map"})
+        for (auto s : {"commit", "released", "unlocked", "active", "map", "scrubbed"})
           if (rng() % 2) pg.when[s] = [&, o] { send(o); };
-        auto what = rng() % 12;
+        auto what = rng() % 14;
         if (healthy && (what < 2 || what == 4)) what = 8;
         switch (what) {
           case 0: pg.missing.insert(o); break;
@@ -804,6 +1164,11 @@ TEST(HeldModel, RandomSteps) {
           case 5: if (!pg.active || pg.laggy) pg.activate(); break;
           case 6: co_await pg.sleep(std::chrono::microseconds(rng() % 300)); break;
           case 7: pg.new_interval(true, rng() % 4); break;
+          case 12: pg.damaged.insert(o); break;
+          case 13:
+            if (!pg.range_done)
+              rt::spawn(pg.scrub(o, rng() % 2 ? "z" : o + "a", std::chrono::microseconds(rng() % 200)));
+            break;
           default: send(o);
         }
       }
@@ -813,15 +1178,17 @@ TEST(HeldModel, RandomSteps) {
       for (auto& o : names) co_await pg.recover(o);
       size_t n = 0;
       for (auto& o : names) n += sent[o].size();
-      for (int i = 0; i < 1000 && pg.answered.size() < n; ++i) co_await pg.sleep(20ms);
+      co_await pg.until([&] { return pg.answered.size() >= n; });
       EXPECT_EQ(pg.answered.size(), n);  // each once
       for (auto& o : names) {
         const auto [a, b] = std::mismatch(pg.ran[o].begin(), pg.ran[o].end(), sent[o].begin(), sent[o].end());
         EXPECT_TRUE(pg.ran[o] == sent[o]) << o << ": differ at " << a - pg.ran[o].begin() << " of "
                                           << sent[o].size() << ", " << pg.ran[o].size() << " ran";
       }
+      scrubbed += pg.scrubbed;
     });
   }
+  EXPECT_GT(scrubbed, 1000);
 }
 
 }  // namespace

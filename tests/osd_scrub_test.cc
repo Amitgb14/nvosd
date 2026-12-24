@@ -1,5 +1,9 @@
 #include <gtest/gtest.h>
 
+#include <iterator>
+#include <set>
+#include <vector>
+
 #include "osd/scrub_compare.h"
 
 using namespace nvosd::osd;
@@ -87,6 +91,77 @@ TEST(Scrub, ReadErrorTravelsInTheScrubMap) {
   auto p = bl.cbegin();
   got.decode(p);
   EXPECT_TRUE(sig_of(got, o, true).read_error);
+}
+
+// ---- the ends of the chunks
+
+hobject_t name(int o, snapid_t snap = CEPH_NOSNAP) {
+  char n[8];
+  snprintf(n, sizeof n, "o%04d", o);
+  return hobject_t(object_t(n), "", snap, 7, 1, "");  // one hash: in the order of their names
+}
+const hobject_t kPgBegin(object_t(), "", 0, 0, 1, ""), kPgEnd(object_t(), "", 0, 0, 2, "");  // the pool's only PG
+
+// The chunks of a PG whose objects have so many clones each, as scrub_loop makes
+// them. Each covers whole objects, and together they cover each once.
+std::vector<size_t> chunks(const std::vector<int>& clones) {
+  std::set<hobject_t> names;
+  for (size_t o = 0; o < clones.size(); ++o) {
+    names.insert(name(o));
+    for (int c = 1; c <= clones[o]; ++c) names.insert(name(o, c));
+  }
+  std::vector<size_t> sizes;
+  size_t seen = 0;
+  for (hobject_t start = kPgBegin; start < kPgEnd;) {
+    // Store::list(start, pg_end, 64, &next)
+    auto b = names.lower_bound(start), it = b;
+    for (int n = 0; n < 64 && it != names.end(); ++n) ++it;
+    const hobject_t end = chunk_end(b == names.end() ? start : *b, it == names.end() ? kPgEnd : *it, kPgEnd);
+    EXPECT_TRUE(start < end && !(kPgEnd < end));
+    if (!(start < end)) break;
+    auto e = names.lower_bound(end);
+    sizes.push_back(std::distance(b, e));
+    seen += sizes.back();
+    if (e != names.end() && e != names.begin()) {
+      EXPECT_NE(std::prev(e)->get_head(), e->get_head());
+    }
+    for (size_t o = 0; o < clones.size(); ++o) {  // a clone made meanwhile: where its head is
+      auto in = [&](const hobject_t& h) { return !(h < start) && h < end; };
+      EXPECT_EQ(in(name(o)), in(name(o, 1)));
+      EXPECT_EQ(in(name(o)), in(name(o, 1000000)));
+    }
+    start = end;
+  }
+  EXPECT_EQ(seen, names.size());
+  return sizes;
+}
+using Sizes = std::vector<size_t>;
+
+TEST(ScrubChunk, NoClones) {
+  EXPECT_EQ(chunks({}), Sizes({0}));
+  EXPECT_EQ(chunks({0}), Sizes({1}));
+  EXPECT_EQ(chunks(std::vector<int>(63)), Sizes({63}));
+  EXPECT_EQ(chunks(std::vector<int>(64)), Sizes({64}));
+  EXPECT_EQ(chunks(std::vector<int>(65)), Sizes({64, 1}));
+  EXPECT_EQ(chunks(std::vector<int>(128)), Sizes({64, 64}));
+}
+TEST(ScrubChunk, TheLimitIsAmongAnObjectsClones) {
+  std::vector<int> v(63);  // 63 names, then an object of 2, 3, ...
+  for (int c : {1, 2, 62, 63}) {
+    v.resize(63);
+    v.push_back(c);
+    EXPECT_EQ(chunks(v), Sizes({63, size_t(c) + 1})) << c;
+  }
+  EXPECT_EQ(chunks({61, 1, 0}), Sizes({64, 1}));  // it ends with the head, as it is
+}
+TEST(ScrubChunk, OneObjectWithMoreClonesThanAChunk) {
+  EXPECT_EQ(chunks({62}), Sizes({63}));
+  EXPECT_EQ(chunks({63}), Sizes({64}));
+  // The last object of the PG: an empty chunk follows.
+  EXPECT_EQ(chunks({64}), Sizes({65, 0}));
+  EXPECT_EQ(chunks({1000}), Sizes({1001, 0}));
+  EXPECT_EQ(chunks({0, 1000, 0}), Sizes({1, 1001, 1}));
+  EXPECT_EQ(chunks({64, 64, 64}), Sizes({65, 65, 65, 0}));
 }
 
 }  // namespace

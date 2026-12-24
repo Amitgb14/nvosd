@@ -162,7 +162,7 @@ rt::Task<bool> PG::repair_unreadable(hobject_t o, bool in_write) {
   auto live = [&] { return *alive && gen == rec_gen_; };
   // Scrub compares the object as it is: as a write does, wait until it is
   // done with it. (For an op that writes, it waits already.)
-  while (!in_write && scrub_blocks(o)) {
+  while (!in_write && repair_must_wait(o)) {
     co_await wait_scrub_range();
     if (!live()) co_return false;
   }

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Resent writes, for m4-check.sh (runs in the test cluster's mon container):
-#   m4-resend.py POOL OBJECT append|check|mixed|stream
+#   m4-resend.py POOL OBJECT append|check|mixed|stream|scrub
 # Queues writes on one object while one of its replicas is stalled, cuts
 # this client's connections to the OSDs twice, so that librados sends them
 # all again, and checks that each was applied exactly once, in order.
@@ -11,11 +11,13 @@
 #   stream  both in turn, for 6 s without a break, and no connection is cut:
 #           for an interval change meanwhile. The client asks for the newest map
 #           all the time, so that it has the new one before the OSD does
+#   scrub   as stream, without that, for 12 s: for scrubs meanwhile. Now and
+#           then it asks for the object's size: that of all writes before
 import atexit, json, os, socket, sys, threading, time
 import rados
 
 pool, name, kind = sys.argv[1:4]
-STREAM = kind == "stream"
+STREAM = kind in ("stream", "scrub")
 N = 100000 if STREAM else 40  # more than the OSD lets commit at once on one object
 c = rados.Rados(conffile="/etc/ceph/ceph.conf")
 # On every way out, before the process takes its memory down: librados' threads
@@ -63,16 +65,16 @@ def newest_map():
 
 
 ports = osd_ports()
-if STREAM:
+if kind == "stream":
     t = threading.Thread(target=newest_map, daemon=True)
     t.start()
     atexit.register(lambda: (stop.set(), t.join()))  # before the shutdown above
 t0 = time.time()
 START = b"start;"  # the caller has written it
-ops, want = [], START
+ops, want, sizes = [], START, []
 for i in range(N):
     if STREAM:
-        if time.time() > t0 + 6:
+        if time.time() > t0 + (12 if kind == "scrub" else 6):
             break
         time.sleep(0.0005)
     rec = b"%06d;" % i
@@ -84,13 +86,15 @@ for i in range(N):
             op.cmpext(START, 0)
             op.append(rec)
             ops.append(io.operate_aio_write_op(op, name))
+    if kind == "scrub" and i % 10 == 0:
+        ops.append(io.aio_stat(name, lambda _, size, mtime, now=len(want): sizes.append((size, now))))
 cuts = 0
 for _ in range(0 if STREAM else 2):
     time.sleep(0.5)
     cuts += cut(ports)
 waiting = sum(not o.is_complete() for o in ops)
 errs = []
-N = len(ops)
+N = i if STREAM else N
 if not cuts and not STREAM:
     errs.append("no connection to cut")
 if not waiting and not STREAM:
@@ -103,6 +107,10 @@ for i, o in enumerate(ops):
         sys.exit("FAIL write %d did not finish" % i)
     if o.get_return_value() < 0:
         errs.append("write %d: error %d" % (i, o.get_return_value()))
+bad = [(size, now) for size, now in sizes if size != now]
+if bad:
+    errs.append("%d of %d sizes are not those of the writes before; the first: %s, want %d" %
+                (len(bad), len(sizes), *bad[0]))
 got = io.read(name, 1 << 22)
 if got != want:
     recs = got.split(b";")[1:-1]

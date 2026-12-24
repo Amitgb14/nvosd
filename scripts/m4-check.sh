@@ -18,7 +18,9 @@
 #   scrub     deep scrub finds damage made offline on replica copies (data,
 #             xattr, omap, a deleted copy, bytes changed on the disk under
 #             the store; nvosd-store), repair fixes it, a new deep scrub
-#             finds nothing
+#             finds nothing; before that, writes and reads of one object without
+#             a break while its PG is scrubbed again and again, also with interval
+#             changes, keep their order
 #   readerr   the primary's copies of a PG cannot be read (bit rot): log
 #             recovery, backfill and repair use another replica's, and
 #             nothing counts as recovered while there is no good copy
@@ -27,7 +29,7 @@
 #             data (in part, whole, many at once, by a class method, at a
 #             snapshot), and the copy is repaired; an error if no copy is good
 #             or there is no space, and the OSD goes on; also when the source of
-#             a repair hangs. Fills the OSDs, if they are small
+#             a repair hangs, and then writes keep their order. Fills the OSDs, if they are small
 #   absent    the OSD a primary recovers an object from does not have it: the
 #             object is unfound while no other is there, then comes from the
 #             other replica, and the OSD that lacked it gets it too; the same
@@ -348,6 +350,30 @@ if [[ $WHAT == all || $WHAT == scrub ]]; then
   read -r e i < <(scrub_errors)
   [[ $e == 0 && $i == 0 ]] || fail "deep scrub of good data: $e errors, $i inconsistent PGs"
   ok "deep scrub: no errors"
+  # Writes to one object without a break, and reads of its size, while its PG
+  # is scrubbed as often as it can be. Then the same with interval changes.
+  podman cp scripts/m4-resend.py nvosd-mon:/tmp/m4-resend.py
+  for how in alone interval; do
+    o="scrub-$how"
+    read -r pg prim rep < <(c osd map $POOL "$o" | sed 's/.*(\([0-9]*\.[0-9a-f]*\)) -> .*acting (\[\([0-9]*\),\([0-9]*\).*/\1 \2 \3/')
+    podman exec nvosd-mon sh -c "printf 'start;' | rados -p $POOL put $o -" || fail "write of $o"
+    scrubs() { grep -cE "^pg $pg (deep-)?scrub.*: [0-9]+ objects" "build/osd$prim.log" || true; }
+    n=$(scrubs)
+    timeout 100 podman exec nvosd-mon python3 /tmp/m4-resend.py $POOL "$o" scrub &
+    w=$!
+    for ((i = 1; ; i++)); do
+      kill -0 $w 2>/dev/null || break
+      c pg $( ((i % 3)) && echo deep-scrub || echo repair) "$pg" >/dev/null 2>&1 || true
+      [[ $how == interval ]] && ((i % 6 == 0)) && { c osd down "$rep" >/dev/null 2>&1 || true; }
+      sleep 0.3
+    done
+    wait $w || fail "writes during scrubs ($how)"
+    n=$(($(scrubs) - n))
+    [[ $n -ge 3 ]] || fail "only $n scrubs of $pg during the writes"
+    wait_clean 60 || fail "not clean after the writes during scrubs"
+    ok "writes and reads during $n scrubs ($how): in order"
+    podman exec nvosd-mon rados -p $POOL rm "$o"
+  done
   # Damage copies on a replica of PG <pool>.0, offline.
   pg="$(pool_id).0"
   rep=$(c pg map "$pg" | sed 's/.*acting \[\([0-9]*\),\([0-9]*\).*/\2/')
@@ -519,8 +545,12 @@ if [[ $WHAT == all || $WHAT == read ]]; then
   # The source of the repair hangs, until the map has it down: the read is
   # answered in the next interval, from the other one.
   pid=$(cat "build/osd${others[0]}.pid")
+  # So is a write that reads, before the later ones on its object.
   kill -STOP "$pid"
+  RD order order &
+  w=$!
   RD good interval || { kill -CONT "$pid"; fail "a read whose repair the interval change cancelled"; }
+  wait $w || { kill -CONT "$pid"; fail "writes behind one whose repair the interval change cancelled"; }
   c osd dump | grep -q "^osd.${others[0]} down" || { kill -CONT "$pid"; fail "osd.${others[0]} was not marked down"; }
   kill -CONT "$pid"
   tells "restored .*:interval:head from osd.${others[1]}"

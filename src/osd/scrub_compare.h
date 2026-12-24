@@ -12,6 +12,16 @@
 
 namespace nvosd::osd {
 
+// Where a chunk ends whose first name is first, if next is the first one past its
+// limit (pg_end: there is none). Never between an object's clones and its head: writes
+// and snap trim go by the head, also when they make or remove clones. So before
+// the object that next belongs to; or behind it if the chunk has nothing else.
+inline hobject_t chunk_end(const hobject_t& first, const hobject_t& next, const hobject_t& pg_end) {
+  if (!(next < pg_end)) return pg_end;
+  const hobject_t before = next.get_object_boundary();
+  return first < before ? before : next.get_max_object_boundary();
+}
+
 // What must match across copies.
 struct Signature {
   bool exists = false;
