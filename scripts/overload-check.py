@@ -7,7 +7,7 @@
 #   overload-check.py live POOL SECONDS      4 KiB writes, one after another:
 #        how many, and how long the slowest took. Fails if one took over 5 s
 #   overload-check.py stopped POOL CLIENTS SECONDS   each client asks for 1 GiB
-#        in reads of 4 MiB, and is stopped (SIGSTOP) before it reads the
+#        in replies of 4 MiB, data and omap, and is stopped (SIGSTOP) before it reads the
 #        replies. Goes on after SECONDS: every read must come back right
 import os, signal, sys, time
 import rados
@@ -82,6 +82,10 @@ def live():
     os._exit(0)
 
 
+def omap_value(k, n):
+    return b"%08d" % (k * 10000 + n) * 512  # 4 KiB
+
+
 def reader(i):
     c, io = client()
     want = {k: b"%08d" % k * (1 << 19) for k in range(OBJECTS)}
@@ -91,10 +95,21 @@ def reader(i):
         right[n] = data == want[n % OBJECTS]
 
     for n in range(256):
-        asked.append(io.aio_read(f"big.{n % OBJECTS}", 4 << 20, 0, lambda _, data, n=n: came(n, data)))
+        k = n % OBJECTS
+        if n % 4 == 0:  # (these are parts of the OSD's cache)
+            asked.append((n, io.aio_read(f"big.{k}", 4 << 20, 0, lambda _, data, n=n: came(n, data)), None, None))
+        else:  # made for each reply
+            op = io.create_read_op()
+            vals, _ = io.get_omap_vals(op, "", "", 1024)
+            asked.append((n, io.operate_aio_read_op(op, f"big.{k}"), op, vals))
     os.kill(os.getpid(), signal.SIGSTOP)
-    for n, d in enumerate(asked):
+    for n, d, op, vals in asked:
         d.wait_for_complete_and_cb()
+        if op:
+            got = [v for _, v in vals]
+            right[n] = got == [omap_value(n % OBJECTS, j) for j in range(1024)]
+            del got
+            io.release_read_op(op)
         if not right[n]:
             print(f"client {i}: read {n} of big.{n % OBJECTS} gave {d.get_return_value()}")
             return 1
@@ -109,6 +124,11 @@ else:
     c, io = client()
     for k in range(OBJECTS):
         io.write_full(f"big.{k}", b"%08d" % k * (1 << 19))
+        for at in range(0, 1024, 256):
+            with rados.WriteOpCtx() as op:
+                io.set_omap(op, tuple(f"{j:04d}" for j in range(at, at + 256)),
+                            tuple(omap_value(k, j) for j in range(at, at + 256)))
+                io.operate_write_op(op, f"big.{k}")
     io.close()
     c.shutdown()
     pids = fork(int(sys.argv[3]), reader)

@@ -266,6 +266,7 @@ nobody has yet run them from scratch on another machine.
 | Fencing | `scripts/fence-check.sh` | an RBD image's lock is taken over while its owner writes, or wakes up later: none of its writes land in the new owner's data; the same with a lock that an older build stored; ops that wait in the OSD when the blocklist entry comes; every kind of op and entry; a client that reconnects keeps its address and its lock |
 | RBD | `scripts/m3-check.sh` (pools `nvrbd`, `nvsnap`) | librbd, locks, watch/notify, snapshots |
 | Write limits | `scripts/limits-check.sh` | writes that no store's log takes are refused, every OSD stays up; an object with more omap than a log record is recovered, backfilled and scrubbed. Smallest log per core, with room for that object twice: `quickstart.sh --size 6 --cores 16` |
+| Overload | `scripts/overload-check.sh` | 2 GiB of writes for inactive PGs, 4 GiB of replies to clients that do not read: every OSD's memory stays bounded, others are served, no OSD is marked down, and in the end every op is done; also with the caps changed at runtime. By itself: `net_budget_test`, `net_test`, `osd_held_test` |
 | Different logs | `scripts/small-log-check.sh OLD_NVOSD_OSD` | an object that one OSD's log cannot take: backfill, recovery and repair go on with the others. Needs a build from before the limits, and a cluster of `quickstart.sh --size 3 --cores 1` |
 | Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9 of one OSD and of all at once, scrub, a primary with unreadable copies, client reads of damaged copies, a recovery source without the object, resent writes, thrash (with `mon_osd_min_down_reporters` at 1 meanwhile, put back after); every object checked against a model. With `M4_CUT=100` the OSDs also cut the connections between them at random meanwhile |
 | PG log size | `scripts/pg-log-check.sh` (`quickstart.sh --size 2 --cores 8`) | logs of thousands of entries with names of 2 KiB, on the smallest store log: merged by a replica and by a primary, divergent, written while the OSD is killed; and a backfill that removes 9000 objects |
@@ -746,6 +747,45 @@ stopped an OSD in the same way); the removal of a PG or a pool takes 1000 at mos
 `osd_target_transaction_size` says; snap trim is one object with its clones. An
 OSD map is one value: one of more than 16 MiB does not fit in the smallest log and
 stops the OSD (noted on #11).
+
+### Limits for clients
+
+What clients make an OSD hold is limited, however many there are and whatever
+their PGs do. This is for connections of clients only, as their key says: OSDs,
+monitors and managers never wait for clients (`net/msgr2.h`, `ClientLimits`).
+
+| What | Limit | At the limit |
+| --- | --- | --- |
+| Messages received, until they are freed | `osd_client_message_cap` (256) and `osd_client_message_size_cap` (500 MB) for the OSD, all cores; 0: none. Read every second | connections are not read from; first come, first served |
+| Replies a client has not read | 64 MiB for each; for all of a core, its part of the size cap, except those with less than 64 KiB | that client is not read from; a watcher over 64 MiB is closed at the next notify |
+| A client that takes no byte of what is sent to it, or stops in the middle of a message | 60 s | closed |
+| Notifies that wait for watchers | 64 MiB of payloads and answers and 16384 notifies, on each core | the notifier gets EBUSY |
+
+- **The budget** (`net/client_budget.h`). A message takes its share once its
+  frame's preamble has told its size, before there is a buffer for it, and the
+  share goes back when the message is freed: answered, refused, dropped or
+  cancelled, there is no way around it. So an op counts wherever it waits. The
+  data that a read asks for counts from the start. One message larger than the
+  cap gets in when no more than the cap is in use. Each core keeps a small
+  stock of shares, so that cores do not write one counter for every message;
+  when somebody has to wait, all stocks go back.
+- **One PG does not use it all** (`osd/backoff.h`). With half of the budget in
+  use, a client whose op has to wait (for the PG to be active, an object that
+  a shard misses, or a map) is told to keep its ops for that PG or object:
+  Ceph's `MOSDBackoff`. Those held here are dropped. When they can run, or the
+  PG is another OSD's, it is told to go on, and sends all of them again in their
+  order; but only after it has acknowledged the first message, else ops sent
+  before that would get between them. This also keeps room for the messages that
+  held ops wait for: a notify's acks, or the unlock by a lock's owner. Ops that
+  wait for a scrub are held: that ends by itself.
+- **A closed connection** takes its held ops with it, also those that wait for a
+  map that never comes. A client that hangs up while it is not read from is
+  noticed within 2 s, one whose host is gone by TCP keepalive (90 s).
+
+Not limited by this: replies whose size the op does not say (omap, class
+methods), until they are in the send queue; 64 KiB of receive buffer for each
+connection; and what is held for clients that do not know backoffs (older than
+Luminous) can use up the budget, though no more than that.
 
 ### Connections between OSDs
 
