@@ -117,6 +117,7 @@ struct OsdShared {
     epoch_t min_lec = 0;  // 0: no primary PGs
     store::StoreStats store;
     unsigned pgs = 0;
+    bool room = true;  // for usual writes, see Osd::has_usual_room()
     bool valid = false;
   };
   std::mutex report_lock;
@@ -129,9 +130,9 @@ struct OsdShared {
   std::unordered_map<uint64_t, std::weak_ptr<net::Msgr2Conn>> clients;
   std::atomic<uint64_t> reads_repaired{0};  // objects written again for a client's read
   std::atomic<uint64_t> clog_seq{0};  // of our entries in the cluster log
-  // A core dropped a write, or told a primary to send none, for want of room:
-  // the clients wait for the full flag to come and go, so the monitors must
-  // hear of it, also if there is room again by the next report.
+  // A core dropped a write for want of room: the clients wait for the full flag
+  // to come and go, so the monitors must hear of it, also if there is room again
+  // by the next report.
   // This is the epoch of the core's map then (0: none). See FullReport.
   std::atomic<epoch_t> was_full{0};
 };
@@ -181,7 +182,11 @@ class Osd {
   store::Store& store() { return *store_; }
   rt::Mutex& pieces_turn() { return pieces_turn_; }  // for store_pieces()
   // The room this core's store has for one PG's writes, for a repop's reply.
-  int32_t room_result();
+  int32_t room_result() const;
+  // A primary asks if it may send one write that needs `size` bytes, more than
+  // the share of its PG. Yes: they are kept for it until it is here.
+  Large room_for_large(spg_t pgid, uint64_t size);
+  void large_write_came(spg_t pgid) { large_writes_.came(pgid); }
   // With `more` bytes, and what the backfills that have a reservation will
   // bring, is this core's store past the map's backfillfull ratio?
   bool backfill_full(uint64_t more) const;
@@ -269,7 +274,11 @@ class Osd {
   rt::Task<void> beacon_loop();
   rt::Task<void> pg_summary_loop();
   rt::Task<void> stats_loop();      // core 0: the OSD's
-  void send_full_state(double used, nvosd::FullReport* report);
+  void send_full_state(double used, bool room, nvosd::FullReport* report);
+  uint64_t room_left() const;  // in this core's store, for writes
+  // Whether it has room for a write from every PG. If not, the OSD is full.
+  bool has_usual_room() const;
+  LargeWrites<spg_t> large_writes_;
   void say_full();  // the clients wait for the map to show it: OsdShared::was_full
   rt::Task<void> memory_loop();
   rt::Task<void> report_loop();     // every core: its CoreReport
@@ -322,7 +331,7 @@ class Osd {
   // Waits for what checkpoints free, and for the writes on their way to the
   // replicas. *need: for submit_write().
   // dropped: what becomes of it without room (PeerRoom::check()).
-  enum class Room { kYes, kNoneHere, kNoPeer };
+  enum class Room { kYes, kNoneHere, kNoPeer, kTooLarge };
   rt::Task<Room> room_for_write(spg_t spg, epoch_t interval, hobject_t oid, ObjectStore::Transaction& t,
                                 bool dropped, store::Need* need);
   rt::Task<int> do_ops(PG& pg, MOSDOp& op, std::shared_ptr<net::Msgr2Conn> conn, WriteOut* out);

@@ -764,7 +764,12 @@ void PG::handle_repop_reply(ceph::ref_t<MOSDRepOpReply> m) {
   if (!(m->ack_type & CEPH_OSD_FLAG_ONDISK)) return;
   if (m->map_epoch >= ps_.get_info().history.same_interval_since) {
     peer_room_.told(m->from, m->result, std::chrono::steady_clock::now());
-    if (m->get_tid() == 0) wake_writes();  // the answer to ask_for_room()
+    if (m->get_tid() == 0) {  // the answer to ask_for_room()
+      const eversion_t l = m->get_last_complete_ondisk();
+      if (l.epoch > 0 && l.epoch <= epoch_t(Large::kNever))
+        peer_room_.told_large(m->from, Large(l.epoch), l.version, std::chrono::steady_clock::now());
+      wake_writes();
+    }
   }
   if (g_lat_enabled) {
     if (auto it = repops_.find(m->get_tid()); it != repops_.end())
@@ -803,23 +808,26 @@ PeerRoom<pg_shard_t>::Go PG::peers_have_room(const hobject_t& oid, uint64_t size
     if (s == whoami_ || !should_send_op(s, oid)) continue;  // (such gets a log entry only)
     const bool full = map->exists(s.osd) && (map->get_state(s.osd) & CEPH_OSD_FULL);
     const auto r = peer_room_.check(s, size, full, dropped, now);
-    if (r == Go::kNoRoom) return r;
+    if (r == Go::kNoRoom || r == Go::kTooLarge) return r;
     if (r != Go::kWait) continue;
     go = r;
-    if (peer_room_.ask(s, full, now)) ask_for_room(s);
+    if (peer_room_.ask(s, size, peer_room_.first_in_line(*place), full, now)) ask_for_room(s, size);
   }
   if (!peer_room_.first_in_line(*place)) go = Go::kWait;
   if (go == Go::kWait && *place == 0) *place = peer_room_.stand_in_line();
   return go;
 }
-// A write the replica has long had, version 0: it does nothing but answer, as
-// for one that is sent again (handle_repop); so does an older nvosd-osd.
-// (ceph-osds are not in a PG with us: refuse_mixed().)
-void PG::ask_for_room(pg_shard_t peer) {
+// A write of version 0: the replica does nothing but answer. An older nvosd-osd
+// does too, as for one that is sent again.
+// (ceph-osds are not in a PG with us: refuse_mixed().) size: of the write that
+// waits. It goes as the version to trim to, which nobody looks at here; what is
+// said of a large one comes back as the last complete one.
+void PG::ask_for_room(pg_shard_t peer, uint64_t size) {
   Repop r;
   r.tid = 0;  // of no write
   r.epoch = get_osdmap_epoch();
   r.lpr = ps_.get_last_peering_reset();
+  r.trim_to = eversion_t(0, size);
   ObjectStore::Transaction().encode(r.txn_p, r.txn_d, ps_.get_min_peer_features());
   ceph::encode(std::vector<pg_log_entry_t>(), r.logbl);
   osd_.send_to_osd(peer.osd, make_repop(r, peer));
@@ -892,6 +900,12 @@ void PG::handle_repop(ceph::ref_t<MOSDRepOp> m) {
   if (deleted_ || m->map_epoch < ps_.get_info().history.same_interval_since) return;  // old interval
   int primary = m->get_source().num();
   if (ps_.get_primary().osd != primary) return;
+  if (m->version == eversion_t()) {  // ask_for_room()
+    const uint64_t size = m->pg_trim_to.version;
+    const Large l = size > kPeerWrite ? osd_.room_for_large(pgid_, size) : Large::kNone;
+    reply_repop(m, eversion_t(epoch_t(l), size));
+    return;
+  }
   // Resent after a reset of a connection without a session: in flight here (its reply follows its
   // commit) or done.
   if (m->version <= ps_.get_info().last_update) {
@@ -945,6 +959,7 @@ void PG::handle_repop(ceph::ref_t<MOSDRepOp> m) {
     PG* pg = osd->find_pg(pgid);
     if (!pg) return;
     pg->replica_inflight_.erase(v);
+    osd->large_write_came(pgid);
     if (pg->ps_.get_info().history.same_interval_since != interval) return;
     pg->ps_.update_last_complete_ondisk(lc);
     auto c0 = ceph_clock_now();

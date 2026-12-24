@@ -14,6 +14,10 @@
 // small the write and however long ago that was; nor does one that has not said
 // a thing in this interval. Each would be committed from the reserve, and in the
 // end that is gone too. The primary asks it, with a message that writes nothing.
+//
+// One write that needs more than its PG's share, and more than kPeerWrite, is
+// asked for by itself: the replica keeps the room for it (LargeWrites), or says
+// that it has none.
 #pragma once
 
 #include <algorithm>
@@ -38,35 +42,78 @@ inline bool room_from_result(int32_t result, uint64_t* bytes) {
   *bytes = result == 1 ? 0 : std::max<uint64_t>(uint64_t(result - 2) << 16, 1);
   return true;
 }
-// A write that comes from every PG at once must still fit, up to this size:
-// RBD's, CephFS's and RGW's objects are written in pieces no larger.
-inline constexpr uint64_t kPeerWrite = 4 << 20;
-// The share of one of `pgs` PGs, of a store of `size` bytes that is `fullness`
-// full and takes `slack` more in commits that nobody can refuse. All shares are
-// a quarter of what is left: a PG goes by what it heard last, when there was
-// more, and the others have used theirs since.
-inline uint64_t room_share(double fullness, double failsafe, uint64_t size, uint64_t slack, size_t pgs) {
+// A write that comes from every PG at once must still fit, up to this size, by
+// what it needs: RBD's, CephFS's and RGW's objects are written in pieces of 4 MiB
+// at most.
+inline constexpr uint64_t kPeerWrite = (4 << 20) + (512 << 10);
+// What a store of `size` bytes, with `pgs` PGs, that is `fullness` full and takes
+// `slack` more in commits that nobody can refuse, has for writes.
+inline uint64_t room_left(double fullness, double failsafe, uint64_t size, uint64_t slack, size_t pgs) {
   double end = std::min(failsafe, 1.0);
   pgs = std::max<size_t>(1, pgs);
   const double most = double(pgs * kPeerWrite), kept = (1 - end) * double(size) + double(slack);
   // (Not much earlier on a small store with very many PGs: it would hold nothing.)
   if (most > kept) end -= std::min((most - kept) / double(size), end / 5);
   const double left = (end - fullness) * double(size);
-  return left <= 0 ? 0 : uint64_t(left) / (4 * pgs);
+  return left <= 0 ? 0 : uint64_t(left);
 }
+// The share of one PG. All are a quarter of what is left: a PG goes by what it
+// heard last, when there was more, and the others have used theirs since.
+inline uint64_t room_share(double fullness, double failsafe, uint64_t size, uint64_t slack, size_t pgs) {
+  return room_left(fullness, failsafe, size, slack, pgs) / (4 * std::max<size_t>(1, pgs));
+}
+
+// What a replica says of one large write.
+enum class Large : uint32_t {
+  kNone = 0,
+  kYes,    // the room is kept for it, for a while
+  kLater,  // others have it now
+  kNever,  // there is not so much
+};
+// As a replica: the large writes of its PGs that are to come. They get half of
+// what is left at most.
+template <typename Pg>
+class LargeWrites {
+ public:
+  using Time = std::chrono::steady_clock::time_point;
+  // Longer than the primary goes by the answer (PeerRoom::kFresh), with the way
+  // here and back.
+  static constexpr auto kKeep = std::chrono::seconds(10);
+
+  Large ask(const Pg& pg, uint64_t size, uint64_t left, Time now) {
+    std::erase_if(kept_, [&](auto& k) { return k.first == pg || now >= k.second.until; });
+    if (size > left / 2) return Large::kNever;
+    uint64_t others = 0;
+    for (auto& [p, k] : kept_) others += k.size;
+    if (others > left / 2 - size) return Large::kLater;
+    kept_[pg] = {size, now + kKeep};
+    return Large::kYes;
+  }
+  // A write of the PG is in the store: this one, as it goes alone.
+  void came(const Pg& pg) { kept_.erase(pg); }
+  size_t size() const { return kept_.size(); }
+
+ private:
+  struct Kept {
+    uint64_t size;
+    Time until;
+  };
+  std::map<Pg, Kept> kept_;
+};
 
 // A write there is no room for: dropped if the client sends it again when the
 // full flags change, as past the failsafe ratio (full_state.h). The OSD whose
-// store it is tells the monitors that it is full, also if its store is far from
-// it and only this write needs more: they set the flags, and clear them again.
+// store it is tells the monitors that it is full: they set the flags, and clear
+// them again. But if only the size of this one is in the way, it gets ENOSPC: the
+// flags would hold up all the others, for a write that comes back to the same.
 struct NoRoom {
   FullAction action;
   bool say_full;  // this OSD is to report itself full
 };
-// here: our own store has none, else a replica's. could_fit: it would have some
-// if it were empty.
-inline NoRoom no_room(bool here, bool could_fit, float failsafe, unsigned op_flags) {
-  const auto a = could_fit ? full_action(1, failsafe, true, false, op_flags) : FullAction::kEnospc;
+// here: our own store has none, else a replica's. only_large: a usual write has
+// room there, or this one would not fit an empty store.
+inline NoRoom no_room(bool here, bool only_large, float failsafe, unsigned op_flags) {
+  const auto a = !only_large ? full_action(1, failsafe, true, false, op_flags) : FullAction::kEnospc;
   return {a, here && a == FullAction::kDrop};
 }
 
@@ -84,12 +131,14 @@ class PeerRoom {
     kYes,
     kWait,    // a little, or for an answer
     kNoRoom,
+    kTooLarge,  // there is room, but not for this one
   };
 
   void sent(const Peer& p, uint64_t size) {
     auto& s = peers_[p];
     s.inflight += size;
     ++s.n;
+    s.large = Large::kNone;  // (it was this one's, or this one took of it)
   }
   void acked(const Peer& p, uint64_t size) {
     auto it = peers_.find(p);
@@ -102,6 +151,14 @@ class PeerRoom {
     s.heard = true;
     s.says = room_from_result(result, &s.room);
     s.at = now;
+  }
+  // The answer to ask(), for one large write.
+  void told_large(const Peer& p, Large l, uint64_t size, Time now) {
+    auto& s = peers_[p];
+    s.large = l;
+    s.large_size = size;
+    s.large_at = now;
+    if (l != Large::kLater) s.asked = false;  // the next question need not wait
   }
   // The interval is over: nothing is in flight, and all may be different.
   void clear() {
@@ -119,12 +176,22 @@ class PeerRoom {
     if (s.heard && !s.says) return Go::kYes;
     if (unsure(s, full, now)) return Go::kWait;
     if (!s.room) return full || !dropped ? Go::kNoRoom : Go::kWait;
+    if (large(s, size)) {
+      const Large l = large_answer(s, size, now);
+      if (l == Large::kNever) return Go::kTooLarge;
+      return s.n == 0 && l == Large::kYes ? Go::kYes : Go::kWait;
+    }
     return s.n == 0 || (fresh(s, now) && s.inflight + size <= s.room) ? Go::kYes : Go::kWait;
   }
-  // After a kWait: is p to be asked now how much room it has? (Then do.)
-  bool ask(const Peer& p, bool full, Time now) {
+  // After a kWait: is p to be asked now how much room it has, and for this write
+  // if it is large? (Then do.) first: in the line, see below.
+  bool ask(const Peer& p, uint64_t size, bool first, bool full, Time now) {
     auto& s = peers_[p];
-    if (!unsure(s, full, now)) return false;
+    const bool for_large = s.heard && s.says && first && s.n == 0 && large(s, size) &&
+                           (large_answer(s, size, now) == Large::kNone || s.large == Large::kLater);
+    if (!unsure(s, full, now) && !for_large) return false;
+    if (for_large && !s.asked_large) s.asked = false;  // (not what the last question was about)
+    s.asked_large = for_large;
     if (s.asked && now - s.asked_at < kAskAgain) return false;
     s.asked = true;
     s.asked_at = now;
@@ -152,9 +219,19 @@ class PeerRoom {
     Time at{};
     uint64_t inflight = 0;  // bytes of the writes it has not acked
     unsigned n = 0;         // how many
-    bool asked = false;
+    bool asked = false, asked_large = false;
     Time asked_at{};
+    Large large = Large::kNone;  // the last answer for a large write, and its size
+    uint64_t large_size = 0;
+    Time large_at{};
   };
+  // More than the peer has said it takes.
+  static bool large(const State& s, uint64_t size) { return size > std::max(s.room, kPeerWrite); }
+  static Large large_answer(const State& s, uint64_t size, Time now) {
+    if (now - s.large_at > kFresh) return Large::kNone;
+    if (s.large == Large::kNever ? size < s.large_size : size > s.large_size) return Large::kNone;
+    return s.large;
+  }
   static bool fresh(const State& s, Time now) { return s.heard && now - s.at <= kFresh; }
   // It has said nothing yet; or it said "full", or the map does, and that is old.
   static bool unsure(const State& s, bool full, Time now) {

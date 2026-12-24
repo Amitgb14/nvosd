@@ -798,6 +798,7 @@ rt::Task<void> Osd::report_loop() {
     }
     r.store = store_->stats();
     r.pgs = pgs_.size();
+    r.room = has_usual_room();
     r.valid = true;
     std::lock_guard l(sh_.report_lock);
     sh_.reports[shard_] = std::move(r);
@@ -808,6 +809,7 @@ rt::Task<void> Osd::report_loop() {
 rt::Task<void> Osd::stats_loop() {
   uint64_t seq = 0;
   double used = 0;
+  bool room = true;
   uint64_t reread_told = 0;
   nvosd::FullReport full_report;
   while (!stopping_) {
@@ -826,6 +828,7 @@ rt::Task<void> Osd::stats_loop() {
       std::lock_guard l(sh_.report_lock);
       double free_frac = 1;
       uint64_t reread = 0;
+      room = true;
       for (auto& r : sh_.reports) {
         if (!r.valid) continue;
         for (auto& [pgid, st] : r.pg_stat) m->pg_stat[pgid] = st;
@@ -834,6 +837,7 @@ rt::Task<void> Osd::stats_loop() {
         os.num_pgs += r.pgs;
         reread += r.store.reread_ok;
         free_frac = std::min(free_frac, 1 - r.store.fullness);
+        room = room && r.room;
       }
       os.statfs.available = uint64_t(free_frac * os.statfs.total);
       os.statfs.allocated = os.statfs.total - os.statfs.available;
@@ -845,7 +849,7 @@ rt::Task<void> Osd::stats_loop() {
         reread_told = reread;
       }
     }
-    send_full_state(used, &full_report);
+    send_full_state(used, room, &full_report);
     os.up_from = up_epoch_;
     os.seq = (uint64_t(up_epoch_) << 32) | seq;
     os.num_osds = 1;
@@ -859,13 +863,13 @@ rt::Task<void> Osd::stats_loop() {
 // map then carries it: health warnings, and the pools' full flags that stop
 // clients' writes with an answer (without them, writes past the failsafe
 // ratio are dropped and the clients only wait). See FullReport.
-void Osd::send_full_state(double used, nvosd::FullReport* report) {
+void Osd::send_full_state(double used, bool room, nvosd::FullReport* report) {
   report->must_show(sh_.was_full.exchange(0));
   if (!map_ || !map_->exists(cfg_.whoami)) return;
   const unsigned by_use = nvosd::full_state(used, map_->get_nearfull_ratio(), map_->get_backfillfull_ratio(),
                                             map_->get_full_ratio(), cct_->_conf->osd_failsafe_full_ratio);
   const unsigned before = report->sent();
-  const auto send = report->next(by_use, nvosd::full_bits(map_->get_state(cfg_.whoami)), map_->get_epoch(),
+  const auto send = report->next(by_use, room, nvosd::full_bits(map_->get_state(cfg_.whoami)), map_->get_epoch(),
                                  rt::Clock::now());
   if (report->sent() != before) {
     std::set<std::string> ss;
@@ -2016,7 +2020,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // on every one of them must commit it. No wait from there to submit_write.
   store::Need need;
   if (r >= 0 && w.writes) {
-    const bool dropped = no_room(false, true, cct_->_conf->osd_failsafe_full_ratio, op->get_flags()).action ==
+    const bool dropped = no_room(false, false, cct_->_conf->osd_failsafe_full_ratio, op->get_flags()).action ==
                          nvosd::FullAction::kDrop;
     const Room got = co_await room_for_write(spg, interval, oid, w.t, dropped, &need);
     // The last time it waited before its write is in the log.
@@ -2026,7 +2030,9 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
       co_return;
     }
     if (got != Room::kYes) {
-      const NoRoom no = no_room(got == Room::kNoneHere, store_->could_fit(need), cct_->_conf->osd_failsafe_full_ratio,
+      const bool only_large = got == Room::kTooLarge || !store_->could_fit(need) ||
+                              (got == Room::kNoneHere && need.size() > kPeerWrite && has_usual_room());
+      const NoRoom no = no_room(got == Room::kNoneHere, only_large, cct_->_conf->osd_failsafe_full_ratio,
                                 op->get_flags());
       if (no.say_full) say_full();
       if (no.action == nvosd::FullAction::kDrop) {
@@ -2132,11 +2138,23 @@ void Osd::say_full() {
   for (epoch_t was = sh_.was_full; was < e && !sh_.was_full.compare_exchange_weak(was, e);) {}
 }
 
-int32_t Osd::room_result() {
-  const uint64_t room = room_share(store_->fullness(), nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio),
-                                   store_->data_size(), store_->slack(), pgs_.size());
-  if (room == 0) say_full();
-  return room_to_result(room);
+uint64_t Osd::room_left() const {
+  return osd::room_left(store_->fullness(), nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio),
+                        store_->data_size(), store_->slack(), pgs_.size());
+}
+int32_t Osd::room_result() const { return room_to_result(room_left() / (4 * std::max<size_t>(1, pgs_.size()))); }
+
+bool Osd::has_usual_room() const {
+  store::Need n;
+  n.blocks = kPeerWrite / 4096;
+  return room_left() / (4 * std::max<size_t>(1, pgs_.size())) > 0 && store_->has_room(n);
+}
+
+Large Osd::room_for_large(spg_t pgid, uint64_t size) {
+  store::Need n;
+  n.blocks = size / 4096;
+  if (!store_->has_room(n)) return Large::kNever;
+  return large_writes_.ask(pgid, size, room_left(), rt::Clock::now());
 }
 
 bool Osd::backfill_full(uint64_t more) const {
@@ -2177,6 +2195,7 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
     need->set_log(pg->log_to_trim());
     const Go go = need->frees() ? Go::kYes : pg->peers_have_room(oid, need->size(), dropped, &place);
     if (go == Go::kNoRoom) co_return done(Room::kNoPeer);
+    if (go == Go::kTooLarge) co_return done(Room::kTooLarge);
     if (go == Go::kWait) {
       co_await pg->wait_for_peers();
       continue;

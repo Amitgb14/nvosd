@@ -78,22 +78,38 @@ inline unsigned full_bits(unsigned osd_state) {
   return 0;
 }
 
-// What to tell the monitors, and when. A dropped write waits for the map to say
-// that this OSD is full, and no longer: so "full" is said until the map has
-// shown it, whatever the store has room for by then, and if messages are lost.
+// What to tell the monitors, and when. Each change is a new OSD map for the whole
+// cluster, and when the flag goes all clients send the writes again that waited.
+//  - As long as a store has no room for a usual write the OSD is full, whatever
+//    part of it is used; and a little longer, so that the flag does not come and
+//    go with every checkpoint.
+//  - A dropped write waits for the map to say that this OSD is full, and no
+//    longer: so "full" is said until the map has shown it, whatever there is room
+//    for by then, and if messages are lost. If that comes back and back, it stays
+//    longer each time.
 class FullReport {
  public:
   using Time = std::chrono::steady_clock::time_point;
-  static constexpr auto kAgain = std::chrono::seconds(2);
+  static constexpr auto kAgain = std::chrono::seconds(2);  // a message can be lost
+  static constexpr auto kCalm = std::chrono::seconds(5);   // of room, before it is said
+  static constexpr auto kLongest = std::chrono::seconds(32), kForget = std::chrono::seconds(60);
 
   // A write was dropped with the map at `epoch`. (0: nothing.)
   void must_show(uint32_t epoch) { show_from_ = std::max(show_from_, epoch); }
 
-  // Now and then. by_use: the state the store's use gives. have: the map's, in
-  // `epoch`. The state to send, if any.
-  std::optional<unsigned> next(unsigned by_use, unsigned have, uint32_t epoch, Time now) {
-    if (show_from_ && have == CEPH_OSD_FULL && epoch >= show_from_) show_from_ = 0;
-    const unsigned want = show_from_ ? CEPH_OSD_FULL : by_use;
+  // Now and then. by_use: the state the store's use gives. room: for usual writes
+  // on every core. have: the map's state, in `epoch`. The state to send, if any.
+  std::optional<unsigned> next(unsigned by_use, bool room, unsigned have, uint32_t epoch, Time now) {
+    if (!room) until_ = std::max(until_, now + kCalm);
+    if (show_from_ && have == CEPH_OSD_FULL && epoch >= show_from_) {
+      show_from_ = 0;
+      hold_ = shown_ && now - shown_at_ < kForget ? std::clamp<Time::duration>(2 * hold_, std::chrono::seconds(1), kLongest)
+                                                  : Time::duration::zero();
+      shown_ = true;
+      shown_at_ = now;
+      until_ = std::max(until_, now + hold_);
+    }
+    const unsigned want = show_from_ || !room || now < until_ ? CEPH_OSD_FULL : by_use;
     if (want == have) {
       sent_ = want;
       return std::nullopt;
@@ -107,6 +123,10 @@ class FullReport {
 
  private:
   uint32_t show_from_ = 0;  // the map has yet to show "full", in this epoch or later
+  bool shown_ = false;      // for a dropped write, and when
+  Time shown_at_{};
+  Time::duration hold_{};
+  Time until_{};
   unsigned sent_ = 0;
   Time at_{};
 };
