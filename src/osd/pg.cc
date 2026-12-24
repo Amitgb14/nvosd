@@ -285,7 +285,7 @@ void PG::dispatch(PeeringCtx& ctx) {
   for (auto& [osd, msgs] : ctx.message_map)
     for (auto& m : msgs) osd_.send_to_osd(osd, m);
   ctx.message_map.clear();
-  if (!ctx.transaction.empty()) osd_.queue_transaction(*this, std::move(ctx.transaction));
+  if (!ctx.transaction.empty()) osd_.queue_transaction(*this, std::move(ctx.transaction), {}, nullptr, true);
   ctx.reset_transaction();
 }
 
@@ -315,6 +315,11 @@ void PG::prepare_write(pg_info_t& info, pg_info_t& last_written_info,
                                 last_written_info, past_intervals, dirty_big_info,
                                 need_write_epoch, true, nullptr, this);
     ceph_assert(r == 0);
+  }
+  // Its removal took the log off the disk, and a new interval has ended the removal.
+  if (log_dropped_ && !ps_.is_deleting()) {
+    log_dropped_ = false;
+    pglog.mark_log_for_rewrite();
   }
   auto w0 = std::chrono::steady_clock::now();
   pglog.write_log_and_missing(t, &km, coll_t(pgid_), pgmeta_oid_,

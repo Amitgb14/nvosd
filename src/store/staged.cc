@@ -116,6 +116,10 @@ class StagedCommit {
     co_return 0;
   }
 
+  static Txn join(std::vector<Txn> txns, const ghobject_t& meta,
+                  const std::vector<std::pair<std::string, std::string>>& ranges,
+                  const std::function<void(const std::string&, ceph::bufferlist&)>& edit);
+
   // Removes the objects on the list, then the list, and gives meta its guard back.
   rt::Task<int> work_off(ghobject_t list) {
     size_t most = SIZE_MAX;  // objects at a time
@@ -187,6 +191,10 @@ class StagedCommit {
       if (r == -ENOSPC && objects.size() > 1) {
         most = objects.size() / 2;
         continue;
+      }
+      if (r == -ENOSPC && how_.again) {
+        const bool again = co_await how_.again();
+        if (again) continue;
       }
       if (r < 0) co_return r;
       if (!more) co_return 0;
@@ -407,6 +415,39 @@ class StagedCommit {
   Txn rest_;
   std::function<void()> on_applied_;
 };
+
+Txn StagedCommit::join(std::vector<Txn> txns, const ghobject_t& meta,
+                       const std::vector<std::pair<std::string, std::string>>& ranges,
+                       const std::function<void(const std::string&, ceph::bufferlist&)>& edit) {
+  Txn out;
+  for (auto& [first, last] : ranges) out.omap_rmkeyrange(meta, first, last);
+  std::vector<std::function<void()>> applied;
+  for (auto& t : txns) {
+    if (t.on_applied) applied.push_back(std::move(t.on_applied));
+    for (auto& op : t.ops_) {
+      if (op.kind == Txn::kOmapSet && op.oid == meta) {
+        std::erase_if(op.kv, [&](auto& kv) {
+          return std::any_of(ranges.begin(), ranges.end(),
+                             [&](auto& g) { return kv.first >= g.first && kv.first < g.second; });
+        });
+        if (edit)
+          for (auto& [k, v] : op.kv) edit(k, v);
+      }
+      out.ops_.push_back(std::move(op));
+    }
+  }
+  if (!applied.empty())
+    out.on_applied = [applied = std::move(applied)] {
+      for (auto& f : applied) f();
+    };
+  return out;
+}
+
+Txn join_without(std::vector<Txn> txns, const ghobject_t& meta,
+                 const std::vector<std::pair<std::string, std::string>>& ranges,
+                 const std::function<void(const std::string&, ceph::bufferlist&)>& edit) {
+  return StagedCommit::join(std::move(txns), meta, ranges, edit);
+}
 
 bool too_large(const Store& s, const Txn& txn) { return txn.record_bound() > s.max_record(); }
 

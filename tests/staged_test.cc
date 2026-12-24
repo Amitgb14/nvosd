@@ -16,6 +16,7 @@
 #include "osd/PGLog.h"
 #include "osd/peer_room.h"
 #include "osd/pg_commits.h"
+#include "osd/short_note.h"
 #include "rt/reactor.h"
 #include "store/ceph_txn.h"
 #include "store/staged.h"
@@ -1047,6 +1048,402 @@ TEST(PgCommits, LaterOnesWaitForALargeOne) {
   });
   r.run();
   EXPECT_EQ(order.size(), 9u);
+}
+
+// A PG log on a store that has no room for it (LogWait).
+class LogWaitTest : public StagedTest {
+ protected:
+  using ms = std::chrono::milliseconds;
+  const spg_t other{pg_t(7, 1)};
+
+  static uint64_t room(const Store& s) {
+    const auto st = s.stats();
+    return st.data_bytes_total - st.data_bytes_used - st.index_bytes;
+  }
+  static hobject_t fill_name(int i) { return hobject_t(object_t("fill" + std::to_string(i)), "", CEPH_NOSNAP, 9, 9, ""); }
+  // Until less than `left` is free. How many objects of 1 MiB.
+  static rt::Task<int> fill(Store& s, uint64_t left) {
+    Txn c;
+    c.create_collection(coll_t(spg_t(pg_t(9, 9))), 4);
+    co_await s.commit(std::move(c));  // (or it is there)
+    int n = 0;
+    for (; room(s) > left; ++n) {
+      Txn t;
+      t.write(fill_name(n), 0, bl(std::string(1 << 20, 'f')));
+      const int r = co_await s.commit(std::move(t));
+      if (r < 0) {
+        EXPECT_EQ(r, -ENOSPC);
+        break;
+      }
+    }
+    co_return n;
+  }
+  static rt::Task<void> unfill(Store& s, int from, int to) {
+    for (; from < to; ++from) {
+      Txn t;
+      t.remove(fill_name(from));
+      EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+    }
+  }
+  static rt::Task<void> pass(rt::Clock::duration d) { co_await rt::Reactor::current().sleep_for(d); }
+
+  // A PG's transactions as the OSD starts them.
+  struct Result {
+    int r = 1;
+    double after = 0;  // s
+  };
+  void start(osd::PgCommits& c, Store& s, const spg_t& pg, char name, Txn t, bool log, Result* res) {
+    auto txn = std::make_shared<Txn>(std::move(t));
+    txn->on_applied = [this, name] { applied += name; };
+    const auto t0 = rt::Clock::now();
+    ++running;
+    auto done = [this, res, t0](int r) {
+      EXPECT_EQ(res->r, 1) << "told twice";
+      *res = {r, std::chrono::duration<double>(rt::Clock::now() - t0).count()};
+      --running;
+    };
+    c.start(pg, log, [&c, &s, this, pg, txn, log, done]() -> rt::Task<void> {
+      int r;  // (GCC 14 runs both sides of a ?: with co_await in them)
+      if (log) r = co_await c.commit_log(s, pg, std::move(*txn), {pg.make_pgmeta_oid(), kGuard}, wait);
+      else r = co_await s.commit(std::move(*txn));
+      done(r);
+    }, nullptr, [txn, done] { return osd::PgCommits::Taken{std::move(*txn), done}; });
+  }
+  // At most 20 s: what never comes is a failure, not a test that hangs.
+  template <typename F>
+  static rt::Task<void> until(F cond) {
+    const auto end = rt::Clock::now() + std::chrono::seconds(20);
+    while (!cond()) {
+      if (rt::Clock::now() > end) {
+        ADD_FAILURE() << "never came";
+        fflush(stdout);
+        _exit(1);  // (what still runs has pointers to all this)
+      }
+      co_await pass(ms(1));
+    }
+  }
+  rt::Task<void> all_done() { co_await until([&] { return !running; }); }
+  static Txn mark(const std::string& v, const ghobject_t& meta = kMeta) {
+    Txn t;
+    t.omap_setkeys(meta, {{"v", bl(v)}});
+    return t;
+  }
+
+  osd::LogWait wait{.limit = ms(1500), .every = ms(300), .pause = ms(20), .poll = ms(2),
+                    .stopping = [this] { return stopping; }, .removing = [this] { return removing; },
+                    .dropped = [this] { ++dropped; }, .say = [this](const std::string& l) { said.push_back(l); },
+                    .need = &need};
+  store::Need need;
+  std::string applied;
+  std::vector<std::string> said;
+  int running = 0, dropped = 0;
+  bool stopping = false, removing = false;
+};
+
+// Also a log that one record takes: what comes after it must not be there before it.
+// It is seen, or found by the try now and then: far from the limit.
+TEST_F(LogWaitTest, GoesInWhenThereIsRoom) {
+  wait.limit = std::chrono::minutes(2);
+  for (uint64_t log_mib : {4, 32}) {
+    const bool seen = log_mib == 4;
+    wait.every = seen ? rt::Clock::duration(std::chrono::minutes(1)) : ms(100);
+    wait.pause = seen ? rt::Clock::duration(ms(20)) : std::chrono::minutes(1);
+    opts.log_size = log_mib << 20;
+    applied.clear();
+    said.clear();
+    run([&]() -> rt::Task<void> {
+      auto s = co_await make(256 << 20);
+      EXPECT_EQ(co_await s->commit(log_txn(100, 10, 5, "old")), 0);
+      const Omap old = omap(*s, kMeta);
+      const int n = co_await fill(*s, 5 << 20);
+      Txn log = log_txn(1000, 0, 0, "new", 1000);
+      EXPECT_EQ(store::too_large(*s, log), log_mib == 4);
+      osd::PgCommits c;
+      Result a, b, x;
+      start(c, *s, kPg, 'a', std::move(log), true, &a);
+      start(c, *s, kPg, 'b', mark("after"), false, &b);
+      start(c, *s, other, 'x', mark("x", other.make_pgmeta_oid()), false, &x);
+      co_await pass(ms(200));
+      EXPECT_EQ(applied, "x") << "another PG goes on, this one's next waits";
+      EXPECT_TRUE(c.short_of_room());
+      EXPECT_TRUE(omap(*s, kMeta) == old);
+      EXPECT_EQ(a.r, 1);
+      co_await unfill(*s, 0, n);
+      co_await all_done();
+      EXPECT_EQ(a.r, 0);
+      EXPECT_EQ(b.r, 0);
+      EXPECT_EQ(applied, "xab");
+      EXPECT_FALSE(c.short_of_room());
+      EXPECT_FALSE(c.waits(kPg));
+      EXPECT_EQ(omap(*s, kMeta)["v"], "after");
+      EXPECT_EQ(omap(*s, kMeta)[std::string(info_key)], "new");
+      EXPECT_EQ(said.size(), 2u);
+      EXPECT_EQ(leftovers(*s), 0);
+      co_await sound(*s);
+      co_await s->close();
+    });
+  }
+}
+
+// Nothing but the last try, at the limit, sees the room.
+TEST_F(LogWaitTest, RoomJustBeforeAndJustAfterTheLimit) {
+  wait.every = wait.pause = std::chrono::minutes(10);
+  for (const bool before : {true, false}) {
+    applied.clear();
+    run([&]() -> rt::Task<void> {
+      auto s = co_await make(256 << 20);
+      EXPECT_EQ(co_await s->commit(log_txn(100, 10, 5, "old")), 0);
+      const Omap old = omap(*s, kMeta);
+      const int n = co_await fill(*s, 5 << 20);
+      osd::PgCommits c;
+      Result a, b;
+      start(c, *s, kPg, 'a', log_txn(1000, 0, 0, "new", 1000), true, &a);
+      start(c, *s, kPg, 'b', mark("after"), false, &b);
+      if (before) {
+        co_await pass(wait.limit - ms(400));
+        co_await unfill(*s, 0, n);
+        EXPECT_EQ(a.r, 1);
+        co_await all_done();
+        EXPECT_EQ(a.r, 0);
+        EXPECT_EQ(applied, "ab");
+      } else {
+        co_await until([&] { return a.r != 1; });
+        co_await unfill(*s, 0, n);
+        co_await pass(ms(100));
+        EXPECT_EQ(a.r, -ENOSPC);
+        EXPECT_EQ(b.r, 1) << "on the disk without the one before it";
+        EXPECT_EQ(applied, "");
+        EXPECT_TRUE(omap(*s, kMeta) == old);
+        EXPECT_GT(need.size(), 2u * 1000 * 2048);
+      }
+      EXPECT_GE(a.after, 1.5);
+      EXPECT_LT(a.after, 3);
+      EXPECT_EQ(leftovers(*s), 0);
+    });  // a crash
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      EXPECT_GE(co_await store::recover_staged(*s), 0);
+      EXPECT_EQ(omap(*s, kMeta)[std::string(info_key)], before ? "new" : "old");
+      EXPECT_EQ(omap(*s, kMeta).count("v"), before ? 1u : 0u);
+      co_await sound(*s);
+      co_await s->close();
+    });
+  }
+}
+
+// The PG's next log, of a new interval, comes behind it: no new clock. Only once
+// one went in, the next one has the whole time.
+TEST_F(LogWaitTest, ANewIntervalDoesNotExtendTheWait) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    int n = co_await fill(*s, 5 << 20);
+    osd::PgCommits c;
+    Result a, b;
+    start(c, *s, kPg, 'a', log_txn(1000, 0, 0, "1", 1000), true, &a);
+    co_await pass(ms(700));
+    start(c, *s, kPg, 'b', log_txn(1000, 0, 0, "2", 3000), true, &b);
+    co_await unfill(*s, 0, n);
+    co_await until([&] { return b.r != 1; });
+    EXPECT_EQ(a.r, 0);
+    EXPECT_EQ(b.r, 0);
+    n = co_await fill(*s, 5 << 20);
+    const auto t0 = rt::Clock::now();
+    a = b = {};
+    Result more[5];
+    start(c, *s, kPg, 'c', log_txn(1000, 0, 0, "3", 5000), true, &a);
+    for (int i = 0; i < 5; ++i) {
+      co_await pass(ms(200));
+      start(c, *s, kPg, 'd', log_txn(1000, 0, 0, "4", 7000), true, &more[i]);
+    }
+    co_await until([&] { return a.r != 1; });
+    EXPECT_EQ(a.r, -ENOSPC);
+    EXPECT_GE(a.after, 1.5) << "had not the whole time";
+    EXPECT_LT(rt::Clock::now() - t0, ms(3000));
+    for (auto& m : more) EXPECT_EQ(m.r, 1);
+    EXPECT_EQ(applied, "ab");
+  });
+}
+
+TEST_F(LogWaitTest, StoppedByHand) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    EXPECT_EQ(co_await s->commit(log_txn(100, 10, 5, "old")), 0);
+    co_await fill(*s, 5 << 20);
+    osd::PgCommits c;
+    Result a, b, d;
+    start(c, *s, kPg, 'a', log_txn(1000, 0, 0, "new", 1000), true, &a);
+    start(c, *s, kPg, 'b', mark("after"), false, &b);
+    start(c, *s, kPg, 'd', log_txn(1000, 0, 0, "newer", 1000), true, &d);
+    co_await pass(ms(150));
+    stopping = true;
+    co_await s->close();
+    co_await all_done();
+    for (auto* x : {&a, &b, &d}) EXPECT_EQ(x->r, -ESHUTDOWN);
+    EXPECT_LT(a.after, 1.2);
+    EXPECT_EQ(applied, "");
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_GE(co_await store::recover_staged(*s), 0);
+    EXPECT_EQ(omap(*s, kMeta)[std::string(info_key)], "old");
+    EXPECT_EQ(leftovers(*s), 0);
+    EXPECT_FALSE(co_await osd::noted_short(*s)) << "that is for one that gave up";
+    co_await sound(*s);
+    co_await s->close();
+  });
+}
+
+// Each has its own clock, and the turn is free between tries.
+TEST_F(LogWaitTest, OfTwoPGsOneGetsItsRoom) {
+  wait.limit = ms(3000);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    Txn made;
+    made.create_collection(coll_t(other), 2);
+    EXPECT_EQ(co_await s->commit(std::move(made)), 0);
+    const int n = co_await fill(*s, 5 << 20);
+    osd::PgCommits c;
+    Result a, b;
+    start(c, *s, kPg, 'a', log_txn(12000, 0, 0, "large", 1000), true, &a);
+    co_await pass(ms(300));
+    start(c, *s, other, 'b', log_txn(1000, 0, 0, "small", 1, other.make_pgmeta_oid()), true, &b);
+    co_await pass(ms(200));
+    EXPECT_EQ(a.r, 1);
+    EXPECT_EQ(b.r, 1);
+    co_await unfill(*s, 0, std::min(n, 15));
+    co_await until([&] { return a.r != 1 && b.r != 1; });
+    EXPECT_EQ(b.r, 0);
+    EXPECT_EQ(a.r, -ENOSPC);
+    EXPECT_EQ(applied, "b");
+    EXPECT_TRUE(c.short_of_room()) << "the other one still";
+    EXPECT_FALSE(s->lookup(kMeta));
+    EXPECT_EQ(leftovers(*s), 0);
+    co_await sound(*s);
+  });
+}
+
+// The PG's removal makes the room that its log waits for. It is behind the log.
+TEST_F(LogWaitTest, TheRemovalOfThePgGoesInWithoutTheLog) {
+  auto info = [](version_t head, version_t tail, const hobject_t& last_backfill) {
+    pg_info_t i(kPg);
+    i.last_update = eversion_t(5, head);
+    i.log_tail = eversion_t(1, tail);
+    i.set_last_backfill(last_backfill);
+    ceph::bufferlist b;
+    encode(i, b);
+    return b.to_str();
+  };
+  const std::string ikey(info_key);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    EXPECT_EQ(co_await s->commit(log_txn(100, 10, 5, "old")), 0);
+    Txn d;
+    d.touch(obj("divergent"));
+    EXPECT_EQ(co_await s->commit(std::move(d)), 0);
+    const Omap old = omap(*s, kMeta);
+    co_await fill(*s, 3 << 20);
+    osd::PgCommits c;
+    Result a, b, e, x;
+    Txn log = log_txn(1500, 20, 300, info(2499, 2, hobject_t::get_max()), 1000);
+    Txn next = log_txn(1500, 0, 100, info(5499, 3, hobject_t::get_max()), 4000), del;
+    log.remove(obj("divergent"));
+    log.omap_setkeys(kMeta, {{"_biginfo", bl("big")}});
+    del.omap_setkeys(kMeta, {{ikey, bl(info(5499, 3, hobject_t()))}});
+    start(c, *s, kPg, 'a', std::move(log), true, &a);
+    start(c, *s, kPg, 'b', std::move(next), true, &b);
+    co_await pass(ms(150));
+    EXPECT_TRUE(omap(*s, kMeta) == old);
+    removing = true;
+    start(c, *s, kPg, 'e', std::move(del), false, &e);
+    co_await all_done();
+    for (auto* r : {&a, &b, &e}) EXPECT_EQ(r->r, 0);
+    EXPECT_LT(a.after, 1.4) << "waited to the limit";
+    EXPECT_EQ(applied, "abe");
+    EXPECT_EQ(dropped, 1);
+    EXPECT_FALSE(c.waits(kPg));
+    EXPECT_FALSE(c.short_of_room());
+    start(c, *s, kPg, 'x', mark("later"), false, &x);  // (a batch of the removal)
+    co_await all_done();
+    EXPECT_EQ(x.r, 0);
+    EXPECT_EQ(s->stats().ckpt_over, 0u);
+  });  // a crash: all of it is there, or nothing
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_GE(co_await store::recover_staged(*s), 0);
+    Omap now = omap(*s, kMeta);
+    for (auto& [k, v] : now) EXPECT_TRUE(k[0] == '_' || k == "v" || k.starts_with("may_") || k.starts_with("can_") ||
+                                         k.starts_with("rollback")) << k;
+    EXPECT_EQ(now["_biginfo"], "big");
+    EXPECT_FALSE(s->lookup(obj("divergent")));
+    pg_info_t i;
+    ceph::bufferlist b = bl(now[ikey]);
+    auto p = b.cbegin();
+    decode(i, p);
+    EXPECT_EQ(i.last_update, eversion_t(5, 5499));
+    EXPECT_EQ(i.log_tail, i.last_update) << "a log with a hole";
+    EXPECT_EQ(i.last_backfill, hobject_t()) << "taken for complete";
+    co_await sound(*s);
+    co_await s->close();
+  });
+}
+
+// Only for want of space: all else is as before, at once.
+TEST_F(LogWaitTest, OtherErrorsDoNotWait) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    osd::PgCommits c;
+    Result a, b;
+    Txn t = log_txn(1500, 0, 0, "new");
+    t.omap_setkeys(kMeta, {{"k", bl(std::string(s->max_record(), 'x'))}});
+    start(c, *s, kPg, 'a', std::move(t), true, &a);
+    co_await all_done();
+    EXPECT_EQ(a.r, -E2BIG);
+    EXPECT_FALSE(c.short_of_room());
+    EXPECT_TRUE(said.empty());
+    co_await s->close();
+    start(c, *s, kPg, 'b', log_txn(1500, 0, 0, "new"), true, &b);
+    co_await all_done();
+    EXPECT_EQ(b.r, -ESHUTDOWN);
+  });
+}
+
+// The next start knows of it, for as long as it is so.
+TEST_F(LogWaitTest, TheNoteHoldsUntilThereIsRoom) {
+  int n = 0;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    EXPECT_FALSE(co_await osd::noted_short(*s));
+    n = co_await fill(*s, 0);  // to the brim
+    for (int i = 0; i < 2; ++i)
+      EXPECT_EQ(co_await osd::note_short(*s, i ? other : kPg, co_await s->need(log_txn(1500, 0, 0, "new"))), 0);
+  });  // the stop
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    std::string pgs;
+    const auto need = co_await osd::noted_short(*s, &pgs);
+    EXPECT_TRUE(need);
+    if (!need) co_return;
+    EXPECT_EQ(pgs, stringify(kPg) + ", " + stringify(other));
+    EXPECT_GT(need->size(), 2u * 2 * 1500 * 2048) << "not of both";
+    EXPECT_FALSE(s->has_room(*need));
+    co_await unfill(*s, 0, n);
+    for (int i = 0; i < 1000 && !s->has_room(*need); ++i) co_await pass(ms(5));
+    EXPECT_TRUE(s->has_room(*need));
+    EXPECT_EQ(co_await osd::forget_short(*s), 0);
+    EXPECT_FALSE(co_await osd::noted_short(*s));
+    EXPECT_EQ(leftovers(*s), 0);
+    co_await sound(*s);
+    co_await s->close();
+  });
+}
+
+TEST(ShortNote, WhenTheOsdMayBoot) {
+  for (int i = 0; i < 8; ++i) EXPECT_TRUE(osd::may_boot(false, i & 1, i & 2, i & 4));
+  EXPECT_FALSE(osd::may_boot(true, false, false, false));
+  EXPECT_FALSE(osd::may_boot(true, false, false, true)) << "in: PGs would give it their logs";
+  EXPECT_FALSE(osd::may_boot(true, true, true, false)) << "the boot marks it in again";
+  EXPECT_TRUE(osd::may_boot(true, true, true, true));
+  EXPECT_TRUE(osd::may_boot(true, true, false, false)) << "out by hand";
 }
 
 }  // namespace

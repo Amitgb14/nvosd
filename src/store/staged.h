@@ -17,6 +17,8 @@
 
 #include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "rt/task.h"
 #include "store/store.h"
@@ -32,6 +34,10 @@ struct Staged {
   std::function<void()> begins = {};
   // For tests: false: in several, also when one would do.
   bool try_whole = true;
+  // The switch is done, and there is no space to remove a single object more: true
+  // once that is to be tried again. (Not set, or false: -ENOSPC. All is not as before
+  // then: the next start goes on with the removals.) It keeps its turn meanwhile.
+  std::function<rt::Task<bool>()> again = {};
 };
 
 // Whether txn may be too large for one record, and has to go through
@@ -53,5 +59,12 @@ rt::Task<int> commit_staged(Store& s, Txn txn, Staged how);
 // long as its meta is there without the guard: an older build may have made
 // the PG again, or removed it, since. Then the list goes, and nothing else.
 rt::Task<int> recover_staged(Store& s);
+
+// Several transactions as one, in their order, less all that they do to meta's omap
+// keys in `ranges` ([first, last)): these are removed. edit: called for each other
+// pair they set there, and may change it.
+Txn join_without(std::vector<Txn> txns, const ghobject_t& meta,
+                 const std::vector<std::pair<std::string, std::string>>& ranges,
+                 const std::function<void(const std::string&, ceph::bufferlist&)>& edit = {});
 
 }  // namespace nvosd::store
