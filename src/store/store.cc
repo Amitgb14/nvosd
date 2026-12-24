@@ -3748,11 +3748,6 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         std::shared_lock l(index_mu);
         if (Index::try_read(find, &pages)) {
           if (!found) return -ENOENT;
-          // Not on the disk yet; or never, if its write failed (as
-          // written_upto stops then): read() waits, or says -EIO.
-          if (auto u = far_unwritten.find(o);
-              u != far_unwritten.end() && u->second >= written_upto.load(std::memory_order_acquire))
-            return -EAGAIN;
           const Onode& on = *found;
           if (off >= on.size) return 0;
           len = std::min(len, on.size - off);
@@ -3774,6 +3769,14 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
               miss.push_back(k);
             }
           }
+          // What is not in the cache may not be on the disk yet; or never,
+          // if its write failed (written_upto stops then): read() waits, or
+          // says -EIO. What is in the cache is: data in flight is in new
+          // blocks, never in the cache (as for read_cached()).
+          if (!miss.empty())
+            if (auto u = far_unwritten.find(o);
+                u != far_unwritten.end() && u->second >= written_upto.load(std::memory_order_acquire))
+              return -EAGAIN;
           if (!miss.empty()) {
             std::lock_guard g(far_mu);
             epoch = free_epoch.load(std::memory_order_acquire);

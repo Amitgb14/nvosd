@@ -5456,3 +5456,43 @@ TEST_F(StoreTest, ReadHereReadsMorePiecesThanABatch) {
     co_await s->close();
   });
 }
+
+// A read all in the data cache needs no wait for writes: data in flight is
+// in new blocks, never in the cache. So read_here() gives it while another
+// part of the object, or a clone of it just made, is not on the disk yet;
+// it leaves to read() (-EAGAIN) only a read that would take such blocks.
+TEST_F(StoreTest, ReadHereServesTheCacheWhileWritesAreInFlight) {
+  opts.shared_index = true;
+  opts.cache_bytes = 8 << 20;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    auto o = obj("o"), c = obj("c");
+    const std::string old(16 * 4096, 'o'), more(4096, 'm');
+    Txn t;
+    t.write(o, 0, bl(old));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    ceph::bufferlist warm;  // into the cache
+    EXPECT_EQ(s->read_here(ghobject_t(o), 0, old.size(), &warm), int(old.size()));
+    int cached = 0, takes_new = 0, clone_cached = 0;
+    ceph::bufferlist a, b, d;
+    Txn w;
+    w.write(o, 20 * 4096, bl(more));  // blocks 20: written after on_applied
+    w.on_applied = [&] {
+      cached = s->read_here(ghobject_t(o), 0, old.size(), &a);
+      takes_new = s->read_here(ghobject_t(o), 0, UINT64_MAX, &b);
+    };
+    EXPECT_EQ(co_await s->commit(std::move(w)), 0);
+    EXPECT_EQ(cached, int(old.size()));
+    EXPECT_TRUE(str(a) == old);
+    EXPECT_EQ(takes_new, -EAGAIN);
+    EXPECT_EQ(b.length(), 0u);
+    Txn cl;
+    cl.clone(o, c);  // c shares o's blocks: the cached ones too
+    cl.on_applied = [&] { clone_cached = s->read_here(ghobject_t(c), 0, old.size(), &d); };
+    EXPECT_EQ(co_await s->commit(std::move(cl)), 0);
+    EXPECT_EQ(clone_cached, int(old.size()));
+    EXPECT_TRUE(str(d) == old);
+    co_await s->close();
+  });
+}
