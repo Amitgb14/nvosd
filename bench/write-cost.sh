@@ -62,6 +62,9 @@ cpu() {  # ns so far, of all threads of these OSDs
 write() {  # at depth $1 for $2 s; no more than 2000 objects, over and over
   "$RT" exec $MON rados -p "$POOL" bench "$2" write -b 4096 -t "$1" --no-cleanup --max-objects 2000 2>&1
 }
+cleanup() {
+  timeout 60 "$RT" exec $MON rados -p "$POOL" cleanup --prefix benchmark_data >/dev/null 2>&1 || true
+}
 summary() {
   python3 -I - "$rows" "$mode" <<'PY'
 import math, sys
@@ -92,10 +95,17 @@ rows=$(mktemp)
 finish() {
   local r=$?
   trap - EXIT
+  trap : INT TERM  # (once more: go on, or the cluster stays without OSDs)
   [[ ! -s $rows ]] || summary || true
   rm -f "$rows"
-  "$RT" exec $MON rados -p "$POOL" cleanup --prefix benchmark_data >/dev/null 2>&1 || true
-  start "" || { echo "could not start the OSDs again" >&2; r=1; }
+  # First the OSDs: what interrupts us, as Ctrl-C or timeout, can end them too,
+  # and without them the cleanup would wait for ever.
+  if start "" && wait_clean; then
+    cleanup
+  else
+    echo "could not start the OSDs again" >&2
+    r=1
+  fi
   exit $r
 }
 trap finish EXIT
@@ -121,6 +131,6 @@ for ((r = 1; r <= rounds; ++r)); do
         printf 'round %d %-6s QD%-3d %7d IOPS\n' "$r" $w "$d" "$iops"
       fi
     done
-    "$RT" exec $MON rados -p "$POOL" cleanup --prefix benchmark_data >/dev/null 2>&1 || true
+    cleanup
   done
 done
