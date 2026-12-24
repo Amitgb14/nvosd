@@ -5412,16 +5412,21 @@ TEST_F(StoreTest, FullnessCountsWhatTheIndexNeeds) {
 // looked at while they run: it must not be far ahead of what the store takes in
 // the end. A store of omap with small values said full at less than half, by what
 // its changes took in memory, and counted them twice while a checkpoint ran.
-class FullnessUnderLoadTest : public StoreTest, public ::testing::WithParamInterface<int> {};
-INSTANTIATE_TEST_SUITE_P(Omap, FullnessUnderLoadTest, ::testing::Values(1, 100, 4000, 65536));
+// Keys in order fill their leaves. Those that come in any order, to omaps that
+// are there, fall into full ones, and each parts one: a page more for a few bytes.
+class FullnessUnderLoadTest : public StoreTest, public ::testing::WithParamInterface<std::tuple<int, bool>> {};
+INSTANTIATE_TEST_SUITE_P(Omap, FullnessUnderLoadTest,
+                         ::testing::Combine(::testing::Values(1, 100, 4000, 65536), ::testing::Bool()));
 TEST_P(FullnessUnderLoadTest, IsNotFarAheadOfWhatIsThere) {
-  const size_t value = GetParam();
+  const size_t value = std::get<0>(GetParam());
+  const bool any_order = std::get<1>(GetParam());
   run([&]() -> rt::Task<void> {
     opts.idle_ckpt_ms = 0;
     opts.log_size = 384 << 20;  // as large as the rest, as a small OSD has it: few checkpoints
     EXPECT_EQ(co_await Store::mkfs(path, 768 << 20, opts), 0);
     auto s = co_await open();
     int next = 0;
+    std::mt19937 rng(value);
     double most = 0;
     const int keys = std::min<int>(1000, (1 << 20) / value);
     // 32 writers. (Values of a byte take long.)
@@ -5436,10 +5441,11 @@ TEST_P(FullnessUnderLoadTest, IsNotFarAheadOfWhatIsThere) {
             std::map<std::string, ceph::bufferlist> kv;
             char k[24];
             for (int j = 0; j < keys; ++j) {
-              snprintf(k, sizeof k, "%08x-%05d", next, j);
+              snprintf(k, sizeof k, "%08x-%05d", any_order ? unsigned(rng()) : next, j);
               kv[k] = bl(std::string(value, 'v'));
             }
-            t.omap_setkeys(obj("o" + std::to_string(next++)), std::move(kv));
+            t.omap_setkeys(obj("o" + std::to_string(any_order ? next % 8 : next)), std::move(kv));
+            ++next;
             EXPECT_EQ(co_await s->commit(std::move(t)), 0);
             most = std::max(most, s->fullness());
           }
@@ -5451,11 +5457,11 @@ TEST_P(FullnessUnderLoadTest, IsNotFarAheadOfWhatIsThere) {
       co_await s->checkpoint();
       co_await s->checkpoint();
       at = s->fullness();
-      EXPECT_LT(before, at + 0.10) << next << " objects";
-      EXPECT_GT(before, at - 0.10) << next << " objects";
+      EXPECT_LT(before, at + 0.10) << next << " writes";
+      EXPECT_GT(before, at - 0.10) << next << " writes";
       most = 0;
     }
-    std::cout << value << ": " << next << " objects, fullness " << s->fullness() << std::endl;
+    std::cout << value << ": " << next << " writes, fullness " << s->fullness() << std::endl;
     EXPECT_GT(s->fullness(), enough - 0.05);
     co_await s->close();
   });
