@@ -888,8 +888,8 @@ keep that rule, and do it in several (`src/store/staged.h`):
   minute, and at the end. Nothing in memory goes back for it: to all others it is a
   commit that takes long, and what counts as on the disk is only told after a commit. The
   PG's later transactions wait behind it, so a new interval gives it no more time. The OSD
-  says that it is full meanwhile (OSD_FULL), so clients stop filling it. Only logs over 1 MiB
-  wait, and only for space; any other commit that fails stops the OSD.
+  says that it is full meanwhile (OSD_FULL), so clients stop filling it. Only logs of 1 MiB
+  and more wait, and only for space; any other commit that fails stops the OSD.
 - *Why not for ever*: a PG is active once all its OSDs have the log. An OSD that is up and
   waits keeps the PG out of service on all of them; one that is down does not. So at the
   end it says why, has itself marked down, and stops.

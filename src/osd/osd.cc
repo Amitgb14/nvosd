@@ -1,5 +1,6 @@
 #include "osd/osd.h"
 
+#include <array>
 #include <charconv>
 #include <iostream>
 #include <sstream>
@@ -1287,7 +1288,7 @@ struct Osd::PgTxn {
   spg_t pgid;
   store::Txn txn;
   uint64_t bytes = 0;  // only a large one gets -E2BIG
-  std::vector<Context*> contexts;
+  std::array<Context*, 2> contexts{};  // on_applied, on_commit; or null
   std::function<void(int)> refused;
 };
 
@@ -1314,7 +1315,8 @@ void Osd::txn_done(PgTxn& t, int r) {
     std::cerr << std::endl;
     ceph_abort_msg("store commit failed");
   }
-  for (Context* c : t.contexts) c->complete(0);
+  for (Context* c : t.contexts)
+    if (c) c->complete(0);
   finished();
 }
 
@@ -1359,7 +1361,7 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
   auto job = std::make_shared<PgTxn>();
   job->pgid = pg.pgid();
   job->refused = std::move(refused);
-  Context* const later[] = {t.get_on_applied(), t.get_on_commit()};
+  job->contexts = {t.get_on_applied(), t.get_on_commit()};
   // While it waits for a large one of its PG, others must not take its room.
   std::shared_ptr<void> expected;
   if (pg_commits_.waits(pg.pgid())) expected = store_->announce(need ? *need : store::need_at_most(t));
@@ -1381,8 +1383,6 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
   // Ceph's on_applied_sync: when readers see it (the store's index), which
   // lets a caller order the next transaction on the object after it.
   if (on_applied_sync) txn.on_applied = [c = on_applied_sync] { c->complete(0); };
-  for (Context* c : later)
-    if (c) job->contexts.push_back(c);
   // Peering can write a whole PG log: too large for one record of the store's.
   // (A bound: large pushes come here too, and are then committed as any other.)
   const uint64_t bound = txn.record_bound();
