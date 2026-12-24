@@ -131,19 +131,20 @@ Need beside(Need n, uint64_t bytes) {
   return n;
 }
 
-// Room in our own store for a client's write, which leaves leave() bytes free. 0;
+// Room in our own store for a client's write or a push, which leaves leave() bytes free. 0;
 // -EAGAIN: it has waited, look again; -ENOSPC. The store makes what room it can at
 // each try (a checkpoint that is due is no want of room). Promises run out, so it
 // waits for those as well, but not longer than one counts (*until): new ones come
 // all the time.
 template <typename Store, typename Need, typename Leave, typename Sleep>
 rt::Task<int> own_room(Store& s, const Need& need, Leave leave, std::chrono::steady_clock::time_point now,
-                       std::optional<std::chrono::steady_clock::time_point>* until, Sleep sleep) {
+                       std::optional<std::chrono::steady_clock::time_point>* until, Sleep sleep,
+                       std::chrono::milliseconds wait = kPromised) {
   const Need all = beside(need, leave());
   if (s.has_room(all)) co_return 0;
   const int r = co_await s.admit(all);
   if (r != -ENOSPC) co_return r == 0 ? -EAGAIN : r;
-  if (!*until) *until = now + kPromised;
+  if (!*until) *until = now + wait;
   if (now >= **until) co_return -ENOSPC;
   co_await sleep(std::chrono::milliseconds(50));
   co_return -EAGAIN;

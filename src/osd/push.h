@@ -7,6 +7,7 @@
 #include <optional>
 #include <vector>
 
+#include "osd/peer_room.h"
 #include "os/Transaction.h"
 #include "osd/osd_types.h"
 #include "rt/task.h"
@@ -69,13 +70,15 @@ bool place_pushes(const std::vector<const PushOp*>& pushes, const coll_t& c, sha
 
 // Room for t, which puts pushed objects in place, in the part of the store that
 // clients' writes may fill: what is past it is for deletes and for writes that the
-// PG log has. Asked once: the store may make room by a checkpoint, and that takes
-// a while. Then live() is asked. 0: queue t at once. -ENOSPC; -ERESTART (not
-// live); or an error of the store. leave: the bytes that stay free beside it, for
-// the writes of the PGs' primaries (Osd::leave_free()).
+// PG log has. Waits as a client's write does (own_room()), or clients that keep the
+// store busy would have it refused again and again. live() is asked at each try. 0:
+// queue t at once. -ENOSPC; -ERESTART (not live); or an error of the store. leave:
+// the bytes that stay free beside it, for the writes of the PGs' primaries
+// (Osd::leave_free()).
 using Leave = std::function<uint64_t()>;
 bool room_now(const store::Store& store, ceph::os::Transaction& t, uint64_t leave);  // with no wait: false if in doubt
-rt::Task<int> room_for_push(store::Store& store, ceph::os::Transaction& t, Leave leave, std::function<bool()> live);
+rt::Task<int> room_for_push(store::Store& store, ceph::os::Transaction& t, Leave leave, std::function<bool()> live,
+                            std::chrono::milliseconds wait = kPromised);
 
 // The bytes the pushes add to what the store has of these objects.
 int64_t bytes_added(const store::Store& store, const std::vector<PushOp>& pushes);
@@ -87,7 +90,8 @@ int64_t bytes_added(const store::Store& store, const std::vector<PushOp>& pushes
 // of the store. One caller at a time for a store, or many large objects that
 // would fit one by one leave each other no space.
 rt::Task<int> store_pieces(store::Store& store, std::vector<ceph::os::Transaction> before,
-                           std::vector<hobject_t> temps, Leave leave, std::function<bool()> live);
+                           std::vector<hobject_t> temps, Leave leave, std::function<bool()> live,
+                           std::chrono::milliseconds wait = kPromised);
 
 // Removes them again, when the transaction that was to put them in place (*t of
 // place_pushes) was refused.

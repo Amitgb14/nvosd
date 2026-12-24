@@ -1,5 +1,6 @@
 #include "osd/push.h"
 #include "osd/peer_room.h"
+#include "rt/reactor.h"
 
 #include "common/ceph_crypto.h"
 #include "include/encoding.h"
@@ -219,17 +220,22 @@ bool room_now(const store::Store& store, T& t, uint64_t leave) {
   return store.has_room(beside(n, leave));
 }
 
-rt::Task<int> room_for_push(store::Store& store, T& t, Leave leave, std::function<bool()> live) {
+rt::Task<int> room_for_push(store::Store& store, T& t, Leave leave, std::function<bool()> live,
+                            std::chrono::milliseconds wait) {
   if (room_now(store, t, leave())) co_return 0;
   Txn txn;
   if (int r = store::from_ceph(t, &txn, nullptr); r < 0) co_return r;
-  store::Need need = co_await store.need(txn);
-  need.set_log(0);
-  need.removes = false;
-  const int r = co_await store.admit(beside(need, leave()));
-  if (r < 0) co_return r;
-  if (!live()) co_return -ERESTART;
-  co_return store.has_room(beside(need, leave())) ? 0 : -ENOSPC;
+  std::optional<rt::Clock::time_point> until;
+  for (;;) {
+    store::Need need = co_await store.need(txn);
+    need.set_log(0);
+    need.removes = false;
+    const int r = co_await own_room(store, need, leave, rt::Clock::now(), &until,
+                                    [](auto d) { return rt::Reactor::current().sleep_for(d); }, wait);
+    if (r < 0 && r != -EAGAIN) co_return r;
+    if (!live()) co_return -ERESTART;
+    if (r == 0) co_return 0;
+  }
 }
 
 int64_t bytes_added(const store::Store& store, const std::vector<PushOp>& pushes) {
@@ -243,11 +249,12 @@ int64_t bytes_added(const store::Store& store, const std::vector<PushOp>& pushes
 }
 
 rt::Task<int> store_pieces(store::Store& store, std::vector<T> before,
-                           std::vector<hobject_t> temps, Leave leave, std::function<bool()> live) {
+                           std::vector<hobject_t> temps, Leave leave, std::function<bool()> live,
+                           std::chrono::milliseconds wait) {
   int r = 0;
   for (auto& b : before) {
     Txn t;
-    r = co_await room_for_push(store, b, leave, live);
+    r = co_await room_for_push(store, b, leave, live, wait);
     if (r == 0) r = store::from_ceph(b, &t, nullptr);
     b = T();  // (its data is in t now)
     if (r == 0) r = co_await store.commit(std::move(t));

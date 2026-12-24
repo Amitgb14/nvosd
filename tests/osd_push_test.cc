@@ -449,7 +449,7 @@ rt::Task<int> store_large(Store& s, rt::Mutex& turn, const PushOp& p, std::funct
   EXPECT_TRUE(place_pushes({&p}, kColl, shard_id_t::NO_SHARD, kMaxClientRecord, s.max_record(), &before, &temps, &last));
   EXPECT_FALSE(before.empty());
   co_await turn.lock();
-  int r = co_await store_pieces(s, std::move(before), std::move(temps), [] { return uint64_t(0); }, std::move(live));
+  int r = co_await store_pieces(s, std::move(before), std::move(temps), [] { return uint64_t(0); }, std::move(live), std::chrono::milliseconds(0));
   turn.unlock();
   if (r < 0) co_return r;
   Txn t;
@@ -589,7 +589,7 @@ rt::Task<int> store_small(Store& s, const PushOp& p, std::function<bool()> live)
   EXPECT_TRUE(place_pushes({&p}, kColl, shard_id_t::NO_SHARD, kMaxClientRecord, s.max_record(), &before, &temps, &last));
   EXPECT_TRUE(before.empty());
   if (!room_now(s, last, 0))
-    if (int r = co_await room_for_push(s, last, [] { return uint64_t(0); }, std::move(live)); r < 0) co_return r;
+    if (int r = co_await room_for_push(s, last, [] { return uint64_t(0); }, std::move(live), std::chrono::milliseconds(0)); r < 0) co_return r;
   Txn t;
   EXPECT_EQ(store::from_ceph(last, &t, nullptr), 0);
   const int r = co_await s.commit(std::move(t));
@@ -745,10 +745,11 @@ TEST_F(PushTest, StoreClosesInTheMiddle) {
     rt::Mutex turn;
     co_await write(s, obj("o"), 0, "old");
     rt::WaitGroup g;
-    int asked = 0;
+    bool closing = false;
     const PushOp p = large(obj("o"), 40, 0);
     const int r = co_await store_large(s, turn, p, [&] {
-      if (++asked == 2) {
+      if (!closing && s.stats().objects > 1) {  // the first piece is there
+        closing = true;
         g.add();
         rt::spawn_fn([&]() -> rt::Task<void> {
           co_await s.close();
