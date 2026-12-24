@@ -1057,11 +1057,12 @@ TEST_F(OsdMapsTest, StopWhileTheHelperWorks) {
     std::string err;
     EXPECT_EQ(co_await start(&err), 0) << err;
     OsdTest::message(*osd, mon.message(1, 1, 2, 40));
-    EXPECT_TRUE(co_await until([&] { return osd->epoch() == 40; }));
+    EXPECT_TRUE(co_await until([&] { return osd->epoch() == 40 && !OsdTest::busy(*osd); }));
     std::atomic<bool> hold{true};
     shared->helper.post([&] { while (hold) std::this_thread::sleep_for(1ms); });
     OsdTest::message(*osd, mon.message(0, 0, 41, 80));
     OsdTest::message(*osd, mon.message(0, 0, 81, 120));
+    EXPECT_TRUE(OsdTest::helping(*osd));
     std::thread let_go([&] {
       std::this_thread::sleep_for(100ms);
       hold = false;
