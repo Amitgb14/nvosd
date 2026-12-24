@@ -193,7 +193,7 @@ class HeldOps {
 template <typename Key>
 class RecoveryLoops {
  public:
-  // A new one, at once: one that sleeps between two tries ends when it wakes.
+  // A new one: one that is there ends when it wakes, or has its turn.
   uint64_t begin(const Key& k, uint32_t interval) {
     loops_[k] = {++last_, interval};
     return last_;
@@ -206,6 +206,14 @@ class RecoveryLoops {
     auto it = loops_.find(k);
     return it != loops_.end() && it->second.id == id;
   }
+  // It sleeps between two tries, or goes on.
+  void set_sleeps(const Key& k, uint64_t id, bool sleeps) {
+    if (runs(k, id)) loops_[k].sleeps = sleeps;
+  }
+  bool sleeps(const Key& k) const {
+    auto it = loops_.find(k);
+    return it != loops_.end() && it->second.sleeps;
+  }
   void end(const Key& k, uint64_t id) {
     if (runs(k, id)) loops_.erase(k);
   }
@@ -215,6 +223,7 @@ class RecoveryLoops {
   struct Loop {
     uint64_t id;
     uint32_t interval;
+    bool sleeps = false;
   };
   std::map<Key, Loop> loops_;
   uint64_t last_ = 0;
@@ -225,12 +234,17 @@ class RecoveryLoops {
 // In the order they came. A turn is for one try, and is over before the pause that
 // follows.
 //
-// A try can also hang, with nothing in memory yet: its source has died, and is not
-// marked down for some time. The others do not wait for that: end_old().
+// A try can also hang: the OSD it asks, or sends the object to, has died and is not
+// marked down for some time, or is very slow. The others do not wait for that:
+// end_old(). But those that hang can have their object in memory, too. So there is a
+// limit for all together. At that limit nothing begins until one of them ends: by the
+// answer, or without one when the interval changes, as when the OSD is marked down.
+// (An OSD whose disk hangs and that still answers pings is not: docs/DESIGN.md.)
 class RecoveryTurns {
  public:
   static constexpr size_t kAtOnce = 8;
-  explicit RecoveryTurns(size_t at_once = kAtOnce) : at_once_(at_once) {}
+  static constexpr size_t kMost = 32;  // with those that lost their turn
+  RecoveryTurns() = default;
   RecoveryTurns(const RecoveryTurns&) = delete;
   RecoveryTurns& operator=(const RecoveryTurns&) = delete;
 
@@ -251,7 +265,7 @@ class RecoveryTurns {
       RecoveryTurns& all;
       uint64_t id = 0;
       bool await_ready() {
-        if (all.turns_.size() >= all.at_once_) return false;
+        if (!all.free()) return false;
         id = all.begin();
         return true;
       }
@@ -267,18 +281,23 @@ class RecoveryTurns {
     next();
   }
   size_t size() const { return turns_.size(); }
+  size_t tries() const { return tries_; }  // with those that lost their turn
   size_t waiting() const { return waiting_.size(); }
 
  private:
+  bool free() const { return turns_.size() < kAtOnce && tries_ < kMost; }
   uint64_t begin() {
+    ++tries_;
     turns_.emplace(++last_, false);
     return last_;
   }
   void end(uint64_t id) {
-    if (turns_.erase(id)) next();
+    --tries_;
+    turns_.erase(id);
+    next();
   }
   void next() {
-    while (!waiting_.empty() && turns_.size() < at_once_) {
+    while (!waiting_.empty() && free()) {
       auto [h, id] = waiting_.front();
       waiting_.pop_front();
       *id = begin();
@@ -286,7 +305,7 @@ class RecoveryTurns {
     }
   }
 
-  const size_t at_once_;
+  size_t tries_ = 0;
   std::map<uint64_t, bool> turns_;  // true: was there at the last end_old()
   std::deque<std::pair<std::coroutine_handle<>, uint64_t*>> waiting_;
   uint64_t last_ = 0;

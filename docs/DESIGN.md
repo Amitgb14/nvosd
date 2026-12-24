@@ -738,8 +738,13 @@ and the other replicas have the write by then. Hence:
   its client (`MOSDBackoff`): the object is tried again for it, after 100 ms to 10 s.
   Eight such tries run at a time on each core, beside each PG's own recovery, in the
   order the objects were asked for: each can have a whole object in memory. A pause
-  between two tries does not count, and a try that hangs does so for 3 to 6 s only:
-  its source may have died without being marked down yet.
+  between two tries does not count, and a try that hangs loses its turn after 3 to 6 s:
+  the OSD it waits for may have died without being marked down yet, or be very slow.
+  All tries together, with those that lost their turn, are 32 at most on each core. At
+  that limit the next begins when one of them ends: by the answer, or when the interval
+  changes, as when the OSD is marked down. An OSD whose disk never answers, but which
+  still answers pings, is not marked down: until somebody stops it these tries hang, as
+  all writes to its PGs do, and the clients of other PGs wait for those PGs' own recovery.
   One whose read repair is cancelled
   with the recovery or backfill runs again, before those that wait for the object.
 - **A pushed object without room**: it needs room beside the old copy, in the

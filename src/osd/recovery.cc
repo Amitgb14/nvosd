@@ -595,7 +595,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
       m->pushes = std::move(pushes);
       m->compute_cost(osd->cct());
       auto req = replies_.request({ReplyKind::kPush, peer.osd, oid}, m->min_epoch);
-      osd->send_to_osd(peer.osd, m);
+      osd->send_to_osd(peer.osd, std::move(m));  // (not to be kept here while we wait)
       reply = co_await req.reply();
     }
     if (!live() || !reply) co_return kCancelled;
