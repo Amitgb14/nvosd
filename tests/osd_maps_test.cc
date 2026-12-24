@@ -1353,6 +1353,22 @@ class MonitoredTest : public OsdMapsTest {
     sim->osd = osd.get();
     co_return m;
   }
+  // A client that may do everything, and that can be told to wait.
+  std::shared_ptr<net::Msgr2Conn> client() {
+    int fd[2];
+    EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fd), 0);
+    ends.emplace_back(new int(fd[1]), [](int* f) { ::close(*f); delete f; });  // (it stays connected)
+    entity_addr_t a;
+    a.parse("v2:10.1.2.3:1234/5");
+    auto c = std::make_shared<net::Msgr2Conn>(OsdTest::server(*osd), fd[0], a);
+    net::Msgr2ConnTest::client(*c);
+    c->fence = std::make_shared<ClientFence>(entity_addrvec_t(a), [] {});
+    AuthCapsInfo any;
+    ceph::encode(std::string("allow *"), any.caps);
+    c->osd_caps = parse_caps(any);
+    return c;
+  }
+  std::vector<std::shared_ptr<int>> ends;
   // As Osd::run().
   void subscribe() { sim->subscribe_osdmap(osd->epoch() ? osd->epoch() + 1 : 0); }
   rt::Task<void> end() {
@@ -1674,16 +1690,7 @@ TEST_F(MonitoredTest, AClientToldToWaitForALostMapIsLetGo) {
     OsdTest::retry(*osd, 20ms);
     subscribe();
     EXPECT_TRUE(co_await reaches(10));
-    int fd[2];
-    EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fd), 0);
-    entity_addr_t a;
-    a.parse("v2:10.1.2.3:1234/5");
-    auto c = std::make_shared<net::Msgr2Conn>(OsdTest::server(*osd), fd[0], a);
-    net::Msgr2ConnTest::client(*c);
-    c->fence = std::make_shared<ClientFence>(entity_addrvec_t(a), [] {});
-    AuthCapsInfo any;
-    ceph::encode(std::string("allow *"), any.caps);
-    c->osd_caps = parse_caps(any);
+    auto c = client();
     auto& budget = shared->client_budget;
     spg_t pg(pg_t(0, mon.now->get_pools().begin()->first));
     auto op = [&](int tid) {
@@ -1727,7 +1734,58 @@ TEST_F(MonitoredTest, AClientToldToWaitForALostMapIsLetGo) {
       if (HasFailure()) break;
     }
     c->close();
-    ::close(fd[1]);
+    co_await r.sleep_for(5ms);
+    co_await end();
+  });
+}
+
+// It was told to wait for a PG that does not serve, and an op it sent before it heard of that
+// needs a map that never arrived: the op is dropped, but we ask for the map (the PG may need it to
+// serve).
+TEST_F(MonitoredTest, ADroppedOpShowsALostMap) {
+  go([&]() -> rt::Task<void> {
+    Mon mon;
+    mon.steps(8);
+    mon.step(0, [](OSDMap::Incremental& i) {
+      entity_addr_t a;
+      a.parse("v2:10.9.0.1:6800/1");
+      i.new_state.clear();
+      i.new_weight[0] = CEPH_OSD_IN;
+      i.new_up_client[0] = i.new_up_cluster[0] = i.new_hb_back_up[0] = i.new_hb_front_up[0] = entity_addrvec_t(a);
+    });
+    std::string err;
+    EXPECT_EQ(co_await start_with(mon, &err), 0) << err;
+    OsdTest::retry(*osd, 20ms);
+    subscribe();
+    EXPECT_TRUE(co_await reaches(10));
+    // Ours, and not here.
+    const auto& [pool, info] = *mon.now->get_pools().begin();
+    spg_t pg;
+    for (unsigned p = 0; p < info.get_pg_num(); ++p)
+      if (mon.now->get_pg_acting_primary(pg_t(p, pool)) == 0) pg = spg_t(pg_t(p, pool));
+    EXPECT_EQ(mon.now->get_pg_acting_primary(pg.pgid), 0);
+    auto op = [&](int tid) {
+      return ceph::make_message<MOSDOp>(0, tid, hobject_t(object_t("o"), "", CEPH_NOSNAP, pg.pgid.ps(), pool, ""), pg,
+                                        mon.newest(), 0, 0);
+    };
+    auto c = client();
+    shared->client_budget.set_caps(3, 1 << 20);
+    std::vector<net::ClientBudget::Share> used;
+    for (int i = 0; i < 2; ++i) used.push_back(shared->client_budget.try_take(1));
+    OsdTest::op(*osd, c, op(1));
+    EXPECT_EQ(OsdTest::clients_waiting(*osd), 1u);
+    co_await r.sleep_for(50ms);
+    const int forced = sim->forced;
+    OsdTest::op(*osd, c, op(2));  // of our epoch: nothing to ask for
+    co_await r.sleep_for(50ms);
+    EXPECT_EQ(sim->forced, forced);
+    sim->lose = 1;
+    sim->step();
+    EXPECT_FALSE(co_await reaches(mon.newest(), 50ms));
+    OsdTest::op(*osd, c, op(3));
+    EXPECT_EQ(OsdTest::waiting_for_map(*osd), 0u);
+    EXPECT_TRUE(co_await reaches(mon.newest(), 1s));
+    c->close();
     co_await r.sleep_for(5ms);
     co_await end();
   });

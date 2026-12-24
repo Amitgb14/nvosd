@@ -2075,6 +2075,8 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
       (!backoffs_.empty() && backoffs_.blocks(c.get(), op->get_spg(), op->get_hobj().get_head()))) {
     if (accepted->fenced) return refuse(-EBLOCKLISTED, "blocklisted");  // (see hand_back())
     OPTRACE(op, "dropped: the client was told to keep it");
+    // The PG may need that map to serve again, and nothing else may tell of it.
+    if (op->get_map_epoch() > epoch()) want_map(op->get_map_epoch());
     return;
   }
   if (!map_ || op->get_map_epoch() > map_->get_epoch()) {
