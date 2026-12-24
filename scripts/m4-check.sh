@@ -170,7 +170,11 @@ round() {
       sleep 0.1
       [[ $(backfills "${OSDS[@]}") -ge $((old + 8)) ]] && break
     done
-    echo "     backfilled after $((($(date +%s%N) - t1) / 1000000)) ms"
+    t1=$((($(date +%s%N) - t1) / 1000000))
+    echo "     backfilled after $t1 ms"
+    # (The last changes are spread over CHURN_SECS.)
+    ((t1 >= CHURN_SECS * 500)) ||
+      echo "     WARNING: over before half of the objects had their last change: lower CHURN_SECS"
     wait_clean || fail "osd.$v did not recover"
     podman exec nvosd-mon touch /tmp/m4-churn.stop
     unset churning

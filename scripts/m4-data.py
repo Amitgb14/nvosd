@@ -149,12 +149,15 @@ def churn(path, secs):
     under_way = []
 
     def reap(wait=False):
+        left = []
         for name, op in under_way:
             if wait:
                 op.wait_for_complete()
-            if op.is_complete() and op.get_return_value() < 0:
+            if not op.is_complete():  # (asked once: it can complete at any time)
+                left.append((name, op))
+            elif op.get_return_value() < 0:
                 sys.exit("churn: %s: error %d" % (name, op.get_return_value()))
-        under_way[:] = [(n, op) for n, op in under_way if not op.is_complete()]
+        under_way[:] = left
 
     def delete(name):
         under_way.append((name, io.aio_remove(name)))
