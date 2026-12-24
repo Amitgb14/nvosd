@@ -36,6 +36,7 @@ struct Msgr2ConnTest {
     c.outq_.claim_append(f.get_buffer(c.tx_asm_));
     c.kick();
   }
+  static int fd(Msgr2Conn& c) { return c.stream_.fd(); }
   static void send_as(Msgr2Conn& c, ceph::ref_t<Message> m, uint64_t seq) { c.transmit(m.get(), seq); }
   static void send_raw(Msgr2Conn& c, const std::string& bytes) {
     c.outq_.append(bytes);
@@ -205,9 +206,11 @@ class LimitTest : public NetTest {
     }
     co_return f();
   }
-  // Nothing is in use any more: a message as large as the cap has room.
+  // Nothing is in use any more: all of the cap can be had (half for one message).
   bool all_back() {
-    return bool(budget.try_take(budget.caps().bytes ? budget.caps().bytes : 0)) && budget.waiting() == 0;
+    const auto cap = budget.caps();
+    auto a = budget.try_take(cap.bytes / 2);
+    return a && (cap.messages == 1 || budget.try_take(cap.bytes - cap.bytes / 2)) && budget.waiting() == 0;
   }
 };
 
@@ -258,13 +261,14 @@ TEST_F(LimitTest, MessageLargerThanTheCap) {
     limit(0, 1000);
     auto a = co_await peer("client.x");
     hold = true;
-    for (int i = 0; i < 3; ++i) a->send(command(3 << 20));
-    for (uint64_t i = 1; i <= 3; ++i) {
+    for (int i = 0; i < 5; ++i) a->send(command(3 << 20));
+    for (uint64_t i = 2; i <= 5; ++i) {
       EXPECT_TRUE(co_await until([&] { return got == i; }));
       co_await r.sleep_for(20ms);
-      EXPECT_EQ(got, i);  // one at a time
-      held.clear();
+      EXPECT_EQ(got, i);  // two at a time: each counts for half
+      held.erase(held.begin());
     }
+    held.clear();
     EXPECT_TRUE(all_back());
     a->close();
   });
@@ -277,19 +281,18 @@ TEST_F(LimitTest, ChargeMore) {
     auto a = co_await peer("client.x");
     hold = true;
     on_message = [](auto&, auto& m) { net::charge_more(*m, 200000); };
-    a->send(command());
-    a->send(command());
-    EXPECT_TRUE(co_await until([&] { return got == 1; }));
-    co_await r.sleep_for(20ms);
-    EXPECT_EQ(got, 1u);
-    held.clear();
+    for (int i = 0; i < 3; ++i) a->send(command());
     EXPECT_TRUE(co_await until([&] { return got == 2; }));
+    co_await r.sleep_for(20ms);
+    EXPECT_EQ(got, 2u);  // (half of the cap for each)
+    held.clear();
+    EXPECT_TRUE(co_await until([&] { return got == 3; }));
     held.clear();
     EXPECT_TRUE(all_back());
     a->close();
     auto o = co_await peer("osd.1");  // no share: nothing happens
     o->send(command());
-    EXPECT_TRUE(co_await until([&] { return got == 3; }));
+    EXPECT_TRUE(co_await until([&] { return got == 4; }));
     o->close();
   });
 }
@@ -421,7 +424,7 @@ TEST_F(LimitTest, RepliesThatNobodyReads) {
   });
 }
 
-// ... and never does. A notify, which it did not ask for, ends it at once.
+// ... and never does.
 TEST_F(LimitTest, StalledReaderIsClosed) {
   run([&]() -> rt::Task<void> {
     limit(0, 0, [](auto& l) { l.stalled = 300ms; l.queued = 8 << 20; });
@@ -430,20 +433,93 @@ TEST_F(LimitTest, StalledReaderIsClosed) {
       ours = c;
       c->send(command(20 << 20));
     };
-    for (bool notify : {false, true}) {
-      auto a = co_await peer("client.x", false);
-      ours.reset();
-      a->send(command());
-      EXPECT_TRUE(co_await until([&] { return !ours.expired(); }));
-      EXPECT_GT(srv->clients_queued(), 8u << 20);
-      if (notify) {
-        ours.lock()->send(ceph::make_message<MWatchNotify>(1, 1, 1, CEPH_WATCH_EVENT_NOTIFY, ceph::bufferlist()));
-        EXPECT_EQ(srv->clients_queued(), 0u);
-      }
-      EXPECT_TRUE(co_await until([&] { return ours.expired(); }));
-      EXPECT_EQ(srv->clients_queued(), 0u);
-      a->close();
+    auto a = co_await peer("client.x", false);
+    a->send(command());
+    EXPECT_TRUE(co_await until([&] { return !ours.expired(); }));
+    EXPECT_GT(srv->clients_queued(), 8u << 20);
+    EXPECT_TRUE(co_await until([&] { return ours.expired(); }));
+    EXPECT_EQ(srv->clients_queued(), 0u);
+    a->close();
+  });
+}
+
+// Slow is not stalled: about 400 KB/s, with a limit in which our socket never
+// has a third of its buffer free, and so takes nothing more.
+TEST_F(LimitTest, SlowReaderIsNotClosed) {
+  run([&]() -> rt::Task<void> {
+    limit(0, 0, [](auto& l) { l.stalled = 1200ms; });
+    std::weak_ptr<net::Msgr2Conn> ours;
+    on_message = [&](auto& c, auto&) {
+      ours = c;
+      c->send(command(20 << 20));
+    };
+    auto a = co_await peer("client.x", false);
+    const int fd = net::Msgr2ConnTest::fd(*a), small = 256 << 10;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof small);
+    a->send(command());
+    EXPECT_TRUE(co_await until([&] { return !ours.expired(); }));
+    std::vector<char> buf(40 << 10);
+    size_t read = 0;
+    for (auto end = rt::Clock::now() + 5s; rt::Clock::now() < end && !ours.expired();) {
+      if (auto n = ::recv(fd, buf.data(), buf.size(), MSG_DONTWAIT); n > 0) read += n;
+      co_await r.sleep_for(100ms);
     }
+    EXPECT_FALSE(ours.expired()) << "closed after " << read << " bytes";
+    EXPECT_GT(read, 1u << 20);
+    // Then it stops.
+    EXPECT_TRUE(co_await until([&] { return ours.expired(); }, 5s));
+    a->close();
+  });
+}
+
+// Notifies are not what the client asked for, and stopping to read from it does
+// not end them: with too many of them queued it is closed. Not for the replies
+// that it has yet to read, however many.
+TEST_F(LimitTest, NotifiesToOneThatDoesNotRead) {
+  constexpr uint64_t kMiB = 1 << 20;
+  run([&]() -> rt::Task<void> {
+    limit(0, 0, [](auto& l) { l.queued = 8 * kMiB; });
+    std::weak_ptr<net::Msgr2Conn> ours;
+    uint64_t replies = 0, notified = 0;
+    on_message = [&](auto& c, auto& m) {
+      if (c->limited()) {
+        ours = c;
+        for (int i = 0; i < 5; ++i) c->send(command(4 * kMiB));
+      } else {
+        ++(m->get_type() == CEPH_MSG_WATCH_NOTIFY ? notified : replies);
+      }
+    };
+    auto notify = [&](size_t bytes) {
+      ceph::bufferlist bl;
+      bl.append(std::string(bytes, 'n'));
+      if (auto c = ours.lock()) c->send(ceph::make_message<MWatchNotify>(1, 1, 1, CEPH_WATCH_EVENT_NOTIFY, bl));
+    };
+    auto a = co_await peer("client.x", false);
+    a->send(command());
+    EXPECT_TRUE(co_await until([&] { return !ours.expired(); }));
+    EXPECT_GT(srv->clients_queued(), 12 * kMiB);
+    for (int i = 0; i < 3; ++i) notify(2 * kMiB);
+    EXPECT_FALSE(ours.expired());
+    a->start_reading();
+    EXPECT_TRUE(co_await until([&] { return replies == 5 && notified == 3; }, 10s));
+    // Read: they do not count any more.
+    for (int round = 0; round < 3; ++round) {
+      for (int i = 0; i < 4; ++i) notify(2 * kMiB);
+      EXPECT_TRUE(co_await until([&, n = 3u + 4 * (round + 1)] { return notified == n; }, 10s));
+    }
+    EXPECT_FALSE(ours.expired());
+    a->close();
+    EXPECT_TRUE(co_await until([&] { return ours.expired(); }));
+
+    auto b = co_await peer("client.x", false);
+    b->send(command());
+    EXPECT_TRUE(co_await until([&] { return !ours.expired(); }));
+    for (int i = 0; i < 5; ++i) notify(2 * kMiB);
+    EXPECT_FALSE(ours.expired());  // (the last one was let in: 8 MiB and a bit were there)
+    notify(1);
+    EXPECT_TRUE(co_await until([&] { return ours.expired(); }));
+    EXPECT_EQ(srv->clients_queued(), 0u);
+    b->close();
   });
 }
 

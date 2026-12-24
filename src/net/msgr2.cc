@@ -828,9 +828,11 @@ void Msgr2Conn::send(ceph::ref_t<Message> m) {
 }
 
 void Msgr2Conn::transmit(Message* m, uint64_t seq) {
-  if (limited_ && m->get_type() == CEPH_MSG_WATCH_NOTIFY && outq_.length() > srv_.limits_.queued) {
-    ldout(srv_.cct_, 1) << "closing: a watcher that does not read, " << outq_.length()
-                        << " bytes to send" << dendl;
+  // (Only what it did not ask for: replies can be many, when it asks for many.)
+  const bool notify = limited_ && m->get_type() == CEPH_MSG_WATCH_NOTIFY;
+  if (notify && notifies_queued() > srv_.limits_.queued) {
+    ldout(srv_.cct_, 1) << "closing: a watcher that does not read, " << notify_bytes_
+                        << " bytes of notifies to send" << dendl;
     close();
     return;
   }
@@ -849,7 +851,12 @@ void Msgr2Conn::transmit(Message* m, uint64_t seq) {
                       ft.flags, h.compat_version, h.reserved};
   auto frame = MessageFrame::Encode(h2, m->get_payload(), m->get_middle(),
                                     m->get_data());
+  const uint64_t before = outq_.length();
   outq_.claim_append(frame.get_buffer(tx_asm_));
+  if (notify) {
+    notifies_.push_back({stream_.sent() + outq_.length(), outq_.length() - before});
+    notify_bytes_ += notifies_.back().bytes;
+  }
   if (g_send_stats_on) {
     g_send_stats.frame_us += us_since(t0);
     t0 = std::chrono::steady_clock::now();
@@ -915,6 +922,15 @@ bool Msgr2Conn::too_much_queued() const {
   return n > l.queued || (n > l.small && l.all_queued && srv_.queued_ > l.all_queued);
 }
 
+// Bytes of notifies in outq_.
+uint64_t Msgr2Conn::notifies_queued() {
+  while (!notifies_.empty() && notifies_.front().end <= stream_.sent()) {
+    notify_bytes_ -= notifies_.front().bytes;
+    notifies_.pop_front();
+  }
+  return notify_bytes_;
+}
+
 // outq_ has more or less than when it was last counted. (It is empty nearly
 // always when a message has been sent, then there is nothing to count.)
 void Msgr2Conn::queue_changed() {
@@ -940,7 +956,7 @@ rt::Task<void> Msgr2Conn::watch_peer() {
   std::weak_ptr<Msgr2Conn> w = weak_from_this();
   auto& r = *r_;
   const auto limit = srv_.limits_.stalled;
-  uint64_t received = 0, sent = 0;
+  uint64_t received = 0, taken = 0;
   auto moved = rt::Clock::now();
   for (;;) {
     co_await r.sleep_for(limit / 30);
@@ -953,13 +969,15 @@ rt::Task<void> Msgr2Conn::watch_peer() {
     }
     const bool sending = c->outq_.length(), receiving = c->in_message_;
     const auto now = rt::Clock::now();
-    if (!(sending || receiving) || (sending && c->stream_.sent() != sent) ||
+    if (!(sending || receiving) || (sending && c->stream_.acked() != taken) ||
         (receiving && c->stream_.received() != received))
       moved = now;
     received = c->stream_.received();
-    sent = c->stream_.sent();
+    // Not what the socket took: it takes more only when a third of its buffer
+    // is free, and a slow reader needs long for that.
+    taken = c->stream_.acked();
     if (now - moved > limit) {
-      ldout(c->srv_.cct_, 1) << "closing: nothing " << (sending ? "sent, " : "received, ")
+      ldout(c->srv_.cct_, 1) << "closing: nothing " << (sending ? "taken, " : "received, ")
                              << c->outq_.length() << " bytes to send" << dendl;
       c->close();
       co_return;

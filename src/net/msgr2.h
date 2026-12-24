@@ -13,6 +13,7 @@
 #include <atomic>
 
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <string>
@@ -162,6 +163,7 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   rt::Task<void> wait_until_replies_are_read();
   bool too_much_queued() const;
   void queue_changed();
+  uint64_t notifies_queued();
   rt::Task<void> watch_peer();
   void transmit(Message* m, uint64_t seq);
 
@@ -219,6 +221,11 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   ClientBudget::Waiter share_wait_;
   std::unique_ptr<rt::Event> room_;         // reading waits for this: too much queued
   size_t counted_ = 0;                      // of outq_, in srv_.queued_
+  struct QueuedNotify {
+    uint64_t end, bytes;  // end: by stream_.sent()
+  };
+  std::deque<QueuedNotify> notifies_;       // of a limited connection, not sent yet (or not looked at)
+  uint64_t notify_bytes_ = 0;               // theirs
   rt::Reactor* r_;  // the reactor this connection runs on
   std::atomic<bool> closed_{false};
   bool client_ = false;
@@ -235,7 +242,7 @@ struct ClientLimits {
   // Replies a client has not read. Reading from it stops when it has more than
   // `queued`; or more than `small`, and all clients of this core have more than
   // `all_queued` (0: no such limit). It is closed when a notify finds more than
-  // `queued`: notifies do not come from its own requests.
+  // `queued` of notifies: they do not come from its own requests.
   uint64_t queued = 64 << 20, small = 64 << 10, all_queued = 0;
   // Closed after so long without a byte taken by it though there are some to
   // send, or without one from it in the middle of a message.

@@ -84,38 +84,101 @@ TEST_F(BudgetTest, ExactlyTheCap) {
     }
     for (uint64_t cap : {uint64_t(1), uint64_t(4096), uint64_t(500) << 20}) {
       b.set_caps(0, cap);
-      if (auto s = b.try_take(cap - 1)) {
+      const uint64_t half = std::max<uint64_t>(1, cap / 2);  // (one alone counts for no more)
+      auto first = cap > 1 ? b.try_take(half) : Share();
+      if (auto s = b.try_take(cap > 1 ? cap - half - 1 : 0)) {
         EXPECT_TRUE(b.try_take(0));
         EXPECT_TRUE(b.try_take(1));  // (one byte, given back at once)
         if (cap > 1) { EXPECT_FALSE(b.try_take(2)); }
       } else {
         ADD_FAILURE() << cap;
       }
-      auto s = b.try_take(cap);
+      auto s = b.try_take(half);
       EXPECT_TRUE(s);
       EXPECT_TRUE(b.try_take(0));
-      if (cap > 1) { EXPECT_FALSE(b.try_take(1)); }
+      EXPECT_FALSE(b.try_take(1));
     }
     co_return;
   });
 }
 
-// In when the use is within the cap, one at a time.
-TEST_F(BudgetTest, LargerThanTheCap) {
+// One message counts for half of the cap at most, with what is added later.
+TEST_F(BudgetTest, LargerThanHalfTheCap) {
   run([&]() -> rt::Task<void> {
     b.set_caps(0, 1000);
-    auto small = b.try_take(1000);
+    auto small = b.try_take(500);
     auto big = b.try_take(5000);
     EXPECT_TRUE(small);
     EXPECT_TRUE(big);
-    EXPECT_FALSE(b.try_take(5000));
+    EXPECT_EQ(big.bytes(), 500);
+    big.grow(1000);
+    EXPECT_EQ(big.bytes(), 500);
+    EXPECT_FALSE(b.try_take(501));
     EXPECT_FALSE(b.try_take(1));
     small.reset();
+    small = b.try_take(400);
+    small.grow(50);
+    EXPECT_EQ(small.bytes(), 450);
+    small.grow(uint64_t(1) << 60);
+    EXPECT_EQ(small.bytes(), 500);
+    big.reset();
+    EXPECT_TRUE(b.try_take(uint64_t(1) << 40));
+    small.reset();
+    b.set_caps(0, 1);
+    big = b.try_take(5000);
+    EXPECT_EQ(big.bytes(), 1);
     EXPECT_FALSE(b.try_take(1));
     big.reset();
-    EXPECT_TRUE(b.try_take(5000));
-    EXPECT_TRUE(b.try_take(uint64_t(1) << 40));
+    b.set_caps(0, 0);  // no cap: all of it counts
+    big = b.try_take(5000);
+    big.grow(1000);
+    EXPECT_EQ(big.bytes(), 6000);
     co_return;
+  });
+}
+
+// What is held for a PG that does not come back, just under half of the cap; a
+// message between what is left and the cap; and one behind it.
+TEST_F(BudgetTest, NoMessageWaitsForWhatIsHeldBelowHalf) {
+  run([&]() -> rt::Task<void> {
+    b.set_caps(0, 500);
+    std::vector<Share> held;
+    for (int i = 0; i < 60; ++i) held.push_back(b.try_take(4));
+    Taker large, small;
+    rt::spawn(take(b, large, 300));
+    co_await settle();
+    EXPECT_TRUE(large.done);
+    large.share.reset();
+    rt::spawn(take(b, small, 1));
+    co_await settle();
+    EXPECT_TRUE(small.done);
+  });
+}
+
+// Whoever holds shares is told when somebody waits, on each core, and can let go.
+TEST_F(BudgetTest, ToldWhenSomebodyWaits) {
+  run([&]() -> rt::Task<void> {
+    std::vector<Share> held;
+    int told = 0;
+    b.attach(0, [&] {
+      ++told;
+      EXPECT_TRUE(b.tight());
+      held.clear();
+    });
+    b.set_caps(100, 0);
+    for (int i = 0; i < 50; ++i) held.push_back(b.try_take(1));
+    b.set_caps(20, 0);  // lowered below what is held: no message comes any more
+    co_await settle();
+    EXPECT_EQ(told, 0);
+    EXPECT_TRUE(b.tight());
+    Taker t;
+    rt::spawn(take(b, t, 1));
+    EXPECT_FALSE(t.done);
+    co_await settle();
+    EXPECT_TRUE(t.done);
+    EXPECT_EQ(told, 1);
+    EXPECT_FALSE(b.tight());
+    b.attach(0);
   });
 }
 
@@ -123,16 +186,16 @@ TEST_F(BudgetTest, FirstComeFirstServed) {
   run([&]() -> rt::Task<void> {
     b.set_caps(0, 1000);
     std::vector<int> order;
-    Taker first, big, s1, s2;
-    co_await take(b, first, 600);
-    rt::spawn(take(b, big, 5000, &order, 1));  // fits: the use is within the cap
-    EXPECT_TRUE(big.done);
-    rt::spawn(take(b, s1, 900, &order, 2));
+    Taker first, second, third, s1, s2;
+    co_await take(b, first, 300);
+    co_await take(b, second, 300);
+    co_await take(b, third, 300, &order, 1);
+    rt::spawn(take(b, s1, 500, &order, 2));
     rt::spawn(take(b, s2, 1, &order, 3));
     EXPECT_EQ(b.waiting(), 2u);
-    big.share.reset();
+    third.share.reset();
     co_await settle();
-    // 600 in use: 900 does not fit, and 1 would, but it came later.
+    // 600 in use: 500 does not fit, and 1 would, but it came later.
     EXPECT_FALSE(s1.done);
     EXPECT_FALSE(s2.done);
     EXPECT_FALSE(b.try_take(1));
@@ -146,8 +209,9 @@ TEST_F(BudgetTest, FirstComeFirstServed) {
 TEST_F(BudgetTest, CancelTheOneInFront) {
   run([&]() -> rt::Task<void> {
     b.set_caps(0, 1000);
-    Taker held, a, c;
-    co_await take(b, held, 600);
+    Taker held, held2, a, c;
+    co_await take(b, held, 300);
+    co_await take(b, held2, 300);
     EXPECT_FALSE(a.w.cancel());  // does not wait
     rt::spawn(take(b, a, 900));
     rt::spawn(take(b, c, 300));
@@ -163,6 +227,7 @@ TEST_F(BudgetTest, CancelTheOneInFront) {
     // Cancelled when it has been served, but has not run yet: it has the share.
     rt::spawn(take(b, a, 1000));
     held.share.reset();
+    held2.share.reset();
     c.share.reset();
     EXPECT_FALSE(a.w.cancel());
     co_await settle();
@@ -246,23 +311,22 @@ TEST(Budget, StockOfAnIdleCore) {
 }
 
 // Several cores: shares are taken on one and freed on another, waits are
-// cancelled, and the caps change. The use, counted here, never is over the cap (but
-// for one large message), nobody waits for ever, and nothing is lost.
+// cancelled, and the caps change. The use, counted here, never is over the cap,
+// nobody waits for ever, and nothing is lost.
 TEST(Budget, ManyCores) {
   constexpr unsigned kCores = 4, kTakers = 8;
   constexpr int kEach = 3000;
   ClientBudget b(kCores);
   for (auto [cap_m, cap_b] : {std::pair<uint64_t, uint64_t>{1, 0}, {5, 0}, {40, 1000}, {0, 300}, {256, 100000}}) {
     b.set_caps(cap_m, cap_b);
-    std::atomic<int64_t> messages{0}, bytes{0}, large{0};
+    std::atomic<int64_t> messages{0}, bytes{0};
     std::atomic<int> takers{kCores * kTakers}, cancelled{0}, served{0};
     std::vector<std::unique_ptr<rt::Reactor>> r(kCores);
     std::atomic<unsigned> ready{0};
     std::atomic<bool> over{false};
     std::vector<std::thread> threads;
-    auto freed = [&](int64_t n, bool big) {
-      bytes -= big ? 0 : n;
-      if (big) --large;
+    auto freed = [&](int64_t n) {
+      bytes -= n;
       --messages;
     };
     auto taker = [&](unsigned core, unsigned seed) -> rt::Task<void> {
@@ -290,14 +354,14 @@ TEST(Budget, ManyCores) {
           }
         }
         ++served;
-        const int64_t m = ++messages, by = bytes += big ? 0 : n;
-        if (big) ++large;
-        if ((cap_m && m > int64_t(cap_m)) || (cap_b && by > int64_t(cap_b)) || large > 1) over = true;
+        const int64_t counts = big ? cap_b / 2 : n;
+        const int64_t m = ++messages, by = bytes += counts;
+        if ((cap_m && m > int64_t(cap_m)) || (cap_b && by > int64_t(cap_b))) over = true;
         if (rng() % 4 == 0) co_await r[core]->yield();
         auto held = std::make_shared<Share>(std::move(s));
         auto& to = *r[rng() % kCores];
-        to.post([held = std::move(held), &freed, n, big]() mutable {
-          freed(n, big);  // before it: the next one may be in at once
+        to.post([held = std::move(held), &freed, counts]() mutable {
+          freed(counts);  // before it: the next one may be in at once
           held.reset();
         });
       }

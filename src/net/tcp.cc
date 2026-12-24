@@ -4,6 +4,8 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <linux/sockios.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -47,6 +49,12 @@ void TcpStream::abort() {
   linger l{1, 0};
   setsockopt(fd_, SOL_SOCKET, SO_LINGER, &l, sizeof l);
   close();
+}
+
+uint64_t TcpStream::acked() const {
+  int queued = 0;
+  if (fd_ < 0 || ::ioctl(fd_, SIOCOUTQ, &queued) < 0) return sent_;
+  return sent_ - std::min<uint64_t>(sent_, std::max(0, queued));
 }
 
 bool TcpStream::hung_up() const {

@@ -44,6 +44,9 @@ class TcpStream {
   // Bytes since the start, both ways.
   uint64_t received() const { return received_; }
   uint64_t sent() const { return sent_; }
+  // Of those sent, what the peer's machine has taken. (It stops when the peer
+  // does not read and its receive buffer is full.)
+  uint64_t acked() const;
   // The peer has closed or reset the connection, though there may be more to
   // read: for those who do not read now.
   bool hung_up() const;
