@@ -248,6 +248,8 @@ struct ClientLimits {
   // send, or without one from it in the middle of a message.
   std::chrono::milliseconds stalled = std::chrono::seconds(60);
 };
+// The message keeps its share until it is freed.
+void hold_share(Message& m, ClientBudget::Share s);
 // A message of a limited connection needs so many bytes besides its own size,
 // until it is freed (the reply to a read). To say it again changes nothing.
 void charge_more(Message& m, uint64_t bytes);

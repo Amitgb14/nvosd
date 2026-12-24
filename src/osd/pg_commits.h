@@ -17,6 +17,20 @@ namespace nvosd::osd {
 // The most objects that one transaction removes, whatever
 // osd_target_transaction_size says: with the longest names some 4 MiB of log.
 inline constexpr uint32_t kMaxRemovals = 1000;
+// How many of `most` to remove at once. Each takes some room in the store's index
+// before it frees any: a full store may take only a few, and an OSD whose commit
+// finds no room stops.
+template <typename Store>
+uint32_t removals_at_once(const Store& s, uint32_t most) {
+  for (; most > 1; most /= 2) {
+    store::Need n;
+    n.removes = n.drops = true;
+    n.keys = most;
+    n.set_log(0);  // the PG's info can go with it
+    if (s.has_room(n)) break;
+  }
+  return most;
+}
 
 // The store commits in the order it is called, so usually a transaction just
 // starts. While a large one of the PG runs, those after it wait, or they would

@@ -89,6 +89,8 @@ class NoCompression final : public Compressor {
 };
 }  // namespace
 
+void hold_share(Message& m, ClientBudget::Share s) { m.set_completion_hook(new ShareHook(&m, std::move(s))); }
+
 void charge_more(Message& m, uint64_t bytes) {
   // (Only we set these hooks.)
   auto* h = static_cast<ShareHook*>(m.get_completion_hook());
@@ -730,7 +732,7 @@ void Msgr2Conn::handle_message(RxFrame& f) {
   t0 = std::chrono::steady_clock::now();
   if (stall_us) c0 = cpu_now();
   auto m = ceph::ref_t<Message>(raw, false);
-  if (m && f.share) m->set_completion_hook(new ShareHook(m.get(), std::move(f.share)));
+  if (m && f.share) hold_share(*m, std::move(f.share));
   if (!m && !in_) protocol_error("cannot decode message type " + std::to_string(h2.type));
   if (h2.seq <= in_seq_) return;  // old message, drop
   // A session: held until the handler has it, so that a later connection's
