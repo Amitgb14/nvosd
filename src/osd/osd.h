@@ -33,13 +33,16 @@
 #include "osd/boot_state.h"
 #include "osd/OSDMap.h"
 #include "osd/boot_retry.h"
+#include "osd/dropped.h"
 #include "osd/fence.h"
+#include "osd/full_state.h"
 #include "osd/held.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/mon_session.h"
 #include "osd/peers.h"
 #include "osd/pg.h"
 #include "osd/pg_commits.h"
+#include "osd/push.h"
 #include "rt/reactor.h"
 #include "rt/sync.h"
 #include "store/memory_target.h"
@@ -115,6 +118,7 @@ struct OsdShared {
     epoch_t min_lec = 0;  // 0: no primary PGs
     store::StoreStats store;
     unsigned pgs = 0;
+    bool room = true;  // for usual writes, see Osd::has_usual_room()
     bool valid = false;
   };
   std::mutex report_lock;
@@ -127,6 +131,11 @@ struct OsdShared {
   std::unordered_map<uint64_t, std::weak_ptr<net::Msgr2Conn>> clients;
   std::atomic<uint64_t> reads_repaired{0};  // objects written again for a client's read
   std::atomic<uint64_t> clog_seq{0};  // of our entries in the cluster log
+  // A core dropped a write for want of room: the clients wait for the full flag
+  // to come and go, so the monitors must hear of it, also if there is room again
+  // by the next report.
+  // This is the epoch of the core's map then (0: none). See FullReport.
+  std::atomic<epoch_t> was_full{0};
 };
 
 class Osd {
@@ -172,7 +181,15 @@ class Osd {
   // Heartbeat peers for owner (a PG): kept by core 0.
   void set_hb_peers(uint64_t owner, std::set<int> peers);
   store::Store& store() { return *store_; }
-  rt::Mutex& pieces_turn() { return pieces_turn_; }  // for store_pieces()
+  PiecesTurn& pieces_turn() { return pieces_turn_; }  // for store_pieces()
+  // The room this core's store has for one PG's writes, for a repop's reply.
+  int32_t room_result(spg_t pgid);
+  // The bytes that everything but those writes leaves free in this core's store: our
+  // own clients' and what recovery and repair bring. quick: or some more.
+  uint64_t leave_free(bool quick = false);
+  // With `more` bytes, and what the backfills that have a reservation will
+  // bring, is this core's store past the map's backfillfull ratio?
+  bool backfill_full(uint64_t more) const;
   void send_to_osd(int osd, ceph::ref_t<Message> m);
   // A replica's fan-out ack of a write to its client (any core). False if
   // the client has no connection to us.
@@ -186,7 +203,9 @@ class Osd {
   // refused: called, instead of an abort, when the store does not take t for its
   // size (-E2BIG) or for want of space (-ENOSPC). It says so before it changes
   // anything. Only for a transaction that nothing else depends on.
-  void queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<void(int)> refused = {});
+  // need: what room_for_write() found it needs, if it was asked.
+  void queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<void(int)> refused = {},
+                         const store::Need* need = nullptr);
   void want_pg_temp(pg_t pgid, const std::vector<int>& acting);
   void clear_want_pg_temp(pg_t pgid);
   void remove_pg(spg_t pgid);
@@ -256,7 +275,11 @@ class Osd {
   rt::Task<void> beacon_loop();
   rt::Task<void> pg_summary_loop();
   rt::Task<void> stats_loop();      // core 0: the OSD's
-  void send_full_state(double used, unsigned* sent, rt::Clock::time_point* at);
+  void send_full_state(double used, bool room, nvosd::FullReport* report);
+  // Whether this core's store has room for usual writes. If not, the OSD is full.
+  bool has_usual_room() const;
+  Promises<spg_t> promises_;
+  void say_full();  // the clients wait for the map to show it: OsdShared::was_full
   rt::Task<void> memory_loop();
   rt::Task<void> report_loop();     // every core: its CoreReport
   rt::Task<void> purge_pool(int64_t pool);
@@ -305,6 +328,14 @@ class Osd {
     OSDMapRef map;              // the map ctx was made with
     std::unique_ptr<OpCtx> ctx; // the object view, and the message's watch effects
   };
+  // Waits for what checkpoints free, and for the writes on their way to the
+  // replicas. *need: for submit_write().
+  // dropped: what becomes of it without room (PeerRoom::check()).
+  enum class Room { kYes, kNoneHere, kNoPeer, kTooLarge };
+  void log_no_room(PG* pg, const hobject_t& oid, uint64_t need, bool here, bool dropped);
+  NowAndThen no_room_said_;
+  rt::Task<Room> room_for_write(spg_t spg, epoch_t interval, hobject_t oid, ObjectStore::Transaction& t,
+                                bool dropped, store::Need* need);
   rt::Task<int> do_ops(PG& pg, MOSDOp& op, std::shared_ptr<net::Msgr2Conn> conn, WriteOut* out);
 
   OsdShared& sh_;
@@ -315,7 +346,7 @@ class Osd {
   MonSession* mon_ = nullptr;  // sh_.mon
   std::unique_ptr<net::Msgr2Server> server_;
   std::unique_ptr<store::Store> store_;
-  rt::Mutex pieces_turn_;
+  PiecesTurn pieces_turn_;
   std::unique_ptr<Peers> peers_;
   OSDMapRef map_;
   std::map<epoch_t, OSDMapRef> maps_;  // recent maps (also kept in the store)
@@ -358,6 +389,12 @@ class Osd {
   std::map<spg_t, HeldOps<hobject_t, HeldOp>> held_;
   template <typename Take>
   void run_held(spg_t pgid, Take take);
+  // Writes dropped for want of room that are not back: later ones must not pass.
+  std::map<spg_t, DroppedWrites<hobject_t, net::Msgr2Conn>> dropped_;  // none empty
+  void drop_write(spg_t pgid, const hobject_t& oid, const std::shared_ptr<net::Msgr2Conn>& c, const MOSDOp& op);
+  // False: it must be dropped. Under the object's lock.
+  bool may_run_after_dropped(spg_t pgid, const hobject_t& oid, const std::shared_ptr<net::Msgr2Conn>& c,
+                             const MOSDOp& op);
   // Recover an object that ops are held for, and run them.
   rt::Task<void> recover_held(spg_t pgid, hobject_t oid);
   // One op at a time per object, in arrival order.

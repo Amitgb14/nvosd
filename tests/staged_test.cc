@@ -14,6 +14,7 @@
 #include "common/ceph_context.h"
 #include "common/dout.h"
 #include "osd/PGLog.h"
+#include "osd/peer_room.h"
 #include "osd/pg_commits.h"
 #include "rt/reactor.h"
 #include "store/ceph_txn.h"
@@ -583,6 +584,94 @@ TEST_F(StagedTest, NoSpace) {
     EXPECT_TRUE(omap(*s, kMeta) == old);
     EXPECT_EQ(leftovers(*s), 0);
     co_await sound(*s);
+    co_await s->close();
+  });
+}
+
+// A small store with a large PG log, as when an OSD comes back that missed many writes:
+// clients and recovery go on beside it, and nobody says that it is full. (Room kept for
+// a second copy of the log did both, and recovery, which makes it shorter, stopped.)
+TEST_F(StagedTest, ALargeLogStopsNobody) {
+  opts.log_size = 64 << 20;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    EXPECT_EQ(co_await store::commit_staged(*s, log_txn(7000, 3000, 5000, "log"), staged()), 0);
+    for (int i = 0; i < 15; ++i) {
+      Txn t;
+      t.write(obj("data" + std::to_string(i)), 0, bl(std::string(4 << 20, 'd')));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    for (size_t pgs : {1, 8}) {
+      EXPECT_TRUE(osd::has_usual_room(*s, 0.97, pgs)) << s->fullness();
+      auto leave = [&] { return osd::leave_free(*s, 0.97, pgs, 0); };
+      for (int size : {4 << 10, 4 << 20}) {  // a client's write, and a push
+        Txn t;
+        t.write(obj("more" + std::to_string(size)), 0, bl(std::string(size, 'm')));
+        std::optional<rt::Clock::time_point> until;
+        const int r = co_await osd::own_room(*s, co_await s->need(t), leave, rt::Clock::now(), &until,
+                                             [](auto d) { return rt::Reactor::current().sleep_for(d); });
+        EXPECT_EQ(r, 0) << size << " bytes, " << pgs << " PGs, " << s->fullness();
+      }
+    }
+    co_await s->close();
+  });
+}
+
+// While one PG's large log is written, the PG's writes wait. Others, that fill the
+// store meanwhile, must leave the room for them.
+TEST_F(StagedTest, OthersLeaveRoomForThoseThatWait) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    osd::PgCommits c;
+    const spg_t a(pg_t(1, 1)), b(pg_t(2, 1));
+    int refused = 0, done = 0, n = 0;
+    auto queue = [&](const spg_t& pg, Txn t, store::Need need) {
+      std::shared_ptr<void> e;
+      if (c.waits(pg)) e = s->announce(need);
+      t.need = need;
+      c.start(pg, false, [&, t = std::move(t)]() mutable -> rt::Task<void> {
+        (co_await s->commit(std::move(t)) == 0 ? done : refused)++;
+      }, std::move(e));
+    };
+    auto write = [&] {
+      Txn t;
+      t.write(obj("w" + std::to_string(n++)), 0, bl(std::string(4 << 20, 'w')));
+      return t;
+    };
+    // How much a clone takes is not known without the index: it does not count, or
+    // nobody would be let in, not even a delete.
+    {
+      ObjectStore::Transaction t;
+      t.clone(kColl, ghobject_t(obj("w")), ghobject_t(obj("clone")));
+      auto e = s->announce(store::need_at_most(t));
+      EXPECT_FALSE(e);
+      Txn w = write(), rm;
+      rm.remove(obj("none"));
+      EXPECT_TRUE(s->has_room(co_await s->need(w)));
+      EXPECT_TRUE(s->has_room(co_await s->need(rm)));
+    }
+    c.start(a, true, []() -> rt::Task<void> { co_return; });  // runs until large_done()
+    int waiting = 0, others = 0;
+    for (; waiting < 20; ++waiting) {
+      Txn t = write();
+      const store::Need need = co_await s->need(t);
+      EXPECT_EQ(co_await s->admit(need), 0);
+      queue(a, std::move(t), need);
+    }
+    EXPECT_EQ(done, 0);
+    for (;; ++others) {
+      Txn t = write();
+      const store::Need need = co_await s->need(t);
+      if (co_await s->admit(need) != 0) break;
+      t.need = need;
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    EXPECT_GT(others, 10);
+    c.large_done(a);
+    while (done + refused < waiting) co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(refused, 0) << "of " << waiting;
+    // They count no more than once: what they leave is as before.
+    EXPECT_FALSE(c.waits(a));
     co_await s->close();
   });
 }

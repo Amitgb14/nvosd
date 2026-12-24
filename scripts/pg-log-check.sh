@@ -55,7 +55,38 @@ kill_it() {
   while alive "$1"; do sleep 0.02; done
   wait "$starter" || true
 }
-wait_logged() { for _ in $(seq 1500); do grep -q 'in several transactions' "build/osd$1.log" && return; sleep 0.005; done; fail "$2: no large PG log"; }
+# Until osd.$1, just launched, writes a large PG log (did=log), or is active in the test
+# pool's PG without one (did=active). Not by a time: a busy host is slow. The monitor
+# is asked beside this, as the steps count milliseconds from the log's begin.
+logs_or_active() {
+  local end=$((SECONDS + 60)) asked=
+  while ((SECONDS < end)); do
+    if grep -q 'in several transactions' "build/osd$1.log"; then did=log; return; fi
+    if [[ -z $asked ]]; then
+      active_with "$1" & asked=$!
+    elif ! kill -0 "$asked" 2>/dev/null; then
+      if wait "$asked"; then
+        did=active
+        ! grep -q 'in several transactions' "build/osd$1.log" || did=log
+        return
+      fi
+      asked=
+      alive "$1" || fail "$2: osd.$1 stopped: $(grep -m1 'commit failed' "build/osd$1.log")"
+    fi
+    sleep 0.005
+  done
+  fail "$2: osd.$1 neither wrote a large PG log nor got active within a minute: $(state || true)"
+}
+# The PG is active with osd.$1, as reported since that came up the last time.
+active_with() {
+  { c osd dump -f json; echo; c pg ls-by-pool $POOL -f json; } 2>/dev/null | python3 -I -c '
+import json, sys
+osd = int(sys.argv[1])
+osds, pgs = [json.loads(x) for x in sys.stdin.read().split("\n") if x.strip()]
+o = next(o for o in osds["osds"] if o["osd"] == osd)
+p = pgs["pg_stats"][0]
+sys.exit(not (o["up"] and osd in p["acting"] and p["state"].startswith("active") and int(p["reported_epoch"]) > o["up_from"]))' "$1" 2>/dev/null
+}
 alive() { kill -0 "$(cat "build/osd$1.pid" 2>/dev/null)" 2>/dev/null; }
 all_up() { for o in "${OSDS[@]}"; do alive "$o" || fail "$1: osd.$o stopped: $(grep -m1 'commit failed' "build/osd$o.log")"; done; }
 logged() { grep -c 'in several transactions' "build/osd$1.log" || true; }
@@ -152,6 +183,34 @@ fresh() {
   done
   new_pool
 }
+# A client beside step $1: 60 MiB for each of 8 cores, then writes of 4 KiB until
+# beside_end. None may be dropped for want of room, and no OSD may say it is full
+# (the monitor's log has that, also if it was short; the OSDs' logs do not).
+# Not beside "primary": what recovery brings then can take the room that the PG log
+# needs, and the OSD stops, before #98 too (#126).
+said_full() {
+  local l
+  l=$(podman logs nvosd-mon 2>&1) && [[ $l == *osdmap* ]] || return 1
+  grep -c OSD_FULL <<<"$l" || true
+}
+beside_begin() {
+  full_before=$(said_full) || fail "$1: no log of the monitor"
+  coproc BESIDE { timeout 280 podman exec -i nvosd-mon python3 -I /tmp/pg-log-check.py nv3 beside beside 120; }
+  exec {bin}>&"${BESIDE[1]}" {bout}<&"${BESIDE[0]}"
+  beside=$BESIDE_PID
+  read -r -t 120 line <&$bout && [[ $line == ready ]] || fail "$1: the data beside it"
+}
+beside_end() {
+  local n
+  ! grep -h "no room for a write" build/osd*.log || fail "$1: a write beside it was dropped"
+  n=$(said_full) || fail "$1: no log of the monitor"
+  ((n == full_before)) || fail "$1: an OSD said it is full"
+  echo >&$bin
+  read -r -t 120 line <&$bout || fail "$1: the writes beside it"
+  wait $beside || fail "$1: the writes beside it"
+  exec {bin}>&- {bout}<&-
+  echo "     beside it: $line"
+}
 # All of a step's entries, whatever the number of PGs makes of the default.
 LONG=(--osd-min-pg-log-entries 8000 --osd-max-pg-log-entries 8000)
 new_pool
@@ -159,8 +218,10 @@ new_pool
 if [[ $WHAT == all || $WHAT == behind ]]; then
   stop "$X"
   py make behind 7000 || fail "writes"
+  beside_begin behind
   start "$X"
   wait_clean behind; large "$X" behind
+  beside_end behind
   scrub behind
   py check behind 7000 || fail "behind: objects"
   ok "an OSD that missed 7000 writes"
@@ -232,21 +293,40 @@ if [[ $WHAT == all || $WHAT == killed ]]; then
   fresh
   stop "$X"
   py make killed 7000 || fail "writes"
-  cut=0
-  for i in $(seq 12); do
+  cp --sparse=always "$D/osd/$X/block" "$D/osd/$X/block.before"
+  # Each start finds what the one before left, and is killed a little later. It takes
+  # some tens of ms until the log is whole. Then the next start has none to write:
+  # back to the store as it was, and sooner.
+  cut=0 whole=0 ms=0 before=saved
+  back() {
+    cp --sparse=always "$D/osd/$X/block.before" "$D/osd/$X/block"
+    before=saved whole=$((whole + 1)) ms=$((ms / 2))
+  }
+  for i in $(seq 40); do
+    ((cut < 6)) || break
     launch "$X"
-    # From when it gets the log on, a little later each time.
-    wait_logged "$X" killed
-    sleep "0.$(printf %03d $((i * 12)))"
+    logs_or_active "$X" killed
+    if [[ $did == active ]]; then
+      [[ $before == cut ]] || fail "killed: osd.$X, 7000 writes behind, is active and wrote no large PG log"
+      # So the last kill came when the log was whole on the disk, but it had not said so.
+      kill_it "$X"
+      cut=$((cut - 1))
+      back
+      continue
+    fi
+    sleep "0.$(printf %03d $ms)"
     kill_it "$X"
-    grep -q 'transactions: done' "build/osd$X.log" || cut=$((cut + $(logged "$X")))
+    if grep -q 'transactions: done' "build/osd$X.log"; then back; continue; fi
+    cut=$((cut + 1)) before=cut ms=$((ms + 5))
   done
-  ((cut > 0)) || fail "killed: never while it wrote a log"
+  rm -f "$D/osd/$X/block.before"
+  # (Of the last one it is not known if it was whole.)
+  ((cut >= 6)) || fail "killed: only $cut of $i kills while it wrote a log, $whole when that was whole"
   start "$X"
   wait_clean killed
   scrub killed
   py check killed 7000 || fail "killed: objects"
-  ok "SIGKILL while a log is written ($cut of 12)"
+  ok "SIGKILL while a log is written: $((cut - 1)) times or more; $whole times it was whole"
 fi
 if [[ $WHAT == all || $WHAT == strays ]]; then
   # Few others in the PG: backfill goes by ranges of 64 of the primary's objects,
@@ -295,7 +375,8 @@ if [[ -n $OLD && ( $WHAT == all || $WHAT == older ) ]]; then
   hit= ms=150 step=80 tries=
   for i in $(seq 30); do
     launch "$X"
-    wait_logged "$X" older
+    logs_or_active "$X" older
+    [[ $did == log ]] || fail "older: osd.$X is active and wrote no large PG log"
     sleep "0.$(printf %03d $ms)"
     kill_it "$X"
     tries+=" $ms"

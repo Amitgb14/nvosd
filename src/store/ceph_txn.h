@@ -24,6 +24,9 @@ inline constexpr const char* kVersionAttr = "@version";
 // Returns 0, or -EOPNOTSUPP (*err names the op) when the transaction uses
 // something we do not implement; out is then incomplete.
 int from_ceph(ceph::os::Transaction& t, Txn* out, std::string* err);
+// What a transaction needs at most, by a look at its ops and sizes alone: more
+// than any store has if that does not say it (it clones). See Store::need().
+Need need_at_most(ceph::os::Transaction& t);
 
 // Whether t, translated, takes at most `max` bytes of a store's log
 // (Txn::record_bound()). Cheap for the usual small one.

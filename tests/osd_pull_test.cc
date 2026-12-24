@@ -717,4 +717,85 @@ TEST(Refusals, WaitLongerEachTime) {
   r.changed(a);
 }
 
+// "toofull" is shown as long as an object is left behind for want of room, and
+// for no other reason.
+TEST(Refusals, SayIfRoomIsMissing) {
+  Refusals r;
+  const auto a = Clones::head(1), b = Clones::head(2);
+  const auto now = Refusals::Clock::now();
+  EXPECT_FALSE(r.no_room());
+  r.refused(a, 1, now, false);
+  r.refused(b, 1, now, true);  // it changed
+  EXPECT_FALSE(r.no_room());
+  r.refused(a, 1, now, true, true);
+  r.refused(b, 2, now, true, true);
+  EXPECT_TRUE(r.no_room());
+  r.stored(a, 2);  // another OSD's
+  r.stored(a, 1);
+  EXPECT_TRUE(r.no_room());
+  r.refused(b, 2, now, false);  // room now, but too large
+  EXPECT_FALSE(r.no_room());
+  r.refused(b, 2, now, true, true);
+  r.changed(b);  // written, or deleted
+  EXPECT_FALSE(r.no_room());
+  EXPECT_FALSE(r.wait(b, 2, now));
+  r.refused(b, 2, now, true, true);
+  r.clear();
+  EXPECT_FALSE(r.no_room());
+}
+
+// A backfill of 40 GiB is reserved. The stats that come with a client's write
+// are the primary's: they do not say that the 40 GiB are here.
+TEST(BackfillBytes, AreOurOwnUntilItIsDone) {
+  constexpr int64_t kGiB = 1 << 30;
+  pg_stat_t mine, primary;
+  mine.stats.sum.num_bytes = 2 * kGiB;
+  primary.stats.sum.num_bytes = 40 * kGiB;
+  primary.stats.sum.num_objects = 7;
+  EXPECT_EQ(bytes_to_come(40 * kGiB, mine), uint64_t(38 * kGiB));
+  take_stats(&mine, primary, true);
+  EXPECT_EQ(mine.stats.sum.num_objects, 7);
+  EXPECT_EQ(bytes_to_come(40 * kGiB, mine), uint64_t(38 * kGiB));
+  add_bytes(&mine, 8 * kGiB);   // pushes
+  take_stats(&mine, primary, true);
+  add_bytes(&mine, -3 * kGiB);  // the primary did not have these, or smaller ones
+  EXPECT_EQ(bytes_to_come(40 * kGiB, mine), uint64_t(33 * kGiB));
+  add_bytes(&mine, -100 * kGiB);
+  EXPECT_EQ(mine.stats.sum.num_bytes, 0);  // never less
+  EXPECT_EQ(bytes_to_come(40 * kGiB, mine), uint64_t(40 * kGiB));
+  add_bytes(&mine, 41 * kGiB);  // it was written to meanwhile
+  EXPECT_EQ(bytes_to_come(40 * kGiB, mine), 0u);
+  EXPECT_EQ(bytes_to_come(0, mine), 0u);
+  mine.stats.sum.num_bytes = -5;  // (from an older build)
+  EXPECT_EQ(bytes_to_come(kGiB, mine), uint64_t(kGiB));
+  take_stats(&mine, primary, false);  // done: the primary's are right
+  EXPECT_EQ(mine.stats.sum.num_bytes, 40 * kGiB);
+}
+// What clients write to a target meanwhile is there, and not still to come.
+TEST(BackfillBytes, ClientsWrites) {
+  constexpr int64_t kGiB = 1 << 30;
+  pg_stat_t mine, primary;
+  mine.stats.sum.num_bytes = 2 * kGiB;
+  int64_t& all = primary.stats.sum.num_bytes;
+  all = 40 * kGiB;
+  WrittenBytes w;
+  auto repop = [&](bool here) {
+    const int64_t bytes = w.next(primary, here);
+    take_stats(&mine, primary, true);
+    add_bytes(&mine, bytes);
+    return mine.stats.sum.num_bytes / kGiB;
+  };
+  EXPECT_EQ(repop(true), 2);   // the first of an interval: nothing to go by
+  all += 3 * kGiB;
+  EXPECT_EQ(repop(true), 5);
+  all += 7 * kGiB;             // an object that we have not yet
+  EXPECT_EQ(repop(false), 5);
+  EXPECT_EQ(repop(true), 5);   // (and it is not counted with the next one)
+  all -= 1 * kGiB;             // a delete
+  EXPECT_EQ(repop(true), 4);
+  w.clear();                   // another primary, with other numbers
+  all = 10 * kGiB;
+  EXPECT_EQ(repop(true), 4);
+}
+
 }  // namespace

@@ -28,6 +28,7 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "rt/sync.h"
@@ -149,8 +150,32 @@ class Index : public PageFetcher {
   void rm_attr(Onode& on, std::string_view name);
   void clear_attrs(Onode& on);
   void set_omap_header(Onode& on, ceph::bufferlist h);
-  void omap_set(Onode& on, const std::string& key, std::string value);
-  void omap_rm(Onode& on, const std::string& key);
+  // The leaf of the tree that a key is in, or would go into: for keys in
+  // ascending order. Reads the pages above the leaves only.
+  class LeafWalk {
+   public:
+    LeafWalk(const Index& ix, uint64_t nid) : ix_(ix), nid_(nid) {}
+    uint64_t leaf(std::string_view key);
+   private:
+    const Index& ix_;
+    uint64_t nid_, id_ = 0;
+    bool known_ = false, last_ = false;  // last_: all keys from here on are in it
+    std::string end_;                    // else those below end_, if there is one
+  };
+  // How many leaves the keys of kv (a map by key) are in, for the object `on`
+  // (null: a new one).
+  template <typename Kv>
+  uint64_t leaves_of(const Onode* on, const Kv& kv) const {
+    if (!on) return 1;
+    LeafWalk w(*this, on->nid);
+    uint64_t n = 0, last = 0;
+    for (auto& [k, v] : kv)
+      if (const uint64_t l = w.leaf(k); n == 0 || l != last) ++n, last = l;
+    return n;
+  }
+  // leaves: count the change by its leaf, not as one of its own.
+  void omap_set(Onode& on, const std::string& key, std::string value, LeafWalk* leaves = nullptr);
+  void omap_rm(Onode& on, const std::string& key, LeafWalk* leaves = nullptr);
   void omap_rm_range(Onode& on, const std::string& first, const std::string& last);
   void omap_clear(Onode& on);  // the keys; not the header
   void set_refs(uint64_t group, const Refs& n);
@@ -179,11 +204,25 @@ class Index : public PageFetcher {
   uint64_t live_bytes() const { return live_.bytes; }
   uint64_t frozen_bytes() const { return frozen_ ? frozen_->bytes : 0; }
   uint64_t layer_bytes() const { return live_.bytes + (frozen_ ? frozen_->bytes : 0); }
+  // What the changes that are not in the tree yet will take there, about. (Those
+  // of a checkpoint under way are partly in it. In memory an omap entry takes
+  // much more: small values several times as much.)
+  uint64_t bytes_to_tree() const {
+    return live_.tree_bytes() + (frozen_ ? uint64_t(double(frozen_->tree_bytes()) * (1 - merge_part())) : 0);
+  }
   uint64_t cache_bytes() const { return pages_.bytes() + onodes_.bytes(); }
   uint64_t page_misses() const { return pages_.misses(); }
   // The most blocks the pages of the checkpoints to come can take, for the
-  // changes there are and `keys` more, of `bytes` in all.
+  // changes there are and `keys` more, of `bytes` in all. (keys: those that go
+  // into the same leaf count as one. See LeafWalk.)
   uint64_t blocks_needed(uint64_t keys = 0, uint64_t bytes = 0) const;
+  // The same with no changes but those: as after a checkpoint.
+  uint64_t blocks_for(uint64_t keys, uint64_t bytes) const;
+  // By how many blocks a merge was past what blocks_for() said, at most: 0,
+  // or a store may one day find no space for a checkpoint.
+  uint64_t merge_over() const { return merge_over_; }
+  // Blocks of obsolete(): they are free once the checkpoint is done.
+  uint64_t obsolete_blocks() const { return obsolete_blocks_; }
 
   // Every page of the tree: its blocks to `mark`; what is wrong to `problem`.
   rt::Task<void> check_pages(std::function<void(const PageRef&)> mark,
@@ -220,7 +259,20 @@ class Index : public PageFetcher {
     uint64_t first_nid = 1;                // ids from here on are of this layer
     uint64_t bytes = 0;                    // about what it takes in memory
     uint64_t keys = 0;                     // tree entries it changes, about
+    // Of those, omap keys whose leaf was looked up (LeafWalk), and the leaves:
+    // many keys share one. `moved`: the leaves that the checkpoints since may
+    // have made of them.
+    uint64_t walked = 0, moved = 0;
+    std::unordered_set<uint64_t> leaves;
+    uint64_t pairs = 0;                    // omap entries in it
+    // For blocks_for(): how many leaves change, at most, and what goes into them.
+    uint64_t leaves_changed(uint64_t more = 0) const {
+      return keys - walked + std::min<uint64_t>(walked, leaves.size() + moved + more);
+    }
+    uint64_t tree_bytes() const;
   };
+  // Leaves at most that a merge of l writes.
+  static uint64_t leaves_out(const Layer& l) { return 2 * l.leaves_changed() + l.tree_bytes() / (kPageBlock / 2) + 1; }
   // Decoded objects no layer has, least recently used first out.
   class OnodeCache {
    public:
@@ -251,6 +303,7 @@ class Index : public PageFetcher {
   };
 
   uint64_t merge_done_ = 0;  // changes merge() has gone through
+  uint64_t merge_blocks_ = 0, merge_most_ = 0, merge_over_ = 0;  // written, said at freeze()
   static PagePtr checked(const PageRef& r, const char* blocks);
   // Page r from the disk; one that cannot be read, or is not what was written,
   // is read again a few times. Null, and why in *rc (0: a bad checksum).
@@ -278,6 +331,7 @@ class Index : public PageFetcher {
   uint64_t limit_ = 256ull << 20, balanced_at_ = 0;
   Root root_, merged_;
   std::vector<PageRef> obsolete_;
+  uint64_t obsolete_blocks_ = 0;
   Layer live_;
   std::unique_ptr<Layer> frozen_, retired_;
   uint64_t next_nid_ = 1, objects_ = 0;

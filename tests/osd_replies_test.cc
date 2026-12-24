@@ -372,15 +372,14 @@ TEST(ReplyMessages, PushAndItsRefusal) {
     clone.soid = head.soid = obj(name);
     clone.soid.snap = 3;
     q->pushes = {clone, head};
-    for (bool for_now : {false, true}) {
-      auto r = refusal(*sent(q, 0), me, kNow, for_now);
+    for (Refusal why : {Refusal::kTooLarge, Refusal::kNotNow, Refusal::kNoRoom}) {
+      auto r = refusal(*sent(q, 0), me, kNow, why);
       expect_answers(r, {ReplyKind::kPush, 1, obj(name)}, kInterval);
       EXPECT_TRUE(push_refused(*sent(r, 1)));
-      EXPECT_EQ(refused_for_now(*sent(r, 1)), for_now);
+      EXPECT_EQ(why_refused(*sent(r, 1)), why);
       EXPECT_TRUE(r->replies.back().soid.is_max());
     }
-    EXPECT_FALSE(refused_for_now(*answer(*sent(q, 0), me, kNow)));
-    auto no = refusal(*sent(q, 0), me, kNow, false);
+    auto no = refusal(*sent(q, 0), me, kNow, Refusal::kTooLarge);
     expect_answers(no, {ReplyKind::kPush, 1, obj(name)}, kInterval);
     EXPECT_TRUE(push_refused(*no));
     EXPECT_TRUE(push_refused(*sent(no, 1)));  // also when it comes over the wire

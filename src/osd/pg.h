@@ -30,9 +30,12 @@
 #include "messages/MOSDRepOpReply.h"
 #include "osd/backfill.h"
 #include "osd/PGPeeringEvent.h"
+#include "osd/peer_room.h"
+#include "store/store.h"
 #include "osd/PeeringState.h"
 #include "osd/strays.h"
 #include "osd/pull.h"
+#include "osd/read_repair.h"
 #include "osd/replies.h"
 #include "rt/sync.h"
 #include "rt/task.h"
@@ -139,11 +142,24 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   };
   rt::Task<int> submit_write(const hobject_t& oid, const osd_reqid_t& reqid, utime_t mtime,
                              ObjectStore::Transaction t, const WriteInfo& w, eversion_t* v,
-                             version_t* uv, FanOut* fo = nullptr);
+                             version_t* uv, const store::Need& need, FanOut* fo = nullptr);
   // A client op resent with a reqid in our log: wait until that write is
   // on disk everywhere (0), or kCancelled.
   rt::Task<int> wait_for_write(eversion_t v);
   void handle_repop_reply(ceph::ref_t<MOSDRepOpReply> m);
+  // Before submit_write: may a write that needs so many bytes (Need::size()) go
+  // to the replicas, or is one's store full? (Not for deletes: they free space.)
+  // *place: of the write among those that wait, 0 at first. It leaves the line
+  // with leave_line(), in the same interval, whatever became of it.
+  PeerRoom<pg_shard_t>::Go peers_have_room(const hobject_t& oid, uint64_t size, bool dropped, uint64_t* place);
+  void leave_line(uint64_t place);
+  // The replica that said it has the least room for this PG, and how much.
+  std::optional<std::pair<pg_shard_t, uint64_t>> least_room() const { return peer_room_.least(); }
+  rt::Task<void> wait_for_peers();  // for an ack, a while, or until the writes are cancelled
+  // How many log entries the next write trims.
+  uint64_t log_to_trim() const;
+  // As a backfill target: what the primary has more than we.
+  uint64_t backfill_to_come() const;
   // A cluster connection to osd was reset: our repops to it may be lost.
   void resend_repops(int osd);
   bool is_missing_anywhere(const hobject_t& oid) const;
@@ -159,9 +175,10 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // this call or later, Osd::object_readable is called.
   rt::Task<int> recover_object(const hobject_t& oid);
   // Our copy of o (a head or a clone) cannot be read, for a client's op that
-  // holds the lock of its head: write it again from another shard's. True when
-  // that is done. in_write: the op is counted by write_started().
-  rt::Task<bool> repair_unreadable(hobject_t o, bool in_write);
+  // holds the lock of its head: write it again from another shard's.
+  // kCancelled says nothing of the copies. in_write: the op is counted by
+  // write_started().
+  rt::Task<Repair> repair_unreadable(hobject_t o, bool in_write);
   std::set<hobject_t> unrepaired_;  // those it could not, and said so in this interval
   // Messages from peers (the map epoch already reached).
   void handle_push(ceph::ref_t<MOSDPGPush> m);
@@ -261,11 +278,16 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void on_active_advmap(const OSDMapRef&) override {}
   epoch_t cluster_osdmap_trim_lower_bound() override;
   void on_backfill_reserved() override;
-  void on_backfill_suspended() override {}
+  void on_backfill_suspended() override;
   void on_recovery_reserved() override;
   void on_recovery_cancelled() override;
-  bool try_reserve_recovery_space(int64_t, int64_t) override { return true; }
-  void unreserve_recovery_space() override {}
+  bool try_reserve_recovery_space(int64_t primary_bytes, int64_t local_bytes) override;
+  // (Also when the primary stops for now, in this interval. A push that is still
+  // being stored is too old then: the object may be gone when it is done.)
+  void unreserve_recovery_space() override {
+    backfill_bytes_.reset();
+    ++reservations_ended_;
+  }
   PGLog::LogEntryHandlerRef get_log_handler(ObjectStore::Transaction& t) override;
   void rebuild_missing_set_with_deletes(PGLog&) override;
   PerfCounters& get_peering_perf() override;
@@ -303,6 +325,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
     ceph::mono_time sent, logged, queued;  // timeline (NVOSD_LAT)
     std::vector<std::pair<pg_shard_t, utime_t>> sent_at;  // per replica (NVOSD_LAT)
     bool reported = false;
+    uint64_t size = 0;  // for peer_room_
     FanOut* fo = nullptr;  // the waiting execute()'s, while repops_ has us
   };
   ceph::ref_t<MOSDRepOp> make_repop(const Repop& r, pg_shard_t to);
@@ -345,8 +368,10 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // place, as the PG is by now: queue it at once. Only for kYes; the others leave
   // nothing (kCancelled: the PG changed, touch nothing). *pieces: those names, to
   // remove if t can be refused (remove_pieces).
-  // kNotNow: no room. kChanged: the object changed meanwhile.
-  enum class Stored { kYes, kTooLarge, kNotNow, kChanged, kCancelled };
+  // Without room for it in the store it is refused (kNoRoom), after at most the
+  // time that a checkpoint takes: nothing waits here for room to come.
+  // kNotNow: the object changed meanwhile, or the reservation ended.
+  enum class Stored { kYes, kTooLarge, kNotNow, kNoRoom, kCancelled };
   bool owns(const hobject_t& o) const;
   rt::Task<Stored> apply_pushes(const std::vector<PushOp>& pushes, ObjectStore::Transaction& t,
                                 bool* absent = nullptr,
@@ -355,10 +380,22 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   rt::Task<void> store_push(ceph::ref_t<MOSDPGPush> m);
   void send_push_reply(ceph::ref_t<MOSDPGPush> m);
   bool push_stored(const hobject_t& oid, pg_shard_t peer, const Message& reply);
+  // Tells the primary that this backfill target is full, once.
+  void backfill_too_full();
+  void stop_recovery_if_full();
   // Recovery and backfill coroutines stop at an interval change (gen) or
   // when the PG goes (alive).
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
   uint64_t rec_gen_ = 0;
+  bool recovery_runs_ = false;       // recovery_loop(), in this interval
+  bool deferring_recovery_ = false;  // it is to stop, for want of room
+  // As a backfill target: the bytes that are to come, from the reservation on.
+  std::optional<uint64_t> backfill_bytes_;
+  uint64_t reservations_ended_ = 0;
+  WrittenBytes written_bytes_;  // by the primary's stats, of a repop to the next
+  // Until looking again at objects that are left behind: with `toofull` in the
+  // PG's state if one of them is for want of room.
+  rt::Task<void> pause_recovery(uint64_t toofull);
   bool recovery_running_ = false, backfill_running_ = false;
   PendingReplies replies_;
   std::map<hobject_t, std::shared_ptr<rt::Event>> recovering_;
@@ -403,6 +440,12 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   ceph_tid_t last_tid_ = 0;
   eversion_t trim_to_;  // as PeeringState's pg_trim_to: never moves back
   std::set<eversion_t> replica_inflight_;  // repops being committed here
+  PeerRoom<pg_shard_t> peer_room_;
+  std::shared_ptr<rt::Event> repop_acked_;  // or a place in the line is free
+  void ask_for_room(pg_shard_t peer);
+  void wake_writes() {
+    if (auto e = std::move(repop_acked_)) e->set();
+  }
   std::string last_state_;
 };
 

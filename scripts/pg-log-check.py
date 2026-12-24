@@ -6,9 +6,13 @@
 #   pg-log-check.py POOL check SET COUNT  each is there, with its xattr
 #   pg-log-check.py POOL gone SET COUNT   none is there
 #   pg-log-check.py POOL drop SET COUNT   removes them
+#   pg-log-check.py POOL beside SET COUNT writes COUNT times 4 MiB, says so, writes 4 KiB
+#                                         again and again until stdin ends, and removes all
 # With KEY,KEY,... after COUNT: in turn with these locator keys, so in their PGs.
 import atexit
+import select
 import sys
+import time
 
 import rados
 
@@ -59,5 +63,19 @@ elif cmd in ("check", "gone"):
             at(i)
             if io.get_xattr(key(i), "i") != str(i).encode():
                 sys.exit("object %d has another's xattr" % i)
+elif cmd == "beside":
+    for i in range(count):
+        io.write_full("%s-data-%d" % (name, i), bytes(4 << 20))
+    print("ready", flush=True)
+    n, slowest = 0, 0
+    while not select.select([sys.stdin], [], [], 0)[0]:
+        t = time.time()
+        io.write_full("%s-small-%d" % (name, n % 64), bytes(4096))
+        n, slowest = n + 1, max(slowest, time.time() - t)
+    for i in range(count):
+        io.remove_object("%s-data-%d" % (name, i))
+    for i in range(min(n, 64)):
+        io.remove_object("%s-small-%d" % (name, i))
+    print("%d small writes, the slowest took %.1f s" % (n, slowest))
 else:
     sys.exit("unknown command")
