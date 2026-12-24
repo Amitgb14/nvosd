@@ -212,6 +212,10 @@ noroom() {
 }
 
 for w in "${WHAT[@]}"; do
+  # What ran before may have filled the OSDs, and the flag stays a while: a pool made
+  # now would get nothing.
+  until_ 90 "$w: the space of what ran before is back" below 30
+  until_ 90 "$w: no OSD is full" eval '! full'
   if [[ $w == order || $w == toofull || $w == noroom ]]; then "$w"
   elif [[ " ${KINDS[*]} " == *" $w "* ]]; then fill "$w"
   else echo "unknown: $w (one of ${KINDS[*]} order toofull noroom all)"; exit 1; fi

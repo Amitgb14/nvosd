@@ -16,7 +16,7 @@ import rados
 MIB = 1 << 20
 EFBIG, ENOSPC, ENAMETOOLONG, EMSGSIZE = 27, 28, 36, 90
 pool, what = sys.argv[1:3]
-c = rados.Rados(conffile="/etc/ceph/ceph.conf", conf={"rados_osd_op_timeout": sys.argv[4] if sys.argv[4:] else "10" if what == "op" else "60"})
+c = rados.Rados(conffile="/etc/ceph/ceph.conf", conf={"rados_osd_op_timeout": sys.argv[4] if sys.argv[4:] and what != "snapwrite" else "10" if what == "op" else "60"})
 c.connect()
 io = c.open_ioctx(pool)
 failed = 0
@@ -74,9 +74,9 @@ def value(i):
     return struct.pack("<I", i) * (MIB // 4)
 
 
+room = int(sys.argv[3]) if what in ("refuse", "snapwrite") else 0
 GROWN = 40  # MiB, in messages of 2: there is always room for such a one
 if what == "refuse":
-    room = int(sys.argv[3])
     check("a small omap write", 0, lambda: omap("o", {"k": b"v"}))
     ten = large("omap, 10 MiB (what an MDS may write)", 21, lambda: omap("o", {"k%d" % i: b"v" * MIB for i in range(10)}))
     check("omap, 30 MiB", EMSGSIZE, lambda: omap("o", {"k%d" % i: b"w" * MIB for i in range(30)}))
@@ -130,6 +130,11 @@ elif what == "op":
     except rados.Error as e:
         print(abs(e.errno or 0))
         failed = 1
+elif what == "snapwrite":  # the first write after a snapshot copies the omap, and that counts twice
+    done = large("a small write after a snapshot of %d MiB of omap" % GROWN, 2 * GROWN + 1,
+                 lambda: omap(sys.argv[4], {"touched": b"1"}))
+    if not failed and not done:
+        sys.exit(3)
 elif what == "touch":
     omap(sys.argv[3], {"touched": b"1"})
 elif what == "fill":

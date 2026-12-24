@@ -8,10 +8,11 @@
 # one whose PG log no longer has it, a snapshot and a scrub. About two minutes.
 #   scripts/limits-check.sh
 # Makes and deletes the pool nvlimits. The log per core is smallest with many
-# cores on a small store (quickstart.sh --size 6 --cores 16). But two of the
-# writes, 10 MiB of omap and 64 MiB of data, need room for a large write from
-# every PG: with less they may get ENOSPC, and the check says so. They are tested
-# with 260 MiB free for each PG on an OSD: quickstart.sh --size 16 --cores 1.
+# cores on a small store (quickstart.sh --size 6 --cores 16). But three of the
+# writes, 10 MiB of omap, 64 MiB of data and a small one after a snapshot of 40 MiB
+# of omap, need room for a large write from every PG: with less they may get
+# ENOSPC, and the check says so. They are tested with 330 MiB free for each PG on an
+# OSD: quickstart.sh --size 16 --cores 1, or --size 5 with pool nv3 made again with 4 PGs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 POOL=nvlimits
@@ -69,31 +70,39 @@ all_up "refused writes"
 
 py $POOL grow big || fail "grow"
 r mksnap s1 >/dev/null
+# The first write to it after the snapshot copies all its omap. With no room for that
+# (DESIGN, "Large writes") it is refused, and another object takes its place below.
+obj=big
+if ((room < 81)); then
+  rc=0; py $POOL snapwrite "$room" big || rc=$?
+  ((rc == 0 || rc == 3)) || fail "the first write after a snapshot"
+  ((rc == 0)) || { obj=big2; py $POOL grow $obj || fail "grow"; }
+fi
 all_up "an omap larger than a log record"
 # Away: a replica (the object is pushed to it), then the primary (it pulls).
-acting=$(c osd map $POOL big -f json | python3 -I -c 'import json,sys; print(*json.load(sys.stdin)["acting"][:2])')
+acting=$(c osd map $POOL $obj -f json | python3 -I -c 'import json,sys; print(*json.load(sys.stdin)["acting"][:2])')
 read -r primary replica <<<"$acting"
 for o in "$replica" "$primary"; do
   scripts/test-cluster.sh nvosd-stop "$o" >/dev/null
-  py $POOL touch big || fail "a write with osd.$o away"
+  py $POOL touch $obj || fail "a write with osd.$o away"
   scripts/test-cluster.sh nvosd-start "$o" >/dev/null || fail "osd.$o did not start"
   wait_clean
   all_up "log recovery of it to osd.$o"
 done
-py $POOL verify big || fail "after recovery"
+py $POOL verify $obj || fail "after recovery"
 
 for o in "${OSDS[@]}"; do restart "$o" "${SMALL[@]}"; done
 wait_clean
 for o in "$replica" "$primary"; do
   scripts/test-cluster.sh nvosd-stop "$o" >/dev/null
-  py $POOL touch big || fail "a write with osd.$o away"
+  py $POOL touch $obj || fail "a write with osd.$o away"
   py $POOL fill || fail "writes with osd.$o away"
   scripts/test-cluster.sh nvosd-start "$o" "${SMALL[@]}" >/dev/null || fail "osd.$o did not start"
   wait_clean
   all_up "backfill of it to osd.$o"
 done
 grep -h "backfill done" build/osd*.log >/dev/null || fail "there was no backfill"
-py $POOL verify big || fail "after backfill"
+py $POOL verify $obj || fail "after backfill"
 
 # Every copy, read from the disk and compared.
 pgs() { c pg ls-by-pool $POOL -f json | python3 -I -c 'import json,sys; [print(p["pgid"], p["last_deep_scrub_stamp"], p["state"]) for p in json.load(sys.stdin)["pg_stats"]]'; }
@@ -106,7 +115,7 @@ for _ in $(seq 60); do
 done
 [[ ${scrubbed:-} ]] || fail "not deep-scrubbed after a minute: $now"
 ! grep -q inconsistent <<<"$now" || fail "scrub errors: $now"
-r rm big
+r rm $obj
 all_up "scrub and delete"
 for o in "${OSDS[@]}"; do restart "$o"; done
 wait_clean

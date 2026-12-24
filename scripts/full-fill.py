@@ -20,6 +20,7 @@
 #   full-fill.py POOL delete PERCENT [KIND]  deletes that part of the objects (of KIND)
 #   full-fill.py POOL verify              what was acked is there, and nothing else
 # The state (what was acked) is /tmp/full-POOL.json. Exit 2: no op was refused.
+# Exit 1: a fill stored nothing.
 import atexit, errno, hashlib, json, os, random, sys, threading, time
 import rados
 
@@ -126,13 +127,15 @@ if cmd == "fill":
         refused = any(rc for rc in res)
     save()
     print(f"fill {kind}: {says(res)}")
+    if not res.get(0):
+        sys.exit("not one write was stored: the OSDs were full before")
     sys.exit(0 if refused else 2)
 elif cmd in ("giant", "touch"):
     name, was = "giant", st["objs"].get("giant", ["giant", 0, "ok"])[1]
     more = [giant(i) for i in range(int(sys.argv[3]))] if cmd == "giant" else [("touched", b"1")]
-    for i in range(0, len(more), 4):
+    for i in range(0, len(more), 2):  # (2 MiB: there is always room for such a one)
         with rados.WriteOpCtx() as op:
-            io.set_omap(op, *zip(*more[i : i + 4]))
+            io.set_omap(op, *zip(*more[i : i + 2]))
             io.operate_write_op(op, name)
     st["objs"][name] = ["giant", len(more) if cmd == "giant" else was, "ok"]
     save()
