@@ -11,6 +11,7 @@
 #include "objclass/objclass.h"
 #include "osd/objclass.h"
 #include "osd/op_ctx.h"
+#include "osd/reply_size.h"
 #include "rt/reactor.h"
 #include "store/ceph_txn.h"
 
@@ -418,6 +419,48 @@ TEST_F(LimitsTest, WriteSameRepeatsTheUnit) {
 }
 
 // A write trims no more of the PG log than kRecordRoom has room for.
+TEST(ExpectedReply, Sizes) {
+  auto op = [](int what, uint64_t len) {
+    OSDOp o;
+    o.op.op = what;
+    o.op.extent.length = len;
+    return o;
+  };
+  using V = std::vector<OSDOp>;
+  EXPECT_EQ(expected_reply({}), 0u);
+  EXPECT_EQ(expected_reply(V{op(CEPH_OSD_OP_WRITE, 4 * kMiB), op(CEPH_OSD_OP_STAT, 0)}), 0u);
+  EXPECT_EQ(expected_reply(V{op(CEPH_OSD_OP_READ, 1)}), 1u);
+  EXPECT_EQ(expected_reply(V{op(CEPH_OSD_OP_READ, 4096), op(CEPH_OSD_OP_SPARSE_READ, 100),
+                             op(CEPH_OSD_OP_SYNC_READ, 4)}),
+            4200u);
+  EXPECT_EQ(expected_reply(V{op(CEPH_OSD_OP_READ, 0)}), 4 * kMiB);           // all there is
+  EXPECT_EQ(expected_reply(V{op(CEPH_OSD_OP_READ, UINT64_MAX)}), 128 * kMiB);  // no object is larger
+  EXPECT_EQ(expected_reply(V(1000, op(CEPH_OSD_OP_READ, UINT64_MAX))), 1024 * kMiB);
+}
+
+// The options as Osd::update_client_limits reads them.
+TEST(ClientLimits, Options) {
+  auto& conf = g_ctx->_conf;
+  auto cap = [&] { return conf.get_val<uint64_t>("osd_client_message_cap"); };
+  auto size = [&] { return conf.get_val<Option::size_t>("osd_client_message_size_cap"); };
+  EXPECT_EQ(cap(), 256u);
+  EXPECT_EQ(size(), 500 * kMiB);
+  for (auto name : {"osd_client_message_cap", "osd_client_message_size_cap"}) {
+    EXPECT_EQ(conf.set_val(name, "0"), 0) << name;
+    EXPECT_LT(conf.set_val(name, "-1"), 0) << name;
+    EXPECT_LT(conf.set_val(name, "many"), 0) << name;
+  }
+  EXPECT_EQ(cap(), 0u);
+  EXPECT_EQ(size(), 0u);
+  EXPECT_LT(conf.set_val("osd_client_message_cap", "18446744073709551615"), 0);
+  EXPECT_EQ(conf.set_val("osd_client_message_cap", "9223372036854775807"), 0);  // the largest
+  EXPECT_EQ(cap(), uint64_t(INT64_MAX));
+  EXPECT_EQ(conf.set_val("osd_client_message_size_cap", "4M"), 0);
+  EXPECT_EQ(size(), 4 * kMiB);
+  conf.rm_val("osd_client_message_cap");
+  conf.rm_val("osd_client_message_size_cap");
+}
+
 TEST(LogTrim, Options) {
   EXPECT_EQ(log_trim(0, 0, 100, 10000), 0u);
   EXPECT_EQ(log_trim(3000, 3000, 100, 10000), 0u);

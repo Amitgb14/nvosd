@@ -18,6 +18,7 @@
 #include "common/ceph_argparse.h"
 #include "global/global_init.h"
 #include "include/rados.h"
+#include "messages/MOSDBackoff.h"
 #include "messages/MOSDOp.h"
 #include "messages/MOSDOpReply.h"
 #include "net/fanout.h"
@@ -104,6 +105,7 @@ struct FakeOsd {
             op->finish_decode();
             ops.push_back(op);
           }
+          if (m->get_type() == CEPH_MSG_OSD_BACKOFF) acks.push_back(ceph::ref_cast<MOSDBackoff>(m));
         });
     rt::spawn(srv->serve(listener));
   }
@@ -113,6 +115,7 @@ struct FakeOsd {
   std::unique_ptr<net::Msgr2Server> srv;
   std::shared_ptr<net::Msgr2Conn> conn;  // the client's
   std::vector<ceph::ref_t<MOSDOp>> ops;
+  std::vector<ceph::ref_t<MOSDBackoff>> acks;
 };
 
 class ClientTest : public ::testing::Test {
@@ -393,6 +396,31 @@ TEST_F(ClientTest, UnansweredWritesAreSentAgain) {
     co_await usual(0, *osds[0]->ops.back(), v1);
     EXPECT_EQ(result, 0);
     EXPECT_EQ(c.stats().resends, 2u);
+  });
+}
+
+// An OSD that keeps no ops of ours (osd/backoff.h) must hear that we know, and
+// gets them again when it says so, not two seconds later.
+TEST_F(ClientTest, ToldToWait) {
+  run([&]() -> rt::Task<void> {
+    write();
+    auto m = co_await op(0, 1);
+    auto tell = [&](uint8_t what) {
+      const hobject_t h = m->get_hobj().get_head();
+      osds[0]->conn->send(ceph::make_message<MOSDBackoff>(m->get_spg(), 7, what, 42, h, h));
+    };
+    tell(CEPH_OSD_BACKOFF_OP_BLOCK);
+    EXPECT_TRUE(co_await until([&] { return !osds[0]->acks.empty(); }));
+    auto& ack = *osds[0]->acks.at(0);
+    EXPECT_EQ(ack.op, CEPH_OSD_BACKOFF_OP_ACK_BLOCK);
+    EXPECT_EQ(ack.id, 42u);
+    EXPECT_EQ(ack.pgid, m->get_spg());
+    const auto t = rt::Clock::now();
+    tell(CEPH_OSD_BACKOFF_OP_UNBLOCK);
+    auto again = co_await op(0, 2);
+    EXPECT_LT(rt::Clock::now() - t, 1500ms);
+    co_await usual(0, *again, v1);
+    EXPECT_EQ(result, 0);
   });
 }
 

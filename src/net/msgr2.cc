@@ -56,6 +56,7 @@ struct ShareHook final : Message::CompletionHook {
   ShareHook(Message* m, ClientBudget::Share s) : CompletionHook(m), share(std::move(s)) {}
   void finish(int) override {}
   ClientBudget::Share share;
+  uint64_t more = 0;  // of it: charge_more()
 };
 
 // A peer whose host is gone, or the network to it, closes nothing. Only this
@@ -90,7 +91,10 @@ class NoCompression final : public Compressor {
 
 void charge_more(Message& m, uint64_t bytes) {
   // (Only we set these hooks.)
-  if (auto* h = static_cast<ShareHook*>(m.get_completion_hook())) h->share.grow(bytes);
+  auto* h = static_cast<ShareHook*>(m.get_completion_hook());
+  if (!h || bytes <= h->more) return;
+  h->share.grow(bytes - h->more);
+  h->more = bytes;
 }
 
 // ------------------------------------------------------- CephConnection

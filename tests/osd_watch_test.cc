@@ -233,6 +233,45 @@ TEST_F(WatchTest, NotifyCompletesWhenAllHaveAcked) {
   });
 }
 
+// What waits for watchers is limited, and is all given back in the end.
+TEST_F(WatchTest, WaitingNotifiesAreLimited) {
+  constexpr uint64_t kMost = WatchRegistry::kMostBytes;
+  run([&]() -> rt::Task<void> {
+    auto a = co_await session(), n = co_await session();
+    EXPECT_TRUE(reg.room_for(kMost));
+    EXPECT_FALSE(reg.room_for(kMost + 1));
+    notify(*n, std::string(1000, 'x'));  // nobody watches: done at once
+    EXPECT_EQ(reg.notify_bytes(), 0u);
+    watch(w1, *a);
+    watch(w2, *a);
+    auto first = notify(*n, std::string(kMost - 10, 'x'));
+    EXPECT_EQ(reg.notify_bytes(), kMost - 10);
+    EXPECT_TRUE(reg.room_for(10));
+    EXPECT_FALSE(reg.room_for(11));
+    ack(w1, first, std::string(11, 'r'));  // no room: as if it had not come
+    EXPECT_EQ(reg.notify_bytes(), kMost - 10);
+    ack(w1, first, std::string(10, 'r'));
+    EXPECT_EQ(reg.notify_bytes(), kMost);
+    EXPECT_TRUE(reg.room_for(0));
+    ack(w2, first);
+    EXPECT_EQ(reg.notify_bytes(), 0u);
+    // Timed out, or the PG is another OSD's.
+    notify(*n, "12345");
+    time_out();
+    EXPECT_EQ(reg.notify_bytes(), 0u);
+    notify(*n, "12345");
+    reg.discard(everywhere);
+    EXPECT_EQ(reg.notify_bytes(), 0u);
+    for (size_t i = 0; i < WatchRegistry::kMostNotifies; ++i) {
+      EXPECT_TRUE(reg.room_for(0));
+      notify(*n, "");
+    }
+    EXPECT_FALSE(reg.room_for(0));
+    time_out();
+    EXPECT_TRUE(reg.room_for(0));
+  });
+}
+
 TEST_F(WatchTest, NotifyWithoutWatchersCompletesAtOnce) {
   run([&]() -> rt::Task<void> {
     auto n = co_await session();

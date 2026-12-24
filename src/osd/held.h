@@ -126,6 +126,19 @@ class HeldOps {
     return in_order(std::move(ops));
   }
 
+  // Drop the held ops for which gone(op) is true: their client is gone, or
+  // sends them again. (Not those that run.)
+  template <typename F>
+  size_t drop_if(F gone) {
+    auto drop = [&gone](Ops& ops) { return std::erase_if(ops, [&](auto& o) { return gone(o.second); }); };
+    size_t n = drop(pg_);
+    for (auto it = objects_.begin(); it != objects_.end();) {
+      n += drop(it->second.held);
+      it = it->second.held.empty() && it->second.cancelled.empty() ? objects_.erase(it) : std::next(it);
+    }
+    return n;
+  }
+
   size_t size() const {  // held
     size_t n = pg_.size();
     for (auto& [o, w] : objects_) n += w.held.size();

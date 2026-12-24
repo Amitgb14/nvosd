@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "common/async/context_pool.h"
+#include "messages/MOSDBackoff.h"
 #include "messages/MOSDMap.h"
 #include "mon/MonClient.h"
 #include "msg/Dispatcher.h"
@@ -87,6 +88,7 @@ class Client : public Dispatcher {
 
   int init(std::string* err);  // start()'s first part: needs no monitor
   void handle_map(ceph::ref_t<MOSDMap> m);
+  void handle_backoff(net::Msgr2Conn& c, const MOSDBackoff& b);
   void handle_reply(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m);
   void send_op(ceph_tid_t tid, Pending& p);
   rt::Task<std::shared_ptr<net::Msgr2Conn>> conn(int osd);

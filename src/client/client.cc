@@ -5,6 +5,7 @@
 #include "common/Cond.h"
 #include "common/errno.h"
 #include "include/rados.h"
+#include "messages/MOSDBackoff.h"
 #include "messages/MOSDOp.h"
 #include "messages/MOSDOpReply.h"
 #include "messages/MPing.h"
@@ -254,7 +255,25 @@ void Client::finish(ceph_tid_t tid, int r) {
   p->done.set();
 }
 
+// The OSD drops our ops for a PG or object until it says otherwise, and tells
+// us so only once we have acknowledged that. (We need not hold them back: the
+// resend loop sends all of them again, in order.)
+void Client::handle_backoff(net::Msgr2Conn& c, const MOSDBackoff& b) {
+  if (b.op == CEPH_OSD_BACKOFF_OP_BLOCK) {
+    c.send(ceph::make_message<MOSDBackoff>(b.pgid, b.map_epoch, CEPH_OSD_BACKOFF_OP_ACK_BLOCK, b.id,
+                                           b.begin, b.end));
+  } else if (b.op == CEPH_OSD_BACKOFF_OP_UNBLOCK) {
+    // At once, and not two seconds after they were sent.
+    for (auto& [tid, p] : pending_)
+      if (p->primary == int(c.peer_name().num())) p->sent = {};
+  }
+}
+
 void Client::handle_reply(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
+  if (m->get_type() == CEPH_MSG_OSD_BACKOFF) {
+    handle_backoff(*c, static_cast<MOSDBackoff&>(*m));
+    return;
+  }
   if (m->get_type() != CEPH_MSG_OSD_OPREPLY) return;
   auto r = ceph::ref_cast<MOSDOpReply>(m);
   auto it = pending_.find(r->get_tid());
