@@ -33,6 +33,7 @@ struct OsdTest {
   static epoch_t want_full(Osd& o) { return o.want_full_; }
   static uint64_t full_asked(Osd& o) { return o.full_asked_; }
   static bool busy(Osd& o) { return o.map_busy_; }
+  static bool helping(Osd& o) { return o.map_helping_; }
   static void wait_for(Osd& o, epoch_t e, std::function<void()> fn) { o.wait_for_map(e, std::move(fn)); }
   static MapBuilder& builder(Osd& o) { return o.builder_; }
   static void refetch_timeout(Osd& o, rt::Clock::duration d) { o.refetch_timeout_ = d; }
@@ -1065,8 +1066,10 @@ TEST_F(OsdMapsTest, StopWhileTheHelperWorks) {
       std::this_thread::sleep_for(100ms);
       hold = false;
     });
-    co_await stop();
+    co_await osd->stop();
+    EXPECT_FALSE(OsdTest::helping(*osd));  // (else it would come back to an Osd that is gone)
     let_go.join();
+    co_await stop();
     auto s = co_await open();
     co_await check(*s, mon, 40, 1);  // none of them stored, or shown
     co_await s->close();

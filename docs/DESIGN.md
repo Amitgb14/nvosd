@@ -271,6 +271,7 @@ nobody has yet run them from scratch on another machine.
 | Old copies | `scripts/stray-check.sh` (`quickstart.sh --size 3`) | copies of a PG on OSDs that no longer serve it go once the PG is clean, and none that is needed: moves; restarts of all OSDs, of the primary and of the OSD with the old copy; an OSD that was away; copies in use again while they are removed; SIGKILL of all OSDs during recovery, backfill and removals. Pools of one, two and three copies: the PGs in the stores compared with the map, every object read, a deep scrub at the end |
 | PG log size | `scripts/pg-log-check.sh` (`quickstart.sh --size 2 --cores 8`) | logs of thousands of entries with names of 2 KiB, on the smallest store log: merged by a replica and by a primary, divergent, written while the OSD is killed; and a backfill that removes 9000 objects |
 | Full OSDs | `scripts/full-check.sh`, on a cluster of its own with small stores (`quickstart.sh --osds 3 --size 2 --cores 1`; `toofull` and `noroom` put all their data on one core, and stop at once where it does not fit) | pools filled with omap (small, middle, large values), data, and all of it, until writes are refused: no OSD stops, also when one restarts, what was acked is there, and deletes give the space back; `recovery_toofull` and `backfill_toofull`, by the ratios, half way through a backfill, and for one object that does not fit beside its old copy; writes of one client to one object, some of them without room, arrive in the order it sent them |
+| Stored maps | `osd_maps_test`; `scripts/maps-check.sh OLD_NVOSD_OSD` | maps against those of simulated monitors, with crashes, damage, wrong CRCs, no room and maps larger than a log record; on the cluster, with a build from before maps were stored as incrementals: upgrade, refusal by the old build, a damaged map, the way back and up again, with data |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
 | Cost of a change | `bench/write-cost.sh cpu\|iops BEFORE AFTER` | 4 KiB overwrites at QD1, 16 and 64 with two builds of `nvosd-osd` in turn: CPU time per write or IOPS, and how far off the difference can be. For single steps of a write without a cluster: `build/nvosd/tools/bench/nvosd-op-cost` |
 | Fan-out | `build/nvosd/tools/bench/nvosd-bench --pool nv3 --qd 1 --mode both` | with and without client fan-out |
@@ -409,7 +410,8 @@ Where reused code breaks this rule, we wrap it or replace that piece.
 - One OSD process per NVMe device; it pins one thread per core it is given.
 - **PG → core**: fixed hash of `(pool, pg seed)`; needs PGs per OSD much
   larger than cores (check with the autoscaler; warn at startup).
-- **OSDMap**: core 0 receives it and publishes an immutable copy per epoch
+- **OSDMap**: core 0 receives it, a helper thread makes the map of each epoch
+  (see "Stored maps"), and core 0 stores it and publishes an immutable copy
   (reference counted, read without locks); cores switch epoch at a safe point.
 - **Cross-core**: a message that arrives on core A for a PG on core B moves
   through a single-producer ring with ownership of its buffers, no copy. A
@@ -605,6 +607,60 @@ Known limits:
   more pages than are left, also a very large delete: delete in smaller ones.
   What they need is counted for the worst case, each leaf of the tree that
   changes written as two: 40000 keys all over a large omap need tens of MiB.
+
+### Stored maps
+
+(`src/osd/map_store.h`, `map_builder.h`, `helper.h`, `Osd::process_maps()`.)
+
+An OSD keeps the maps of the last 200 epochs in core 0's store: its PGs go on
+from the epoch each had when it stopped. A map is stored before any PG sees it.
+
+- **Form**: the incrementals as the monitors sent them, those of a message (up
+  to 40) in one commit, as omap values of `nvosd_osdmap_dir`. With them a full map
+  every 50 epochs, or once the incrementals are larger than it, as the data of
+  an object. A start reads the full map that the oldest epoch needs and
+  applies the rest. What is older than that full map goes.
+- **Large ones** (over 64 KiB, or an eighth of a log record) have an object of
+  their own, with only its extents in the log and the index, so a map may be larger
+  than a log record. If the store has no room for data they go into omap in
+  pieces, which may use the last of the room.
+- **The helper thread** (`nvosd-maps`, not on the cores' CPUs if there are others)
+  decodes, applies, encodes and frees maps, one message after the other. The
+  next one waits until these are stored and published. A stop waits for the message it
+  works on and drops it.
+- **CRC**: an incremental has the CRC of the full map it makes. As
+  `ceph-osd` does, the OSD encodes its map and compares; if it differs, it asks the
+  monitors for the full map (again every 5 s until it is there) and uses nothing
+  before. If this build encodes that full map with another CRC too, it cannot
+  encode as the monitors do (a cluster of mixed releases): it says so once and
+  uses maps without that check, until one fits again or the monitors encode
+  with other features. So such a cluster is asked for one full map, not for each. A
+  map or an incremental damaged by its own CRC is never used. While the check is
+  off, a map that went wrong in our memory is not noticed.
+- **A full store**: incrementals go in while anything does. A full map with no
+  room is put off; after 250 epochs without one it goes in pieces into the last of
+  the room, tried every tenth epoch. Without room for an incremental, maps older than 80 epochs go
+  first. If that is not enough, or after 1000 epochs without a full map, the OSD
+  stops and says why.
+- **A damaged map**: the OSD names the epoch, and gets the maps from there on
+  from the monitors before it loads a PG. If no map comes for 60 s it does not
+  start.
+- **Upgrade**: maps that older builds stored (full ones, omap of `nvosd_osdmaps`) are read
+  and age out. The commit of the first new map also puts a value there that
+  is no map: `nvosd-osd` of older builds decodes all of them when it starts,
+  and refuses the store ("corrupt stored osdmap: ... cannot decode v=255")
+  before it changes anything. The store's format is the same, so older builds of
+  `nvosd-store` still open it.
+- **The way back**: with the OSD stopped, `nvosd-store PATH maps-to-old-form` of
+  this version, then start the older build. It writes the last 200 maps in full
+  beside the others and exchanges them in one commit, so a crash leaves a store
+  that this build or the older one starts on. It is refused, and nothing
+  changed, if core 0's store has no room for them (200 full maps; 100 MB with
+  1,000 OSDs), if one is too large for a log record, or if one is damaged.
+
+Not solved: 200 decoded maps stay in memory, about 190 MiB with 1,000 OSDs and
+750 MiB with 4,000 (sharing equal parts with `OSDMap::dedup()` saves 8%). And each
+core still works out the placement of its PGs for every new map.
 
 ### Full OSDs
 
