@@ -223,7 +223,7 @@ std::optional<entity_addr_t> WatchRegistry::address_of(const hobject_t& oid,
   return std::nullopt;
 }
 
-void WatchRegistry::sweep() {
+void WatchRegistry::sweep(const ToldToWait& told_to_wait) {
   auto now = Clock::now();
   std::vector<std::pair<hobject_t, Key>> gone;
   for (auto& [oid, ws] : watches_)
@@ -231,6 +231,8 @@ void WatchRegistry::sweep() {
       // One that never pings was last heard of when it registered: its time
       // to reconnect starts when its connection closes (now, at the latest).
       if (!w.will_ping && !w.connected() && !std::exchange(w.closed_seen, true)) w.last_seen = now;
+      if (told_to_wait && w.will_ping)
+        if (auto c = w.conn.lock(); c && !c->closed() && told_to_wait(*c, oid)) w.last_seen = now;
       if (w.stale(now) && (!w.connected() || w.will_ping)) gone.emplace_back(oid, k);
     }
   for (auto& [oid, k] : gone) {

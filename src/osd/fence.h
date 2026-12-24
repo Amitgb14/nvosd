@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "messages/MOSDOp.h"
 #include "msg/msg_types.h"
 #include "osd/OSDMap.h"
 
@@ -69,10 +70,16 @@ class ClientFence {
 // A client op, from when a core accepts it until it is done with it.
 struct AcceptedOp : boost::intrusive::list_base_hook<
                         boost::intrusive::link_mode<boost::intrusive::auto_unlink>> {
-  AcceptedOp(std::shared_ptr<const ClientFence> c, epoch_t e) : client(std::move(c)), sent(e) {}
+  AcceptedOp(std::shared_ptr<const ClientFence> c, epoch_t e, ceph::ref_t<const MOSDOp> o)
+      : client(std::move(c)), sent(e), op(std::move(o)) {}
   const std::shared_ptr<const ClientFence> client;
   const epoch_t sent;   // the client's map when it sent the op
   bool fenced = false;  // refuse it: listed in a map that came since
+  // Its client was told to keep it (backoff.h) after we had accepted it, and will
+  // send it again: it may end, but not start again here, not even once the client
+  // may go on. Older ones were dropped then, and are still to come.
+  bool sent_again = false;
+  const ceph::ref_t<const MOSDOp> op;
   // It must not start: refuse it if fenced, else forget it.
   bool stopped() const { return fenced || client->dropped(); }
 };
@@ -80,8 +87,9 @@ struct AcceptedOp : boost::intrusive::list_base_hook<
 // Those of one core.
 class AcceptedOps {
  public:
-  std::shared_ptr<AcceptedOp> add(std::shared_ptr<const ClientFence> c, epoch_t sent) {
-    auto op = std::make_shared<AcceptedOp>(std::move(c), sent);
+  std::shared_ptr<AcceptedOp> add(std::shared_ptr<const ClientFence> c, epoch_t sent,
+                                  ceph::ref_t<const MOSDOp> m = nullptr) {
+    auto op = std::make_shared<AcceptedOp>(std::move(c), sent, std::move(m));
     ops_.push_back(*op);
     return op;
   }
@@ -97,6 +105,12 @@ class AcceptedOps {
       if (!op.fenced && std::max(prev + 1, op.sent) < m.get_epoch()) unsure.push_back(op.client);
     }
     for (auto& c : unsure) c->drop();
+  }
+  // The client is told to keep those for which which(op) is true.
+  template <typename Which>
+  void told_to_keep(const ClientFence* c, Which which) {
+    for (auto& a : ops_)
+      if (a.client.get() == c && a.op && which(*a.op)) a.sent_again = true;
   }
   bool empty() const { return ops_.empty(); }
 

@@ -85,7 +85,10 @@ class WatchRegistry {
   // The address a client that watches oid is listed with.
   std::optional<entity_addr_t> address_of(const hobject_t& oid, const entity_name_t& who) const;
   // Drop watches past their timeout (called periodically).
-  void sweep();
+  // told_to_wait(conn, oid): the client keeps its pings for now, as we told it
+  // to, and has acknowledged that. It counts as heard of while it is connected.
+  using ToldToWait = std::function<bool(const net::Msgr2Conn&, const hobject_t&)>;
+  void sweep(const ToldToWait& told_to_wait = nullptr);
   // The object is gone: watchers get nothing more (Ceph sends them an
   // error event; librados then re-watches and finds ENOENT).
   void object_removed(const hobject_t& oid);

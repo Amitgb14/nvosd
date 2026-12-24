@@ -206,6 +206,23 @@ TEST_F(AcceptedTest, TheWaitingOpsOfTheClientOnly) {
   EXPECT_FALSE(b1->fenced);
 }
 
+// Its client is told to keep some: those of this connection, and no later ones.
+TEST_F(AcceptedTest, ToldToKeep) {
+  const epoch_t e = maps.m->get_epoch();
+  auto op = [](const char* name) {
+    hobject_t o(object_t(name), "", CEPH_NOSNAP, 0, 1, "");
+    spg_t pg(pg_t(0, 1));
+    return ceph::make_message<MOSDOp>(0, 1, o, pg, 1, 0, 0);
+  };
+  auto a1 = ops.add(a, e, op("x")), a2 = ops.add(a, e, op("y")), b1 = ops.add(b, e, op("x")),
+       bare = ops.add(a, e);
+  ops.told_to_keep(a.get(), [](const MOSDOp& o) { return o.get_hobj().oid.name == "x"; });
+  auto later = ops.add(a, e, op("x"));
+  EXPECT_TRUE(a1->sent_again);
+  EXPECT_FALSE(a2->sent_again || b1->sent_again || bare->sent_again || later->sent_again);
+  EXPECT_FALSE(a1->stopped());  // it may end
+}
+
 // Held for its object, which is missing or being scrubbed, or for its PG
 // (held.h): it is marked there, comes out in its place, and still marked.
 TEST_F(AcceptedTest, WhileTheyAreHeld) {

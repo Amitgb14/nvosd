@@ -766,7 +766,12 @@ rt::Task<void> Osd::scrub_sched_loop() {
 rt::Task<void> Osd::watch_sweep_loop() {
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(5));
-    watches_->sweep();
+    // (A client that was told to keep its ops keeps its pings, too.)
+    watches_->sweep([this](const net::Msgr2Conn& c, const hobject_t& o) {
+      if (backoffs_.empty() || !map_ || !map_->have_pg_pool(o.pool)) return false;
+      const spg_t pg(map_->raw_pg_to_pg(pg_t(o.get_hash(), o.pool)));
+      return backoffs_.keeps(&c, pg, o.get_head());
+    });
   }
 }
 
@@ -1486,14 +1491,19 @@ bool Osd::tell_to_wait(std::shared_ptr<net::Msgr2Conn> c, spg_t pgid, hobject_t 
   n.conn = c;
   n.pg = pgid;
   n.map = map;
-  n.crowded = oid && backoffs_.crowded(c.get(), pgid);
-  if (oid && !n.crowded) {
+  const bool crowded = oid && backoffs_.crowded(c.get(), pgid);
+  if (oid && !crowded) {
     n.begin = n.end = *oid;
   } else {
     n.begin = pgid.pgid.get_hobj_start();
     n.end = pgid.pgid.get_hobj_end(pool->get_pg_num());
   }
   if (!n.contains(pgid, head)) return false;  // the client would not keep it
+  if (!n.one())
+    for (auto& o : backoffs_.join(c.get(), pgid)) {
+      send_unblock(o);
+      if (crowded) n.objects.insert(o.begin);
+    }
   const auto* added = backoffs_.add(std::move(n));
   if (!added) return false;
   const ClientBackoffs::Backoff b = *added;
@@ -1503,6 +1513,7 @@ bool Osd::tell_to_wait(std::shared_ptr<net::Msgr2Conn> c, spg_t pgid, hobject_t 
   auto keeps = [&](const net::Msgr2Conn* from, const MOSDOp& o) {
     return from == c.get() && b.contains(o.get_spg(), o.get_hobj().get_head());
   };
+  accepted_.told_to_keep(c->fence.get(), [&](const MOSDOp& o) { return keeps(c.get(), o); });
   if (auto it = held_.find(pgid); it != held_.end())
     hand_back(it->second, [&](const HeldOp& o) { return keeps(o.conn.get(), *o.op); },
               [&](const HeldOp& o) { refuse_op(*o.conn, *o.op, -EBLOCKLISTED, "blocklisted"); });
@@ -1569,9 +1580,9 @@ void Osd::release_backoffs(spg_t pgid, const hobject_t* oid) {
   now.serves = serves(pg);
   const auto h = held_.find(spg);
   now.waits = h != held_.end() && h->second.must_wait_for_pg(true);
-  auto ready = [&](const ClientBackoffs::Backoff& b, size_t open) {
+  auto ready = [&](const ClientBackoffs::Backoff& b) {
     return backoffs_.may_go_on(
-        b, open, epoch(), now, [pg](const hobject_t& o) { return pg->is_missing_anywhere(o); },
+        b, epoch(), now, [pg](const hobject_t& o) { return pg->is_missing_anywhere(o); },
         [&](const hobject_t& o) { return h != held_.end() && h->second.any_for(o); });
   };
   for (auto& b : oid ? backoffs_.release(pgid, *oid, ready) : backoffs_.release(pgid, ready)) send_unblock(b);
@@ -1854,10 +1865,11 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
   auto refuse = [&](int r, const char* why) { refuse_op(*c, *op, r, why); };
   // A client that may do nothing is told so now: none of its ops are held.
   if (!c->osd_caps || c->osd_caps->grants.empty()) return refuse(-EPERM, "no caps");
-  if (!accepted) accepted = accepted_.add(c->fence, op->get_map_epoch());
+  if (!accepted) accepted = accepted_.add(c->fence, op->get_map_epoch(), op);
   OPTRACE(op, "dispatch (our e" << epoch() << ")");
   net::charge_more(*op, expected_reply(op->ops));
-  if (!backoffs_.empty() && backoffs_.blocks(c.get(), op->get_spg(), op->get_hobj().get_head())) {
+  if (accepted->sent_again ||
+      (!backoffs_.empty() && backoffs_.blocks(c.get(), op->get_spg(), op->get_hobj().get_head()))) {
     if (accepted->fenced) return refuse(-EBLOCKLISTED, "blocklisted");  // (see hand_back())
     OPTRACE(op, "dropped: the client was told to keep it");
     return;

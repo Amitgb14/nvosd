@@ -9,16 +9,25 @@
 // in their order. We do that only after it has acknowledged the backoff: ops
 // from before that would otherwise come between those sent again.
 //
-// A client has a limited number of them for objects of one PG. Then it is told to
-// wait with the whole PG, until half of those objects are there. (Each takes
-// memory here, and a missing object costs a client one small message.)
+// A client has them for objects of a PG or one for the whole PG, never both:
+// Ceph's client looks at one only (the last that begins before the object), and
+// would send ops that it was told to keep. Then a new write could run before an
+// older one is sent again, and be replaced by it. So before the one for the PG,
+// those for its objects are ended, acknowledged or not (join()): what the client
+// sends because of that comes before its ack of the new one, and is dropped.
+//
+// It has a limited number of them for objects. Then it is told to wait with the
+// whole PG, until half of those objects are there. (Each takes memory here, and a
+// missing object costs a client one small message.)
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <map>
 #include <memory>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -52,7 +61,9 @@ class Backoffs {
     Pg pg;
     Object begin, end;     // from begin up to, not including, end; the same: one object
     uint32_t map = 0;      // the ops wait for this map, too
-    bool crowded = false;  // the whole PG, for the number of its objects
+    // The whole PG, for the number of its objects: these. (The client does not
+    // know them.)
+    std::set<Object> objects;
     bool acked = false, over = false;
 
     bool one() const { return begin == end; }
@@ -78,29 +89,51 @@ class Backoffs {
     auto of = p->second.objects.find(o);
     return of != p->second.objects.end() && of->second.count(c);
   }
+  // It was told to keep this op, knows that, and is to go on doing so.
+  bool keeps(const Conn* c, const Pg& pg, const Object& o) const {
+    auto p = pgs_.find(pg);
+    if (p == pgs_.end()) return false;
+    auto waits = [](const Backoff& b) { return b.acked && !b.over; };
+    if (auto w = p->second.whole.find(c); w != p->second.whole.end())
+      return w->second.contains(pg, o) && waits(w->second);
+    auto of = p->second.objects.find(o);
+    if (of == p->second.objects.end()) return false;
+    auto b = of->second.find(c);
+    return b != of->second.end() && waits(b->second);
+  }
   // It has as many as it may for objects of this PG: use one for all of it.
   bool crowded(const Conn* c, const Pg& pg) const {
     auto p = pgs_.find(pg);
     if (p == pgs_.end()) return false;
-    auto n = p->second.count.find(c);
-    return n != p->second.count.end() && n->second.all >= most_;
+    auto n = p->second.of_conn.find(c);
+    return n != p->second.of_conn.end() && n->second.size() >= most_;
+  }
+  // Before one for the whole PG: end those for its objects. All of them are to be
+  // told to the client, also those that it has not acknowledged.
+  std::vector<Backoff> join(const Conn* c, const Pg& pg) {
+    std::vector<Backoff> ended;
+    auto p = pgs_.find(pg);
+    if (p == pgs_.end()) return ended;
+    auto n = p->second.of_conn.find(c);
+    if (n == p->second.of_conn.end()) return ended;
+    for (uint64_t id : std::set<uint64_t>(n->second)) ended.push_back(take(ids_.find(id)));
+    return ended;
   }
   // b (id, acked and over are set here) is to be sent to the client: valid
-  // until the next change. Null if it has one like that.
+  // until the next change. Null if it has one like that, or one for the whole PG,
+  // or (b is for the whole PG) some for objects: join() first.
   const Backoff* add(Backoff b) {
     b.id = next_;
     b.acked = b.over = false;
     const Conn* c = b.conn.get();
     const At at{c, b.pg, b.begin, b.one()};
+    if (auto p = pgs_.find(b.pg); p != pgs_.end())
+      if (p->second.whole.count(c) || (at.one ? blocks(c, b.pg, b.begin) : p->second.of_conn.count(c)))
+        return nullptr;
     auto& p = pgs_[b.pg];
-    auto& of = at.one ? p.objects[b.begin] : p.whole;
-    auto [it, is_new] = of.emplace(c, std::move(b));
-    if (!is_new) return nullptr;
-    if (at.one) {
-      auto& n = p.count[c];
-      ++n.all;
-      ++n.open;
-    }
+    for (auto& o : b.objects) p.wanted[o].insert(c);
+    if (at.one) p.of_conn[c].insert(next_);
+    auto it = (at.one ? p.objects[b.begin] : p.whole).emplace(c, std::move(b)).first;
     ids_.emplace(next_, at);
     next_ += step_;
     return &it->second;
@@ -116,10 +149,9 @@ class Backoffs {
     return true;
   }
 
-  // Those for which ready(b, open) says that ops can run: the ones to tell now.
-  // The others are told as soon as they acknowledge. open: how many the client
-  // has for objects of the PG that are not over. Of all PGs, of one, or for one
-  // object that is there now.
+  // Those for which ready(b) says that ops can run: the ones to tell now. The
+  // others are told as soon as they acknowledge. Of all PGs, of one, or those that
+  // wait for one object, which is there now.
   template <typename F>
   std::vector<Backoff> release(F ready) {
     std::vector<Backoff> go;
@@ -137,16 +169,12 @@ class Backoffs {
     std::vector<Backoff> go;
     auto p = pgs_.find(pg);
     if (p == pgs_.end()) return go;
-    auto of = p->second.objects.find(o);
-    if (of == p->second.objects.end()) return go;
-    std::vector<uint64_t> look, whole;
-    for (auto& [c, b] : of->second) {
-      look.push_back(b.id);
-      if (auto w = p->second.whole.find(c); w != p->second.whole.end() && w->second.crowded)
-        whole.push_back(w->second.id);
-    }
-    for (auto* ids : {&look, &whole})
-      for (uint64_t id : *ids) settle(id, ready, go);
+    std::vector<uint64_t> look;
+    if (auto of = p->second.objects.find(o); of != p->second.objects.end())
+      for (auto& [c, b] : of->second) look.push_back(b.id);
+    if (auto w = p->second.wanted.find(o); w != p->second.wanted.end())
+      for (const Conn* c : w->second) look.push_back(p->second.whole.at(c).id);
+    for (uint64_t id : look) settle(id, ready, go);
     return go;
   }
   std::vector<Pg> pgs() const {
@@ -157,12 +185,12 @@ class Backoffs {
   // The rule for ready. epoch: our map's. missing(o): a shard misses it.
   // held(o): ops for it are held here, and come first.
   template <typename Missing, typename Held>
-  bool may_go_on(const Backoff& b, size_t open, uint32_t epoch, PgNow pg, Missing missing, Held held) const {
+  bool may_go_on(const Backoff& b, uint32_t epoch, PgNow pg, Missing missing, Held held) const {
     if (b.map && epoch < b.map) return false;
     if (!pg.ours) return true;  // the client sends them to another OSD, or fails them
     if (!pg.serves) return false;
     if (b.one()) return !missing(b.begin) && !held(b.begin);
-    return !pg.waits && (!b.crowded || open <= most_ / 2);
+    return !pg.waits && size_t(std::count_if(b.objects.begin(), b.objects.end(), missing)) <= most_ / 2;
   }
 
   // The connection is closed: the client has forgotten its backoffs, too.
@@ -181,14 +209,12 @@ class Backoffs {
     Object begin;
     bool one;
   };
-  struct Count {
-    size_t all = 0, open = 0;  // for objects; open: not over
-  };
   using ByConn = std::map<const Conn*, Backoff>;
   struct OfPg {
     ByConn whole;
     std::map<Object, ByConn> objects;
-    std::map<const Conn*, Count> count;
+    std::map<const Conn*, std::set<uint64_t>> of_conn;  // the ids of those for objects
+    std::map<Object, std::set<const Conn*>> wanted;     // by Backoff::objects, in whole
   };
   using Ids = std::map<uint64_t, At>;
 
@@ -207,13 +233,18 @@ class Backoffs {
       b = std::move(mine->second);
       of->second.erase(mine);
       if (of->second.empty()) p->second.objects.erase(of);
-      auto n = p->second.count.find(at.conn);
-      n->second.open -= !b.over;
-      if (!--n->second.all) p->second.count.erase(n);
+      auto n = p->second.of_conn.find(at.conn);
+      n->second.erase(b.id);
+      if (n->second.empty()) p->second.of_conn.erase(n);
     } else {
       auto mine = p->second.whole.find(at.conn);
       b = std::move(mine->second);
       p->second.whole.erase(mine);
+      for (auto& o : b.objects) {
+        auto w = p->second.wanted.find(o);
+        w->second.erase(at.conn);
+        if (w->second.empty()) p->second.wanted.erase(w);
+      }
     }
     if (p->second.whole.empty() && p->second.objects.empty()) pgs_.erase(p);
     return b;
@@ -222,15 +253,9 @@ class Backoffs {
   void settle(uint64_t id, F& ready, std::vector<Backoff>& go) {
     auto it = ids_.find(id);
     Backoff& b = find(it->second);
-    auto& count = pgs_.at(b.pg).count;
-    auto n = count.find(b.conn.get());
-    if (!b.over && ready(std::as_const(b), n == count.end() ? 0 : n->second.open)) {
-      b.over = true;
-      if (b.one()) --n->second.open;
-    }
+    if (!b.over && ready(std::as_const(b))) b.over = true;
     if (b.over && b.acked) go.push_back(take(it));
   }
-  // The objects first: a whole PG can wait for them.
   template <typename F>
   void release_in(const Pg& pg, F& ready, std::vector<Backoff>& go) {
     auto p = pgs_.find(pg);

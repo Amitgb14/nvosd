@@ -526,6 +526,29 @@ TEST_F(WatchTest, NotifierGone) {
     EXPECT_TRUE(results(*n).empty());
   });
 }
+// A client that was told to keep its ops keeps its pings, too: it counts as heard
+// of, but only while it is connected, and has its timeout after that.
+TEST_F(WatchTest, ToldToWaitIsHeardOf) {
+  run([&]() -> rt::Task<void> {
+    auto a = co_await session(), b = co_await session();
+    watch(w1, *a, kCookie, 1);
+    watch(w2, *b, kCookie, 1);
+    auto told = [&](const net::Msgr2Conn& c, const hobject_t& o) { return &c == a->osd.get() && o == oid; };
+    for (int i = 0; i < 3; ++i) {
+      co_await r.sleep_for(600ms);
+      reg.sweep(told);
+    }
+    EXPECT_EQ(watchers(oid), 1u);  // not the other one
+    co_await r.sleep_for(600ms);
+    reg.sweep();
+    EXPECT_EQ(watchers(oid), 1u);
+    a->osd->close();
+    co_await r.sleep_for(600ms);
+    reg.sweep(told);
+    EXPECT_EQ(watchers(oid), 0u);
+  });
+}
+
 // One that never pings (LEGACY_WATCH), connected for longer than its timeout:
 // the timeout starts when it disconnects, so it can still reconnect.
 TEST_F(WatchTest, NeverPingingWatcherHasItsTimeoutToReconnect) {
