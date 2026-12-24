@@ -165,6 +165,10 @@ cat >"$top/bin/rados" <<'STUB'
 #!/bin/bash
 # rados -p POOL ls | rm NAME...: the objects are files in ST/objects.
 shift 2; cmd=$1; shift
+if [[ $(cat "$ST/signal_at" 2>/dev/null) == "$cmd "* ]]; then  # "CMD SIG": to write-cost.sh
+  read -r _ sig <"$ST/signal_at"; rm "$ST/signal_at"
+  kill -"$sig" -- -"$(<"$ST/wc.pid")"; /usr/bin/sleep 0.1
+fi
 case $cmd in
   ls) ls "$ST/objects" ;;
   rm) [[ -f $ST/rm_fails ]] && exit 1; cd "$ST/objects" && rm "$@" ;;
@@ -187,6 +191,7 @@ done
 osd=$(tr '\0' ' ' <"/proc/$(<build/osd0.pid)/cmdline")
 echo "$osd" >>"$ST/measured"
 [[ $osd == */after\ * ]] && iops=900
+[[ $iops == 900 && $n -gt 5 && -f $ST/vary ]] && iops=800  # at one depth: from round 2 on
 /usr/bin/sleep 0.03
 at() { [[ $(cut -d' ' -f1 "$ST/$1" 2>/dev/null) == "$n" ]]; }
 if at signal; then
@@ -545,10 +550,10 @@ wc_setup() {  # a stub cluster with three OSDs that run, the first one pinned
   mkdir -p "$R/bench" "$R/build/nvosd/tools/bench" "$ST/objects" "$ST/builds"
   cp "$WRITE_COST" "$R/bench/write-cost.sh"
   cp "$top/bin/nvosd-bench" "$R/build/nvosd/tools/bench/"
-  for i in before after; do cp "$top/bin/nvosd-osd" "$ST/builds/$i"; done
+  for i in before after mine; do cp "$top/bin/nvosd-osd" "$ST/builds/$i"; done
   tc up; stores 0 1 2; touch "$ST/objects/theirs"
   tc nvosd-start 0 --cpus 2-2; expect 0 "start osd.0"
-  tc nvosd-start 1 --durability "flush"; tc nvosd-start 2; expect 0 "start osd.2"
+  tc nvosd-start 1 --durability "flush"; NVOSD_OSD=$ST/builds/mine tc nvosd-start 2; expect 0 "start osd.2"
   osds_as_before "the setup"
 }
 run_wc() {  # in a process group of its own, as in a terminal
@@ -558,12 +563,13 @@ run_wc() {  # in a process group of its own, as in a terminal
   rc=$?
 }
 cost() { run_wc "$1" "$ST/builds/before" "$ST/builds/after" "${@:2}"; }
-osds_as_before() {  # the cluster's own build, each with its own options
+osds_as_before() {  # each with its own build and options
   local i got want bin=$R/build/nvosd/tools/osd/nvosd-osd
   for i in 0 1 2; do
     want=
     [[ $i == 0 ]] && want="--cpus 2-2 "
     [[ $i == 1 ]] && want="--durability flush "
+    [[ $i == 2 ]] && bin=$ST/builds/mine
     got=$(tr '\0' ' ' 2>/dev/null <"/proc/$(cat "$R/build/osd$i.pid" 2>/dev/null)/cmdline")
     [[ $got == *" $bin --osd-data $NVOSD_CLUSTER/osd/$i -c $NVOSD_CLUSTER/etc/ceph.conf $want" ]] || no "$1: osd.$i runs '$got'"
   done
@@ -607,6 +613,11 @@ t_write_cost_iops() {
   wc_clean "two rounds"
   DEPTHS=8 cost iops 1; expect 0 "one round"; says "QD8  *1000.0 ->  *900.0  -10.0 %  1 round$"
   wc_clean "one round"
+  touch "$ST/vary"  # -10 % and then -20 %, with a t of 12.71
+  DEPTHS=1 cost iops 2; expect 0 "rounds that differ"
+  says "QD1  *1000.0 ->  *850.0  -15.1 %  (-59.9 to +79.4)  2 rounds"
+  [[ $(grep -o 'before --\|after --' "$ST/measured" | uniq | tr -d '\n -') == beforeafterbefore ]] || no "not in alternating order"
+  wc_clean "rounds that differ"
 }
 t_write_cost_cpu() {
   wc_setup
@@ -625,6 +636,18 @@ t_write_cost_interrupted() {
       DEPTHS=1 cost iops 3; expect 130 "signal $sig $again"; says "round 1 before"
       [[ ! -e $ST/signal_again ]] || no "the second signal was not sent"
       wc_clean "signal $sig $again"
+    done
+  done
+  # While it removes the objects: after an interruption, and after a whole run.
+  for sig in 2 15 1; do
+    for again in ls rm; do
+      echo "$again $sig" >"$ST/signal_at"; echo "4 $sig" >"$ST/signal"
+      DEPTHS=1 cost iops 3; expect 130 "signal $sig, and at rados $again"
+      [[ ! -e $ST/signal_at ]] || no "no second signal at $again"
+      wc_clean "signal $sig, and at rados $again"
+      echo "$again $sig" >"$ST/signal_at"
+      DEPTHS=1 cost iops 1; expect 0 "signal $sig at rados $again"; says "1 round$"
+      wc_clean "signal $sig at rados $again"
     done
   done
   echo "7 15 again" >"$ST/signal"
@@ -668,7 +691,7 @@ t_write_cost_osd_not_running() {
   tc nvosd-stop 2
   cost iops 1; expect 1 "an OSD does not run"; says "osd.2 does not run"
   [[ ! -e $ST/bench ]] || no "it wrote"
-  tc nvosd-start 2; wc_clean "an OSD does not run"
+  NVOSD_OSD=$ST/builds/mine tc nvosd-start 2; wc_clean "an OSD does not run"
 }
 
 run_case() {

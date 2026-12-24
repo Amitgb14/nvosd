@@ -2,14 +2,14 @@
 
 2026-12-23. `nvosd-osd` before (7c47425) and after (c7658b2, merged as 0d8c405):
 three OSDs of one core on one host, not pinned, size 3, stores in image files on the
-machine's NVMe drive, no flushes. Raw output: `write-limits-cpu.txt`,
-`write-limits-slowdown.txt`.
+machine's NVMe drive, no flushes. Raw output: `write-limits-op-cost.txt`,
+`write-limits-cpu.txt`, `write-limits-slowdown.txt`.
 
-**Less than 0.1 us of CPU time, under 0.1 % of what a write costs the OSDs. Nothing
-to make faster.** This rests on the micro-benchmark. The CPU time on a cluster shows
+**About 0.1 us of CPU time, some 0.1 % of what a write costs the OSDs. Nothing to
+make faster.** This rests on the micro-benchmark. The CPU time on a cluster shows
 no cost, but does not rule out 5 % by itself. IOPS before and after are not measured
-yet: the first numbers here were withdrawn, as they came from bursts of 2000 writes
-to new objects, not from a fixed time.
+yet: the first numbers here (in 370d805) were withdrawn, as they came from bursts of
+2000 writes to new objects, not from a fixed time.
 
 ## The code alone
 
@@ -18,13 +18,14 @@ to new objects, not from a fixed time.
 | | ns |
 |---|---|
 | `check_message`, with its limits from the configuration | 1 |
-| `check_record`, a client's 4 KiB write | 47-53 |
-| the same with the PG log entry and an object_info in it | 62-68 |
+| `check_record`, a client's 4 KiB write | 53-54 |
+| the same with the PG log entry and an object_info in it | 69-70 |
 | `Txn::record_bound` alone, the same two | 2 and 9 |
 | `Refusals::changed`, `only_deletes`, `log_trim` | 0.5, 1.4 and 0.5 |
-| an op's `OpCtx`: made, 4 KiB written, finished, checked | 283-292 before, 370-376 after |
-| for scale: `from_ceph`, which each OSD does with each write | 1290-1340 |
+| an op's `OpCtx`: made, 4 KiB written, finished, checked | 302-309 before, 394-411 after |
+| for scale: `from_ceph`, which each OSD does with each write | 1330-1360 |
 
+Other runs had 64 to 92 ns between before and after instead of these 91 and 103.
 `check_record` has the quick way for small transactions already: it adds up what the
 transaction says of itself, and translates it only if that could be too much.
 
@@ -40,7 +41,7 @@ transaction says of itself, and translates it only if that could be too much.
 
 ## Does nvosd get slower as it runs?
 
-The withdrawn run lost a third of its IOPS within nine minutes, with both builds (QD16
+The withdrawn run (370d805, `write-limits-iops.txt`) lost a third of its IOPS within nine minutes, with both builds (QD16
 from 16500 to 10000), while its pool grew to 198,000 objects. Looked at again, with the
 build after #97 and other work on the machine:
 
@@ -53,7 +54,9 @@ build after #97 and other work on the machine:
   drive writes up to 307 KiB for each object instead of some 22, and the OSDs use up
   to twice the CPU time: probably a checkpoint of the store, which was not observed
   directly.
-- **Not the drive:** 4 KiB writes to a plain file next to it kept 54000 IOPS or more
-  at QD1 before each stage.
+- **The drive was not slow before the stages:** 4 KiB writes to a plain file next to it
+  reached 53000 to 69000 IOPS at QD1 before each. They were not measured during a slow
+  stretch. After the last stage it was 48000, and at QD16 145000 instead of some
+  310000 to 340000.
 - **Not explained:** the steady decline of the withdrawn run, which did not come back,
   and QD1 at some 800 IOPS in the first minute of one cluster (later 5000 to 8000).

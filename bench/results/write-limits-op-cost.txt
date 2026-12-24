@@ -1,0 +1,30 @@
+# before (7c47425), run 1
+from_ceph, for scale (each OSD does it)        best  1358.2 ns  median  1376.1 ns
+OpCtx: make, write 4 KiB, finish, check        best   308.5 ns  median   315.1 ns
+# after (00946ad: the limits as merged), run 1
+WriteLimits(conf)                              best     1.1 ns  median     1.1 ns
+check_message, with its WriteLimits            best     0.6 ns  median     0.7 ns
+fits_in_record (check_record), client's write  best    52.7 ns  median    54.3 ns
+fits_in_record, with log entry, object_info    best    68.6 ns  median    69.7 ns
+Refusals::changed, none refused                best     0.5 ns  median     0.5 ns
+only_deletes                                   best     1.4 ns  median     1.4 ns
+log_trim                                       best     0.5 ns  median     0.5 ns
+record_bound, client's write                   best     2.0 ns  median     2.1 ns
+record_bound, with log entry, object_info      best     8.9 ns  median     9.0 ns
+from_ceph, for scale (each OSD does it)        best  1332.4 ns  median  1558.0 ns
+OpCtx: make, write 4 KiB, finish, check        best   411.1 ns  median   454.9 ns
+# before (7c47425), run 2
+from_ceph, for scale (each OSD does it)        best  1343.6 ns  median  1433.9 ns
+OpCtx: make, write 4 KiB, finish, check        best   302.3 ns  median   324.9 ns
+# after (00946ad: the limits as merged), run 2
+WriteLimits(conf)                              best     1.1 ns  median     1.2 ns
+check_message, with its WriteLimits            best     0.7 ns  median     0.7 ns
+fits_in_record (check_record), client's write  best    54.1 ns  median    57.0 ns
+fits_in_record, with log entry, object_info    best    69.7 ns  median    71.6 ns
+Refusals::changed, none refused                best     0.5 ns  median     0.5 ns
+only_deletes                                   best     1.4 ns  median     1.4 ns
+log_trim                                       best     0.5 ns  median     0.5 ns
+record_bound, client's write                   best     2.1 ns  median     2.1 ns
+record_bound, with log entry, object_info      best     8.9 ns  median     9.0 ns
+from_ceph, for scale (each OSD does it)        best  1342.2 ns  median  1386.0 ns
+OpCtx: make, write 4 KiB, finish, check        best   393.6 ns  median   419.8 ns

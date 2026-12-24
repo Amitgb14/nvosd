@@ -9,7 +9,7 @@
 # The writes go to random places in OBJECTS objects of 4 MiB, which are made
 # before the first round: the stores do not grow meanwhile. Each round starts both
 # builds, in the other order than the round before, and writes at each depth for
-# WARM seconds that do not count, then SECS that do. A round takes about 45 s. At
+# WARM seconds that do not count, then SECS that do. A round takes about 60 s. At
 # the end, or when it is interrupted, it prints for each depth how AFTER compares
 # with BEFORE in the same round: the mean, and the range in which the real
 # difference is with 95 % (a cost can only be ruled out if it is outside of that).
@@ -61,17 +61,18 @@ for o in "${osds[@]}"; do
 done
 
 # In a session of its own, what interrupts us, as Ctrl-C or timeout, does not
-# reach what it runs, nor the OSDs that it starts.
-apart() { setsid -w "$@"; }
+# reach what it runs, nor the OSDs that it starts. These take signals as always,
+# also when finish() ignores them.
+apart=(setsid -w env --default-signal=INT,TERM,HUP)
 declare -A pid
 start() {  # all OSDs, with the build $1 ("": what they ran before) and more options
   local bin=$1 o
   shift
   pid=()
-  for o in "${osds[@]}"; do apart scripts/test-cluster.sh nvosd-stop "$o" >/dev/null || return 1; done
+  for o in "${osds[@]}"; do "${apart[@]}" scripts/test-cluster.sh nvosd-stop "$o" >/dev/null || return 1; done
   for o in "${osds[@]}"; do
     local -n opts=own_opts_$o
-    NVOSD_OSD=${bin:-${own_bin[$o]}} apart scripts/test-cluster.sh nvosd-start "$o" "${opts[@]}" "$@" >/dev/null || return 1
+    NVOSD_OSD=${bin:-${own_bin[$o]}} "${apart[@]}" scripts/test-cluster.sh nvosd-start "$o" "${opts[@]}" "$@" >/dev/null || return 1
     pid[$o]=$(cat "build/osd$o.pid") || return 1
   done
 }
@@ -83,7 +84,7 @@ alive() {  # the same processes as start() left (a dead one has no exe)
 }
 wait_clean() {
   for _ in $(seq 240); do
-    apart "$RT" exec $MON ceph pg stat 2>/dev/null | grep -Eq '^([0-9]+) pgs: \1 active\+clean;' && return 0
+    "${apart[@]}" "$RT" exec $MON ceph pg stat 2>/dev/null | grep -Eq '^([0-9]+) pgs: \1 active\+clean;' && return 0
     sleep 0.5 || true
   done
   return 1
@@ -103,15 +104,15 @@ write() {  # at depth $1 for $2 s; more options
   timeout --foreground $((s + 120)) "$BENCH" -c "$D/etc/ceph.conf" -n client.admin --keyring "$D/etc/ceph.client.admin.keyring" \
     --pool "$POOL" --mode usual --rounds 1 --objects "$OBJECTS" --qd "$d" --seconds "$s" --warm 0 "$@" 2>&1
 }
-left() { apart timeout 120 "$RT" exec $MON rados -p "$POOL" ls | { grep '^nvb_' || true; }; }
+left() { "${apart[@]}" timeout 120 "$RT" exec $MON rados -p "$POOL" ls | { grep '^nvb_' || true; }; }
 cleanup() {
   local names
   names=$(left) || return 1
-  [[ ! $names ]] || xargs -n 500 setsid -w timeout 120 "$RT" exec $MON rados -p "$POOL" rm <<<"$names" || return 1
+  [[ ! $names ]] || xargs -n 500 "${apart[@]}" timeout 120 "$RT" exec $MON rados -p "$POOL" rm <<<"$names" || return 1
   names=$(left) && [[ ! $names ]]
 }
 summary() {
-  apart python3 -I - "$rows" "$mode" <<'PY'
+  "${apart[@]}" python3 -I - "$rows" "$mode" <<'PY'
 import math, sys
 rows = [l.split() for l in open(sys.argv[1])]
 cpu = sys.argv[2] == "cpu"
@@ -140,8 +141,8 @@ PY
 rows=$(mktemp)
 finish() {
   local r=$?
+  trap '' INT TERM HUP  # (once more: go on, or OSDs or objects are left as they are)
   trap - EXIT
-  trap : INT TERM HUP  # (once more: go on, or the cluster stays without OSDs)
   [[ ! -s $rows ]] || summary || true
   rm -f "$rows"
   # First the OSDs: without them, removing the objects would wait for ever.
