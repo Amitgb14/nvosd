@@ -315,6 +315,37 @@ Ceph's own Reef tests reported under 500 µs average for BlueStore on NVMe.
 Not in scope at first: HDD, mixed PGs with classic OSDs, erasure coding,
 CephFS, RGW pools, cache tiering, msgr v1, compression.
 
+### The path to production: `nvosd-osd`
+
+Decided on 2026-12-23 (#17): production runs on our own daemon, `nvosd-osd`,
+not on nvstore under a stock `ceph-osd`. #17 had proposed the opposite. The
+price is that we must supply ourselves what `ceph-osd` already has. nvstore
+stays in the tree; its tickets (#51, #73, #74, #79) come after these.
+
+It is a direction, not a release: `nvosd-osd` is still for test clusters
+only. The order of the work (#80 has the state of each ticket):
+
+1. **No lost or wrong data, no hangs, and no write that stops an OSD:**
+   order of ops after an interval change (#91), checksums on client reads
+   (#7), read retries and injected errors (#69), messages lost between OSDs
+   (#8), writes too large for the log (#89), WRITESAME without a size limit
+   (#90), blocklisted clients (#86), client addresses (#87), a store full of
+   omap (#98), a PG log too large for one transaction (#99). Done:
+   capabilities (#9).
+2. **Bounded memory and load:** client messages (#13; until then a client
+   can still make an OSD run out of memory), recovery and backfill limits
+   (#12), recovery in pieces (#76), stored OSD maps (#11).
+3. **Running it:** admin commands and slow requests (#75), sharing maps
+   (#14), PG split and merge (#15). Until #15 is done `pg_num` must not
+   change, so the autoscaler must be off for every pool on nvosd OSDs.
+4. **Trust:** CI with sanitizers (#77), simulation and fuzzing (#78), and
+   tests on several hosts with PLP drives (#18). These start as early as
+   there is room, not last.
+
+Not placed yet: the store's own tickets (#16, #68, #70, #71, #72).
+
+Erasure coding stays out of scope: pools on nvosd OSDs are replicated only.
+
 ## What we reuse from Ceph, and what we write
 
 Checked against `~/ceph` (crimson already reuses most of the first list).
