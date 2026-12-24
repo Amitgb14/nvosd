@@ -28,17 +28,21 @@
 #   missed     (only with that, too) objects of the older build, whose last write one
 #              OSD missed; after the upgrade the primary dies with a write to them
 #              that nobody else has, and then both come back at once
+#   stray      two copies: the primary comes back with writes of its own, the other
+#              one is behind, and only a third OSD, which no longer serves the PG,
+#              has the objects as they are to be: it keeps its copy until both have
+#              them, and then it goes
 #   damaged    the attribute with an object's version is damaged in the primary's
 #              copy: writes to it are refused until a repair took another copy
 # At the end every copy is the same (deep scrub). About twelve minutes.
-#   scripts/pg-log-check.sh [behind|primary|divergent|created|twice|several|killed|strays|older|upgrade|back|missed|damaged|all] [OLD_NVOSD_OSD]
+#   scripts/pg-log-check.sh [behind|primary|divergent|created|twice|several|killed|strays|older|upgrade|back|missed|stray|damaged|all] [OLD_NVOSD_OSD]
 # (default all; without an older build: all but that)
 # For a cluster of quickstart.sh --size 2 --cores 8: with fewer cores the log is
 # larger, and what is to be too large for a record fits.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
-[[ $WHAT =~ ^(behind|primary|divergent|created|twice|several|killed|strays|older|upgrade|back|missed|damaged|all)$ ]] || { sed -n '2,37p' "$0"; exit 2; }
+[[ $WHAT =~ ^(behind|primary|divergent|created|twice|several|killed|strays|older|upgrade|back|missed|stray|damaged|all)$ ]] || { sed -n '2,41p' "$0"; exit 2; }
 OLD=${2:-}
 [[ ! $WHAT =~ ^(older|upgrade|back|missed)$ || -x $OLD ]] || { echo "$WHAT needs the older build's nvosd-osd"; exit 2; }
 D=${NVOSD_CLUSTER:-build/cluster}
@@ -283,6 +287,20 @@ write_alone() {  # created | twice
     "snap snapped" "snap snapped")
   for op in "${ops[@]}"; do py $op 20 || return 1; done  # (set -e is off in here)
 }
+up_from() { c osd dump -f json | python3 -I -c 'import json,sys; print(*(o["up_from"] for o in json.load(sys.stdin)["osds"] if str(o["osd"]) == sys.argv[1]))' "$1"; }
+both_at_once() {  # starts osd.$1 and osd.$2, for step $3
+  local starters x y
+  c osd set noup >/dev/null 2>&1
+  launch "$1"; starters=$starter
+  launch "$2"; starters+=" $starter"
+  sleep 5  # they have the map, and wait
+  c osd unset noup >/dev/null 2>&1
+  # shellcheck disable=SC2086
+  wait $starters || fail "$3: osd.$1 and osd.$2 did not start"
+  x=$(up_from "$1") y=$(up_from "$2")
+  all_up "$3"
+  ((x - y <= 1 && y - x <= 1)) || fail "$3: osd.$1 came up in epoch $x and osd.$2 in $y: not at once, so this shows nothing"
+}
 # $1: created | twice. $2: replica | primary, what osd.$X is when it is back.
 # All run this build then, whatever NVOSD_OSD was.
 come_back() {
@@ -386,21 +404,58 @@ if [[ -n $OLD && ( $WHAT == all || $WHAT == missed ) ]]; then
   c osd lost "$B" --yes-i-really-mean-it >/dev/null 2>&1
   wait_active "without osd.$B"
   py make kept 20 || fail "writes without osd.$B"
-  c osd set noup >/dev/null 2>&1
-  launch "$X"; starters=$starter
-  launch "$B"; starters+=" $starter"
-  sleep 5  # they have the map, and wait
-  c osd unset noup >/dev/null 2>&1
-  # shellcheck disable=SC2086
-  wait $starters || fail "missed: osd.$X and osd.$B did not start"
-  up_from() { c osd dump -f json | python3 -I -c 'import json,sys; print(*(o["up_from"] for o in json.load(sys.stdin)["osds"] if str(o["osd"]) == sys.argv[1]))' "$1"; }
-  x=$(up_from "$X") b=$(up_from "$B")
-  all_up "missed"
-  ((x - b <= 1 && b - x <= 1)) || fail "missed: osd.$X came up in epoch $x and osd.$B in $b: not at once, so this shows nothing"
+  both_at_once "$X" "$B" missed
   wait_clean "missed"
   scrub "missed"
   py check old $n && py check kept 20 || fail "missed: objects"
-  ok "$n objects of the older build: osd.$X behind, osd.$B with writes of its own (epochs $x, $b)"
+  ok "$n objects of the older build: osd.$X behind, osd.$B with writes of its own"
+fi
+if [[ $WHAT == all || $WHAT == stray ]]; then
+  n=2000
+  acting() { c pg map "$PG" -f json | python3 -I -c 'import json,sys; print(*json.load(sys.stdin)["acting"])'; }
+  # Else peering lets the third OSD serve on, as the others miss many objects.
+  fresh "${LONG[@]}" --osd-async-recovery-min-cost 1000000 --osd-force-auth-primary-missing-objects 1000000
+  c osd pool set $POOL size 2 >/dev/null 2>&1
+  read -r p q <<<"$(c osd map $POOL x -f json | python3 -I -c 'import json,sys; print(*json.load(sys.stdin)["up"])')"
+  for o in "${OSDS[@]}"; do [[ $o == "$p" || $o == "$q" ]] || third=$o; done
+  affinity "$p"
+  wait_clean "stray: two copies"
+  py make old $n && py again old $n || fail "writes"
+  stop "$q"
+  c osd pg-upmap-items "$PG" "$q" "$third" >/dev/null 2>&1 || fail "stray: the PG does not move"
+  for ((i = clean = 0; i < 60 && clean < 3; ++i)); do  # clean, and stays so, with these two
+    [[ " $(acting) " == *" $third "* && $(state || true) == active+clean ]] && clean=$((clean + 1)) || clean=0
+    sleep 1
+  done
+  ((clean == 3)) || fail "stray: not clean on osd.$p and osd.$third"
+  py make old $n || fail "writes that osd.$q misses"
+  stop "$third"
+  wait_active "osd.$p alone"
+  py again old $n || fail "writes to osd.$p alone"
+  stop "$p"
+  start "$third"
+  c osd lost "$p" --yes-i-really-mean-it >/dev/null 2>&1
+  wait_active "without osd.$p"
+  py make kept 20 || fail "writes without osd.$p"
+  # The two without the third first: the PG waits for that one, as it may have
+  # taken writes, and does nothing until it comes. Then it is a stray at once.
+  stop "$third"
+  c osd rm-pg-upmap-items "$PG" >/dev/null 2>&1 || fail "stray: the PG does not move back"
+  start "$p"; start "$q"
+  for _ in $(seq 20); do [[ $(state || true) != active* ]] && break; sleep 0.5; done
+  [[ $(state) != active* ]] || fail "stray: the PG is active without osd.$third, so this shows nothing"
+  start "$third"
+  for _ in $(seq 10); do
+    now=$(acting)
+    [[ " $now " != *" $third "* ]] || fail "stray: osd.$third still serves the PG, so this shows nothing"
+  done
+  wait_clean "stray"
+  [[ $now == *" "* ]] || fail "stray: the PG has only osd.$now"
+  for _ in $(seq 60); do grep -q "pg $PG: our copy is removed" "build/osd$third.log" && break; sleep 1; done
+  grep -q "pg $PG: our copy is removed" "build/osd$third.log" || fail "stray: osd.$third keeps its old copy"
+  scrub "stray"
+  py check old $n && py check kept 20 || fail "stray: objects"
+  ok "$n objects only on osd.$third, which no longer serves the PG: recovered, then its copy went"
 fi
 if [[ $WHAT == all || $WHAT == damaged ]]; then
   fresh
