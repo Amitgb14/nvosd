@@ -269,6 +269,8 @@ class Osd {
   // Maps. Core 0 receives, stores and hands out every map; each core
   // applies them to its PGs (apply_maps) in order.
   void handle_mon_message(ceph::ref_t<Message> m);
+  // Core 0, a new session with the monitors: say again what they may not have got.
+  void on_mon_session();
   rt::Task<void> process_maps();
   void ask_full(epoch_t e);
   [[noreturn]] void no_map_stored(epoch_t first, epoch_t last, int r);

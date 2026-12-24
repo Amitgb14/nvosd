@@ -86,6 +86,9 @@ class Peers {
   // A round: ping the peers to heartbeat, and report the ones that have not
   // answered for osd_heartbeat_grace.
   void heartbeat_round(rt::Clock::time_point now);
+  // The monitors may not have got our failure reports: again with the next round,
+  // for those that are still silent.
+  void report_again();
   void shutdown();
 
   ceph::signedspan mnow() const { return hb_.mnow(); }
@@ -119,6 +122,7 @@ class Peers {
     // not a peer to heartbeat.
     rt::Clock::time_point first_tx{}, last_rx{};
     bool reported = false;
+    bool again = false;  // reported in a session with the monitors that has ended
     HeartbeatStampsRef hb_stamps;
   };
   Peer& peer(int osd);

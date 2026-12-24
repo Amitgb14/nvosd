@@ -124,6 +124,10 @@ void MonSession::set_stats(ceph::ref_t<MPGStats> snapshot) {
 
 const KeyStore* MonSession::service_keys() const { return monc_.rotating_secrets.get(); }
 
+void MonSession::ms_handle_connect(Connection* c) {
+  if (c->get_peer_type() == CEPH_ENTITY_TYPE_MON && on_session) reactor_.post([this] { on_session(); });
+}
+
 bool MonSession::ms_dispatch(Message* m) {
   switch (m->get_type()) {
     case CEPH_MSG_OSD_MAP:

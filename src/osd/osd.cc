@@ -95,6 +95,9 @@ int OsdShared::start_mon(rt::Reactor& core0, std::string* err) {
                                      [this](ceph::ref_t<Message> m) {
                                        shards[0]->handle_mon_message(std::move(m));
                                      });
+  mon->on_session = [this] {
+    if (!shards.empty() && shards[0]) shards[0]->on_mon_session();
+  };
   if (int r = mon->start(30, err); r < 0) return r;
 
   // As classic OSDs: to crush_location, unless osd_crush_update_on_start
@@ -346,6 +349,17 @@ void Osd::set_hb_peers(uint64_t owner, std::set<int> peers) {
 }
 
 // ------------------------------------------------------------------- maps
+
+// As ceph-osd's ms_handle_connect(). (MonClient does it for subscriptions, and
+// boot_loop(), ask_full() and catch_up() ask again by themselves.)
+void Osd::on_mon_session() {
+  if (stopping_ || !mon_ || !map_) return;
+  pg_temp_dirty_ = true;
+  send_pg_temp();
+  if (up_ && map_->get_up_thru(cfg_.whoami) < up_thru_wanted_)
+    mon_->send(new MOSDAlive(map_->get_epoch(), up_thru_wanted_));
+  if (peers_) peers_->report_again();
+}
 
 void Osd::handle_mon_message(ceph::ref_t<Message> m) {
   if (stopping_ || !mon_) return;

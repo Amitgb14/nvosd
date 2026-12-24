@@ -102,6 +102,24 @@ TEST_F(HeartbeatTest, SilentPeerIsReportedOnceAndTakenBack) {
   EXPECT_EQ(reports(), V{-kX});
 }
 
+// The session with the monitors was lost, and maybe the report in it. One that answers
+// before the next round is taken back all the same: the report may have got there.
+TEST_F(HeartbeatTest, ReportedAgainInANewSession) {
+  rounds(3);
+  peers->report_again();
+  rounds(past_grace(), {kX});
+  EXPECT_EQ(reports(), V{kX});
+  peers->report_again();
+  peers->report_again();
+  rounds(5, {kX});
+  EXPECT_EQ(reports(), V{kX});
+  peers->report_again();
+  reply(kX);
+  EXPECT_EQ(reports(), V{-kX});
+  rounds(3);
+  EXPECT_EQ(reports(), V{});
+}
+
 TEST_F(HeartbeatTest, PeerThatNeverAnsweredIsReported) {
   rounds(past_grace(), {kX});
   EXPECT_EQ(reports(), V{kX});

@@ -57,6 +57,10 @@ class MonSession : public Dispatcher {
   void subscribe_pg_creates(epoch_t from);
   virtual void send(Message* m);  // takes the reference
 
+  // On the reactor, with each new session: what was sent in the last one may be
+  // lost. Set before start().
+  std::function<void()> on_session;
+
   // PG and OSD stats for the mgr: the reactor publishes a snapshot, the
   // MgrClient (on Ceph's threads) reports the latest one.
   void set_stats(ceph::ref_t<MPGStats> snapshot);
@@ -69,6 +73,7 @@ class MonSession : public Dispatcher {
 
   // Dispatcher
   bool ms_dispatch(Message* m) override;
+  void ms_handle_connect(Connection* c) override;
   bool ms_handle_reset(Connection*) override { return false; }
   void ms_handle_remote_reset(Connection*) override {}
   bool ms_handle_refused(Connection*) override { return false; }

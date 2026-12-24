@@ -13,7 +13,9 @@
 #include "global/global_init.h"
 #include "messages/PaxosServiceMessage.h"
 #include "messages/MMonGetOSDMap.h"
+#include "messages/MOSDAlive.h"
 #include "messages/MOSDMap.h"
+#include "messages/MOSDPGTemp.h"
 #include "mon/MonSub.h"
 #include "osd/helper.h"
 #include "osd/map_builder.h"
@@ -38,6 +40,8 @@ struct OsdTest {
   static bool busy(Osd& o) { return o.map_busy_; }
   static bool helping(Osd& o) { return o.map_helping_; }
   static void wait_for(Osd& o, epoch_t e, std::function<void()> fn) { o.wait_for_map(e, std::move(fn)); }
+  static void up(Osd& o) { o.up_ = true; }
+  static void new_session(Osd& o) { o.on_mon_session(); }
   static MapBuilder& builder(Osd& o) { return o.builder_; }
   static void refetch_timeout(Osd& o, rt::Clock::duration d) { o.refetch_timeout_ = d; }
   static store::Store& store(Osd& o) { return *o.store_; }
@@ -1185,6 +1189,14 @@ TEST_F(OsdMapsTest, TheFullMapIsTrimmed) {
   });
 }
 
+ceph::bufferlist damaged_bytes(const ceph::bufferlist& bl) {
+  std::string v = bl.to_str();
+  v[v.size() / 2] ^= 1;
+  ceph::bufferlist out;
+  out.append(v);
+  return out;
+}
+
 // The monitors as an OSD's session sees them: MonSub is what MonClient keeps of our
 // subscription, and osd_epoch and next are Monitor::handle_subscribe()'s and
 // OSDMonitor::check_osdmap_sub()'s, send_incremental()'s. What they sent once they do not
@@ -1207,6 +1219,8 @@ struct SimMon : MonSession {
   }
   void send(Message* m) override {
     ceph::ref_t<Message> ref(m, false);
+    if (m->get_type() == MSG_OSD_PGTEMP) ++pg_temps;
+    if (m->get_type() == MSG_OSD_ALIVE) ++alives;
     if (m->get_type() != CEPH_MSG_MON_GET_OSDMAP) return;
     auto q = ceph::ref_cast<MMonGetOSDMap>(ref);
     fulls_asked.push_back(q->get_full_first());
@@ -1255,6 +1269,7 @@ struct SimMon : MonSession {
     check();
   }
   void deliver(ceph::ref_t<MOSDMap> m, rt::Clock::duration takes = 1ms) {
+    if (lose && lose--) return;
     rt::spawn_fn([this, m, takes, s = session]() -> rt::Task<void> {
       co_await r.sleep_for(takes);
       if (s == session && osd) OsdTest::message(*osd, m);
@@ -1265,6 +1280,8 @@ struct SimMon : MonSession {
   Osd* osd = nullptr;
   MonSub sub;
   epoch_t osd_epoch = 0, next = 0, first = 1, message_max = 40;
+  int pg_temps = 0, alives = 0;
+  int lose = 0;  // so many of the next messages
   int subscribed = 0, forced = 0, session = 0;
   rt::Clock::duration full_takes = 1ms;
   std::vector<epoch_t> fulls_asked;
@@ -1313,7 +1330,7 @@ TEST_F(MonitoredTest, NothingIsLostWhileAFullMapIsAwaited) {
           mon.steps(9);
           std::string err;
           EXPECT_EQ(co_await start_with(mon, &err), 0) << err;
-          OsdTest::retry(*osd, 100ms, held);
+          OsdTest::retry(*osd, 20s, held);  // (no timer does it)
           subscribe();
           EXPECT_TRUE(co_await reaches(10));
           int at = 0;
@@ -1327,6 +1344,9 @@ TEST_F(MonitoredTest, NothingIsLostWhileAFullMapIsAwaited) {
           EXPECT_TRUE(co_await reaches(mon.newest())) << n << " " << k << " " << held << ": at " << osd->epoch() << " of " << mon.newest();
           EXPECT_TRUE(ran || osd->epoch() < mon.newest());
           EXPECT_EQ(sim->fulls_asked, std::vector<epoch_t>{11});
+          // What was held is not sent twice.
+          if (!held) EXPECT_EQ(sim->forced, 0) << n << " " << k;
+          else if (n + k > 1) EXPECT_EQ(sim->forced, 1) << n << " " << k;
           sim->step();
           EXPECT_TRUE(co_await reaches(mon.newest())) << n << " " << k;
           co_await end();
@@ -1417,12 +1437,7 @@ TEST_F(MonitoredTest, AnUnreadableFullMapIsNoStorm) {
     int at = 0;
     OsdTest::builder(*osd).spoil = [&](OSDMap& m) { if (++at == 1) m.set_flag(CEPH_OSDMAP_NOOUT); };
     sim->garble = [](auto& maps) {
-      for (auto& [e, bl] : maps) {
-        std::string v = bl.to_str();
-        v[v.size() / 2] ^= 1;
-        bl.clear();
-        bl.append(v);
-      }
+      for (auto& [e, bl] : maps) bl = damaged_bytes(bl);
     };
     OsdTest::retry(*osd, 200ms);
     sim->step(5);
@@ -1460,13 +1475,17 @@ TEST_F(MonitoredTest, StoresTheMonitorsFullMapWhileTheCheckIsOff) {
     EXPECT_FALSE(OsdTest::builder(*osd).checking());
     EXPECT_EQ(sim->fulls_asked.size(), 1u);
     int lost = 0;
-    sim->garble = [&](auto& maps) { if (++lost == 1) maps.clear(); };
+    sim->garble = [&](auto& maps) {
+      if (++lost == 1) maps.clear();
+      if (lost != 2) return;
+      for (auto& [e, bl] : maps) bl = damaged_bytes(bl);
+    };
     for (int i = 0; i < 80; ++i) {
       foreign(1);
       EXPECT_TRUE(co_await reaches(mon.newest()));
     }
     co_await r.sleep_for(30ms);
-    EXPECT_EQ(sim->fulls_asked.size(), 3u);  // the one for the CRC, the lost one, and the good one
+    EXPECT_EQ(sim->fulls_asked.size(), 4u);  // the one for the CRC, the lost, the damaged and the good one
     const auto fulls = OsdTest::maps(*osd).fulls();
     EXPECT_EQ(fulls.size(), 3u);
     const epoch_t f = fulls.back();
@@ -1562,6 +1581,75 @@ TEST_F(MonitoredTest, CoreZeroDoesNotStall) {
     auto s = co_await open();
     co_await check(*s, mon, mon.newest(), 2);
     co_await s->close();
+  });
+}
+
+// Maps are sent and never arrive, once or several times, and nothing follows them: an op that
+// waits for the epoch is enough, and it asks no more once it has them.
+TEST_F(MonitoredTest, LostOnTheWay) {
+  go([&]() -> rt::Task<void> {
+    Mon mon;
+    mon.steps(9);
+    std::string err;
+    EXPECT_EQ(co_await start_with(mon, &err), 0) << err;
+    OsdTest::retry(*osd, 20ms);
+    subscribe();
+    EXPECT_TRUE(co_await reaches(10));
+    for (int times : {1, 3}) {
+      sim->lose = times;
+      sim->step(5);
+      bool ran = false;
+      OsdTest::wait_for(*osd, mon.newest(), [&] { ran = true; });
+      EXPECT_TRUE(co_await reaches(mon.newest())) << times;
+      co_await r.sleep_for(5ms);
+      EXPECT_TRUE(ran);
+      EXPECT_EQ(sim->lose, 0);
+    }
+    const int n = sim->forced;
+    EXPECT_GE(n, 2);
+    co_await r.sleep_for(300ms);
+    EXPECT_EQ(sim->forced, n);
+    co_await end();
+  });
+}
+
+// What the monitors did not get, for the session ended: said again in the next one, without
+// waiting for a map. Not what is no longer wanted.
+TEST_F(MonitoredTest, SaidAgainInANewSession) {
+  go([&]() -> rt::Task<void> {
+    Mon mon;
+    mon.step(0, [](OSDMap::Incremental& i) {
+      entity_addr_t a;
+      a.parse("v2:10.9.0.1:6800/1");
+      i.new_state.clear();
+      i.new_up_client[0] = i.new_up_cluster[0] = i.new_hb_back_up[0] = i.new_hb_front_up[0] = entity_addrvec_t(a);
+    });
+    std::string err;
+    EXPECT_EQ(co_await start_with(mon, &err), 0) << err;
+    OsdTest::new_session(*osd);  // (no map yet)
+    subscribe();
+    EXPECT_TRUE(co_await reaches(2));
+    OsdTest::new_session(*osd);
+    EXPECT_EQ(sim->pg_temps + sim->alives, 0);
+    const pg_t pg(1, mon.now->get_pools().begin()->first);
+    osd->want_pg_temp(pg, {0, 1, 2});
+    osd->send_alive(2);
+    co_await r.sleep_for(5ms);
+    EXPECT_EQ(sim->pg_temps + sim->alives, 0);  // not up
+    OsdTest::up(*osd);
+    OsdTest::new_session(*osd);
+    EXPECT_EQ(sim->pg_temps, 1);
+    EXPECT_EQ(sim->alives, 1);
+    OsdTest::new_session(*osd);
+    EXPECT_EQ(sim->pg_temps, 2);
+    EXPECT_EQ(sim->alives, 2);
+    osd->clear_want_pg_temp(pg);
+    OsdTest::new_session(*osd);
+    EXPECT_EQ(sim->pg_temps, 2);
+    EXPECT_EQ(sim->alives, 3);
+    co_await end();
+    OsdTest::new_session(*gone.back().second);
+    EXPECT_EQ(sim->alives, 3);
   });
 }
 
