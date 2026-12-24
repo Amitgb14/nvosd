@@ -2,10 +2,12 @@
 //
 //   nvosd-bench -c ceph.conf -n client.admin --keyring K --pool P
 //               [--qd 1] [--seconds 10] [--rounds 3] [--objects 64] [--bs 4096]
-//               [--mode both|usual|fanout]
+//               [--mode both|usual|fanout] [--warm 2] [--fill]
 //
 // Random bs-aligned writes over `objects` 4 MiB objects; with --mode both,
-// rounds alternate usual and fan-out runs (so drift hits both alike).
+// rounds alternate usual and fan-out runs (so drift hits both alike). Before
+// the first: --fill writes every object whole, and --warm seconds of writes do
+// not count. The objects (nvb_N) stay. Exits with 1 if a write failed.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -46,7 +48,8 @@ int main(int argc, const char** argv) {
   auto args = argv_to_vec(argc, argv);
   std::string pool = "nv3", mode = "both";
   unsigned qd = 1, rounds = 3, objects = 64, bs = 4096;
-  double seconds = 10;
+  double seconds = 10, warm = 2;
+  bool fill = false;
   for (auto i = args.begin(); i != args.end();) {
     std::string val;
     if (ceph_argparse_witharg(args, i, &val, "--pool", (char*)nullptr)) pool = val;
@@ -56,6 +59,8 @@ int main(int argc, const char** argv) {
     else if (ceph_argparse_witharg(args, i, &val, "--objects", (char*)nullptr)) objects = std::stoul(val);
     else if (ceph_argparse_witharg(args, i, &val, "--bs", (char*)nullptr)) bs = std::stoul(val);
     else if (ceph_argparse_witharg(args, i, &val, "--seconds", (char*)nullptr)) seconds = std::stod(val);
+    else if (ceph_argparse_witharg(args, i, &val, "--warm", (char*)nullptr)) warm = std::stod(val);
+    else if (ceph_argparse_flag(args, i, "--fill", (char*)nullptr)) fill = true;
     else ++i;
   }
   if (mode != "both" && mode != "usual" && mode != "fanout") {
@@ -103,6 +108,7 @@ int main(int argc, const char** argv) {
             int r2 = co_await cl.write(pid, oid, off, data, fanout);
             if (r2 < 0) {
               std::cerr << "write " << oid << ": " << r2 << "\n";
+              rc = 1;
               break;
             }
             r.lat.push_back(std::chrono::duration<double, std::micro>(
@@ -114,7 +120,18 @@ int main(int argc, const char** argv) {
       r.secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
       co_return r;
     };
-    co_await run(mode == "fanout", 2);  // warm-up: objects exist, connections up
+    if (fill) {
+      ceph::bufferlist whole;
+      whole.append(std::string(obj_size, 'x'));
+      for (unsigned i = 0; i < objects && !rc; ++i) {
+        std::string oid = "nvb_" + std::to_string(i);
+        if (int r = co_await cl.write(pid, oid, 0, whole, false); r < 0) {
+          std::cerr << "write " << oid << ": " << r << "\n";
+          rc = 1;
+        }
+      }
+    }
+    co_await run(mode == "fanout", warm);  // objects exist, connections up
     for (unsigned i = 0; i < rounds; ++i) {
       if (mode != "fanout") {
         auto r = co_await run(false, seconds);

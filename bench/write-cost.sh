@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
 # What a change costs a 4 KiB write: two builds of nvosd-osd in turn, on the
-# nvosd OSDs of the test cluster (scripts/quickstart.sh).
+# nvosd OSDs of the test cluster (scripts/quickstart.sh), all of them running.
 #   bench/write-cost.sh cpu|iops BEFORE AFTER [ROUNDS]    two binaries; 6 rounds
 #     cpu   CPU time of all these OSDs for each write. They run with --no-poll, or
 #           a core that waits for work would count, too. What else runs on the
 #           machine matters less than for iops, but it does.
 #     iops  as they run normally. Only on a machine with nothing else to do.
-# Each round starts both builds, in the other order than the round before, and
-# writes at each depth for WARM seconds that do not count, then SECS that do. A
-# round takes about 45 s. At the end, or when it is interrupted, it prints for
-# each depth how AFTER compares with BEFORE in the same round: the mean, and the
-# range in which the real difference is with 95 % (a cost can only be ruled out
-# if it is outside of that). Then the OSDs run the cluster's own build again.
+# The writes go to random places in OBJECTS objects of 4 MiB, which are made
+# before the first round: the stores do not grow meanwhile. Each round starts both
+# builds, in the other order than the round before, and writes at each depth for
+# WARM seconds that do not count, then SECS that do. A round takes about 45 s. At
+# the end, or when it is interrupted, it prints for each depth how AFTER compares
+# with BEFORE in the same round: the mean, and the range in which the real
+# difference is with 95 % (a cost can only be ruled out if it is outside of that).
+# Then the objects (all nvb_* in the pool) are removed, and the OSDs run what they
+# ran before. They keep their own options all the time.
 # Keep the binaries outside of build/nvosd: a build would replace them.
-# From the environment: DEPTHS="1 16 64" WARM=1 SECS=4 POOL=nv3 RT=podman
+# From the environment: DEPTHS="1 16 64" WARM=1 SECS=4 OBJECTS=64 POOL=nv3
+# RT=podman BENCH=build/nvosd/tools/bench/nvosd-bench (the client, for both)
 set -euo pipefail
 usage() { sed -n '2,/^set /{/^set /!s/^# \{0,1\}//p}' "$0"; exit 2; }
 number() { [[ $1 =~ ^[1-9][0-9]{0,5}$ ]]; }
@@ -22,51 +26,92 @@ mode=${1:-} before=${2:-} after=${3:-} rounds=${4:-6}
 for b in "$before" "$after"; do
   [[ -f $b && -x $b ]] || { echo "not a program: '$b'" >&2; usage; }
 done
-WARM=${WARM:-1} SECS=${SECS:-4} POOL=${POOL:-nv3} RT=${RT:-podman} MON=nvosd-mon
+WARM=${WARM:-1} SECS=${SECS:-4} OBJECTS=${OBJECTS:-64} POOL=${POOL:-nv3} RT=${RT:-podman} MON=nvosd-mon
 read -r -a depths <<<"${DEPTHS:-1 16 64}"
-for n in "$WARM" "$SECS" "${depths[@]:-0}"; do
-  number "$n" || { echo "WARM, SECS and DEPTHS are whole numbers from 1 on: '$n'" >&2; exit 2; }
+for n in "$WARM" "$SECS" "$OBJECTS" "${depths[@]:-0}"; do
+  number "$n" || { echo "WARM, SECS, OBJECTS and DEPTHS are whole numbers from 1 on: '$n'" >&2; exit 2; }
 done
 before=$(realpath "$before") after=$(realpath "$after")
-cd "$(dirname "$0")/.."
+root=$(cd "$(dirname "$0")/.." && pwd)
+BENCH=$(realpath -m "${BENCH:-$root/build/nvosd/tools/bench/nvosd-bench}")
+D=$(realpath -m "${NVOSD_CLUSTER:-$root/build/cluster}")
+cd "$root"
 fail() { echo "FAIL $*" >&2; exit 1; }
+[[ -f $BENCH && -x $BENCH ]] || fail "no nvosd-bench at $BENCH: build it"
 read -r -a osds <<<"$("$RT" exec $MON ceph osd crush class ls-osd nvosd 2>/dev/null | tr '\n' ' ')"
 ((${#osds[@]})) || fail "no test cluster with nvosd OSDs (scripts/quickstart.sh)"
-opts=()
-[[ $mode == iops ]] || opts=(--no-poll)
 
-start() {  # all OSDs, with the build $1 ("": the cluster's own) and options
+# What each OSD runs now, and with which options (test-cluster.sh gives
+# --osd-data and -c itself).
+declare -A own_bin
+for o in "${osds[@]}"; do
+  args=()
+  mapfile -d '' -t args 2>/dev/null <"/proc/$(cat "build/osd$o.pid" 2>/dev/null)/cmdline" || true
+  declare -a "own_opts_$o=()"
+  declare -n opts=own_opts_$o
+  for ((i = 1; i < ${#args[@]}; ++i)); do
+    case ${args[i]} in
+      --osd-data) own_bin[$o]=${args[i - 1]}; ((++i)) ;;
+      -c) ((++i)) ;;
+      *) [[ ! ${own_bin[$o]:-} ]] || opts+=("${args[i]}") ;;
+    esac
+  done
+  unset -n opts
+  [[ ${own_bin[$o]:-} ]] || fail "osd.$o does not run (build/osd$o.pid)"
+done
+
+# In a session of its own, what interrupts us, as Ctrl-C or timeout, does not
+# reach what it runs, nor the OSDs that it starts.
+apart() { setsid -w "$@"; }
+declare -A pid
+start() {  # all OSDs, with the build $1 ("": what they ran before) and more options
   local bin=$1 o
   shift
-  for o in "${osds[@]}"; do scripts/test-cluster.sh nvosd-stop "$o" >/dev/null || return 1; done
+  pid=()
+  for o in "${osds[@]}"; do apart scripts/test-cluster.sh nvosd-stop "$o" >/dev/null || return 1; done
   for o in "${osds[@]}"; do
-    NVOSD_OSD=$bin scripts/test-cluster.sh nvosd-start "$o" "$@" >/dev/null || return 1
+    local -n opts=own_opts_$o
+    NVOSD_OSD=${bin:-${own_bin[$o]}} apart scripts/test-cluster.sh nvosd-start "$o" "${opts[@]}" "$@" >/dev/null || return 1
+    pid[$o]=$(cat "build/osd$o.pid") || return 1
+  done
+}
+alive() {  # the same processes as start() left (a dead one has no exe)
+  local o
+  for o in "${osds[@]}"; do
+    [[ $(readlink "/proc/${pid[$o]}/exe" 2>/dev/null) ]] || fail "osd.$o died; see build/osd$o.log"
   done
 }
 wait_clean() {
   for _ in $(seq 240); do
-    "$RT" exec $MON ceph pg stat 2>/dev/null | grep -Eq '^([0-9]+) pgs: \1 active\+clean;' && return 0
-    sleep 0.5
+    apart "$RT" exec $MON ceph pg stat 2>/dev/null | grep -Eq '^([0-9]+) pgs: \1 active\+clean;' && return 0
+    sleep 0.5 || true
   done
   return 1
 }
 cpu() {  # ns so far, of all threads of these OSDs
   local o t a n=0
   for o in "${osds[@]}"; do
-    for t in /proc/"$(cat "build/osd$o.pid")"/task/*/schedstat; do
-      read -r a _ <"$t" && n=$((n + a))
+    for t in /proc/"${pid[$o]}"/task/*/schedstat; do
+      { read -r a _ <"$t"; } 2>/dev/null && n=$((n + a))  # (a thread may end)
     done
   done
   echo $n
 }
-write() {  # at depth $1 for $2 s; no more than 2000 objects, over and over
-  "$RT" exec $MON rados -p "$POOL" bench "$2" write -b 4096 -t "$1" --no-cleanup --max-objects 2000 2>&1
+write() {  # at depth $1 for $2 s; more options
+  local d=$1 s=$2
+  shift 2
+  timeout --foreground $((s + 120)) "$BENCH" -c "$D/etc/ceph.conf" -n client.admin --keyring "$D/etc/ceph.client.admin.keyring" \
+    --pool "$POOL" --mode usual --rounds 1 --objects "$OBJECTS" --qd "$d" --seconds "$s" --warm 0 "$@" 2>&1
 }
+left() { apart timeout 120 "$RT" exec $MON rados -p "$POOL" ls | { grep '^nvb_' || true; }; }
 cleanup() {
-  timeout 60 "$RT" exec $MON rados -p "$POOL" cleanup --prefix benchmark_data >/dev/null 2>&1 || true
+  local names
+  names=$(left) || return 1
+  [[ ! $names ]] || xargs -n 500 setsid -w timeout 120 "$RT" exec $MON rados -p "$POOL" rm <<<"$names" || return 1
+  names=$(left) && [[ ! $names ]]
 }
 summary() {
-  python3 -I - "$rows" "$mode" <<'PY'
+  apart python3 -I - "$rows" "$mode" <<'PY'
 import math, sys
 rows = [l.split() for l in open(sys.argv[1])]
 cpu = sys.argv[2] == "cpu"
@@ -80,6 +125,7 @@ for d in sorted({int(r[2]) for r in rows}):
     both = [(v[r, "before"], v[r, "after"]) for r, w in v if w == "before" and (r, "after") in v]
     n = len(both)
     if not n:
+        print("  QD%-3d no whole round" % d)
         continue
     x = [math.log(a / b) for b, a in both]
     m = sum(x) / n
@@ -87,7 +133,7 @@ for d in sorted({int(r[2]) for r in rows}):
     if n > 1:
         e = math.sqrt(sum((y - m) ** 2 for y in x) / (n - 1) / n) * T[min(n - 1, len(T) - 1)]
         line += "  (%+.1f to %+.1f)" % (pct(m - e), pct(m + e))
-    print(line + "  %d rounds" % n)
+    print(line + "  %d round%s" % (n, "" if n == 1 else "s"))
 PY
 }
 
@@ -95,42 +141,51 @@ rows=$(mktemp)
 finish() {
   local r=$?
   trap - EXIT
-  trap : INT TERM  # (once more: go on, or the cluster stays without OSDs)
+  trap : INT TERM HUP  # (once more: go on, or the cluster stays without OSDs)
   [[ ! -s $rows ]] || summary || true
   rm -f "$rows"
-  # First the OSDs: what interrupts us, as Ctrl-C or timeout, can end them too,
-  # and without them the cleanup would wait for ever.
-  if start "" && wait_clean; then
-    cleanup
-  else
-    echo "could not start the OSDs again" >&2
+  # First the OSDs: without them, removing the objects would wait for ever.
+  if ! { start "" && wait_clean; }; then
+    echo "FAIL could not start the OSDs again; objects nvb_* are left in pool $POOL" >&2
+    r=1
+  elif ! cleanup; then
+    echo "FAIL objects nvb_* are left in pool $POOL" >&2
     r=1
   fi
   exit $r
 }
 trap finish EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT TERM HUP
+more=()
+[[ $mode == iops ]] || more=(--no-poll)
 for ((r = 1; r <= rounds; ++r)); do
   order="before after"
   ((r % 2)) || order="after before"
   for w in $order; do
-    start "${!w}" "${opts[@]}" || fail "the OSDs do not start with ${!w}"
+    start "${!w}" "${more[@]}" || fail "the OSDs do not start with ${!w}"
     wait_clean || fail "the PGs are not clean"
+    if [[ $r$w == 1before ]]; then
+      # New objects are whole; the first writes break them up. Not in round 1 alone.
+      res=$(write 64 $((5 * WARM)) --fill) || fail "writes to pool $POOL: $res"
+    fi
     for d in "${depths[@]}"; do
-      write "$d" "$WARM" >/dev/null || fail "writes to pool $POOL"
+      res=$(write "$d" "$WARM") || fail "writes to pool $POOL: $res"
+      alive
       c0=$(cpu)
-      res=$(write "$d" "$SECS") || fail "writes to pool $POOL: $res"
+      res=$(write "$d" "$SECS") || { alive; fail "writes to pool $POOL: $res"; }
       c1=$(cpu)
-      ops=$(awk '/^Total writes made/ {print $NF}' <<<"$res")
-      iops=$(awk '/^Average IOPS/ {print $NF}' <<<"$res")
+      alive
+      read -r ops iops <<<"$(sed -n 's/^usual  *ops=\([0-9]*\) iops=\([0-9]*\) .*/\1 \2/p' <<<"$res")"
       ((${ops:-0} > 0 && ${iops:-0} > 0)) || fail "no writes in $SECS s: $res"
-      echo "$r $w $d $iops $(((c1 - c0) / ops))" >>"$rows"
+      ((ops * 10 >= iops * SECS * 9)) || fail "it wrote for much less than $SECS s: $res"
+      ns=$(((c1 - c0) / ops))
+      [[ $mode == iops ]] || ((ns > 0)) || fail "no CPU time measured"
+      echo "$r $w $d $iops $ns" >>"$rows"
       if [[ $mode == cpu ]]; then
-        printf 'round %d %-6s QD%-3d %7d ns of CPU per write (%d IOPS)\n' "$r" $w "$d" $(((c1 - c0) / ops)) "$iops"
+        printf 'round %d %-6s QD%-3d %7d ns of CPU per write (%d IOPS)\n' "$r" $w "$d" $ns "$iops"
       else
         printf 'round %d %-6s QD%-3d %7d IOPS\n' "$r" $w "$d" "$iops"
       fi
     done
-    cleanup
   done
 done
