@@ -36,7 +36,8 @@
 //                                                its user version, as if this copy
 //                                                had missed a write
 //   nvosd-store PATH rm POOL NAME [SNAP]         remove the object (this copy)
-//   nvosd-store PATH setattr POOL NAME KEY VAL   set a user xattr (this copy)
+//   nvosd-store PATH setattr POOL NAME KEY VAL   set a user xattr (this copy), or
+//                                                one of the OSD's, which begin with @
 //   nvosd-store PATH setomap POOL NAME KEY VAL   set an omap value (this copy)
 //   nvosd-store PATH maps-to-old-form            the way back to an nvosd-osd from
 //                                                before the maps were stored as
@@ -240,7 +241,7 @@ int main(int argc, char** argv) {
     } else if (cmd == "setattr" && a.size() == 6) {
       ceph::bufferlist bl;
       bl.append(a[5]);
-      t.setattr(*target, "_" + a[4], std::move(bl));
+      t.setattr(*target, a[4].starts_with("@") ? a[4] : "_" + a[4], std::move(bl));
     } else if (cmd == "setomap" && a.size() == 6) {
       ceph::bufferlist bl;
       bl.append(a[5]);
