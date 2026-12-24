@@ -160,7 +160,7 @@ class Reactor {
     iocb cb{};
     long res = 0;
     std::coroutine_handle<> h;
-    int64_t sent = 0;  // when; 0: not yet
+    int64_t begun = 0, sent = 0;  // before and after the call that sent it; 0: not yet
     AioOp *prev = nullptr, *next = nullptr;  // sent before and after it, no answer yet
     IoFaults::Fault* fault = nullptr;    // tests
     bool await_ready() noexcept { return false; }
@@ -198,13 +198,16 @@ class Reactor {
   // Ops started since the last batch, and ops waiting while the context is
   // full (aio_depth in flight).
   void submit_pending_aio();
+  // At most so much in one io_submit (or one I/O): the call waits while the device's
+  // queue is full, and nobody takes answers meanwhile.
+  static constexpr uint64_t kMaxSubmitBytes = 1 << 20;
   void poll_events(bool block);
   // I/Os sent that have no answer yet, in the order they were sent.
   struct Sent {
     AioOp *first = nullptr, *last = nullptr;
   };
   Sent& sent_list(const AioOp& op) { return op.cb.aio_lio_opcode == IO_CMD_FDSYNC ? sent_flushes_ : sent_ios_; }
-  void link(AioOp* op, int64_t now);
+  void link(AioOp* op, int64_t begun, int64_t now);
   void unlink(AioOp* op);
   void answered(AioOp* op, int64_t now);
   static void show(const Sent& l, IoSign::Oldest& o);

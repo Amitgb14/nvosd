@@ -9,7 +9,12 @@
 //   - nothing at all was answered for the time: silence, or
 //   - one that was sent that much later was answered: it was overtaken, so this
 //     one is lost. A flush may take long while writes go on: 4 times as much.
-// A lost I/O meets one of the two, whether others follow it or not.
+// A call that waits for the disk counts as an I/O: the same two. A lost I/O meets one
+// of them, whether others follow it or not.
+//
+// A healthy OSD must never end itself. So an I/O counts as without an answer only up
+// to the time when its core is known to have looked for answers: at that time the disk
+// had really given none. What is not known (a busy core, a late look) counts for the disk.
 #pragma once
 
 #include <algorithm>
@@ -55,18 +60,25 @@ class HungRule {
 
   // Looks at the cores, `now`. Of times before a gap between two looks longer than
   // late_after nothing is known: we may have been stopped, and answers wait.
-  void look(int64_t now, std::vector<Core> cores, int64_t late_after);
+  // cores_too: a core that stands still counts as well, from when that begins.
+  void look(int64_t now, std::vector<Core> cores, int64_t late_after, bool cores_too);
   // Does something hang, for `limit` or longer? A flush that was overtaken may
-  // take flush_limit. cores_too: a core that stands still counts as well.
-  std::optional<Hung> hung(int64_t limit, int64_t flush_limit, bool cores_too) const;
+  // take flush_limit.
+  std::optional<Hung> hung(int64_t limit, int64_t flush_limit) const;
 
  private:
   int64_t now_ = 0, since_ = 0;  // since_: nothing older counts
+  bool cores_too_ = false;
   std::vector<Core> cores_;
-  std::vector<int64_t> moved_;  // when each core was last seen to run
-  // Since when each core runs without a long stop. Of its I/O nothing older counts:
-  // the answers may be there, and it has not come to take them yet.
-  std::vector<int64_t> runs_;
+  struct Seen {
+    int64_t moved;  // when it was last seen to run, or to wait for the disk
+    // It has looked for answers at `taken` or later. A pass of its loop does that at
+    // its end, so two must begin after a time to be sure: `loops` is what it had at
+    // `mark`.
+    int64_t taken, mark;
+    uint64_t loops;
+  };
+  std::vector<Seen> seen_;
 };
 
 // What follows from it.
@@ -149,5 +161,16 @@ class HealthWatch {
   bool stopping_ = false;
   std::thread thread_;
 };
+
+// Writes a line to `fd` (the log) from a thread of its own, and waits for that `max` at
+// most: the log may be on the disk that hangs, or a pipe that nobody empties. False: not
+// written yet. Lines that come while one is stuck follow it, in order.
+bool say(const std::string& line, std::chrono::milliseconds max = std::chrono::seconds(1), int fd = 2);
+
+// The end of an OSD that hangs. First what others wait for (mark_down, bounded by
+// itself), then the reason, then an abort as others of Ceph, with its report. Whatever
+// any of them does, the process ends after `max`.
+[[noreturn]] void end_hung(const std::function<void()>& mark_down, const std::string& why,
+                           std::chrono::milliseconds max = std::chrono::seconds(10), int fd = 2);
 
 }  // namespace nvosd::osd

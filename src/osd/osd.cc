@@ -70,6 +70,8 @@ std::string map_key(epoch_t e) {
 // osd_pg_epoch_persisted_max_stale (40) epochs; keep well beyond that.
 constexpr size_t kMapsKept = 200;
 
+constexpr const char* kStopping = ": stopping, after osd_op_thread_suicide_timeout";
+
 bool is_pgmeta(const hobject_t& o) { return o.pool >= 0 && o.oid.name.empty(); }
 }  // namespace
 
@@ -135,37 +137,43 @@ void OsdShared::end_mon() {
   mon->shutdown();
 }
 
-void OsdShared::watch(std::vector<const rt::IoSign*> cores) {
-  const std::string osd = "osd." + std::to_string(cfg.whoami) + ": ";
-  health = std::make_unique<HealthWatch>(
-      std::move(cores),
-      HealthWatch::Env{
-          .limits =
-              [this] {
+HealthWatch::Env OsdShared::watch_alone(CephContext* cct, int whoami) {
+  const std::string osd = "osd." + std::to_string(whoami) + ": ";
+  return {.limits =
+              [cct] {
                 return Health::Limits::seconds(cct->_conf.get_val<int64_t>("osd_op_thread_timeout"),
                                                cct->_conf.get_val<int64_t>("osd_op_thread_suicide_timeout"));
               },
-          .tell =
-              [this, osd](const std::string& what, bool bad) {
-                std::cerr << osd + what + "\n" << std::flush;
-                clog(bad ? CLOG_ERROR : CLOG_INFO, osd + what);
-              },
-          .end =
-              [this, osd](const std::string& what) {
-                const std::string s = osd + what + ": stopping, after osd_op_thread_suicide_timeout";
-                std::cerr << s + "\n" << std::flush;
-                clog(CLOG_ERROR, s);
-                {
-                  // Whatever we think: a map that says something else may wait for the
-                  // disk. And now, not when we are gone: the kernel keeps the process,
-                  // and its connections, until the I/O under way is over.
-                  std::lock_guard l(mon_lock);
-                  if (mon_up && !mon_up->mark_down_now(epoch, std::chrono::seconds(2)))
-                    std::cerr << osd + "the monitors did not mark us down in time\n" << std::flush;
-                }
-                ceph_abort_msg("the disk does not answer, or a core stands still");
-              },
-      });
+          .tell = [osd](const std::string& what, bool) { say(osd + what); },
+          .end = [osd](const std::string& what) { end_hung([] {}, osd + what + kStopping); }};
+}
+
+void OsdShared::watch(std::vector<const rt::IoSign*> cores) {
+  const std::string osd = "osd." + std::to_string(cfg.whoami) + ": ";
+  auto env = watch_alone(cct, cfg.whoami);
+  // The log last, and never waited for without a limit: it may be on the same disk.
+  env.tell = [this, osd](const std::string& what, bool bad) {
+    clog(bad ? CLOG_ERROR : CLOG_INFO, osd + what);
+    say(osd + what);
+  };
+  env.end = [this, osd](const std::string& what) {
+    const std::string why = osd + what + kStopping;
+    end_hung(
+        [&] {
+          // Whatever we think: a map that says something else may wait for the
+          // disk. And now, not when we are gone: the kernel keeps the process,
+          // and its connections, until the I/O under way is over.
+          bool down = true;
+          {
+            std::lock_guard l(mon_lock);
+            if (mon_up) down = mon_up->mark_down_now(epoch, std::chrono::seconds(2));
+          }
+          clog(CLOG_ERROR, why);
+          if (!down) say(osd + "the monitors did not mark us down in time");
+        },
+        why);
+  };
+  health = std::make_unique<HealthWatch>(std::move(cores), std::move(env));
 }
 
 void OsdShared::clog(clog_type prio, const std::string& text) {

@@ -227,6 +227,7 @@ add_test(NAME osd_mixed_test COMMAND osd_mixed_test)
 # The test cluster's scripts, against stubs of podman and ceph.
 add_test(NAME scripts_test COMMAND ${CMAKE_SOURCE_DIR}/tests/scripts_test.sh)
 add_test(NAME osd_options_test COMMAND ${CMAKE_SOURCE_DIR}/tests/osd_options_test.sh $<TARGET_FILE:nvosd-osd>)
+add_test(NAME osd_hung_start_test COMMAND ${CMAKE_SOURCE_DIR}/tests/osd_hung_start_test.sh $<TARGET_FILE:nvosd-osd>)
 add_executable(osd_watch_test tests/osd_watch_test.cc src/osd/watch.cc)
 target_link_libraries(osd_watch_test PRIVATE nvosd_net nvosd_store ceph_osd_reuse GTest::gtest)
 add_test(NAME osd_watch_test COMMAND osd_watch_test)

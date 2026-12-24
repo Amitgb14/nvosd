@@ -1,7 +1,8 @@
 // What a reactor shows of its I/O and of itself, for a thread that watches it
 // (osd/health.h): the core cannot do that, it may be stuck in the kernel. Written
 // by the reactor's thread only, relaxed: values that belong together may be from
-// two moments, a pass of the loop apart.
+// two moments. Who reads `loops` and `asleep` first (acquire) sees the rest as of then
+// or later.
 #pragma once
 
 #include <atomic>
@@ -28,17 +29,18 @@ struct IoSign {
   }
   // The oldest I/O that has no answer yet.
   struct Oldest {
-    std::atomic<int64_t> sent{0};
+    std::atomic<int64_t> sent{0};  // (not before the kernel had it)
     std::atomic<uint64_t> off{0}, len{0};
     std::atomic<IoKind> kind{IoKind::kRead};
   };
   Oldest io, flush;  // reads and writes; flushes
   std::atomic<int64_t> last_answer{0};    // when an I/O was answered last
-  std::atomic<int64_t> newest_answered{0};  // when the last sent of those answered was sent
+  // Of those answered, the last to be sent: when that began (not after the kernel had it).
+  std::atomic<int64_t> newest_answered{0};
   // In a call that waits for the disk, since then.
   std::atomic<int64_t> blocked{0};
   std::atomic<IoKind> blocked_kind{IoKind::kSubmit};
-  std::atomic<uint64_t> loops{0};  // passes of run()
+  std::atomic<uint64_t> loops{0};  // passes of run() begun; each ends with a look for answers
   std::atomic<bool> asleep{true};  // waits for events, or is not in run()
 };
 

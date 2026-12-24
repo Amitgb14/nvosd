@@ -95,6 +95,8 @@ struct OsdShared {
 
   // Watches the cores and their I/O, from before the stores are opened.
   void watch(std::vector<const rt::IoSign*> cores);
+  // What a HealthWatch needs of an OSD that has no monitor session yet.
+  static HealthWatch::Env watch_alone(CephContext* cct, int whoami);
   // Before the monitor session goes.
   void end_mon();
   void clog(clog_type prio, const std::string& text);  // any thread

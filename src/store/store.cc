@@ -50,6 +50,10 @@ int fdatasync(int fd) {
   rt::Reactor::Blocking b(rt::IoKind::kFlush);
   return ::fdatasync(fd);
 }
+int fsync(int fd) {
+  rt::Reactor::Blocking b(rt::IoKind::kFlush);
+  return ::fsync(fd);
+}
 }  // namespace disk
 
 constexpr uint64_t kBlock = 4096;
@@ -3878,6 +3882,7 @@ namespace {
 // locks the whole device. -errno on failure (-EBUSY if locked).
 int open_device(const std::string& path, bool create) {
   int flags = O_RDWR | O_DIRECT | O_CLOEXEC | (create ? O_CREAT : 0);
+  rt::Reactor::Blocking b(rt::IoKind::kRead);  // (a dead device may hang here already)
   int fd = ::open(path.c_str(), flags, 0600);
   return fd < 0 ? -errno : fd;
 }
@@ -4196,7 +4201,7 @@ int wipe_copies(int fd, uint64_t size, uint64_t end, const ShardTable& table) {
   for (unsigned i = 0; i <= (table.region ? table.shards : 0); ++i)
     if (disk::pwrite(fd, start.data(), kReserved, i ? table.base(i - 1) : 0) != ssize_t(kReserved))
       return errno ? -errno : -EIO;
-  return ::fsync(fd) < 0 ? -errno : 0;
+  return disk::fsync(fd) < 0 ? -errno : 0;
 }
 
 // The first last: until it is there a mount needs another good one.
@@ -4334,11 +4339,11 @@ int Store::restore_first(const std::string& path, const std::string& save, std::
   for (uint64_t a : clear)
     if (!write_block(fd, a, zero)) return fail(errno ? -errno : -EIO, "cannot clear the block at " + std::to_string(a));
   if (!clear.empty()) {
-    if (::fsync(fd) < 0) return fail(-errno, "cannot clear " + name_blocks(clear));
+    if (disk::fsync(fd) < 0) return fail(-errno, "cannot clear " + name_blocks(clear));
     done->push_back("cleared " + name_blocks(clear));
   }
   for (auto& w : todo) {
-    if (!write_block(fd, w.at, w.block) || ::fsync(fd) < 0)
+    if (!write_block(fd, w.at, w.block) || disk::fsync(fd) < 0)
       return fail(errno ? -errno : -EIO, "cannot write " + w.what + " at " + std::to_string(w.at));
     done->push_back("wrote " + w.what + " at " + std::to_string(w.at));
   }
@@ -4407,7 +4412,7 @@ rt::Task<int> Store::mkfs(const std::string& path, uint64_t size, StoreOptions o
   // The copies are what makes a store: none while it is being written, and
   // any one of them is enough once it is all on the disk.
   int rc = wipe_copies(fd, size, end, table);
-  auto flush = [&] { return ::fsync(fd) < 0 ? -errno : 0; };
+  auto flush = [&] { return disk::fsync(fd) < 0 ? -errno : 0; };
   sb->device_id = table.device_id;
   for (unsigned i = 0; i < table.shards && rc == 0; ++i) {
     sb->store_id = random_id();

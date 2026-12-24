@@ -58,12 +58,12 @@ class IoFaults {
     std::lock_guard l(lock_);
     return taken_;
   }
-  // Lines of "read|write|flush|all hold|hold-answer|delay=MS [TIMES]", instead of
-  // what was set; none: no faults. False, and nothing is changed: not understood.
+  // Lines of "read|write|flush|submit|all hold|hold-answer|delay=MS [TIMES]", instead of
+  // what was set; none: no faults. submit: the call that hands over I/O; not in all. False, and nothing is changed: not understood.
   bool parse(const std::string& text);
 
  private:
-  static constexpr int kKinds = 3;  // read, write, flush
+  static constexpr int kKinds = 4;  // IoKind
   mutable std::mutex lock_;
   std::atomic<bool> any_{false};
   std::optional<Fault> faults_[kKinds];

@@ -163,8 +163,9 @@ void Reactor::show(const Sent& l, IoSign::Oldest& o) {
   o.sent.store(l.first ? l.first->sent : 0, relaxed);
 }
 
-void Reactor::link(AioOp* op, int64_t now) {
+void Reactor::link(AioOp* op, int64_t begun, int64_t now) {
   Sent& l = sent_list(*op);
+  op->begun = begun;
   op->sent = now;
   op->prev = l.last;
   op->next = nullptr;
@@ -184,26 +185,36 @@ void Reactor::unlink(AioOp* op) {
 // It goes on, with its op->res.
 void Reactor::answered(AioOp* op, int64_t now) {
   constexpr auto relaxed = std::memory_order_relaxed;
-  if (op->sent > sign_.newest_answered.load(relaxed)) sign_.newest_answered.store(op->sent, relaxed);
+  if (op->begun > sign_.newest_answered.load(relaxed)) sign_.newest_answered.store(op->begun, relaxed);
   sign_.last_answer.store(now, relaxed);
   unlink(op);
   ready_.push_back(op->h);
 }
 
+namespace {
+// Tests: a call that does not come back.
+void wait_for_fault(IoKind k, const IoFaults::Fault& f) {
+  const auto until = Clock::now() + f.delay;
+  while (f.what == IoFaults::Fault::kDelay ? Clock::now() < until : !g_io_faults.over(k, f.gen))
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+}
+}  // namespace
+
 Reactor::Blocking::Blocking(IoKind k) : r_(Reactor::current_or_null()) {
   if (!r_) return;
   r_->sign_.blocked_kind.store(k, std::memory_order_relaxed);
   r_->sign_.blocked.store(IoSign::ns(Clock::now()), std::memory_order_relaxed);
-  if (auto f = g_io_faults.take(k)) {
-    const auto until = Clock::now() + f->delay;
-    while (f->what == IoFaults::Fault::kDelay ? Clock::now() < until : !g_io_faults.over(k, f->gen))
-      std::this_thread::sleep_for(std::chrono::milliseconds(2));
-  }
+  if (auto f = g_io_faults.take(k)) wait_for_fault(k, *f);
 }
 Reactor::Blocking::~Blocking() {
   if (!r_) return;
-  r_->sign_.last_answer.store(IoSign::ns(Clock::now()), std::memory_order_relaxed);
-  r_->sign_.blocked.store(0, std::memory_order_relaxed);
+  constexpr auto relaxed = std::memory_order_relaxed;
+  IoSign& s = r_->sign_;
+  // An answer as any other: also to what was sent before it, and has none.
+  if (const int64_t begun = s.blocked.load(relaxed); begun > s.newest_answered.load(relaxed))
+    s.newest_answered.store(begun, relaxed);
+  s.last_answer.store(IoSign::ns(Clock::now()), relaxed);
+  s.blocked.store(0, relaxed);
 }
 
 // Tests: op is one that the disk does not get, or whose answer nobody gets, until
@@ -230,25 +241,30 @@ void Reactor::submit_pending_aio() {
   while (!aio_pending_.empty() && aio_inflight_ < opts_.aio_depth) {
     if (AioOp* op = aio_pending_.front(); op->fault && op->fault->what == IoFaults::Fault::kHold) {
       aio_pending_.pop_front();
-      link(op, IoSign::ns(Clock::now()));
+      const int64_t now = IoSign::ns(Clock::now());
+      link(op, now, now);
       spawn(hold(*this, op));
       continue;
     }
     iocb* cbs[64];
     size_t k = std::min<size_t>({aio_pending_.size(), opts_.aio_depth - aio_inflight_, 64});
+    uint64_t bytes = 0;
     for (size_t i = 0; i < k; ++i) {
-      if (aio_pending_[i]->fault && aio_pending_[i]->fault->what == IoFaults::Fault::kHold) k = i;  // (next pass)
+      bytes += length(aio_pending_[i]->cb);
+      if (i && bytes > kMaxSubmitBytes) k = i;
+      else if (aio_pending_[i]->fault && aio_pending_[i]->fault->what == IoFaults::Fault::kHold) k = i;  // (next pass)
       else cbs[i] = &aio_pending_[i]->cb;
     }
     auto t0 = std::chrono::steady_clock::now();
     const int64_t now = IoSign::ns(t0);
     sign_.blocked_kind.store(IoKind::kSubmit, relaxed);
     sign_.blocked.store(now, relaxed);
+    if (auto f = g_io_faults.take(IoKind::kSubmit)) wait_for_fault(IoKind::kSubmit, *f);
     int n = io_submit(aio_, long(k), cbs);
+    const int64_t sent = IoSign::ns(std::chrono::steady_clock::now());
     sign_.blocked.store(0, relaxed);
     g_aio_stats.calls++;
-    uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                      std::chrono::steady_clock::now() - t0).count();
+    const uint64_t ns = uint64_t(sent - now);
     g_aio_stats.submit_ns += ns;
     if (ns > 20000) {
       g_aio_stats.slow++;
@@ -257,8 +273,9 @@ void Reactor::submit_pending_aio() {
     if (n > 0) {
       g_aio_stats.n += n;
       aio_inflight_ += n;
-      for (int i = 0; i < n; ++i) link(aio_pending_[i], now);
+      for (int i = 0; i < n; ++i) link(aio_pending_[i], now, sent);
       aio_pending_.erase(aio_pending_.begin(), aio_pending_.begin() + n);
+      if (!aio_pending_.empty()) reap_aio();
       continue;
     }
     if (n == -EAGAIN || n == 0) break;  // kernel queue full: retry on completion
@@ -374,7 +391,7 @@ void Reactor::poll_events(bool block) {
       ts.tv_nsec = ns % 1'000'000'000;
     }
   }
-  if (block) sign_.asleep.store(true, std::memory_order_relaxed);
+  if (block) sign_.asleep.store(true, std::memory_order_release);
   int n = epoll_pwait2(epfd_, evs, 64, tp, nullptr);
   if (block) sign_.asleep.store(false, std::memory_order_relaxed);
   if (n < 0) {
@@ -415,12 +432,12 @@ void Reactor::run() {
     void set(bool on) {
       std::lock_guard l(r.post_lock_);
       r.in_run_ = on;
-      r.sign_.asleep.store(!on, std::memory_order_relaxed);
+      r.sign_.asleep.store(!on, std::memory_order_release);
     }
   } in_run(*this);
   auto last_work = Clock::now();
   for (;;) {
-    sign_.loops.store(++loops_, std::memory_order_relaxed);
+    sign_.loops.store(++loops_, std::memory_order_release);
     bool worked = !ready_.empty();
     while (!ready_.empty()) {
       auto h = ready_.front();

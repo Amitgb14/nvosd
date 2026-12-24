@@ -21,7 +21,8 @@
 //   own option ms_inject_socket_failures cuts the one to the monitors.)
 //   --inject-hung-io FILE, for tests: the disk does not answer what the lines of
 //   FILE say, as long as they are there (looked at 10 times a second):
-//   "read|write|flush|all hold|hold-answer|delay=MS [TIMES]", see rt/io_faults.h.
+//   "read|write|flush|submit|all hold|hold-answer|delay=MS [TIMES]", see
+//   rt/io_faults.h.
 //   Ceph's osd_op_thread_timeout and osd_op_thread_suicide_timeout say when a disk
 //   that does not answer counts as hung (osd/health.h).
 #include <pthread.h>
@@ -149,8 +150,55 @@ int main(int argc, const char** argv) {
               << (mkfs_cores == 1 ? " core" : " cores") << ")\n";
     return 0;
   }
+  // SIGINT/SIGTERM: blocked in every thread (the cores' threads inherit
+  // the mask), taken by the main thread with sigwait.
+  sigset_t sigs;
+  sigemptyset(&sigs);
+  sigaddset(&sigs, SIGINT);
+  sigaddset(&sigs, SIGTERM);
+  pthread_sigmask(SIG_BLOCK, &sigs, nullptr);
+
+  std::string name = "osd." + std::to_string(id);
+  std::string keyring = (fs::path(data) / "keyring").string();
+  args.push_back("-n");
+  args.push_back(name.c_str());
+  args.push_back("-k");
+  args.push_back(keyring.c_str());
+  // nvosd defaults (an explicit setting still wins):
+  // - PG logs trimmed 10 entries at a time, not 100: a trim is on the write
+  //   path, and 100 at once put ~200 us on 1% of writes (the p99).
+  std::map<std::string, std::string> defaults = {
+      {"osd_pg_log_trim_min", "10"},
+  };
+  auto cct = global_init(&defaults, args, CEPH_ENTITY_TYPE_OSD, CODE_ENVIRONMENT_DAEMON,
+                         CINIT_FLAG_NO_DEFAULT_CONFIG_FILE | CINIT_FLAG_NO_DAEMON_ACTIONS);
+  common_init_finish(cct.get());
+
+  std::jthread faults;
+  if (!hung_io.empty()) {
+    auto look = [hung_io, had = std::string()]() mutable {
+      std::ifstream f(hung_io);
+      std::string text{std::istreambuf_iterator<char>(f), {}};
+      if (text == had) return;
+      const bool ok = nvosd::rt::g_io_faults.parse(text);
+      nvosd::osd::say("injected: " + (ok ? text.empty() ? "nothing" : text : "not understood: " + text));
+      had = std::move(text);
+    };
+    look();  // what is there now holds from the first I/O
+    faults = std::jthread([look](std::stop_token stop) mutable {
+      while (!stop.stop_requested()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        look();
+      }
+    });
+  }
+
   unsigned ncores = 1;
   {
+    // How many cores the store has: the first thing we ask of the disk. An OSD that
+    // ended because its disk hangs is started again, and hangs right here.
+    nvosd::rt::Reactor reactor;
+    nvosd::osd::HealthWatch watch({&reactor.sign()}, nvosd::osd::OsdShared::watch_alone(cct.get(), id));
     std::string err;
     if (nvosd::store::Store::shards(cfg.store_path, &ncores, &err) < 0) {
       std::cerr << "nvosd-osd: " << err << "\n";
@@ -187,30 +235,6 @@ int main(int argc, const char** argv) {
                   << " are hyperthreads of one core; two polling reactors there slow each other\n";
     }
   }
-
-  // SIGINT/SIGTERM: blocked in every thread (the cores' threads inherit
-  // the mask), taken by the main thread with sigwait.
-  sigset_t sigs;
-  sigemptyset(&sigs);
-  sigaddset(&sigs, SIGINT);
-  sigaddset(&sigs, SIGTERM);
-  pthread_sigmask(SIG_BLOCK, &sigs, nullptr);
-
-  std::string name = "osd." + std::to_string(id);
-  std::string keyring = (fs::path(data) / "keyring").string();
-  args.push_back("-n");
-  args.push_back(name.c_str());
-  args.push_back("-k");
-  args.push_back(keyring.c_str());
-  // nvosd defaults (an explicit setting still wins):
-  // - PG logs trimmed 10 entries at a time, not 100: a trim is on the write
-  //   path, and 100 at once put ~200 us on 1% of writes (the p99).
-  std::map<std::string, std::string> defaults = {
-      {"osd_pg_log_trim_min", "10"},
-  };
-  auto cct = global_init(&defaults, args, CEPH_ENTITY_TYPE_OSD, CODE_ENVIRONMENT_DAEMON,
-                         CINIT_FLAG_NO_DEFAULT_CONFIG_FILE | CINIT_FLAG_NO_DAEMON_ACTIONS);
-  common_init_finish(cct.get());
 
   // One reactor thread per core. Work is handed to a core with on_core
   // (which waits for it); after startup the cores run on their own.
@@ -284,22 +308,6 @@ int main(int argc, const char** argv) {
   char host[256] = "localhost";
   gethostname(host, sizeof host);
   cfg.hostname = host;
-
-  std::jthread faults;
-  if (!hung_io.empty())
-    faults = std::jthread([hung_io](std::stop_token stop) {
-      std::string had;
-      while (!stop.stop_requested()) {
-        std::ifstream f(hung_io);
-        std::string text{std::istreambuf_iterator<char>(f), {}};
-        if (text != had) {
-          const bool ok = nvosd::rt::g_io_faults.parse(text);
-          std::cerr << "injected: " + (ok ? text.empty() ? "nothing\n" : text : "not understood: " + text) << std::flush;
-          had = std::move(text);
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      }
-    });
 
   nvosd::osd::OsdShared shared(cct.get(), cfg, ncores);
   {

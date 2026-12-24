@@ -1,8 +1,15 @@
 #include "osd/health.h"
 
 #include <pthread.h>
+#include <unistd.h>
 
+#include <cerrno>
 #include <cstdio>
+#include <deque>
+#include <map>
+#include <memory>
+
+#include "include/ceph_assert.h"
 
 namespace nvosd::osd {
 
@@ -12,14 +19,15 @@ HungRule::Core HungRule::Core::read(const rt::IoSign& s) {
     return Io{o.sent.load(relaxed), o.kind.load(relaxed), o.off.load(relaxed), o.len.load(relaxed)};
   };
   Core c;
+  // First: what the core did before this pass, the rest shows at least.
+  c.loops = s.loops.load(std::memory_order_acquire);
+  c.asleep = s.asleep.load(std::memory_order_acquire);
   c.io = io(s.io);
   c.flush = io(s.flush);
   c.last_answer = s.last_answer.load(relaxed);
   c.newest_answered = s.newest_answered.load(relaxed);
   c.blocked_kind = s.blocked_kind.load(relaxed);
   c.blocked = s.blocked.load(relaxed);
-  c.loops = s.loops.load(relaxed);
-  c.asleep = s.asleep.load(relaxed);
   return c;
 }
 
@@ -45,61 +53,70 @@ std::string HungRule::Hung::text() const {
   return "";
 }
 
-void HungRule::look(int64_t now, std::vector<Core> cores, int64_t late_after) {
-  if (cores_.empty() || now - now_ > late_after) {
+void HungRule::look(int64_t now, std::vector<Core> cores, int64_t late_after, bool cores_too) {
+  if (cores_.size() != cores.size() || now - now_ > late_after) {
     since_ = now;
-    moved_.assign(cores.size(), now);
-    runs_.assign(cores.size(), now);
+    seen_.clear();
+    for (auto& c : cores) seen_.push_back({now, now, now, c.loops});
   } else {
-    for (size_t i = 0; i < cores.size(); ++i)
-      if (cores[i].asleep || cores[i].loops != cores_[i].loops) {
-        if (now - moved_[i] > late_after) runs_[i] = now;
-        moved_[i] = now;
+    for (size_t i = 0; i < cores.size(); ++i) {
+      const Core &c = cores[i], &was = cores_[i];
+      Seen& s = seen_[i];
+      if (c.loops != was.loops || c.asleep || c.blocked != was.blocked || c.blocked || c.last_answer != was.last_answer)
+        s.moved = now;
+      if (c.asleep) s.taken = now_;  // an answer from before the last look would have woken it
+      if (c.loops - s.loops >= 2) {
+        s.taken = std::max(s.taken, s.mark);
+        s.loops = c.loops;
       }
+      if (c.loops == s.loops) s.mark = now;
+    }
   }
+  if (cores_too && !cores_too_)
+    for (auto& s : seen_) s.moved = now;
+  cores_too_ = cores_too;
   now_ = now;
   cores_ = std::move(cores);
 }
 
-std::optional<HungRule::Hung> HungRule::hung(int64_t limit, int64_t flush_limit, bool cores_too) const {
+std::optional<HungRule::Hung> HungRule::hung(int64_t limit, int64_t flush_limit) const {
   int64_t last = since_, newest = 0;
   for (auto& c : cores_) {
     last = std::max(last, c.last_answer);
     newest = std::max(newest, c.newest_answered);
   }
   std::optional<Hung> worst;
-  auto found = [&](Hung h) {
-    if (!worst || h.age > worst->age) worst = h;
+  // `io` had no answer at `known`, the last time that says something.
+  auto check = [&](unsigned core, const Core::Io& io, int64_t known, Hung::Why silence, Hung::Why overtaken) {
+    if (!io.sent) return;
+    const int64_t from = std::max(io.sent, since_);
+    std::optional<Hung::Why> why;
+    if (known - std::max(from, last) >= limit) why = silence;
+    else if (std::min(newest, known) - from >= (io.kind == rt::IoKind::kFlush ? flush_limit : limit)) why = overtaken;
+    if (why && (!worst || now_ - io.sent > worst->age)) worst = Hung{*why, core, io, now_ - io.sent};
   };
   for (unsigned i = 0; i < cores_.size(); ++i) {
     const Core& c = cores_[i];
-    if (c.blocked && now_ - std::max(c.blocked, since_) >= limit)
-      found({Hung::kBlocked, i, {c.blocked, c.blocked_kind}, now_ - c.blocked});
-    for (auto* io : {&c.io, &c.flush}) {
-      if (!io->sent) continue;
-      const int64_t from = std::max(io->sent, runs_[i]);
-      // (moved_: a core that does not run has not taken its answers either.)
-      if (moved_[i] - std::max(from, last) >= limit)
-        found({Hung::kSilence, i, *io, now_ - io->sent});
-      else if (newest - from >= (io == &c.flush ? flush_limit : limit))
-        found({Hung::kOvertaken, i, *io, now_ - io->sent});
-    }
-    if (cores_too && !c.blocked && now_ - moved_[i] >= limit) found({Hung::kCore, i, {}, now_ - moved_[i]});
+    check(i, c.io, seen_[i].taken, Hung::kSilence, Hung::kOvertaken);
+    check(i, c.flush, seen_[i].taken, Hung::kSilence, Hung::kOvertaken);
+    check(i, {c.blocked, c.blocked_kind}, now_, Hung::kBlocked, Hung::kBlocked);
+    if (const int64_t still = now_ - seen_[i].moved; cores_too_ && still >= limit && (!worst || still > worst->age))
+      worst = Hung{Hung::kCore, i, {}, still};
   }
   return worst;
 }
 
 Health::Change Health::look(int64_t now, std::vector<HungRule::Core> cores, const Limits& l, bool cores_too) {
-  rule_.look(now, std::move(cores), l.late());
+  rule_.look(now, std::move(cores), l.late(), cores_too);
   if (l.end && !ended_)
-    if (auto h = rule_.hung(l.end, l.end, cores_too)) {
+    if (auto h = rule_.hung(l.end, l.end)) {
       why_ = *h;
       healthy_ = may_boot_ = false;
       ended_ = true;
       return Change::kEnd;
     }
   if (ended_) return Change::kNone;
-  auto h = l.unhealthy ? rule_.hung(l.unhealthy, l.flush(), cores_too) : std::nullopt;
+  auto h = l.unhealthy ? rule_.hung(l.unhealthy, l.flush()) : std::nullopt;
   if (h) {
     why_ = *h;
     may_boot_ = false;
@@ -118,8 +135,10 @@ Health::Change Health::look(int64_t now, std::vector<HungRule::Core> cores, cons
   }
   if (!may_boot_) {
     // (A third of the time without an answer is no good sign.)
-    if (l.unhealthy && rule_.hung(std::max<int64_t>(l.unhealthy / 3, 1), l.flush(), cores_too)) good_since_ = now;
-    may_boot_ = now - good_since_ >= l.unhealthy;
+    if (l.unhealthy && rule_.hung(std::max<int64_t>(l.unhealthy / 3, 1), l.flush())) good_since_ = now;
+    // Nor just when something begins to hang again.
+    may_boot_ = now - good_since_ >= l.unhealthy &&
+                !(l.unhealthy && rule_.hung(std::max<int64_t>(l.unhealthy / 10, 1), l.flush()));
   }
   return c;
 }
@@ -162,6 +181,60 @@ void HealthWatch::run() {
     l.lock();
     wake_.wait_for(l, std::chrono::nanoseconds(limits.every()), [&] { return stopping_; });
   }
+}
+
+bool say(const std::string& line, std::chrono::milliseconds max, int fd) {
+  struct Log {
+    std::mutex lock;
+    std::condition_variable written;
+    std::deque<std::string> lines;
+    uint64_t in = 0, out = 0;  // lines so far
+    bool writing = false;
+  };
+  // Never freed: a thread may be stuck with it when the process ends.
+  static auto& logs = *new std::map<int, Log>;
+  static auto& logs_lock = *new std::mutex;
+  Log* log;
+  {
+    std::lock_guard l(logs_lock);
+    log = &logs[fd];
+  }
+  std::unique_lock l(log->lock);
+  constexpr size_t kMost = 100;  // (nobody reads them: the first ones say why)
+  if (log->lines.size() >= kMost) return false;
+  log->lines.push_back(line + "\n");
+  const uint64_t mine = ++log->in;
+  if (!log->writing) {
+    log->writing = true;
+    std::thread([log, fd] {
+      std::unique_lock l(log->lock);
+      while (!log->lines.empty()) {
+        const std::string s = std::move(log->lines.front());
+        log->lines.pop_front();
+        l.unlock();
+        for (size_t at = 0; at < s.size();) {
+          const ssize_t n = ::write(fd, s.data() + at, s.size() - at);
+          if (n < 0 && errno != EINTR) break;
+          if (n > 0) at += size_t(n);
+        }
+        l.lock();
+        ++log->out;
+        log->written.notify_all();
+      }
+      log->writing = false;
+    }).detach();
+  }
+  return log->written.wait_for(l, max, [&] { return log->out >= mine; });
+}
+
+void end_hung(const std::function<void()>& mark_down, const std::string& why, std::chrono::milliseconds max, int fd) {
+  std::thread([max] {
+    std::this_thread::sleep_for(max);
+    _exit(1);
+  }).detach();
+  mark_down();
+  say(why, std::chrono::seconds(1), fd);
+  ceph_abort_msg("the disk does not answer, or a core stands still");
 }
 
 }  // namespace nvosd::osd

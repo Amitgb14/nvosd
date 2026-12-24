@@ -39,6 +39,8 @@ bool IoFaults::parse(const std::string& text) {
       out.emplace_back(IoKind::kRead, f);
     } else if (kind == "write") {
       out.emplace_back(IoKind::kWrite, f);
+    } else if (kind == "submit") {
+      out.emplace_back(IoKind::kSubmit, f);
     } else if (kind == "flush") {
       out.emplace_back(IoKind::kFlush, f);
     } else {
