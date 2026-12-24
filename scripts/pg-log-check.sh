@@ -7,8 +7,10 @@
 #   primary    it is the primary, and gets the log from another OSD
 #   divergent  7600 objects of which a lost OSD has versions that nobody else has:
 #              when it is back they go, with their log entries, and it gets the others'
-#              (Not objects that only it had: recovery does not get done with those,
-#              however few: submit_write() logs another prior version than Ceph's.)
+#   created    20 objects that only a lost OSD has: they go when it is back, as a
+#              replica and as the primary ("Prior versions" in docs/DESIGN.md)
+#   twice      the same with 20 of each: written twice, deleted, made again, cloned
+#              by it alone, new ones too
 #   several    the same in two PGs of one core, 4000 objects each: they must not
 #              refuse each other for want of space
 #   killed     SIGKILL of the OSD again and again while it writes such a log
@@ -17,17 +19,20 @@
 #   older      (only with OLD_NVOSD_OSD, a build from before this) SIGKILL while the
 #              divergent objects are removed, then a start of the older build: it
 #              stops and takes nothing for complete, and the new build goes on
-# At the end every copy is the same (deep scrub). About eight minutes.
-#   scripts/pg-log-check.sh [behind|primary|divergent|several|killed|strays|older|all] [OLD_NVOSD_OSD]
+#   upgrade    (only with OLD_NVOSD_OSD, a build from before prior versions were
+#              right) `twice` with the older build's logs: all OSDs new when the lost
+#              one is back, and only that one
+# At the end every copy is the same (deep scrub). About twelve minutes.
+#   scripts/pg-log-check.sh [behind|primary|divergent|created|twice|several|killed|strays|older|upgrade|all] [OLD_NVOSD_OSD]
 # (default all; without an older build: all but that)
 # For a cluster of quickstart.sh --size 2 --cores 8: with fewer cores the log is
 # larger, and what is to be too large for a record fits.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
-[[ $WHAT =~ ^(behind|primary|divergent|several|killed|strays|older|all)$ ]] || { sed -n '2,26p' "$0"; exit 2; }
+[[ $WHAT =~ ^(behind|primary|divergent|created|twice|several|killed|strays|older|upgrade|all)$ ]] || { sed -n '2,29p' "$0"; exit 2; }
 OLD=${2:-}
-[[ $WHAT != older || -x $OLD ]] || { echo "older needs the older build's nvosd-osd"; exit 2; }
+[[ ! $WHAT =~ ^(older|upgrade)$ || -x $OLD ]] || { echo "$WHAT needs the older build's nvosd-osd"; exit 2; }
 D=${NVOSD_CLUSTER:-build/cluster}
 POOL=nvpglog
 EXTRA=()  # options for a step
@@ -255,6 +260,61 @@ if [[ $WHAT == all || $WHAT == divergent ]]; then
   py check kept 100 || fail "divergent: objects"
   py check lost 7600 || fail "divergent: objects written by osd.$X alone"
   ok "7600 divergent objects"
+fi
+# What osd.$X alone writes, and what is to be there when it is back.
+write_alone() {  # created | twice
+  local s
+  py make new 20
+  [[ $1 == twice ]] || return 0
+  py again old 20; py again old 20
+  py make new2 20; py again new2 20; py again new2 20
+  py drop dropped 20
+  py drop remade 20; py make remade 20; py again remade 20
+  py make brief 20; py drop brief 20
+  py make newsnap 20; py snap newsnap 20; py snap newsnap 20
+  py snap snapped 20; py snap snapped 20
+}
+# $1: created | twice. $2: replica | primary, what osd.$X is when it is back.
+# $3: the build of osd.$A and osd.$B then (none: this one).
+come_back() {
+  local s name="$1, back as $2"
+  for s in old dropped remade snapped; do py make $s 20 || fail "writes"; done
+  stop "$A"; stop "$B"
+  wait_active "osd.$X alone"
+  write_alone "$1" || fail "writes to osd.$X alone"
+  stop "$X"
+  unset NVOSD_OSD
+  [[ -z ${3:-} ]] || export NVOSD_OSD=$3
+  start "$A"; start "$B"
+  unset NVOSD_OSD
+  c osd lost "$X" --yes-i-really-mean-it >/dev/null 2>&1
+  wait_active "without osd.$X"
+  py make kept 20 || fail "writes without osd.$X"
+  [[ $2 == replica ]] || affinity "$X"
+  start "$X"
+  wait_clean "$name"
+  scrub "$name"  # finds a clone left behind, too
+  for s in kept old dropped remade snapped; do py check $s 20 || fail "$name: objects"; done
+  for s in new new2 brief newsnap; do py gone $s 20 || fail "$name: objects of osd.$X alone"; done
+}
+for kind in created twice; do
+  [[ $WHAT == all || $WHAT == "$kind" ]] || continue
+  for as in replica primary; do
+    fresh
+    come_back $kind $as
+    ok "objects that only osd.$X had: $kind, back as $as"
+  done
+done
+if [[ -n $OLD && ( $WHAT == all || $WHAT == upgrade ) ]]; then
+  for others in "" "$OLD"; do
+    for as in replica primary; do
+      export NVOSD_OSD=$OLD
+      fresh
+      come_back twice $as "$others"
+      ok "logs of the older build, back as $as, the others ${others:+not }upgraded"
+      [[ -n $others ]] || grep -q "corrected the prior version" "build/osd$X.log" || fail "upgrade: osd.$X found nothing to correct"
+    done
+  done
 fi
 if [[ $WHAT == all || $WHAT == several ]]; then
   PG_NUM=16

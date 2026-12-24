@@ -279,6 +279,27 @@ TEST_F(PriorVersion, CorrectsOldLogs) {
   EXPECT_EQ(osd::correct_prior_versions(none, eversion_t(1, 5)), 0u);
 }
 
+// A peer sends only what we lack, and entries of refused ops may be among them.
+TEST_F(PriorVersion, PartsOfLogsAndErrors) {
+  Copy c = common();
+  c.write("a", 1);
+  c.write("a", 1);
+  for (size_t cut = 0; cut <= c.entries.size(); ++cut) {
+    Copy part = c;
+    part.trim(cut);
+    EXPECT_EQ(osd::correct_prior_versions(part.entries, part.tail), 0u) << cut;
+  }
+  Copy old = common(true);
+  pg_log_entry_t error(pg_log_entry_t::ERROR, obj("b"), eversion_t(1, 6), old.head, 6, osd_reqid_t(), utime_t(), -ENOENT);
+  old.entries.push_back(error);
+  old.head = error.version;
+  old.write("b", 1);
+  osd::correct_prior_versions(old.entries, old.tail);
+  EXPECT_EQ(old.prior(), eversion_t(1, 2)) << "not the refused op's";
+  EXPECT_EQ(std::prev(old.entries.end(), 2)->prior_version, eversion_t(1, 5)) << "left alone";
+  EXPECT_FALSE(osd::correct_prior_version(error, common().log(), [] { return true; }));
+}
+
 // What cannot be told of an old log that was trimmed: whether an object was new.
 // It is asked for (and nobody has it), rather than given up; no OSD stops.
 TEST_F(PriorVersion, OldAndTrimmed) {

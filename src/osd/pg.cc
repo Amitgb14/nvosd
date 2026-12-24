@@ -206,8 +206,9 @@ int PG::load(std::string* err) {
         }
         if (inf.pgid.is_no_shard()) rollback_info_trimmed_to = inf.last_update;
         if (size_t n = correct_prior_versions(entries, inf.log_tail))
-          ldout(osd_.cct(), 1) << "corrected the prior version in " << n
-                               << " log entries of an older build" << dendl;
+          std::cout << "pg " + stringify(pgid_) + ": corrected the prior version in " +
+                           std::to_string(n) + " log entries of an older build\n"
+                    << std::flush;
         PGLogAccess::log_of(pglog) =
             PGLog::IndexedLog(inf.last_update, inf.log_tail, can_rollback_to,
                               rollback_info_trimmed_to, std::move(entries), std::move(dups));
