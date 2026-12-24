@@ -163,7 +163,7 @@ rt::Task<Repair> PG::repair_unreadable(hobject_t o, bool in_write) {
   // done with it. (For an op that writes, it waits already.)
   while (!in_write && repair_must_wait(o)) {
     co_await wait_scrub_range();
-    if (!live()) co_return Repair::kMoved;
+    if (!live()) co_return Repair::kCancelled;
   }
   const char* why = "no other OSD has a good copy";
   Repair did = Repair::kNoCopy;
@@ -175,7 +175,7 @@ rt::Task<Repair> PG::repair_unreadable(hobject_t o, bool in_write) {
     int refused = 0;
     did = co_await restore_or_again(live, [&] { return restore_own_copy(o, &refused); });
     if (*alive && !in_write) write_finished(o);
-    if (did == Repair::kMoved) co_return did;
+    if (did == Repair::kCancelled) co_return did;
     if (refused == -ENOSPC) why = "no space to write it again";
     if (refused == -ERESTART) why = "it changed while it was written again";
     if (refused == -E2BIG) why = "too large to be written again in one transaction";

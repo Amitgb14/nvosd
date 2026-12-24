@@ -172,8 +172,9 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // this call or later, Osd::object_readable is called.
   rt::Task<int> recover_object(const hobject_t& oid);
   // Our copy of o (a head or a clone) cannot be read, for a client's op that
-  // holds the lock of its head: write it again from another shard's. kMoved: it
-  // was cancelled, which says nothing of the copies. in_write: the op is counted by write_started().
+  // holds the lock of its head: write it again from another shard's.
+  // kCancelled says nothing of the copies. in_write: the op is counted by
+  // write_started().
   rt::Task<Repair> repair_unreadable(hobject_t o, bool in_write);
   std::set<hobject_t> unrepaired_;  // those it could not, and said so in this interval
   // Messages from peers (the map epoch already reached).

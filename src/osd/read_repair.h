@@ -13,7 +13,8 @@ namespace nvosd::osd {
 enum class Repair {
   kDone,    // our copy was written again from another OSD's
   kNoCopy,  // no other OSD has one, or it cannot be written: the error stands
-  kMoved,   // the PG changed meanwhile, or the repair was cancelled: run the ops again
+  kCancelled,  // in the same interval: run the ops again, before any that wait
+  kMoved,   // the PG is in another interval, or gone: they come back with the others
 };
 
 // Tries to bring back a copy. That it did not is no answer if it was cancelled:
@@ -24,7 +25,7 @@ enum class Repair {
 template <typename Live, typename Restore>
 rt::Task<Repair> restore_or_again(Live live, Restore restore) {
   const bool done = co_await restore();
-  if (!live()) co_return Repair::kMoved;
+  if (!live()) co_return Repair::kCancelled;
   co_return done ? Repair::kDone : Repair::kNoCopy;
 }
 
@@ -34,16 +35,21 @@ rt::Task<Repair> restore_or_again(Live live, Restore restore) {
 // enough: data that cannot be read right after it was written stays an error,
 // and no client waits for ever. If the data cannot be read to the end, the
 // result is -EIO whatever the ops made of it, and with that nothing they wrote
-// counts.
+// counts. After a cancelled repair all starts over, here: the caller keeps the
+// object's lock, so the ops stay before those that came later.
 //   run(bool* unreadable)  Task<int>: the result
 //   repair()               Task<Repair>
 // False: the PG moved, *result says nothing.
 template <typename Run, typename RepairFn>
 rt::Task<bool> run_repairing(Run run, RepairFn repair, int* result) {
-  bool unreadable = false;
-  *result = co_await run(&unreadable);
-  if (!unreadable) co_return true;
-  const Repair r = co_await repair();
+  bool unreadable;
+  Repair r;
+  do {
+    unreadable = false;
+    *result = co_await run(&unreadable);
+    if (!unreadable) co_return true;
+    r = co_await repair();
+  } while (r == Repair::kCancelled);
   if (r == Repair::kMoved) co_return false;
   if (r == Repair::kDone) {
     unreadable = false;
