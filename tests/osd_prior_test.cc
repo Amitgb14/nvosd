@@ -597,6 +597,22 @@ TEST_F(PriorVersion, ALongerLogOfItsOwn) {
   }
 }
 
+// Not solved (docs/DESIGN.md): the older build's prior version may be a write that
+// only the lost OSD had. The others have not got that far, so the object is
+// unfound, until they have written something and the PG peers again.
+TEST_F(PriorVersion, OldPriorThatNobodyElseHas) {
+  Copy x = common(true), auth = x;
+  x.write("b", 2);
+  x.write("a", 2);  // names b's write
+  auth.old_build = false;
+  const Needs needs = as_primary(x, auth);
+  EXPECT_EQ(needs.at(obj("a")).need, eversion_t(2, 8));
+  EXPECT_LT(auth.head, needs.at(obj("a")).need);
+  auth.write("other", 3);
+  EXPECT_GT(auth.head, needs.at(obj("a")).need);
+  merge(x, auth);
+}
+
 // Any history, by both builds in turn, with a second OSD whose log is shorter.
 TEST_F(PriorVersion, RandomLogs) {
   std::mt19937 rng(113);
