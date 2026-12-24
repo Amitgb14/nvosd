@@ -47,11 +47,11 @@ clean_up() {
 trap clean_up EXIT
 set_flag() { c osd set "$1" >/dev/null 2>&1; }
 unset_flag() { c osd unset "$1" >/dev/null 2>&1; }
-# pgs EXPRESSION: of p, the list of the pool's PGs, and all, that of the cluster's.
+# pgs EXPRESSION: of p, the list of the pool's PGs, and every, that of the cluster's.
 pgs() { c pg dump pgs -f json 2>/dev/null | python3 -I -c '
 import json, sys
-all = json.load(sys.stdin)["pg_stats"]
-p = [x for x in all if x["pgid"].startswith(sys.argv[1] + ".")]
+every = json.load(sys.stdin)["pg_stats"]
+p = [x for x in every if x["pgid"].startswith(sys.argv[1] + ".")]
 print(eval(sys.argv[2]))' "$POOL" "$1"; }
 count() { pgs "sum(x['stat_sum']['$1'] for x in p)"; }
 stamps() { pgs "' '.join(sorted(x['pgid'] + '=' + x['$1'] for x in p))"; }
@@ -66,7 +66,8 @@ some() { (($("$1") > 0)); }
 none() { local n; n=$("$1") && ((n == 0)); }
 changed() { [[ $(stamps "$1") != "$2" ]]; }
 is_down() { c osd dump | grep -qE "^osd\.$1 +down"; }
-is_clean() { [[ $(pgs "all(x['state'].startswith('active+clean') and not x['stat_sum']['num_objects_misplaced'] and not x['stat_sum']['num_objects_degraded'] for x in all)" 2>/dev/null) == True ]]; }
+# (Not the counts of other pools: with an OSD out, those with three copies have misplaced objects.)
+is_clean() { [[ $(pgs "all(x['state'].startswith('active+clean') for x in every) and not any(x['stat_sum']['num_objects_misplaced'] or x['stat_sum']['num_objects_degraded'] for x in p)") == True ]]; }
 wait_clean() { until_true 120 is_clean || fail "$1: not clean in time: $(c pg stat)"; }
 stays() {  # COUNTER WHAT: it is above 0 and stays as it is
   until_true 30 some "$1" || fail "$2: no $1: nothing to hold back"
@@ -78,6 +79,7 @@ backfills() { local o; for o in "$@"; do cat "build/osd$o.log"; done | grep -c "
 pids() { local o; for o in "${OSDS[@]}"; do cat "build/osd$o.pid"; done | tr '\n' ' '; }
 write() { R bench 60 write -b 4096 -t 64 --max-objects "$1" --no-cleanup --run-name "$2" >/dev/null || fail "writes"; }
 
+# (No async recovery: osd.$A is to be in acting while it misses objects, and serve some of them.)
 recover() {
   local i n= before p
   stop "$A"
@@ -109,8 +111,14 @@ short_logs() {
   wait_clean "short logs"
 }
 
+# Unset for about SECONDS. (By one ceph command, as a second one takes most of a second to start.)
+for_a_moment() {  # FLAG SECONDS
+  { echo "osd unset $1"; sleep "$2"; echo "osd set $1"; } | timeout 60 podman exec -i nvosd-mon ceph >/dev/null 2>&1
+  c osd dump | grep -q "^flags.*$1" || fail "$1 is not set again"
+}
+
 backfill() {  # FLAG
-  local p n way total m= seen=
+  local p n way t total m= seen=
   short_logs
   p=$(pids) n=$(backfills "${OSDS[@]}")
   for way in out in out in; do
@@ -119,8 +127,8 @@ backfill() {  # FLAG
     stays misplaced "$1"
     [[ $way != out || $m ]] || ok "$1: backfill held"
     total=$(misplaced)
-    for _ in 1 2 3 4 5; do  # let it go on for one map, until some is done and not all
-      unset_flag "$1"; set_flag "$1"
+    for t in 0 0 1 2 4; do  # let it go on for a moment, a longer one each time, until some is done and not all
+      for_a_moment "$1" "$t"
       sleep "$HOLD"
       m=$(misplaced)
       ((m == total)) || break
@@ -162,20 +170,23 @@ degraded_pgs() {
   wait_clean "norebalance, end"
 }
 
+# Each core begins one scrub a second, the first PG in order that is due: with a shorter time than
+# a core has PGs, the later ones never get their turn.
+DUE=20
 scrub() {  # STEP STAMP HOW-TO-SET HOW-TO-UNSET
   local a b
   $3 >/dev/null 2>&1
   sleep "$HOLD"
   a=$(stamps "$2")
-  sleep $((2 * HOLD))
+  sleep $((2 * DUE + HOLD))
   b=$(stamps "$2")
   [[ $a == "$b" ]] || fail "$1: PGs were scrubbed"
   c pg deep-scrub "$POOL.0" >/dev/null 2>&1
-  until_true 40 changed "$2" "$a" || fail "$1: one that is asked for does not run"
+  until_true $((DUE + 2 * HOLD)) changed "$2" "$a" || fail "$1: one that is asked for does not run"
   sleep "$HOLD"
   a=$(stamps "$2")
   $4 >/dev/null 2>&1
-  until_true 40 changed "$2" "$a" || fail "$1: none after it was unset"
+  until_true $((DUE + 2 * HOLD)) changed "$2" "$a" || fail "$1: none after it was unset"
   ok "$1: held, one that is asked for runs, goes on"
 }
 
@@ -201,13 +212,13 @@ write 40000 first
 wait_clean "start"
 for s in "${STEPS[@]}"; do
   case $s in
-    norecover) again; wait_clean "$s"; recover ;;
+    norecover) again --osd-async-recovery-min-cost 1000000; wait_clean "$s"; recover ;;
     nobackfill) backfill nobackfill ;;
     norebalance) backfill norebalance; degraded_pgs ;;
     norecover-backfill) backfill norecover ;;
-    noscrub) again --osd-scrub-min-interval 2; wait_clean "$s"; scrub "$s" last_scrub_stamp "set_flag noscrub" "unset_flag noscrub" ;;
-    noscrub-pool) again --osd-scrub-min-interval 2; wait_clean "$s"; scrub "$s" last_scrub_stamp "c osd pool set flags noscrub 1" "c osd pool set flags noscrub 0" ;;
-    nodeep-scrub) again --osd-scrub-min-interval 1000000 --osd-deep-scrub-interval 2; wait_clean "$s"; scrub "$s" last_deep_scrub_stamp "set_flag nodeep-scrub" "unset_flag nodeep-scrub" ;;
+    noscrub) again --osd-scrub-min-interval $DUE; wait_clean "$s"; scrub "$s" last_scrub_stamp "set_flag noscrub" "unset_flag noscrub" ;;
+    noscrub-pool) again --osd-scrub-min-interval $DUE; wait_clean "$s"; scrub "$s" last_scrub_stamp "c osd pool set flags noscrub 1" "c osd pool set flags noscrub 0" ;;
+    nodeep-scrub) again --osd-scrub-min-interval 1000000 --osd-deep-scrub-interval $DUE; wait_clean "$s"; scrub "$s" last_deep_scrub_stamp "set_flag nodeep-scrub" "unset_flag nodeep-scrub" ;;
     nosnaptrim) again; wait_clean "$s"; trim ;;
   esac
 done
