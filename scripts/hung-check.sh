@@ -44,7 +44,9 @@ start() {
     --inject-hung-io "$T/hang$1" "${EXTRA[@]}" >/dev/null || fail "osd.$1 did not start"
 }
 stop() { : >"$T/hang$1"; scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; }
+own_reporters=$(c config get mon mon_osd_min_down_reporters)
 clean_up() {
+  c config set mon mon_osd_min_down_reporters "$own_reporters"
   for o in "${OSDS[@]}"; do : >"$T/hang$o"; c osd primary-affinity "$o" 1; done
   exec 7>&- || true
   c osd pool rm $POOL $POOL --yes-i-really-really-mean-it
@@ -104,6 +106,7 @@ client_end() {
   ((w >= ${3:-0})) || fail "$1: no client waited for ${3:-0} s, so it does not show that the disk hung"
 }
 podman cp scripts/hung-check.py nvosd-mon:/tmp/hung-check.py
+c config set mon mon_osd_min_down_reporters 2  # (as it is by default)
 restart() { local o; for o in "${OSDS[@]}"; do stop "$o"; done; for o in "${OSDS[@]}"; do start "$o"; done; }
 restart
 c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1 || true
