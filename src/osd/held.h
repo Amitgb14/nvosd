@@ -98,8 +98,7 @@ class HeldOps {
   // One that need not wait for the PG. blocked: some shard misses the object,
   // or a scrub reads it and the op writes.
   bool must_wait_for(const Object& o, bool blocked) const { return blocked || objects_.count(o); }
-  // True for the first one: if the object is missing, recover it now. Nobody
-  // else has to.
+  // True for the first one.
   bool hold(const Object& o, Op op) {
     auto& held = objects_[o].held;
     const uint64_t seq = op.seq;
@@ -186,10 +185,43 @@ class HeldOps {
   boost::intrusive::list<Running, boost::intrusive::constant_time_size<false>> running_;
 };
 
-// Recovers a missing object that ops are held for, until it is there: a try can
+// Which objects have a loop that recovers them for those who wait (below), one for
+// each. A loop goes on while it runs(), and somebody waits.
+template <typename Key>
+class RecoveryLoops {
+ public:
+  // A new one, at once: one that sleeps between two tries ends when it wakes.
+  uint64_t begin(const Key& k, uint32_t interval) {
+    loops_[k] = {++last_, interval};
+    return last_;
+  }
+  bool any(const Key& k, uint32_t interval) const {
+    auto it = loops_.find(k);
+    return it != loops_.end() && it->second.interval == interval;
+  }
+  bool runs(const Key& k, uint64_t id) const {
+    auto it = loops_.find(k);
+    return it != loops_.end() && it->second.id == id;
+  }
+  void end(const Key& k, uint64_t id) {
+    if (runs(k, id)) loops_.erase(k);
+  }
+  bool empty() const { return loops_.empty(); }
+
+ private:
+  struct Loop {
+    uint64_t id;
+    uint32_t interval;
+  };
+  std::map<Key, Loop> loops_;
+  uint64_t last_ = 0;
+};
+
+// Recovers a missing object that ops wait for, until it is there: a try can
 // be cancelled, or fail for now, with nobody else to come back to it, as when
 // recovery waits because an OSD of the PG is full. True: run them.
-//   waits()    some are held still, in the interval they came in
+//   waits()    some wait still, in the interval the loop began in: held here, or
+//              by a client that was told to keep them (backoff.h)
 //   missing()  after it, with no wait between
 //   recover()  Task<void>: one try
 //   sleep(d)   awaitable

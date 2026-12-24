@@ -101,6 +101,23 @@ class Backoffs {
     auto b = of->second.find(c);
     return b != of->second.end() && waits(b->second);
   }
+  // Does a client wait for this object: with it, or with the whole PG for the
+  // number of such objects? (Not one that may go on, and only has to acknowledge.)
+  bool waits_for(const Pg& pg, const Object& o) const {
+    auto p = pgs_.find(pg);
+    return p != pgs_.end() && waits_for(p->second, o);
+  }
+  // All of them.
+  std::vector<Object> waited_for(const Pg& pg) const {
+    std::vector<Object> v;
+    auto p = pgs_.find(pg);
+    if (p == pgs_.end()) return v;
+    for (auto& [o, of] : p->second.objects)
+      if (waits_for(p->second, o)) v.push_back(o);
+    for (auto& [o, of] : p->second.wanted)
+      if (!p->second.objects.count(o) && waits_for(p->second, o)) v.push_back(o);
+    return v;
+  }
   // It has as many as it may for objects of this PG: use one for all of it.
   bool crowded(const Conn* c, const Pg& pg) const {
     auto p = pgs_.find(pg);
@@ -218,6 +235,15 @@ class Backoffs {
   };
   using Ids = std::map<uint64_t, At>;
 
+  static bool waits_for(const OfPg& p, const Object& o) {
+    if (auto of = p.objects.find(o); of != p.objects.end())
+      for (auto& [c, b] : of->second)
+        if (!b.over) return true;
+    if (auto w = p.wanted.find(o); w != p.wanted.end())
+      for (const Conn* c : w->second)
+        if (!p.whole.at(c).over) return true;
+    return false;
+  }
   Backoff& find(const At& at) {
     auto& p = pgs_.at(at.pg);
     return at.one ? p.objects.at(at.begin).at(at.conn) : p.whole.at(at.conn);

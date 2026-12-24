@@ -1543,6 +1543,7 @@ bool Osd::tell_to_wait(std::shared_ptr<net::Msgr2Conn> c, spg_t pgid, hobject_t 
       send_unblock(o);
       if (crowded) n.objects.insert(o.begin);
     }
+  if (crowded) n.objects.insert(*oid);  // it waits for this one, too
   const auto* added = backoffs_.add(std::move(n));
   if (!added) return false;
   const ClientBackoffs::Backoff b = *added;
@@ -1625,6 +1626,16 @@ void Osd::release_backoffs(spg_t pgid, const hobject_t* oid) {
         [&](const hobject_t& o) { return h != held_.end() && h->second.any_for(o); });
   };
   for (auto& b : oid ? backoffs_.release(pgid, *oid, ready) : backoffs_.release(pgid, ready)) send_unblock(b);
+  if (!now.serves) return;
+  // Clients go on waiting for an object when the interval changes, or if it is
+  // missing again. Nothing is held for it that would begin its recovery again.
+  auto go_on = [&](const hobject_t& o) {
+    if (pg->is_missing_anywhere(o)) recover_for_clients(pgid, o, false);
+  };
+  if (!oid)
+    for (auto& o : backoffs_.waited_for(pgid)) go_on(o);
+  else if (backoffs_.waits_for(pgid, *oid))
+    go_on(*oid);
 }
 
 void Osd::release_all_backoffs() {
@@ -1652,21 +1663,40 @@ void Osd::client_closed(const std::shared_ptr<net::Msgr2Conn>& c) {
   backoffs_.forget(c.get());
 }
 
-rt::Task<void> Osd::recover_held(spg_t pgid, hobject_t oid) {
+// Ops for the object are held here, or by clients that were told to wait for it.
+bool Osd::waited_for(spg_t pgid, const hobject_t& oid) const {
+  auto it = held_.find(pgid);
+  return (it != held_.end() && it->second.any_for(oid)) || backoffs_.waits_for(pgid, oid);
+}
+
+// Somebody waits for this object, which a shard misses. first: nobody did before,
+// so try at once, also if a loop is left that sleeps.
+void Osd::recover_for_clients(spg_t pgid, const hobject_t& oid, bool first) {
   PG* pg = find_pg(pgid);
-  if (!pg) co_return;
+  if (!pg) return;
   const epoch_t interval = pg->ps().get_info().history.same_interval_since;
-  // After an interval change pg_readable() is called, and they come back.
+  const auto key = std::make_pair(pgid, oid);
+  if (!first && recovery_loops_.any(key, interval)) return;
+  rt::spawn(recover_held(pgid, oid, recovery_loops_.begin(key, interval)));
+}
+
+rt::Task<void> Osd::recover_held(spg_t pgid, hobject_t oid, uint64_t loop) {
+  const auto key = std::make_pair(pgid, oid);
+  PG* pg = find_pg(pgid);
+  const epoch_t interval = pg->ps().get_info().history.same_interval_since;
+  // After an interval change pg_readable() is called: held ops come back, and
+  // release_backoffs() begins again for the clients that still wait.
   auto waits = [&] {
     pg = find_pg(pgid);
-    if (!pg || pg->ps().get_info().history.same_interval_since != interval) return false;
-    auto it = held_.find(pgid);
-    return it != held_.end() && it->second.any_for(oid);
+    return !stopping_ && pg && pg->ps().get_info().history.same_interval_since == interval &&
+           recovery_loops_.runs(key, loop) && waited_for(pgid, oid);
   };
   auto missing = [&] { return pg->is_missing_anywhere(oid); };
   auto recover = [&]() -> rt::Task<void> { co_await pg->recover_object(oid); };
   auto sleep = [&](std::chrono::milliseconds d) { return reactor_.sleep_for(d); };
-  if (co_await recover_for_held(waits, missing, recover, sleep)) object_readable(pgid, oid);
+  const bool there = co_await recover_for_held(waits, missing, recover, sleep);
+  recovery_loops_.end(key, loop);
+  if (there) object_readable(pgid, oid);
 }
 
 // -------------------------------------------------------------------- ops
@@ -2117,13 +2147,12 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     if (missing || !scrubbed) ++stats_.recovery_waits;
     OPTRACE(op, "held: " << oid << (missing ? " is missing" : scrubbed ? " is being scrubbed"
                                                               : " has older ops waiting"));
-    if (missing && back_off(c, *op, &oid)) {
-      if (!held.any_for(oid)) rt::spawn(recover_held(spg, oid));
-      co_return;
+    const bool first = missing && !waited_for(spg, oid);
+    if (!missing || !back_off(c, *op, &oid)) {
+      op->set_snapid(asked_snap);  // as it came: it runs from the start again
+      held.hold(oid, {seq, std::move(c), std::move(op), std::move(accepted)});
     }
-    op->set_snapid(asked_snap);  // as it came: it runs from the start again
-    if (held.hold(oid, {seq, std::move(c), std::move(op), std::move(accepted)}) && missing)
-      rt::spawn(recover_held(spg, oid));
+    if (missing) recover_for_clients(spg, oid, first);
     co_return;
   }
   held.begin(began.r);
@@ -2363,6 +2392,9 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
 }
 
 void Osd::drop_write(spg_t pgid, const hobject_t& oid, const std::shared_ptr<net::Msgr2Conn>& c, const MOSDOp& op) {
+  // (Of a map older than the last kMapsKept we cannot tell, and take it for one without
+  // the flag. If it had it, and the client gives this write up, its later ones wait for
+  // the next flag. The other way they could pass this one.)
   const OSDMapRef sent = get_map(op.get_map_epoch());
   dropped_[pgid].drop(oid, c, op.get_tid(), op.get_map_epoch(), full_for_clients(*map_, pgid) ? epoch() : 0,
                       sent && full_for_clients(*sent, pgid));

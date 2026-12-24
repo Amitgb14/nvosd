@@ -734,8 +734,9 @@ and the other replicas have the write by then. Hence:
   with each write, say that everything is there. (Omap is not in these bytes,
   as in Ceph.) Recovery stops when the map has an OSD of the PG full
   (`recovery_toofull`). Both give their reservations back and try again. A
-  client's op that waits for a missing object goes on meanwhile: the object is
-  tried again for it, after 100 ms to 10 s. One whose read repair is cancelled
+  client's op that waits for a missing object goes on meanwhile, held here or kept by
+  its client (`MOSDBackoff`): the object is tried again for it, after 100 ms to 10 s.
+  One whose read repair is cancelled
   with the recovery or backfill runs again, before those that wait for the object.
 - **A pushed object without room**: it needs room beside the old copy, in the
   part that clients' writes may use, also when it is stored in pieces. It waits for

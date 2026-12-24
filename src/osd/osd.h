@@ -426,6 +426,7 @@ class Osd {
   uint64_t last_op_seq_ = 0;
   std::map<spg_t, HeldOps<hobject_t, HeldOp>> held_;
   ClientBackoffs backoffs_;
+  RecoveryLoops<std::pair<spg_t, hobject_t>> recovery_loops_;  // recover_held()
   std::set<spg_t> release_pgs_;  // to look at in the posted function
   std::set<std::pair<spg_t, hobject_t>> release_objects_;
   bool release_posted_ = false;
@@ -438,7 +439,9 @@ class Osd {
   bool may_run_after_dropped(spg_t pgid, const hobject_t& oid, const std::shared_ptr<net::Msgr2Conn>& c,
                              const MOSDOp& op);
   // Recover an object that ops are held for, and run them.
-  rt::Task<void> recover_held(spg_t pgid, hobject_t oid);
+  rt::Task<void> recover_held(spg_t pgid, hobject_t oid, uint64_t loop);
+  bool waited_for(spg_t pgid, const hobject_t& oid) const;
+  void recover_for_clients(spg_t pgid, const hobject_t& oid, bool first);
   // One op at a time per object, in arrival order.
   std::map<hobject_t, std::unique_ptr<ObjLock>> object_locks_;
 };
