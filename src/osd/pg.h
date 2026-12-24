@@ -199,6 +199,8 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // osd_deep_scrub_interval); true if one started.
   bool maybe_start_scrub(utime_t now);
   bool scrubbing() const { return scrub_active_; }
+  // Recovery or backfill waits, as the cluster's flags hold it back.
+  bool held_back() const { return gate_.waited_at(); }
   // A write to oid that has not begun must wait for the chunk being scrubbed.
   bool scrub_blocks(const hobject_t& oid) const;
   // The same for a read repair, which has the object's lock: it goes ahead if

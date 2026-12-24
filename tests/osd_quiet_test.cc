@@ -8,6 +8,8 @@
 
 #include "global/global_init.h"
 #include "messages/MOSDOp.h"
+#include "messages/MOSDPGPushReply.h"
+#include "messages/MOSDPGScan.h"
 #include "messages/MOSDPGCreate2.h"
 #include "osd/op_caps.h"
 #include "osd/osd.h"
@@ -201,25 +203,27 @@ class QuietTest : public ::testing::Test {
   utime_t deep_scrubbed() { return the_pg()->ps().get_info().history.last_deep_scrub_stamp; }
 
   // ---- osd.1, which has nothing of the PG
+  template <typename E> void say(E e) {
+    OsdTest::event(*osd, pg, std::make_shared<PGPeeringEvent>(now(), now(), e));
+  }
+  void says_what_it_has(bool backfill) {
+    pg_info_t i(pg);
+    i.history = the_pg()->ps().get_info().history;
+    if (backfill) i.set_last_backfill(hobject_t());
+    pg_notify_t n(shard_id_t::NO_SHARD, shard_id_t::NO_SHARD, now(), now(), i, PastIntervals(),
+                  PG_FEATURE_CLASSIC_ALL);
+    say(MNotifyRec(pg, pg_shard_t(1), n, CEPH_FEATURES_ALL));
+  }
   // backfill: it needs one. Else what it misses is in the log.
   rt::Task<void> joins(bool backfill) {
     on({0, 1});
-    auto info = [&] {
-      pg_info_t i(pg);
-      i.history = the_pg()->ps().get_info().history;
-      if (backfill) i.set_last_backfill(hobject_t());
-      return i;
-    };
-    auto say = [&](auto e) { OsdTest::event(*osd, pg, std::make_shared<PGPeeringEvent>(now(), now(), e)); };
     bool temp = false;
     const char* end = backfill ? "/Backfilling" : "/Recovering";
     for (int i = 0; i < 2000 && state().find(end) == std::string::npos; ++i) {
       const std::string s = state();
       auto in = [&](const char* w) { return s.find(w) != std::string::npos; };
       if (in("GetInfo")) {
-        pg_notify_t n(shard_id_t::NO_SHARD, shard_id_t::NO_SHARD, now(), now(), info(), PastIntervals(),
-                      PG_FEATURE_CLASSIC_ALL);
-        say(MNotifyRec(pg, pg_shard_t(1), n, CEPH_FEATURES_ALL));
+        says_what_it_has(backfill);
       } else if (in("WaitActingChange") && !std::exchange(temp, true)) {
         on({0, 1}, {0});
       } else if (in("/Activating")) {
@@ -235,6 +239,31 @@ class QuietTest : public ::testing::Test {
       co_await r.sleep_for(1ms);
     }
     EXPECT_NE(state().find(end), std::string::npos) << state();
+  }
+
+  // osd.1 answers whatever it was asked: it has nothing, and stores all it gets.
+  void answers(int objects) {
+    const pg_shard_t me(1);
+    const hobject_t begin = pg.pgid.get_hobj_start();
+    std::vector<hobject_t> from{begin};
+    for (int i = 0; i < objects; ++i) {
+      auto m = ceph::make_message<MOSDPGPushReply>();
+      m->from = me;
+      m->pgid = pg;
+      m->map_epoch = m->min_epoch = now();
+      PushReplyOp op;
+      op.soid = name(i);
+      m->replies.push_back(op);
+      the_pg()->handle_push_reply(m);
+      from.push_back(list_after(name(i)));
+    }
+    for (auto& b : from) {
+      auto m = ceph::make_message<MOSDPGScan>(MOSDPGScan::OP_SCAN_DIGEST, me, now(), now(), pg, b, hobject_t::get_max());
+      ceph::bufferlist none;
+      ceph::encode(std::map<hobject_t, eversion_t>(), none);
+      m->set_data(none);
+      the_pg()->handle_scan(m);
+    }
   }
 
   TempFile file;
@@ -348,6 +377,23 @@ TEST_F(QuietTest, SnapshotsAreKept) {
   });
 }
 
+// Nor is a snapshot taken for purged when the PG has no clone of it.
+TEST_F(QuietTest, NothingToTrim) {
+  run(1, [&]() -> rt::Task<void> {
+    co_await write(1);
+    change([&](OSDMap::Incremental& i) {
+      i.new_flags = CEPH_OSDMAP_NOSNAPTRIM;
+      i.new_removed_snaps[pg.pool()].insert(1, 1);
+    });
+    auto purged = [&] { return the_pg()->ps().get_info().purged_snaps.contains(1); };
+    OsdTest::trim(*osd);
+    co_await r.sleep_for(2500ms);
+    EXPECT_FALSE(purged());
+    flags(0);
+    EXPECT_TRUE(co_await until(purged));
+  });
+}
+
 // ---- recovery and backfill
 
 // osd.1 joins under the flag: nothing is sent to it once it could begin, whatever maps come; the
@@ -375,6 +421,67 @@ TEST_P(QuietPeerTest, Waits) {
       flags(0);
     }
     EXPECT_TRUE(co_await until([&] { return sent() > before; }, 1s)) << state();
+  });
+}
+
+// The flag comes in the middle of it: what is on its way ends, and no other group of objects
+// begins, also not the rest of a batch. Unset, all is done, with no restart. And an interval
+// change while it is held: it ends, and leaves nothing.
+TEST_P(QuietPeerTest, InTheMiddle) {
+  const Case c = GetParam();
+  if (!c.waits) return;
+  const int objects = 40;  // (groups of 8, a batch is 64)
+  run(2, [&]() -> rt::Task<void> {
+    for (int i = 0; i < objects; ++i) co_await write(i);
+    co_await joins(c.backfill);
+    if (c.backfill) {
+      EXPECT_TRUE(co_await until([&] { return sent() == at_start + 1; })) << sent() - at_start;  // the scan
+      answers(0);
+    }
+    const size_t first = at_start + c.backfill + 8;
+    EXPECT_TRUE(co_await until([&] { return sent() >= first; })) << sent() - at_start;
+    EXPECT_EQ(sent(), first);
+    flags(c.flag);
+    for (int i = 0; i < 5; ++i) {
+      answers(objects);
+      co_await r.sleep_for(2ms);
+    }
+    EXPECT_EQ(sent(), first);
+    flags(0);
+    EXPECT_TRUE(co_await until([&] { return sent() == first + 8; })) << sent() - first;
+    flags(c.flag);
+    answers(objects);
+    co_await r.sleep_for(2ms);
+    EXPECT_EQ(sent(), first + 8);
+    flags(0);
+    const char* at = c.backfill ? "/Backfilling" : "/Recovering";
+    EXPECT_TRUE(co_await until([&] {
+      answers(objects);
+      return state().find(at) == std::string::npos || sent() >= first + objects - 8 + 1;
+    })) << state();
+    EXPECT_GE(sent(), at_start + objects + c.backfill);
+    if (!c.backfill) EXPECT_NE(state().find("/Clean"), std::string::npos) << state();
+  });
+}
+TEST_P(QuietPeerTest, IntervalChange) {
+  const Case c = GetParam();
+  if (!c.waits) return;
+  run(2, [&]() -> rt::Task<void> {
+    for (int i = 0; i < 20; ++i) co_await write(i);
+    flags(c.flag);
+    co_await joins(c.backfill);
+    co_await r.sleep_for(5ms);
+    EXPECT_EQ(sent(), at_start);
+    EXPECT_TRUE(the_pg()->held_back());
+    on({0});
+    EXPECT_FALSE(the_pg()->held_back());  // at once, not with the next map in which it is active
+    says_what_it_has(true);  // (all but nothing: it is not asked for)
+    EXPECT_TRUE(co_await until([&] { return state().find("Active/") != std::string::npos; })) << state();
+    const size_t before = sent();
+    flags(0);
+    co_await r.sleep_for(20ms);
+    EXPECT_EQ(sent(), before);
+    co_await write(1);
   });
 }
 
