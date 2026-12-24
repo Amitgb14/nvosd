@@ -370,9 +370,12 @@ TEST_F(RemovalTest, OrderedTwice) {
     EXPECT_TRUE(co_await until([&] { return clean(); })) << state();
     change_and_apply({1}, 1);
     int orders = 0;
-    for (; osd->find_pg(pg) && orders < 10000; ++orders) {
+    // As long as it takes: it waits for the disk twice. (All that come after its last
+    // transaction has begun are kept until that is done: not too many.)
+    for (const auto end = rt::Clock::now() + 60s; osd->find_pg(pg) && rt::Clock::now() < end; ++orders) {
       OsdTest::remove(*osd, pg, 1, now());
-      co_await r.yield_idle(0ms);
+      if (orders < 10000) co_await r.yield_idle(0ms);
+      else co_await r.sleep_for(100us);
     }
     EXPECT_GT(orders, 2);
     EXPECT_EQ(osd->find_pg(pg), nullptr);
