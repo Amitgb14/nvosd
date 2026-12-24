@@ -172,6 +172,10 @@ Msgr2Conn::Msgr2Conn(Msgr2Server& srv, int fd, const entity_addr_t& peer, bool c
       rx_asm_(&crypto_, false, srv.cct_->_conf->ms_crc_data, &compression_),
       peer_type_(peer_type),
       global_seq_(global_seq),
+      number_([] {
+        static std::atomic<uint64_t> last{0};
+        return ++last;
+      }()),
       out_(std::move(out)),
       r_(&rt::Reactor::current()),
       client_(client) {
