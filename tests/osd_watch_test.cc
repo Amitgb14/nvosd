@@ -262,6 +262,7 @@ TEST_F(WatchTest, WaitingNotifiesAreLimited) {
     notify(*n, "12345");
     reg.discard(everywhere);
     EXPECT_EQ(reg.notify_bytes(), 0u);
+    watch(w1, *a);
     for (size_t i = 0; i < WatchRegistry::kMostNotifies; ++i) {
       EXPECT_TRUE(reg.room_for(0));
       notify(*n, "");
