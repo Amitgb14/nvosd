@@ -1791,6 +1791,38 @@ TEST_P(PromisedTest, GoesInBesideALog) {
   wait.leave = {};
 }
 
+// A share that is told while the log is written, and refuses it, is waited for like one from
+// before: until it is over.
+TEST_F(LogWaitTest, AShareToldDuringTheTry) {
+  wait.every = std::chrono::minutes(10);
+  wait.limit = std::chrono::minutes(2);
+  for (const bool during : {false, true}) run([&]() -> rt::Task<void> {
+    SCOPED_TRACE(during);
+    auto s = co_await make(256 << 20);
+    co_await fill(*s, 60 << 20);
+    std::optional<rt::Clock::time_point> told;
+    if (!during) told = rt::Clock::now();
+    wait.leave = [&] { return told && rt::Clock::now() - *told < ms(500) ? 40 << 20 : 0; };
+    osd::PgCommits c;
+    Result a;
+    int steps = 0;
+    Staged how;
+    how.after_commit = [&] {
+      if (++steps == 3 && !told) told = rt::Clock::now();
+      return true;
+    };
+    start(c, *s, kPg, 'a', log_txn(8000, 0, 0, "1", 1000), true, &a, how);
+    co_await until([&] { return a.r != 1 || c.refused(kPg); });
+    EXPECT_EQ(a.r, 1) << "this tests nothing";
+    for (int i = 0; i < 5000 && a.r == 1; ++i) co_await pass(ms(1));
+    EXPECT_EQ(a.r, 0) << "waits on though the share is over";
+    stopping = true;
+    co_await all_done();
+    stopping = false;
+  });
+  wait.leave = {};
+}
+
 // What takes the place of the log of a PG that is removed makes the room: it may take
 // what the log has to leave.
 TEST_F(LogWaitTest, ARemovalNeedNotLeaveTheSlack) {

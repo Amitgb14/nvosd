@@ -92,7 +92,8 @@ class Promises {
   void told(const Pg& pg, uint64_t bytes, Time now) {
     auto& t = told_[pg];
     sum_ += bytes - t.bytes;
-    t = {bytes, now};
+    if (now - t.since >= kKeep) t.before = std::exchange(t.most, 0), t.since = now;
+    t = {bytes, now, std::max(t.most, bytes), t.before, t.since};
   }
   void drop(const Pg& pg) {
     if (auto it = told_.find(pg); it != told_.end()) {
@@ -110,12 +111,13 @@ class Promises {
     return sum_;
   }
   // What may be on its way by those that count still: with any share at all a primary may
-  // send one usual write (PeerRoom::check()).
+  // send one usual write (PeerRoom::check()). By the largest of the last 4 s (or some more):
+  // writes sent by that can still be on their way when a smaller one is told.
   uint64_t may_come(Time now) {
     sum(now);
     uint64_t n = 0;
     for (auto& [pg, t] : told_)
-      if (t.bytes) n += std::max(t.bytes, kPeerWrite);
+      if (const uint64_t most = std::max(t.most, t.before)) n += std::max(most, kPeerWrite);
     return n;
   }
 
@@ -123,6 +125,8 @@ class Promises {
   struct Told {
     uint64_t bytes = 0;
     Time at{};
+    uint64_t most = 0, before = 0;  // the largest from `since` on, and in the time before
+    Time since{};
   };
   std::map<Pg, Told> told_;
   uint64_t sum_ = 0;

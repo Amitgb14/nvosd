@@ -149,13 +149,14 @@ class PgCommits {
     const uint64_t bytes = txn.record_bound();
     logs_.insert(pg);
     for (auto& n : running_.at(pg)) n.expected.reset();
-    how.leave = [&w] { return w.leave ? w.leave() : 0; };
-    bool switched = false;
+    bool switched = false, dropped = false;
     std::optional<rt::Clock::time_point> since;  // it waits
     int r;
     for (;;) {
       // Before the try: what a half made log gives back is no new room.
-      Try t{rt::Clock::now(), room(s), std::max<uint64_t>(1 << 20, bytes / 8), how.leave ? how.leave() : 0};
+      Try t{rt::Clock::now(), room(s), std::max<uint64_t>(1 << 20, bytes / 8)};
+      // (What it gave last is what refused the log: a share can be told during the try.)
+      if (!dropped) how.leave = [&] { return t.left = w.leave ? w.leave() : 0; };
       t.last = refused_.count(pg) && t.at >= refused_[pg] + w.limit;
       how.again = [&]() -> rt::Task<bool> {  // (removals after the switch: the log is in)
         switched = true;
@@ -200,6 +201,7 @@ class PgCommits {
         }
         txn = store::join_without(std::move(all), meta, kLogKeys, info_without_log);
         how.leave = {};  // it makes the room
+        dropped = true;
         if (w.dropped) w.dropped();
         if (w.say) w.say("the PG is removed: its log is not written");
       }
@@ -231,7 +233,7 @@ class PgCommits {
   struct Try {
     rt::Clock::time_point at;
     uint64_t room, more;  // free then; tried again with so much more
-    uint64_t left = 0;    // LogWait::leave() then
+    uint64_t left = 0;    // LogWait::leave(), the last time that the try asked
     bool last = false;    // it was at the limit
   };
   enum class Then { kAgain, kGiveUp, kStop, kDrop };
