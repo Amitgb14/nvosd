@@ -54,6 +54,8 @@ print(bad[0] if bad else "clean" if pgs else "no PGs")' "$e" "${2:-}" || true)
   done
   fail "$1: not clean in time: $s"
 }
+# How many the OSDs have finished since they started.
+backfills() { local o; for o in "${OSDS[@]}"; do cat "build/osd$o.log"; done | grep -c "backfill done" || true; }
 # The copies in the stores against those of the map. Stops the OSDs, and starts them.
 copies() {
   sleep 8  # a removal takes some time
@@ -139,17 +141,21 @@ if [[ $WHAT == all || $WHAT == again ]]; then
 fi
 
 if [[ $WHAT == all || $WHAT == killed ]]; then
+  before=0 after=0
   for i in 1 2 3 4 5 6 7 8; do
     c osd in "${OSDS[(i + 2) % 3]}" 2>/dev/null; c osd out "${OSDS[i % 3]}" 2>/dev/null
-    sleep "0.$((RANDOM % 9 + 1))"
+    sleep "$((RANDOM % 4)).$((RANDOM % 9 + 1))"
     for o in "${OSDS[@]}"; do kill -9 "$(cat "build/osd$o.pid")"; done
     for o in "${OSDS[@]}"; do while alive "$o"; do sleep 0.02; done; done
+    before=$((before + $(backfills)))
     each start
     # Every other time the next move comes while they still peer.
-    ((i % 2)) || wait_clean "killed, round $i"
+    ((i % 2)) || { wait_clean "killed, round $i"; after=$((after + $(backfills))); }
   done
   for o in "${OSDS[@]}"; do c osd in "$o" 2>/dev/null; done
   wait_clean "killed"
+  echo "     PGs moved before a kill: $before; that a kill had left to move: $after"
+  ((before > 0 && after > 0)) || fail "killed: no kill was in the middle of the moves"
   checked "killed"
 fi
 echo "stray check passed"
