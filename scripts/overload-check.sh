@@ -51,6 +51,7 @@ stop_watching() {
 }
 clean_up() {
   [[ -z ${watcher:-} ]] || kill "$watcher" 2>/dev/null
+  [[ -z ${stopped:-} ]] || scripts/test-cluster.sh nvosd-start "$stopped"
   podman exec nvosd-mon pkill -9 -f overload-check.py
   c config rm osd osd_client_message_cap
   c config rm osd osd_client_message_size_cap
@@ -72,6 +73,7 @@ away=${OSDS[2]} here=("${OSDS[@]:0:2}")
 inactive() {  # inactive NAME: writes for PGs that are inactive
   local before h served=1
   scripts/test-cluster.sh nvosd-stop "$away" >/dev/null
+  stopped=$away
   for _ in $(seq 60); do [[ $(active nvheld) == 0 && $(active nvlive) == 16 ]] && break; sleep 1; done
   [[ $(active nvheld) == 0 && $(active nvlive) == 16 ]] || fail "$1: active PGs: nvheld $(active nvheld), nvlive $(active nvlive)"
   before=$(downs)
@@ -84,6 +86,7 @@ inactive() {  # inactive NAME: writes for PGs that are inactive
   ((served)) || fail "$1: a client of other PGs was not served"
   kill -0 $h 2>/dev/null || fail "$1: the writes did not wait: $(cat build/overload.hold)"
   scripts/test-cluster.sh nvosd-start "$away" >/dev/null || fail "osd.$away start"
+  stopped=
   wait $h || fail "$1: the writes that waited: $(tail -3 build/overload.hold)"
   [[ $(downs) == "$before" ]] || fail "$1: an OSD was marked down"
   wait_clean

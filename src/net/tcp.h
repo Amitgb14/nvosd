@@ -39,6 +39,14 @@ class TcpStream {
   // Write what the socket takes now (no waiting); the written bytes leave
   // bl. Returns true when bl is empty. Throws NetError on a broken socket.
   bool try_write(ceph::bufferlist& bl);
+  // After try_write() returned false: until the socket takes more.
+  rt::Task<void> wait_writable();
+  // Bytes since the start, both ways.
+  uint64_t received() const { return received_; }
+  uint64_t sent() const { return sent_; }
+  // The peer has closed or reset the connection, though there may be more to
+  // read: for those who do not read now.
+  bool hung_up() const;
   void close();
   // Close with a reset (RST): what is under way in either direction is lost.
   void abort();
@@ -51,6 +59,7 @@ class TcpStream {
   rt::FdWatch* w_ = nullptr;
   std::unique_ptr<char[]> rbuf_;
   size_t rstart_ = 0, rend_ = 0;
+  uint64_t received_ = 0, sent_ = 0;
   static constexpr size_t kRbufSize = 64 * 1024;
 };
 

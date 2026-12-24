@@ -85,15 +85,18 @@ def live():
 def reader(i):
     c, io = client()
     want = {k: b"%08d" % k * (1 << 19) for k in range(OBJECTS)}
-    got = []
+    asked, right = [], [False] * 256
+
+    def came(n, data):  # not kept: 1 GiB
+        right[n] = data == want[n % OBJECTS]
+
     for n in range(256):
-        k = n % OBJECTS
-        got.append((k, io.aio_read(f"big.{k}", 4 << 20, 0, lambda d, data: setattr(d, "data", data))))
+        asked.append(io.aio_read(f"big.{n % OBJECTS}", 4 << 20, 0, lambda _, data, n=n: came(n, data)))
     os.kill(os.getpid(), signal.SIGSTOP)
-    for k, d in got:
+    for n, d in enumerate(asked):
         d.wait_for_complete_and_cb()
-        if d.get_return_value() != 4 << 20 or d.data != want[k]:
-            print(f"client {i}: a read of big.{k} gave {d.get_return_value()}")
+        if not right[n]:
+            print(f"client {i}: read {n} of big.{n % OBJECTS} gave {d.get_return_value()}")
             return 1
     return 0
 

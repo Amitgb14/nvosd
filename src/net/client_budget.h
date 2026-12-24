@@ -59,6 +59,14 @@ class ClientBudget {
     void reset() {
       if (auto* b = std::exchange(b_, nullptr)) b->give_back(n_);
     }
+    // The message needs more than its own size (for the answer, say). Not
+    // refused, so the use can get over the cap: then the next ones wait.
+    void grow(uint64_t bytes) {
+      if (!b_) return;
+      const Amount more{0, int64_t(std::min(bytes, kMost))};
+      b_->add(more);
+      n_ += more;
+    }
     explicit operator bool() const { return b_ != nullptr; }
     int64_t bytes() const { return b_ ? n_.bytes : 0; }
 
@@ -92,8 +100,7 @@ class ClientBudget {
 
   // 0: no limit (what is in use is still counted). At any time, any thread.
   void set_caps(uint64_t messages, uint64_t bytes) {
-    constexpr uint64_t most = uint64_t(1) << 62;
-    const Amount cap{int64_t(std::min(messages, most)), int64_t(std::min(bytes, most))};
+    const Amount cap{int64_t(std::min(messages, kMost)), int64_t(std::min(bytes, kMost))};
     std::vector<Waiter*> go;
     bool lower;
     {
@@ -132,6 +139,7 @@ class ClientBudget {
     Waiter() = default;
     Waiter(const Waiter&) = delete;
     Waiter& operator=(const Waiter&) = delete;
+    bool waits() const { return b_ != nullptr; }  // on its own thread
     // On the thread that waits. True if it did wait (and is to run soon).
     bool cancel() {
       if (!b_) return false;
@@ -210,6 +218,8 @@ class ClientBudget {
   }
 
  private:
+  static constexpr uint64_t kMost = uint64_t(1) << 48;
+
   // Each on a cache line of its own: its thread writes it for every message.
   struct alignas(64) Core {
     Amount stock;  // its own thread only
@@ -257,6 +267,17 @@ class ClientBudget {
     }
     look();
     return false;  // (without its stock: it would only be in the way of the one that waits)
+  }
+
+  void add(Amount n) {
+    Core* c = mine();
+    if (c && !no_stocks_.load(std::memory_order_relaxed) && covers(c->stock, n)) {
+      c->stock -= n;
+      return;
+    }
+    std::lock_guard l(lock_);
+    used_ += n;
+    look();
   }
 
   void give_back(Amount n) {

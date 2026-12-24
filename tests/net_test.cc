@@ -18,6 +18,7 @@
 #include "global/global_init.h"
 #include "include/crc32c.h"
 #include "messages/MCommand.h"
+#include "messages/MWatchNotify.h"
 #include "net/msgr2.h"
 
 using namespace nvosd;
@@ -36,6 +37,21 @@ struct Msgr2ConnTest {
     c.kick();
   }
   static void send_as(Msgr2Conn& c, ceph::ref_t<Message> m, uint64_t seq) { c.transmit(m.get(), seq); }
+  static void send_raw(Msgr2Conn& c, const std::string& bytes) {
+    c.outq_.append(bytes);
+    c.kick();
+  }
+  // The first n bytes of a message.
+  static void send_part(Msgr2Conn& c, ceph::ref_t<Message> m, size_t n) {
+    c.writing_ = true;  // (only queued)
+    c.send(std::move(m));
+    c.writing_ = false;
+    ceph::bufferlist part;
+    part.substr_of(c.outq_, 0, n);
+    c.outq_ = std::move(part);
+    c.kick();
+  }
+  static size_t queued(Msgr2Conn& c) { return c.outq_.length(); }
   static void send_ack(Msgr2Conn& c, uint64_t seq) {
     auto f = v2::AckFrame::Encode(seq);
     c.outq_.claim_append(f.get_buffer(c.tx_asm_));
@@ -77,6 +93,8 @@ class NetTest : public ::testing::Test {
         [this](std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
           got += m->get_type() == MSG_COMMAND;
           last = c;
+          if (on_message) on_message(c, m);
+          if (hold) held.push_back(std::move(m));
         });
     srv->set_authorizer_fn([this](int) -> AuthAuthorizer* {
       auto a = new AuthNoneAuthorizer;
@@ -146,7 +164,288 @@ class NetTest : public ::testing::Test {
   std::weak_ptr<net::Msgr2Conn> last;  // the message in got came on it
   std::string name = "client.x";       // in our authorizers
   net::InSessions sessions;
+  std::function<void(const std::shared_ptr<net::Msgr2Conn>&, const ceph::ref_t<Message>&)> on_message;
+  // Declared before what holds messages: their shares go back to it.
+  net::ClientBudget budget{1};
+  bool hold = false;
+  std::vector<ceph::ref_t<Message>> held;
 };
+
+// ------------------------------------------------------------ limits for clients
+
+class LimitTest : public NetTest {
+ protected:
+  // In run(), first: what a client may cost.
+  void limit(uint64_t messages, uint64_t bytes, std::function<void(net::ClientLimits&)> f = {}) {
+    budget.attach(0);
+    budget.set_caps(messages, bytes);
+    net::ClientLimits l;
+    l.budget = &budget;
+    if (f) f(l);
+    srv->set_client_limits(l);
+  }
+  static ceph::ref_t<Message> command(size_t data = 0) {
+    auto m = ceph::make_message<MCommand>(uuid_d());
+    ceph::bufferlist bl;
+    bl.append(std::string(data, 'x'));
+    m->set_data(bl);
+    return m;
+  }
+  rt::Task<std::shared_ptr<net::Msgr2Conn>> peer(std::string who, bool read = true) {
+    name = std::move(who);
+    auto c = co_await srv->connect(addr, CEPH_ENTITY_TYPE_OSD);
+    if (read) c->start_reading();
+    co_return c;
+  }
+  template <typename F>
+  rt::Task<bool> until(F f, rt::Clock::duration limit = 3s) {
+    for (auto end = rt::Clock::now() + limit; rt::Clock::now() < end;) {
+      if (f()) co_return true;
+      co_await r.sleep_for(2ms);
+    }
+    co_return f();
+  }
+  // Nothing is in use any more: a message as large as the cap has room.
+  bool all_back() {
+    return bool(budget.try_take(budget.caps().bytes ? budget.caps().bytes : 0)) && budget.waiting() == 0;
+  }
+};
+
+TEST_F(LimitTest, ReadingStopsAtTheCap) {
+  run([&]() -> rt::Task<void> {
+    for (auto [messages, bytes] : {std::pair<uint64_t, uint64_t>{3, 0}, {0, 3500}}) {
+      limit(messages, bytes);
+      hold = true;
+      got = 0;
+      auto a = co_await peer("client.x"), b = co_await peer("client.x");
+      for (int i = 0; i < 5; ++i) {
+        a->send(command(1000));
+        b->send(command(1000));
+      }
+      EXPECT_TRUE(co_await until([&] { return got == 3; }));
+      co_await r.sleep_for(50ms);
+      EXPECT_EQ(got, 3u);
+      EXPECT_EQ(budget.waiting(), 2u);
+      // The cluster's own daemons do not wait.
+      for (auto who : {"osd.1", "mon.a", "mgr.x"}) {
+        const auto before = got;
+        auto o = co_await peer(who);
+        o->send(command(5000));
+        EXPECT_TRUE(co_await until([&] { return got == before + 1; })) << who;
+        EXPECT_FALSE(last.lock()->limited()) << who;
+        held.pop_back();
+        --got;
+        o->close();
+      }
+      // One goes, the next comes.
+      held.erase(held.begin());
+      EXPECT_TRUE(co_await until([&] { return got == 4; }));
+      co_await r.sleep_for(20ms);
+      EXPECT_EQ(got, 4u);
+      hold = false;
+      held.clear();
+      EXPECT_TRUE(co_await until([&] { return got == 10; }));
+      EXPECT_TRUE(all_back());
+      a->close();
+      b->close();
+      co_await r.sleep_for(10ms);
+    }
+  });
+}
+
+TEST_F(LimitTest, MessageLargerThanTheCap) {
+  run([&]() -> rt::Task<void> {
+    limit(0, 1000);
+    auto a = co_await peer("client.x");
+    hold = true;
+    for (int i = 0; i < 3; ++i) a->send(command(3 << 20));
+    for (uint64_t i = 1; i <= 3; ++i) {
+      EXPECT_TRUE(co_await until([&] { return got == i; }));
+      co_await r.sleep_for(20ms);
+      EXPECT_EQ(got, i);  // one at a time
+      held.clear();
+    }
+    EXPECT_TRUE(all_back());
+    a->close();
+  });
+}
+
+// What an op needs for its reply counts, too.
+TEST_F(LimitTest, ChargeMore) {
+  run([&]() -> rt::Task<void> {
+    limit(0, 100000);
+    auto a = co_await peer("client.x");
+    hold = true;
+    on_message = [](auto&, auto& m) { net::charge_more(*m, 200000); };
+    a->send(command());
+    a->send(command());
+    EXPECT_TRUE(co_await until([&] { return got == 1; }));
+    co_await r.sleep_for(20ms);
+    EXPECT_EQ(got, 1u);
+    held.clear();
+    EXPECT_TRUE(co_await until([&] { return got == 2; }));
+    held.clear();
+    EXPECT_TRUE(all_back());
+    a->close();
+    auto o = co_await peer("osd.1");  // no share: nothing happens
+    o->send(command());
+    EXPECT_TRUE(co_await until([&] { return got == 3; }));
+    o->close();
+  });
+}
+
+// The client is gone, while its connection waits for a share and is not read.
+TEST_F(LimitTest, HangUpWhileStopped) {
+  run([&]() -> rt::Task<void> {
+    limit(1, 0, [](auto& l) { l.stalled = 600ms; });
+    hold = true;
+    auto a = co_await peer("client.x"), b = co_await peer("client.x");
+    a->send(command());
+    EXPECT_TRUE(co_await until([&] { return got == 1; }));
+    b->send(command());
+    EXPECT_TRUE(co_await until([&] { return budget.waiting() == 1; }));
+    b->close();
+    EXPECT_TRUE(co_await until([&] { return budget.waiting() == 0; }));
+    held.clear();
+    co_await r.sleep_for(20ms);
+    EXPECT_EQ(got, 1u);
+    EXPECT_TRUE(all_back());
+    // Closed on our side while it waits.
+    a->send(command());
+    EXPECT_TRUE(co_await until([&] { return got == 2; }));
+    auto ours = last;
+    a->send(command());
+    EXPECT_TRUE(co_await until([&] { return budget.waiting() == 1; }));
+    ours.lock()->close();
+    EXPECT_EQ(budget.waiting(), 0u);
+    held.clear();
+    EXPECT_TRUE(co_await until([&] { return ours.expired(); }));
+    EXPECT_TRUE(all_back());
+    a->close();
+  });
+}
+
+// Waiting for its share does not make a connection a stalled one, nor does
+// having nothing to say.
+TEST_F(LimitTest, WaitingAndIdleAreNotStalled) {
+  run([&]() -> rt::Task<void> {
+    limit(1, 0, [](auto& l) { l.stalled = 150ms; });
+    hold = true;
+    auto a = co_await peer("client.x"), b = co_await peer("client.x");
+    a->send(command());
+    EXPECT_TRUE(co_await until([&] { return got == 1; }));
+    b->send(command());
+    co_await r.sleep_for(600ms);
+    EXPECT_FALSE(a->closed());
+    EXPECT_FALSE(b->closed());
+    held.clear();
+    EXPECT_TRUE(co_await until([&] { return got == 2; }));
+    held.clear();
+    a->close();
+    b->close();
+  });
+}
+
+// The peer stops in the middle of a message, which has a share by then.
+TEST_F(LimitTest, HalfAMessage) {
+  run([&]() -> rt::Task<void> {
+    limit(1, 0, [](auto& l) { l.stalled = 300ms; });
+    for (size_t n : {33, 100, 5000, 100000}) {
+      auto a = co_await peer("client.x");
+      net::Msgr2ConnTest::send_part(*a, command(200000), n);
+      EXPECT_TRUE(co_await until([&] { return a->closed(); })) << n;
+      EXPECT_EQ(got, 0u);
+      EXPECT_TRUE(all_back()) << n;
+    }
+    // Slow, but not stalled.
+    auto a = co_await peer("client.x");
+    ceph::bufferlist all;
+    net::Msgr2ConnTest::send_part(*a, command(10), 40);
+    co_await r.sleep_for(200ms);
+    EXPECT_FALSE(a->closed());
+    a->close();
+  });
+}
+
+// No share for a message that does not decode, and none is lost with it.
+TEST_F(LimitTest, BadFrames) {
+  run([&]() -> rt::Task<void> {
+    limit(1, 0);
+    auto a = co_await peer("client.x");
+    net::Msgr2ConnTest::send_message_frame(*a, std::string(sizeof(ceph_msg_header2), '\xff'));
+    EXPECT_TRUE(co_await until([&] { return a->closed(); }));
+    EXPECT_TRUE(all_back());
+    // 3 GiB for a frame that is no message: refused before they are read.
+    a = co_await peer("client.x");
+    net::Msgr2ConnTest::send_raw(*a, preamble(3u << 30, 0));
+    EXPECT_TRUE(co_await until([&] { return a->closed(); }));
+    EXPECT_TRUE(all_back());
+  });
+}
+
+// A client that asks and does not read the answers.
+TEST_F(LimitTest, RepliesThatNobodyReads) {
+  constexpr size_t kReply = 1 << 20;
+  constexpr uint64_t kAsks = 100;
+  run([&]() -> rt::Task<void> {
+    for (bool all : {false, true}) {
+      limit(0, 0, [&](auto& l) {
+        l.queued = all ? 1 << 30 : 8 * kReply;
+        l.all_queued = all ? 8 * kReply : 0;
+      });
+      got = 0;
+      uint64_t replies = 0;
+      on_message = [&](auto& c, auto&) {
+        if (c->peer_entity().is_client() && c->limited()) c->send(command(kReply));
+        else ++replies;
+      };
+      auto a = co_await peer("client.x", false);
+      for (uint64_t i = 0; i < kAsks; ++i) a->send(command());
+      co_await r.sleep_for(200ms);
+      EXPECT_LT(got, kAsks);
+      EXPECT_GE(srv->clients_queued(), 8 * kReply);
+      EXPECT_LE(srv->clients_queued(), 9 * kReply + 4096);
+      // Another one is served meanwhile: it has little queued.
+      const auto before = replies;
+      auto b = co_await peer("client.x");
+      b->send(command());
+      EXPECT_TRUE(co_await until([&] { return replies == before + 1; }));
+      a->start_reading();
+      EXPECT_TRUE(co_await until([&] { return replies == before + 1 + kAsks; }, 10s));
+      EXPECT_EQ(srv->clients_queued(), 0u);
+      a->close();
+      b->close();
+      on_message = nullptr;
+      co_await r.sleep_for(10ms);
+    }
+  });
+}
+
+// ... and never does. A notify, which it did not ask for, ends it at once.
+TEST_F(LimitTest, StalledReaderIsClosed) {
+  run([&]() -> rt::Task<void> {
+    limit(0, 0, [](auto& l) { l.stalled = 300ms; l.queued = 8 << 20; });
+    std::weak_ptr<net::Msgr2Conn> ours;
+    on_message = [&](auto& c, auto&) {
+      ours = c;
+      c->send(command(20 << 20));
+    };
+    for (bool notify : {false, true}) {
+      auto a = co_await peer("client.x", false);
+      ours.reset();
+      a->send(command());
+      EXPECT_TRUE(co_await until([&] { return !ours.expired(); }));
+      EXPECT_GT(srv->clients_queued(), 8u << 20);
+      if (notify) {
+        ours.lock()->send(ceph::make_message<MWatchNotify>(1, 1, 1, CEPH_WATCH_EVENT_NOTIFY, ceph::bufferlist()));
+        EXPECT_EQ(srv->clients_queued(), 0u);
+      }
+      EXPECT_TRUE(co_await until([&] { return ours.expired(); }));
+      EXPECT_EQ(srv->clients_queued(), 0u);
+      a->close();
+    }
+  });
+}
 
 // Aborted the process (an assert in Ceph's frame code), before any auth.
 TEST_F(NetTest, CompressedFlagWithoutCompression) {

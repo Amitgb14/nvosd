@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -48,6 +49,17 @@ void TcpStream::abort() {
   close();
 }
 
+bool TcpStream::hung_up() const {
+  if (fd_ < 0) return true;
+  pollfd p{fd_, POLLRDHUP, 0};
+  return ::poll(&p, 1, 0) > 0 && (p.revents & (POLLRDHUP | POLLHUP | POLLERR));
+}
+
+rt::Task<void> TcpStream::wait_writable() {
+  if (fd_ < 0) throw NetError("connection closed");
+  co_await w_->writable();
+}
+
 rt::Task<void> TcpStream::fill() {
   if (rstart_ == rend_) rstart_ = rend_ = 0;
   for (;;) {
@@ -55,6 +67,7 @@ rt::Task<void> TcpStream::fill() {
     ssize_t k = ::recv(fd_, rbuf_.get() + rend_, kRbufSize - rend_, 0);
     if (k > 0) {
       rend_ += k;
+      received_ += k;
       co_return;
     }
     if (k == 0) throw NetError("peer closed the connection");
@@ -84,6 +97,7 @@ rt::Task<void> TcpStream::read_exact(char* p, size_t n) {
       if (k > 0) {
         p += k;
         n -= k;
+        received_ += k;
       } else if (k == 0) {
         throw NetError("peer closed the connection");
       } else if (errno == EAGAIN) {
@@ -124,6 +138,7 @@ rt::Task<void> TcpStream::write_all(const ceph::bufferlist& bl) {
       if (errno == EINTR) continue;
       fail("sendmsg", errno);
     }
+    sent_ += k;
     size_t left = k;
     while (left > 0 && i < iov.size()) {
       if (left >= iov[i].iov_len) {
@@ -157,6 +172,7 @@ bool TcpStream::try_write(ceph::bufferlist& bl) {
       if (errno == EINTR) continue;
       fail("sendmsg", errno);
     }
+    sent_ += k;
     bl.splice(0, k);
   }
   return true;
