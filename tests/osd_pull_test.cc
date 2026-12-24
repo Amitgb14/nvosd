@@ -771,5 +771,31 @@ TEST(BackfillBytes, AreOurOwnUntilItIsDone) {
   take_stats(&mine, primary, false);  // done: the primary's are right
   EXPECT_EQ(mine.stats.sum.num_bytes, 40 * kGiB);
 }
+// What clients write to a target meanwhile is there, and not still to come.
+TEST(BackfillBytes, ClientsWrites) {
+  constexpr int64_t kGiB = 1 << 30;
+  pg_stat_t mine, primary;
+  mine.stats.sum.num_bytes = 2 * kGiB;
+  int64_t& all = primary.stats.sum.num_bytes;
+  all = 40 * kGiB;
+  WrittenBytes w;
+  auto repop = [&](bool here) {
+    const int64_t bytes = w.next(primary, here);
+    take_stats(&mine, primary, true);
+    add_bytes(&mine, bytes);
+    return mine.stats.sum.num_bytes / kGiB;
+  };
+  EXPECT_EQ(repop(true), 2);   // the first of an interval: nothing to go by
+  all += 3 * kGiB;
+  EXPECT_EQ(repop(true), 5);
+  all += 7 * kGiB;             // an object that we have not yet
+  EXPECT_EQ(repop(false), 5);
+  EXPECT_EQ(repop(true), 5);   // (and it is not counted with the next one)
+  all -= 1 * kGiB;             // a delete
+  EXPECT_EQ(repop(true), 4);
+  w.clear();                   // another primary, with other numbers
+  all = 10 * kGiB;
+  EXPECT_EQ(repop(true), 4);
+}
 
 }  // namespace

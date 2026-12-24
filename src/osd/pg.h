@@ -388,6 +388,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // As a backfill target: the bytes that are to come, from the reservation on.
   std::optional<uint64_t> backfill_bytes_;
   uint64_t reservations_ended_ = 0;
+  WrittenBytes written_bytes_;  // by the primary's stats, of a repop to the next
   // Until looking again at objects that are left behind: with `toofull` in the
   // PG's state if one of them is for want of room.
   rt::Task<void> pause_recovery(uint64_t toofull);

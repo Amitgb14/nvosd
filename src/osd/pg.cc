@@ -436,6 +436,7 @@ void PG::on_change(ObjectStore::Transaction&) {
   // change, and peering settles which shards have them.
   cancel_repops();
   cancel_recovery();
+  written_bytes_.clear();
   osd_.pg_interval_change(pgid_);
 }
 
@@ -920,7 +921,10 @@ void PG::handle_repop(ceph::ref_t<MOSDRepOp> m) {
   }
   step(g_write_lat.rep_decode);
   ps_.update_stats([&](pg_history_t&, pg_stat_t& stats) {
-    take_stats(&stats, m->pg_stats, !ps_.get_info().last_backfill.is_max());
+    const bool backfilling = !ps_.get_info().last_backfill.is_max();
+    const int64_t bytes = written_bytes_.next(m->pg_stats, !opt.empty());
+    take_stats(&stats, m->pg_stats, backfilling);
+    if (backfilling) add_bytes(&stats, bytes);
     return false;
   });
   step(g_write_lat.rep_stats);

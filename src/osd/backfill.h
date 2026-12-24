@@ -200,6 +200,21 @@ inline void take_stats(pg_stat_t* mine, const pg_stat_t& theirs, bool backfillin
   *mine = theirs;
   if (backfilling) mine->stats.sum.num_bytes = bytes;
 }
+// What the writes that came with the primary's stats changed in our bytes. (The
+// primary's own number goes by every write, also of objects that a backfill has not
+// brought yet.)
+class WrittenBytes {
+ public:
+  // here: the object is one that we have, so the write was done here.
+  int64_t next(const pg_stat_t& theirs, bool here) {
+    const int64_t now = theirs.stats.sum.num_bytes, was = std::exchange(last_, now).value_or(now);
+    return here ? now - was : 0;
+  }
+  void clear() { last_.reset(); }
+
+ private:
+  std::optional<int64_t> last_;  // in this interval
+};
 // Objects came (or went, less than 0).
 inline void add_bytes(pg_stat_t* mine, int64_t bytes) {
   int64_t& n = mine->stats.sum.num_bytes;
