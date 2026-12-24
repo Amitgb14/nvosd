@@ -881,7 +881,7 @@ void PG::reply_repop(const ceph::ref_t<MOSDRepOp>& m, eversion_t lc, bool client
       m.get(), whoami_, 0, get_osdmap_epoch(), m->get_min_epoch(),
       CEPH_OSD_FLAG_ONDISK | (client_acked ? net::kRepAckClient : 0));
   r->set_last_complete_ondisk(lc);
-  r->result = osd_.room_result();
+  r->result = osd_.room_result(pgid_);
   r->set_priority(CEPH_MSG_PRIO_HIGH);
   osd_.send_to_osd(m->get_source().num(), std::move(r));
 }

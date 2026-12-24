@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <iostream>
+#include <optional>
 #include <random>
 #include <vector>
 
@@ -517,6 +518,149 @@ TEST(RoomTest, ACheckpointThatIsDueIsNotFull) {
   std::remove(path.c_str());
   EXPECT_GT(due, 0);
   EXPECT_EQ(early, 0);
+}
+
+TEST(Promises, OneForEachPgAndNotForLong) {
+  nvosd::osd::Promises<int> p;
+  const auto keep = p.kKeep;
+  EXPECT_EQ(p.sum(t0), 0u);
+  p.drop(1);
+  p.told(1, 10, t0);
+  p.told(2, 5, t0 + keep / 2);
+  EXPECT_EQ(p.sum(t0 + keep / 2), 15u);
+  p.told(1, 7, t0 + keep / 2);  // less than before
+  EXPECT_EQ(p.sum(t0 + keep), 12u);
+  p.told(2, 0, t0 + keep);
+  EXPECT_EQ(p.at_most(), 7u);
+  p.told(2, 9, t0 + keep);
+  EXPECT_EQ(p.at_most(), 16u);
+  EXPECT_EQ(p.sum(t0 + keep + keep / 2), 9u);
+  p.drop(2);
+  EXPECT_EQ(p.sum(t0 + keep), 0u);
+  EXPECT_EQ(p.at_most(), 0u);
+}
+
+// A replica has told its PGs their shares. Its own clients then write as fast as
+// they are let in, and just before the shares are 2 s old all PGs send at once what
+// they may. Every commit must do. (Not so with 100 PGs on this 1 GiB: room_end()
+// keeps no more than a fifth for them, see DESIGN.) Then the promises run out: the own clients go on.
+struct PromiseCase {
+  int pgs;
+  double from;  // how full it is at the start
+  bool come = true;  // the others' writes do; or the promises just run out
+};
+void PrintTo(const PromiseCase& c, std::ostream* o) { *o << c.pgs << " PGs from " << c.from; }
+class PromiseTest : public ::testing::TestWithParam<PromiseCase> {};
+INSTANTIATE_TEST_SUITE_P(Room, PromiseTest,
+                         ::testing::Values(PromiseCase{1, 0.3}, PromiseCase{8, 0.3}, PromiseCase{50, 0.3},
+                                           PromiseCase{1, 0.7}, PromiseCase{8, 0.7}, PromiseCase{50, 0.7}, PromiseCase{1, 0.3, false},
+                                           PromiseCase{8, 0.3, false}, PromiseCase{50, 0.3, false}, PromiseCase{100, 0.3, false}),
+                         [](auto& i) { return std::to_string(i.param.pgs) + "from" + std::to_string(int(i.param.from * 100)) + (i.param.come ? "" : "idle"); });
+TEST_P(PromiseTest, OwnClientsLeaveTheRoom) {
+  const auto c = GetParam();
+  namespace store = nvosd::store;
+  namespace rt = nvosd::rt;
+  const std::string path = "/var/tmp/nvosd-room-own-" + std::to_string(getpid());
+  auto write = [n = 0](uint64_t bytes) mutable {
+    ceph::bufferlist b;
+    b.append(std::string(bytes, 'd'));
+    store::Txn t;
+    t.write(hobject_t(object_t("o" + std::to_string(n++)), "", CEPH_NOSNAP, 0, 1, ""), 0, b);
+    return t;
+  };
+  auto main = [&]() -> rt::Task<void> {
+    store::StoreOptions opts;
+    opts.log_size = 128 * kMiB;
+    std::string err;
+    EXPECT_EQ(co_await store::Store::mkfs(path, 1024 * kMiB, opts), 0);
+    auto s = co_await store::Store::open(path, opts, &err);
+    auto& r = rt::Reactor::current();
+    while (s->fullness() < c.from) EXPECT_EQ(co_await s->commit(write(4 * kMiB)), 0);
+
+    auto now = t0;
+    nvosd::osd::Promises<int> promises;
+    std::vector<Room> primaries(c.pgs);
+    const uint64_t share = room_share(s->fullness(), 0.97, s->data_size(), s->slack(), c.pgs);
+    for (int p = 0; p < c.pgs; ++p) {
+      promises.told(p, share, now);
+      primaries[p].told(0, room_to_result(share), now);
+    }
+    bool stop = false;
+    int own = 0, waiting = 0, refused = 0;
+    rt::WaitGroup clients, sent;
+    constexpr int kClients = 32;
+    clients.add(kClients);
+    for (int k = 0; k < kClients; ++k)
+      rt::spawn_fn([&]() -> rt::Task<void> {
+        std::optional<Room::Time> until;
+        while (!stop) {
+          store::Txn t = write(4 * kMiB);
+          const store::Need need = co_await s->need(t);
+          const auto kept = uint64_t((1 - nvosd::osd::room_end(0.97, s->data_size(), s->slack(), c.pgs)) * double(s->data_size()));
+          ++waiting;
+          const int rc = co_await nvosd::osd::own_room(*s, need, kept, promises, now, &until,
+                                                       [&](auto) { return r.sleep_for(std::chrono::milliseconds(1)); });
+          --waiting;
+          if (rc == -EAGAIN) continue;
+          until.reset();
+          if (rc == 0) {
+            t.need = need;
+            EXPECT_EQ(co_await s->commit(std::move(t)), 0) << "one of its own";
+            ++own;
+          } else {
+            EXPECT_EQ(rc, -ENOSPC);
+            ++refused;
+            co_await r.sleep_for(std::chrono::milliseconds(5));
+          }
+        }
+        clients.done();
+      });
+    // Until no more go in.
+    auto settled = [&]() -> rt::Task<void> {
+      for (int last = -1; last != own;) {
+        last = own;
+        co_await r.sleep_for(std::chrono::milliseconds(200));
+      }
+    };
+    co_await settled();
+    const double stopped = s->fullness();
+    const int before = own;
+    now += fresh - std::chrono::milliseconds(1);
+    int writes = 0, failed = 0;
+    for (auto& p : primaries) {
+      // The largest it may send. (All fit the log: 80 MiB.)
+      uint64_t mib = c.come ? 80 : 0;
+      auto may = [&] { return p.check(0, (mib * 256 + 32) * 4096, false, true, now) == Go::kYes; };
+      while (mib > 4 && !may()) --mib;
+      if (!mib) continue;
+      EXPECT_TRUE(may());
+      ++writes;
+      sent.add();
+      rt::spawn_fn([&, t = write(mib * kMiB)]() mutable -> rt::Task<void> {
+        failed += co_await s->commit(std::move(t)) != 0;
+        sent.done();
+      });
+    }
+    co_await sent.wait();
+    EXPECT_EQ(writes, c.come ? c.pgs : 0);
+    EXPECT_EQ(failed, 0) << "of " << writes;
+    if (!failed) {
+      now += promises.kKeep;
+      co_await settled();
+    }
+    if (!c.come) EXPECT_GT(own, before) << "they do not go on";
+    std::cout << c.pgs << " PGs, " << share / kMiB << " MiB each: own clients stop at " << stopped << " (" << before
+              << " writes), " << writes << " come, " << failed << " fail; then " << own - before << " more, to "
+              << s->fullness() << std::endl;
+    stop = true;
+    co_await clients.wait();
+    EXPECT_TRUE(::testing::Test::HasFailure() || promises.sum(now) == 0);
+    if (!failed) co_await s->close();
+  };
+  rt::Reactor r;
+  rt::spawn_fn(main);
+  r.run();
+  std::remove(path.c_str());
 }
 
 }  // namespace

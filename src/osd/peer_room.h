@@ -15,18 +15,25 @@
 // a thing in this interval. Each would be committed from the reserve, and in the
 // end that is gone too. The primary asks it, with a message that writes nothing.
 //
+// The store's own primaries go by its room itself (own_room()): they leave free
+// what the shares promise.
+//
 // A write that needs more than its PG's share, and more than kPeerWrite, does not
 // go at all: it could be more than the replica has.
 #pragma once
+
+#include <errno.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 
 #include "osd/full_state.h"
+#include "rt/task.h"
 
 namespace nvosd::osd {
 
@@ -45,26 +52,93 @@ inline bool room_from_result(int32_t result, uint64_t* bytes) {
 // what it needs: RBD's, CephFS's and RGW's objects are written in pieces of 4 MiB
 // at most.
 inline constexpr uint64_t kPeerWrite = (4 << 20) + (512 << 10);
-// The share of one of `pgs` PGs, of a store of `size` bytes that is `fullness`
-// full and takes `slack` more in commits that nobody can refuse. All shares are
-// a quarter of what is left: a PG goes by what it heard last, when there was
-// more, and the others have used theirs since.
-inline uint64_t room_share(double fullness, double failsafe, uint64_t size, uint64_t slack, size_t pgs) {
+// How full a store of `size` bytes with `pgs` PGs may get, by Store::fullness():
+// past it there is no more than one write from every PG, less the `slack` that
+// it has for commits that nobody can refuse.
+inline double room_end(double failsafe, uint64_t size, uint64_t slack, size_t pgs) {
   double end = std::min(failsafe, 1.0);
-  pgs = std::max<size_t>(1, pgs);
-  const double most = double(pgs * kPeerWrite), kept = (1 - end) * double(size) + double(slack);
+  const double most = double(std::max<size_t>(1, pgs) * kPeerWrite), kept = (1 - end) * double(size) + double(slack);
   // (Not much earlier on a small store with very many PGs: it would hold nothing.)
   if (most > kept) end -= std::min((most - kept) / double(size), end / 5);
-  const double left = (end - fullness) * double(size);
-  return left <= 0 ? 0 : uint64_t(left) / (4 * pgs);
+  return end;
+}
+// The share of one PG. All shares are a quarter of what is left: a PG goes by
+// what it heard last, when there was more, and the others have used theirs since.
+inline uint64_t room_share(double fullness, double failsafe, uint64_t size, uint64_t slack, size_t pgs) {
+  const double left = (room_end(failsafe, size, slack, pgs) - fullness) * double(size);
+  return left <= 0 ? 0 : uint64_t(left) / (4 * std::max<size_t>(1, pgs));
 }
 
-// Whether a store has room for a write from every PG. If not, the OSD is full.
-// Not by Store::has_room(): that is for now, and there may be much more after the
-// next checkpoint.
+// Whether a store has room for usual writes. If not, the OSD is full. Not by
+// Store::has_room(): that is for now, and there may be much more after the next
+// checkpoint.
 template <typename Store>
 bool has_usual_room(const Store& s, double failsafe, size_t pgs) {
-  return room_share(s.fullness(), failsafe, s.data_size(), s.slack(), pgs) > 0;
+  return (room_end(failsafe, s.data_size(), s.slack(), pgs) - s.fullness()) * double(s.data_size()) >= double(kPeerWrite);
+}
+
+// The shares that a core has told the primaries of its PGs, the last one of each.
+// They are promises: its own clients' writes leave the room for them free.
+template <typename Pg>
+class Promises {
+ public:
+  using Time = std::chrono::steady_clock::time_point;
+  // The primary goes by it for 2 s (PeerRoom::kFresh). The rest is for the way
+  // there and for the writes that are sent by then.
+  static constexpr auto kKeep = std::chrono::seconds(4);
+
+  void told(const Pg& pg, uint64_t bytes, Time now) {
+    auto& t = told_[pg];
+    sum_ += bytes - t.bytes;
+    t = {bytes, now};
+  }
+  void drop(const Pg& pg) {
+    if (auto it = told_.find(pg); it != told_.end()) {
+      sum_ -= it->second.bytes;
+      told_.erase(it);
+    }
+  }
+  uint64_t at_most() const { return sum_; }  // with those that are over
+  uint64_t sum(Time now) {
+    std::erase_if(told_, [&](auto& t) {
+      if (now - t.second.at < kKeep) return false;
+      sum_ -= t.second.bytes;
+      return true;
+    });
+    return sum_;
+  }
+
+ private:
+  struct Told {
+    uint64_t bytes = 0;
+    Time at{};
+  };
+  std::map<Pg, Told> told_;
+  uint64_t sum_ = 0;
+};
+
+// Room in our own store for a client's write: beside `kept` bytes, which are for
+// the other primaries' writes in any case, and what they were promised. 0;
+// -EAGAIN: it has waited, look again; -ENOSPC. Promises run out, so for those it
+// waits, but not longer than one counts (*until): new ones come all the time.
+template <typename Store, typename Need, typename Pg, typename Sleep>
+rt::Task<int> own_room(Store& s, const Need& need, uint64_t kept, Promises<Pg>& promises,
+                       std::chrono::steady_clock::time_point now,
+                       std::optional<std::chrono::steady_clock::time_point>* until, Sleep sleep) {
+  auto beside = [&](uint64_t bytes) {
+    Need n = need;
+    if (!n.frees()) n.blocks += (bytes + 4095) / 4096;
+    return n;
+  };
+  if (s.has_room(beside(kept + promises.at_most())) || s.has_room(beside(kept + promises.sum(now)))) co_return 0;
+  if (!*until) {
+    const int r = co_await s.admit(beside(kept + promises.sum(now)));
+    if (r != -ENOSPC) co_return r == 0 ? -EAGAIN : r;
+    *until = now + Promises<Pg>::kKeep;
+  }
+  if (now >= **until || !s.has_room(beside(kept))) co_return -ENOSPC;
+  co_await sleep(std::chrono::milliseconds(50));
+  co_return -EAGAIN;
 }
 
 // A write there is no room for: dropped if the client sends it again when the

@@ -1366,6 +1366,7 @@ void Osd::remove_pg(spg_t pgid) {
     if (pgs_.erase(pgid)) --sh_.total_pgs;
     held_.erase(pgid);
     dropped_.erase(pgid);
+    promises_.drop(pgid);
     ldout(cct_, 5) << "removed pg " << pgid << dendl;
   });
 }
@@ -2138,9 +2139,11 @@ void Osd::say_full() {
   for (epoch_t was = sh_.was_full; was < e && !sh_.was_full.compare_exchange_weak(was, e);) {}
 }
 
-int32_t Osd::room_result() const {
-  return room_to_result(room_share(store_->fullness(), nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio),
-                                   store_->data_size(), store_->slack(), pgs_.size()));
+int32_t Osd::room_result(spg_t pgid) {
+  const uint64_t share = room_share(store_->fullness(), nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio),
+                                    store_->data_size(), store_->slack(), pgs_.size());
+  promises_.told(pgid, share, rt::Clock::now());
+  return room_to_result(share);
 }
 
 bool Osd::has_usual_room() const {
@@ -2168,8 +2171,20 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
   if (!pg) co_return Room::kYes;
   *need = store::need_at_most(t);
   need->set_log(pg->log_to_trim());
+  // What our own clients leave to the others' writes, besides the promises.
+  auto kept = [&] {
+    return uint64_t((1 - room_end(nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio), store_->data_size(),
+                                  store_->slack(), pgs_.size())) * double(store_->data_size()));
+  };
+  std::optional<rt::Clock::time_point> until;
+  auto own = [&] {
+    return own_room(*store_, *need, kept(), promises_, rt::Clock::now(), &until,
+                    [&](std::chrono::milliseconds d) { return reactor_.sleep_for(d); });
+  };
   // Nearly always: plenty.
-  if (store_->has_room(*need) && (need->frees() || pg->peers_have_room(oid, need->size(), dropped, &place) == Go::kYes))
+  store::Need all = *need;
+  if (!all.frees()) all.blocks += (kept() + promises_.at_most() + 4095) / 4096;
+  if (store_->has_room(all) && (need->frees() || pg->peers_have_room(oid, need->size(), dropped, &place) == Go::kYes))
     co_return Room::kYes;
   // (In another interval the line is a new one.)
   auto done = [&](Room r) {
@@ -2190,11 +2205,10 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
       co_await pg->wait_for_peers();
       continue;
     }
-    if (store_->has_room(*need)) co_return done(Room::kYes);
-    const int r = co_await store_->admit(*need);
-    if (!find()) co_return done(Room::kYes);
+    const int r = co_await own();
+    if (r == 0 || !find()) co_return done(Room::kYes);
     if (r == -ENOSPC) co_return done(Room::kNoneHere);
-    if (r < 0) co_return done(Room::kYes);  // the commit will say it
+    if (r != -EAGAIN) co_return done(Room::kYes);  // the commit will say it
   }
 }
 
