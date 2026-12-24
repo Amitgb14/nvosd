@@ -898,7 +898,18 @@ keep that rule, and do it in several (`src/store/staged.h`):
   wait `mon_osd_down_out_interval` anew, so that the copies are never made elsewhere. It runs, stays down,
   and boots once there is room. To have it give up its PGs, which makes room:
   `ceph osd add-noin N`; once it is out, it boots, and they are removed. Then `ceph osd rm-noin N` and
-  `ceph osd in N`. An older build does not know the note, and boots.
+  `ceph osd in N`. An older build does not know the note, and boots. The note counts no PG
+  that is not in the store any more, nor one whose log has changed since. There is
+  none if the log went in and only removals that belong to it found no space: the next
+  start goes on with these.
+- *Several OSDs full at once*: if they stopped and stay down, PGs with too few OSDs left are
+  not active, no client can delete in them, and nothing makes room by itself. `noin` and `out`
+  do not help either, as nobody else can take the PGs. Then start them with
+  `nvosd-osd --boot-without-room`, for that one start (the note stays until the logs are in
+  or there is room). The PGs whose logs need no room are served at once: delete in them with
+  `rados --force-full`, or whole pools, from the first minute on. The logs that wait are tried again
+  as room comes. An OSD that has none after 2 minutes stops again: start it again so, and go on
+  deleting.
 - *The PG is removed while its log waits*: that would wait for the room it makes. So
   the log and all behind it, with the first step of the removal, go in as one, without the
   log's entries. Should a new interval end the removal, all of the log is written again.

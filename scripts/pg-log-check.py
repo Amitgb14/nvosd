@@ -8,6 +8,9 @@
 #   pg-log-check.py POOL drop SET COUNT   removes them
 #   pg-log-check.py POOL beside SET COUNT writes COUNT times 4 MiB, says so, writes 4 KiB
 #                                         again and again until stdin ends, and removes all
+#   pg-log-check.py POOL stream SET COUNT writes COUNT objects of 1 MiB, says so, and writes
+#                                         them again and again until stdin ends, however long one
+#                                         waits; then each is as written last. Removes them
 #   pg-log-check.py POOL fill SET COUNT   writes COUNT times 1 MiB
 #   pg-log-check.py POOL free SET COUNT   removes them, also if the pool is full
 # With KEY,KEY,... after COUNT: in turn with these locator keys, so in their PGs.
@@ -19,7 +22,7 @@ import time
 import rados
 
 pool, cmd, name, count = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
-cluster = rados.Rados(conffile="/etc/ceph/ceph.conf", conf={"rados_osd_op_timeout": "60"})
+cluster = rados.Rados(conffile="/etc/ceph/ceph.conf", conf={"rados_osd_op_timeout": "270" if cmd == "stream" else "60"})
 atexit.register(cluster.shutdown)
 cluster.connect()
 io = cluster.open_ioctx(pool)
@@ -65,6 +68,25 @@ elif cmd in ("check", "gone"):
             at(i)
             if io.get_xattr(key(i), "i") != str(i).encode():
                 sys.exit("object %d has another's xattr" % i)
+elif cmd == "stream":
+    def data(n):
+        return (b"%16d" % n) * (1 << 16)
+
+    n, slowest = 0, 0
+    while n < count or not select.select([sys.stdin], [], [], 0.02)[0]:
+        t = time.time()
+        at(n % count)
+        io.write_full("%s-%d" % (name, n % count), data(n))
+        n, slowest = n + 1, max(slowest, time.time() - t)
+        if n == count:
+            print("ready", flush=True)
+    for i in range(count):
+        at(i)
+        last = n - 1 - (n - 1 - i) % count
+        if io.read("%s-%d" % (name, i), 1 << 20) != data(last):
+            sys.exit("object %d is not as written last" % i)
+        io.remove_object("%s-%d" % (name, i))
+    print("%d writes of 1 MiB, the slowest took %.1f s" % (n, slowest))
 elif cmd == "fill":
     for i in range(count):
         at(i)
