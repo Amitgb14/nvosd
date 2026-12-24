@@ -254,6 +254,8 @@ def waits(pool, name, how, removed):
     time.sleep(1)
     n = sum(r is not None and r >= 0 for r in res)
     check(waiting >= 30, what + ": %d of 40 waited" % waiting)
+    if how == "scrub":  # else some would be under way, to the replica that is stalled
+        check(n == 0, what + ": none had begun")
     check(res == [0] * n + [-ESHUTDOWN] * (40 - n) and n < 40,
           what + ": %d were under way, the others refused (%s)" % (n, sorted(set(map(str, res)))))
     check(got[0] == start + b"".join(b"%04d;" % i for i in range(n)),

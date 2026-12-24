@@ -5,7 +5,10 @@
 // Usage: nvosd-bad-client [-c conf -k keyring -n client.NAME] --pool POOL [--test NAME]
 //   --test  one of: ack pgmeta cut gid clone resend (default: all, with a key that
 //           has rwx on POOL), held (with a key without osd caps),
-//           fence (blocklists addresses in 127.0.0.8/29 for a moment)
+//           fence (blocklists addresses in 127.0.0.8/29 for a moment), pass
+//           (what goes past a write held for a scrub: prints "ready", waits
+//           for a line until the PG's scrub holds writes, and prints "go" when
+//           the scrub may go on)
 // Prints a line per check; exit status 1 if one failed.
 #include <condition_variable>
 #include <iostream>
@@ -325,19 +328,23 @@ struct BadClient {
     monc.start_mon_command({cmd}, {}, out, &outs, &done);
     return done.wait();
   }
+  // Adds an entry to the blocklist or removes it, and gets the map with that.
+  bool entry(const char* what, const std::string& a, bool range = false) {
+    ceph::bufferlist out, m;
+    const int r = command(std::string(R"({"prefix": "osd blocklist", "blocklistop": ")") + what + R"(", "addr": ")" + a +
+                          (range ? R"(", "range": "range"})" : R"("})"), &out);
+    if (r < 0 || command(R"({"prefix": "osd getmap"})", &m) < 0) {
+      result(false, "fence: osd blocklist " + a);
+      return false;
+    }
+    map.decode(m);
+    return true;
+  }
   // Which clients an entry of the blocklist hits.
   void test_fence() {
     std::map<std::string, std::unique_ptr<Messenger>> c;
     for (std::string a : {"127.0.0.9:0/77", "127.0.0.9:0/78", "127.0.0.12:0/77"}) c[a] = at(a);
     c["liar"] = at("127.0.0.14:0/5", true);
-    auto entry = [&](const char* what, const std::string& a, bool range) {
-      ceph::bufferlist out;
-      const int r = command(std::string(R"({"prefix": "osd blocklist", "blocklistop": ")") + what + R"(", "addr": ")" + a +
-                            (range ? R"(", "range": "range"})" : R"("})"), &out);
-      ceph::bufferlist m;
-      if (r < 0 || command(R"({"prefix": "osd getmap"})", &m) < 0) return result(false, "fence: osd blocklist " + a);
-      map.decode(m);
-    };
     auto refused = [&] {
       std::string s;
       for (auto& [a, ms] : c) {
@@ -378,6 +385,49 @@ struct BadClient {
     }
     std::lock_guard l(in.m);
     in.got.clear();
+  }
+
+  // Pings and acks go past the writes that a scrub holds up: not those of a
+  // blocklisted client.
+  void test_pass() {
+    const std::string a = "127.0.0.9:0/79";
+    auto ms = at(a);
+    auto o = object(name("bad"));
+    auto send = [&](OSDOp x) {
+      auto m = msg(o, pg_of(o.get_hash()), {std::move(x)});
+      con(*ms)->send_message2(m);
+      return m->get_tid();
+    };
+    auto w = op(CEPH_OSD_OP_WATCH);
+    w.op.watch.op = CEPH_OSD_WATCH_OP_WATCH;
+    w.op.watch.cookie = 12;
+    result(answer(send(w), 5s) == 0, "pass: setup");
+    std::cout << "ready" << std::endl;
+    std::string line;
+    std::getline(std::cin, line);
+    auto x = op(CEPH_OSD_OP_APPEND);
+    x.op.extent.length = 4;
+    x.indata.append("late");
+    const ceph_tid_t held = send(x);
+    auto ping = w, ack = op(CEPH_OSD_OP_NOTIFY_ACK);
+    ping.op.watch.op = CEPH_OSD_WATCH_OP_PING;
+    ceph::encode(uint64_t(1), ack.indata);  // of no notify
+    ceph::encode(uint64_t(12), ack.indata);
+    ceph::encode(ceph::bufferlist(), ack.indata);
+    int p = answer(send(ping), 2s), k = answer(send(ack), 2s);
+    result(p == 0 && k == 0 && answer(held, 0ms) == 1,
+           "pass: a ping (" + std::to_string(p) + ") and an ack (" + std::to_string(k) + ") go past a held write");
+    if (!entry("add", a)) return;
+    p = answer(send(ping), 2s), k = answer(send(ack), 2s);
+    result(p == -EBLOCKLISTED && k == -EBLOCKLISTED && answer(held, 0ms) == 1,
+           "pass: listed, the ping (" + std::to_string(p) + ") and the ack (" + std::to_string(k) +
+               ") are refused while the write is held");
+    std::cout << "go" << std::endl;
+    const int r = answer(held, 20s);
+    result(r == -EBLOCKLISTED, "pass: and so is the write when it gets to run (" + std::to_string(r) + ")");
+    entry("rm", a);
+    ms->shutdown();
+    ms->wait();
   }
 
   // An op for a map that will never come must not wait here.
@@ -436,6 +486,7 @@ int main(int argc, const char** argv) {
   if (all || test == "resend") b.test_resend();
   if (test == "held") b.test_held();
   if (test == "fence") b.test_fence();
+  if (test == "pass") b.test_pass();
 
   msgr->shutdown();
   msgr->wait();

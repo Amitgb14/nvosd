@@ -9,15 +9,16 @@
 #              nobody: taken from a frozen owner that was there since; and one
 #              whose owner died before, which only a person can remove
 #   waits      ops that wait in the OSD when the entry comes, behind others on
-#              their object (a replica is stalled) and for their PG (below
-#              min_size): refused when they get to run, also if the entry has
-#              been removed again by then
+#              their object (a replica is stalled), for their PG (below
+#              min_size) and for a scrub of their object: refused when they get
+#              to run, also if the entry has been removed again by then; and
+#              pings and acks, which do not wait for a scrub, are refused too
 #   listed     entries by address and nonce, whole address and range, removed
 #              and expired ones, on every kind of op (also nvosd-bad-client)
 #   reconnect  a client whose connections break keeps its address in watches and
 #              locks, and its lock
 #   fanout     our own client (nvosd-bench), whose writes the replicas ack
-#   scripts/fence-check.sh [PART...]    (default: all, about two minutes)
+#   scripts/fence-check.sh [PART...]    (default: all, about three minutes)
 # Makes and deletes the pools fence and fence1 (one PG). Needs three nvosd OSDs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -53,7 +54,18 @@ done
 # Alone: it stalls an OSD.
 if [[ $want == *" waits "* ]]; then
   n=0
-  for how in object PG; do
+  scrub() {  # holds the writes to the PG's few objects: its replica is stalled
+    c pg deep-scrub "$(c osd map fence1 x | sed 's/.*(\([0-9]*\.[0-9a-f]*\)) -> .*/\1/')" >/dev/null 2>&1
+    sleep 2
+  }
+  clean() {
+    for _ in $(seq 60); do
+      s=$(c pg stat)
+      [[ $s =~ ^([0-9]+)\ pgs:\ ([0-9]+)\ active\+clean\; && ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]] && break
+      sleep 0.5
+    done
+  }
+  for how in object PG scrub; do
     for removed in kept removed; do
       n=$((n + 1))
       podman exec nvosd-mon sh -c "printf 'start;' | rados -p fence1 put o$n -"
@@ -62,6 +74,7 @@ if [[ $want == *" waits "* ]]; then
       [[ $how == PG ]] && c osd pool set fence1 min_size 3 >/dev/null 2>&1
       kill -STOP "$stalled"
       [[ $how == PG ]] && { c osd down "$rep" >/dev/null 2>&1; sleep 1; }
+      [[ $how == scrub ]] && scrub
       P waits fence1 o$n "$how" $removed >"$tmp/waits" 2>&1 & w=$!
       for _ in $(seq 150); do
         grep -q "^go" "$tmp/waits" && break
@@ -73,13 +86,23 @@ if [[ $want == *" waits "* ]]; then
       wait $w || failed=1
       grep -v "^go" "$tmp/waits" || true
       [[ $how == PG ]] && c osd pool set fence1 min_size 2 >/dev/null 2>&1
-      for _ in $(seq 60); do
-        s=$(c pg stat)
-        [[ $s =~ ^([0-9]+)\ pgs:\ ([0-9]+)\ active\+clean\; && ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]] && break
-        sleep 0.5
-      done
+      clean
     done
   done
+  mkfifo "$tmp/line"
+  timeout 60 $bad "${admin[@]}" --pool fence1 --test pass <>"$tmp/line" >"$tmp/pass" 2>&1 & w=$!
+  said() { for _ in $(seq 100); do grep -q "^$1" "$tmp/pass" && break; kill -0 $w 2>/dev/null || break; sleep 0.2; done; }
+  said ready
+  stalled=$(<"build/osd$rep.pid")
+  kill -STOP "$stalled"
+  scrub
+  echo >"$tmp/line"
+  said go
+  kill -CONT "$stalled"
+  stalled=
+  wait $w || failed=1
+  grep -E "^(ok|FAIL)" "$tmp/pass" || { cat "$tmp/pass"; failed=1; }
+  clean
 fi
 
 # These do not disturb each other.

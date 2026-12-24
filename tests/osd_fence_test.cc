@@ -13,6 +13,7 @@
 #include "common/Clock.h"
 #include "global/global_init.h"
 #include "osd/fence.h"
+#include "osd/held.h"
 
 using namespace nvosd::osd;
 
@@ -201,6 +202,38 @@ TEST_F(AcceptedTest, TheWaitingOpsOfTheClientOnly) {
   on_map(maps.add("10.0.0.1:0/77"));
   EXPECT_TRUE(a1->fenced && a2->fenced);
   EXPECT_FALSE(b1->fenced);
+}
+
+// Held for its object, which is missing or being scrubbed, or for its PG
+// (held.h): it is marked there, comes out in its place, and still marked.
+TEST_F(AcceptedTest, WhileTheyAreHeld) {
+  struct Held {
+    uint64_t seq;
+    std::shared_ptr<AcceptedOp> op;
+  };
+  const epoch_t e = maps.m->get_epoch();
+  HeldOps<int, Held> held;
+  held.hold(1, {3, ops.add(b, e)});
+  held.hold(1, {1, ops.add(a, e)});
+  held.hold(1, {2, ops.add(a, e)});
+  held.hold(2, {4, ops.add(a, e)});
+  held.hold({5, ops.add(a, e)});
+  on_map(maps.add("10.0.0.1:0/77"));
+  on_map(maps.rm("10.0.0.1:0/77"));
+  std::string got;
+  auto add = [&](std::vector<Held> v) {
+    for (auto& h : v) got += std::to_string(h.seq) + (h.op->fenced ? "x " : " ");
+  };
+  add(held.take_all());
+  EXPECT_EQ(got, "1x 2x 3 4x 5x ");
+  // Those that must wait for the object again, and one that comes now.
+  got.clear();
+  held.hold(1, {3, ops.add(b, e)});
+  held.hold(1, {6, ops.add(a, maps.m->get_epoch())});
+  on_map(maps.other());
+  add(held.take(1));
+  EXPECT_EQ(got, "3 6 ");
+  EXPECT_TRUE(ops.empty());
 }
 
 // It waited longer than the entry lasted.
