@@ -25,15 +25,17 @@
 #   back       (only with that, too) stores that the older build made, then written
 #              by this one, the older one, and this one again; with each two builds at
 #              once, too
+#   damaged    the attribute with an object's version is damaged in the primary's
+#              copy: writes to it are refused until a repair took another copy
 # At the end every copy is the same (deep scrub). About twelve minutes.
-#   scripts/pg-log-check.sh [behind|primary|divergent|created|twice|several|killed|strays|older|upgrade|back|all] [OLD_NVOSD_OSD]
+#   scripts/pg-log-check.sh [behind|primary|divergent|created|twice|several|killed|strays|older|upgrade|back|damaged|all] [OLD_NVOSD_OSD]
 # (default all; without an older build: all but that)
 # For a cluster of quickstart.sh --size 2 --cores 8: with fewer cores the log is
 # larger, and what is to be too large for a record fits.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
-[[ $WHAT =~ ^(behind|primary|divergent|created|twice|several|killed|strays|older|upgrade|back|all)$ ]] || { sed -n '2,32p' "$0"; exit 2; }
+[[ $WHAT =~ ^(behind|primary|divergent|created|twice|several|killed|strays|older|upgrade|back|damaged|all)$ ]] || { sed -n '2,34p' "$0"; exit 2; }
 OLD=${2:-}
 [[ ! $WHAT =~ ^(older|upgrade|back)$ || -x $OLD ]] || { echo "$WHAT needs the older build's nvosd-osd"; exit 2; }
 D=${NVOSD_CLUSTER:-build/cluster}
@@ -360,6 +362,26 @@ if [[ -n $OLD && ( $WHAT == all || $WHAT == back ) ]]; then
   scrub "back"
   for s in kept "${sets[@]}"; do py check "$s" 20 || fail "back: objects"; done
   ok "divergent writes after that"
+fi
+if [[ $WHAT == all || $WHAT == damaged ]]; then
+  fresh
+  r() { timeout 60 podman exec -i nvosd-mon rados -p $POOL "$@"; }
+  r put sound /etc/hostname && r put hurt /etc/hostname || fail "writes"
+  stop "$A"
+  build/nvosd/tools/store/nvosd-store "$D/osd/$A/block" setattr $POOL hurt @mtime damaged12 || fail "nvosd-store"
+  start "$A"
+  wait_clean "damaged"
+  r get hurt - >/dev/null || fail "damaged: the data can no more be read"
+  ! r put hurt /etc/passwd 2>/dev/null || fail "damaged: a write to it was taken"
+  ! r rm hurt 2>/dev/null || fail "damaged: its removal was taken"
+  r put sound /etc/passwd || fail "damaged: a write to another object"
+  grep -q "no write to .*hurt.*damaged" "build/osd$A.log" || fail "damaged: osd.$A does not say why"
+  c pg repair "$PG" >/dev/null 2>&1
+  for _ in $(seq 60); do r put hurt /etc/passwd 2>/dev/null && break; sleep 1; done
+  [[ $(r get hurt - | cksum) == $(podman exec nvosd-mon cat /etc/passwd | cksum) ]] || fail "damaged: not repaired"
+  scrub "damaged"
+  all_up "damaged"
+  ok "a damaged version: refused, repaired, written again"
 fi
 if [[ $WHAT == all || $WHAT == several ]]; then
   PG_NUM=16
