@@ -24,8 +24,9 @@ inline constexpr uint32_t kMaxRemovals = 1000;
 class PgCommits {
  public:
   // commit: a coroutine function. A large one must call commit_large(), or large_done().
+  // expected: Store::announce() of it, if waits(pg). It is let go right before the commit.
   template <typename F>
-  void start(const spg_t& pg, bool large, F commit) {
+  void start(const spg_t& pg, bool large, F commit, std::shared_ptr<void> expected = nullptr) {
     auto it = running_.find(pg);
     if (it == running_.end()) {
       if (large) running_[pg];
@@ -33,7 +34,10 @@ class PgCommits {
       return;
     }
     auto f = std::make_shared<F>(std::move(commit));
-    it->second.push_back({large, [f] { rt::spawn_fn(std::move(*f)); }});
+    it->second.push_back({large, [f, e = std::move(expected)]() mutable {
+      e.reset();
+      rt::spawn_fn(std::move(*f));
+    }});
   }
   void large_done(const spg_t& pg) {
     auto it = running_.find(pg);

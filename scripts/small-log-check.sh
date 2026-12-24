@@ -8,7 +8,9 @@
 # or wait, and are answered after an interval change; no OSD stops. And the old
 # build as the primary does not take the refusal for "stored". Five minutes.
 #   scripts/small-log-check.sh OLD_NVOSD_OSD
-# For a cluster of quickstart.sh --size 3 --cores 1: it deletes one OSD's store.
+# For a cluster of quickstart.sh --size 7 --cores 1: it deletes one OSD's store. (7 GiB,
+# as the first write to the object after a snapshot needs 41 MiB at once on each OSD, for
+# every one of the 33 PGs on its core: DESIGN, "Large writes". 24 GiB of disk in all.)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ -x ${1:-} ]] || { sed -n '2,13p' "$0"; exit 2; }
@@ -58,11 +60,21 @@ read -r A B X <<<"$(c osd map $POOL x -f json | python3 -I -c 'import json,sys; 
 PG=$(c osd map $POOL x -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["pgid"])')
 affinity "$A"
 podman cp scripts/limits-check.py nvosd-mon:/tmp/limits-check.py
-empty_store() {  # empty_store CORES: 1 for a large log, 8 for the smallest
+empty_store() {  # empty_store CORES [GIB]: 1 for a large log, 8 for the smallest
   rm -f "$D/osd/$X/block"
-  "$NEW" --osd-data "$D/osd/$X" --mkfs --size 2 --cores "$1" >/dev/null || fail "mkfs"
+  "$NEW" --osd-data "$D/osd/$X" --mkfs --size "${2:-2}" --cores "$1" >/dev/null || fail "mkfs"
 }
 empty_small_store() { empty_store 8; }
+# The smallest log as well, but 640 MiB for each core: with the three PGs that one has on
+# such a cluster, each may send 45 MiB at once. (mkfs takes all of it on the host; what is
+# empty goes back at once.)
+empty_small_log() {
+  rm -f "$D/osd/$X/block"
+  local free; free=$(df --output=avail -BG "$D/osd/$X" | tail -1 | tr -dc 0-9)
+  ((free >= 13)) || fail "needs 13 GiB free under $D for osd.$X's store, have $free"
+  empty_store 16 10
+  fallocate --dig-holes "$D/osd/$X/block"
+}
 echo "     osd.$X gets the smallest log; osd.$A and osd.$B keep theirs"
 
 # ---- backfill
@@ -88,8 +100,10 @@ until_ 60 "backfill without the value" clean "$A"
 ok "backfill: writes to that object and to others are done; it ends once the value is gone"
 
 # The same with a snapshot: a write to the object makes a clone of what osd.$X
-# does not have. Then a larger store for osd.$X.
-stop "$X"; empty_small_store
+# does not have. It copies the value, which counts twice: 41 MiB, more than a PG may
+# send to a small store (DESIGN, "Large writes"). Here it is about the log, so osd.$X
+# has the room. Then a store with a larger log for osd.$X.
+stop "$X"; empty_small_log
 bigs "$OLD" "${SHORT[@]}"; py huge big || fail "the value"
 bigs "$NEW" "${SHORT[@]}"; start "$X" "$NEW"
 until_ 60 "backfill again" log_has "$A" "backfill of osd.$X stalled, 401 objects pushed, 1 not"
@@ -99,7 +113,7 @@ for o in f1 big; do py op $o || fail "a write to $o with a clone"; done
 sleep 2; all_up "writes that make clones"
 stop "$X"; empty_store 1; start "$X" "$NEW"
 until_ 60 "backfill to a larger store" clean "$A"
-ok "backfill: writes that make clones are done; it ends with a larger store"
+ok "backfill: writes that make clones are done; it ends with a larger log"
 py small big || fail "removing the value"
 podman exec nvosd-mon rados -p $POOL rmsnap s1 >/dev/null
 until_ 60 "trimming the clone" eval '[[ $(podman exec nvosd-mon rados -p $POOL listsnaps big | grep -Ec "^[0-9]") == 0 ]]'
