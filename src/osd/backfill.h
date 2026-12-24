@@ -146,7 +146,11 @@ inline std::vector<std::pair<hobject_t, eversion_t>> only_theirs(
 //   remove(v)  sends the removal of these, by one message; does not wait
 //   live()     false: the PG changed, stop and touch nothing
 // at_once: as many are locked together, for one message. (Nobody else holds one
-// of these locks while waiting for another.)
+// of these locks while waiting for another. Nor through a scrub: it waits for
+// writes that have begun, which can wait for a lock here, and a read that repairs
+// its copy waits for the scrub with its object's lock. But a scrub starts on a
+// clean PG only, and that has no backfill before the next interval, which ends
+// the scrub.)
 template <typename Lock, typename Unlock, typename Look, typename Remove, typename Live>
 rt::Task<std::vector<BackfillItem>> remove_unlisted(std::vector<BackfillItem> items,
                                                     Lock lock, Unlock unlock, Look look,
