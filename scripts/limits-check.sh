@@ -8,7 +8,10 @@
 # one whose PG log no longer has it, a snapshot and a scrub. About two minutes.
 #   scripts/limits-check.sh
 # Makes and deletes the pool nvlimits. The log per core is smallest with many
-# cores on a small store (quickstart.sh --size 6 --cores 16).
+# cores on a small store (quickstart.sh --size 6 --cores 16). But two of the
+# writes, 10 MiB of omap and 64 MiB of data, need room for a large write from
+# every PG: with less they may get ENOSPC, and the check says so. They are tested
+# with 260 MiB free for each PG on an OSD: quickstart.sh --size 16 --cores 1.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 POOL=nvlimits
@@ -46,8 +49,21 @@ c osd pool set $POOL min_size 1 >/dev/null 2>&1
 wait_clean
 podman cp scripts/limits-check.py nvosd-mon:/tmp/limits-check.py
 
+# What a PG may send at once (docs/DESIGN.md, "Full OSDs"): a quarter of the free
+# space, less what is kept, over the OSD's PGs. With several cores it goes by the
+# PGs and the space of each: count on half.
+sleep 6  # (the OSDs' stats)
+cores=$(cat build/osd*.log | grep -oE ', [0-9]+ cores?$' | grep -oE '[0-9]+' | sort -n | tail -1)
+room=$(c osd df -f json | python3 -I -c '
+import json, sys
+osds, half = sys.argv[1].split(), int(sys.argv[2] or 1) > 1
+mib = [((n["kb_avail"] - 0.03 * n["kb"]) / 1024 - 4.5 * n["pgs"]) / (4 * max(1, n["pgs"]))
+       for n in json.load(sys.stdin)["nodes"] if str(n["id"]) in osds]
+print(max(0, int(min(mib) / (2 if half else 1))))' "${OSDS[*]}" "${cores:-1}")
+echo "     a PG may send $room MiB at once"
+
 bad=0
-py $POOL refuse || bad=1
+py $POOL refuse "$room" || bad=1
 all_up "refused writes"
 (( bad == 0 )) || fail "limits"
 

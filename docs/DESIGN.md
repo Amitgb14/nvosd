@@ -265,7 +265,7 @@ nobody has yet run them from scratch on another machine.
 | Client capabilities | `scripts/caps-check.sh` | with real cephx keys (read-only, one pool, namespace, object prefix, class methods, pool tag, `profile rbd`): what a key allows works, the rest gets EPERM; and `nvosd-bad-client` sends what no Ceph client would (messages cut short, a PG's own object, another client's id, a write over a clone) |
 | Fencing | `scripts/fence-check.sh` | an RBD image's lock is taken over while its owner writes, or wakes up later: none of its writes land in the new owner's data; the same with a lock that an older build stored; ops that wait in the OSD when the blocklist entry comes; every kind of op and entry; a client that reconnects keeps its address and its lock |
 | RBD | `scripts/m3-check.sh` (pools `nvrbd`, `nvsnap`) | librbd, locks, watch/notify, snapshots |
-| Write limits | `scripts/limits-check.sh` | writes that no store's log takes are refused, every OSD stays up; an object with more omap than a log record is recovered, backfilled and scrubbed. Smallest log per core, with room for that object twice: `quickstart.sh --size 6 --cores 16` |
+| Write limits | `scripts/limits-check.sh` | writes that no store's log takes are refused, every OSD stays up; an object with more omap than a log record is recovered, backfilled and scrubbed. Smallest log per core, with room for that object twice: `quickstart.sh --size 6 --cores 16`. Two large writes are tested only with room for them, 260 MiB free for each PG on an OSD: `quickstart.sh --size 16 --cores 1` |
 | Different logs | `scripts/small-log-check.sh OLD_NVOSD_OSD` | an object that one OSD's log cannot take: backfill, recovery and repair go on with the others. Needs a build from before the limits, and a cluster of `quickstart.sh --size 3 --cores 1` |
 | Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9 of one OSD and of all at once, scrub, a primary with unreadable copies, client reads of damaged copies, a recovery source without the object, resent writes, thrash (with `mon_osd_min_down_reporters` at 1 meanwhile, put back after); every object checked against a model. With `M4_CUT=100` the OSDs also cut the connections between them at random meanwhile |
 | PG log size | `scripts/pg-log-check.sh` (`quickstart.sh --size 2 --cores 8`) | logs of thousands of entries with names of 2 KiB, on the smallest store log: merged by a replica and by a primary, divergent, written while the OSD is killed; and a backfill that removes 9000 objects |
@@ -690,8 +690,14 @@ and the other replicas have the write by then. Hence:
   clients send their waiting writes again.
 - **Logged writes**: a replica commits what its primary has logged at once, from
   the spare part and half of the reserve. Nothing waits for room there. If even
-  that is not enough the OSD stops, as `ceph-osd` does. It would take a small
-  store with very many PGs, and a write from most of them at once.
+  that is not enough the OSD stops, as `ceph-osd` does. That takes a small store
+  whose own clients fill it, up to the failsafe ratio, in the time that a share
+  counts (2 s), and then writes from most of its other PGs at once: the shares do
+  not keep room from the store's own primaries. Seen with a store of 1 GiB that
+  took 600 MiB in 0.2 s, then 18 MiB from each of 8 PGs, or 4 MiB from each of 50.
+  By calculation its own clients have to take some 12% of the store in the 2 s: at
+  3 GB/s that is possible up to about 50 GiB per core. (If a large write went alone
+  with up to four times the share, less would do: 64 MiB of own writes in 20 ms.)
 - **Accepted all the same**: deletes, peering and the PG log. A delete is what
   only removes: with a key or a client's attribute set as well it is a write. One
   exception: behind a dropped write of the same client to the object a delete is

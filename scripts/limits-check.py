@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # Client writes at and past the limits, for limits-check.sh (runs in the test
 # cluster's mon container):
-#   limits-check.py POOL refuse         writes that no OSD's log takes: refused
+#   limits-check.py POOL refuse ROOM    writes that no OSD's log takes: refused. ROOM:
+#                                       MiB that a PG may send at once (limits-check.sh)
 #   limits-check.py POOL grow OBJECT    OBJECT's omap larger than one log record
 #   limits-check.py POOL verify OBJECT  ... is as `grow` (and `touch`) left it
 #   limits-check.py POOL touch OBJECT   one more key
@@ -13,7 +14,7 @@ import struct, sys
 import rados
 
 MIB = 1 << 20
-EFBIG, ENAMETOOLONG, EMSGSIZE = 27, 36, 90
+EFBIG, ENOSPC, ENAMETOOLONG, EMSGSIZE = 27, 28, 36, 90
 pool, what = sys.argv[1:3]
 c = rados.Rados(conffile="/etc/ceph/ceph.conf", conf={"rados_osd_op_timeout": sys.argv[4] if sys.argv[4:] else "10" if what == "op" else "60"})
 c.connect()
@@ -31,6 +32,23 @@ def check(name, want, f):
         got = abs(e.errno or 0) or -1
     failed += got != want
     print("%s %s: %d%s" % ("ok  " if got == want else "FAIL", name, got, "" if got == want else ", not %d" % want), flush=True)
+
+
+def large(name, need, f):
+    """No limit of the log, but it needs `need` MiB of room in each replica: more
+    than a PG may send at once, on a small store with many PGs, is ENOSPC. True if
+    it was done."""
+    global failed
+    try:
+        f()
+        got = 0
+    except rados.Error as e:
+        got = abs(e.errno or 0) or -1
+    ok = got == 0 or (got == ENOSPC and need > room)
+    failed += not ok
+    print("%s %s: %d (needs %d MiB, a PG may send %d%s)" % ("ok  " if ok else "FAIL", name, got, need, room,
+          ": not a test of the limit" if ok and got else ""), flush=True)
+    return got == 0
 
 
 def omap(obj, kv):
@@ -56,10 +74,11 @@ def value(i):
     return struct.pack("<I", i) * (MIB // 4)
 
 
-GROWN = 40  # MiB, in messages of 8: each fine by itself
+GROWN = 40  # MiB, in messages of 2: there is always room for such a one
 if what == "refuse":
+    room = int(sys.argv[3])
     check("a small omap write", 0, lambda: omap("o", {"k": b"v"}))
-    check("omap, 10 MiB (what an MDS may write)", 0, lambda: omap("o", {"k%d" % i: b"v" * MIB for i in range(10)}))
+    ten = large("omap, 10 MiB (what an MDS may write)", 21, lambda: omap("o", {"k%d" % i: b"v" * MIB for i in range(10)}))
     check("omap, 30 MiB", EMSGSIZE, lambda: omap("o", {"k%d" % i: b"w" * MIB for i in range(30)}))
     check("the same to a new object", EMSGSIZE, lambda: omap("o-new", {"k": b"w" * (30 * MIB)}))
     check("one message, 300 ops of 100 KiB", EMSGSIZE, lambda: many("o", 300, 100 << 10))
@@ -70,7 +89,8 @@ if what == "refuse":
     check("an xattr name of 101 bytes", ENAMETOOLONG, lambda: io.set_xattr("o", "n" * 101, b"x"))
     check("an object name of 2049 bytes", ENAMETOOLONG, lambda: io.write("n" * 2049, b"x"))
     check("data, 91 MiB", EMSGSIZE, lambda: io.write("o", b"d" * (91 * MIB)))
-    check("data, 64 MiB", 0, lambda: io.write("o", b"d" * (64 * MIB)))
+    check("data, 4 MiB", 0, lambda: io.write("o", b"d" * (4 * MIB)))
+    large("data, 64 MiB", 65, lambda: io.write("o", b"d" * (64 * MIB)))
     check("a write past the largest object", EFBIG, lambda: io.write("o", b"d", 128 * MIB))
     check("a write near 2^64", EFBIG, lambda: io.write("o", b"d", 2**64 - 1))
     check("truncate to 2^63", EFBIG, lambda: io.trunc("o", 2**63))
@@ -84,7 +104,7 @@ if what == "refuse":
         it, _ = io.get_omap_vals(op, "", "", 100)
         io.operate_read_op(op, "o")
         got = {k: v for k, v in it}
-    want = {"k": b"v", **{"k%d" % i: b"v" * MIB for i in range(10)}, "metadata_k": b"m" * MIB}
+    want = {"k": b"v", **{"k%d" % i: b"v" * MIB for i in range(10 if ten else 0)}, "metadata_k": b"m" * MIB}
     if got != want:
         failed += 1
         print("FAIL the omap is not what the writes let through say:", {k: len(v) for k, v in got.items()})
@@ -92,8 +112,8 @@ if what == "refuse":
     io.remove_object("o")
 elif what == "grow":
     io.write_full(sys.argv[3], b"data" * 5000)
-    for i in range(0, GROWN, 8):
-        omap(sys.argv[3], {"k%04d" % j: value(j) for j in range(i, i + 8)})
+    for i in range(0, GROWN, 2):
+        omap(sys.argv[3], {"k%04d" % j: value(j) for j in range(i, i + 2)})
 elif what == "huge":
     omap(sys.argv[3], {"huge": b"h" * (20 * MIB)})
 elif what == "small":
