@@ -156,7 +156,12 @@ if [[ $WHAT == all || $WHAT == killed ]]; then
       for s in 1 2 3; do R -p stray$s bench 3 write -b 4096 -t 16 --run-name short >/dev/null 2>&1 || fail "killed: writes"; done
     fi
     c osd in "${OSDS[(i + 2) % 3]}" 2>/dev/null; c osd out "${OSDS[i % 3]}" 2>/dev/null
-    sleep "$((RANDOM % 4)).$((RANDOM % 9 + 1))"
+    if ((i > 4 && i % 2 == 0)); then  # as soon as the first of the backfills is done
+      n=$(backfills)
+      for _ in $(seq 500); do (($(backfills) > n)) && break; sleep 0.02; done
+    else
+      sleep "$((RANDOM % 4)).$((RANDOM % 9 + 1))"
+    fi
     for o in "${OSDS[@]}"; do kill -9 "$(cat "build/osd$o.pid")"; done
     for o in "${OSDS[@]}"; do while alive "$o"; do sleep 0.02; done; done
     before=$((before + $(backfills)))
