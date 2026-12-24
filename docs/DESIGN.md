@@ -883,6 +883,10 @@ keep that rule, and do it in several (`src/store/staged.h`):
   takes a log over a quarter of the core's store log: long object names with small cores
   or 16 and more. 10,000 entries with names of 2 KiB fit in one record of the default
   store log.
+- *What it leaves free*: the store's slack (`Staged::leave_slack`), like clients' writes and
+  recovery. A replica must commit what its primary has logged, and takes it from there: the
+  OSD stopped when the second log had used it up. So a log is refused, and waits, with a
+  little more space free than it would fit in. The switch and the removals may take it.
 - *Then the PG waits* (`LogWait` in `src/osd/pg_commits.h`), at most 2 minutes from its
   first refusal. The same transaction is tried again when there is more room, once a
   minute, and at the end. Nothing in memory goes back for it: to all others it is a

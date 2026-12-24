@@ -38,6 +38,9 @@ struct Staged {
   // once that is to be tried again. (Not set, or false: -ENOSPC. All is not as before
   // then: the next start goes on with the removals.) It keeps its turn meanwhile.
   std::function<rt::Task<bool>()> again = {};
+  // The second copy leaves free what the store keeps for commits that nobody can refuse any
+  // more (Store::slack()): -ENOSPC before it takes that. For a PG log, which can wait.
+  bool leave_slack = false;
   // For tests: true: the store has no space for the next step of the removals.
   std::function<bool()> refuse_removal = {};
 };

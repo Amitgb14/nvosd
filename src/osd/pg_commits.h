@@ -140,6 +140,7 @@ class PgCommits {
     std::vector<std::function<void(int)>> others;
     const ghobject_t meta = how.meta;
     const uint64_t bytes = txn.record_bound();
+    how.leave_slack = true;  // other PGs' writes that their primaries have logged must go in
     bool switched = false;
     std::optional<rt::Clock::time_point> since;  // it waits
     int r;

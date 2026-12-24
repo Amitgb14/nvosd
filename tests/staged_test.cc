@@ -1622,6 +1622,46 @@ TEST_F(LogWaitTest, WhatIsBehindItDoesNotHoldUpDeletes) {
   });
 }
 
+// Writes that other OSDs have in their logs already must go in, also while a large log is
+// written: nobody can refuse them any more, and the OSD stops if there is no space.
+TEST_F(LogWaitTest, WhatOthersHaveLoggedGoesInBesideIt) {
+  wait.every = wait.pause = std::chrono::minutes(10);
+  wait.limit = ms(300);
+  int in = 0, refused_logs = 0, lost = 0;
+  for (int left = 6; left <= 40; left += 2) run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    co_await fill(*s, uint64_t(left) << 20);
+    Txn w;
+    w.write(fill_name(100000), 0, bl(std::string(1 << 20, 'w')));
+    if (!s->has_room(co_await s->need(w))) co_return;  // (its primary was told that it is full)
+    osd::PgCommits c;
+    Result a;
+    int steps = 0, written = 1;
+    Staged how;
+    how.after_commit = [&] {
+      if (++steps == 8 || steps == 16) {
+        ++running;
+        rt::spawn_fn([&]() -> rt::Task<void> {
+          Txn t;
+          t.write(fill_name(100000 + written++), 0, bl(std::string(1 << 20, 'w')));
+          if (co_await s->commit(std::move(t)) != 0) ++lost;
+          --running;
+        });
+      }
+      return true;
+    };
+    how.try_whole = false;
+    start(c, *s, kPg, 'a', log_txn(3000, 0, 0, "1", 1000), true, &a, how);
+    co_await all_done();
+    if (a.r == 0) ++in;
+    else ++refused_logs;
+    std::cerr << left << " MiB free: log " << a.r << ", steps " << steps << ", lost so far " << lost << "\n";
+  });
+  EXPECT_EQ(lost, 0);
+  EXPECT_GT(in, 0);
+  EXPECT_GT(refused_logs, 0) << "this tests nothing";
+}
+
 // One log goes in with its last try, and the PG's next one is refused: it has a clock of
 // its own. And the first one's end does not hide that the next one waits.
 TEST_F(LogWaitTest, TheNextLogHasItsOwnClock) {

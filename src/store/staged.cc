@@ -210,6 +210,14 @@ class StagedCommit {
     rt::Mutex& m;
   };
 
+  // A step of the second copy.
+  rt::Task<int> commit_step(Txn t) {
+    if (how_.leave_slack) {
+      const Need n = co_await s_.need(t);
+      if (int r = co_await s_.admit(n); r < 0) co_return r;
+    }
+    co_return co_await commit(std::move(t));
+  }
   rt::Task<int> commit(Txn t) {
     int r = co_await s_.commit(std::move(t));
     if (r == 0 && how_.after_commit && !how_.after_commit()) r = -ECANCELED;
@@ -280,7 +288,7 @@ class StagedCommit {
       Txn t;
       t.omap_setkeys(o, std::exchange(kv, {}));
       bytes = 0;
-      co_return co_await c.commit(std::move(t));
+      co_return co_await c.commit_step(std::move(t));
     }
     rt::Task<int> add(std::string k, ceph::bufferlist v) {
       if (full(k, v.length()))
@@ -321,7 +329,7 @@ class StagedCommit {
     });
     if (size) co_return -E2BIG;  // it has data: not what this is for
     if (there)
-      if (int r = co_await commit(std::move(attrs)); r < 0) co_return r;
+      if (int r = co_await commit_step(std::move(attrs)); r < 0) co_return r;
     std::string at;
     for (bool first = true, more = there && !cleared; more; first = false) {
       Pairs p{*this, fresh};
@@ -371,13 +379,13 @@ class StagedCommit {
           }
           Txn t;
           t.omap_rmkeys(fresh, std::move(keys));
-          if (int r = co_await commit(std::move(t)); r < 0) co_return r;
+          if (int r = co_await commit_step(std::move(t)); r < 0) co_return r;
         }
         continue;
       }
       Txn t;
       t.ops_.push_back(std::move(op));
-      if (int r = co_await commit(std::move(t)); r < 0) co_return r;
+      if (int r = co_await commit_step(std::move(t)); r < 0) co_return r;
     }
     co_return 0;
   }
