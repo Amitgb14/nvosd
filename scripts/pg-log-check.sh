@@ -489,7 +489,8 @@ if [[ $WHAT == all || $WHAT == fullout ]]; then
   c osd pool set $POOL size 2 >/dev/null 2>&1  # (two OSDs are left)
   within 60 "out: osd.$X did not boot" in_map up
   not_in_map in || fail "out: osd.$X is in again"
-  within 120 "out: osd.$X has no room yet" said 'there is room again'
+  # (There is room, or the PG went first.)
+  within 120 "out: osd.$X has no room yet" said 'there is room again for\|needs no room any more'
   all_up out
   rm_fill
   c osd rm-noin "$X" >/dev/null 2>&1; c osd in "$X" >/dev/null 2>&1; c osd pool set $POOL size 3 >/dev/null 2>&1
