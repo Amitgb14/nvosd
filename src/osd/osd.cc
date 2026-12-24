@@ -280,6 +280,7 @@ rt::Task<void> Osd::stop() {
   stopping_ = true;
   if (peers_) peers_->shutdown();
   for (auto& [id, pg] : pgs_) pg->ps().shutdown();
+  after_removal_.clear();
   if (store_) co_await store_->close();
 }
 
@@ -1195,6 +1196,10 @@ void Osd::run_pg_event(spg_t pgid, PGPeeringEventRef evt) {
   PG* pg = nullptr;
   if (auto it = pgs_.find(pgid); it != pgs_.end()) {
     pg = it->second.get();
+    if (pg->deleted()) {  // until its last transaction is done: then as without the PG
+      after_removal_[pgid].push_back(std::move(evt));
+      return;
+    }
   } else if (evt->create_info) {
     pg = create_pg(*evt->create_info);
   }
@@ -1367,10 +1372,14 @@ void Osd::remove_pg(spg_t pgid) {
   reactor_.post([this, pgid] {
     set_hb_peers((uint64_t(pgid.pool()) << 32) | pgid.ps(), {});
     if (pgs_.erase(pgid)) --sh_.total_pgs;
-    held_.erase(pgid);
+    // If we are its primary again by now, the clients' ops wait for the new PG.
+    if (!map_ || !map_->have_pg_pool(pgid.pool()) || map_->get_pg_acting_primary(pgid.pgid) != cfg_.whoami)
+      held_.erase(pgid);
     dropped_.erase(pgid);
     promises_.drop(pgid);
-    ldout(cct_, 5) << "removed pg " << pgid << dendl;
+    std::cerr << "pg " + stringify(pgid) + ": our copy is removed\n";
+    if (auto kept = after_removal_.extract(pgid))
+      for (auto& evt : kept.mapped()) run_pg_event(pgid, std::move(evt));
   });
 }
 

@@ -10,8 +10,10 @@
 #include "common/dout.h"
 #include "include/Context.h"
 #include "messages/MOSDPGCreated.h"
+#include "messages/MOSDPGRemove.h"
 #include "osd/full_state.h"
 #include "osd/osd.h"
+#include "osd/strays.h"
 #include "store/ceph_txn.h"
 #include "store/store.h"
 
@@ -224,6 +226,8 @@ void PG::handle_initialize(PeeringCtx& ctx) {
 }
 
 void PG::advance_map(OSDMapRef next, PeeringCtx& ctx) {
+  if (deleted_) return;  // or it would write its info again, after its end
+  stray_orders_.on_map([&](int osd) { return next->is_up(osd); });
   std::vector<int> up, acting;
   int up_primary, acting_primary;
   next->pg_to_up_acting_osds(pgid_.pgid, &up, &up_primary, &acting, &acting_primary);
@@ -245,6 +249,7 @@ void PG::advance_map(OSDMapRef next, PeeringCtx& ctx) {
 }
 
 void PG::activate_map(PeeringCtx& ctx) {
+  if (deleted_) return;
   ps_.activate_map(ctx);
   if (std::exchange(new_blocklist_, false)) check_blocklisted_watchers();
   stop_recovery_if_full();
@@ -259,8 +264,18 @@ void PG::do_peering_event(PGPeeringEventRef evt, PeeringCtx& ctx) {
     ldout(osd_.cct(), 10) << "ignoring " << evt->get_desc() << ": pg has reset" << dendl;
     return;
   }
+  // A second order to remove the copy: PeeringState aborts on it.
+  if (dynamic_cast<const PeeringState::DeleteStart*>(evt->evt.get()) &&
+      std::string_view(ps_.get_current_state()).starts_with("Started/ToDelete"))
+    return;
   ldout(osd_.cct(), 10) << "handling " << evt->get_desc() << dendl;
   ps_.handle_event(evt, &ctx);
+  if (const auto* n = dynamic_cast<const MNotifyRec*>(evt->evt.get());
+      n && !n->notify.info.dne() && ps_.get_osdmap()->is_up(n->from.osd) && stray_orders_.owed(ps_, n->from)) {
+    // (One that starts speaks before it is up: nothing would reach it yet.)
+    std::vector<spg_t> copy{spg_t(pgid_.pgid, n->from.shard)};
+    send_cluster_message(n->from.osd, ceph::make_message<MOSDPGRemove>(get_osdmap_epoch(), copy), 0, false);
+  }
   ps_.write_if_dirty(ctx.transaction);
 }
 
@@ -318,6 +333,7 @@ void PG::prepare_write(pg_info_t& info, pg_info_t& last_written_info,
 }
 
 void PG::send_cluster_message(int osd, MessageRef m, epoch_t, bool) {
+  if (m->get_type() == MSG_OSD_PG_REMOVE) stray_orders_.told(osd);
   osd_.send_to_osd(osd, std::move(m));
 }
 
@@ -453,7 +469,21 @@ void PG::on_activate_complete() {
   osd_.pg_readable(pgid_);
 }
 
+// For the commit of the transaction in which the PG became clean.
+Context* PG::on_clean() {
+  auto purge = purge_strays_once_clean(ps_, [osd = &osd_, pgid = pgid_]() -> PeeringState* {
+    PG* pg = osd->find_pg(pgid);
+    return pg && !pg->deleted_ ? &pg->ps_ : nullptr;
+  });
+  return new LambdaContext([purge = std::move(purge), osd = &osd_, pgid = pgid_](int r) {
+    // With this option purge_strays() tells nobody, and no order may follow later.
+    const bool stay = osd->cct()->_conf.get_val<bool>("osd_debug_no_purge_strays");
+    if (purge(r) && !stay) osd->find_pg(pgid)->stray_orders_.purged();
+  });
+}
+
 void PG::on_removal(ObjectStore::Transaction& t) {
+  std::cerr << "pg " + stringify(pgid_) + ": removing our copy\n";
   Osd* osd = &osd_;
   spg_t pgid = pgid_;
   epoch_t e = get_osdmap_epoch();
@@ -466,7 +496,8 @@ std::pair<ghobject_t, bool> PG::do_delete_work(ObjectStore::Transaction& t, ghob
   const auto& pool = ps_.get_pgpool().info;
   hobject_t start = next.hobj.is_min() ? pgid_.pgid.get_hobj_start() : next.hobj;
   hobject_t end = pg_objects_end(pgid_.pgid, pool.get_pg_num());
-  uint32_t batch = std::clamp<uint32_t>(osd_.cct()->_conf->osd_target_transaction_size, 1, kMaxRemovals);
+  const uint32_t batch = removals_at_once(
+      osd_.store(), std::clamp<uint32_t>(osd_.cct()->_conf->osd_target_transaction_size, 1, kMaxRemovals));
   hobject_t after;
   auto objs = osd_.store().list_range(start, end, batch + 1, &after);
   // A pool's last PG ends at the global maximum: stop at the pool's end.

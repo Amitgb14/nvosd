@@ -1,7 +1,8 @@
 // nvosd-store: look at and change an nvosd store offline (the OSD stopped),
 // as ceph-objectstore-tool does for BlueStore. For tests: corrupt a copy so
 // scrub has something to find.
-//   nvosd-store PATH list [POOL]                 objects (pool, name, snap, size, version)
+//   nvosd-store PATH list [POOL]                 objects (pool, name, snap, size, version;
+//                                                "<pgmeta>": a PG, with its id)
 //   nvosd-store PATH fsck [deep] [repair]        check the store; deep: its data too;
 //                                                repair: write damaged copies of the
 //                                                superblock and shard table again.
@@ -136,7 +137,9 @@ int main(int argc, char** argv) {
           const store::OnodeRef on = s->lookup(o);
           std::cout << o.pool << " " << (o.oid.name.empty() ? "<pgmeta>" : o.oid.name) << " "
                     << (o.snap == CEPH_NOSNAP ? std::string("head") : std::to_string(uint64_t(o.snap)))
-                    << " size " << on->size << " v " << on->version << "\n";
+                    << " size " << on->size << " v " << on->version;
+          if (o.oid.name.empty()) std::cout << " pg " << o.pool << "." << std::hex << o.get_hash() << std::dec;
+          std::cout << "\n";
         }
       }
       co_await close_all();

@@ -33,6 +33,7 @@
 #include "osd/peer_room.h"
 #include "store/store.h"
 #include "osd/PeeringState.h"
+#include "osd/strays.h"
 #include "osd/pull.h"
 #include "osd/read_repair.h"
 #include "osd/replies.h"
@@ -261,8 +262,8 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void on_change(ObjectStore::Transaction& t) override;
   void on_activate(interval_set<snapid_t>) override {}
   void on_activate_complete() override;
-  void on_new_interval() override {}
-  Context* on_clean() override { return nullptr; }
+  void on_new_interval() override { stray_orders_.new_interval(); }
+  Context* on_clean() override;
   void on_activate_committed() override {}
   void on_active_exit() override {}
   void on_removal(ObjectStore::Transaction& t) override;
@@ -433,6 +434,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   uint64_t renew_gen_ = 0, readable_gen_ = 0;
   bool flush_waiting_ = false;
   bool deleted_ = false;
+  StrayOrders stray_orders_;
   bool new_blocklist_ = false;  // a map since the last activate_map() had entries
   std::map<ceph_tid_t, std::shared_ptr<Repop>> repops_;
   ceph_tid_t last_tid_ = 0;
