@@ -253,7 +253,7 @@ rt::Task<PG::Stored> PG::apply_pushes(const std::vector<PushOp>& pushes,
                     &temps, &last)) {
     why = "an omap value or xattr of it is larger than its log takes";
     result = Stored::kTooLarge;
-  } else if (!before.empty() || !room_now(osd_.store(), last, osd_.leave_free())) {
+  } else if (!before.empty() || !room_now(osd_.store(), last, osd_.leave_free(For::kPush))) {
     const bool in_pieces = !before.empty();
     auto alive = alive_;
     const uint64_t gen = rec_gen_, ended = reservations_ended_;
@@ -273,16 +273,17 @@ rt::Task<PG::Stored> PG::apply_pushes(const std::vector<PushOp>& pushes,
     const auto then = now();
     auto same_pg = [&] { return *alive && gen == rec_gen_; };
     auto live = [&] { return same_pg() && ended == reservations_ended_ && now() == then; };
-    const Leave leave = [&osd] { return osd.leave_free(); };
+    const Leave leave = [&osd] { return osd.leave_free(For::kPush); };
     if (pieces) *pieces = temps;
-    if (in_pieces) co_await osd.pieces_turn().lock();
+    std::chrono::milliseconds wait = kPromised;
+    if (in_pieces) wait = co_await wait_for_turn(osd.pieces_turn());
     int r = -ERESTART;
     if (live()) {
       // A new interval waits for these, as for any commit, and so does the
       // removal of the PG.
       commit_started();
       ++placing_;
-      r = in_pieces ? co_await store_pieces(osd.store(), std::move(before), std::move(temps), leave, live)
+      r = in_pieces ? co_await store_pieces(osd.store(), std::move(before), std::move(temps), leave, live, wait)
                  : co_await room_for_push(osd.store(), last, leave, live);
       if (*alive) {
         --placing_;

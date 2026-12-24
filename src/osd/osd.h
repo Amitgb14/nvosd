@@ -185,7 +185,7 @@ class Osd {
   int32_t room_result(spg_t pgid);
   // The bytes that everything but those writes leaves free in this core's store: our
   // own clients' and what recovery and repair bring. quick: or some more.
-  uint64_t leave_free(bool quick = false);
+  uint64_t leave_free(For who, bool quick = false);
   // With `more` bytes, and what the backfills that have a reservation will
   // bring, is this core's store past the map's backfillfull ratio?
   bool backfill_full(uint64_t more) const;
@@ -200,6 +200,7 @@ class Osd {
   PgCommits pg_commits_;
   void keep_room_for_logs();
   std::map<spg_t, uint64_t> large_logs_;  // room_for_log(), where it is not 0
+  uint64_t for_logs_ = 0;                 // kept_for_logs() of them
   spg_t log_seen_;                        // the last PG looked at
   // Commit a PG's transaction; runs its on-commit callbacks when durable.
   // refused: called, instead of an abort, when the store does not take t for its
@@ -333,6 +334,8 @@ class Osd {
   // replicas. *need: for submit_write().
   // dropped: what becomes of it without room (PeerRoom::check()).
   enum class Room { kYes, kNoneHere, kNoPeer, kTooLarge };
+  void log_no_room(PG* pg, const hobject_t& oid, uint64_t need, bool here, bool dropped);
+  NowAndThen no_room_said_;
   rt::Task<Room> room_for_write(spg_t spg, epoch_t interval, hobject_t oid, ObjectStore::Transaction& t,
                                 bool dropped, store::Need* need);
   rt::Task<int> do_ops(PG& pg, MOSDOp& op, std::shared_ptr<net::Msgr2Conn> conn, WriteOut* out);

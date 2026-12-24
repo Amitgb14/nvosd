@@ -369,7 +369,7 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
       if (p.soid == o) mine.push_back(p);
     if (version && !mine.empty() && !is_absent(mine.back())) {
       replace_data(mine.back(), coll_t(pgid_), ghobject_t(o, ghobject_t::NO_GEN, pgid_.shard), t);
-      const int r = co_await room_for_push(osd->store(), t, [osd] { return osd->leave_free(); }, live);
+      const int r = co_await room_for_push(osd->store(), t, [osd] { return osd->leave_free(For::kPush); }, live);
       if (r == -ENOSPC) co_return r;
       if (r < 0 || !live()) co_return -EAGAIN;
     } else {

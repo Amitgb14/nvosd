@@ -251,6 +251,35 @@ TEST(PeerRoom, ALargeWriteDoesNotGo) {
 }
 
 // What becomes of a write without room, and who says that it is full.
+// For the log: who has the least room.
+TEST(PeerRoom, Least) {
+  PeerRoom<int> p;
+  const PeerRoom<int>::Time t0{};
+  EXPECT_FALSE(p.least());
+  p.told(1, 0, t0);  // an older build: says nothing
+  EXPECT_FALSE(p.least());
+  p.told(2, nvosd::osd::room_to_result(30 * kMiB), t0);
+  p.told(3, nvosd::osd::room_to_result(15 * kMiB), t0);
+  EXPECT_EQ(p.least(), std::pair(3, 15 * kMiB));
+  p.told(2, nvosd::osd::room_to_result(0), t0);
+  EXPECT_EQ(p.least(), std::pair(2, uint64_t(0)));
+  p.clear();
+  EXPECT_FALSE(p.least());
+}
+
+TEST(NowAndThen, Counts) {
+  nvosd::osd::NowAndThen n;
+  const std::chrono::steady_clock::time_point t0{};  // (the clock's start is a time like any other)
+  const auto every = n.kEvery;
+  EXPECT_EQ(n.next(t0), 0u);
+  EXPECT_FALSE(n.next(t0));
+  EXPECT_FALSE(n.next(t0 + every - std::chrono::nanoseconds(1)));
+  EXPECT_EQ(n.next(t0 + every), 2u);
+  EXPECT_FALSE(n.next(t0 + every));
+  EXPECT_EQ(n.next(t0 + 100 * every), 1u);
+  EXPECT_EQ(n.next(t0 + 101 * every), 0u);
+}
+
 TEST(PeerRoom, NoRoom) {
   using nvosd::FullAction;
   using nvosd::osd::no_room;

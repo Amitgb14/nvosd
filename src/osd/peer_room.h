@@ -31,6 +31,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <utility>
 
 #include "osd/full_state.h"
 #include "rt/task.h"
@@ -120,9 +121,15 @@ class Promises {
 
 // What all others leave free in a store for the writes that its PGs' primaries
 // send: one usual write from every PG, and what they were promised.
+// Clients' writes leave the room for a second copy of a large PG log too
+// (kept_for_logs()). Recovery does not: what is missing makes the log large, and only
+// recovery makes it shorter.
+enum class For { kClient, kPush };
 template <typename Store>
-uint64_t leave_free(const Store& s, double failsafe, size_t pgs, uint64_t promised) {
-  return uint64_t((1 - room_end(failsafe, s.data_size(), s.slack(), pgs)) * double(s.data_size())) + promised;
+uint64_t leave_free(const Store& s, double failsafe, size_t pgs, uint64_t promised, For who = For::kPush,
+                    uint64_t for_logs = 0) {
+  return uint64_t((1 - room_end(failsafe, s.data_size(), s.slack(), pgs)) * double(s.data_size())) + promised +
+         (who == For::kClient ? for_logs : 0);
 }
 // The need of a write that leaves so many bytes free.
 template <typename Need>
@@ -240,6 +247,14 @@ class PeerRoom {
   void leave_line(uint64_t place) { line_.erase(place); }
   bool first_in_line(uint64_t place) const { return line_.empty() || *line_.begin() == place; }
 
+  // The peer that said it has the least room, and how much; none if none said.
+  std::optional<std::pair<Peer, uint64_t>> least() const {
+    std::optional<std::pair<Peer, uint64_t>> r;
+    for (auto& [p, s] : peers_)
+      if (s.heard && s.says && (!r || s.room < r->second)) r = {p, s.room};
+    return r;
+  }
+
   bool idle() const {
     return std::all_of(peers_.begin(), peers_.end(), [](auto& p) { return p.second.n == 0; });
   }
@@ -263,6 +278,25 @@ class PeerRoom {
   std::map<Peer, State> peers_;
   std::set<uint64_t> line_;
   uint64_t last_place_ = 0;
+};
+
+// For a line of the log that may be due thousands of times a second.
+class NowAndThen {
+ public:
+  static constexpr auto kEvery = std::chrono::seconds(30);
+  // Due now? Then how many were left out since the last one.
+  std::optional<uint64_t> next(std::chrono::steady_clock::time_point now) {
+    if (last_ && now - *last_ < kEvery) {
+      ++left_out_;
+      return std::nullopt;
+    }
+    last_ = now;
+    return std::exchange(left_out_, 0);
+  }
+
+ private:
+  std::optional<std::chrono::steady_clock::time_point> last_;
+  uint64_t left_out_ = 0;
 };
 
 }  // namespace nvosd::osd

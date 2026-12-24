@@ -35,6 +35,14 @@ inline uint64_t room_for_log(const PGLog& pglog, uint64_t max_record) {
   return bytes <= max_record ? 0 : 3 * bytes;
 }
 
+// What to keep free of a store of `size` bytes, for the largest of these (one is
+// written at a time): at most half of it.
+inline uint64_t kept_for_logs(const std::map<spg_t, uint64_t>& rooms, uint64_t size) {
+  uint64_t most = 0;
+  for (auto& [pg, room] : rooms) most = std::max(most, room);
+  return std::min(most, size / 2);
+}
+
 // The store commits in the order it is called, so usually a transaction just
 // starts. While a large one of the PG runs, those after it wait, or they would
 // be in the store before it. Other PGs do not wait.

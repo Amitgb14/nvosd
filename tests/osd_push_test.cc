@@ -600,6 +600,41 @@ rt::Task<int> store_small(Store& s, const PushOp& p, std::function<bool()> live)
 // Pushes of any size, by the thousand, to a store with no room: each is refused
 // with the old object as it was. They take nothing of what is kept for deletes
 // and for the writes that the PG log has.
+// On a full store those that wait for their turn are refused with the first one,
+// not each after a wait of its own.
+TEST_F(PushTest, ThoseInLineAreRefusedTogether) {
+  run([&](Store& s) -> rt::Task<void> {
+    rt::Mutex turn;
+    const auto wait = std::chrono::milliseconds(600);
+    std::vector<rt::Clock::duration> took;
+    const auto began = rt::Clock::now();
+    rt::WaitGroup g;
+    g.add(4);
+    for (int i = 0; i < 4; ++i)
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        const PushOp p = large(obj("o" + std::to_string(i)), 14, 1);
+        std::vector<ceph::os::Transaction> before;
+        std::vector<hobject_t> temps;
+        ceph::os::Transaction last;
+        EXPECT_TRUE(place_pushes({&p}, kColl, shard_id_t::NO_SHARD, kMaxClientRecord, s.max_record(), &before, &temps, &last));
+        const auto left = co_await wait_for_turn(turn, wait);
+        EXPECT_LE(left, wait);
+        EXPECT_GE(left.count(), 0);
+        // (No room: all of the store is to stay free.)
+        EXPECT_EQ(co_await store_pieces(s, std::move(before), std::move(temps), [&] { return s.data_size(); },
+                                        [] { return true; }, left), -ENOSPC);
+        turn.unlock();
+        took.push_back(rt::Clock::now() - began);
+        g.done();
+      });
+    co_await g.wait();
+    EXPECT_GE(took.front(), wait);                                        // the first one has its time
+    EXPECT_LT(took.back(), wait + std::chrono::milliseconds(500));        // 2.4 s one by one
+    EXPECT_EQ((co_await wait_for_turn(turn, wait)).count() > 0, true);    // free again, with all its time
+    turn.unlock();
+  }, 64 * kMiB);
+}
+
 TEST_F(PushTest, NoRoomForASmallOne) {
   run([&](Store& s) -> rt::Task<void> {
     auto yes = [] { return true; };

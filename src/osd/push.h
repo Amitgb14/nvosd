@@ -93,6 +93,10 @@ rt::Task<int> store_pieces(store::Store& store, std::vector<ceph::os::Transactio
                            std::vector<hobject_t> temps, Leave leave, std::function<bool()> live,
                            std::chrono::milliseconds wait = kPromised);
 
+// Waits for that turn: `turn` is locked then. What is left of `wait`, to go on with:
+// so those that wait behind one without room are refused with it, not one by one.
+rt::Task<std::chrono::milliseconds> wait_for_turn(rt::Mutex& turn, std::chrono::milliseconds wait = kPromised);
+
 // Removes them again, when the transaction that was to put them in place (*t of
 // place_pushes) was refused.
 rt::Task<int> remove_pieces(store::Store& store, std::vector<hobject_t> temps);

@@ -818,9 +818,7 @@ void Osd::keep_room_for_logs() {
     if (room) large_logs_[it->first] = room;
     else large_logs_.erase(it->first);
   }
-  uint64_t most = 0;
-  for (auto& [id, room] : large_logs_) most = std::max(most, room);
-  store_->keep_free(most);
+  for_logs_ = kept_for_logs(large_logs_, store_->data_size());
 }
 
 // Core 0, every second: the OSD's PG and OSD stats, for the mgr.
@@ -2032,40 +2030,37 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     again();
     co_return;
   }
-  // The last time it waited, if it needs no room.
+  // Room for it, here and on the replicas, before the PG log has it: from then
+  // on every one of them must commit it. No wait from there to submit_write.
+  store::Need need;
+  Room got = Room::kYes;
+  if (r >= 0 && w.writes) {
+    const bool dropped = no_room(false, false, cct_->_conf->osd_failsafe_full_ratio, op->get_flags()).action ==
+                         nvosd::FullAction::kDrop;
+    got = co_await room_for_write(spg, interval, oid, w.t, dropped, &need);
+  }
+  // The last time it waited before its write is in the log.
   if (accepted->stopped()) {
     unlock_obj(oid, l);
     stop("while it ran");
     co_return;
   }
-  // Room for it, here and on the replicas, before the PG log has it: from then
-  // on every one of them must commit it. No wait from there to submit_write.
-  store::Need need;
-  if (r >= 0 && w.writes) {
-    const bool dropped = no_room(false, false, cct_->_conf->osd_failsafe_full_ratio, op->get_flags()).action ==
-                         nvosd::FullAction::kDrop;
-    const Room got = co_await room_for_write(spg, interval, oid, w.t, dropped, &need);
-    // The last time it waited before its write is in the log.
-    if (accepted->stopped()) {
+  if (got != Room::kYes) {
+    const bool only_large = got == Room::kTooLarge || !store_->could_fit(need) ||
+                            (got == Room::kNoneHere && need.size() > kPeerWrite && has_usual_room());
+    const NoRoom no = no_room(got == Room::kNoneHere, only_large, cct_->_conf->osd_failsafe_full_ratio,
+                              op->get_flags());
+    const bool drop = no.action == nvosd::FullAction::kDrop;
+    log_no_room(find_pg(spg), oid, need.size(), got == Room::kNoneHere, drop);
+    if (no.say_full) say_full();
+    if (drop) {
+      ++stats_.failsafe_drops;
+      OPTRACE(op, "dropped: no room");
+      drop_write(spg, oid, c, *op);
       unlock_obj(oid, l);
-      stop("while it ran");
       co_return;
     }
-    if (got != Room::kYes) {
-      const bool only_large = got == Room::kTooLarge || !store_->could_fit(need) ||
-                              (got == Room::kNoneHere && need.size() > kPeerWrite && has_usual_room());
-      const NoRoom no = no_room(got == Room::kNoneHere, only_large, cct_->_conf->osd_failsafe_full_ratio,
-                                op->get_flags());
-      if (no.say_full) say_full();
-      if (no.action == nvosd::FullAction::kDrop) {
-        ++stats_.failsafe_drops;
-        OPTRACE(op, "dropped: no room");
-        drop_write(spg, oid, c, *op);
-        unlock_obj(oid, l);
-        co_return;
-      }
-      r = -ENOSPC;
-    }
+    r = -ENOSPC;
   }
   eversion_t v(epoch(), w.user_version);
   version_t uv = w.user_version;
@@ -2167,9 +2162,9 @@ int32_t Osd::room_result(spg_t pgid) {
   return room_to_result(share);
 }
 
-uint64_t Osd::leave_free(bool quick) {
+uint64_t Osd::leave_free(For who, bool quick) {
   return osd::leave_free(*store_, nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio), pgs_.size(),
-                         quick ? promises_.at_most() : promises_.sum(rt::Clock::now()));
+                         quick ? promises_.at_most() : promises_.sum(rt::Clock::now()), who, for_logs_);
 }
 
 bool Osd::has_usual_room() const {
@@ -2185,6 +2180,24 @@ bool Osd::backfill_full(uint64_t more) const {
 }
 
 // (kYes also when the PG has changed: what follows looks at that.)
+// Why a client's write does not go: what it needs, and what there is.
+void Osd::log_no_room(PG* pg, const hobject_t& oid, uint64_t need, bool here, bool dropped) {
+  const auto n = no_room_said_.next(rt::Clock::now());
+  if (!n) return;
+  const auto kib = [](uint64_t bytes) { return std::to_string((bytes + 1023) / 1024) + " KiB"; };
+  std::ostringstream o;
+  o << "osd." << whoami() << ": no room for a write to " << oid.oid.name.substr(0, 100) << " (pool " << oid.pool
+    << "), which needs " << kib(need) << ": ";
+  const auto least = pg && !here ? pg->least_room() : std::nullopt;
+  if (least) o << "osd." << least->first.osd << " has room for " << kib(least->second) << " at once from pg " << pg->pgid();
+  else if (here) o << "the store here is " << int(100 * store_->fullness()) << "% full, and "
+                   << kib(leave_free(For::kClient)) << " of it are kept";
+  else o << "a replica has none";
+  o << (dropped ? ". It waits for the full flag" : ". Refused with ENOSPC");
+  if (*n) o << " (" << *n << " more since the last such line)";
+  std::cerr << o.str() << std::endl;
+}
+
 rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t oid, ObjectStore::Transaction& t,
                                         bool dropped, store::Need* need) {
   using Go = PeerRoom<pg_shard_t>::Go;
@@ -2199,11 +2212,11 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
   need->set_log(pg->log_to_trim());
   std::optional<rt::Clock::time_point> until;
   auto own = [&] {
-    return own_room(*store_, *need, [this] { return leave_free(); }, rt::Clock::now(), &until,
+    return own_room(*store_, *need, [this] { return leave_free(For::kClient); }, rt::Clock::now(), &until,
                     [&](std::chrono::milliseconds d) { return reactor_.sleep_for(d); });
   };
   // Nearly always: plenty.
-  if (store_->has_room(beside(*need, leave_free(true))) &&
+  if (store_->has_room(beside(*need, leave_free(For::kClient, true))) &&
       (need->frees() || pg->peers_have_room(oid, need->size(), dropped, &place) == Go::kYes))
     co_return Room::kYes;
   // (In another interval the line is a new one.)

@@ -14,7 +14,9 @@
 #include "common/ceph_context.h"
 #include "common/dout.h"
 #include "osd/PGLog.h"
+#include "osd/peer_room.h"
 #include "osd/pg_commits.h"
+#include "osd/push.h"
 #include "rt/reactor.h"
 #include "store/ceph_txn.h"
 #include "store/staged.h"
@@ -603,17 +605,23 @@ TEST_P(StagedFullTest, SecondCopy) {
     }
     const uint64_t room = osd::room_for_log(log, s->max_record());
     EXPECT_GT(room, 0u);
+    EXPECT_EQ(osd::kept_for_logs({{kPg, room}}, s->data_size()), room);
     EXPECT_EQ(co_await store::commit_staged(*s, log_txn(entries, 3000, entries / 2, "old"), staged()), 0);
-    const double before = s->fullness();
-    if (kept) s->keep_free(room);
-    EXPECT_EQ(s->fullness() > before, kept);
+    // As the OSD does it for its own clients, and for recovery.
+    auto leave = [&](osd::For who) { return osd::leave_free(*s, 0.97, 1, 0, who, kept ? room : 0); };
     int n = 0;
     for (int r = 0; r == 0; ++n) {
       Txn t;
       t.write(obj("fill" + std::to_string(n)), 0, bl(std::string(1 << 20, 'f')));
       const store::Need need = co_await s->need(t);
-      if ((r = co_await s->admit(need)) == 0) r = co_await s->commit(std::move(t));
+      if ((r = co_await s->admit(osd::beside(need, leave(osd::For::kClient)))) == 0) r = co_await s->commit(std::move(t));
     }
+    // Clients stop here, recovery must not: only it makes such a log shorter.
+    ObjectStore::Transaction push;
+    ceph::bufferlist data = bl(std::string(4 << 20, 'p'));
+    push.write(kColl, ghobject_t(obj("push")), 0, data.length(), data);
+    EXPECT_FALSE(osd::room_now(*s, push, leave(osd::For::kClient)));
+    EXPECT_EQ(osd::room_now(*s, push, leave(osd::For::kPush)), kept);
     const int r = co_await store::commit_staged(*s, log_txn(entries, 3000, entries / 2, "new"), staged());
     std::cout << entries << " entries, " << (room >> 20) << " MiB kept: " << n << " MiB of fills, then " << r << std::endl;
     EXPECT_EQ(r, kept ? 0 : -ENOSPC);
@@ -627,39 +635,14 @@ TEST_P(StagedFullTest, SecondCopy) {
 INSTANTIATE_TEST_SUITE_P(Entries, StagedFullTest,
                          ::testing::Combine(::testing::Values(7000, 10000), ::testing::Bool()));
 
-TEST_F(StagedTest, KeepFree) {
-  opts.log_size = 64 << 20;
-  run([&]() -> rt::Task<void> {
-    auto s = co_await make(256 << 20);
-    const double empty = s->fullness();
-    const uint64_t size = s->data_size(), slack = s->slack();
-    s->keep_free(0);
-    EXPECT_EQ(s->fullness(), empty);
-    s->keep_free(1);
-    EXPECT_NEAR(s->fullness(), empty + 4096. / size, 1e-9);
-    s->keep_free(16 << 20);
-    EXPECT_NEAR(s->fullness(), empty + double(16 << 20) / size, 1e-6);
-    s->keep_free(UINT64_MAX / 2);  // more than there is: half
-    EXPECT_NEAR(s->fullness(), empty + 0.5, 1e-4);
-    EXPECT_EQ(s->slack(), slack);  // none of it is for those that nobody can refuse
-    int n = 0;
-    for (;; ++n) {
-      Txn t;
-      t.write(obj("f" + std::to_string(n)), 0, bl(std::string(1 << 20, 'f')));
-      if (co_await s->admit(co_await s->need(t)) != 0) break;
-      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
-    }
-    EXPECT_LT(n, 128);
-    EXPECT_GT(n, 64);
-    Txn rm;  // deletes go in
-    rm.remove(obj("f0"));
-    EXPECT_TRUE(s->has_room(co_await s->need(rm)));
-    s->keep_free(0);
-    Txn t;
-    t.write(obj("more"), 0, bl(std::string(1 << 20, 'f')));
-    EXPECT_TRUE(s->has_room(co_await s->need(t)));
-    co_await s->close();
-  });
+TEST(PgCommits, KeptForLogs) {
+  const spg_t a(pg_t(1, 1)), b(pg_t(2, 1));
+  EXPECT_EQ(osd::kept_for_logs({}, 800), 0u);
+  EXPECT_EQ(osd::kept_for_logs({{a, 1}}, 0), 0u);
+  EXPECT_EQ(osd::kept_for_logs({{a, 99}}, 800), 99u);
+  EXPECT_EQ(osd::kept_for_logs({{a, 60}, {b, 70}}, 800), 70u);  // the largest: one at a time
+  EXPECT_EQ(osd::kept_for_logs({{a, 400}}, 800), 400u);
+  EXPECT_EQ(osd::kept_for_logs({{a, 401}, {b, UINT64_MAX}}, 800), 400u);  // half at most
 }
 
 // room_for_log(): only for a log that does not fit in one record.
@@ -702,6 +685,18 @@ TEST_F(StagedTest, OthersLeaveRoomForThoseThatWait) {
       t.write(obj("w" + std::to_string(n++)), 0, bl(std::string(4 << 20, 'w')));
       return t;
     };
+    // How much a clone takes is not known without the index: it does not count, or
+    // nobody would be let in, not even a delete.
+    {
+      ObjectStore::Transaction t;
+      t.clone(kColl, ghobject_t(obj("w")), ghobject_t(obj("clone")));
+      auto e = s->announce(store::need_at_most(t));
+      EXPECT_FALSE(e);
+      Txn w = write(), rm;
+      rm.remove(obj("none"));
+      EXPECT_TRUE(s->has_room(co_await s->need(w)));
+      EXPECT_TRUE(s->has_room(co_await s->need(rm)));
+    }
     c.start(a, true, []() -> rt::Task<void> { co_return; });  // runs until large_done()
     int waiting = 0, others = 0;
     for (; waiting < 20; ++waiting) {
