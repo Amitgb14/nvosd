@@ -95,6 +95,13 @@ void MonSession::subscribe_osdmap(epoch_t from) {
   if (monc_.sub_want("osdmap", from, 0)) monc_.renew_subs();
 }
 
+void MonSession::resubscribe_osdmap(epoch_t have) {
+  if (!started_) return;
+  monc_.sub_unwant("osdmap");
+  monc_.sub_want("osdmap", have, 0);
+  monc_.renew_subs();
+}
+
 void MonSession::got_osdmap(epoch_t e) { monc_.sub_got("osdmap", e); }
 
 void MonSession::newest_osdmap(std::function<void(std::optional<uint64_t>)> fn) {

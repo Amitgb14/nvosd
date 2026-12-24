@@ -2,6 +2,17 @@
 
 namespace nvosd::osd {
 
+bool MapBuilder::good(const ceph::bufferlist& full, epoch_t e) {
+  try {
+    OSDMap m;
+    ceph::bufferlist bl = full;
+    m.decode(bl);
+    return m.get_epoch() == e;
+  } catch (const ceph::buffer::error&) {
+    return false;
+  }
+}
+
 MapBuilder::Built MapBuilder::build(StoredMapRef prev, const Maps& fulls, const Maps& incs, epoch_t only_full) {
   Built out;
   if (!prev && fulls.empty()) return out;

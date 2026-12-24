@@ -126,6 +126,7 @@ rt::Task<int> MapStore::commit(store::Txn t, epoch_t newest) {
     x.touch(kPartsOid);
     x.touch(kOldOid);
     if (!marked_) x.omap_setkeys(kOldOid, {{kFormat, marker()}});
+    if (!stray_.empty()) x.omap_rmkeyrange(kPartsOid, stray_ + ".", stray_ + "/");
     return trim(x, newest, kept);
   };
   store::Txn first = t;
@@ -138,6 +139,7 @@ rt::Task<int> MapStore::commit(store::Txn t, epoch_t newest) {
   }
   if (r < 0) co_return r;
   marked_ = true;
+  stray_.clear();
   dropped(base);
   co_return 0;
 }
@@ -153,7 +155,7 @@ rt::Task<int> MapStore::make_room(epoch_t newest) {
 
 // One that has a commit of its own (its pieces: several, the entry in the last).
 // 1: stored, 0: put off, else -errno.
-rt::Task<int> MapStore::put_large(bool full, epoch_t e, ceph::bufferlist bytes, bool may_put_off) {
+rt::Task<int> MapStore::put_large(bool full, epoch_t e, ceph::bufferlist bytes, NoRoom how) {
   const std::string k = key(full, e);
   Entry en{kData, bytes.length(), bytes.crc32c(-1)};
   auto& entries = of(full);
@@ -167,9 +169,11 @@ rt::Task<int> MapStore::put_large(bool full, epoch_t e, ceph::bufferlist bytes, 
   int r = -ENOSPC;
   if (t.record_bound() + (64 << 10) <= store_.max_record() && store_.has_room(co_await store_.need(t)))
     r = co_await commit(std::move(t), e);
-  if (r == -ENOSPC && may_put_off) co_return 0;
+  if (r == -ENOSPC && (how == NoRoom::kPutOff || (how == NoRoom::kPiecesIfRoom && !pieces_leave_room(bytes.length()))))
+    co_return 0;
   if (r == -ENOSPC) {
     en.form = kParts;
+    if (stray_ == k) stray_.clear();  // (the first piece removes them)
     const uint32_t piece = inline_max();
     // What is there of it under this name, half written or being replaced, goes
     // with the first piece; its entry too, so no crash leaves one with
@@ -185,53 +189,94 @@ rt::Task<int> MapStore::put_large(bool full, epoch_t e, ceph::bufferlist bytes, 
       ceph::bufferlist b;
       b.substr_of(bytes, at, std::min(piece, bytes.length() - at));
       p.omap_setkeys(kPartsOid, {{part_key(k, n), std::move(b)}});
-      if (r = co_await commit(std::move(p), e ? e - 1 : 0); r < 0) co_return r;
+      if (r = co_await commit(std::move(p), e ? e - 1 : 0); r < 0) break;
       if (first) entries.erase(e);
       first = false;
     }
-    store::Txn last;
-    set_entry(last, full, e, en, nullptr);
-    r = co_await commit(std::move(last), e);
+    if (r == 0) {
+      store::Txn last;
+      set_entry(last, full, e, en, nullptr);
+      r = co_await commit(std::move(last), e);
+    }
+    if (r == -ENOSPC && !first) {
+      // What is there of it takes the room of the next maps. If it cannot go now, it
+      // goes with the next commit.
+      stray_ = k;
+      store::Txn none;
+      co_await commit(std::move(none), e ? e - 1 : 0);
+    }
   }
   if (r < 0) co_return r;
   entries[e] = en;
   co_return 1;
 }
 
-rt::Task<int> MapStore::put(std::vector<Item> items) {
-  if (!items.empty() && since_full().first + items.size() > kMost && !items.back().full) co_return -ENOSPC;
+// In one commit; if there is no room for that, in halves, down to single ones.
+rt::Task<int> MapStore::put_small(const std::vector<const Item*>& items, size_t from, size_t to) {
   store::Txn t;
-  std::vector<std::pair<const Item*, Entry>> in_t;
+  std::vector<Entry> entries;
+  for (size_t n = from; n < to; ++n) {
+    const Item& i = *items[n];
+    if (auto it = of(i.full).find(i.epoch); it != of(i.full).end()) erase(t, i.full, i.epoch, it->second);
+    entries.push_back({kInline, i.bytes.length(), i.bytes.crc32c(-1)});
+    set_entry(t, i.full, i.epoch, entries.back(), &i.bytes);
+  }
+  int r = co_await commit(std::move(t), items[to - 1]->epoch);
+  if (r == 0)
+    for (size_t n = from; n < to; ++n) of(items[n]->full)[items[n]->epoch] = entries[n - from];
+  if (r == -ENOSPC && to - from > 1) {
+    const size_t mid = from + (to - from) / 2;
+    r = co_await put_small(items, from, mid);
+    if (r == 0) r = co_await put_small(items, mid, to);
+  }
+  co_return r;
+}
+
+rt::Task<int> MapStore::put(std::vector<Item> items) {
+  std::vector<const Item*> small;
+  uint64_t bytes = 0;
   auto flush = [&]() -> rt::Task<int> {
-    if (in_t.empty()) co_return 0;
-    if (int r = co_await commit(std::exchange(t, {}), in_t.back().first->epoch); r < 0) co_return r;
-    for (auto& [i, en] : in_t) of(i->full)[i->epoch] = en;
-    in_t.clear();
-    co_return 0;
+    const int r = small.empty() ? 0 : co_await put_small(small, 0, small.size());
+    small.clear();
+    bytes = 0;
+    co_return r;
   };
   for (auto& i : items) {
-    if (i.bytes.length() > inline_max()) {
+    const bool large = i.bytes.length() > inline_max();
+    const uint64_t more = i.bytes.length() + 1024;  // (with its entry, and the removal of an old one)
+    if (large || bytes + more > store_.max_record() / 2)
       if (int r = co_await flush(); r < 0) co_return r;
-      if (int r = co_await put_large(i.full, i.epoch, i.bytes, false); r < 0) co_return r;
+    if (large) {
+      if (int r = co_await put_large(i.full, i.epoch, i.bytes, NoRoom::kPieces); r < 0) co_return r;
       continue;
     }
-    if (!in_t.empty() && t.record_bound() + i.bytes.length() > store_.max_record() / 2)
-      if (int r = co_await flush(); r < 0) co_return r;
-    if (auto it = of(i.full).find(i.epoch); it != of(i.full).end()) erase(t, i.full, i.epoch, it->second);
-    const Entry en{kInline, i.bytes.length(), i.bytes.crc32c(-1)};
-    set_entry(t, i.full, i.epoch, en, &i.bytes);
-    in_t.emplace_back(&i, en);
+    small.push_back(&i);
+    bytes += more;
   }
   co_return co_await flush();
+}
+
+// For pieces of so many bytes, and then for the incrementals until the full map is old
+// enough to be the first: only then something goes.
+bool MapStore::pieces_leave_room(uint64_t len) const {
+  const auto [n, bytes] = since_full();
+  store::Need need;
+  need.removes = true;
+  need.keys = 2 * (len / inline_max() + 1) + 8;  // (the incrementals go one next to the other)
+  need.bytes = len + kKeptNoRoom * (n ? bytes / n + 128 : 1024);
+  return store_.commit_has_room(need);
 }
 
 rt::Task<int> MapStore::put_full(epoch_t e, ceph::bufferlist bytes) {
   const unsigned n = since_full().first;
   // In pieces it costs its size in the log and the index: not with every map.
-  const bool overdue = n >= kOverdue && n % 10 == 0;
-  const int r = co_await put_large(true, e, std::move(bytes), !overdue);
-  if (r == -ENOSPC) co_return 0;  // the incrementals are there: go on until kMost
+  // (Not at certain lengths: a message may have more maps than one.)
+  const bool overdue = n >= kOverdue && (n < tried_ || n >= tried_ + kAgain);
+  if (overdue) tried_ = n;
+  const int r = co_await put_large(true, e, std::move(bytes), overdue ? NoRoom::kPiecesIfRoom : NoRoom::kPutOff);
+  if (r == -ENOSPC) co_return 0;  // the incrementals are there: go on
   if (r == 1) {
+    tried_ = 0;
     // Now there may be more to remove; if that fails, the next map does it.
     store::Txn t;
     if (int c = co_await commit(std::move(t), e); c < 0 && c != -ENOSPC) co_return c;

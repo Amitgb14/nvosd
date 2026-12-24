@@ -446,6 +446,9 @@ class Store {
   // ask need() again.
   rt::Task<int> admit(Need n);
   bool has_room(const Need& n) const;
+  // The same as commit() goes by, without what the others keep to spare. For the
+  // OSD's own, which may use the last of the room.
+  bool commit_has_room(const Need& n) const;
   // Would there be, if the store were nearly empty?
   bool could_fit(const Need& n) const;
   // Bytes that commit() takes when has_room() says no.

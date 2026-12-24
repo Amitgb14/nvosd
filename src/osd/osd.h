@@ -271,6 +271,12 @@ class Osd {
   void handle_mon_message(ceph::ref_t<Message> m);
   rt::Task<void> process_maps();
   void ask_full(epoch_t e);
+  [[noreturn]] void no_map_stored(epoch_t first, epoch_t last, int r);
+  void hold_maps(ceph::ref_t<MOSDMap> m);
+  rt::Task<int> store_full(ceph::ref_t<MOSDMap> m, epoch_t newest, ceph::bufferlist ours);
+  // Core 0: there are maps up to e that we need. They are asked for until they are here.
+  void need_maps(epoch_t e);
+  void catch_up();
   struct UpState {
     bool up = false;
     epoch_t up_epoch = 0;
@@ -367,6 +373,17 @@ class Osd {
   MapBuilder builder_;            // core 0; used on the helper
   epoch_t want_full_ = 0;         // asked for: no incremental is used for it
   uint64_t full_asked_ = 0;
+  // Maps that came while we wait for that one, for after it; past so many bytes
+  // they are dropped, and asked for again.
+  std::deque<ceph::ref_t<MOSDMap>> maps_held_;
+  uint64_t maps_held_bytes_ = 0, maps_held_max_ = 32 << 20;
+  epoch_t maps_needed_ = 0;       // see need_maps()
+  bool maps_lost_ = false;        // the monitors sent maps after ours that we do not have
+  bool maps_timer_ = false;
+  int maps_tries_ = 0;            // without a new map
+  std::optional<epoch_t> maps_asked_from_;  // the last time that they were to send again
+  rt::Clock::duration map_retry_ = std::chrono::seconds(5);
+  epoch_t their_full_ = 0;        // asked for, to be stored: see store_full()
   epoch_t refetch_from_ = 0, refetch_to_ = 0;  // see refetch_maps(); 0: nothing is damaged
   rt::Clock::duration refetch_timeout_ = std::chrono::seconds(60);  // without a new map
   epoch_t trim_lower_bound_ = 1;

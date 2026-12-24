@@ -39,6 +39,8 @@ class MapBuilder {
   // we could not read, and never fit by itself): then one full map tells again. That never holds for a map or an incremental that is damaged: each has
   // a CRC of its own, which decoding checks.
   bool checking() const { return checking_; }
+  // Is this a good full map of that epoch?
+  static bool good(const ceph::bufferlist& full, epoch_t e);
 
   std::function<void(OSDMap&)> spoil;  // tests: a wrong map in memory
 

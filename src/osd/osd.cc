@@ -392,15 +392,18 @@ rt::Task<void> Osd::process_maps() {
     map_queue_.pop_front();
     const epoch_t last = m->get_last(), oldest = m->cluster_osdmap_trim_lower_bound;
     trim_lower_bound_ = std::max(trim_lower_bound_, oldest);
-    if (want_full_ && !m->maps.contains(want_full_)) {
-      if (oldest <= want_full_) continue;  // what we asked for is still to come
-      if (m->maps.empty()) {               // the monitors no longer have it
-        ask_full(oldest);
-        continue;
-      }
+    maps_needed_ = std::max(maps_needed_, last);
+    if (their_full_ && m->maps.contains(their_full_)) {
+      if (int r = co_await store_full(m, 0, {}); r < 0 && !stopping_) no_map_stored(their_full_, their_full_, r);
+      if (stopping_) break;
+    }
+    if (want_full_ && !m->maps.contains(want_full_) && (oldest <= want_full_ || m->maps.empty())) {
+      hold_maps(m);
+      if (oldest > want_full_) ask_full(oldest);  // the monitors no longer have it
+      continue;
     }
     if (!map_ && m->maps.empty()) {
-      mon_->subscribe_osdmap(0);
+      maps_lost_ = true;
       continue;
     }
     MapBuilder::Built b;
@@ -415,18 +418,15 @@ rt::Task<void> Osd::process_maps() {
       const epoch_t first = b.maps.front()->get_epoch(), newest = b.maps.back()->get_epoch();
       if (int r = co_await map_store_->put(std::move(b.items)); r < 0) {
         if (stopping_) break;
-        std::cerr << "osd." << cfg_.whoami << ": cannot store osdmaps " << first << ".." << newest << ": "
-                  << cpp_strerror(r)
-                  << (r == -ENOSPC ? " (the store of core 0 is full to the brim, " +
-                                         std::to_string(map_store_->chain()) + " maps since the last full one)"
-                                   : std::string())
-                  << std::endl;
-        // As for a PG's commit: the store has failed. Going on would leave
-        // the OSD up on an old map, with no later one ever processed.
-        ceph_abort_msg("cannot store osdmap");
+        no_map_stored(first, newest, r);
       }
       if (stopping_) break;
-      if (want_full_ && newest >= want_full_) want_full_ = 0;
+      if (want_full_ && newest >= want_full_) {
+        want_full_ = 0;
+        map_queue_.insert(map_queue_.begin(), maps_held_.begin(), maps_held_.end());
+        maps_held_.clear();
+        maps_held_bytes_ = 0;
+      }
       update_up(*b.maps.back());
       UpState st{up_, up_epoch_, trim_lower_bound_};
       for (unsigned c = 1; c < sh_.nshards; ++c) {
@@ -437,17 +437,108 @@ rt::Task<void> Osd::process_maps() {
       after_map_core0();
       mon_->got_osdmap(map_->get_epoch());
       if (map_store_->full_due())
-        if (int r = co_await map_store_->put_full(newest, std::move(b.newest_full)); r < 0) {
-          if (stopping_) break;
-          std::cerr << "osd." << cfg_.whoami << ": cannot store the full osdmap " << newest << ": " << cpp_strerror(r)
-                    << std::endl;
-          ceph_abort_msg("cannot store osdmap");
-        }
+        if (int r = co_await store_full(nullptr, newest, std::move(b.newest_full)); r < 0 && !stopping_)
+          no_map_stored(newest, newest, r);
+      if (stopping_) break;
     }
-    if (b.need_full) ask_full(b.need_full);
-    else if (map_ && map_->get_epoch() < last && map_queue_.empty()) mon_->subscribe_osdmap(map_->get_epoch() + 1);
+    if (b.need_full) {
+      hold_maps(m);
+      // (If it is the one we wait for that is damaged, ask_full() asks again in a while.)
+      if (b.need_full != want_full_) ask_full(b.need_full);
+    } else if (epoch() < last) {
+      maps_lost_ = true;  // there is a gap before them
+    }
   }
   map_busy_ = false;
+  if (maps_lost_ || epoch() < maps_needed_) catch_up();
+}
+
+// As for a PG's commit: the store has failed. Going on would leave the OSD up on an old
+// map, with no later one ever processed.
+void Osd::no_map_stored(epoch_t first, epoch_t last, int r) {
+  std::cerr << "osd." << cfg_.whoami << ": cannot store osdmaps " << first << ".." << last << ": " << cpp_strerror(r);
+  if (r == -ENOSPC)
+    std::cerr << " (the store of core 0 is full to the brim, " << map_store_->chain() << " maps since the last full one)";
+  std::cerr << std::endl;
+  ceph_abort_msg("cannot store osdmap");
+}
+
+// A full map is due. While maps are not compared with the monitors' CRC, ours may lack
+// what we cannot decode, and later builds would start from it: then theirs is asked
+// for, and stored when it comes (in m). Ours only if theirs does not come for long.
+rt::Task<int> Osd::store_full(ceph::ref_t<MOSDMap> m, epoch_t newest, ceph::bufferlist ours) {
+  if (m) {
+    const epoch_t e = their_full_;
+    bool good = false;
+    map_helping_ = true;
+    co_await sh_.helper.run([&] { good = MapBuilder::good(m->maps.at(e), e); });
+    map_helping_ = false;
+    if (stopping_ || !good || e > epoch() || !map_store_->full_due()) co_return 0;
+    co_return co_await map_store_->put_full(e, m->maps.at(e));
+  }
+  if (builder_.checking() || map_store_->chain() >= MapStore::kOverdue) {
+    their_full_ = 0;
+    co_return co_await map_store_->put_full(newest, std::move(ours));
+  }
+  if (!their_full_ || newest >= their_full_ + MapStore::kAgain) {  // (else it is asked for, or was put off)
+    their_full_ = newest;
+    auto* req = new MMonGetOSDMap;
+    req->request_full(newest, newest);
+    mon_->send(req);
+  }
+  co_return 0;
+}
+
+void Osd::hold_maps(ceph::ref_t<MOSDMap> m) {
+  if (m->get_last() <= std::max(epoch(), want_full_)) return;
+  uint64_t bytes = 0;
+  for (auto* maps : {&m->maps, &m->incremental_maps})
+    for (auto& [e, bl] : *maps) bytes += bl.length();
+  if (maps_held_bytes_ + bytes > maps_held_max_) {
+    maps_lost_ = true;
+    return;
+  }
+  maps_held_bytes_ += bytes;
+  maps_held_.push_back(std::move(m));
+}
+
+void Osd::need_maps(epoch_t e) {
+  maps_needed_ = std::max(maps_needed_, e);
+  if (!map_busy_) catch_up();
+}
+
+// Core 0, no message at hand. Everything that leaves us without a map we know of ends here:
+// a message dropped, a gap, an op that waits for an epoch, a question to
+// the monitors for their newest one.
+void Osd::catch_up() {
+  if (stopping_ || !mon_ || want_full_) return;  // (after that one, process_maps() comes here)
+  const epoch_t have = epoch();
+  if (have && have >= maps_needed_) {
+    maps_lost_ = false;
+    return;
+  }
+  if (maps_lost_ && maps_asked_from_ != have) {
+    maps_lost_ = false;
+    maps_asked_from_ = have;
+    mon_->resubscribe_osdmap(have);
+  } else {
+    mon_->subscribe_osdmap(have ? have + 1 : 0);  // (nothing, if they are on their way)
+  }
+  if (maps_timer_) return;
+  // No new map by then: what was sent is lost.
+  maps_timer_ = true;
+  const auto wait = std::chrono::duration<float>(map_retry_).count() * float(1 << std::min(maps_tries_, 4));
+  after(wait, [this, have] {
+    maps_timer_ = false;
+    if (epoch() != have) {
+      maps_tries_ = 0;
+    } else if (!map_busy_) {
+      ++maps_tries_;
+      maps_lost_ = true;
+      maps_asked_from_.reset();
+    }
+    if (!map_busy_) catch_up();
+  });
 }
 
 // Core 0. The full map of e from the monitors, again every few seconds until it is here:
@@ -457,7 +548,7 @@ void Osd::ask_full(epoch_t e) {
   auto* req = new MMonGetOSDMap;
   req->request_full(e, e);
   mon_->send(req);
-  after(5, [this, e, n = ++full_asked_] {
+  after(std::chrono::duration<float>(map_retry_).count(), [this, e, n = ++full_asked_] {
     if (want_full_ == e && n == full_asked_) ask_full(e);
   });
 }
@@ -466,7 +557,9 @@ rt::Task<int> Osd::refetch_maps(std::string* err) {
   if (!refetch_to_) co_return 0;
   std::cerr << "osd." << cfg_.whoami << ": asking the monitors for osdmaps " << refetch_from_ << ".." << refetch_to_
             << std::endl;
-  if (map_) mon_->subscribe_osdmap(refetch_from_);
+  maps_needed_ = refetch_to_;
+  maps_lost_ = true;
+  if (map_) catch_up();
   else ask_full(refetch_from_);
   epoch_t had = 0;
   for (auto since = rt::Clock::now(); !map_ || map_->get_epoch() < refetch_to_;) {
@@ -581,12 +674,10 @@ void Osd::send_alive(epoch_t want) {
 
 void Osd::wait_for_map(epoch_t e, std::function<void()> fn) {
   waiting_for_map_.emplace(e, std::move(fn));
-  // Core 0 asks the monitors, unless it has the map (on its way to us) or
-  // is busy with maps.
+  // Core 0 asks the monitors, unless it has the map (on its way to us).
   Osd* c0 = &core0();
   auto ask = [c0, e] {
-    if (c0->map_ && c0->map_->get_epoch() < e && !c0->map_busy_ && !c0->want_full_)
-      c0->mon_->subscribe_osdmap(c0->map_->get_epoch() + 1);
+    if (c0->epoch() < e) c0->need_maps(e);
   };
   if (c0 == this) ask();
   else c0->post(ask);
@@ -635,7 +726,7 @@ rt::Task<void> Osd::boot_loop() {
       mon_->newest_osdmap([this, state](std::optional<uint64_t> newest) {
         switch (boot_retry_.answered(state(), newest)) {
           case BootRetry::Next::kNothing: break;
-          case BootRetry::Next::kGetMaps: mon_->subscribe_osdmap(map_ ? map_->get_epoch() + 1 : 0); break;
+          case BootRetry::Next::kGetMaps: need_maps(newest.value_or(0)); break;
           case BootRetry::Next::kBoot: send_boot(); break;
         }
       });

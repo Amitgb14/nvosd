@@ -37,10 +37,12 @@ class MapStore {
   static constexpr epoch_t kKept = 200;
   static constexpr epoch_t kKeptNoRoom = 80;   // when not even an incremental fits
   // Incrementals since the last full map: at so many (or when they are larger than
-  // it) the next one is due; if there is no room it is put off. At kOverdue it
-  // goes in pieces into the last of the room, and at kMost, if that never
-  // worked, put() fails: a start would have to read them all.
-  static constexpr unsigned kDue = 50, kOverdue = 250, kMost = 1000;
+  // it) the next one is due; if there is no room it is put off. From kOverdue on it
+  // goes in pieces into the last of the room, if they leave enough for the
+  // incrementals until it lets older ones go; tried again once there are kAgain
+  // more. The chain has no limit of its own: OSDs have chains of about the same
+  // length, and would all stop at it.
+  static constexpr unsigned kDue = 50, kOverdue = 250, kAgain = 10;
 
   explicit MapStore(store::Store& s) : store_(s) {}
 
@@ -60,11 +62,12 @@ class MapStore {
     ceph::bufferlist bytes;
   };
   // Stores the next epochs, oldest first: in one commit, or, if that is too much
-  // for a log record, in several, each of which leaves a whole chain. What is
+  // for a log record or for the room, in several, each of which leaves a whole
+  // chain. -ENOSPC: not even one fits. What is
   // there of an epoch is replaced. Removes what is no longer needed.
   rt::Task<int> put(std::vector<Item> items);
   // Is a full map due? Then put_full() with that of the newest epoch, whose
-  // incremental is stored. 1: stored, 0: put off, else -errno.
+  // incremental is stored, or of one shortly before. 1: stored, 0: put off, else -errno.
   bool full_due() const;
   rt::Task<int> put_full(epoch_t e, ceph::bufferlist bytes);
 
@@ -95,12 +98,18 @@ class MapStore {
   void dropped(epoch_t base);
   rt::Task<int> commit(store::Txn t, epoch_t newest);
   rt::Task<int> make_room(epoch_t newest);
-  rt::Task<int> put_large(bool full, epoch_t e, ceph::bufferlist bytes, bool may_put_off);
+  // No room for data: in pieces; put off; or in pieces if that leaves room.
+  enum class NoRoom { kPieces, kPutOff, kPiecesIfRoom };
+  rt::Task<int> put_large(bool full, epoch_t e, ceph::bufferlist bytes, NoRoom how);
+  rt::Task<int> put_small(const std::vector<const Item*>& items, size_t from, size_t to);
+  bool pieces_leave_room(uint64_t len) const;
   rt::Task<int> read(bool full, epoch_t e, ceph::bufferlist* out);
 
   store::Store& store_;
   Entries fulls_, incs_;
   std::map<std::string, ceph::bufferlist> small_;  // the values, while load() runs
+  unsigned tried_ = 0;   // the chain at the last try in pieces
+  std::string stray_;    // the key of pieces to be removed: they did not all fit
   bool marked_ = false;                            // the older builds' object has the key "format"
 };
 
