@@ -7,15 +7,16 @@
 #           back out of use: it has the only copy of some, and old ones of others
 #   again   an OSD goes out and in, again and again while its PGs still move: old
 #           copies are in use again
-#   killed  SIGKILL of all OSDs, eight times, while PGs move
+#   killed  SIGKILL of all OSDs, ten times, while PGs move: four times by recovery,
+#           then by backfill (the OSDs keep the options for short PG logs after)
 # After each: the stores have the copies that the map wants, and no others, of
 # every pool of the cluster, and every object can be read and is as written.
-# About four minutes.
+# About six minutes.
 #   scripts/stray-check.sh [moved|away|again|killed|all]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
-[[ $WHAT =~ ^(moved|away|again|killed|all)$ ]] || { sed -n '2,15p' "$0"; exit 2; }
+[[ $WHAT =~ ^(moved|away|again|killed|all)$ ]] || { sed -n '2,16p' "$0"; exit 2; }
 D=${NVOSD_CLUSTER:-build/cluster}
 T=$(mktemp -d)
 FAST=(--osd-heartbeat-interval 1 --osd-heartbeat-grace 6)
@@ -142,7 +143,18 @@ fi
 
 if [[ $WHAT == all || $WHAT == killed ]]; then
   before=0 after=0
-  for i in 1 2 3 4 5 6 7 8; do
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    if ((i == 5)); then
+      # Until now a PG's log had all its objects: moves were recovery. With short
+      # logs, which need writes to get so, they are backfills.
+      for o in "${OSDS[@]}"; do c osd in "$o" 2>/dev/null; done
+      wait_clean "killed, long logs"
+      each stop
+      FAST+=(--osd-min-pg-log-entries 100 --osd-max-pg-log-entries 100 --osd-pg-log-trim-min 10)
+      each start
+      wait_clean "killed, short logs"
+      for s in 1 2 3; do R -p stray$s bench 3 write -b 4096 -t 16 --run-name short >/dev/null 2>&1 || fail "killed: writes"; done
+    fi
     c osd in "${OSDS[(i + 2) % 3]}" 2>/dev/null; c osd out "${OSDS[i % 3]}" 2>/dev/null
     sleep "$((RANDOM % 4)).$((RANDOM % 9 + 1))"
     for o in "${OSDS[@]}"; do kill -9 "$(cat "build/osd$o.pid")"; done
@@ -154,8 +166,8 @@ if [[ $WHAT == all || $WHAT == killed ]]; then
   done
   for o in "${OSDS[@]}"; do c osd in "$o" 2>/dev/null; done
   wait_clean "killed"
-  echo "     PGs moved before a kill: $before; that a kill had left to move: $after"
-  ((before > 0 && after > 0)) || fail "killed: no kill was in the middle of the moves"
+  echo "     backfills done before a kill: $before; that a kill had left to do: $after"
+  ((before > 0 && after > 0)) || fail "killed: no kill was in the middle of the backfills"
   checked "killed"
 fi
 echo "stray check passed"
