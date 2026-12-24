@@ -56,30 +56,36 @@ kill_it() {
   wait "$starter" || true
 }
 # Until osd.$1, just launched, writes a large PG log (did=log), or is active in the test
-# pool's PG without one (did=active). Not by a time: a busy host is slow.
+# pool's PG without one (did=active). Not by a time: a busy host is slow. The monitor
+# is asked beside this, as the steps count milliseconds from the log's begin.
 logs_or_active() {
-  local end=$((SECONDS + 60))
+  local end=$((SECONDS + 60)) asked=
   while ((SECONDS < end)); do
-    for _ in $(seq 100); do
-      grep -q 'in several transactions' "build/osd$1.log" && { did=log; return; }
-      sleep 0.005
-    done
-    alive "$1" || fail "$2: osd.$1 stopped: $(grep -m1 'commit failed' "build/osd$1.log")"
-    active_with "$1" || continue
-    did=active
-    ! grep -q 'in several transactions' "build/osd$1.log" || did=log
-    return
+    if grep -q 'in several transactions' "build/osd$1.log"; then did=log; return; fi
+    if [[ -z $asked ]]; then
+      active_with "$1" & asked=$!
+    elif ! kill -0 "$asked" 2>/dev/null; then
+      if wait "$asked"; then
+        did=active
+        ! grep -q 'in several transactions' "build/osd$1.log" || did=log
+        return
+      fi
+      asked=
+      alive "$1" || fail "$2: osd.$1 stopped: $(grep -m1 'commit failed' "build/osd$1.log")"
+    fi
+    sleep 0.005
   done
   fail "$2: osd.$1 neither wrote a large PG log nor got active within a minute: $(state || true)"
 }
 # The PG is active with osd.$1, as reported since that came up the last time.
 active_with() {
-  c osd dump -f json 2>/dev/null >build/up.json && c pg ls-by-pool $POOL -f json 2>/dev/null | python3 -I -c '
+  { c osd dump -f json; echo; c pg ls-by-pool $POOL -f json; } 2>/dev/null | python3 -I -c '
 import json, sys
 osd = int(sys.argv[1])
-o = next(o for o in json.load(open("build/up.json"))["osds"] if o["osd"] == osd)
-p = json.load(sys.stdin)["pg_stats"][0]
-sys.exit(not (o["up"] and osd in p["acting"] and p["state"].startswith("active") and int(p["reported_epoch"]) > o["up_from"]))' "$1"
+osds, pgs = [json.loads(x) for x in sys.stdin.read().split("\n") if x.strip()]
+o = next(o for o in osds["osds"] if o["osd"] == osd)
+p = pgs["pg_stats"][0]
+sys.exit(not (o["up"] and osd in p["acting"] and p["state"].startswith("active") and int(p["reported_epoch"]) > o["up_from"]))' "$1" 2>/dev/null
 }
 alive() { kill -0 "$(cat "build/osd$1.pid" 2>/dev/null)" 2>/dev/null; }
 all_up() { for o in "${OSDS[@]}"; do alive "$o" || fail "$1: osd.$o stopped: $(grep -m1 'commit failed' "build/osd$o.log")"; done; }
