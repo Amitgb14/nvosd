@@ -13,6 +13,7 @@
 #include "messages/MOSDPGRemove.h"
 #include "osd/full_state.h"
 #include "osd/osd.h"
+#include "osd/prior_version.h"
 #include "osd/strays.h"
 #include "store/ceph_txn.h"
 #include "store/store.h"
@@ -204,6 +205,9 @@ int PG::load(std::string* err) {
           return -EINVAL;
         }
         if (inf.pgid.is_no_shard()) rollback_info_trimmed_to = inf.last_update;
+        if (size_t n = correct_prior_versions(entries, inf.log_tail))
+          ldout(osd_.cct(), 1) << "corrected the prior version in " << n
+                               << " log entries of an older build" << dendl;
         PGLogAccess::log_of(pglog) =
             PGLog::IndexedLog(inf.last_update, inf.log_tail, can_rollback_to,
                               rollback_info_trimmed_to, std::move(entries), std::move(dups));
@@ -535,23 +539,24 @@ epoch_t PG::cluster_osdmap_trim_lower_bound() { return osd_.trim_lower_bound(); 
 
 namespace {
 struct LogHandler : PGLog::LogEntryHandler {
-  ObjectStore::Transaction* t;
-  coll_t cid;
-  LogHandler(ObjectStore::Transaction* t, coll_t c) : t(t), cid(c) {}
+  // Removes an object with its clones: one that came to be with a divergent
+  // write has no log entry of its own, and others come back with the head.
+  std::function<void(const hobject_t&)> remove_all;
+  explicit LogHandler(std::function<void(const hobject_t&)> r) : remove_all(std::move(r)) {}
   void rollback(const pg_log_entry_t&) override {
     ceph_abort_msg("rollback of a PG log entry: not used by replicated pools");
   }
   void rollforward(const pg_log_entry_t&) override {}
   void trim(const pg_log_entry_t&) override {}
   void trim_after_remove(const pg_log_entry_t&) override {}
-  void remove(const hobject_t& hoid) override { t->remove(cid, ghobject_t(hoid)); }
+  void remove(const hobject_t& hoid) override { remove_all(hoid); }
   void try_stash(const hobject_t&, version_t) override {}
   void partial_write(pg_info_t*, eversion_t, const pg_log_entry_t&) override {}
 };
 }  // namespace
 
 PGLog::LogEntryHandlerRef PG::get_log_handler(ObjectStore::Transaction& t) {
-  return std::make_unique<LogHandler>(&t, coll_t(pgid_));
+  return std::make_unique<LogHandler>([this, &t](const hobject_t& o) { remove_with_clones(o, t); });
 }
 
 void PG::rebuild_missing_set_with_deletes(PGLog&) {
@@ -638,7 +643,8 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
 
   std::vector<pg_log_entry_t> log;
   log.emplace_back(modify ? pg_log_entry_t::MODIFY : pg_log_entry_t::DELETE, oid, r->v,
-                   info.last_update, *uv, reqid, mtime, 0);
+                   prior_version(ps_.get_pg_log().get_log(), oid, w.existed || w.old_user_version),
+                   *uv, reqid, mtime, 0);
 
   object_stat_sum_t d;
   d.num_objects = int(w.exists) - int(w.existed);
@@ -950,6 +956,10 @@ void PG::handle_repop(ceph::ref_t<MOSDRepOp> m) {
               << std::endl;
     return;
   }
+  for (auto& e : log)
+    correct_prior_version(e, ps_.get_pg_log().get_log(), [&] {
+      return e.soid > ps_.get_info().last_backfill || osd_.store().lookup(e.soid) != nullptr;
+    });
   step(g_write_lat.rep_decode);
   ps_.update_stats([&](pg_history_t&, pg_stat_t& stats) {
     const bool backfilling = !ps_.get_info().last_backfill.is_max();

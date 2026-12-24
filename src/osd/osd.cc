@@ -37,6 +37,7 @@
 #include "osd/osd_perf_counters.h"
 #include "osd/mixed_pg.h"
 #include "osd/pg.h"
+#include "osd/prior_version.h"
 #include "osd/push.h"
 #include "osd/reply_size.h"
 #include "store/ceph_txn.h"
@@ -1924,6 +1925,10 @@ void Osd::handle_peering_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Messa
     return;
   }
   if (refuse_mixed(m->get_source().num(), *m)) return;
+  if (m->get_type() == MSG_OSD_PG_LOG) {  // (from an older build)
+    auto& log = static_cast<MOSDPGLog&>(*m).log;
+    correct_prior_versions(log.log, log.tail);
+  }
   PGPeeringEventRef evt(pm->get_event());
   run_pg_event(pm->get_spg(), std::move(evt));
 }
