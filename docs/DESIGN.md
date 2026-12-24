@@ -699,7 +699,8 @@ and the other replicas have the write by then. Hence:
   what is left. If the room is not enough all the same the OSD stops, as
   `ceph-osd` does. That takes more than some 50 PGs for each GiB of a core's store
   (the part kept for them is at most a fifth of it), its own clients that fill it,
-  and most PGs at once: seen with 100 PGs on 1 GiB, where 18 of 100 failed.
+  and most PGs at once: seen with 100 PGs on 1 GiB, where 18 of 100 failed
+  (#118).
 - **Accepted all the same**: deletes, peering and the PG log. A delete is what
   only removes: with a key or a client's attribute set as well it is a write. One
   exception: behind a dropped write of the same client to the object a delete is
