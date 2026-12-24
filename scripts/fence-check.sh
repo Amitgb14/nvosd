@@ -17,6 +17,8 @@
 #              and expired ones, on every kind of op (also nvosd-bad-client)
 #   reconnect  a client whose connections break keeps its address in watches and
 #              locks, and its lock
+#   late       the same while the write of its WATCH waits for a stalled replica:
+#              the watch stays on the new connection when it commits
 #   fanout     our own client (nvosd-bench), whose writes the replicas ack
 #   scripts/fence-check.sh [PART...]    (default: all, about three minutes)
 # Makes and deletes the pools fence and fence1 (one PG). Needs three nvosd OSDs.
@@ -37,7 +39,7 @@ clean_up() {
   rm -rf "$tmp"
 } >/dev/null 2>&1
 trap clean_up EXIT
-want=" ${*:-takeover oldlock waits listed reconnect fanout} "
+want=" ${*:-takeover oldlock waits late listed reconnect fanout} "
 failed=0
 
 for p in fence fence1; do c osd pool rm $p $p --yes-i-really-really-mean-it >/dev/null 2>&1 || true; done
@@ -51,20 +53,42 @@ for _ in $(seq 60); do
   sleep 0.5
 done
 
-# Alone: it stalls an OSD.
+clean() {
+  for _ in $(seq 60); do
+    s=$(c pg stat)
+    [[ $s =~ ^([0-9]+)\ pgs:\ ([0-9]+)\ active\+clean\; && ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]] && break
+    sleep 0.5
+  done
+}
+scrub() {  # holds the writes to the PG's few objects: its replica is stalled
+  c pg deep-scrub "$(c osd map fence1 x | sed 's/.*(\([0-9]*\.[0-9a-f]*\)) -> .*/\1/')" >/dev/null 2>&1
+  sleep 2
+}
+# nvosd-bad-client's test $1, with a replica stalled from its "ready" to its "go";
+# $2: run before it goes on.
+stalled_test() {
+  local rep w
+  rm -f "$tmp/line"
+  mkfifo "$tmp/line"
+  rep=$(c osd map fence1 x | sed 's/.*acting (\[[0-9]*,\([0-9]*\).*/\1/')
+  timeout 60 $bad "${admin[@]}" --pool fence1 --test "$1" <>"$tmp/line" >"$tmp/$1" 2>&1 & w=$!
+  said() { for _ in $(seq 100); do grep -q "^$1" "$2" && break; kill -0 $w 2>/dev/null || break; sleep 0.2; done; }
+  said ready "$tmp/$1"
+  stalled=$(<"build/osd$rep.pid")
+  kill -STOP "$stalled"
+  ${2:-true}
+  echo >"$tmp/line"
+  said go "$tmp/$1"
+  kill -CONT "$stalled"
+  stalled=
+  wait $w || failed=1
+  grep -E "^(ok|FAIL)" "$tmp/$1" || { cat "$tmp/$1"; failed=1; }
+  clean
+}
+
+# Alone: they stall an OSD.
 if [[ $want == *" waits "* ]]; then
   n=0
-  scrub() {  # holds the writes to the PG's few objects: its replica is stalled
-    c pg deep-scrub "$(c osd map fence1 x | sed 's/.*(\([0-9]*\.[0-9a-f]*\)) -> .*/\1/')" >/dev/null 2>&1
-    sleep 2
-  }
-  clean() {
-    for _ in $(seq 60); do
-      s=$(c pg stat)
-      [[ $s =~ ^([0-9]+)\ pgs:\ ([0-9]+)\ active\+clean\; && ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]] && break
-      sleep 0.5
-    done
-  }
   for how in object PG scrub; do
     for removed in kept removed; do
       n=$((n + 1))
@@ -89,21 +113,9 @@ if [[ $want == *" waits "* ]]; then
       clean
     done
   done
-  mkfifo "$tmp/line"
-  timeout 60 $bad "${admin[@]}" --pool fence1 --test pass <>"$tmp/line" >"$tmp/pass" 2>&1 & w=$!
-  said() { for _ in $(seq 100); do grep -q "^$1" "$tmp/pass" && break; kill -0 $w 2>/dev/null || break; sleep 0.2; done; }
-  said ready
-  stalled=$(<"build/osd$rep.pid")
-  kill -STOP "$stalled"
-  scrub
-  echo >"$tmp/line"
-  said go
-  kill -CONT "$stalled"
-  stalled=
-  wait $w || failed=1
-  grep -E "^(ok|FAIL)" "$tmp/pass" || { cat "$tmp/pass"; failed=1; }
-  clean
+  stalled_test pass scrub
 fi
+[[ $want == *" late "* ]] && stalled_test late
 
 # These do not disturb each other.
 parts=()

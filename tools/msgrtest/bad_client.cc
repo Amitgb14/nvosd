@@ -8,7 +8,10 @@
 //           fence (blocklists addresses in 127.0.0.8/29 for a moment), pass
 //           (what goes past a write held for a scrub: prints "ready", waits
 //           for a line until the PG's scrub holds writes, and prints "go" when
-//           the scrub may go on)
+//           the scrub may go on), late (watches whose write commits only after
+//           the client has watched again on a new connection: prints "ready",
+//           waits for a line until a replica is stalled, and prints "go" when
+//           it may go on)
 // Prints a line per check; exit status 1 if one failed.
 #include <condition_variable>
 #include <iostream>
@@ -303,7 +306,7 @@ struct BadClient {
   }
 
   // A client that gives this address as its own.
-  std::unique_ptr<Messenger> at(const std::string& address, bool lies = false) {
+  std::unique_ptr<Messenger> at(const std::string& address, bool lies = false, bool ask = true) {
     entity_addr_t a;
     a.parse(address.c_str());
     std::unique_ptr<Messenger> ms(Messenger::create(
@@ -315,6 +318,7 @@ struct BadClient {
     cct->_conf.set_val_or_die("ms_bind_before_connect", "true");  // its socket is there too
     ms->client_bind(a);
     ms->start();
+    if (!ask) return ms;
     auto o = object(name("bad"));
     if (lies) cct->_conf.set_val_or_die("ms_bind_before_connect", "false");
     auto m = msg(o, pg_of(o.get_hash()), {op(CEPH_OSD_OP_CREATE)});
@@ -430,6 +434,82 @@ struct BadClient {
     ms->wait();
   }
 
+  // A client watches, in a message that also writes, and its connection breaks
+  // before that has committed. It watches again on a new one, with the same
+  // cookie, and that is the watch it has from then on. Twice: the OSD sees the
+  // old connection close, or it does not.
+  void test_late() {
+    struct Client {
+      const char *what, *address;
+      bool closes;
+      std::unique_ptr<Messenger> first = nullptr, second = nullptr;
+      hobject_t o = {};
+      ceph_tid_t late = 0;
+    } clients[] = {{"closed", "127.0.0.9:0/81", true}, {"open", "127.0.0.9:0/82", false}};
+    auto send = [&](Messenger& ms, const hobject_t& o, std::vector<OSDOp> ops) {
+      auto m = msg(o, pg_of(o.get_hash()), std::move(ops));
+      con(ms)->send_message2(m);
+      return m->get_tid();
+    };
+    auto w = op(CEPH_OSD_OP_WATCH);
+    w.op.watch.op = CEPH_OSD_WATCH_OP_WATCH;
+    auto x = op(CEPH_OSD_OP_APPEND);
+    x.op.extent.length = 4;
+    x.indata.append("late");
+    uint64_t cookie = 20;
+    for (auto& c : clients) {
+      c.first = at(c.address);
+      c.o = object(name(std::string("badlate") + c.what));
+      result(on(c.o.oid.name, {op(CEPH_OSD_OP_CREATE)}) == 0, "late: setup");
+    }
+    std::cout << "ready" << std::endl;
+    std::string line;
+    std::getline(std::cin, line);
+    for (auto& c : clients) {
+      w.op.watch.cookie = ++cookie;
+      c.late = send(*c.first, c.o, {w, x});
+      int r = answer(c.late, 1s);
+      if (c.closes) con(*c.first)->mark_down();
+      std::this_thread::sleep_for(200ms);  // the OSD sees it
+      c.second = at(c.address, false, false);
+      const int r2 = answer(send(*c.second, c.o, {w}), 3s);
+      result(r == 1 && r2 == 0, std::string("late: ") + c.what + ": it watches on a new connection (" + std::to_string(r2) +
+                                    ") while the write of its first WATCH waits");
+    }
+    std::cout << "go" << std::endl;
+    cookie = 20;
+    for (auto& c : clients) {
+      ++cookie;
+      if (!c.closes) result(answer(c.late, 20s) == 0, "late: open: the first WATCH is done");
+      auto n = op(CEPH_OSD_OP_NOTIFY);
+      n.op.notify.cookie = 78;
+      ceph::encode(uint32_t(1), n.indata);
+      ceph::encode(uint32_t(5), n.indata);
+      ceph::encode(ceph::bufferlist(), n.indata);
+      std::this_thread::sleep_for(500ms);
+      const int r = answer(send(msgr, c.o, {n}), 20s);  // (behind the write: it reads)
+      auto e = in.wait([&](Message& m) {
+        return m.get_type() == CEPH_MSG_WATCH_NOTIFY && static_cast<MWatchNotify&>(m).opcode == CEPH_WATCH_EVENT_NOTIFY &&
+               static_cast<MWatchNotify&>(m).cookie == cookie;
+      }, 3s);
+      result(r == 0 && e && e->get_connection() == con(*c.second),
+             std::string("late: ") + c.what + ": a notify comes on the " +
+                 (!e ? "none" : e->get_connection() == con(*c.second) ? "new" : "old") + " connection");
+      auto ping = w;
+      ping.op.watch.op = CEPH_OSD_WATCH_OP_PING;
+      ping.op.watch.cookie = cookie;
+      const int p = answer(send(*c.second, c.o, {ping}), 5s);
+      result(p == 0, std::string("late: ") + c.what + ": and its ping is answered (" + std::to_string(p) + ")");
+      ping.op.watch.op = CEPH_OSD_WATCH_OP_UNWATCH;
+      send(*c.second, c.o, {ping});
+    }
+    for (auto& c : clients)
+      for (auto* ms : {c.first.get(), c.second.get()}) {
+        ms->shutdown();
+        ms->wait();
+      }
+  }
+
   // An op for a map that will never come must not wait here.
   void test_held() {
     auto o = object(name("bad"));
@@ -487,6 +567,7 @@ int main(int argc, const char** argv) {
   if (test == "held") b.test_held();
   if (test == "fence") b.test_fence();
   if (test == "pass") b.test_pass();
+  if (test == "late") b.test_late();
 
   msgr->shutdown();
   msgr->wait();

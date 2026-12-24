@@ -36,7 +36,7 @@ bool WatchRegistry::may_overtake(const hobject_t& oid, const entity_name_t& who,
 
 void WatchRegistry::apply(const OpCtx& ctx, const entity_name_t& who,
                           std::shared_ptr<net::Msgr2Conn> conn) {
-  for (auto cookie : ctx.unwatches) unwatch(ctx.oid, who, cookie);
+  for (auto cookie : ctx.unwatches) unwatch(ctx.oid, who, cookie, conn.get());
   for (auto& wc : ctx.watch_connects) connect(ctx.oid, who, wc, conn);
   // A ping (or any watch op) refreshes the watch.
   for (auto& o : ctx.m.ops)
@@ -63,14 +63,17 @@ void WatchRegistry::apply_logged(const MOSDOp& m, const hobject_t& oid, uint32_t
   for (auto& o : m.ops) {
     if (o.op.op != CEPH_OSD_OP_WATCH) continue;
     if (auto wc = registers(o.op, default_timeout)) connect(oid, m.get_source(), *wc, conn);
-    if (o.op.watch.op == CEPH_OSD_WATCH_OP_UNWATCH) unwatch(oid, m.get_source(), o.op.watch.cookie);
+    if (o.op.watch.op == CEPH_OSD_WATCH_OP_UNWATCH) unwatch(oid, m.get_source(), o.op.watch.cookie, conn.get());
   }
 }
 
-void WatchRegistry::unwatch(const hobject_t& oid, const entity_name_t& who, uint64_t cookie) {
+void WatchRegistry::unwatch(const hobject_t& oid, const entity_name_t& who, uint64_t cookie,
+                            const net::Msgr2Conn* conn) {
   auto ow = watches_.find(oid);
   if (ow == watches_.end()) return;
-  ow->second.erase({cookie, who});
+  auto it = ow->second.find({cookie, who});
+  if (it == ow->second.end() || (conn && conn->number() < it->second.conn_number)) return;
+  ow->second.erase(it);
   if (ow->second.empty()) watches_.erase(ow);
   watcher_gone(oid, {cookie, who});
 }
@@ -78,11 +81,15 @@ void WatchRegistry::unwatch(const hobject_t& oid, const entity_name_t& who, uint
 void WatchRegistry::connect(const hobject_t& oid, const entity_name_t& who, const WatchConnect& wc,
                             std::shared_ptr<net::Msgr2Conn> conn) {
   const Key k{wc.cookie, who};
+  if (!conn || conn->closed()) return;
+  if (auto ow = watches_.find(oid); ow != watches_.end())
+    if (auto it = ow->second.find(k); it != ow->second.end() && conn->number() < it->second.conn_number) return;
   Watcher& w = watches_[oid][k];
   const bool same = w.connected() && w.conn.lock() == conn;
   w.conn = conn;
+  w.conn_number = conn->number();
   w.timeout = wc.timeout;
-  w.addrs = conn ? conn->peer_ident_addrs() : entity_addrvec_t();
+  w.addrs = conn->peer_ident_addrs();
   w.last_seen = Clock::now();
   w.will_ping = wc.will_ping;
   w.closed_seen = false;

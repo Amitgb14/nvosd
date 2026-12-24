@@ -97,6 +97,9 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   // It carries a session: what is sent through its OutSession is not lost with it.
   bool lossless() const { return lossless_; }
   bool closed() const { return closed_.load(std::memory_order_relaxed); }
+  // Higher for a later one, among all of this process. A client opens a new
+  // connection only when it has given up the one before.
+  uint64_t number() const { return number_; }
   // The OSD's: this client connection is in its fan-out table (only the
   // connection's own reactor touches it).
   bool fanout_registered = false;
@@ -191,6 +194,7 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
 
   uint64_t in_seq_ = 0, out_seq_ = 0;
   const uint64_t global_seq_;  // of our attempt to connect
+  const uint64_t number_;
   bool lossless_ = false;
   std::shared_ptr<OutSession> out_;
   std::shared_ptr<InSession> in_;
