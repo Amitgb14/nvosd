@@ -312,6 +312,28 @@ TEST_F(HealthTest, ABlockedCallIsSlowAsOtherIo) {
   EXPECT_EQ(wait(100, [&] { answer(); }), P(60, Change::kUnhealthy));
 }
 
+// Busy for longer than the end, with an I/O that was answered long ago, and then nothing
+// to do: it says that it sleeps before it looks for answers. A look just then.
+TEST_F(HealthTest, ABusyCoreThatGoesToSleep) {
+  for (int busy : {20, 200}) {
+    h = Health();
+    cores_too = false;
+    cores[0] = {};
+    run[0] = 1;
+    wait(3);
+    send();
+    run[0] = 0;
+    EXPECT_EQ(wait(busy), P(busy, Change::kNone));
+    ++cores[0].loops;
+    cores[0].asleep = true;
+    EXPECT_EQ(wait(1), P(1, Change::kNone));
+    done();
+    cores[0].asleep = false;
+    run[0] = 1;
+    EXPECT_EQ(wait(100), P(100, Change::kNone));
+  }
+}
+
 // Many short calls that wait for the disk, in one pass: not a core that stands still.
 TEST_F(HealthTest, ALongPassOfBlockingCalls) {
   run[0] = 0;
@@ -390,7 +412,8 @@ TEST_F(HealthTest, OddLimits) {
 
 // ------------------------------------------- the rule against a model of an OSD
 
-// Cores that work, wait for the disk in a call, and sleep as rt::Reactor does, a disk
+// Cores that work, wait for the disk in a call, and sleep as rt::Reactor does (it says so
+// before it looks for answers, also after long work), a disk
 // that answers in any order, and looks at any time. In ms.
 struct Model {
   static constexpr int64_t T = 15'000, End = 40'000, kNever = INT64_MAX / 4;
@@ -411,6 +434,7 @@ struct Model {
   int64_t now = 1'000'000, lost = 0;  // when an I/O was lost
   IoKind lost_kind = IoKind::kRead;
   bool counted = false;  // cores that stand still
+  bool dozed = false;    // a core just went to sleep
   int64_t longest;       // a core works or waits so long at a time
   int64_t slowest;       // I/O
 
@@ -443,6 +467,11 @@ struct Model {
     c.at = Core::kWork;
     c.until = now + span(counted ? std::min(longest, T - 1500) : longest, 300);
   }
+  void sleep(Core& c) {
+    c.at = Core::kSleep;
+    c.sign.asleep = dozed = true;
+    c.until = one_in(10) ? now + any(0, 100'000) : now + any(0, 50);
+  }
   // One core until `now`; true: it went on.
   bool step(Core& c) {
     if (c.at == Core::kSleep) {
@@ -473,6 +502,11 @@ struct Model {
         } else {
           c.sign.blocked = 0;
           c.at = Core::kReap;
+          if (one_in(4)) {  // that was after it looked for answers, and the next pass has nothing to do
+            ++c.sign.loops;
+            sleep(c);
+            return false;  // (a look may come right now)
+          }
         }
         return true;
       case Core::kSubmit:
@@ -488,9 +522,7 @@ struct Model {
         std::erase_if(c.ios, [&](auto& io) { return io.due <= now; });
         show(c);
         if (one_in(5)) {
-          c.at = Core::kSleep;
-          c.sign.asleep = true;
-          c.until = one_in(10) ? now + any(0, 100'000) : now + any(0, 50);
+          sleep(c);
         } else {
           begin(c);
         }
@@ -501,9 +533,15 @@ struct Model {
     return false;
   }
   void pass(int64_t ms) {
-    for (int64_t end = now + ms; now < end; now += 10)
+    auto steps = [&] {
+      dozed = false;
       for (auto& c : cores)
         for (int n = 0; n < 5 && step(c); ++n) {}
+    };
+    for (int64_t end = now + ms; now < end; now += 10) steps();
+    // Every other time up to when a core goes to sleep: there is little time to see that.
+    if (one_in(2))
+      for (int i = 0; i < 20 && !dozed; ++i, now += 10) steps();
   }
   // From now on one I/O has no answer, ever. False: none is under way.
   bool lose() {
@@ -627,6 +665,39 @@ TEST(Say, WritesInOrderAndDoesNotWaitForLong) {
   EXPECT_EQ(got.substr(0, 14), "line 0\nline 1\n");
   EXPECT_TRUE(osd::say("and on", 10s, p.fd[1]));  // the log goes on
   EXPECT_TRUE(p.rest().ends_with("and on\n"));
+}
+// A pipe that does not block, as Ceph's log makes ours: no line is lost, nor a part of one.
+TEST(Say, ANonBlockingPipeThatIsFull) {
+  FullPipe p;
+  fcntl(p.fd[1], F_SETFL, O_NONBLOCK);
+  const std::string line(100'000, 'a');  // more than it takes
+  EXPECT_FALSE(osd::say(line, 50ms, p.fd[1]));
+  std::string got;
+  const auto end = rt::Clock::now() + 10s;
+  while (!got.ends_with("\n") && rt::Clock::now() < end) {
+    got += p.rest();
+    std::this_thread::sleep_for(1ms);
+  }
+  EXPECT_EQ(got, line + "\n");
+}
+// The log takes nothing, and the times are shorter than a wait for it: still the end.
+TEST(Say, TheWatchDoesNotWaitForTheLog) {
+  FullPipe p;
+  rt::IoSign s;  // of a core in a call that does not come back
+  s.asleep = false;
+  s.blocked = rt::IoSign::ns(rt::Clock::now());
+  std::atomic<int> ends{0};
+  auto env = osd::HealthWatch::alone("osd.0: ", [] { return Health::Limits::seconds(1, 3); }, p.fd[1]);
+  env.end = [&](const std::string&) { ++ends; };
+  const auto t0 = rt::Clock::now();
+  osd::HealthWatch w({&s}, env);
+  while (!ends && rt::Clock::now() - t0 < 10s) std::this_thread::sleep_for(10ms);
+  EXPECT_EQ(ends, 1);
+  EXPECT_GE(rt::Clock::now() - t0, 3s);
+  EXPECT_LT(rt::Clock::now() - t0, 5s);
+  EXPECT_EQ(w.times(), 1u);
+  p.rest();  // the writer of the log goes on before the pipe goes
+  EXPECT_TRUE(osd::say("done", 10s, p.fd[1]));
 }
 TEST(Say, AClosedLog) { EXPECT_TRUE(osd::say("nobody", 10s, 1000)); }
 

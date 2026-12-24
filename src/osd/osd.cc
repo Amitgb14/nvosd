@@ -70,8 +70,6 @@ std::string map_key(epoch_t e) {
 // osd_pg_epoch_persisted_max_stale (40) epochs; keep well beyond that.
 constexpr size_t kMapsKept = 200;
 
-constexpr const char* kStopping = ": stopping, after osd_op_thread_suicide_timeout";
-
 bool is_pgmeta(const hobject_t& o) { return o.pool >= 0 && o.oid.name.empty(); }
 }  // namespace
 
@@ -138,26 +136,22 @@ void OsdShared::end_mon() {
 }
 
 HealthWatch::Env OsdShared::watch_alone(CephContext* cct, int whoami) {
-  const std::string osd = "osd." + std::to_string(whoami) + ": ";
-  return {.limits =
-              [cct] {
-                return Health::Limits::seconds(cct->_conf.get_val<int64_t>("osd_op_thread_timeout"),
-                                               cct->_conf.get_val<int64_t>("osd_op_thread_suicide_timeout"));
-              },
-          .tell = [osd](const std::string& what, bool) { say(osd + what); },
-          .end = [osd](const std::string& what) { end_hung([] {}, osd + what + kStopping); }};
+  return HealthWatch::alone("osd." + std::to_string(whoami) + ": ", [cct] {
+    return Health::Limits::seconds(cct->_conf.get_val<int64_t>("osd_op_thread_timeout"),
+                                   cct->_conf.get_val<int64_t>("osd_op_thread_suicide_timeout"));
+  });
 }
 
 void OsdShared::watch(std::vector<const rt::IoSign*> cores) {
   const std::string osd = "osd." + std::to_string(cfg.whoami) + ": ";
   auto env = watch_alone(cct, cfg.whoami);
-  // The log last, and never waited for without a limit: it may be on the same disk.
+  // The log last, and not waited for: it may be on the same disk.
   env.tell = [this, osd](const std::string& what, bool bad) {
     clog(bad ? CLOG_ERROR : CLOG_INFO, osd + what);
-    say(osd + what);
+    say(osd + what, std::chrono::seconds(0));
   };
   env.end = [this, osd](const std::string& what) {
-    const std::string why = osd + what + kStopping;
+    const std::string why = osd + what + HealthWatch::kStopping;
     end_hung(
         [&] {
           // Whatever we think: a map that says something else may wait for the

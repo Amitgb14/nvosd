@@ -132,9 +132,13 @@ class HealthWatch {
  public:
   struct Env {
     std::function<Health::Limits()> limits;  // asked before each look
-    std::function<void(const std::string&, bool bad)> tell;
+    std::function<void(const std::string&, bool bad)> tell;  // must not wait: no looks meanwhile
     std::function<void(const std::string&)> end;  // of the process
   };
+  // Of an OSD that has nobody else to tell than its log (`fd`), and ends by itself.
+  static Env alone(const std::string& who, std::function<Health::Limits()> limits, int fd = 2);
+  static constexpr const char* kStopping = ": stopping, after osd_op_thread_suicide_timeout";
+
   // The signs live longer than this.
   HealthWatch(std::vector<const rt::IoSign*> cores, Env env);
   ~HealthWatch() { stop(); }

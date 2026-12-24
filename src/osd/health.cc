@@ -1,5 +1,6 @@
 #include "osd/health.h"
 
+#include <poll.h>
 #include <pthread.h>
 #include <unistd.h>
 
@@ -64,7 +65,9 @@ void HungRule::look(int64_t now, std::vector<Core> cores, int64_t late_after, bo
       Seen& s = seen_[i];
       if (c.loops != was.loops || c.asleep || c.blocked != was.blocked || c.blocked || c.last_answer != was.last_answer)
         s.moved = now;
-      if (c.asleep) s.taken = now_;  // an answer from before the last look would have woken it
+      // Asleep since the last look, in one and the same pass: an answer from before that
+      // would have woken it. (Not if it is asleep only now: it says so before it looks.)
+      if (c.asleep && was.asleep && c.loops == was.loops) s.taken = now_;
       if (c.loops - s.loops >= 2) {
         s.taken = std::max(s.taken, s.mark);
         s.loops = c.loops;
@@ -143,6 +146,14 @@ Health::Change Health::look(int64_t now, std::vector<HungRule::Core> cores, cons
   return c;
 }
 
+HealthWatch::Env HealthWatch::alone(const std::string& who, std::function<Health::Limits()> limits, int fd) {
+  return {.limits = std::move(limits),
+          .tell = [who, fd](const std::string& what, bool) { say(who + what, std::chrono::seconds(0), fd); },
+          .end = [who, fd](const std::string& what) {
+            end_hung([] {}, who + what + kStopping, std::chrono::seconds(10), fd);
+          }};
+}
+
 HealthWatch::HealthWatch(std::vector<const rt::IoSign*> cores, Env env)
     : cores_(std::move(cores)), env_(std::move(env)), thread_([this] { run(); }) {
   pthread_setname_np(thread_.native_handle(), "nvosd-health");
@@ -164,9 +175,11 @@ void HealthWatch::run() {
   while (!stopping_) {
     const Health::Limits limits = env_.limits();
     l.unlock();
+    // The time first: what the cores show is from then or later.
+    const int64_t now = rt::IoSign::ns(std::chrono::steady_clock::now());
     std::vector<HungRule::Core> cores;
     for (auto* s : cores_) cores.push_back(HungRule::Core::read(*s));
-    const auto c = h.look(rt::IoSign::ns(std::chrono::steady_clock::now()), std::move(cores), limits, cores_count_);
+    const auto c = h.look(now, std::move(cores), limits, cores_count_);
     healthy_ = h.healthy();
     may_boot_ = h.may_boot();
     times_ = h.times();
@@ -214,8 +227,11 @@ bool say(const std::string& line, std::chrono::milliseconds max, int fd) {
         l.unlock();
         for (size_t at = 0; at < s.size();) {
           const ssize_t n = ::write(fd, s.data() + at, s.size() - at);
-          if (n < 0 && errno != EINTR) break;
           if (n > 0) at += size_t(n);
+          if (n >= 0 || errno == EINTR) continue;
+          if (errno != EAGAIN) break;
+          pollfd p{fd, POLLOUT, 0};  // (Ceph's log makes a stderr that is a pipe non-blocking)
+          ::poll(&p, 1, -1);
         }
         l.lock();
         ++log->out;
