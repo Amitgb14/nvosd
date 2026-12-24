@@ -549,6 +549,30 @@ TEST_F(WatchTest, ToldToWaitIsHeardOf) {
   });
 }
 
+// Only by the connection that the watch is on, the newest: not by an older one
+// that still looks open, and was told to wait when it was the client's.
+TEST_F(WatchTest, ToldToWaitOnAnOlderConnection) {
+  run([&]() -> rt::Task<void> {
+    auto a = co_await session(), b = co_await session();
+    watch(w1, *a, kCookie, 1);
+    watch(w1, *b, kCookie, 1);
+    watch(w1, *a, kCookie, 1);  // late: changes nothing
+    const net::Msgr2Conn* told = b->osd.get();
+    auto is_told = [&](const net::Msgr2Conn& c, const hobject_t&) { return &c == told; };
+    for (int i = 0; i < 2; ++i) {
+      co_await r.sleep_for(600ms);
+      reg.sweep(is_told);
+      EXPECT_EQ(watchers(oid), 1u);
+    }
+    told = a->osd.get();
+    for (int i = 0; i < 2; ++i) {
+      co_await r.sleep_for(600ms);
+      reg.sweep(is_told);
+    }
+    EXPECT_EQ(watchers(oid), 0u);
+  });
+}
+
 // One that never pings (LEGACY_WATCH), connected for longer than its timeout:
 // the timeout starts when it disconnects, so it can still reconnect.
 TEST_F(WatchTest, NeverPingingWatcherHasItsTimeoutToReconnect) {

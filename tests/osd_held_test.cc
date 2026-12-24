@@ -37,6 +37,7 @@ struct Op {
   int epoch = 0;     // the interval it was sent in
   bool ack = false;  // a read that may overtake (WatchRegistry::may_overtake)
   std::shared_ptr<bool> sent_again = nullptr;  // (AcceptedOp's)
+  int attempt = 0;                             // how often its client has sent it
 };
 Op an_ack(int id, std::string oid) {
   Op op{id, std::move(oid), true};
@@ -1606,9 +1607,14 @@ TEST(HeldModel, NotAgainAfterABackoff) {
   });
 }
 
-TEST(HeldModel, BackoffRandomSteps) {
+// 300 seeds, in parts that can run at the same time.
+constexpr unsigned kSeeds = 50;
+struct HeldModelSeeds : ::testing::TestWithParam<unsigned> {};
+INSTANTIATE_TEST_SUITE_P(From, HeldModelSeeds, ::testing::Range(0u, 6 * kSeeds, kSeeds));
+
+TEST_P(HeldModelSeeds, BackoffRandomSteps) {
   int told = 0, reconnected = 0, crowds = 0, joined = 0;
-  for (unsigned seed = 0; seed < 60; ++seed) {
+  for (unsigned seed = GetParam(); seed < GetParam() + kSeeds; ++seed) {
     SCOPED_TRACE(seed);
     run([&](rt::Reactor& r, Pg& pg) -> rt::Task<void> {
       std::mt19937 rng(seed);
@@ -1643,8 +1649,9 @@ TEST(HeldModel, BackoffRandomSteps) {
           if (!conn->closed) fn();
         });
       };
-      auto send = [&](Client& c, const Op& op) {
+      auto send = [&](Client& c, Op& op) {
         if (c.backoffs.block(op.oid)) return;
+        ++op.attempt;
         Op o = op;
         o.conn = c.conn;
         deliver(c.to_osd, c.conn, [&pg, o] { pg.dispatch(o); });
@@ -1673,7 +1680,10 @@ TEST(HeldModel, BackoffRandomSteps) {
       pg.on_answer = [&](const Op& op) {
         auto c = client_of(op.conn.get());
         if (c == clients.end()) return;
-        deliver(c->from_osd, c->conn, [c, id = op.id] { c->pending.erase(id); });
+        // (An answer to an attempt that is not the last is ignored, as by the Objecter.)
+        deliver(c->from_osd, c->conn, [c, id = op.id, attempt = op.attempt] {
+          if (auto p = c->pending.find(id); p != c->pending.end() && p->second.attempt == attempt) c->pending.erase(p);
+        });
       };
       const std::vector<std::string> names{"a", "b", "c"};
       int last_id = 0;
@@ -1681,8 +1691,7 @@ TEST(HeldModel, BackoffRandomSteps) {
         Client& c = clients[rng() % clients.size()];
         Op op{++last_id, names[rng() % names.size()], rng() % 3 == 0};
         if (!op.read) c.writes[op.oid].push_back(op.id);
-        c.pending.emplace(op.id, op);
-        send(c, op);
+        send(c, c.pending.emplace(op.id, op).first->second);
       };
       for (int step = 0; step < 3000; ++step) {
         const auto o = names[rng() % names.size()];
