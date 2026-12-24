@@ -895,15 +895,21 @@ void PG::reply_repop(const ceph::ref_t<MOSDRepOp>& m, eversion_t lc, bool client
 }
 
 // It is in the primary's log: our store takes it now, from its reserve if need be.
+rt::Task<void> PG::answer_large(ceph::ref_t<MOSDRepOp> m) {
+  auto alive = alive_;
+  const uint64_t size = m->pg_trim_to.version;
+  const Large l = co_await osd_.room_for_large(pgid_, size);
+  if (*alive) reply_repop(m, eversion_t(epoch_t(l), size));  // (true now, in whatever interval)
+}
+
 void PG::handle_repop(ceph::ref_t<MOSDRepOp> m) {
   m->finish_decode();
   if (deleted_ || m->map_epoch < ps_.get_info().history.same_interval_since) return;  // old interval
   int primary = m->get_source().num();
   if (ps_.get_primary().osd != primary) return;
   if (m->version == eversion_t()) {  // ask_for_room()
-    const uint64_t size = m->pg_trim_to.version;
-    const Large l = size > kPeerWrite ? osd_.room_for_large(pgid_, size) : Large::kNone;
-    reply_repop(m, eversion_t(epoch_t(l), size));
+    if (m->pg_trim_to.version > kPeerWrite) rt::spawn(answer_large(m));
+    else reply_repop(m, eversion_t());
     return;
   }
   // Resent after a reset of a connection without a session: in flight here (its reply follows its

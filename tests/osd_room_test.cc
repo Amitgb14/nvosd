@@ -512,4 +512,52 @@ TEST_P(ReplicaTest, TakesAllItsPrimariesSend) {
   std::remove(path.c_str());
 }
 
+// What a checkpoint gives back is no want of room: an OSD whose omap changes all
+// the time must not say that it is full for it, nor that a large write never fits.
+TEST(RoomTest, ACheckpointThatIsDueIsNotFull) {
+  namespace store = nvosd::store;
+  namespace rt = nvosd::rt;
+  constexpr int kPgs = 8;
+  const std::string path = "/var/tmp/nvosd-room-due-" + std::to_string(getpid());
+  auto obj = [](const std::string& n) { return hobject_t(object_t(n), "", CEPH_NOSNAP, 0, 1, ""); };
+  int due = 0, early = 0, never = 0;
+  auto main = [&]() -> rt::Task<void> {
+    store::StoreOptions opts;
+    opts.log_size = 32 * kMiB;
+    std::string err;
+    EXPECT_EQ(co_await store::Store::mkfs(path, 512 * kMiB, opts), 0);
+    auto s = co_await store::Store::open(path, opts, &err);
+    std::mt19937 rng(1);
+    store::Need usual;
+    usual.blocks = kPeerWrite / 4096;
+    for (int i = 0; s->fullness() < 0.85 && i < 4000 && !::testing::Test::HasFailure(); ++i) {
+      std::map<std::string, ceph::bufferlist> kv;
+      for (int k = 0; k < 500; ++k) kv[std::to_string(rng())].append(std::string(1000, 'v'));
+      store::Txn t;
+      t.omap_setkeys(obj("o" + std::to_string(rng() % 100)), kv);
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      if (s->has_room(usual)) continue;
+      // Not now. After the checkpoints that are to come?
+      const bool full = !nvosd::osd::has_usual_room(*s, 0.97, kPgs);
+      const Large l = co_await nvosd::osd::room_for_large(*s, kPeerWrite + 4096, [&](uint64_t) { return Large::kYes; });
+      if (co_await s->admit(usual) != 0) continue;
+      ++due;
+      early += full;
+      never += l == Large::kNever;
+    }
+    std::cout << due << " times a checkpoint was due, up to " << s->fullness() << std::endl;
+    store::Need all;
+    all.blocks = 512 * kMiB / 4096;
+    EXPECT_EQ(co_await nvosd::osd::room_for_large(*s, all.size(), [&](uint64_t) { return Large::kYes; }), Large::kNever);
+    co_await s->close();
+  };
+  rt::Reactor r;
+  rt::spawn_fn(main);
+  r.run();
+  std::remove(path.c_str());
+  EXPECT_GT(due, 0);
+  EXPECT_EQ(early, 0);
+  EXPECT_EQ(never, 0);
+}
+
 }  // namespace

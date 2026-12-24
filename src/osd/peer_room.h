@@ -28,6 +28,8 @@
 #include <set>
 
 #include "osd/full_state.h"
+#include "rt/task.h"
+#include "store/store.h"
 
 namespace nvosd::osd {
 
@@ -61,6 +63,14 @@ inline uint64_t room_left(double fullness, double failsafe, uint64_t size, uint6
 // heard last, when there was more, and the others have used theirs since.
 inline uint64_t room_share(double fullness, double failsafe, uint64_t size, uint64_t slack, size_t pgs) {
   return room_left(fullness, failsafe, size, slack, pgs) / (4 * std::max<size_t>(1, pgs));
+}
+
+// Whether a store has room for a write from every PG. If not, the OSD is full.
+// Not by Store::has_room(): that is for now, and there may be much more after the
+// next checkpoint.
+template <typename Store>
+bool has_usual_room(const Store& s, double failsafe, size_t pgs) {
+  return room_share(s.fullness(), failsafe, s.data_size(), s.slack(), pgs) > 0;
 }
 
 // What a replica says of one large write.
@@ -100,6 +110,16 @@ class LargeWrites {
   };
   std::map<Pg, Kept> kept_;
 };
+
+// The answer to a primary that asks for `size` bytes: what ask(size) says, once the
+// store has them. (It may wait for checkpoints.)
+template <typename Store, typename Ask>
+rt::Task<Large> room_for_large(Store& s, uint64_t size, Ask ask) {
+  store::Need n;
+  n.blocks = size / 4096;
+  if (co_await s.admit(n) < 0) co_return Large::kNever;
+  co_return ask(size);
+}
 
 // A write there is no room for: dropped if the client sends it again when the
 // full flags change, as past the failsafe ratio (full_state.h). The OSD whose
