@@ -79,11 +79,7 @@ class QuietTest : public ::testing::Test {
       if (m == 0) {
         osd->start();
         OsdTest::apply(*osd, map);
-        on({0});
-        OsdTest::event(*osd, pg, std::make_shared<PGPeeringEvent>(
-                                     now(), now(), NullEvt(), true,
-                                     new PGCreateInfo(pg, now(), history(), PastIntervals(), false)));
-        EXPECT_TRUE(co_await until([&] { return the_pg() && the_pg()->ps().is_active(); })) << state();
+        co_await create();
         co_await f();
         on({0});  // (what waits for osd.1 ends)
         co_await r.sleep_for(5ms);
@@ -96,6 +92,13 @@ class QuietTest : public ::testing::Test {
     });
     r.run();
     EXPECT_TRUE(done);
+  }
+  rt::Task<void> create() {
+    on({0});
+    OsdTest::event(*osd, pg, std::make_shared<PGPeeringEvent>(
+                                 now(), now(), NullEvt(), true,
+                                 new PGCreateInfo(pg, now(), history(), PastIntervals(), false)));
+    EXPECT_TRUE(co_await until([&] { return the_pg() && the_pg()->ps().is_active(); })) << state();
   }
   static entity_addrvec_t address(int o) {  // nobody listens there
     entity_addr_t a;
@@ -191,7 +194,7 @@ class QuietTest : public ::testing::Test {
     EXPECT_TRUE(co_await until([&] { return osd->stats().ops > before.ops; })) << state();
     EXPECT_EQ(osd->stats().errors, before.errors);
   }
-  size_t clones() {
+  size_t clones() {  // of all PGs
     hobject_t next;
     size_t n = 0;
     for (auto& o : osd->store().list_range(hobject_t(), hobject_t::get_max(), 10000, &next))
@@ -391,6 +394,44 @@ TEST_F(QuietTest, NothingToTrim) {
     EXPECT_FALSE(purged());
     flags(0);
     EXPECT_TRUE(co_await until(purged));
+  });
+}
+
+// #142: a pass over the PGs waits (here for an object's lock) while more maps come than the
+// OSD keeps. The second PG is looked up in the map with which the pass began.
+TEST_F(QuietTest, MapsDuringATrimPass) {
+  run(1, [&]() -> rt::Task<void> {
+    const spg_t first = pg, second(pg_t(1, pg.pool()));
+    std::vector<hobject_t> locked;
+    for (auto& p : {first, second}) {
+      if (p != first) {
+        pg = p;
+        names.clear();
+        tried = 0;
+        co_await create();
+      }
+      for (int i = 0; i < 3; ++i) co_await write(i);
+      for (int i = 0; i < 3; ++i) co_await write(i, {1});
+      locked.push_back(*std::max_element(names.begin(), names.end()));  // the pass gets there last
+    }
+    EXPECT_EQ(clones(), 6u);
+    for (auto& o : locked) co_await osd->lock_object(o);
+    change([&](OSDMap::Incremental& i) { i.new_removed_snaps[pg.pool()].insert(1, 1); });
+    const epoch_t began = now();
+    std::weak_ptr<OSDMap> pass = map;
+    OsdTest::trim(*osd);
+    EXPECT_TRUE(co_await until([&] { return clones() == 4; }));  // it waits for the lock now
+    for (int i = 0; i < 250; ++i) {
+      change([](OSDMap::Incremental&) {});
+      if (i % 10 == 0) co_await r.sleep_for(100us);
+    }
+    EXPECT_EQ(osd->maps().count(began), 0u);  // (the OSD keeps 200)
+    EXPECT_FALSE(pass.expired());
+    for (auto& o : locked) osd->unlock_object(o);
+    auto purged = [&](spg_t p) { return osd->find_pg(p)->ps().get_info().purged_snaps.contains(1); };
+    EXPECT_TRUE(co_await until([&] { return purged(first) && purged(second); }));
+    EXPECT_EQ(clones(), 0u);
+    EXPECT_TRUE(co_await until([&] { return pass.expired(); }));  // and it is let go
   });
 }
 

@@ -653,7 +653,9 @@ rt::Task<void> Osd::snap_trim_loop() {
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(2));
     if (!up_ || stopping_ || !map_) continue;
-    const auto& queue = map_->get_removed_snaps_queue();
+    // Kept for the pass: that can wait for longer than we keep the map (#142).
+    const OSDMapRef map = map_;
+    const auto& queue = map->get_removed_snaps_queue();
     if (queue.empty()) continue;
     std::vector<spg_t> pgids;
     for (auto& [pgid, pg] : pgs_) pgids.push_back(pgid);
