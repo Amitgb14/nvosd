@@ -756,36 +756,44 @@ monitors and managers never wait for clients (`net/msgr2.h`, `ClientLimits`).
 | What | Limit | At the limit |
 | --- | --- | --- |
 | Messages received, until they are freed | `osd_client_message_cap` (256) and `osd_client_message_size_cap` (500 MB) for the OSD, all cores; 0: none. Read every second | connections are not read from; first come, first served |
-| Replies a client has not read | 64 MiB for each; for all of a core, its part of the size cap, except those with less than 64 KiB | that client is not read from; a watcher over 64 MiB is closed at the next notify |
-| A client that takes no byte of what is sent to it, or stops in the middle of a message | 60 s | closed |
+| Replies a client has not read | 64 MiB for each; for all of a core, its part of the size cap, except those with less than 64 KiB | that client is not read from. Notifies come without being asked for: with more than 64 MiB of those queued, it is closed at the next one |
+| A client whose machine takes (acknowledges) no byte of what is sent to it, or that stops in the middle of a message | 60 s | closed |
 | Notifies that wait for watchers | 64 MiB of payloads and answers and 16384 notifies, on each core | the notifier gets EBUSY |
 
 - **The budget** (`net/client_budget.h`). A message takes its share once its
   frame's preamble has told its size, before there is a buffer for it, and the
   share goes back when the message is freed: answered, refused, dropped or
   cancelled, there is no way around it. So an op counts wherever it waits. The
-  data that a read asks for counts from the start. One message larger than the
-  cap gets in when no more than the cap is in use. Each core keeps a small
-  stock of shares, so that cores do not write one counter for every message;
+  data that a read asks for counts from the start. One message counts for
+  half of the cap at most, however large it is. Each core keeps a small stock of
+  shares, so that cores do not write one counter for every message (from 33
+  cores on, with the usual cap of 256 messages, there is too little for that);
   when somebody has to wait, all stocks go back.
 - **One PG does not use it all** (`osd/backoff.h`). With half of the budget in
-  use, a client whose op has to wait (for the PG to be active, an object that
-  a shard misses, or a map) is told to keep its ops for that PG or object:
-  Ceph's `MOSDBackoff`. Those held here are dropped. When they can run, or the
-  PG is another OSD's, it is told to go on, and sends all of them again in their
-  order; but only after it has acknowledged the first message, else ops sent
-  before that would get between them. A held op that is fenced already is
-  refused then. One that the client keeps is looked at when it comes again, as
-  in `ceph-osd`: by the blocklist as it is then. This also keeps room for the messages that
-  held ops wait for: a notify's acks, or the unlock by a lock's owner. Ops that
-  wait for a scrub are held: that ends by itself.
+  use, or when a message waits for it, a client whose op has to wait (for the PG
+  to be active, an object that a shard misses, or a map) is told to keep its ops
+  for that PG or object: Ceph's `MOSDBackoff`. Those held here are dropped. As
+  soon as a message has to wait, the same is done for all that is held already.
+  When they can run, or the PG is another OSD's, the client is told to go on, and
+  sends all of them again in their order; but only after it has acknowledged the
+  first message, else ops sent before that would get between them. This also
+  keeps room for the messages that held ops wait for: a notify's acks, or the
+  unlock by a lock's owner. A held op that is fenced already is refused then. One
+  that the client keeps is looked at when it comes again, as in `ceph-osd`: by the
+  blocklist as it is then. Ops that wait for a scrub are held: that ends by itself.
+- **Backoffs are limited, too**: 64 for objects of one PG for each client. Then it
+  is told to wait with the whole PG, until half of those objects are there.
 - **A closed connection** takes its held ops with it, also those that wait for a
   map that never comes. A client that hangs up while it is not read from is
   noticed within 2 s, one whose host is gone by TCP keepalive (90 s).
 
-Not limited by this: replies whose size the op does not say (omap, class
-methods), until they are in the send queue; 64 KiB of receive buffer for each
-connection; and what is held for clients that do not know backoffs (older than
+A client that reads extremely slowly can still count as stalled: its machine
+acknowledges more only once a good part of its receive buffer is free, and that
+must happen within the 60 s.
+
+Not limited by this: a message larger than half of the cap takes more memory than
+it counts for; replies whose size the op does not say (omap, class methods), until
+they are in the send queue; 64 KiB of receive buffer for each connection; and what is held for clients that do not know backoffs (older than
 Luminous) can use up the budget, though no more than that.
 
 ### Connections between OSDs

@@ -5,7 +5,9 @@
 # read. The memory of every OSD stays within 1000 MiB of what it was (the caps
 # are 500 MB for messages, and as much for replies), clients of other PGs are
 # served meanwhile, no OSD is marked down, and in the end every op is done, and
-# done right. Also with the cap changed at runtime. About four minutes.
+# done right. Also with the cap changed at runtime, and lowered below what is
+# held already. About five minutes. The OSDs need two cores or more (quickstart.sh
+# --cores 2): a client's ops then wait on several cores of an OSD at once.
 #   scripts/overload-check.sh [inactive] [stopped] [cap]
 # Makes and deletes the pools nvheld and nvlive.
 set -euo pipefail
@@ -16,6 +18,10 @@ fail() { echo "FAIL $*"; exit 1; }
 py() { timeout 600 podman exec nvosd-mon python3 -I /tmp/overload-check.py "$@"; }
 read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
 [[ ${#OSDS[@]} == 3 ]] || fail "need exactly 3 nvosd OSDs (found: ${OSDS[*]:-none})"
+for o in "${OSDS[@]}"; do
+  n=$(grep -oE '[0-9]+ cores?\b' "build/osd$o.log" | tail -1 | tr -dc 0-9)
+  ((${n:-0} >= 2)) || fail "osd.$o has ${n:-?} core(s): at least 2 are needed"
+done
 PARTS=("$@"); [[ $# -gt 0 ]] || PARTS=(inactive stopped cap)
 want() { [[ " ${PARTS[*]} " == *" $1 "* ]]; }
 rss() { awk '/^VmRSS/ {print int($2 / 1024)}' "/proc/$(cat "build/osd$1.pid")/status" 2>/dev/null || echo 0; }
@@ -75,17 +81,19 @@ wait_clean
 podman cp scripts/overload-check.py nvosd-mon:/tmp/overload-check.py
 away=${OSDS[2]} here=("${OSDS[@]:0:2}")
 
-inactive() {  # inactive NAME: writes for PGs that are inactive
-  local before h served=1
+# Writes for PGs that are inactive, by CLIENTS with MB each; then DO, if given.
+inactive() {  # inactive NAME [CLIENTS MB [DO]]
+  local before h served=1 clients=${2:-8} mb=${3:-256}
   scripts/test-cluster.sh nvosd-stop "$away" >/dev/null
   stopped=$away
   for _ in $(seq 60); do [[ $(active nvheld) == 0 && $(active nvlive) == 16 ]] && break; sleep 1; done
   [[ $(active nvheld) == 0 && $(active nvlive) == 16 ]] || fail "$1: active PGs: nvheld $(active nvheld), nvlive $(active nvlive)"
   before=$(downs)
   watch_rss "${here[@]}"
-  py hold nvheld 8 256 >build/overload.hold 2>&1 &
+  py hold nvheld "$clients" "$mb" >build/overload.hold 2>&1 &
   h=$!
-  for _ in $(seq 60); do [[ $(grep -c queued build/overload.hold) == 8 ]] && break; sleep 0.5; done
+  for _ in $(seq 60); do [[ $(grep -c queued build/overload.hold) == "$clients" ]] && break; sleep 0.5; done
+  [[ -z ${4:-} ]] || { sleep 2; "$4"; }
   py live nvlive 20 || served=0
   stop_watching "$1"
   ((served)) || fail "$1: a client of other PGs was not served"
@@ -114,10 +122,15 @@ if want stopped; then
   echo "ok   4 GiB of replies to clients that do not read: memory bounded, others served, then every read right"
 fi
 if want cap; then
-  # Small caps while it runs, then none at all, then the usual ones.
-  c config set osd osd_client_message_cap 16 >/dev/null
-  c config set osd osd_client_message_size_cap 4M >/dev/null
-  sleep 3
+  # Few enough to be held here with the usual caps, but more than the small ones
+  # allow: no message comes any more, until the clients are told to keep them.
+  small_caps() {
+    c config set osd osd_client_message_cap 16 >/dev/null
+    c config set osd osd_client_message_size_cap 4M >/dev/null
+    sleep 3
+  }
+  MORE=100 inactive "caps lowered below what is held" 2 12 small_caps
+  # Small caps while it runs, then none at all.
   MORE=100 inactive "caps of 16 messages and 4 MiB"
   py live nvlive 3 || fail "small caps"
   c config set osd osd_client_message_cap 0 >/dev/null
