@@ -38,6 +38,7 @@ OLD=${2:-}
 D=${NVOSD_CLUSTER:-build/cluster}
 POOL=nvpglog FILL=nvpgfill
 EXTRA=()  # options for a step
+WAS=     # PGs too many before the fill pool was removed, for fresh()
 PG_NUM=1  # of the pool
 FAST=(--osd-heartbeat-interval 1 --osd-heartbeat-grace 6)
 c() { timeout 60 podman exec nvosd-mon ceph "$@"; }
@@ -179,7 +180,7 @@ else:
 # index's, and the store gives that back with its next checkpoint.)
 fresh() {
   local n was
-  was=$(pgs_too_many)  # copies of other pools' PGs that their primary has not removed yet
+  was=${WAS:-$(pgs_too_many)} WAS=  # copies of other pools' PGs that their primary has not removed yet
   c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1
   for _ in $(seq 60); do
     n=$(pgs_too_many gone)
@@ -411,7 +412,9 @@ within() {  # SECONDS WHAT COMMAND...
   local end=$((SECONDS + $1)) what=$2; shift 2
   until "$@"; do ((SECONDS < end)) || fail "$what (not in time: $*)"; sleep 0.5; done
 }
-rm_fill() { c osd pool rm $FILL $FILL --yes-i-really-really-mean-it >/dev/null 2>&1; }
+# Its PGs are still on the OSDs for a while. fresh() must not take them for copies that were
+# there before, or it does not wait for the PG of its own pool: so count before.
+rm_fill() { WAS=$(pgs_too_many); c osd pool rm $FILL $FILL --yes-i-really-really-mean-it >/dev/null 2>&1; }
 # It waits for the 2 minutes, stops, and the PG goes on without it.
 stops_full() {
   within 150 "$1: osd.$X did not stop" stopped
@@ -449,7 +452,9 @@ if [[ $WHAT == all || $WHAT == full ]]; then
 
   full_core gone
   c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1
-  within 60 "gone: the PG is still there" said "pg $PG: our copy is removed"
+  for o in "${OSDS[@]}"; do
+    within 60 "gone: the PG is still on osd.$o" grep -q "pg $PG: our copy is removed" "build/osd$o.log"
+  done
   sleep 3
   said 'the PG is removed: its log is not written' || fail "gone: osd.$X did not say so"
   all_up gone
