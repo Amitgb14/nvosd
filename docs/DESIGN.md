@@ -1019,7 +1019,10 @@ what it sent.
   none at all, or a version that cannot be, is damage: writes to the object are
   refused with EIO, its snapshots are not trimmed (its PG tries again each minute),
   both are reported, and a repair takes another copy, never a damaged one, also if
-  there are only two. The data can still be read. It costs 12 bytes for each object and clone, in
+  there are only two. If the primary's copy is damaged and another one too, the first
+  repair mends the primary's, and says that it takes a second one for the other.
+  Recovery and backfill copy a damaged attribute as it is, since there may be no other
+  copy: scrub finds it, and a repair is for that. The data can still be read. It costs 12 bytes for each object and clone, in
   the index and in the record and the replicas' message of each write.
 - *Not an attribute of its own*: a build before #113 would leave that as it is while
   it writes the object, and it would be wrong from then on. `@mtime` it writes
@@ -1057,23 +1060,21 @@ right where this build wrote them.
 writes as the primary is wrong as it was. When an OSD comes back with writes that
 no other has, and an older build wrote an object twice among them, then an OSD of
 the older build that merges that log stops: the returning one, or an older
-primary. It did so before #113. With this build on both, it does not, but for the cases below.
+primary. It did so before #113. With this build on both, it does not, but for the first case below.
 
-*Not solved*, all for logs or objects of older builds only. In the first two the
-primary stops, as it did before, until one of the two OSDs is made again, empty:
+*Not solved*, all for logs or objects of older builds only:
 
-- Two OSDs come back that were each alone as the primary for a while, one after the
-  other, and an older build wrote the same object on both.
-- An older build wrote the object, and since then two OSDs need different versions
-  of it: its entry was trimmed at a lone primary that wrote it, so that this one
-  named its log's tail, and another OSD missed that last write or was a lone
-  primary with another tail.
-
+- Two OSDs come back at once that need different versions of an object: an older
+  build made the divergent entry of one of them, or the entry names a log's tail. The
+  primary stops, as it did before #113, and again at each start. Only both at once is
+  a problem, and no OSD has to be made again: stop one of the two, let the other
+  recover, then start the first.
 - An object made by a write that only a lost OSD has, in a log that was trimmed (or
   after a delete that all have): nobody can tell that it was new. It is looked for
   for ever, and the PG is not clean. No OSD stops for it, and no object is given up.
-- The prior version can itself be one that no other OSD got to. The object is then
-  unfound until the others have written something and the PG peers again.
+- The prior version, or the log's tail in its place, can itself be one that no other
+  OSD got to. The object is then unfound until the others have written something and
+  the PG peers again.
 - A PG that an older build has left stalled stays so, since the missing object is
   written down with it: make the OSD that misses it again, empty.
 

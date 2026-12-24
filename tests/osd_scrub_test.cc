@@ -69,6 +69,12 @@ TEST(Scrub, ADamagedVersionIsNoAuthority) {
   EXPECT_FALSE(Signature{}.damaged());
 }
 
+TEST(Scrub, RepairSaysWhatIsLeft) {
+  EXPECT_EQ(repair_result(0, 0), ", 0 fixed");
+  EXPECT_EQ(repair_result(2, 0), ", 2 fixed");
+  EXPECT_EQ(repair_result(1, 1), ", 1 fixed, 1 left for another repair: repair again");
+}
+
 TEST(Scrub, NoGoodCopyNoAuthority) {
   EXPECT_EQ(authoritative({{P, bad()}, {R1, bad()}, {R2, bad()}}, P), std::nullopt);
   EXPECT_EQ(authoritative({{P, bad()}, {R1, Signature{}}}, P), std::nullopt);

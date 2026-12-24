@@ -112,4 +112,12 @@ inline std::optional<pg_shard_t> authoritative(const std::map<pg_shard_t, Signat
   return auth;
 }
 
+// What a repair did, for the logs. later: copies that wait for ours, which was bad
+// too and is mended first.
+inline std::string repair_result(uint64_t fixed, uint64_t later) {
+  std::string out = ", " + std::to_string(fixed) + " fixed";
+  if (later) out += ", " + std::to_string(later) + " left for another repair: repair again";
+  return out;
+}
+
 }  // namespace nvosd::osd
