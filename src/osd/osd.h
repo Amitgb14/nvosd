@@ -442,6 +442,7 @@ class Osd {
   std::map<spg_t, HeldOps<hobject_t, HeldOp>> held_;
   ClientBackoffs backoffs_;
   RecoveryLoops<std::pair<spg_t, hobject_t>> recovery_loops_;  // recover_held()
+  RecoveryTurns recovery_turns_;
   std::set<spg_t> release_pgs_;  // to look at in the posted function
   std::set<std::pair<spg_t, hobject_t>> release_objects_;
   bool release_posted_ = false;

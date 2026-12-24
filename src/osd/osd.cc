@@ -920,13 +920,14 @@ void Osd::send_full_state(double used, bool room, nvosd::FullReport* report) {
   if (send) mon_->send(new MOSDFull(map_->get_epoch(), *send));
 }
 
-// Every few seconds, when it changed: how many of our primary PGs are in
-// which state (and how many replica PGs we hold).
+// Every few seconds: a recovery that hangs gives up its turn. And, when it changed,
+// how many of our primary PGs are in which state (and how many replica PGs we hold).
 rt::Task<void> Osd::pg_summary_loop() {
   std::string last;
   uint64_t lat_ticks = 0;
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(3));
+    recovery_turns_.end_old();
     std::map<std::string, int> states;
     int replicas = 0;
     for (auto& [id, pg] : pgs_) {
@@ -1798,13 +1799,14 @@ bool Osd::waited_for(spg_t pgid, const hobject_t& oid) const {
 }
 
 // Somebody waits for this object, which a shard misses. first: nobody did before,
-// so try at once, also if a loop is left that sleeps.
+// so do not wait for a loop that is left and sleeps. (One that waits for its turn
+// keeps it.)
 void Osd::recover_for_clients(spg_t pgid, const hobject_t& oid, bool first) {
   PG* pg = find_pg(pgid);
   if (!pg) return;
   const epoch_t interval = pg->ps().get_info().history.same_interval_since;
   const auto key = std::make_pair(pgid, oid);
-  if (!first && recovery_loops_.any(key, interval)) return;
+  if (recovery_loops_.any(key, interval) && !(first && recovery_loops_.sleeps(key))) return;
   rt::spawn(recover_held(pgid, oid, recovery_loops_.begin(key, interval)));
 }
 
@@ -1821,8 +1823,12 @@ rt::Task<void> Osd::recover_held(spg_t pgid, hobject_t oid, uint64_t loop) {
   };
   auto missing = [&] { return pg->is_missing_anywhere(oid); };
   auto recover = [&]() -> rt::Task<void> { co_await pg->recover_object(oid); };
-  auto sleep = [&](std::chrono::milliseconds d) { return reactor_.sleep_for(d); };
-  const bool there = co_await recover_for_held(waits, missing, recover, sleep);
+  auto sleep = [&](std::chrono::milliseconds d) -> rt::Task<void> {
+    recovery_loops_.set_sleeps(key, loop, true);
+    co_await reactor_.sleep_for(d);
+    recovery_loops_.set_sleeps(key, loop, false);
+  };
+  const bool there = co_await recover_for_held(recovery_turns_, waits, missing, recover, sleep);
   recovery_loops_.end(key, loop);
   if (there) object_readable(pgid, oid);
 }
