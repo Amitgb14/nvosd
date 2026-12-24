@@ -2146,6 +2146,11 @@ int32_t Osd::room_result(spg_t pgid) {
   return room_to_result(share);
 }
 
+uint64_t Osd::leave_free(bool quick) {
+  return osd::leave_free(*store_, nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio), pgs_.size(),
+                         quick ? promises_.at_most() : promises_.sum(rt::Clock::now()));
+}
+
 bool Osd::has_usual_room() const {
   return osd::has_usual_room(*store_, nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio), pgs_.size());
 }
@@ -2171,20 +2176,14 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
   if (!pg) co_return Room::kYes;
   *need = store::need_at_most(t);
   need->set_log(pg->log_to_trim());
-  // What our own clients leave to the others' writes, besides the promises.
-  auto kept = [&] {
-    return uint64_t((1 - room_end(nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio), store_->data_size(),
-                                  store_->slack(), pgs_.size())) * double(store_->data_size()));
-  };
   std::optional<rt::Clock::time_point> until;
   auto own = [&] {
-    return own_room(*store_, *need, kept(), promises_, rt::Clock::now(), &until,
+    return own_room(*store_, *need, [this] { return leave_free(); }, rt::Clock::now(), &until,
                     [&](std::chrono::milliseconds d) { return reactor_.sleep_for(d); });
   };
   // Nearly always: plenty.
-  store::Need all = *need;
-  if (!all.frees()) all.blocks += (kept() + promises_.at_most() + 4095) / 4096;
-  if (store_->has_room(all) && (need->frees() || pg->peers_have_room(oid, need->size(), dropped, &place) == Go::kYes))
+  if (store_->has_room(beside(*need, leave_free(true))) &&
+      (need->frees() || pg->peers_have_room(oid, need->size(), dropped, &place) == Go::kYes))
     co_return Room::kYes;
   // (In another interval the line is a new one.)
   auto done = [&](Room r) {

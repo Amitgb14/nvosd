@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "osd/peer_room.h"
+#include "osd/push.h"
+#include "store/ceph_txn.h"
 #include "rt/reactor.h"
 #include "rt/sync.h"
 #include "store/store.h"
@@ -543,19 +545,24 @@ TEST(Promises, OneForEachPgAndNotForLong) {
 // A replica has told its PGs their shares. Its own clients then write as fast as
 // they are let in, and just before the shares are 2 s old all PGs send at once what
 // they may. Every commit must do. (Not so with 100 PGs on this 1 GiB: room_end()
-// keeps no more than a fifth for them, see DESIGN.) Then the promises run out: the own clients go on.
+// keeps no more than a fifth for them, see DESIGN.) Then the promises run out: the
+// own clients go on. The same with what recovery brings in place of own clients.
 struct PromiseCase {
   int pgs;
   double from;  // how full it is at the start
   bool come = true;  // the others' writes do; or the promises just run out
+  bool pushes = false;
 };
 void PrintTo(const PromiseCase& c, std::ostream* o) { *o << c.pgs << " PGs from " << c.from; }
 class PromiseTest : public ::testing::TestWithParam<PromiseCase> {};
 INSTANTIATE_TEST_SUITE_P(Room, PromiseTest,
                          ::testing::Values(PromiseCase{1, 0.3}, PromiseCase{8, 0.3}, PromiseCase{50, 0.3},
                                            PromiseCase{1, 0.7}, PromiseCase{8, 0.7}, PromiseCase{50, 0.7}, PromiseCase{1, 0.3, false},
-                                           PromiseCase{8, 0.3, false}, PromiseCase{50, 0.3, false}, PromiseCase{100, 0.3, false}),
-                         [](auto& i) { return std::to_string(i.param.pgs) + "from" + std::to_string(int(i.param.from * 100)) + (i.param.come ? "" : "idle"); });
+                                           PromiseCase{8, 0.3, false}, PromiseCase{50, 0.3, false}, PromiseCase{100, 0.3, false},
+                                           PromiseCase{1, 0.7, true, true}, PromiseCase{8, 0.7, true, true},
+                                           PromiseCase{40, 0.7, true, true}, PromiseCase{50, 0.7, true, true},
+                                           PromiseCase{8, 0.3, false, true}, PromiseCase{50, 0.3, false, true}),
+                         [](auto& i) { return std::to_string(i.param.pgs) + "from" + std::to_string(int(i.param.from * 100)) + (i.param.come ? "" : "idle") + (i.param.pushes ? "pushes" : ""); });
 TEST_P(PromiseTest, OwnClientsLeaveTheRoom) {
   const auto c = GetParam();
   namespace store = nvosd::store;
@@ -586,21 +593,51 @@ TEST_P(PromiseTest, OwnClientsLeaveTheRoom) {
       primaries[p].told(0, room_to_result(share), now);
     }
     bool stop = false;
-    int own = 0, waiting = 0, refused = 0;
+    int own = 0;
     rt::WaitGroup clients, sent;
-    constexpr int kClients = 32;
-    clients.add(kClients);
+    auto leave = [&] { return nvosd::osd::leave_free(*s, 0.97, c.pgs, promises.sum(now)); };
+    const int kClients = c.pushes ? 0 : 32, kPushes = c.pushes ? 8 : 0;
+    clients.add(kClients + kPushes);
+    for (int k = 0; k < kPushes; ++k)
+      rt::spawn_fn([&, k]() -> rt::Task<void> {
+        for (int n = 0; !stop;) {
+          // As PG::apply_pushes() does.
+          const hobject_t o(object_t("p" + std::to_string(k) + "." + std::to_string(n)), "", CEPH_NOSNAP, 0, 1, "");
+          PushOp p;
+          p.soid = o;
+          p.data.append(std::string(4 * kMiB, 'p'));
+          p.data_included.insert(0, p.data.length());
+          p.recovery_info.soid = o;
+          p.recovery_info.size = p.data.length();
+          p.after_progress.data_complete = p.after_progress.omap_complete = true;
+          std::vector<ceph::os::Transaction> before;
+          std::vector<hobject_t> temps;
+          ceph::os::Transaction last;
+          EXPECT_TRUE(nvosd::osd::place_pushes({&p}, coll_t(), shard_id_t::NO_SHARD, 16 * kMiB, s->max_record(), &before,
+                                               &temps, &last));
+          EXPECT_TRUE(before.empty());
+          const int rc = co_await nvosd::osd::room_for_push(*s, last, leave, [] { return true; });
+          if (rc == 0) {
+            store::Txn t;
+            EXPECT_EQ(store::from_ceph(last, &t, nullptr), 0);
+            EXPECT_EQ(co_await s->commit(std::move(t)), 0) << "a push";
+            ++own;
+            ++n;
+          } else {
+            EXPECT_EQ(rc, -ENOSPC);
+            co_await r.sleep_for(std::chrono::milliseconds(5));
+          }
+        }
+        clients.done();
+      });
     for (int k = 0; k < kClients; ++k)
       rt::spawn_fn([&]() -> rt::Task<void> {
         std::optional<Room::Time> until;
         while (!stop) {
           store::Txn t = write(4 * kMiB);
           const store::Need need = co_await s->need(t);
-          const auto kept = uint64_t((1 - nvosd::osd::room_end(0.97, s->data_size(), s->slack(), c.pgs)) * double(s->data_size()));
-          ++waiting;
-          const int rc = co_await nvosd::osd::own_room(*s, need, kept, promises, now, &until,
+          const int rc = co_await nvosd::osd::own_room(*s, need, leave, now, &until,
                                                        [&](auto) { return r.sleep_for(std::chrono::milliseconds(1)); });
-          --waiting;
           if (rc == -EAGAIN) continue;
           until.reset();
           if (rc == 0) {
@@ -609,7 +646,6 @@ TEST_P(PromiseTest, OwnClientsLeaveTheRoom) {
             ++own;
           } else {
             EXPECT_EQ(rc, -ENOSPC);
-            ++refused;
             co_await r.sleep_for(std::chrono::milliseconds(5));
           }
         }
@@ -649,7 +685,7 @@ TEST_P(PromiseTest, OwnClientsLeaveTheRoom) {
       co_await settled();
     }
     if (!c.come) EXPECT_GT(own, before) << "they do not go on";
-    std::cout << c.pgs << " PGs, " << share / kMiB << " MiB each: own clients stop at " << stopped << " (" << before
+    std::cout << c.pgs << " PGs, " << share / kMiB << " MiB each: " << (c.pushes ? "pushes" : "own clients") << " stop at " << stopped << " (" << before
               << " writes), " << writes << " come, " << failed << " fail; then " << own - before << " more, to "
               << s->fullness() << std::endl;
     stop = true;
@@ -661,6 +697,143 @@ TEST_P(PromiseTest, OwnClientsLeaveTheRoom) {
   rt::spawn_fn(main);
   r.run();
   std::remove(path.c_str());
+}
+
+// Clients that write the same keys again and again on a rather full store, and other
+// primaries whose small writes get new shares all the time. Nothing grows: what the
+// next checkpoint frees is enough. Hardly a write is refused while the OSD has room
+// for usual ones. (Not none: those that wait have no order, and one that never gets
+// its turn in 4 s is. At most 1 in 400 here; 1 in 5 to 15 without a new admit().)
+class OwnRoomTest : public ::testing::TestWithParam<PromiseCase> {};
+INSTANTIATE_TEST_SUITE_P(Room, OwnRoomTest, ::testing::Values(PromiseCase{50, 0.73}, PromiseCase{8, 0.93}),
+                         [](auto& i) { return std::to_string(i.param.pgs) + "from" + std::to_string(int(i.param.from * 100)); });
+TEST_P(OwnRoomTest, ACheckpointThatIsDueIsWaitedFor) {
+  const auto c = GetParam();
+  namespace store = nvosd::store;
+  namespace rt = nvosd::rt;
+  const std::string path = "/var/tmp/nvosd-room-due-" + std::to_string(getpid());
+  auto obj = [](const std::string& n) { return hobject_t(object_t(n), "", CEPH_NOSNAP, 0, 1, ""); };
+  auto data = [&](const std::string& n, uint64_t bytes) {
+    ceph::bufferlist b;
+    b.append(std::string(bytes, 'd'));
+    store::Txn t;
+    t.write(obj(n), 0, b);
+    return t;
+  };
+  int done = 0, refused = 0, early = 0;
+  std::chrono::duration<double> longest{0};
+  auto main = [&]() -> rt::Task<void> {
+    store::StoreOptions opts;
+    opts.log_size = 256 * kMiB;
+    std::string err;
+    EXPECT_EQ(co_await store::Store::mkfs(path, 1024 * kMiB, opts), 0);
+    auto s = co_await store::Store::open(path, opts, &err);
+    auto& r = rt::Reactor::current();
+    auto keys = [&](int o) {
+      std::map<std::string, ceph::bufferlist> kv;
+      for (int k = 0; k < 500; ++k) kv["k" + std::to_string(k)].append(std::string(1000, 'v'));
+      store::Txn t;
+      t.omap_setkeys(obj("omap" + std::to_string(o)), kv);
+      return t;
+    };
+    for (int o = 0; o < 40; ++o) EXPECT_EQ(co_await s->commit(keys(o)), 0);
+    for (int n = 0; s->fullness() < c.from; ++n) EXPECT_EQ(co_await s->commit(data("f" + std::to_string(n), 4 * kMiB)), 0);
+
+    nvosd::osd::Promises<int> promises;
+    auto leave = [&] { return nvosd::osd::leave_free(*s, 0.97, c.pgs, promises.sum(rt::Clock::now())); };
+    const auto end = rt::Clock::now() + std::chrono::seconds(6);
+    rt::WaitGroup all;
+    constexpr int kClients = 16;
+    all.add(kClients + 1);
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      for (int n = 0; rt::Clock::now() < end; ++n) {
+        EXPECT_EQ(co_await s->commit(data("other" + std::to_string(n % 100), 4096)), 0);
+        promises.told(n % c.pgs, room_share(s->fullness(), 0.97, s->data_size(), s->slack(), c.pgs), rt::Clock::now());
+        co_await r.sleep_for(std::chrono::milliseconds(5));
+      }
+      all.done();
+    });
+    for (int k = 0; k < kClients; ++k)
+      rt::spawn_fn([&, k]() -> rt::Task<void> {
+        for (int n = k; rt::Clock::now() < end; n += kClients) {
+          store::Txn t = keys(n % 40);
+          const auto began = rt::Clock::now();
+          std::optional<rt::Clock::time_point> until;
+          for (int rc = -EAGAIN; rc == -EAGAIN;) {
+            t.need = co_await s->need(t);
+            rc = co_await nvosd::osd::own_room(*s, *t.need, leave, rt::Clock::now(), &until,
+                                               [&](auto d) { return r.sleep_for(d); });
+            if (rc == 0) {
+              EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+              ++done;
+            } else if (rc != -EAGAIN) {
+              EXPECT_EQ(rc, -ENOSPC);
+              ++refused;
+              early += nvosd::osd::has_usual_room(*s, 0.97, c.pgs);
+              co_await r.sleep_for(std::chrono::milliseconds(20));
+            }
+          }
+          longest = std::max<std::chrono::duration<double>>(longest, rt::Clock::now() - began);
+        }
+        all.done();
+      });
+    co_await all.wait();
+    std::cout << c.pgs << " PGs, " << s->fullness() << " full: " << done << " done, " << refused << " refused, " << early
+              << " of them with room; the longest took " << longest.count() << " s" << std::endl;
+    co_await s->close();
+  };
+  rt::Reactor r;
+  rt::spawn_fn(main);
+  r.run();
+  std::remove(path.c_str());
+  EXPECT_GT(done, 100);
+  EXPECT_LE(early * 50, done);
+}
+
+// The first try finds no room, not even beside the promises. A checkpoint is due by
+// the next one: it is waited for, and the write goes in.
+TEST(OwnRoom, ACheckpointThatIsDueIsNoWantOfRoom) {
+  struct Store {
+    int asked = 0;
+    bool room = false;
+    bool has_room(const nvosd::store::Need&) const { return room; }
+    nvosd::rt::Task<int> admit(nvosd::store::Need) {
+      room = ++asked == 3;
+      co_return room ? 0 : -ENOSPC;
+    }
+  } s;
+  std::vector<int> got;
+  std::optional<Room::Time> until;
+  nvosd::rt::Reactor r;
+  nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
+    auto sleep = [&](auto) { return r.sleep_for(std::chrono::microseconds(1)); };
+    while (got.empty() || (got.back() == -EAGAIN && got.size() < 9))
+      got.push_back(co_await nvosd::osd::own_room(s, nvosd::store::Need(), [] { return uint64_t(1); }, t0, &until, sleep));
+  });
+  r.run();
+  EXPECT_EQ(got, (std::vector<int>{-EAGAIN, -EAGAIN, -EAGAIN, 0}));
+}
+
+// On a store that is full and stays so the wait ends.
+TEST(OwnRoom, FullIsRefusedInTheEnd) {
+  struct Store {
+    int asked = 0;
+    bool has_room(const nvosd::store::Need&) const { return false; }
+    nvosd::rt::Task<int> admit(nvosd::store::Need) { ++asked; co_return -ENOSPC; }
+  } s;
+  auto now = t0;
+  std::optional<Room::Time> until;
+  int tries = 1, got = 0;
+  nvosd::rt::Reactor r;
+  nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
+    auto sleep = [&](auto d) { now += d; return r.sleep_for(d / 1000); };
+    while ((got = co_await nvosd::osd::own_room(s, nvosd::store::Need(), [] { return uint64_t(1); }, now, &until, sleep)) == -EAGAIN)
+      ++tries;
+  });
+  r.run();
+  EXPECT_EQ(got, -ENOSPC);
+  EXPECT_EQ(s.asked, tries);  // each time: what it frees counts
+  EXPECT_EQ(now, t0 + nvosd::osd::kPromised);
 }
 
 }  // namespace

@@ -15,8 +15,8 @@
 // a thing in this interval. Each would be committed from the reserve, and in the
 // end that is gone too. The primary asks it, with a message that writes nothing.
 //
-// The store's own primaries go by its room itself (own_room()): they leave free
-// what the shares promise.
+// The store's own primaries go by its room itself (own_room()), and so does what
+// recovery brings: they leave free what the shares promise (leave_free()).
 //
 // A write that needs more than its PG's share, and more than kPeerWrite, does not
 // go at all: it could be more than the replica has.
@@ -78,14 +78,15 @@ bool has_usual_room(const Store& s, double failsafe, size_t pgs) {
 }
 
 // The shares that a core has told the primaries of its PGs, the last one of each.
-// They are promises: its own clients' writes leave the room for them free.
+// They are promises: its own clients' writes and recovery leave the room for them.
+// The primary goes by one for 2 s (PeerRoom::kFresh). The rest is for the way there
+// and for the writes that are sent by then.
+inline constexpr auto kPromised = std::chrono::seconds(4);
 template <typename Pg>
 class Promises {
  public:
   using Time = std::chrono::steady_clock::time_point;
-  // The primary goes by it for 2 s (PeerRoom::kFresh). The rest is for the way
-  // there and for the writes that are sent by then.
-  static constexpr auto kKeep = std::chrono::seconds(4);
+  static constexpr auto kKeep = kPromised;
 
   void told(const Pg& pg, uint64_t bytes, Time now) {
     auto& t = told_[pg];
@@ -117,26 +118,33 @@ class Promises {
   uint64_t sum_ = 0;
 };
 
-// Room in our own store for a client's write: beside `kept` bytes, which are for
-// the other primaries' writes in any case, and what they were promised. 0;
-// -EAGAIN: it has waited, look again; -ENOSPC. Promises run out, so for those it
-// waits, but not longer than one counts (*until): new ones come all the time.
-template <typename Store, typename Need, typename Pg, typename Sleep>
-rt::Task<int> own_room(Store& s, const Need& need, uint64_t kept, Promises<Pg>& promises,
-                       std::chrono::steady_clock::time_point now,
+// What all others leave free in a store for the writes that its PGs' primaries
+// send: one usual write from every PG, and what they were promised.
+template <typename Store>
+uint64_t leave_free(const Store& s, double failsafe, size_t pgs, uint64_t promised) {
+  return uint64_t((1 - room_end(failsafe, s.data_size(), s.slack(), pgs)) * double(s.data_size())) + promised;
+}
+// The need of a write that leaves so many bytes free.
+template <typename Need>
+Need beside(Need n, uint64_t bytes) {
+  if (!n.frees()) n.blocks += (bytes + 4095) / 4096;
+  return n;
+}
+
+// Room in our own store for a client's write, which leaves leave() bytes free. 0;
+// -EAGAIN: it has waited, look again; -ENOSPC. The store makes what room it can at
+// each try (a checkpoint that is due is no want of room). Promises run out, so it
+// waits for those as well, but not longer than one counts (*until): new ones come
+// all the time.
+template <typename Store, typename Need, typename Leave, typename Sleep>
+rt::Task<int> own_room(Store& s, const Need& need, Leave leave, std::chrono::steady_clock::time_point now,
                        std::optional<std::chrono::steady_clock::time_point>* until, Sleep sleep) {
-  auto beside = [&](uint64_t bytes) {
-    Need n = need;
-    if (!n.frees()) n.blocks += (bytes + 4095) / 4096;
-    return n;
-  };
-  if (s.has_room(beside(kept + promises.at_most())) || s.has_room(beside(kept + promises.sum(now)))) co_return 0;
-  if (!*until) {
-    const int r = co_await s.admit(beside(kept + promises.sum(now)));
-    if (r != -ENOSPC) co_return r == 0 ? -EAGAIN : r;
-    *until = now + Promises<Pg>::kKeep;
-  }
-  if (now >= **until || !s.has_room(beside(kept))) co_return -ENOSPC;
+  const Need all = beside(need, leave());
+  if (s.has_room(all)) co_return 0;
+  const int r = co_await s.admit(all);
+  if (r != -ENOSPC) co_return r == 0 ? -EAGAIN : r;
+  if (!*until) *until = now + kPromised;
+  if (now >= **until) co_return -ENOSPC;
   co_await sleep(std::chrono::milliseconds(50));
   co_return -EAGAIN;
 }
