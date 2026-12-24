@@ -198,6 +198,9 @@ class Osd {
   // carries create info. Waits for our map to reach the event's epoch.
   void queue_pg_event(spg_t pgid, PGPeeringEventRef evt, float delay = 0);
   PgCommits pg_commits_;
+  void keep_room_for_logs();
+  std::map<spg_t, uint64_t> large_logs_;  // room_for_log(), where it is not 0
+  spg_t log_seen_;                        // the last PG looked at
   // Commit a PG's transaction; runs its on-commit callbacks when durable.
   // refused: called, instead of an abort, when the store does not take t for its
   // size (-E2BIG) or for want of space (-ENOSPC). It says so before it changes

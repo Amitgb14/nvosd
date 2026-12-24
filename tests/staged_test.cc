@@ -587,6 +587,147 @@ TEST_F(StagedTest, NoSpace) {
   });
 }
 
+// The store is full for clients. What room_for_log() says is enough for a new copy
+// of the log beside the old one; without it the OSD would stop.
+class StagedFullTest : public StagedTest, public ::testing::WithParamInterface<std::tuple<int, bool>> {};
+TEST_P(StagedFullTest, SecondCopy) {
+  const auto [entries, kept] = GetParam();
+  opts.log_size = 64 << 20;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(512 << 20);
+    PGLog log(cct.get());
+    for (int i = 1; i <= entries; ++i) {
+      log.add(pg_log_entry_t(pg_log_entry_t::MODIFY, obj(long_name(i)), eversion_t(5, i), eversion_t(4, i), i,
+                             osd_reqid_t(entity_name_t::CLIENT(1), 0, i), utime_t(), 0));
+      if (i <= entries / 2) log.missing_add(obj(long_name(i)), eversion_t(5, i), eversion_t(4, i), false);
+    }
+    const uint64_t room = osd::room_for_log(log, s->max_record());
+    EXPECT_GT(room, 0u);
+    EXPECT_EQ(co_await store::commit_staged(*s, log_txn(entries, 3000, entries / 2, "old"), staged()), 0);
+    const double before = s->fullness();
+    if (kept) s->keep_free(room);
+    EXPECT_EQ(s->fullness() > before, kept);
+    int n = 0;
+    for (int r = 0; r == 0; ++n) {
+      Txn t;
+      t.write(obj("fill" + std::to_string(n)), 0, bl(std::string(1 << 20, 'f')));
+      const store::Need need = co_await s->need(t);
+      if ((r = co_await s->admit(need)) == 0) r = co_await s->commit(std::move(t));
+    }
+    const int r = co_await store::commit_staged(*s, log_txn(entries, 3000, entries / 2, "new"), staged());
+    std::cout << entries << " entries, " << (room >> 20) << " MiB kept: " << n << " MiB of fills, then " << r << std::endl;
+    EXPECT_EQ(r, kept ? 0 : -ENOSPC);
+    EXPECT_EQ(omap(*s, kMeta)[std::string(info_key)], kept ? "new" : "old");
+    // The next one: the first copy is free after a checkpoint.
+    if (kept) EXPECT_EQ(co_await store::commit_staged(*s, log_txn(entries, 3000, entries / 2, "newer"), staged()), 0);
+    co_await sound(*s);
+    co_await s->close();
+  });
+}
+INSTANTIATE_TEST_SUITE_P(Entries, StagedFullTest,
+                         ::testing::Combine(::testing::Values(7000, 10000), ::testing::Bool()));
+
+TEST_F(StagedTest, KeepFree) {
+  opts.log_size = 64 << 20;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    const double empty = s->fullness();
+    const uint64_t size = s->data_size(), slack = s->slack();
+    s->keep_free(0);
+    EXPECT_EQ(s->fullness(), empty);
+    s->keep_free(1);
+    EXPECT_NEAR(s->fullness(), empty + 4096. / size, 1e-9);
+    s->keep_free(16 << 20);
+    EXPECT_NEAR(s->fullness(), empty + double(16 << 20) / size, 1e-6);
+    s->keep_free(UINT64_MAX / 2);  // more than there is: half
+    EXPECT_NEAR(s->fullness(), empty + 0.5, 1e-4);
+    EXPECT_EQ(s->slack(), slack);  // none of it is for those that nobody can refuse
+    int n = 0;
+    for (;; ++n) {
+      Txn t;
+      t.write(obj("f" + std::to_string(n)), 0, bl(std::string(1 << 20, 'f')));
+      if (co_await s->admit(co_await s->need(t)) != 0) break;
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    EXPECT_LT(n, 128);
+    EXPECT_GT(n, 64);
+    Txn rm;  // deletes go in
+    rm.remove(obj("f0"));
+    EXPECT_TRUE(s->has_room(co_await s->need(rm)));
+    s->keep_free(0);
+    Txn t;
+    t.write(obj("more"), 0, bl(std::string(1 << 20, 'f')));
+    EXPECT_TRUE(s->has_room(co_await s->need(t)));
+    co_await s->close();
+  });
+}
+
+// room_for_log(): only for a log that does not fit in one record.
+TEST_F(StagedTest, RoomForALog) {
+  PGLog log(cct.get());
+  EXPECT_EQ(osd::room_for_log(log, 1 << 20), 0u);
+  int i = 0;
+  uint64_t room = 0;
+  while (!room && i < 1000) {
+    ++i;
+    log.add(pg_log_entry_t(pg_log_entry_t::MODIFY, obj(long_name(i)), eversion_t(5, i), eversion_t(4, i), i,
+                           osd_reqid_t(entity_name_t::CLIENT(1), 0, i), utime_t(), 0));
+    room = osd::room_for_log(log, 1 << 20);
+  }
+  EXPECT_GT(room, 3u << 20);
+  EXPECT_LT(room, (3u << 20) + 3 * 4096);
+  // It says so no later than the record is too large indeed.
+  EXPECT_LE(log_txn(i - 1, 0, 0, "x").record_bound(), 1u << 20);
+  EXPECT_EQ(osd::room_for_log(log, 64 << 20), 0u);
+}
+
+// While one PG's large log is written, the PG's writes wait. Others, that fill the
+// store meanwhile, must leave the room for them.
+TEST_F(StagedTest, OthersLeaveRoomForThoseThatWait) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    osd::PgCommits c;
+    const spg_t a(pg_t(1, 1)), b(pg_t(2, 1));
+    int refused = 0, done = 0, n = 0;
+    auto queue = [&](const spg_t& pg, Txn t, store::Need need) {
+      std::shared_ptr<void> e;
+      if (c.waits(pg)) e = s->announce(need);
+      t.need = need;
+      c.start(pg, false, [&, t = std::move(t)]() mutable -> rt::Task<void> {
+        (co_await s->commit(std::move(t)) == 0 ? done : refused)++;
+      }, std::move(e));
+    };
+    auto write = [&] {
+      Txn t;
+      t.write(obj("w" + std::to_string(n++)), 0, bl(std::string(4 << 20, 'w')));
+      return t;
+    };
+    c.start(a, true, []() -> rt::Task<void> { co_return; });  // runs until large_done()
+    int waiting = 0, others = 0;
+    for (; waiting < 20; ++waiting) {
+      Txn t = write();
+      const store::Need need = co_await s->need(t);
+      EXPECT_EQ(co_await s->admit(need), 0);
+      queue(a, std::move(t), need);
+    }
+    EXPECT_EQ(done, 0);
+    for (;; ++others) {
+      Txn t = write();
+      const store::Need need = co_await s->need(t);
+      if (co_await s->admit(need) != 0) break;
+      t.need = need;
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    EXPECT_GT(others, 10);
+    c.large_done(a);
+    while (done + refused < waiting) co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(refused, 0) << "of " << waiting;
+    // They count no more than once: what they leave is as before.
+    EXPECT_FALSE(c.waits(a));
+    co_await s->close();
+  });
+}
+
 // Half the store is free, and the store keeps room for a checkpoint by how many
 // entries a commit changes: the removals must not be one commit, though one record
 // takes them, nor the log's steps large. (It stopped an OSD, 51% and 78% full.)

@@ -796,6 +796,7 @@ rt::Task<void> Osd::report_loop() {
       epoch_t lec = pg->ps().get_info().history.last_epoch_clean;
       r.min_lec = r.primary_pgs.size() == 1 ? lec : std::min(r.min_lec, lec);
     }
+    keep_room_for_logs();
     r.store = store_->stats();
     r.pgs = pgs_.size();
     r.room = has_usual_room();
@@ -803,6 +804,23 @@ rt::Task<void> Osd::report_loop() {
     std::lock_guard l(sh_.report_lock);
     sh_.reports[shard_] = std::move(r);
   }
+}
+
+// Peering may write a PG's whole log anew, beside the old one: that must not be
+// refused. One PG a second, as this goes through its log.
+void Osd::keep_room_for_logs() {
+  auto it = pgs_.upper_bound(log_seen_);
+  if (it == pgs_.end()) it = pgs_.begin();
+  std::erase_if(large_logs_, [&](auto& l) { return !pgs_.count(l.first); });
+  if (it != pgs_.end()) {
+    log_seen_ = it->first;
+    const uint64_t room = room_for_log(it->second->ps().get_pg_log(), store_->max_record());
+    if (room) large_logs_[it->first] = room;
+    else large_logs_.erase(it->first);
+  }
+  uint64_t most = 0;
+  for (auto& [id, room] : large_logs_) most = std::max(most, room);
+  store_->keep_free(most);
 }
 
 // Core 0, every second: the OSD's PG and OSD stats, for the mgr.
@@ -1260,6 +1278,9 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
   Context* on_applied_sync = t.get_on_applied_sync();
   Context* on_applied = t.get_on_applied();
   Context* on_commit = t.get_on_commit();
+  // While it waits for a large one of its PG, others must not take its room.
+  std::shared_ptr<void> expected;
+  if (pg_commits_.waits(pg.pgid())) expected = store_->announce(need ? *need : store::need_at_most(t));
   store::Txn txn;
   std::string err;
   auto tr0 = ceph::mono_clock::now();
@@ -1325,7 +1346,7 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
       if (c) c->complete(0);
     if (auto it = pgs_.find(pgid); it != pgs_.end()) it->second->commit_finished();
   };
-  pg_commits_.start(pgid, large, std::move(commit));
+  pg_commits_.start(pgid, large, std::move(commit), std::move(expected));
   if (g_lat_enabled)
     g_write_lat.store_submit.add(
         std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - ss0).count());

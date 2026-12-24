@@ -2799,12 +2799,13 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   }
   uint64_t slack() const { return spare() + reserve() / 2; }
   bool may_enter(Need n) const {
-    const uint64_t more = n.frees() ? 0 : slack();
+    const uint64_t more = n.frees() ? 0 : slack() + kept_free;
     n.blocks += queued.blocks;
     n.keys += queued.keys + n.log_keys;
     n.bytes += queued.bytes + n.log_bytes;
     return have_room(n, more);
   }
+  uint64_t kept_free = 0;  // blocks: Store::keep_free()
   // What the commits that have not changed the index yet need.
   Need queued;
   class Queued {
@@ -2918,7 +2919,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     if (!nblocks) return 0;
     const uint64_t freed = pending_free_blocks + limbo_blocks + index.obsolete_blocks();
     const uint64_t taken = used_blocks - std::min(used_blocks, freed) + inline_blocks +
-                           index.bytes_to_tree() / kBlock + reserve() + spare();
+                           index.bytes_to_tree() / kBlock + reserve() + spare() + kept_free;
     return std::min(1.0, double(taken) / double(nblocks));
   }
   // Releases the next commit in line, whichever way this one ends.
@@ -4851,6 +4852,20 @@ double Store::fullness() const { return impl_->fullness(); }
 bool Store::could_fit(const Need& n) const {
   const Impl& m = *impl_;
   return n.blocks + 2 * (n.keys + n.log_keys) + (n.bytes + n.log_bytes) / (kBlock / 2) + m.reserve() + m.spare() < m.nblocks * 9 / 10;
+}
+std::shared_ptr<void> Store::announce(Need n) {
+  n.keys += n.log_keys;
+  n.bytes += n.log_bytes;
+  struct Expected {
+    std::shared_ptr<Impl> impl;
+    Impl::Queued q{impl.get()};
+  };
+  auto e = std::make_shared<Expected>(impl_);
+  e->q.set(n);
+  return e;
+}
+void Store::keep_free(uint64_t bytes) {
+  impl_->kept_free = std::min((bytes + kBlock - 1) / kBlock, impl_->nblocks / 2);
 }
 uint64_t Store::slack() const { return impl_->slack() * kBlock; }
 uint64_t Store::data_size() const { return impl_->nblocks * kBlock; }

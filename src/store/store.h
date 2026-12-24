@@ -452,6 +452,13 @@ class Store {
   uint64_t slack() const;
   // What a transaction needs. (Reads the index.)
   rt::Task<Need> need(const Txn& txn);
+  // One that will be committed later counts from now on, for has_room() and admit(),
+  // until this goes: right before its commit().
+  std::shared_ptr<void> announce(Need n);
+  // Bytes that new writes leave free as well, and that fullness() counts as taken:
+  // for something large that must not be refused when it comes. Up to half of the
+  // store. commit() does not go by it.
+  void keep_free(uint64_t bytes);
 
   // Reads see every committed transaction.
   rt::Task<int> read(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out);
