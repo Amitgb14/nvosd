@@ -2,7 +2,7 @@
 # The OSDs' stored maps (docs/DESIGN.md, "Stored maps"), on the test cluster's three
 # nvosd OSDs, with an nvosd-osd from before they were stored as incrementals:
 #   the upgrade of a cluster with data, one OSD after the other; the old build
-#   refuses the store after it and changes nothing; an OSD with a damaged map gets it from the
+#   refuses the store after it and changes nothing; an OSD with a damaged map (an incremental, the full map) gets it from the
 #   monitors; the way back (nvosd-store maps-to-old-form), the old build on it, and up
 #   again. After each: all PGs clean, no object lost or changed. Some two minutes.
 #   scripts/maps-check.sh OLD_NVOSD_OSD
@@ -69,7 +69,12 @@ N=300; data write $N || fail "writes"
 maps 30
 good "the old build, with data"
 
-for o in "${OSDS[@]}"; do stop "$o"; start "$o" "$NEW"; [[ $o != "${OSDS[1]}" ]] || { data write $N || fail "writes to a mixed cluster"; }; done
+for o in "${OSDS[@]}"; do
+  stop "$o"; start "$o" "$NEW"
+  [[ $o != "${OSDS[0]}" ]] || base=$(sed -nE 's/^store( shard 0)? mounted:.* maps [0-9]+\.\.([0-9]+).*/\2/p' "build/osd$o.log" | tail -1)
+  [[ $o != "${OSDS[1]}" ]] || { data write $N || fail "writes to a mixed cluster"; }
+done
+[[ -n $base ]] || fail "osd.${OSDS[0]} does not say which maps it has"
 maps 60
 good "upgraded one by one, writes in between"
 
@@ -82,16 +87,25 @@ grep -q "corrupt stored osdmap" "build/osd$A.log" || fail "the old build says: $
 start "$A" "$NEW"
 good "the old build refuses the new store; the new one goes on"
 
+# damaged EPOCH OBJECT KEY: osd.A starts at the first try with that map from the monitors.
+damaged() {
+  store "$A" setomap -1 "$2" "$3" nonsense >/dev/null || fail "cannot damage map $1"
+  maps 6
+  start "$A" "$NEW"
+  grep -q "stored osdmap of epoch $1 is damaged" "build/osd$A.log" || fail "osd.$A does not say that map $1 is damaged"
+  grep -q "has osdmaps $1\.\..* from the monitors" "build/osd$A.log" || fail "osd.$A did not get map $1"
+  stop "$A"; start "$A" "$NEW"
+  ! grep -q "is damaged" "build/osd$A.log" || fail "map $1 is still damaged"
+}
 stop "$A"
-e=$(($(epoch) - 20)); k=i$(printf %010u "$e")
-store "$A" setomap -1 nvosd_osdmap_dir "$k" nonsense >/dev/null || fail "cannot damage a map"
-maps 6
-start "$A" "$NEW"
-grep -q "stored osdmap of epoch $e is damaged" "build/osd$A.log" || fail "osd.$A does not say that map $e is damaged"
-grep -q "has osdmaps $e\.\..* from the monitors" "build/osd$A.log" || fail "osd.$A did not get map $e"
-stop "$A"; start "$A" "$NEW"
-! grep -q "is damaged" "build/osd$A.log" || fail "map $e is still damaged"
+e=$(($(epoch) - 20))
+damaged "$e" nvosd_osdmap_dir "i$(printf %010u "$e")"
 good "a damaged map ($e) comes from the monitors again"
+
+# The full map from before the upgrade: all incrementals since then start from it.
+stop "$A"; e=$base
+damaged "$e" nvosd_osdmaps "$(printf %010u "$e")"
+good "the damaged full map that the others need ($e) comes from the monitors again"
 
 for o in "${OSDS[@]}"; do stop "$o"; done
 for o in "${OSDS[@]}"; do store "$o" maps-to-old-form | grep -q "maps written in the old form" || fail "osd.$o: the way back"; done

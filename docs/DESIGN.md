@@ -630,20 +630,31 @@ from the epoch each had when it stopped. A map is stored before any PG sees it.
   works on and drops it.
 - **CRC**: an incremental has the CRC of the full map it makes. As
   `ceph-osd` does, the OSD encodes its map and compares; if it differs, it asks the
-  monitors for the full map (again every 5 s until it is there) and uses nothing
-  before. If this build encodes that full map with another CRC too, it cannot
+  monitors for the full map (again every 5 s until a good one is there) and uses nothing
+  before. Maps that come meanwhile are held, up to 32 MiB of them. If this build encodes that full map with another CRC too, it cannot
   encode as the monitors do (a cluster of mixed releases): it says so once and
   uses maps without that check, until one fits again or the monitors encode
   with other features. So such a cluster is asked for one full map, not for each. A
   map or an incremental damaged by its own CRC is never used. While the check is
-  off, a map that went wrong in our memory is not noticed.
-- **A full store**: incrementals go in while anything does. A full map with no
+  off, a map that went wrong in our memory is not noticed; so that it does not
+  last, the full map stored now and then is the monitors' own, asked for when it
+  is due. Ours is stored only if theirs has not come after 250 epochs.
+- **Missing maps**: the monitors send each map once. `Osd::catch_up()` is the one
+  place that asks for them: whenever the OSD knows of an epoch it has not (a
+  message dropped or with a gap, an op or a peer with a newer epoch, the
+  monitors' answer to a boot), it subscribes from the epoch it has, and again after
+  5 s (up to 80 s apart) until it is there.
+- **A full store**: incrementals go in while anything does, those of a message one
+  by one if they do not fit together. A full map with no
   room is put off; after 250 epochs without one it goes in pieces into the last of
-  the room, tried every tenth epoch. Without room for an incremental, maps older than 80 epochs go
-  first. If that is not enough, or after 1000 epochs without a full map, the OSD
-  stops and says why.
+  the room, if that leaves enough for the next 80 epochs (then older maps can
+  go), tried again when there are 10 more. Without room for an incremental, maps older than 80 epochs go
+  first. If that is not enough, the OSD stops and says why. The number of
+  incrementals since the last full map has no limit: all OSDs would reach it at
+  about the same time. A start with a long chain takes longer.
 - **A damaged map**: the OSD names the epoch, and gets the maps from there on
-  from the monitors before it loads a PG. If no map comes for 60 s it does not
+  from the monitors before it loads a PG; also if it is the full map that all
+  others need. If no map comes for 60 s it does not
   start.
 - **Upgrade**: maps that older builds stored (full ones, omap of `nvosd_osdmaps`) are read
   and age out. The commit of the first new map also puts a value there that
