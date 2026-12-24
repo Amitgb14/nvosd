@@ -35,12 +35,12 @@ bool WatchRegistry::may_overtake(const hobject_t& oid, const entity_name_t& who,
 }
 
 void WatchRegistry::apply(const OpCtx& ctx, const entity_name_t& who,
-                          std::shared_ptr<net::Msgr2Conn> conn) {
+                          std::shared_ptr<net::Msgr2Conn> conn, bool answered) {
   for (auto cookie : ctx.unwatches) unwatch(ctx.oid, who, cookie, conn.get());
-  for (auto& wc : ctx.watch_connects) connect(ctx.oid, who, wc, conn);
+  for (auto& wc : ctx.watch_connects) connect(ctx.oid, who, wc, conn, answered);
   // A ping (or any watch op) refreshes the watch.
   for (auto& o : ctx.m.ops)
-    if (o.op.op == CEPH_OSD_OP_WATCH) seen(ctx.oid, who, o.op.watch.cookie);
+    if (o.op.op == CEPH_OSD_OP_WATCH) seen(ctx.oid, who, o.op.watch.cookie, *conn, answered);
   for (auto& nr : ctx.notifies) notify(ctx.oid, who, nr, ctx.user_version, conn);
   for (auto& a : ctx.notify_acks) ack(ctx.oid, who, a);
 }
@@ -59,10 +59,10 @@ std::optional<WatchConnect> WatchRegistry::registers(const ceph_osd_op& op, uint
 }
 
 void WatchRegistry::apply_logged(const MOSDOp& m, const hobject_t& oid, uint32_t default_timeout,
-                                 std::shared_ptr<net::Msgr2Conn> conn) {
+                                 std::shared_ptr<net::Msgr2Conn> conn, bool answered) {
   for (auto& o : m.ops) {
     if (o.op.op != CEPH_OSD_OP_WATCH) continue;
-    if (auto wc = registers(o.op, default_timeout)) connect(oid, m.get_source(), *wc, conn);
+    if (auto wc = registers(o.op, default_timeout)) connect(oid, m.get_source(), *wc, conn, answered);
     if (o.op.watch.op == CEPH_OSD_WATCH_OP_UNWATCH) unwatch(oid, m.get_source(), o.op.watch.cookie, conn.get());
   }
 }
@@ -79,9 +79,9 @@ void WatchRegistry::unwatch(const hobject_t& oid, const entity_name_t& who, uint
 }
 
 void WatchRegistry::connect(const hobject_t& oid, const entity_name_t& who, const WatchConnect& wc,
-                            std::shared_ptr<net::Msgr2Conn> conn) {
+                            std::shared_ptr<net::Msgr2Conn> conn, bool answered) {
   const Key k{wc.cookie, who};
-  if (!conn || conn->closed()) return;
+  if (!conn || (conn->closed() && !answered)) return;
   if (auto ow = watches_.find(oid); ow != watches_.end())
     if (auto it = ow->second.find(k); it != ow->second.end() && conn->number() < it->second.conn_number) return;
   Watcher& w = watches_[oid][k];
@@ -105,9 +105,11 @@ void WatchRegistry::send_notify(net::Msgr2Conn& conn, const Key& k, const Notify
                                              CEPH_WATCH_EVENT_NOTIFY, n.payload, n.notifier_gid));
 }
 
-void WatchRegistry::seen(const hobject_t& oid, const entity_name_t& who, uint64_t cookie) {
+void WatchRegistry::seen(const hobject_t& oid, const entity_name_t& who, uint64_t cookie,
+                         const net::Msgr2Conn& conn, bool answered) {
+  if (conn.closed() && !answered) return;
   if (auto ow = watches_.find(oid); ow != watches_.end())
-    if (auto it = ow->second.find({cookie, who}); it != ow->second.end())
+    if (auto it = ow->second.find({cookie, who}); it != ow->second.end() && conn.number() >= it->second.conn_number)
       it->second.last_seen = Clock::now();
 }
 
