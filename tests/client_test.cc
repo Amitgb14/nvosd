@@ -424,6 +424,43 @@ TEST_F(ClientTest, ToldToWait) {
   });
 }
 
+// Nothing is sent to a blocked range, or a new write would pass one that the OSD
+// dropped; then all of it, in order. Elsewhere, and on a new connection, they go.
+TEST_F(ClientTest, NothingIsSentWhileToldToWait) {
+  run([&]() -> rt::Task<void> {
+    write();
+    auto m = co_await op(0, 1);
+    const spg_t pg = m->get_spg();
+    const hobject_t h = m->get_hobj().get_head();
+    auto tell = [&](uint8_t what, uint64_t id, hobject_t begin, hobject_t end) {
+      osds[0]->conn->send(ceph::make_message<MOSDBackoff>(pg, 7, what, id, begin, end));
+    };
+    tell(CEPH_OSD_BACKOFF_OP_BLOCK, 42, h, h);
+    tell(CEPH_OSD_BACKOFF_OP_BLOCK, 43, hobject_t(), hobject_t::get_max());
+    EXPECT_TRUE(co_await until([&] { return osds[0]->acks.size() == 2; }));
+    write();
+    ClientTester::resend(c);
+    co_await r.sleep_for(50ms);
+    EXPECT_EQ(osds[0]->ops.size(), 1u);
+    tell(CEPH_OSD_BACKOFF_OP_UNBLOCK, 43, hobject_t(), hobject_t::get_max());
+    co_await r.sleep_for(50ms);
+    EXPECT_EQ(osds[0]->ops.size(), 1u);  // still told to wait with the object
+    tell(CEPH_OSD_BACKOFF_OP_UNBLOCK, 42, h, h);
+    EXPECT_TRUE(co_await until([&] { return osds[0]->ops.size() == 3; }));
+    EXPECT_EQ(osds[0]->ops[1]->get_tid(), m->get_tid());
+    EXPECT_GT(osds[0]->ops[2]->get_tid(), m->get_tid());
+    // The OSD forgets it with the connection, and so do we.
+    tell(CEPH_OSD_BACKOFF_OP_BLOCK, 44, h, h);
+    EXPECT_TRUE(co_await until([&] { return osds[0]->acks.size() == 3; }));
+    osds[0]->conn->close();
+    co_await r.sleep_for(50ms);
+    ClientTester::resend(c);
+    EXPECT_TRUE(co_await until([&] { return osds[0]->ops.size() == 5; }));
+    ClientTester::resend(c);  // now that it is connected again
+    EXPECT_TRUE(co_await until([&] { return osds[0]->ops.size() == 7; }));
+  });
+}
+
 // The reactor stops while the map is being fetched (nvosd-bench is done):
 // shutdown() waits for the thread.
 TEST_F(ClientTest, ShutdownWaitsForTheRefreshThread) {

@@ -164,6 +164,7 @@ rt::Task<void> Client::connect(int osd) {
   }
   auto& oc2 = osds_[osd];
   oc2.conn = c;
+  oc2.blocked.clear();  // (the OSD has forgotten them, too)
   oc2.connecting = nullptr;
   ev->set();
 }
@@ -188,17 +189,27 @@ rt::Task<void> Client::connect_all() {
     if (map_->is_up(o)) co_await conn(o);
 }
 
-void Client::send_op(ceph_tid_t tid, Pending& p) {
+hobject_t Client::object_of(const Pending& p, spg_t* pg) const {
   object_t oid(p.oid);
-  object_locator_t loc(p.pool);
   pg_t raw;
-  map_->object_locator_to_pg(oid, loc, raw);
-  pg_t pgid = map_->raw_pg_to_pg(raw);
+  map_->object_locator_to_pg(oid, object_locator_t(p.pool), raw);
+  *pg = spg_t(map_->raw_pg_to_pg(raw));
+  return hobject_t(oid, "", CEPH_NOSNAP, raw.ps(), p.pool, "");
+}
+
+void Client::send_op(ceph_tid_t tid, Pending& p) {
+  spg_t spg;
+  const hobject_t h = object_of(p, &spg);
   std::vector<int> acting;
   int primary = -1;
-  map_->pg_to_acting_osds(pgid, &acting, &primary);
+  map_->pg_to_acting_osds(spg.pgid, &acting, &primary);
   p.epoch = map_->get_epoch();
   p.primary = primary;
+  // Not now: handle_backoff() sends it when the OSD says so.
+  if (primary >= 0 && osds_[primary].blocks(spg, h)) {
+    p.sent = ceph::mono_clock::now();
+    return;
+  }
   p.replicas.clear();
   p.acked.clear();
   p.early.reset();
@@ -207,8 +218,6 @@ void Client::send_op(ceph_tid_t tid, Pending& p) {
   p.sent = ceph::mono_clock::now();
   ++p.attempts;
   if (primary < 0) return;  // no primary now: the resend loop retries
-  spg_t spg(pgid);
-  hobject_t h(oid, "", CEPH_NOSNAP, raw.ps(), p.pool, "");
   int flags = CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_ONDISK | (p.fanout ? int(net::kOpFanout) : 0);
   auto m = ceph::make_message<MOSDOp>(0, tid, h, spg, p.epoch, flags, CEPH_FEATURES_SUPPORTED_DEFAULT);
   m->set_retry_attempt(p.attempts - 1);  // the primary's replies repeat it
@@ -256,16 +265,26 @@ void Client::finish(ceph_tid_t tid, int r) {
 }
 
 // The OSD drops our ops for a PG or object until it says otherwise, and tells
-// us so only once we have acknowledged that. (We need not hold them back: the
-// resend loop sends all of them again, in order.)
+// us so only once we have acknowledged that. We send none there until then, and
+// after that all of them, in order: a new one must not pass one that was dropped.
 void Client::handle_backoff(net::Msgr2Conn& c, const MOSDBackoff& b) {
+  const int osd = c.peer_name().num();
+  auto& oc = osds_[osd];
+  if (oc.conn.get() != &c) return;  // an old connection: it is over with it
   if (b.op == CEPH_OSD_BACKOFF_OP_BLOCK) {
+    oc.blocked[b.id] = {b.pgid, b.begin, b.end};
     c.send(ceph::make_message<MOSDBackoff>(b.pgid, b.map_epoch, CEPH_OSD_BACKOFF_OP_ACK_BLOCK, b.id,
                                            b.begin, b.end));
   } else if (b.op == CEPH_OSD_BACKOFF_OP_UNBLOCK) {
-    // At once, and not two seconds after they were sent.
-    for (auto& [tid, p] : pending_)
-      if (p->primary == int(c.peer_name().num())) p->sent = {};
+    auto it = oc.blocked.find(b.id);
+    if (it == oc.blocked.end()) return;
+    const auto was = std::move(it->second);
+    oc.blocked.erase(it);
+    for (auto& [tid, p] : pending_) {  // (send_op() sees to other backoffs)
+      spg_t pg;
+      const hobject_t o = object_of(*p, &pg);
+      if (p->primary == osd && was.contains(pg, o)) send_op(tid, *p);
+    }
   }
 }
 
