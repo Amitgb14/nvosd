@@ -269,6 +269,7 @@ nobody has yet run them from scratch on another machine.
 | Overload | `scripts/overload-check.sh` | 2 GiB of writes for inactive PGs, 4 GiB of replies to clients that do not read: every OSD's memory stays bounded, others are served, no OSD is marked down, and in the end every op is done; also with the caps changed at runtime; appends are done once and in order when a client is told to wait with many objects, then with their PG (with fewer under way than the PG log holds: #131). By itself: `net_budget_test`, `net_test`, `osd_held_test` |
 | Different logs | `scripts/small-log-check.sh OLD_NVOSD_OSD` | an object that one OSD's log cannot take: backfill, recovery and repair go on with the others. Needs a build from before the limits, and a cluster of `quickstart.sh --size 7 --cores 1` |
 | Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9 of one OSD and of all at once, scrub, a primary with unreadable copies, client reads of damaged copies, a recovery source without the object, resent writes, thrash (with `mon_osd_min_down_reporters` at 1 meanwhile, put back after); every object checked against a model. With `M4_CUT=100` the OSDs also cut the connections between them at random meanwhile |
+| Hung disk | `scripts/hung-check.sh` (`quickstart.sh --size 3`) | reads, writes, flushes or a single write of one OSD are never answered: it is marked down, clients go on, no write is lost or done twice, and it is back once the disk answers; it ends when that takes too long, also with one other OSD only; a disk that takes a second for each I/O is left alone |
 | Old copies | `scripts/stray-check.sh` (`quickstart.sh --size 3`) | copies of a PG on OSDs that no longer serve it go once the PG is clean, and none that is needed: moves; restarts of all OSDs, of the primary and of the OSD with the old copy; an OSD that was away; copies in use again while they are removed; SIGKILL of all OSDs during recovery, backfill and removals. Pools of one, two and three copies: the PGs in the stores compared with the map, every object read, a deep scrub at the end |
 | PG log size | `scripts/pg-log-check.sh` (`quickstart.sh --size 2 --cores 8`) | logs of thousands of entries with names of 2 KiB, on the smallest store log: merged by a replica and by a primary, divergent, written while the OSD is killed; objects that only a lost OSD had, also in logs of an older build (`created`, `twice`, `upgrade`), and stores written by both builds in turn (`back`); an OSD that is behind and one with writes of its own, back at once on objects of an older build (`missed`); objects that only an OSD has which no longer serves the PG (`stray`); an object whose version is damaged (`damaged`); and a backfill that removes 9000 objects |
 | Full OSDs | `scripts/full-check.sh`, on a cluster of its own with small stores (`quickstart.sh --osds 3 --size 2`) | pools filled with omap (small, middle, large values), data, and all of it, until writes are refused: no OSD stops, also when one restarts, what was acked is there, and deletes give the space back; `recovery_toofull` and `backfill_toofull`, by the ratios, half way through a backfill, and for one object that does not fit beside its old copy; writes of one client to one object, some of them without room, arrive in the order it sent them |
@@ -1161,6 +1162,53 @@ Limits:
 `nvosd-osd --inject-socket-failures N` cuts connections between OSDs, one in N
 times that it reads or writes one (Ceph's `ms_inject_socket_failures`). It is
 off by default, and for tests only.
+
+### A disk that does not answer
+
+A dying disk may give no error, just nothing. Until #144 the OSD then went on answering
+heartbeats, and the writes of all PGs it has a copy of hung without an end: commits
+complete in order, so one lost write is enough. Now a thread of its own
+(`osd/health.h`) looks each second at what the cores show of their I/O
+(`rt/io_sign.h`). It is not a core's work: that may be stuck in the kernel.
+
+| After | Ceph's option | What happens |
+| --- | --- | --- |
+| 15 s | `osd_op_thread_timeout` | Said in the log and the cluster log. No answer to heartbeats, so the others report the OSD and the monitors mark it down, about 35 to 45 s after the disk stopped; it does not boot meanwhile |
+| 150 s | `osd_op_thread_suicide_timeout` | Said again. The OSD asks the monitors to mark it down, and aborts |
+
+Both are read at each look, so `ceph config set` works at once; 0 turns either off.
+
+- **Slow is not dead.** The age of an I/O says little: 256 of 4 MiB take a disk of
+  60 MB/s 17 s. It hangs if for the oldest one nothing at all was answered for the time
+  (silence), or if one sent that much later was answered (overtaken: this one is lost).
+  A flush may be overtaken for 4 times as long, though not past the second time: writes
+  go on beside a large one. Neither overload nor a checkpoint looks like that.
+- **A core that stands still** for as long counts as well, as in Ceph, but not while the
+  OSD starts or stops: opening a store may take a core longer. I/O counts from the start.
+- **We were stopped** (SIGSTOP, a paused machine): the times begin anew.
+- **It answers again**: so do we, and reports are taken back. If we were marked down, we
+  boot once the disk has answered for the first time again, 15 s; until then we read a
+  block each second. So a disk that hangs in turns does not take the OSD up and down.
+  The log says how often it was.
+- **Two OSDs**: the monitors want two others to report an OSD
+  (`mon_osd_min_down_reporters`), and there is only one. Clients wait until the end, when
+  the OSD asks for it itself. `osd_op_thread_suicide_timeout` can be made shorter there.
+  It does not ask earlier, as `ceph-osd` does not: two others are to agree first.
+- **Why it asks before it ends**: the kernel waits for I/O under way when a process ends,
+  before it closes its connections. So the process can stay for as long as the kernel
+  gives the disk, and a new one finds the store in use.
+- **Applying a map** waits for the store. Heartbeats and the request to be marked down
+  do not: they need neither the new map nor, at the end, a core.
+
+`ceph-osd` measures its op threads. Those wait for reads; writes and flushes are for
+other threads, which it does not watch, and where an op thread waits for BlueStore's
+queue the times are off. Here each I/O counts.
+
+Not done: `ceph-osd` stops when it was marked down 6 times in 10 minutes
+(`osd_max_markdown_count`); `nvstore` in `ceph-osd` has only what that measures; a core
+that stands still for less than seconds is #102.
+
+`nvosd-osd --inject-hung-io FILE` holds I/O back, for `scripts/hung-check.sh`.
 
 ### Fencing after an upgrade
 
