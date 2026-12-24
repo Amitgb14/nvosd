@@ -2838,7 +2838,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       // Not the OSD's own: a PG's object, with its log, has no name, and the maps
       // are in pool -1. It stops if those are refused, so they may go to the brim.
       if (const auto& o = op.oid.hobj; !o.oid.name.empty() && o.pool != -1) {
-        if (op.kind == Txn::kSetAttr || op.kind == Txn::kOmapHeader) n.puts += 1 + op.name.size() + op.data.length();
+        if ((op.kind == Txn::kSetAttr && !op.name.starts_with('@')) || op.kind == Txn::kOmapHeader)
+          n.puts += 1 + op.name.size() + op.data.length();
         if (op.kind == Txn::kOmapSet)
           for (auto& [k, v] : op.kv) n.puts += k.size() + v.length();
         n.puts_omap |= op.kind == Txn::kOmapHeader || (op.kind == Txn::kOmapSet && !op.kv.empty());

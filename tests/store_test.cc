@@ -5380,6 +5380,8 @@ TEST_F(StoreTest, ARemovedKeyMakesNoDelete) {
     EXPECT_TRUE((co_await need([&](Txn& t) { t.remove(obj("a")); })).frees());
     EXPECT_TRUE((co_await need([&](Txn& t) { t.omap_rmkeys(obj("a"), {"k"}); })).frees());
     EXPECT_TRUE((co_await need([&](Txn& t) { t.omap_rmkeyrange(obj("a"), "a", "z"); })).frees());
+    EXPECT_FALSE((co_await need([&](Txn& t) { t.remove(obj("a")); t.touch(obj("a")); t.setattr(obj("a"), "_x", bl("")); })).frees());
+    EXPECT_FALSE((co_await need([&](Txn& t) { t.remove(obj("a")); t.setattr(obj("a"), "_@snapset", small); })).frees());
     // A delete that leaves the list of its clones.
     EXPECT_TRUE((co_await need([&](Txn& t) { t.remove(obj("a")); t.touch(obj("a")); t.setattr(obj("a"), "@snapset", small); })).frees());
     EXPECT_FALSE((co_await need([&](Txn& t) { t.omap_rmkeys(obj("a"), {"k"}); t.omap_setkeys(obj("a"), {{"j", small}}); })).frees());
@@ -5407,6 +5409,20 @@ TEST_F(StoreTest, ARemovedKeyMakesNoDelete) {
       EXPECT_EQ(co_await s->commit(std::move(t)), 0) << i << " at " << s->fullness();
     }
     EXPECT_EQ(refused, 20);
+    // Nor does a delete of an empty object that comes back with an attribute.
+    refused = 0;
+    for (int i = 0; i < 4000 && refused < 5 && !::testing::Test::HasFailure(); ++i) {
+      const auto o = obj("e" + std::to_string(i));
+      Txn t;
+      t.remove(o);
+      t.touch(o);
+      t.setattr(o, "_x", kib15);
+      const auto need = co_await s->need(t);
+      if (co_await s->admit(need) != 0) { ++refused; continue; }
+      t.need = need;
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0) << i << " at " << s->fullness();
+    }
+    EXPECT_EQ(refused, 5);
     // Commits that asked nobody, as a replica's, until one is refused. What is
     // left then is for deletes: a key that goes as well opens no door to it.
     int rc = 0;
