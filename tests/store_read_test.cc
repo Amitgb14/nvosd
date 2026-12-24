@@ -414,14 +414,16 @@ TEST_F(StoreReadTest, ReadsDuringWritesGiveAStateThatWas) {
     co_await write(s, obj("bad"), 0, std::string(kSize, 'z'));
     flip(s.disk_offset(obj("bad"), 3 * kB));
     for (int i = 0; i < 4; ++i) co_await write(s, obj("o" + std::to_string(i)), 0, std::string(kSize, 'a'));
-    bool stop = false;
-    int reads = 0, wrong = 0;
+    // The writes go on until there were enough reads, however busy the machine is.
+    constexpr int kReads = 100;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    int reads = 0, wrong = 0, writing = 4;
     rt::WaitGroup wg;
     for (int w = 0; w < 4; ++w) {
       wg.add();
       rt::spawn_fn([&, w]() -> rt::Task<void> {
         std::mt19937 rng(w);
-        for (int i = 0; i < 400; ++i) {
+        for (int i = 0; i < 400 || (reads < kReads && std::chrono::steady_clock::now() < end); ++i) {
           const auto o = obj("o" + std::to_string(w));
           Txn t;  // the whole object, or one block of it: always one letter per block
           if (rng() % 2) t.write(o, 0, bl(std::string(kSize, char('a' + rng() % 26))));
@@ -429,13 +431,13 @@ TEST_F(StoreReadTest, ReadsDuringWritesGiveAStateThatWas) {
           if (rng() % 8 == 0) t.clone(o, obj("c" + std::to_string(w)));
           EXPECT_EQ(co_await s.commit(std::move(t)), 0);
         }
-        stop = true;
+        --writing;
         wg.done();
       });
       wg.add();
       rt::spawn_fn([&, w]() -> rt::Task<void> {
         std::mt19937 rng(100 + w);
-        while (!stop) {
+        while (writing) {
           ceph::bufferlist b;
           EXPECT_EQ(co_await s.read(obj("o" + std::to_string(rng() % 4)), 0, UINT64_MAX, &b), 0);
           const std::string got = b.to_str();
@@ -451,7 +453,7 @@ TEST_F(StoreReadTest, ReadsDuringWritesGiveAStateThatWas) {
       });
     }
     co_await wg.wait();
-    EXPECT_GT(reads, 50);
+    EXPECT_GE(reads, kReads);
     EXPECT_EQ(wrong, 0);
   });
 }
