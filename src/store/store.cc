@@ -817,6 +817,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // Background tasks end soon after the store closes or goes away.
   std::shared_ptr<bool> alive = std::make_shared<bool>(true);
   bool idle_waiting = false;  // one idle_checkpoint() at most
+  rt::Mutex staged_turn;      // store/staged.h
   uint64_t checkpoints = 0, replayed = 0;
   uint64_t log_waits = 0, log_wait_us = 0;  // commits that waited for log space
   int paced = 0;                            // commits waiting now
@@ -4639,6 +4640,7 @@ rt::Task<void> Store::close() {
 }
 
 uint64_t Store::max_record() const { return impl_->max_record(); }
+rt::Mutex& Store::staged_turn() { return impl_->staged_turn; }
 
 uint64_t Txn::record_bound() const {
   static_assert(kRecordBase >= sizeof(RecHdr) + sizeof(uint32_t) + kBlock + kInlinePerRecord);

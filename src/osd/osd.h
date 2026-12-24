@@ -38,6 +38,7 @@
 #include "osd/mon_session.h"
 #include "osd/peers.h"
 #include "osd/pg.h"
+#include "osd/pg_commits.h"
 #include "rt/reactor.h"
 #include "rt/sync.h"
 #include "store/memory_target.h"
@@ -179,6 +180,7 @@ class Osd {
   // Run evt on the PG later (after delay seconds); creates the PG if evt
   // carries create info. Waits for our map to reach the event's epoch.
   void queue_pg_event(spg_t pgid, PGPeeringEventRef evt, float delay = 0);
+  PgCommits pg_commits_;
   // Commit a PG's transaction; runs its on-commit callbacks when durable.
   // refused: called, instead of an abort, when the store does not take t for its
   // size (-E2BIG) or for want of space (-ENOSPC). It says so before it changes
