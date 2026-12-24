@@ -651,7 +651,9 @@ rt::Task<void> Osd::snap_trim_loop() {
     const auto& queue = map_->get_removed_snaps_queue();
     if (queue.empty()) continue;
     std::vector<spg_t> pgids;
-    for (auto& [pgid, pg] : pgs_) pgids.push_back(pgid);
+    std::erase_if(trim_later_, [](auto& p) { return p.second <= rt::Clock::now(); });
+    for (auto& [pgid, pg] : pgs_)
+      if (!trim_later_.count(pgid)) pgids.push_back(pgid);
     for (auto pgid : pgids) {
       PG* pg = find_pg(pgid);
       if (!pg || !pg->ps().is_primary() || !pg->ps().is_active() || !pg->ps().is_clean() ||
@@ -693,6 +695,7 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
       if (on && on->xattrs.count(kSnapsetAttr)) heads.push_back(o);
     }
   }
+  size_t damaged = 0;
   for (auto& head : heads) {
     ObjLock* l = co_await lock_obj(head, true);
     co_await store_->warm(head);
@@ -738,12 +741,14 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
         ss.clone_snaps.erase(cid);
         ss.clones.erase(ss.clones.begin() + i);
       }
-      if (changed) {
-        PG::WriteInfo w;
-        w.existed = w.exists = !whiteout;
+      PG::WriteInfo w = before_write(on);
+      if (changed && w.damaged) {
+        pg->report_damaged(head);
+        ++damaged;
+      } else if (changed) {
+        w.exists = w.existed;
         w.stored = whiteout && !ss.clones.empty();
-        w.old_size = w.new_size = whiteout ? 0 : on->size;
-        w.old_user_version = on->version;
+        w.new_size = w.old_size;
         if (whiteout && ss.clones.empty()) {
           t.remove(c, g(CEPH_NOSNAP));  // nothing left to keep
         } else {
@@ -767,7 +772,13 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
     unlock_obj(head, l);
     if (r < 0 || !find_pg(pgid)) co_return false;
   }
-  co_return true;
+  if (damaged) {  // each pass looks at all objects: not again at once
+    constexpr auto kLater = std::chrono::minutes(1);
+    trim_later_[pgid] = rt::Clock::now() + kLater;
+    std::cerr << "pg " << pgid << ": snapshots stay: " << damaged
+              << " objects with a damaged version; trying again in a minute" << std::endl;
+  }
+  co_return damaged == 0;
 }
 
 // Scrubs: one at a time on this OSD; queued requests first, then PGs whose
@@ -900,13 +911,14 @@ void Osd::send_full_state(double used, bool room, nvosd::FullReport* report) {
   if (send) mon_->send(new MOSDFull(map_->get_epoch(), *send));
 }
 
-// Every few seconds, when it changed: how many of our primary PGs are in
-// which state (and how many replica PGs we hold).
+// Every few seconds: a recovery that hangs gives up its turn. And, when it changed,
+// how many of our primary PGs are in which state (and how many replica PGs we hold).
 rt::Task<void> Osd::pg_summary_loop() {
   std::string last;
   uint64_t lat_ticks = 0;
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(3));
+    recovery_turns_.end_old();
     std::map<std::string, int> states;
     int replicas = 0;
     for (auto& [id, pg] : pgs_) {
@@ -1670,13 +1682,14 @@ bool Osd::waited_for(spg_t pgid, const hobject_t& oid) const {
 }
 
 // Somebody waits for this object, which a shard misses. first: nobody did before,
-// so try at once, also if a loop is left that sleeps.
+// so do not wait for a loop that is left and sleeps. (One that waits for its turn
+// keeps it.)
 void Osd::recover_for_clients(spg_t pgid, const hobject_t& oid, bool first) {
   PG* pg = find_pg(pgid);
   if (!pg) return;
   const epoch_t interval = pg->ps().get_info().history.same_interval_since;
   const auto key = std::make_pair(pgid, oid);
-  if (!first && recovery_loops_.any(key, interval)) return;
+  if (recovery_loops_.any(key, interval) && !(first && recovery_loops_.sleeps(key))) return;
   rt::spawn(recover_held(pgid, oid, recovery_loops_.begin(key, interval)));
 }
 
@@ -1693,8 +1706,12 @@ rt::Task<void> Osd::recover_held(spg_t pgid, hobject_t oid, uint64_t loop) {
   };
   auto missing = [&] { return pg->is_missing_anywhere(oid); };
   auto recover = [&]() -> rt::Task<void> { co_await pg->recover_object(oid); };
-  auto sleep = [&](std::chrono::milliseconds d) { return reactor_.sleep_for(d); };
-  const bool there = co_await recover_for_held(waits, missing, recover, sleep);
+  auto sleep = [&](std::chrono::milliseconds d) -> rt::Task<void> {
+    recovery_loops_.set_sleeps(key, loop, true);
+    co_await reactor_.sleep_for(d);
+    recovery_loops_.set_sleeps(key, loop, false);
+  };
+  const bool there = co_await recover_for_held(recovery_turns_, waits, missing, recover, sleep);
   recovery_loops_.end(key, loop);
   if (there) object_readable(pgid, oid);
 }
@@ -3004,6 +3021,10 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
   }
 
   ctx.finish_snaps(snapc);
+  if (int r = ctx.check_object(); r < 0) {
+    if (PG* p = find_pg(m.get_spg())) p->report_damaged(oid);  // (we may have waited)
+    co_return r;
+  }
   if (int r = ctx.check_record(); r < 0) {
     ldout(cct_, 0) << "refused a write of " << m.get_source() << " on " << oid
                    << ": its omap, xattrs and extents are more than an OSD's log takes at once ("

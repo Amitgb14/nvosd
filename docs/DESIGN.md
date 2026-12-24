@@ -270,7 +270,7 @@ nobody has yet run them from scratch on another machine.
 | Different logs | `scripts/small-log-check.sh OLD_NVOSD_OSD` | an object that one OSD's log cannot take: backfill, recovery and repair go on with the others. Needs a build from before the limits, and a cluster of `quickstart.sh --size 7 --cores 1` |
 | Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9 of one OSD and of all at once, scrub, a primary with unreadable copies, client reads of damaged copies, a recovery source without the object, resent writes, thrash (with `mon_osd_min_down_reporters` at 1 meanwhile, put back after); every object checked against a model. With `M4_CUT=100` the OSDs also cut the connections between them at random meanwhile |
 | Old copies | `scripts/stray-check.sh` (`quickstart.sh --size 3`) | copies of a PG on OSDs that no longer serve it go once the PG is clean, and none that is needed: moves; restarts of all OSDs, of the primary and of the OSD with the old copy; an OSD that was away; copies in use again while they are removed; SIGKILL of all OSDs during recovery, backfill and removals. Pools of one, two and three copies: the PGs in the stores compared with the map, every object read, a deep scrub at the end |
-| PG log size | `scripts/pg-log-check.sh` (`quickstart.sh --size 2 --cores 8`) | logs of thousands of entries with names of 2 KiB, on the smallest store log: merged by a replica and by a primary, divergent, written while the OSD is killed; and a backfill that removes 9000 objects |
+| PG log size | `scripts/pg-log-check.sh` (`quickstart.sh --size 2 --cores 8`) | logs of thousands of entries with names of 2 KiB, on the smallest store log: merged by a replica and by a primary, divergent, written while the OSD is killed; objects that only a lost OSD had, also in logs of an older build (`created`, `twice`, `upgrade`), and stores written by both builds in turn (`back`); an OSD that is behind and one with writes of its own, back at once on objects of an older build (`missed`); objects that only an OSD has which no longer serves the PG (`stray`); an object whose version is damaged (`damaged`); and a backfill that removes 9000 objects |
 | Full OSDs | `scripts/full-check.sh`, on a cluster of its own with small stores (`quickstart.sh --osds 3 --size 2`) | pools filled with omap (small, middle, large values), data, and all of it, until writes are refused: no OSD stops, also when one restarts, what was acked is there, and deletes give the space back; `recovery_toofull` and `backfill_toofull`, by the ratios, half way through a backfill, and for one object that does not fit beside its old copy; writes of one client to one object, some of them without room, arrive in the order it sent them |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
 | Cost of a change | `bench/write-cost.sh cpu\|iops BEFORE AFTER` | 4 KiB overwrites at QD1, 16 and 64 with two builds of `nvosd-osd` in turn: CPU time per write or IOPS, and how far off the difference can be. For single steps of a write without a cluster: `build/nvosd/tools/bench/nvosd-op-cost` |
@@ -736,6 +736,16 @@ and the other replicas have the write by then. Hence:
   (`recovery_toofull`). Both give their reservations back and try again. A
   client's op that waits for a missing object goes on meanwhile, held here or kept by
   its client (`MOSDBackoff`): the object is tried again for it, after 100 ms to 10 s.
+  Eight such tries run at a time on each core, beside each PG's own recovery, in the
+  order the objects were asked for: each can have a whole object in memory. A pause
+  between two tries does not count, and a try that hangs loses its turn after 3 to 6 s:
+  the OSD it waits for may have died without being marked down yet, or be very slow.
+  All tries together, with those that lost their turn, are 32 at most on each core. At
+  that limit the next begins when one of them ends: by the answer, or when the interval
+  changes, as when the OSD is marked down. An OSD whose disk never answers, but which
+  still answers pings, is not marked down: until somebody stops it these tries hang, as
+  all writes to its PGs do, and the clients of other PGs wait for those PGs' own recovery
+  (#144).
   One whose read repair is cancelled
   with the recovery or backfill runs again, before those that wait for the object.
 - **A pushed object without room**: it needs room beside the old copy, in the
@@ -997,6 +1007,90 @@ Not limited by this: a message larger than half of the cap takes more memory tha
 it counts for; replies whose size the op does not say (omap, class methods), until
 they are in the send queue; 64 KiB of receive buffer for each connection; and what is held for clients that do not know backoffs (older than
 Luminous) can use up the budget, though no more than that.
+
+### Prior versions
+
+A log entry has the version its object had before the write (`prior_version`), 0
+if there was none. Peering reads it when an OSD comes back with writes that no
+other has: 0 means that the object came to be with them and goes, anything else
+is the version to recover. Until #113 we wrote the version of the PG's last write
+there, of whatever object. A new object was then looked for on OSDs that never
+had it, and the PG was never clean; an object written twice stopped the primary
+at an assertion of Ceph's merge.
+
+The first entry of an object that only returning OSDs have must say the same on
+all of them, or the primary stops (`MissingLoc`). So nobody works the value out
+from its own log: the primary takes it from the object, as Ceph does, and all keep
+what it sent.
+
+- *Format*: the version of an object's last write (`eversion_t`, 12 bytes) is in
+  its attribute `@mtime`, behind the time (8 bytes). Each write sets it anew. The
+  length says which form it is: 8 bytes, without a version, or 20. Anything else,
+  none at all, or a version that cannot be, is damage: writes to the object are
+  refused with EIO, its snapshots are not trimmed (its PG tries again each minute),
+  both are reported, and a repair takes another copy, never a damaged one, also if
+  there are only two. If the primary's copy is damaged and another one too, the first
+  repair mends the primary's, and says that it takes a second one for the other.
+  Recovery and backfill copy a damaged attribute as it is, since there may be no other
+  copy: scrub finds it, and a repair is for that. The data can still be read. It costs 12 bytes for each object and clone, in
+  the index and in the record and the replicas' message of each write.
+- *Not an attribute of its own*: a build before #113 would leave that as it is while
+  it writes the object, and it would be wrong from then on. `@mtime` it writes
+  whole, with 8 bytes: the version is not known, but never wrong.
+- *Objects without a version*, last written by an older build: the primary takes
+  the version of the object's last entry in its log, which is the right one. If that
+  is trimmed, it takes the log's tail: the object may be older, but not newer. A
+  version too low would do harm: an OSD that is behind would count as a source of the
+  object, and recovery would bring back old data. As the primary sends the value, it
+  is the same in all logs. The next write ends this; nothing is converted.
+- *It goes with the object*: a whiteout keeps it, a clone has the one its head
+  had, a rollback gives the head a new one, and recovery, backfill and scrub's repair
+  send all attributes as they are. So copies of an object never have two forms: one
+  transaction or one copy made them, also with OSDs of both builds. Scrub therefore
+  compares the attribute as any other, and a difference is a real one.
+- *An old copy of the PG* on an OSD that no longer serves it can be the only one to
+  take such an object from. It goes only once the PG is clean, and that is when no
+  OSD misses anything: what a merge leaves different is in the missing set
+  (`osd_prior_test`), and a version that nobody has keeps the PG from being clean.
+- *Divergent objects go with their clones.* A clone made by a write has no entry
+  of its own, so nothing else would remove it. The others' come with the head.
+
+Logs may still have entries of older builds, and first writes to objects without
+a version. Two rules deal with them (`src/osd/prior_version.h`); for right entries
+they change nothing:
+
+- *Before a log is rewound*, a returning OSD's own or the primary's copy of a
+  peer's: among the entries after the last common one, each names the object's
+  entry before it, which is what Ceph asserts. The object's first one there stays
+  as it was sent, and entries up to the last common one are never touched.
+- *A log that was never trimmed*, when it is loaded: an object's first entry made it,
+  and gets 0.
+
+*Going back*: an older build reads and writes such stores, and this one can take
+over again, any number of times (`pg-log-check.sh back`). The logs it finds are
+right where this build wrote them.
+
+*OSDs of both builds in a PG* can be written to and recover. What an older build
+writes as the primary is wrong as it was. When an OSD comes back with writes that
+no other has, and an older build wrote an object twice among them, then an OSD of
+the older build that merges that log stops: the returning one, or an older
+primary. It did so before #113. With this build on both, it does not, but for the first case below.
+
+*Not solved*, all for logs or objects of older builds only:
+
+- Two OSDs come back at once that need different versions of an object: an older
+  build made the divergent entry of one of them, or the entry names a log's tail. The
+  primary stops, as it did before #113, and again at each start. Only both at once is
+  a problem, and no OSD has to be made again: stop one of the two, let the other
+  recover, then start the first.
+- An object made by a write that only a lost OSD has, in a log that was trimmed (or
+  after a delete that all have): nobody can tell that it was new. It is looked for
+  for ever, and the PG is not clean. No OSD stops for it, and no object is given up.
+- The prior version, or the log's tail in its place, can itself be one that no other
+  OSD got to. The object is then unfound until the others have written something and
+  the PG peers again.
+- A PG that an older build has left stalled stays so, since the missing object is
+  written down with it: make the OSD that misses it again, empty.
 
 ### Connections between OSDs
 

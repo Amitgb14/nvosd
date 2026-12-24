@@ -23,6 +23,7 @@
 #include "osd/OSDMap.h"
 #include "osd/osd_types.h"
 #include "osd/pg.h"
+#include "osd/prior_version.h"
 #include "osd/write_limits.h"
 #include "store/ceph_txn.h"
 #include "store/store.h"
@@ -50,6 +51,19 @@ inline SnapSet load_snapset(const store::OnodeRef& on) {
 }
 inline bool is_whiteout(const store::OnodeRef& on) {
   return on && on->xattrs.count(kWhiteoutAttr);
+}
+// What a write is to know of the object as it is (null: none).
+inline PG::WriteInfo before_write(const store::OnodeRef& on) {
+  PG::WriteInfo w;
+  if (!on) return w;
+  w.existed = !is_whiteout(on);
+  w.old_size = w.existed ? on->size : 0;
+  w.old_user_version = on->version;
+  const auto it = on->xattrs.find(kMtimeAttr);
+  const auto v = stored_version(it == on->xattrs.end() ? nullptr : &it->second, on->version);
+  w.damaged = !v;
+  if (v) w.old_version = *v;
+  return w;
 }
 // The object at snapshot s: *out = CEPH_NOSNAP for the head, else the
 // clone id; -ENOENT if the object did not exist at s. As Ceph's
@@ -98,9 +112,7 @@ class OpCtx {
     exists = on != nullptr && !whiteout_;
     size = exists ? on->size : 0;
     user_version = on ? on->version : 0;
-    wi.existed = exists;
-    wi.old_size = size;
-    wi.old_user_version = user_version;
+    wi = before_write(on);
   }
 
   store::Store& store;
@@ -402,6 +414,9 @@ class OpCtx {
       t_.setattr(c_, g_, kSnapsetAttr, bl);
     }
   }
+
+  // The object's own version cannot be read: a log entry must not guess it.
+  int check_object() { return writes && wi.damaged ? -EIO : 0; }
 
   // After finish_snaps, for all that the ops, class methods and snapshots made
   // of it: can every OSD commit it? The last moment to say no: next, the PG log

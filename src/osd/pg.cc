@@ -10,9 +10,12 @@
 #include "common/dout.h"
 #include "include/Context.h"
 #include "messages/MOSDPGCreated.h"
+#include "messages/MOSDPGLog.h"
 #include "messages/MOSDPGRemove.h"
 #include "osd/full_state.h"
 #include "osd/osd.h"
+#include "osd/log_handler.h"
+#include "osd/prior_version.h"
 #include "osd/strays.h"
 #include "store/ceph_txn.h"
 #include "store/store.h"
@@ -204,6 +207,10 @@ int PG::load(std::string* err) {
           return -EINVAL;
         }
         if (inf.pgid.is_no_shard()) rollback_info_trimmed_to = inf.last_update;
+        if (size_t n = correct_creations(entries, inf.log_tail))
+          std::cout << "pg " + stringify(pgid_) + ": corrected the prior version in " +
+                           std::to_string(n) + " log entries of an older build\n"
+                    << std::flush;
         PGLogAccess::log_of(pglog) =
             PGLog::IndexedLog(inf.last_update, inf.log_tail, can_rollback_to,
                               rollback_info_trimmed_to, std::move(entries), std::move(dups));
@@ -269,6 +276,7 @@ void PG::do_peering_event(PGPeeringEventRef evt, PeeringCtx& ctx) {
       std::string_view(ps_.get_current_state()).starts_with("Started/ToDelete"))
     return;
   ldout(osd_.cct(), 10) << "handling " << evt->get_desc() << dendl;
+  link_before_merge(*evt);
   ps_.handle_event(evt, &ctx);
   if (const auto* n = dynamic_cast<const MNotifyRec*>(evt->evt.get());
       n && !n->notify.info.dne() && ps_.get_osdmap()->is_up(n->from.osd) && stray_orders_.owed(ps_, n->from)) {
@@ -277,6 +285,34 @@ void PG::do_peering_event(PGPeeringEventRef evt, PeeringCtx& ctx) {
     send_cluster_message(n->from.osd, ceph::make_message<MOSDPGRemove>(get_osdmap_epoch(), copy), 0, false);
   }
   ps_.write_if_dirty(ctx.transaction);
+}
+
+// evt may have PeeringState rewind a log: ours, or as the primary the one that a
+// peer sent (but not when we fetch the log that is to be ours).
+void PG::link_before_merge(const PGPeeringEvent& evt) {
+  auto& mine = PGLogAccess::log_of(const_cast<PGLog&>(ps_.get_pg_log()));
+  size_t n = 0;
+  if (auto* l = dynamic_cast<const MLogRec*>(&evt.get_event())) {
+    auto& theirs = l->msg->log;
+    if (ps_.is_primary() && !std::string_view(ps_.get_current_state()).ends_with("/GetLog"))
+      n = link_divergent(theirs.log, last_common(theirs, mine));
+    else
+      n = link_divergent(mine.log, last_common(mine, theirs));
+  } else if (auto* i = dynamic_cast<const MInfoRec*>(&evt.get_event())) {
+    if (!ps_.is_primary()) n = link_divergent(mine.log, i->info.last_update);
+  }
+  if (n)
+    std::cout << "pg " + stringify(pgid_) + ": corrected the prior version in " + std::to_string(n) +
+                     " divergent log entries\n"
+              << std::flush;
+}
+
+void PG::report_damaged(const hobject_t& oid) {
+  if (!read_errors_.is_new(oid, whoami_.osd)) return;
+  std::cerr << "pg " << pgid_ << ": no write to " << oid << ": its attribute " << kMtimeAttr
+            << " is damaged" << std::endl;
+  get_clog_error() << pgid_ << " osd." << whoami_.osd << " refuses writes to " << oid
+                   << ": its attribute " << kMtimeAttr << " is damaged; a repair takes another copy";
 }
 
 void PG::dispatch(PeeringCtx& ctx) {
@@ -533,25 +569,8 @@ std::pair<ghobject_t, bool> PG::do_delete_work(ObjectStore::Transaction& t, ghob
 epoch_t PG::cluster_osdmap_trim_lower_bound() { return osd_.trim_lower_bound(); }
 
 
-namespace {
-struct LogHandler : PGLog::LogEntryHandler {
-  ObjectStore::Transaction* t;
-  coll_t cid;
-  LogHandler(ObjectStore::Transaction* t, coll_t c) : t(t), cid(c) {}
-  void rollback(const pg_log_entry_t&) override {
-    ceph_abort_msg("rollback of a PG log entry: not used by replicated pools");
-  }
-  void rollforward(const pg_log_entry_t&) override {}
-  void trim(const pg_log_entry_t&) override {}
-  void trim_after_remove(const pg_log_entry_t&) override {}
-  void remove(const hobject_t& hoid) override { t->remove(cid, ghobject_t(hoid)); }
-  void try_stash(const hobject_t&, version_t) override {}
-  void partial_write(pg_info_t*, eversion_t, const pg_log_entry_t&) override {}
-};
-}  // namespace
-
 PGLog::LogEntryHandlerRef PG::get_log_handler(ObjectStore::Transaction& t) {
-  return std::make_unique<LogHandler>(&t, coll_t(pgid_));
+  return std::make_unique<LogHandler>([this, &t](const hobject_t& o) { remove_with_clones(o, t); });
 }
 
 void PG::rebuild_missing_set_with_deletes(PGLog&) {
@@ -628,17 +647,10 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   *uv = std::max<version_t>(info.last_user_version, w.old_user_version) + 1;
 
   bool modify = w.exists || w.stored;
-  if (modify) {
-    ceph::bufferlist mt, ver;
-    ceph::encode(mtime, mt);
-    ceph::encode(uint64_t(*uv), ver);
-    t.setattr(coll, goid, kMtimeAttr, mt);
-    t.setattr(coll, goid, store::kVersionAttr, ver);
-  }
+  if (modify) set_version(t, coll, goid, mtime, r->v, *uv);
 
   std::vector<pg_log_entry_t> log;
-  log.emplace_back(modify ? pg_log_entry_t::MODIFY : pg_log_entry_t::DELETE, oid, r->v,
-                   info.last_update, *uv, reqid, mtime, 0);
+  log.push_back(log_entry(ps_.get_pg_log().get_log(), oid, modify, r->v, w.old_version, *uv, reqid, mtime));
 
   object_stat_sum_t d;
   d.num_objects = int(w.exists) - int(w.existed);
