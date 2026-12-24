@@ -188,21 +188,67 @@ Reactor::AioOp Reactor::fdatasync(int fd) {
 }
 
 bool Reactor::post(std::function<void()> fn) {
+  // What this thread's reactor handed us in post_batched() comes first.
+  if (Reactor* cur = tls_reactor; cur && cur != this && !cur->outbox_.empty()) cur->flush_outbox(this);
   bool taken;
+  post_now(std::move(fn), &taken);
+  return taken;
+}
+
+void Reactor::post_batched(std::function<void()> fn) {
+  Reactor* cur = tls_reactor;
+  if (!cur || cur == this || !cur->running_) {
+    post(std::move(fn));
+    return;
+  }
+  auto it = std::find_if(cur->outbox_.begin(), cur->outbox_.end(), [this](const Outbox& b) { return b.to == this; });
+  if (it == cur->outbox_.end()) it = cur->outbox_.insert(it, Outbox{this, {}});
+  it->fns.push_back(std::move(fn));
+  if (!cur->outbox_deferred_) {
+    cur->outbox_deferred_ = true;
+    cur->defer([cur] {
+      cur->outbox_deferred_ = false;
+      cur->flush_outbox(nullptr);
+    });
+  }
+}
+
+void Reactor::flush_outbox(Reactor* to) {
+  bool taken;
+  for (auto& b : outbox_) {
+    if ((to && b.to != to) || b.fns.empty()) continue;
+    auto fns = std::move(b.fns);
+    b.fns.clear();
+    if (fns.size() == 1) {
+      b.to->post_now(std::move(fns[0]), &taken);
+    } else {
+      b.to->post_now([fns = std::move(fns)]() mutable {
+        for (auto& fn : fns) fn();
+      }, &taken);
+    }
+  }
+}
+
+uint64_t Reactor::posts() {
+  std::lock_guard l(post_lock_);
+  return posts_;
+}
+
+void Reactor::post_now(std::function<void()> fn, bool* taken) {
   {
     std::lock_guard l(post_lock_);
     posted_.push_back(std::move(fn));
-    taken = in_run_;
+    ++posts_;
+    *taken = in_run_;
   }
   // seq_cst: pairs with run()'s sleeping_ store then have_posted_ load.
   have_posted_.store(true, std::memory_order_seq_cst);
   // A polling reactor checks have_posted_ on every loop: no wakeup needed
   // (the write is a syscall on another core's hot path), unless it went
   // to sleep after being idle.
-  if (opts_.poll && !sleeping_.load(std::memory_order_seq_cst)) return taken;
+  if (opts_.poll && !sleeping_.load(std::memory_order_seq_cst)) return;
   uint64_t one = 1;
   [[maybe_unused]] auto r = ::write(post_efd_, &one, sizeof one);
-  return taken;
 }
 
 // run() has nothing left to do: end it, unless a post() got in first (it may
@@ -314,6 +360,7 @@ void Reactor::run() {
     explicit InRun(Reactor& re) : r(re) { set(true); }
     ~InRun() { set(false); }
     void set(bool on) {
+      r.running_ = on;
       std::lock_guard l(r.post_lock_);
       r.in_run_ = on;
     }

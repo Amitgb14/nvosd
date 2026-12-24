@@ -415,6 +415,72 @@ TEST(Reactor, DeferredRunsBeforeRunReturns) {
   EXPECT_EQ(s, "pqd");
 }
 
+// A reactor on its own thread, running until stopped.
+struct OtherReactor {
+  std::atomic<Reactor*> r{nullptr};
+  std::thread t;
+  OtherReactor() {
+    t = std::thread([this] {
+      Reactor own;
+      own.keep_alive(true);
+      r = &own;
+      own.run();
+    });
+    while (!r) std::this_thread::yield();
+  }
+  ~OtherReactor() {
+    r.load()->post([r = r.load()] { r->stop(); });
+    t.join();
+  }
+};
+
+// post_batched() from a running reactor: what one round hands to another
+// reactor goes in one post(), in order, also around a plain post() there;
+// and before run() returns.
+TEST(Reactor, PostBatchedHandsARoundOverInOnePost) {
+  std::vector<int> got;  // on b's thread until b stops
+  uint64_t posts = 0, at_end = 0;
+  {
+    OtherReactor ob;
+    Reactor& b = *ob.r;
+    Reactor a;
+    const uint64_t p0 = b.posts();
+    spawn_fn([&]() -> Task<void> {
+      co_await a.yield();
+      for (int i = 0; i < 100; ++i) b.post_batched([&got, i] { got.push_back(i); });
+      b.post([&got] { got.push_back(100); });
+      b.post_batched([&got] { got.push_back(101); });
+      co_await a.yield();
+      posts = b.posts() - p0;
+      b.post_batched([&got] { got.push_back(102); });
+      a.stop();
+    });
+    a.run();
+    at_end = b.posts() - p0;
+  }
+  EXPECT_EQ(posts, 3u);  // the hundred, the plain one, the last
+  EXPECT_EQ(at_end, 4u);
+  ASSERT_EQ(got.size(), 103u);
+  for (int i = 0; i < 103; ++i) EXPECT_EQ(got[i], i);
+}
+
+// Off a running reactor, post_batched() posts at once.
+TEST(Reactor, PostBatchedOffAReactorPostsAtOnce) {
+  OtherReactor ob;
+  Reactor& b = *ob.r;
+  std::atomic<int> ran{0};
+  const uint64_t p0 = b.posts();
+  std::thread([&] { b.post_batched([&] { ++ran; }); }).join();
+  EXPECT_EQ(b.posts() - p0, 1u);
+  {
+    Reactor a;  // made here, not running: nothing waits for its run()
+    b.post_batched([&] { ++ran; });
+    EXPECT_EQ(b.posts() - p0, 2u);
+  }
+  for (int i = 0; i < 1000 && ran < 2; ++i) std::this_thread::sleep_for(1ms);
+  EXPECT_EQ(ran, 2);
+}
+
 // An fd that io_submit refuses: the task gets the error in the same run(),
 // also when nothing else is left to do, and when stop() was called.
 TEST(Reactor, RefusedIoResumesBeforeRunReturns) {

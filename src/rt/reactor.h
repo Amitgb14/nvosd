@@ -100,6 +100,14 @@ class Reactor {
   // must outlive the call.
   bool post(std::function<void()> fn);
 
+  // Thread-safe, as post(). From another reactor's thread, while it runs:
+  // fn goes at the end of that reactor's round of ready tasks, in one post()
+  // with all it handed to this one in the round, in order (also with its
+  // plain post()s to this one, which send what it has first). Else post().
+  void post_batched(std::function<void()> fn);
+  // The post()s taken so far (a batch is one).
+  uint64_t posts();
+
   // On this reactor's thread: run fn once the tasks ready now have run, in
   // order (e.g. to send in one write what several of them queued); the
   // tasks they made ready run after it. What fn defers runs then too. Runs
@@ -200,6 +208,7 @@ class Reactor {
   int post_efd_ = -1;
   std::mutex post_lock_;
   std::vector<std::function<void()>> posted_;
+  uint64_t posts_ = 0;  // under post_lock_
   bool in_run_ = false;  // under post_lock_: run() will still look at posted_
   std::atomic<bool> have_posted_{false};
   std::atomic<bool> sleeping_{false};  // poll mode, in a blocking epoll wait
@@ -210,6 +219,15 @@ class Reactor {
   std::deque<std::coroutine_handle<>> ready_;
   std::vector<std::function<void()>> deferred_, deferred_now_;
   void run_deferred();
+  bool running_ = false;  // in run() (on this reactor's thread)
+  struct Outbox {
+    Reactor* to;
+    std::vector<std::function<void()>> fns;
+  };
+  std::vector<Outbox> outbox_;  // post_batched() to others in this round
+  bool outbox_deferred_ = false;
+  void flush_outbox(Reactor* to);  // null: to all
+  void post_now(std::function<void()> fn, bool* taken);
   struct IdleWaiter {
     Clock::time_point due;  // resume by then even under load
     std::coroutine_handle<> h;

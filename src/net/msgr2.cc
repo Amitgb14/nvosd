@@ -224,7 +224,7 @@ Msgr2Conn::~Msgr2Conn() = default;
 void Msgr2Conn::close() {
   // (No reactor on this thread: the reactors are stopped, at exit.)
   if (auto* cur = rt::Reactor::current_or_null(); cur && cur != r_) {
-    r_->post([self = shared_from_this()] { self->close(); });
+    r_->post_batched([self = shared_from_this()] { self->close(); });
     return;
   }
   if (closed_) return;
@@ -828,7 +828,7 @@ rt::Task<void> Msgr2Conn::run() {
 void Msgr2Conn::send(ceph::ref_t<Message> m) {
   if (closed_) return;
   if (auto* cur = rt::Reactor::current_or_null(); cur && cur != r_) {
-    r_->post([self = shared_from_this(), m = std::move(m)]() mutable { self->send(std::move(m)); });
+    r_->post_batched([self = shared_from_this(), m = std::move(m)]() mutable { self->send(std::move(m)); });
     return;
   }
   transmit(m.get(), ++out_seq_);

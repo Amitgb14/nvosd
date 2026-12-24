@@ -1809,15 +1809,18 @@ void Osd::handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message>
       };
       // (Posted to ourselves, it would come after the next message.)
       if (o == this) remove();
-      else o->post(remove);
+      else o->post_at_once(remove);  // a peer's: see below
     }
     return;
   }
   ++stats_.forwarded;
   Osd* o = &core(t);
-  o->post([o, c = std::move(c), m = std::move(m)]() mutable {
-    o->handle_local(std::move(c), std::move(m));
-  });
+  auto run = [o, c, m = std::move(m)]() mutable { o->handle_local(std::move(c), std::move(m)); };
+  // A session's message is in o's queue before its lock goes (docs/DESIGN.md,
+  // "Connections between OSDs"). A client's goes at the end of this round,
+  // with the others to o.
+  if (c->lossless()) o->post_at_once(std::move(run));
+  else o->post(std::move(run));
 }
 
 void Osd::handle_local(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
