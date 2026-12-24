@@ -186,16 +186,52 @@ void Index::grow(Onode& on, int64_t bytes) {
   changed();
 }
 
+uint64_t Index::blocks_for(uint64_t keys, uint64_t bytes) const {
+  if (keys == 0) return 0;
+  // Each changed entry can rewrite a leaf as two, and the pages above it; new
+  // entries fill pages half at least. At most every page of the tree is
+  // written again, as two. A leaf that is rewritten takes one block: those
+  // that take more hold one large entry, and a merge keeps them (merge_leaf).
+  // A page above can be larger: a large page in many runs has a long reference.
+  static_assert(Page::kTarget == kPageBlock);
+  const uint64_t above = std::min(3 * keys, root_.blocks / 16 + 4) * (1 + root_.largest / 512);
+  return std::min(2 * keys + 2 * above, 2 * root_.blocks) + bytes / (kPageBlock / 2) + 16;
+}
 uint64_t Index::blocks_needed(uint64_t more_keys, uint64_t more_bytes) const {
-  auto of = [&](uint64_t keys, uint64_t bytes) -> uint64_t {
-    if (keys == 0) return 0;
-    // Each changed entry can rewrite a leaf as two, and the pages above it;
-    // new entries fill pages half at least. At most every page of the tree
-    // is written again, as two.
-    const uint64_t above = std::min(3 * keys, root_.blocks / 16 + 4);
-    return std::min(2 * keys * root_.largest + 2 * above, 2 * root_.blocks) + bytes / (kPageBlock / 2) + 16;
-  };
-  return of(live_.keys + more_keys, live_.bytes + more_bytes) + (frozen_ ? of(frozen_->keys, frozen_->bytes) : 0);
+  // (The merge under way may part leaves that the live layer changes too.)
+  return blocks_for(live_.leaves_changed(frozen_ ? leaves_out(*frozen_) : 0) + more_keys, live_.tree_bytes() + more_bytes) +
+         (frozen_ ? blocks_for(frozen_->leaves_changed(), frozen_->tree_bytes()) : 0);
+}
+// Less what an omap entry takes in memory only: in a page it has some 20 bytes
+// besides its key and value.
+uint64_t Index::Layer::tree_bytes() const { return bytes - std::min(bytes, pairs * (kOmapMemory - 40)); }
+
+uint64_t Index::LeafWalk::leaf(std::string_view k) {
+  const std::string key = omap_key(nid_, k);
+  if (known_ && (last_ || (!end_.empty() && key < end_))) return id_;
+  known_ = true;
+  if (!ix_.root_.page) {
+    last_ = true;
+    return id_ = 0;
+  }
+  PageRef r = ix_.root_.page;
+  uint8_t level = 1;  // of the page r is in
+  end_.clear();
+  last_ = true;       // (of the whole tree)
+  // The root may be the only leaf.
+  PagePtr p = ix_.fetch(r, nullptr, 0);
+  if (p->level() == 0) return id_ = r.id;
+  do {
+    level = p->level();
+    const uint32_t i = p->child_for(key);
+    if (i + 1 < p->size()) {
+      end_ = p->key(i + 1);
+      last_ = false;
+    }
+    r = p->child(i);
+    if (level > 1) p = ix_.fetch(r, nullptr, 0);
+  } while (level > 1);
+  return id_ = r.id;
 }
 
 // ------------------------------------------------------------------ pages
@@ -701,13 +737,18 @@ Index::OmapChanges& Index::omap_changes(Onode& on) {
   }
   return it->second;
 }
-void Index::omap_set(Onode& on, const std::string& key, std::string value) {
+void Index::omap_set(Onode& on, const std::string& key, std::string value, LeafWalk* leaves) {
   auto& ch = omap_changes(on);
   on.has_omap = true;
   auto [it, added] = ch.kv.try_emplace(key);
   if (added) {
     live_.bytes += kOmapMemory + key.size();
+    ++live_.pairs;
     ++live_.keys;
+    if (leaves) {
+      ++live_.walked;
+      live_.leaves.insert(leaves->leaf(key));
+    }
   } else if (it->second) {
     live_.bytes -= std::min<uint64_t>(live_.bytes, it->second->size());
   }
@@ -715,7 +756,7 @@ void Index::omap_set(Onode& on, const std::string& key, std::string value) {
   it->second = std::move(value);
   changed();
 }
-void Index::omap_rm(Onode& on, const std::string& key) {
+void Index::omap_rm(Onode& on, const std::string& key, LeafWalk* leaves) {
   if (!on.has_omap) return;
   auto& ch = omap_changes(on);
   auto it = ch.kv.find(key);
@@ -723,13 +764,19 @@ void Index::omap_rm(Onode& on, const std::string& key) {
   if (ch.cleared || ch.hole(key)) {
     if (it == ch.kv.end()) return;
     live_.bytes -= std::min<uint64_t>(live_.bytes, kOmapMemory + key.size());
+    --live_.pairs;
     ch.kv.erase(it);
     return;
   }
   if (it == ch.kv.end()) {
     ch.kv.emplace(key, std::nullopt);
     live_.bytes += kOmapMemory + key.size();
+    ++live_.pairs;
     ++live_.keys;
+    if (leaves) {
+      ++live_.walked;
+      live_.leaves.insert(leaves->leaf(key));
+    }
     changed();
   } else {
     it->second.reset();
@@ -740,7 +787,7 @@ void Index::omap_rm_range(Onode& on, const std::string& first, const std::string
   if (first >= last || !on.has_omap) return;
   auto& ch = omap_changes(on);
   auto b = ch.kv.lower_bound(first), e = ch.kv.lower_bound(last);
-  for (auto it = b; it != e; ++it)
+  for (auto it = b; it != e; ++it, --live_.pairs)
     live_.bytes -= std::min<uint64_t>(live_.bytes, kOmapMemory + it->first.size() + (it->second ? it->second->size() : 0));
   ch.kv.erase(b, e);
   if (ch.cleared) return;
@@ -763,6 +810,7 @@ void Index::omap_clear(Onode& on) {
   auto& ch = omap_changes(on);
   for (auto& [k, v] : ch.kv)
     live_.bytes -= std::min<uint64_t>(live_.bytes, kOmapMemory + k.size() + (v ? v->size() : 0));
+  live_.pairs -= ch.kv.size();
   ch.kv.clear();
   ch.holes.clear();
   ch.cleared = true;
@@ -832,10 +880,12 @@ void Index::freeze() {
   frozen_ = std::make_unique<Layer>(std::move(live_));
   live_ = Layer();
   live_.first_nid = next_nid_;
-  merge_done_ = 0;
+  merge_done_ = merge_blocks_ = 0;
+  merge_most_ = blocks_for(frozen_->leaves_changed(), frozen_->tree_bytes());
   last_ = live_.objects.end();
   merged_ = root_;
   obsolete_.clear();
+  obsolete_blocks_ = 0;
   changed();
 }
 
@@ -1031,6 +1081,7 @@ class Merger {
     bool open = false;
     bool cache = false;  // its pages go in the cache: they replace some that were
     std::vector<Child> pages;
+    std::string kept;  // the entry of the last page, if that is one of the old tree
 
     // Pages from here on hold keys from lo.
     void begin(const std::string& lo) {
@@ -1039,6 +1090,10 @@ class Merger {
       cache = level > 0;
     }
     void add(std::string k, std::string v) {
+      if (e.empty() && !kept.empty()) {
+        first = parting(kept, k);
+        kept.clear();
+      }
       e.emplace_back(std::move(k), std::move(v));
       bytes += Page::entry_size(e.back());
       // Entries that share a long prefix take less: see what fits. If all do
@@ -1046,6 +1101,25 @@ class Merger {
       // key of the next page from it.
       if (bytes > 6 * Page::kTarget || size(uint32_t(e.size())) > 2 * Page::kTarget)
         if (const uint32_t n = fit(); n < e.size()) cut(n);
+    }
+    // A leaf of the old tree that holds one entry, k, becomes a page of this
+    // one as it is.
+    void keep(const std::string& k, PageRef r) {
+      if (!e.empty()) {
+        const std::string lo = parting(e.back().first, k);
+        flush();
+        first = lo;
+      } else if (!kept.empty()) {
+        first = parting(kept, k);
+      }
+      pages.push_back({first, std::move(r)});
+      kept = k;
+    }
+    // The shortest key that parts a from z, which is higher.
+    static std::string parting(const std::string& a, const std::string& z) {
+      size_t i = 0;
+      while (i < a.size() && a[i] == z[i]) ++i;
+      return z.substr(0, i + 1);
     }
     // The size of a page of the first n.
     uint64_t size(uint32_t n) const {
@@ -1080,19 +1154,15 @@ class Merger {
       if (n < e.size()) {
         // The shortest key that parts this page from the next. (Above the
         // leaves the whole one: the last child here has keys past its own.)
-        const std::string &a = e[n - 1].first, &z = e[n].first;
-        size_t i = 0;
-        while (i < a.size() && a[i] == z[i]) ++i;
-        first = level ? z : z.substr(0, i + 1);
+        first = level ? e[n].first : parting(e[n - 1].first, e[n].first);
       }
       c.ref = m.write(level, e.data(), n, cache);
       for (uint32_t i = 0; i < n; ++i) bytes -= Page::entry_size(e[i]);
       e.erase(e.begin(), e.begin() + n);
       pages.push_back(std::move(c));
     }
-    // No more for now: all to pages, which go to *out. Two pages' worth is
-    // halved, so that both have room.
-    void end(std::vector<Child>* out) {
+    // All to pages. Two pages' worth is halved, so that both have room.
+    void flush() {
       while (!e.empty()) {
         uint32_t n = fit();
         if (n < e.size()) {
@@ -1106,8 +1176,13 @@ class Merger {
         }
         cut(n);
       }
+    }
+    // No more for now: they go to *out.
+    void end(std::vector<Child>* out) {
+      flush();
       for (auto& p : pages) out->push_back(std::move(p));
       pages.clear();
+      kept.clear();
       open = false;
     }
   };
@@ -1123,6 +1198,7 @@ class Merger {
       return r;
     }
     ix_.merged_.blocks += r.blocks();
+    ix_.merge_blocks_ += r.blocks();
     ix_.merged_.largest = std::max(ix_.merged_.largest, r.blocks());
     io_.write_page(r, bytes);
     if (cache) ix_.pages_.put(Page::parse(std::move(bytes), r.id));
@@ -1130,6 +1206,7 @@ class Merger {
   }
   void drop(const PageRef& r) {
     ix_.merged_.blocks -= r.blocks();
+    ix_.obsolete_blocks_ += r.blocks();
     ix_.obsolete_.push_back(r);
   }
   static void add_child(Builder& b, Child& c) {
@@ -1241,7 +1318,13 @@ class Merger {
     PagePtr p = co_await load(r);
     if (p->level() != b->level) fatal("page " + std::to_string(r.id) + " is of another level");
     if (p->level() == 0) {
-      if (int rc = co_await merge_leaf(p.get(), hi, b); rc < 0) co_return rc;
+      bool kept = false;
+      if (int rc = co_await merge_leaf(p.get(), hi, b, &r, &kept); rc < 0) co_return rc;
+      if (kept) {
+        if (!ok_) co_return -ENOSPC;
+        if (io_.due()) co_return co_await io_.pause();
+        co_return 0;
+      }
     } else {
       Builder kids(*this, p->level() - 1);
       std::vector<Child> out;
@@ -1287,8 +1370,12 @@ class Merger {
     co_return 0;
   }
 
-  // A leaf's entries (null: none) and the changes below hi.
-  rt::Task<int> merge_leaf(const Page* p, const std::string* hi, Builder* b) {
+  // A leaf's entries (null: none) and the changes below hi. A leaf of more than
+  // a block has one entry; when that does not change, the leaf (ref) stays and
+  // *kept is set: a small change next to a large value does not write the value
+  // again, and needs no room for it.
+  rt::Task<int> merge_leaf(const Page* p, const std::string* hi, Builder* b, const PageRef* ref = nullptr,
+                           bool* kept = nullptr) {
     using Change = ChangeStream::Change;
     uint32_t i = 0, n = p ? p->size() : 0, steps = 0;
     std::string key;
@@ -1297,7 +1384,14 @@ class Merger {
       const Change* c = ch_.peek();
       if (c && hi && c->key >= *hi) c = nullptr;
       if (i < n && (!c || key < c->key)) {
-        if (!removed(key)) b->add(std::move(key), std::string(p->value(i)));
+        if (!removed(key)) {
+          if (ref && n == 1 && ref->blocks() > 1) {
+            b->keep(key, *ref);
+            *kept = true;
+          } else {
+            b->add(std::move(key), std::string(p->value(i)));
+          }
+        }
         if (++i < n) key = p->key(i);
         continue;
       }
@@ -1354,8 +1448,11 @@ rt::Task<int> Index::merge() {
 }
 
 std::vector<PageRef> Index::switch_to_merged() {
+  live_.moved += leaves_out(*frozen_);
+  if (merge_blocks_ > merge_most_) merge_over_ = std::max(merge_over_, merge_blocks_ - merge_most_);
   root_ = merged_;
   for (auto& r : obsolete_) pages_.erase(r.id);
+  obsolete_blocks_ = 0;
   retired_ = std::move(frozen_);
   changed();
   return std::exchange(obsolete_, {});

@@ -76,8 +76,9 @@ struct AcceptedOp : boost::intrusive::list_base_hook<
   const epoch_t sent;   // the client's map when it sent the op
   bool fenced = false;  // refuse it: listed in a map that came since
   // Its client was told to keep it (backoff.h) after we had accepted it, and will
-  // send it again: it may end, but not start again here, not even once the client
-  // may go on. Older ones were dropped then, and are still to come.
+  // send it again: if it runs already it may succeed, but not fail, and it does not
+  // start (again) here, not even once the client may go on. Older ones were dropped
+  // then, and are still to come.
   bool sent_again = false;
   const ceph::ref_t<const MOSDOp> op;
   // It must not start: refuse it if fenced, else forget it.

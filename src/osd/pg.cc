@@ -10,6 +10,7 @@
 #include "common/dout.h"
 #include "include/Context.h"
 #include "messages/MOSDPGCreated.h"
+#include "osd/full_state.h"
 #include "osd/osd.h"
 #include "store/ceph_txn.h"
 #include "store/store.h"
@@ -246,6 +247,7 @@ void PG::advance_map(OSDMapRef next, PeeringCtx& ctx) {
 void PG::activate_map(PeeringCtx& ctx) {
   ps_.activate_map(ctx);
   if (std::exchange(new_blocklist_, false)) check_blocklisted_watchers();
+  stop_recovery_if_full();
 }
 
 void PG::check_blocklisted_watchers() { osd_.drop_blocklisted_watchers(*this); }
@@ -434,6 +436,7 @@ void PG::on_change(ObjectStore::Transaction&) {
   // change, and peering settles which shards have them.
   cancel_repops();
   cancel_recovery();
+  written_bytes_.clear();
   osd_.pg_interval_change(pgid_);
 }
 
@@ -574,7 +577,7 @@ ceph::ref_t<MOSDRepOp> PG::make_repop(const Repop& r, pg_shard_t to) {
 
 rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, utime_t mtime,
                                ObjectStore::Transaction t, const WriteInfo& w, eversion_t* v,
-                               version_t* uv, FanOut* fo) {
+                               version_t* uv, const store::Need& need, FanOut* fo) {
   if (deleted_ || !ps_.is_primary() || !ps_.is_active()) co_return kCancelled;
   const pg_info_t& info = ps_.get_info();
   coll_t coll(pgid_);
@@ -585,6 +588,7 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   r->oid = oid;
   r->reqid = reqid;
   r->fo = fo;
+  r->size = need.size();
   r->v = eversion_t(get_osdmap_epoch(), info.last_update.version + 1);
   r->lc = info.last_complete;
   r->epoch = get_osdmap_epoch();
@@ -636,6 +640,7 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   for (auto& s : ps_.get_acting_recovery_backfill()) {
     r->waiting.insert(s);
     if (s != whoami_) {
+      peer_room_.sent(s, r->size);
       if (!should_send_op(s, oid)) {
         osd_.send_to_osd(s.osd, make_repop(*r, s));
       } else {
@@ -666,7 +671,7 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   }));
   repops_[r->tid] = r;
   mark();
-  osd_.queue_transaction(*this, std::move(t));
+  osd_.queue_transaction(*this, std::move(t), {}, &need);
   mark();
   if (g_lat_enabled) {
     auto us = [&](int i) {
@@ -685,6 +690,15 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   co_return r->result;
 }
 
+uint64_t PG::log_to_trim() const {
+  const auto& conf = osd_.cct()->_conf;
+  const uint64_t num = log_trim(ps_.get_pg_log().get_log().log.size(), get_target_pg_log_entries(),
+                                conf->osd_pg_log_trim_min, conf->osd_pg_log_trim_max);
+  // Each takes some room before it frees any: on a store nearly full a write
+  // must not find none because a long log is trimmed at once.
+  return num > 200 && osd_.store().fullness() > 0.8 ? 200 : num;
+}
+
 // PeeringState::calc_trim_to_aggressive's result (the OSD map has the
 // PGLOG_HARDLIMIT flag on every current cluster) without its walk over the
 // whole log from the newest entry: the entry that leaves exactly `target`
@@ -692,12 +706,9 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
 eversion_t PG::calc_trim_to() {
   const auto& pglog = ps_.get_pg_log();
   const auto& log = pglog.get_log().log;
-  size_t target = get_target_pg_log_entries();
-  auto* cct = osd_.cct();
   eversion_t limit = std::min({pglog.get_head(), pglog.get_can_rollback_to(),
                                ps_.get_pg_committed_to()});
-  const uint64_t num = log_trim(log.size(), target, cct->_conf->osd_pg_log_trim_min,
-                                cct->_conf->osd_pg_log_trim_max);
+  const uint64_t num = log_to_trim();
   if (limit == eversion_t() || num == 0) return trim_to_;
   auto it = log.begin();
   std::advance(it, num - 1);
@@ -717,7 +728,11 @@ void PG::repop_ack(ceph_tid_t tid, pg_shard_t from, eversion_t lcod, bool client
       r.fo->replicas_acked = false;
     }
   }
-  if (from != whoami_) ps_.update_peer_last_complete_ondisk(from, lcod);
+  if (from != whoami_) {
+    ps_.update_peer_last_complete_ondisk(from, lcod);
+    peer_room_.acked(from, r.size);
+    wake_writes();
+  }
   if (g_lat_enabled) {
     auto now = ceph::mono_clock::now();
     if (from == whoami_) r.local_done = now;
@@ -747,6 +762,10 @@ void PG::repop_ack(ceph_tid_t tid, pg_shard_t from, eversion_t lcod, bool client
 void PG::handle_repop_reply(ceph::ref_t<MOSDRepOpReply> m) {
   m->finish_decode();
   if (!(m->ack_type & CEPH_OSD_FLAG_ONDISK)) return;
+  if (m->map_epoch >= ps_.get_info().history.same_interval_since) {
+    peer_room_.told(m->from, m->result, std::chrono::steady_clock::now());
+    if (m->get_tid() == 0) wake_writes();  // the answer to ask_for_room()
+  }
   if (g_lat_enabled) {
     if (auto it = repops_.find(m->get_tid()); it != repops_.end())
       for (auto& [s, t] : it->second->sent_at)
@@ -770,6 +789,56 @@ void PG::cancel_repops() {
     r->done.set();
   }
   repops_.clear();
+  peer_room_.clear();
+  wake_writes();
+}
+
+PeerRoom<pg_shard_t>::Go PG::peers_have_room(const hobject_t& oid, uint64_t size, bool dropped,
+                                             uint64_t* place) {
+  using Go = PeerRoom<pg_shard_t>::Go;
+  auto go = Go::kYes;
+  const auto now = std::chrono::steady_clock::now();
+  const auto& map = ps_.get_osdmap();
+  for (auto& s : ps_.get_acting_recovery_backfill()) {
+    if (s == whoami_ || !should_send_op(s, oid)) continue;  // (such gets a log entry only)
+    const bool full = map->exists(s.osd) && (map->get_state(s.osd) & CEPH_OSD_FULL);
+    const auto r = peer_room_.check(s, size, full, dropped, now);
+    if (r == Go::kNoRoom || r == Go::kTooLarge) return r;
+    if (r != Go::kWait) continue;
+    go = r;
+    if (peer_room_.ask(s, size, full, now)) ask_for_room(s);
+  }
+  if (!peer_room_.first_in_line(*place)) go = Go::kWait;
+  if (go == Go::kWait && *place == 0) *place = peer_room_.stand_in_line();
+  return go;
+}
+// A write the replica has long had, version 0: it does nothing but answer, as
+// for one that is sent again (handle_repop); so does an older nvosd-osd.
+// (ceph-osds are not in a PG with us: refuse_mixed().)
+void PG::ask_for_room(pg_shard_t peer) {
+  Repop r;
+  r.tid = 0;  // of no write
+  r.epoch = get_osdmap_epoch();
+  r.lpr = ps_.get_last_peering_reset();
+  ObjectStore::Transaction().encode(r.txn_p, r.txn_d, ps_.get_min_peer_features());
+  ceph::encode(std::vector<pg_log_entry_t>(), r.logbl);
+  osd_.send_to_osd(peer.osd, make_repop(r, peer));
+}
+void PG::leave_line(uint64_t place) {
+  if (place == 0) return;
+  peer_room_.leave_line(place);
+  wake_writes();  // the next one
+}
+rt::Task<void> PG::wait_for_peers() {
+  if (!repop_acked_) repop_acked_ = std::make_shared<rt::Event>();
+  auto acked = repop_acked_;
+  // Without a write in flight nothing may come: what we wait for is the OSD map,
+  // or the time to ask again.
+  if (peer_room_.idle())
+    osd_.after(0.05, [osd = &osd_, pgid = pgid_, acked] {
+      if (PG* pg = osd->find_pg(pgid); pg && pg->repop_acked_ == acked) pg->wake_writes();
+    });
+  co_await acked->wait();
 }
 
 rt::Task<int> PG::wait_for_write(eversion_t v) {
@@ -812,10 +881,12 @@ void PG::reply_repop(const ceph::ref_t<MOSDRepOp>& m, eversion_t lc, bool client
       m.get(), whoami_, 0, get_osdmap_epoch(), m->get_min_epoch(),
       CEPH_OSD_FLAG_ONDISK | (client_acked ? net::kRepAckClient : 0));
   r->set_last_complete_ondisk(lc);
+  r->result = osd_.room_result(pgid_);
   r->set_priority(CEPH_MSG_PRIO_HIGH);
   osd_.send_to_osd(m->get_source().num(), std::move(r));
 }
 
+// It is in the primary's log: our store takes it now, from its reserve if need be.
 void PG::handle_repop(ceph::ref_t<MOSDRepOp> m) {
   m->finish_decode();
   if (deleted_ || m->map_epoch < ps_.get_info().history.same_interval_since) return;  // old interval
@@ -850,7 +921,10 @@ void PG::handle_repop(ceph::ref_t<MOSDRepOp> m) {
   }
   step(g_write_lat.rep_decode);
   ps_.update_stats([&](pg_history_t&, pg_stat_t& stats) {
-    stats = m->pg_stats;
+    const bool backfilling = !ps_.get_info().last_backfill.is_max();
+    const int64_t bytes = written_bytes_.next(m->pg_stats, !opt.empty());
+    take_stats(&stats, m->pg_stats, backfilling);
+    if (backfilling) add_bytes(&stats, bytes);
     return false;
   });
   step(g_write_lat.rep_stats);

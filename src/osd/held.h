@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -12,6 +13,8 @@
 #include <vector>
 
 #include <boost/intrusive/list.hpp>
+
+#include "rt/task.h"
 
 namespace nvosd::osd {
 
@@ -182,5 +185,25 @@ class HeldOps {
   std::map<Object, Waiting> objects_;  // none with both empty
   boost::intrusive::list<Running, boost::intrusive::constant_time_size<false>> running_;
 };
+
+// Recovers a missing object that ops are held for, until it is there: a try can
+// be cancelled, or fail for now, with nobody else to come back to it, as when
+// recovery waits because an OSD of the PG is full. True: run them.
+//   waits()    some are held still, in the interval they came in
+//   missing()  after it, with no wait between
+//   recover()  Task<void>: one try
+//   sleep(d)   awaitable
+template <typename Waits, typename Missing, typename Recover, typename Sleep>
+rt::Task<bool> recover_for_held(Waits waits, Missing missing, Recover recover, Sleep sleep) {
+  using namespace std::chrono_literals;
+  for (std::chrono::milliseconds pause = 100ms; waits(); pause = std::min<std::chrono::milliseconds>(2 * pause, 10s)) {
+    if (!missing()) co_return true;
+    co_await recover();
+    if (!waits()) co_return false;
+    if (!missing()) co_return true;
+    co_await sleep(pause);
+  }
+  co_return false;
+}
 
 }  // namespace nvosd::osd

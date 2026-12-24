@@ -56,6 +56,7 @@ void PG::cancel_recovery() {
   refusals_.clear();
   read_errors_.clear();
   unrepaired_.clear();
+  deferring_recovery_ = recovery_runs_ = false;
 }
 
 rt::Task<void> PG::commit(ObjectStore::Transaction t) {
@@ -148,15 +149,13 @@ rt::Task<bool> PG::restore_own_copy(const hobject_t& o, int* why) {
       std::cerr << "pg " << pgid_ << ": restored " << o << " from osd." << s.osd << std::endl;
       co_return true;
     }
-    if (r == -E2BIG || r == -ENOSPC || r == -ERESTART) {  // so it would be from any other
-      if (why) *why = r;
-      break;
-    }
+    if (why && (r == -E2BIG || r == -ENOSPC || r == -ERESTART)) *why = r;
+    if (r == -E2BIG || r == -ENOSPC) break;  // so it would be from any other
   }
   co_return false;
 }
 
-rt::Task<bool> PG::repair_unreadable(hobject_t o, bool in_write) {
+rt::Task<Repair> PG::repair_unreadable(hobject_t o, bool in_write) {
   auto alive = alive_;
   const uint64_t gen = rec_gen_;
   auto live = [&] { return *alive && gen == rec_gen_; };
@@ -164,24 +163,24 @@ rt::Task<bool> PG::repair_unreadable(hobject_t o, bool in_write) {
   // done with it. (For an op that writes, it waits already.)
   while (!in_write && repair_must_wait(o)) {
     co_await wait_scrub_range();
-    if (!live()) co_return false;
+    if (!live()) co_return Repair::kCancelled;
   }
   const char* why = "no other OSD has a good copy";
-  bool done = false;
+  Repair did = Repair::kNoCopy;
   // As a client's write: what is left is for deletes.
-  if (osd_.store().used_ratio() >= failsafe_ratio(osd_.cct()->_conf->osd_failsafe_full_ratio)) {
+  if (osd_.store().fullness() >= failsafe_ratio(osd_.cct()->_conf->osd_failsafe_full_ratio)) {
     why = "the OSD is too full to write it again";
   } else {
     if (!in_write) write_started(o);
     int refused = 0;
-    done = co_await restore_own_copy(o, &refused);
+    did = co_await restore_or_again(live, [&] { return restore_own_copy(o, &refused); });
     if (*alive && !in_write) write_finished(o);
-    if (!live()) co_return false;
+    if (did == Repair::kCancelled) co_return did;
     if (refused == -ENOSPC) why = "no space to write it again";
     if (refused == -ERESTART) why = "it changed while it was written again";
     if (refused == -E2BIG) why = "too large to be written again in one transaction";
   }
-  if (done) {
+  if (did == Repair::kDone) {
     unrepaired_.erase(o);
     get_clog_error() << pgid_ << " osd." << whoami_.osd << " could not read " << o
                      << " for a client: repaired from another copy";
@@ -189,7 +188,7 @@ rt::Task<bool> PG::repair_unreadable(hobject_t o, bool in_write) {
     get_clog_error() << pgid_ << " osd." << whoami_.osd << " cannot read " << o << " for a client: " << why;
     std::cerr << "pg " << pgid_ << ": cannot read " << o << " for a client: " << why << std::endl;
   }
-  co_return done;
+  co_return did;
 }
 
 rt::Task<std::vector<PushOp>> PG::build_good_pushes(const hobject_t& oid, eversion_t v,
@@ -254,9 +253,10 @@ rt::Task<PG::Stored> PG::apply_pushes(const std::vector<PushOp>& pushes,
                     &temps, &last)) {
     why = "an omap value or xattr of it is larger than its log takes";
     result = Stored::kTooLarge;
-  } else if (!before.empty()) {
+  } else if (!before.empty() || !room_now(osd_.store(), last, osd_.leave_free())) {
+    const bool in_pieces = !before.empty();
     auto alive = alive_;
-    const uint64_t gen = rec_gen_;
+    const uint64_t gen = rec_gen_, ended = reservations_ended_;
     Osd& osd = osd_;
     const spg_t pgid = pgid_;
     // What the pushes are to replace. The primary holds the objects' locks, so
@@ -272,22 +272,25 @@ rt::Task<PG::Stored> PG::apply_pushes(const std::vector<PushOp>& pushes,
     };
     const auto then = now();
     auto same_pg = [&] { return *alive && gen == rec_gen_; };
-    auto live = [&] { return same_pg() && now() == then; };
+    auto live = [&] { return same_pg() && ended == reservations_ended_ && now() == then; };
+    const Leave leave = [&osd] { return osd.leave_free(); };
     if (pieces) *pieces = temps;
-    co_await osd.pieces_turn().lock();
+    std::chrono::milliseconds wait = kPromised;
+    if (in_pieces) wait = co_await wait_for_turn(osd.pieces_turn());
     int r = -ERESTART;
     if (live()) {
       // A new interval waits for these, as for any commit, and so does the
       // removal of the PG.
       commit_started();
       ++placing_;
-      r = co_await store_pieces(osd.store(), std::move(before), std::move(temps), live);
+      r = in_pieces ? co_await store_pieces(osd.store(), std::move(before), std::move(temps), leave, live, wait)
+                 : co_await room_for_push(osd.store(), last, leave, live);
       if (*alive) {
         --placing_;
         commit_finished();
       }
     }
-    osd.pieces_turn().unlock();
+    if (in_pieces) osd.pieces_turn().unlock(r == -ENOSPC);
     if (r < 0 && r != -ENOSPC && r != -ERESTART && r != -ESHUTDOWN) {
       std::cerr << "pg " << pgid << ": store commit failed: " << cpp_strerror(r) << std::endl;
       ceph_abort_msg("store commit failed");
@@ -295,11 +298,12 @@ rt::Task<PG::Stored> PG::apply_pushes(const std::vector<PushOp>& pushes,
     if (!same_pg() || r == -ESHUTDOWN) co_return Stored::kCancelled;
     if (r == -ENOSPC) {
       why = "there is no room for it beside the old copy";
-      result = Stored::kNotNow;
+      result = Stored::kNoRoom;
     } else if (r < 0) {
       std::cerr << "pg " << pgid << ": " << pushes.back().soid
-                << " changed while a copy of it was being stored: that copy is dropped" << std::endl;
-      co_return Stored::kChanged;
+                << " changed, or recovery stopped, while a copy of it was being stored: that copy is dropped"
+                << std::endl;
+      co_return Stored::kNotNow;
     }
   }
   if (why) {
@@ -361,13 +365,33 @@ std::vector<hobject_t> PG::recoverable_objects() const {
   return v;
 }
 
+// (It keeps its reservations: the others of its objects are where they belong,
+// and it would begin again from the start. When the OSD map says that an OSD is
+// full, it gives them back: stop_recovery_if_full(), handle_scan().)
+rt::Task<void> PG::pause_recovery(uint64_t toofull) {
+  auto alive = alive_;
+  const uint64_t gen = rec_gen_;
+  const bool full = refusals_.no_room();
+  if (full) {
+    ps_.state_set(toofull);
+    publish_stats_to_osd();
+  }
+  co_await osd_.reactor().sleep_for(kReadErrorRetry);
+  if (!full || !*alive || gen != rec_gen_ || deferring_recovery_) co_return;  // (PeeringState clears it)
+  ps_.state_clear(toofull);
+  publish_stats_to_osd();
+}
+
 rt::Task<void> PG::recovery_loop() {
   auto alive = alive_;
   uint64_t gen = rec_gen_;
-  auto live = [&] { return *alive && gen == rec_gen_; };
+  recovery_runs_ = true;
+  auto live = [&] { return *alive && gen == rec_gen_ && !deferring_recovery_; };
   auto round = [&](const std::vector<hobject_t>& todo) -> rt::Task<size_t> {
     size_t recovered = 0;
     for (size_t i = 0; i < todo.size();) {
+      stop_recovery_if_full();
+      if (!live()) break;
       size_t n = std::min(kRecoveryParallel, todo.size() - i);
       rt::WaitGroup wg;
       wg.add(n);
@@ -388,10 +412,11 @@ rt::Task<void> PG::recovery_loop() {
     std::cerr << "pg " << pgid_ << ": recovery stalled, " << ps_.get_num_unfound() << " unfound, "
               << recoverable_objects().size() << " not readable or not storable; looking again in "
               << kReadErrorRetry.count() << " s" << std::endl;
-    co_await osd_.reactor().sleep_for(kReadErrorRetry);
+    co_await pause_recovery(PG_STATE_RECOVERY_TOOFULL);
   };
-  if (!co_await recover_in_rounds([this] { return recoverable_objects(); }, round, pause, live))
-    co_return;
+  const bool done = co_await recover_in_rounds([this] { return recoverable_objects(); }, round, pause, live);
+  if (!done || !live()) co_return;
+  recovery_runs_ = false;
   epoch_t e = get_osdmap_epoch();
   if (ps_.needs_recovery()) {
     std::cerr << "pg " << pgid_ << ": recovery stalled, " << ps_.get_num_unfound()
@@ -414,6 +439,10 @@ rt::Task<void> PG::recovery_loop() {
 // PeeringState leaves Recovering for want of a source. One that turned up
 // since recovery_loop ended was ignored: start again.
 void PG::on_recovery_cancelled() {
+  if (deferring_recovery_) {  // (DeferRecovery starts it again)
+    cancel_recovery();
+    return;
+  }
   if (recoverable_objects().empty()) return;
   epoch_t e = get_osdmap_epoch();
   queue_event(std::make_shared<PGPeeringEvent>(e, e, PeeringState::DoRecovery()));
@@ -499,7 +528,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
             co_return PullResult::kGot;
           }
           if (s == Stored::kCancelled) co_return PullResult::kCancelled;
-          refusals_.refused(oid, whoami_.osd, ceph::mono_clock::now(), s != Stored::kTooLarge);
+          refusals_.refused(oid, whoami_.osd, ceph::mono_clock::now(), s != Stored::kTooLarge, s == Stored::kNoRoom);
           co_return PullResult::kNotStored;  // tried again later
         }
         const bool bad = unreadable(pushes);
@@ -528,6 +557,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
     ps_.recover_got(oid, need, del, t);
     co_await commit(std::move(t));
     if (!live()) co_return kCancelled;
+    refusals_.stored(oid, whoami_.osd);
     // (The others' only once they have it, too.)
     for (auto& o : got) read_errors_.repaired(o, whoami_.osd);
   }
@@ -607,13 +637,18 @@ void PG::send_push_reply(ceph::ref_t<MOSDPGPush> m) {
 
 // Whether peer has stored the object we pushed, by its reply.
 bool PG::push_stored(const hobject_t& oid, pg_shard_t peer, const Message& reply) {
-  if (!push_refused(static_cast<const MOSDPGPushReply&>(reply))) return true;
-  const bool for_now = refused_for_now(static_cast<const MOSDPGPushReply&>(reply));
-  refusals_.refused(oid, peer.osd, ceph::mono_clock::now(), for_now);
+  const auto& r = static_cast<const MOSDPGPushReply&>(reply);
+  if (!push_refused(r)) {
+    refusals_.stored(oid, peer.osd);
+    return true;
+  }
+  const Refusal why = why_refused(r);
+  const bool for_now = why != Refusal::kTooLarge;
+  refusals_.refused(oid, peer.osd, ceph::mono_clock::now(), for_now, why == Refusal::kNoRoom);
   // (Once: we come back to it. The peer tells the cluster log.)
   if (read_errors_.is_new(oid, peer.osd))
     std::cerr << "pg " << pgid_ << ": osd." << peer.osd << " cannot store " << oid
-              << (for_now ? " now" : "") << std::endl;
+              << (why == Refusal::kNoRoom ? ": no room" : for_now ? " now" : "") << std::endl;
   return false;
 }
 
@@ -644,10 +679,17 @@ rt::Task<void> PG::store_push(ceph::ref_t<MOSDPGPush> m) {
   if (s == Stored::kCancelled) co_return;
   if (s != Stored::kYes) {
     osd_.send_to_osd(m->from.osd,
-                     refusal(*m, whoami_, get_osdmap_epoch(), s != Stored::kTooLarge));
+                     refusal(*m, whoami_, get_osdmap_epoch(),
+                             s == Stored::kNoRoom   ? Refusal::kNoRoom
+                             : s == Stored::kNotNow ? Refusal::kNotNow
+                                                    : Refusal::kTooLarge));
     co_return;
   }
   // (With no wait from here to the queue: our missing set and the object.)
+  if (!ps_.get_info().last_backfill.is_max()) {
+    const int64_t bytes = bytes_added(osd_.store(), m->pushes);
+    ps_.update_stats([&](pg_history_t&, pg_stat_t& stats) { add_bytes(&stats, bytes); return false; });
+  }
   const PushOp& head = m->pushes.back();
   if (ps_.get_pg_log().get_missing().is_missing(head.soid))
     ps_.recover_got(head.soid, head.version, false, t);
@@ -705,6 +747,48 @@ void PG::on_backfill_reserved() {
     PG* pg = osd->find_pg(pgid);
     if (pg && pg->rec_gen_ == gen) rt::spawn(pg->backfill_loop());
   });
+}
+
+// Without the reservation there is no backfill: stop. (It begins again from the
+// target's last_backfill.)
+void PG::on_backfill_suspended() { cancel_recovery(); }
+
+// Out of Recovering, and in again: there PeeringState sees that an OSD is full,
+// says recovery_toofull, and tries again every osd_recovery_retry_interval.
+void PG::stop_recovery_if_full() {
+  if (!recovery_runs_ || deferring_recovery_ || osd_.cct()->_conf->osd_debug_skip_full_check_in_recovery ||
+      !ps_.get_osdmap()->check_full(ps_.get_acting_recovery_backfill()))
+    return;
+  std::cerr << "pg " << pgid_ << ": recovery stops: an OSD of it is full" << std::endl;
+  deferring_recovery_ = true;
+  epoch_t e = get_osdmap_epoch();
+  queue_event(std::make_shared<PGPeeringEvent>(e, e, DeferRecovery(0)));
+}
+
+// A backfill of primary_bytes is to come. (How many of them we have the primary
+// knows from the start of the interval: that leaves out what a backfill brought
+// that was stopped since. We know better.)
+bool PG::try_reserve_recovery_space(int64_t primary_bytes, int64_t) {
+  primary_bytes = std::max<int64_t>(0, primary_bytes);
+  const uint64_t more = bytes_to_come(primary_bytes, ps_.get_info().stats);
+  if (!osd_.cct()->_conf->osd_debug_skip_full_check_in_backfill_reservation && osd_.backfill_full(more)) {
+    std::cerr << "pg " << pgid_ << ": no backfill here: too full" << std::endl;
+    return false;
+  }
+  backfill_bytes_ = primary_bytes;
+  return true;
+}
+
+uint64_t PG::backfill_to_come() const {
+  return backfill_bytes_ ? bytes_to_come(*backfill_bytes_, ps_.get_info().stats) : 0;
+}
+
+void PG::backfill_too_full() {
+  if (!backfill_bytes_) return;
+  std::cerr << "pg " << pgid_ << ": backfill stops: too full" << std::endl;
+  backfill_bytes_.reset();  // (once: the event is for a target that has its reservation)
+  epoch_t e = get_osdmap_epoch();
+  queue_event(std::make_shared<PGPeeringEvent>(e, e, PeeringState::BackfillTooFull()));
 }
 
 rt::Task<void> PG::backfill_loop() {
@@ -867,7 +951,7 @@ rt::Task<void> PG::backfill_loop() {
                 << " objects pushed, " << behind
                 << " not readable or not storable; looking again in " << kReadErrorRetry.count()
                 << " s" << std::endl;
-      co_await osd->reactor().sleep_for(kReadErrorRetry);
+      co_await pause_recovery(PG_STATE_BACKFILL_TOOFULL);
     };
     auto progress = [&] {
       ps_.update_peer_last_backfill(peer, done);
@@ -901,6 +985,10 @@ void PG::handle_scan(ceph::ref_t<MOSDPGScan> m) {
   if (deleted_ || m->map_epoch < ps_.get_info().history.same_interval_since) return;
   if (m->op == MOSDPGScan::OP_SCAN_DIGEST) {
     deliver(m);
+    return;
+  }
+  if (backfill_bytes_ && osd_.backfill_full(0)) {  // as Ceph: before each batch
+    backfill_too_full();
     return;
   }
   auto alive = alive_;
@@ -957,6 +1045,7 @@ void PG::handle_backfill_remove(ceph::ref_t<MOSDPGBackfillRemove> m) {
   ObjectStore::Transaction t;
   coll_t c(pgid_);
   uint64_t bytes = store::Txn::kRecordBase;
+  int64_t gone = 0;
   for (auto& [o, v] : m->ls) {
     if (!owns(o)) continue;
     const ghobject_t g(o, ghobject_t::NO_GEN, pgid_.shard);
@@ -965,8 +1054,10 @@ void PG::handle_backfill_remove(ceph::ref_t<MOSDPGBackfillRemove> m) {
       osd_.queue_transaction(*this, std::exchange(t, ObjectStore::Transaction()));
       bytes = store::Txn::kRecordBase + store::Txn::op_bytes(g);
     }
+    if (const auto on = osd_.store().lookup(g)) gone += on->size;
     t.remove(c, g);
   }
+  ps_.update_stats([&](pg_history_t&, pg_stat_t& stats) { add_bytes(&stats, -gone); return false; });
   osd_.queue_transaction(*this, std::move(t));
 }
 

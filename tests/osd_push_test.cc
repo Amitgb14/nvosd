@@ -449,7 +449,7 @@ rt::Task<int> store_large(Store& s, rt::Mutex& turn, const PushOp& p, std::funct
   EXPECT_TRUE(place_pushes({&p}, kColl, shard_id_t::NO_SHARD, kMaxClientRecord, s.max_record(), &before, &temps, &last));
   EXPECT_FALSE(before.empty());
   co_await turn.lock();
-  int r = co_await store_pieces(s, std::move(before), std::move(temps), std::move(live));
+  int r = co_await store_pieces(s, std::move(before), std::move(temps), [] { return uint64_t(0); }, std::move(live), std::chrono::milliseconds(0));
   turn.unlock();
   if (r < 0) co_return r;
   Txn t;
@@ -480,7 +480,7 @@ TEST_F(PushTest, RemovesThePiecesOfARefusedOne) {
       EXPECT_TRUE(place_pushes(ps, kColl, shard_id_t::NO_SHARD, kMiB, s.max_record(), &before,
                                &temps, &last));
       EXPECT_EQ(int(temps.size()), objects);
-      EXPECT_EQ(co_await store_pieces(s, std::move(before), temps, [] { return true; }), 0);
+      EXPECT_EQ(co_await store_pieces(s, std::move(before), temps, [] { return uint64_t(0); }, [] { return true; }), 0);
       for (auto& o : temps) EXPECT_TRUE(s.lookup(o));
       EXPECT_EQ(co_await remove_pieces(s, temps), 0);
       for (auto& o : temps) EXPECT_FALSE(s.lookup(o));
@@ -581,6 +581,127 @@ TEST_P(PushFillTest, StoredOrRefused) {
 }
 INSTANTIATE_TEST_SUITE_P(AtOnce, PushFillTest, ::testing::Values(1, 2, 8));
 
+// A small object, as apply_pushes stores it: 0, or why not.
+rt::Task<int> store_small(Store& s, const PushOp& p, std::function<bool()> live) {
+  std::vector<ceph::os::Transaction> before;
+  std::vector<hobject_t> temps;
+  ceph::os::Transaction last;
+  EXPECT_TRUE(place_pushes({&p}, kColl, shard_id_t::NO_SHARD, kMaxClientRecord, s.max_record(), &before, &temps, &last));
+  EXPECT_TRUE(before.empty());
+  if (!room_now(s, last, 0))
+    if (int r = co_await room_for_push(s, last, [] { return uint64_t(0); }, std::move(live), std::chrono::milliseconds(0)); r < 0) co_return r;
+  Txn t;
+  EXPECT_EQ(store::from_ceph(last, &t, nullptr), 0);
+  const int r = co_await s.commit(std::move(t));
+  EXPECT_EQ(r, 0);  // it would stop the OSD
+  co_return r;
+}
+
+// On a full store those that wait for their turn are refused with the first one,
+// not each after a wait of its own.
+TEST_F(PushTest, ThoseInLineAreRefusedTogether) {
+  run([&](Store& s) -> rt::Task<void> {
+    PiecesTurn turn;
+    const auto wait = std::chrono::milliseconds(600);
+    std::vector<rt::Clock::duration> took;
+    const auto began = rt::Clock::now();
+    rt::WaitGroup g;
+    g.add(4);
+    for (int i = 0; i < 4; ++i)
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        const PushOp p = large(obj("o" + std::to_string(i)), 14, 1);
+        std::vector<ceph::os::Transaction> before;
+        std::vector<hobject_t> temps;
+        ceph::os::Transaction last;
+        EXPECT_TRUE(place_pushes({&p}, kColl, shard_id_t::NO_SHARD, kMaxClientRecord, s.max_record(), &before, &temps, &last));
+        const auto left = co_await wait_for_turn(turn, wait);
+        EXPECT_LE(left, wait);
+        EXPECT_GE(left.count(), 0);
+        // (No room: all of the store is to stay free.)
+        EXPECT_EQ(co_await store_pieces(s, std::move(before), std::move(temps), [&] { return s.data_size(); },
+                                        [] { return true; }, left), -ENOSPC);
+        turn.unlock(true);
+        took.push_back(rt::Clock::now() - began);
+        g.done();
+      });
+    co_await g.wait();
+    EXPECT_GE(took.front(), wait);                                        // the first one has its time
+    EXPECT_LT(took.back(), wait + std::chrono::milliseconds(500));        // 2.4 s one by one
+    EXPECT_GT(co_await wait_for_turn(turn, wait), wait - std::chrono::milliseconds(50));  // no wait: all its time
+    // Behind one that was stored it has all its time as well, however long that took.
+    bool second = false;
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      EXPECT_EQ(co_await wait_for_turn(turn, wait), wait);
+      turn.unlock(false);
+      second = true;
+    });
+    co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(100));
+    EXPECT_FALSE(second);
+    turn.unlock(false);
+    co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(10));
+    EXPECT_TRUE(second);
+  }, 64 * kMiB);
+}
+
+// Pushes of any size, by the thousand, to a store with no room: each is refused
+// with the old object as it was. They take nothing of what is kept for deletes
+// and for the writes that the PG log has.
+TEST_F(PushTest, NoRoomForASmallOne) {
+  run([&](Store& s) -> rt::Task<void> {
+    auto yes = [] { return true; };
+    co_await write(s, obj("o"), 0, "old");
+    int fills = 0;
+    for (int r = 0; r == 0; ++fills)
+      r = co_await store_small(s, push_of(obj("f" + std::to_string(fills)), std::string(kMiB, 'f'), {}), yes);
+    --fills;
+    EXPECT_GT(fills, 100);
+    int tiny = 0;  // (these have some room left)
+    for (int r = 0; r == 0 && tiny < 20000; ++tiny)
+      r = co_await store_small(s, push_of(obj("t" + std::to_string(tiny)), "", {{"k", bl(std::string(3000, 'v'))}}), yes);
+    EXPECT_LT(tiny, 20000);
+    const auto objects = s.stats().objects;
+    const uint64_t slack = s.slack();
+    EXPECT_GT(slack, 0u);
+    for (uint64_t n : {uint64_t(0), uint64_t(1), kB, kB + 1, kMiB, 8 * kMiB})
+      for (int i = 0; i < 20; ++i) {
+        const int r = co_await store_small(s, push_of(obj("o"), std::string(n, 'n'), {{"k", bl(std::string(3000, 'v'))}}), yes);
+        if (n >= kMiB) EXPECT_EQ(r, -ENOSPC) << n;
+      }
+    EXPECT_EQ(s.stats().objects, objects);
+    // What a primary has logged is still taken, and so are deletes.
+    Txn logged;
+    logged.write(obj("logged"), 0, bl(std::string(64 << 10, 'l')));
+    EXPECT_EQ(co_await s.commit(std::move(logged)), 0);
+    Txn t;
+    for (int i = 0; i < 20; ++i) t.remove(obj("f" + std::to_string(i)));
+    EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+    // There is room after a checkpoint. If the reservation, or the interval,
+    // ended meanwhile, the push is too old.
+    const PushOp late = push_of(obj("late"), std::string(8 * kMiB, 'n'), {});
+    int asked = 0;
+    EXPECT_EQ(co_await store_small(s, late, [&] { ++asked; return false; }), -ERESTART);
+    EXPECT_EQ(asked, 1);
+    EXPECT_FALSE(s.lookup(obj("late")));
+    EXPECT_EQ(co_await store_small(s, late, yes), 0);
+    EXPECT_EQ((co_await s.fsck(true)).crc_errors, 0u);
+  }, 64 * kMiB);
+}
+
+TEST_F(PushTest, BytesAdded) {
+  run([&](Store& s) -> rt::Task<void> {
+    co_await write(s, obj("o"), 0, std::string(1000, 'x'));
+    PushOp absent;
+    absent.soid = obj("o");
+    absent.attrset[kAbsentAttr];
+    EXPECT_EQ(bytes_added(s, {}), 0);
+    EXPECT_EQ(bytes_added(s, {absent}), 0);
+    EXPECT_EQ(bytes_added(s, {push_of(obj("new"), std::string(5000, 'y'), {})}), 5000);
+    EXPECT_EQ(bytes_added(s, {push_of(obj("o"), std::string(1000, 'y'), {})}), 0);
+    EXPECT_EQ(bytes_added(s, {push_of(obj("o"), "", {})}), -1000);
+    EXPECT_EQ(bytes_added(s, {push_of(obj("new"), "12", {}), push_of(obj("o"), std::string(1001, 'y'), {})}), 3);
+  });
+}
+
 // The PG changes after any piece: the old object stays, and nothing else.
 TEST_F(PushTest, StopsWhenThePgChanges) {
   run([&](Store& s) -> rt::Task<void> {
@@ -670,10 +791,11 @@ TEST_F(PushTest, StoreClosesInTheMiddle) {
     rt::Mutex turn;
     co_await write(s, obj("o"), 0, "old");
     rt::WaitGroup g;
-    int asked = 0;
+    bool closing = false;
     const PushOp p = large(obj("o"), 40, 0);
     const int r = co_await store_large(s, turn, p, [&] {
-      if (++asked == 2) {
+      if (!closing && s.stats().objects > 1) {  // the first piece is there
+        closing = true;
         g.add();
         rt::spawn_fn([&]() -> rt::Task<void> {
           co_await s.close();

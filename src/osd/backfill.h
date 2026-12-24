@@ -89,9 +89,10 @@ class Refusals {
   using Clock = ceph::mono_clock;
   static constexpr auto kFirst = std::chrono::seconds(30), kMost = std::chrono::seconds(480);
 
-  void refused(const hobject_t& o, int osd, Clock::time_point now, bool for_now) {
+  void refused(const hobject_t& o, int osd, Clock::time_point now, bool for_now, bool no_room = false) {
     auto [it, first] = waits_.try_emplace({o, osd});
     Wait& w = it->second;
+    w.no_room = no_room;
     w.length = first || for_now ? kFirst : std::min(2 * w.length, kMost);
     w.until = now + w.length;
   }
@@ -105,12 +106,18 @@ class Refusals {
     auto it = waits_.lower_bound({o, INT_MIN});
     while (it != waits_.end() && it->first.first == o) it = waits_.erase(it);
   }
+  void stored(const hobject_t& o, int osd) { waits_.erase({o, osd}); }
   void clear() { waits_.clear(); }
+  // Whether an object is not where it should be for want of room.
+  bool no_room() const {
+    return std::any_of(waits_.begin(), waits_.end(), [](auto& w) { return w.second.no_room; });
+  }
 
  private:
   struct Wait {
     std::chrono::seconds length{};
     Clock::time_point until;
+    bool no_room = false;
   };
   std::map<std::pair<hobject_t, int>, Wait> waits_;
 };
@@ -183,6 +190,39 @@ rt::Task<std::vector<BackfillItem>> remove_unlisted(std::vector<BackfillItem> it
     for (size_t i = begin; i < locked; ++i) unlock(items[i].head);
   }
   co_return there;
+}
+
+// The bytes a backfill target has, in its own stats (num_bytes): until it has
+// everything, the primary's are not true for it. `mine` becomes `theirs`, which
+// came with a write.
+inline void take_stats(pg_stat_t* mine, const pg_stat_t& theirs, bool backfilling) {
+  const int64_t bytes = mine->stats.sum.num_bytes;
+  *mine = theirs;
+  if (backfilling) mine->stats.sum.num_bytes = bytes;
+}
+// What the writes that came with the primary's stats changed in our bytes. (The
+// primary's own number goes by every write, also of objects that a backfill has not
+// brought yet.)
+class WrittenBytes {
+ public:
+  // here: the object is one that we have, so the write was done here.
+  int64_t next(const pg_stat_t& theirs, bool here) {
+    const int64_t now = theirs.stats.sum.num_bytes, was = std::exchange(last_, now).value_or(now);
+    return here ? now - was : 0;
+  }
+  void clear() { last_.reset(); }
+
+ private:
+  std::optional<int64_t> last_;  // in this interval
+};
+// Objects came (or went, less than 0).
+inline void add_bytes(pg_stat_t* mine, int64_t bytes) {
+  int64_t& n = mine->stats.sum.num_bytes;
+  n = std::max<int64_t>(0, n + bytes);
+}
+// What is still to come of the `reserved` bytes that the primary has.
+inline uint64_t bytes_to_come(uint64_t reserved, const pg_stat_t& mine) {
+  return reserved - std::min<uint64_t>(reserved, std::max<int64_t>(0, mine.stats.sum.num_bytes));
 }
 
 template <typename Item>
