@@ -1,0 +1,115 @@
+=== run 1
+The steps alone, data in cache, us of CPU:
+                copy     sums  both, as now  one pass  messenger crc
+      4 KiB     0.09     0.08          0.14      0.14           0.08
+     64 KiB     1.44     1.28          2.28      2.18           1.25
+    256 KiB     4.43     3.83          7.88      7.65           3.70
+   1024 KiB    31.02    14.21         41.12     33.32          13.68
+   4096 KiB   185.80    67.52        268.11    219.95          65.52
+The steps alone, data not in cache, us of CPU:
+                copy     sums  both, as now  one pass  messenger crc
+      4 KiB     0.34     0.14          0.39      0.30           0.14
+     64 KiB     3.11     2.28          4.43      3.97           2.49
+    256 KiB     9.41     6.95         12.62     13.08           7.18
+   1024 KiB    34.25    25.09         51.02     50.67          27.43
+   4096 KiB   247.49    98.31        360.29    274.18         107.61
+Whole commits, no flushes, 8 at a time:
+      4 KiB    118664 commits       4.5 us CPU each | allocate, copy and checksum      1.2 us (28 %) | record   0.0, index   0.3
+     64 KiB     41555 commits      11.8 us CPU each | allocate, copy and checksum      4.7 us (40 %) | record   0.1, index   0.5
+    256 KiB     12892 commits      31.4 us CPU each | allocate, copy and checksum     13.6 us (43 %) | record   0.1, index   0.9
+   1024 KiB      3933 commits     132.6 us CPU each | allocate, copy and checksum     78.0 us (59 %) | record   0.2, index   2.1
+   4096 KiB      1024 commits     505.5 us CPU each | allocate, copy and checksum    279.8 us (55 %) | record   0.2, index   2.6
+Whole commits, with flushes, 8 at a time:
+      4 KiB      1328 commits       9.1 us CPU each | allocate, copy and checksum      2.2 us (24 %) | record   0.1, index   0.5
+     64 KiB      1584 commits      18.2 us CPU each | allocate, copy and checksum      6.9 us (38 %) | record   0.1, index   0.8
+    256 KiB      1496 commits      45.5 us CPU each | allocate, copy and checksum     21.5 us (47 %) | record   0.1, index   1.0
+   1024 KiB      1088 commits     139.7 us CPU each | allocate, copy and checksum     72.6 us (52 %) | record   0.2, index   2.1
+   4096 KiB       592 commits     506.6 us CPU each | allocate, copy and checksum    276.0 us (54 %) | record   0.2, index   2.8
+=== run 2
+The steps alone, data in cache, us of CPU:
+                copy     sums  both, as now  one pass  buffers reused  messenger crc  page faults
+      4 KiB     0.09     0.08          0.14      0.14            0.13           0.08          0.0
+     64 KiB     1.42     1.26          2.20      2.17            2.18           1.24          0.0
+    256 KiB     4.46     3.78          7.58      7.39            7.62           3.59          0.0
+   1024 KiB    18.37    13.60         31.31     33.11           30.95          13.33          0.0
+   4096 KiB   170.74    62.41        233.39    188.82          237.97          66.83          0.0
+The steps alone, data not in cache, us of CPU:
+                copy     sums  both, as now  one pass  buffers reused  messenger crc  page faults
+      4 KiB     0.32     0.13          0.36      0.28            0.34           0.12          0.0
+     64 KiB     2.95     1.91          3.45      3.63            3.45           1.96          0.0
+    256 KiB     7.76     6.16         11.34     11.67           11.05           6.06          0.0
+   1024 KiB    30.08    23.63         42.33     45.45           42.74          22.39          0.3
+   4096 KiB   195.53    85.61        258.09    221.51          265.84         101.72          0.0
+Whole commits, no flushes, 8 at a time:
+      4 KiB    140792 commits       3.6 us CPU each | allocate, copy and checksum      1.0 us (28 %) | record   0.0, index   0.2 |    0.0 page faults
+     64 KiB     30004 commits      10.3 us CPU each | allocate, copy and checksum      3.7 us (36 %) | record   0.1, index   0.5 |    0.0 page faults
+    256 KiB      6941 commits      31.6 us CPU each | allocate, copy and checksum     12.5 us (40 %) | record   0.1, index   0.8 |    0.0 page faults
+   1024 KiB      1656 commits     124.2 us CPU each | allocate, copy and checksum     62.8 us (51 %) | record   0.1, index   1.7 |    0.0 page faults
+   4096 KiB       432 commits     496.8 us CPU each | allocate, copy and checksum    264.9 us (53 %) | record   0.2, index   2.6 |    0.0 page faults
+Whole commits, with flushes, 8 at a time:
+      4 KiB       952 commits       8.5 us CPU each | allocate, copy and checksum      2.1 us (25 %) | record   0.1, index   0.5 |    0.0 page faults
+     64 KiB       768 commits      24.3 us CPU each | allocate, copy and checksum      8.5 us (35 %) | record   0.2, index   1.1 |    0.0 page faults
+    256 KiB       832 commits      37.1 us CPU each | allocate, copy and checksum     15.4 us (42 %) | record   0.1, index   0.8 |    0.0 page faults
+   1024 KiB       208 commits     212.2 us CPU each | allocate, copy and checksum    122.7 us (58 %) | record   0.4, index   2.1 |    0.0 page faults
+   4096 KiB       272 commits     799.4 us CPU each | allocate, copy and checksum    492.8 us (62 %) | record   0.4, index   5.3 |    0.0 page faults
+=== run 3
+The steps alone, data in cache, us of CPU:
+                copy     sums  both, as now  one pass  buffers reused  messenger crc  page faults
+      4 KiB     0.09     0.09          0.14      0.14            0.13           0.08          0.0
+     64 KiB     1.47     1.31          2.30      2.18            2.25           1.26          0.0
+    256 KiB     4.49     3.79          7.75      7.58            7.74           3.69          0.0
+   1024 KiB    44.11    14.00         38.32     35.66           39.09          13.63          0.0
+   4096 KiB   301.42    67.28        286.11    233.52          301.97          69.01          0.0
+The steps alone, data not in cache, us of CPU:
+                copy     sums  both, as now  one pass  buffers reused  messenger crc  page faults
+      4 KiB     0.38     0.16          0.40      0.32            0.40           0.18          0.0
+     64 KiB     3.30     2.22          4.22      4.22            4.27           2.46          0.0
+    256 KiB     9.51     7.74         13.49     12.74           12.13           7.09          0.0
+   1024 KiB    33.35    32.34         49.01     50.58           48.81          29.44          0.3
+   4096 KiB   301.02    92.87        374.51    285.80          372.17         109.13          0.0
+Whole commits, no flushes, 8 at a time:
+      4 KiB     50912 commits       4.7 us CPU each | allocate, copy and checksum      1.3 us (29 %) | record   0.0, index   0.3 |    0.0 page faults
+=== run 4
+The steps alone, data in cache, us of CPU:
+                copy     sums  both, as now  one pass  buffers reused  messenger crc  page faults
+      4 KiB     0.09     0.08          0.14      0.14            0.13           0.08          0.0
+     64 KiB     1.47     1.30          2.29      2.17            2.23           1.24          0.0
+    256 KiB     4.48     3.82          7.77      7.61            7.73           3.72          0.0
+   1024 KiB    30.34    14.30         40.45     34.99           34.44          13.41          0.0
+   4096 KiB   188.14    65.75        256.85    221.33          251.24          62.76          0.0
+The steps alone, data not in cache, us of CPU:
+                copy     sums  both, as now  one pass  buffers reused  messenger crc  page faults
+      4 KiB     0.32     0.15          0.38      0.29            0.37           0.14          0.0
+     64 KiB     3.28     2.02          3.55      4.29            3.71           2.46          0.0
+    256 KiB     8.25     6.77         12.15     13.44           13.89           7.02          0.0
+   1024 KiB    35.02    28.02         49.55     49.92           51.35          34.38          0.3
+   4096 KiB   271.11   133.35        367.29    285.79          377.33         108.92          0.0
+Whole commits, no flushes, 8 at a time:
+      4 KiB     53200 commits       4.8 us CPU each | allocate, copy and checksum      1.4 us (29 %) | record   0.0, index   0.3 |    0.0 page faults
+=== run 5
+The steps alone, data in cache, us of CPU:
+                copy     sums  both, as now  one pass  buffers reused  messenger crc  page faults
+      4 KiB     0.09     0.09          0.14      0.17            0.15           0.11          0.0
+     64 KiB     1.50     1.31          2.30      2.21            2.27           1.27          0.0
+    256 KiB     4.56     3.85          9.61      7.54            7.61           4.38          0.0
+   1024 KiB    20.67    13.81         33.94     31.40           33.10          13.25          0.0
+   4096 KiB   186.16    64.22        247.90    216.24          253.69          67.65          0.0
+The steps alone, data not in cache, us of CPU:
+                copy     sums  both, as now  one pass  buffers reused  messenger crc  page faults
+      4 KiB     0.32     0.14          0.37      0.30            0.35           0.13          0.0
+     64 KiB     2.99     2.28          3.58      3.96            4.72           2.43          0.0
+    256 KiB     9.16     7.10         12.50     12.76           12.21           7.69          0.0
+   1024 KiB    33.44    25.23         46.73     49.68           46.79          26.59          0.3
+   4096 KiB   307.75   108.76        358.05    263.55          358.35         107.28          0.0
+Whole commits, no flushes, 8 at a time:
+      4 KiB     81224 commits       4.4 us CPU each | allocate, copy and checksum      1.3 us (28 %) | record   0.0, index   0.3 |    0.0 page faults
+     64 KiB     20415 commits      11.9 us CPU each | allocate, copy and checksum      4.8 us (40 %) | record   0.1, index   0.5 |    0.0 page faults
+    256 KiB      4448 commits      40.0 us CPU each | allocate, copy and checksum     18.3 us (46 %) | record   0.1, index   0.9 |    0.0 page faults
+   1024 KiB      1336 commits     157.1 us CPU each | allocate, copy and checksum     88.5 us (56 %) | record   0.2, index   2.2 |    0.0 page faults
+   4096 KiB       383 commits     598.8 us CPU each | allocate, copy and checksum    349.5 us (58 %) | record   0.3, index   3.2 |    0.0 page faults
+Whole commits, with flushes, 8 at a time:
+      4 KiB       888 commits       9.4 us CPU each | allocate, copy and checksum      2.3 us (25 %) | record   0.1, index   0.5 |    0.0 page faults
+     64 KiB       768 commits      19.1 us CPU each | allocate, copy and checksum      6.8 us (36 %) | record   0.1, index   0.8 |    0.0 page faults
+    256 KiB       680 commits      45.7 us CPU each | allocate, copy and checksum     19.9 us (43 %) | record   0.1, index   0.9 |    0.0 page faults
+   1024 KiB       576 commits     131.2 us CPU each | allocate, copy and checksum     67.3 us (51 %) | record   0.2, index   1.6 |    0.0 page faults
+   4096 KiB       296 commits     609.3 us CPU each | allocate, copy and checksum    354.1 us (58 %) | record   0.3, index   3.6 |    0.0 page faults
