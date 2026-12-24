@@ -107,6 +107,9 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void advance_map(OSDMapRef next, PeeringCtx& ctx);
   void activate_map(PeeringCtx& ctx);
   void do_peering_event(PGPeeringEventRef evt, PeeringCtx& ctx);
+  void link_before_merge(const PGPeeringEvent& evt);
+  // A write was refused since our copy's version cannot be read.
+  void report_damaged(const hobject_t& oid);
   // Send ctx's messages and commit its transaction.
   void dispatch(PeeringCtx& ctx);
 
@@ -127,8 +130,10 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
     uint64_t old_size = 0, new_size = 0;
     uint64_t bytes_written = 0;
     version_t old_user_version = 0;
-    // The store had the object, visible or not.
-    bool had_object() const { return existed || old_user_version; }
+    // The object's version before, 0 if there was none, visible or not (for the
+    // log entry). Damaged: it cannot be read, so there is to be no write.
+    eversion_t prior;
+    bool damaged = false;
   };
   // Returned when the write was dropped by an interval change: no reply,
   // the client resends it.

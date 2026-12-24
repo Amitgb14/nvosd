@@ -1,5 +1,6 @@
 // The prior version in PG log entries (osd/prior_version.h), by what Ceph's PGLog
-// makes of them: an OSD with writes that no other has merges the others' log.
+// makes of them: an OSD with writes that no other has merges the others' log, and
+// the primary works out what it misses. Both have to come to the same.
 #include <gtest/gtest.h>
 
 #include <functional>
@@ -14,34 +15,54 @@
 #include "osd/prior_version.h"
 
 using namespace nvosd;
+using osd::correct_creations;
+using osd::last_common;
+using osd::link_divergent;
 
 namespace {
 
 const spg_t kPg(pg_t(0, 1));
 hobject_t obj(const std::string& n) { return hobject_t(object_t(n), "", CEPH_NOSNAP, 3, 1, ""); }
 
-// One OSD's PG: its log, and which objects it has, at which version.
+// An object in the store: at which version, and the attribute that may say so.
+struct Object {
+  eversion_t at;
+  ceph::bufferlist mtime;
+  bool operator==(const Object& o) const { return at == o.at && mtime.contents_equal(o.mtime); }
+};
+std::ostream& operator<<(std::ostream& out, const Object& o) {
+  return out << o.at << (o.mtime.length() == osd::kMtimeSize ? " (older form)" : "");
+}
+
+// One OSD's PG: its log, and its objects.
 struct Copy {
   std::list<pg_log_entry_t> entries;
   eversion_t tail, head;
-  std::map<hobject_t, eversion_t> objects;  // clones, too; a whiteout is one
+  std::map<hobject_t, Object> objects;  // clones, too; a whiteout is one
   std::map<hobject_t, SnapSet> snapsets;
-  bool old_build = false;  // writes entries as builds before this did
+  bool old_build = false;  // writes as builds before #113 did
+  bool used_old = false;
 
   PGLog::IndexedLog log() const {
     auto e = entries;
     return PGLog::IndexedLog(head, tail, head, head, std::move(e), std::list<pg_log_dup_t>());
   }
+  // As submit_write() does.
   pg_log_entry_t write(const std::string& name, epoch_t epoch, bool remove = false) {
     const hobject_t o = obj(name);
     const eversion_t v(epoch, head.version + 1);
-    const eversion_t prior = old_build ? head : osd::prior_version(log(), o, objects.contains(o));
+    eversion_t prior;
+    if (old_build) prior = head;
+    else if (auto it = objects.find(o); it != objects.end())
+      prior = osd::prior_version(&it->second.mtime, it->second.at.version).value();
+    used_old |= old_build;
     entries.emplace_back(remove ? pg_log_entry_t::DELETE : pg_log_entry_t::MODIFY, o, v, prior, v.version,
                          osd_reqid_t(entity_name_t::CLIENT(1), 0, v.version), utime_t(), 0);
     if (remove) {
       drop(o);
     } else {
-      objects[o] = v;
+      objects[o] = {v, osd::encode_mtime(utime_t(v.version, 0), v)};
+      if (old_build) objects[o].mtime.splice(osd::kMtimeSize, osd::kMtimeAndVersionSize - osd::kMtimeSize);
     }
     head = v;
     return entries.back();
@@ -50,8 +71,7 @@ struct Copy {
   // The first write after a snapshot: one entry, the head's.
   void clone(const std::string& name, epoch_t epoch, snapid_t snap) {
     const hobject_t o = obj(name);
-    const eversion_t was = objects.at(o);
-    objects[clone_of(o, snap)] = was;
+    objects[clone_of(o, snap)] = objects.at(o);
     snapsets[o].clones.push_back(snap);
     write(name, epoch);
   }
@@ -75,13 +95,60 @@ struct Copy {
       for (auto s : it->second.clones) objects[clone_of(o, s)] = from.objects.at(clone_of(o, s));
     }
   }
+  // As a replica: the primary's last write, as sent.
+  void take(const Copy& primary) {
+    const auto& e = primary.entries.back();
+    entries.push_back(e);
+    head = e.version;
+    used_old |= primary.old_build;
+    if (primary.objects.contains(e.soid)) copy(e.soid, primary);
+    else drop(e.soid);
+  }
   void trim(size_t leave) {
     while (entries.size() > leave) {
       tail = entries.front().version;
       entries.pop_front();
     }
   }
+  void restart() { correct_creations(entries, tail); }
   eversion_t prior() const { return entries.back().prior_version; }
+};
+
+std::vector<eversion_t> priors(const std::list<pg_log_entry_t>& l) {
+  std::vector<eversion_t> v;
+  for (auto& e : l) v.push_back(e.prior_version);
+  return v;
+}
+
+// The rule, and that it leaves alone what it has to.
+size_t link(std::list<pg_log_entry_t>& log, eversion_t common) {
+  auto before = log;
+  const size_t n = link_divergent(log, common);
+  std::set<hobject_t> seen;
+  size_t changed = 0;
+  for (auto a = before.begin(), b = log.begin(); a != before.end(); ++a, ++b) {
+    if (a->prior_version == b->prior_version) {
+      if (a->version > common && !a->is_error()) seen.insert(a->soid);
+      continue;
+    }
+    ++changed;
+    EXPECT_GT(a->version, common) << *a << ": an entry that both have";
+    EXPECT_TRUE(seen.contains(a->soid)) << *a << ": the object's first divergent entry";
+  }
+  EXPECT_EQ(changed, n);
+  EXPECT_EQ(link_divergent(log, common), 0u) << "again";
+  return n;
+}
+
+using Needs = std::map<hobject_t, pg_missing_item>;
+std::map<hobject_t, eversion_t> versions(const Needs& n) {
+  std::map<hobject_t, eversion_t> v;
+  for (auto& [o, i] : n) v[o] = i.need;
+  return v;
+}
+
+struct Builds {
+  bool back_old = false, auth_old = false;  // builds before #113: no rule
 };
 
 class PriorVersion : public ::testing::Test {
@@ -97,35 +164,34 @@ class PriorVersion : public ::testing::Test {
     i.last_backfill = hobject_t::get_max();
     return i;
   }
-  static pg_log_t plain(const Copy& c) { return c.log(); }
 
-  // `back` returns with its log: it merges auth's, and auth looks at its. What
-  // either finds missing on `back` can be recovered from auth, and once it is,
-  // both have the same.
-  void merge(Copy back, const Copy& auth, bool correct = false) {
-    Copy theirs = auth;
-    if (correct) {
-      osd::correct_prior_versions(back.entries, back.tail);
-      osd::correct_prior_versions(theirs.entries, theirs.tail);
-    }
-    {  // auth is the primary
-      pg_info_t oinfo = info(back);
-      pg_missing_t missing;
-      missing.may_include_deletes = true;
-      PGLog log(cct.get());
-      load(log, theirs);
-      log.proc_replica_log(oinfo, plain(back), missing, kBack, kAuth, false);
-      // (As PeeringState::activate(): then what we did since.)
-      for (auto& e : theirs.entries)
-        if (e.version > oinfo.last_update) missing.add_next_event(e, pg_pool_t(), shard_id_t::NO_SHARD);
-      for (auto& [o, item] : missing.get_items()) {
-        EXPECT_LE(item.need, auth.head) << o << " as the primary sees it";
-        if (!item.is_delete()) {
-          EXPECT_TRUE(auth.objects.contains(o)) << o << " as the primary sees it";
-        }
+  // What auth, the primary, finds missing on `back`, once back has its log.
+  Needs as_primary(const Copy& back, const Copy& auth, Builds builds = {}) {
+    Copy sent = back;
+    if (!builds.auth_old) {
+      const size_t n = link(sent.entries, last_common(sent.log(), auth.log()));
+      if (!back.used_old) {
+        EXPECT_EQ(n, 0u) << "right entries";
       }
     }
-    pg_info_t oinfo = info(theirs), mine = info(back);
+    pg_info_t oinfo = info(back);
+    pg_missing_t missing;
+    missing.may_include_deletes = true;
+    PGLog log(cct.get());
+    load(log, auth);
+    log.proc_replica_log(oinfo, sent.log(), missing, kBack, kAuth, false);
+    // (As PeeringState::activate(): then what we did since.)
+    for (auto& e : auth.entries)
+      if (e.version > oinfo.last_update) missing.add_next_event(e, pg_pool_t(), shard_id_t::NO_SHARD);
+    return missing.get_items();
+  }
+
+  // `back` returns, merges auth's log, and gets what it misses. Then both have
+  // the same objects, but for those that nobody can tell to be new (lost).
+  void merge(Copy back, const Copy& auth, Builds builds = {}, std::set<hobject_t> lost = {}) {
+    const Needs seen = as_primary(back, auth, builds);
+    if (!builds.back_old) link(back.entries, last_common(back.log(), auth.log()));
+    pg_info_t oinfo = info(auth), mine = info(back);
     ceph::os::Transaction t;
     osd::LogHandler h([&](const hobject_t& o) {
       const auto it = back.snapsets.find(o);
@@ -135,7 +201,7 @@ class PriorVersion : public ::testing::Test {
     load(log, back);
     pg_pool_t pool;
     bool dirty = false, big = false;
-    log.merge_log(oinfo, plain(theirs), kAuth, mine, pool, kBack, &h, dirty, big, false);
+    log.merge_log(oinfo, auth.log(), kAuth, mine, pool, kBack, &h, dirty, big, false);
     EXPECT_EQ(mine.last_update, auth.head);
     Copy has = back;
     for (auto i = t.begin(); i.have_op();) {
@@ -145,7 +211,10 @@ class PriorVersion : public ::testing::Test {
       has.objects.erase(o);
       if (o.is_head()) has.snapsets.erase(o);
     }
-    for (auto& [o, item] : log.get_missing().get_items()) {
+    const Needs needs = log.get_missing().get_items();
+    // Else the primary takes for recovered what is not (review of #121, 2).
+    EXPECT_EQ(versions(needs), versions(seen)) << "it, and what the primary makes of its log";
+    for (auto& [o, item] : needs) {
       if (item.is_delete()) {
         EXPECT_FALSE(auth.objects.contains(o)) << o;
         has.drop(o);
@@ -153,14 +222,26 @@ class PriorVersion : public ::testing::Test {
       }
       const auto it = auth.objects.find(o);
       if (it == auth.objects.end()) {
-        ADD_FAILURE() << o << " is looked for at " << item.need << ", and there is none";
+        EXPECT_TRUE(lost.contains(o)) << o << " is looked for at " << item.need << ", and there is none";
         continue;
       }
-      EXPECT_TRUE(item.need == it->second || (it->second <= auth.tail && item.need <= auth.tail))
-          << o << " needs " << item.need << ", is at " << it->second;
+      if (!back.used_old && !auth.used_old) {
+        EXPECT_EQ(item.need, it->second.at) << o;
+      }
+      EXPECT_LE(item.need, auth.head) << o;
       has.copy(o, auth);
     }
     EXPECT_EQ(has.objects, auth.objects);
+  }
+
+  // Two return: the primary stops if they need different versions of an object
+  // (MissingLoc::add_active_missing()).
+  void agree(const Copy& x, const Copy& y, const Copy& auth) {
+    const Needs a = as_primary(x, auth), b = as_primary(y, auth);
+    for (auto& [o, item] : a)
+      if (auto it = b.find(o); it != b.end()) {
+        EXPECT_EQ(item.need, it->second.need) << o;
+      }
   }
 
  private:
@@ -174,12 +255,48 @@ class PriorVersion : public ::testing::Test {
   }
 };
 
-// Common to both: a, b, c exist; d was deleted. With `cloned` also s, with a clone.
-Copy common(bool old_build = false, bool cloned = false) {
+// ---- the attribute
+
+TEST(Attribute, LengthDecides) {
+  const auto full = osd::encode_mtime(utime_t(7, 8), eversion_t(3, 9));
+  ASSERT_EQ(full.length(), osd::kMtimeAndVersionSize);
+  EXPECT_EQ(osd::prior_version(&full, 5), eversion_t(3, 9));
+  // An older build reads the mtime, and no further.
+  utime_t t;
+  auto p = full.cbegin();
+  decode(t, p);
+  EXPECT_EQ(t, utime_t(7, 8));
+  EXPECT_EQ(p.get_off(), osd::kMtimeSize);
+  EXPECT_EQ(osd::prior_version(nullptr, 5), std::nullopt) << "no attribute";
+  for (unsigned n = 0; n <= 28; ++n) {
+    ceph::bufferlist b = full;
+    b.append_zero(8);
+    ceph::bufferlist cut;
+    cut.substr_of(b, 0, n);
+    const auto v = osd::prior_version(&cut, 5);
+    if (n == osd::kMtimeSize) EXPECT_EQ(v, eversion_t(0, 5));
+    else if (n == osd::kMtimeAndVersionSize) EXPECT_EQ(v, eversion_t(3, 9));
+    else EXPECT_EQ(v, std::nullopt) << n;
+  }
+  // What would say that there was no object, or that there is no version.
+  for (auto bad : {eversion_t(), eversion_t(0, 9)}) {
+    const auto b = osd::encode_mtime(utime_t(7, 8), bad);
+    EXPECT_EQ(osd::prior_version(&b, 5), std::nullopt) << bad;
+  }
+  ceph::bufferlist old;
+  old.substr_of(full, 0, osd::kMtimeSize);
+  EXPECT_EQ(osd::prior_version(&old, 0), std::nullopt);
+}
+
+// ---- one log
+
+// Common to all: a, b, c exist, s has a clone; d was deleted.
+Copy common(bool old_build = false) {
   Copy c;
   c.old_build = old_build;
-  if (cloned) c.write("s", 1), c.clone("s", 1, 6);
-  for (auto n : {"a", "b", "c", "d"}) c.write(n, 1);
+  c.write("s", 1);
+  c.clone("s", 1, 6);
+  for (auto n : {"a", "b", "c", "d"}) c.write(n, 1);  // 1'3 to 1'6
   c.remove("d", 1);
   return c;
 }
@@ -194,40 +311,132 @@ TEST_F(PriorVersion, IsTheObjects) {
   EXPECT_EQ(c.prior(), eversion_t(1, 1));
   c.write("a", 2);  // several in flight: each has the one before, not the last committed
   EXPECT_EQ(c.prior(), eversion_t(1, 3));
-  c.remove("a", 2);
+  c.clone("a", 2, 9);
   EXPECT_EQ(c.prior(), eversion_t(2, 4));
+  c.remove("a", 2);
+  EXPECT_EQ(c.prior(), eversion_t(2, 5));
   c.write("a", 2);
   EXPECT_EQ(c.prior(), eversion_t()) << "made again";
-  c.trim(1);
-  c.write("b", 2);
-  EXPECT_EQ(c.prior(), c.tail) << "its entry is trimmed";
-  c.write("n", 2);
-  EXPECT_EQ(c.prior(), eversion_t());
   c.trim(0);
-  c.write("a", 2);
-  EXPECT_EQ(c.prior(), c.tail) << "an empty log";
-  Copy odd;  // an object, and a log that never had it: not taken for new
-  odd.objects[obj("x")] = eversion_t(1, 1);
-  odd.write("x", 1);
-  EXPECT_NE(odd.prior(), eversion_t());
+  c.write("b", 2);
+  EXPECT_EQ(c.prior(), eversion_t(1, 2)) << "its entry is trimmed";
 }
+
+// Builds in turn: the older one takes the version away with its write, so there
+// never is a wrong one.
+TEST_F(PriorVersion, NewOldNew) {
+  Copy c;
+  c.write("a", 1);
+  c.write("b", 1);
+  c.old_build = true;
+  EXPECT_EQ(c.write("a", 1).prior_version, eversion_t(1, 2)) << "the PG's";
+  EXPECT_EQ(c.objects.at(obj("a")).mtime.length(), osd::kMtimeSize);
+  c.old_build = false;
+  EXPECT_EQ(c.write("a", 2).prior_version, eversion_t(0, 3)) << "not known";
+  EXPECT_EQ(c.write("a", 2).prior_version, eversion_t(2, 4));
+  EXPECT_EQ(c.write("b", 2).prior_version, eversion_t(1, 2)) << "not touched meanwhile";
+}
+
+TEST_F(PriorVersion, CreationsInOldLogs) {
+  Copy old = common(true);
+  old.write("a", 1);
+  Copy c = old;
+  EXPECT_EQ(correct_creations(c.entries, c.tail), 4u) << "s has 0 already";
+  const auto was = priors(old.entries), is = priors(c.entries);
+  const std::vector<eversion_t> want{{}, was[1], {}, {}, {}, {}, was[6], was[7]};
+  EXPECT_EQ(is, want) << "first entries only";
+  EXPECT_EQ(correct_creations(c.entries, c.tail), 0u) << "again";
+  Copy right = common();
+  EXPECT_EQ(correct_creations(right.entries, right.tail), 0u);
+  for (size_t n : {7, 1, 0}) {  // trimmed: nobody can tell
+    Copy part = old;
+    part.trim(n);
+    EXPECT_EQ(correct_creations(part.entries, part.tail), 0u) << n;
+  }
+}
+
+TEST_F(PriorVersion, LinksOnlyWhatDiverges) {
+  Copy old = common(true);
+  for (int i = 0; i < 3; ++i) old.write("a", 2);  // 2'8 to 2'10
+  const auto was = priors(old.entries);
+  auto linked = [&](eversion_t common) {
+    auto e = old.entries;
+    link(e, common);
+    return priors(e);
+  };
+  EXPECT_EQ(linked(old.head), was) << "nothing diverges";
+  EXPECT_EQ(linked(eversion_t(2, 9)), was) << "one entry";
+  EXPECT_EQ(linked(eversion_t(9, 99)), was) << "the other is ahead";
+  // (An older build's are right by themselves if they follow each other.)
+  Copy mixed = common(true);
+  for (auto n : {"a", "b", "a", "b"}) mixed.write(n, 2);  // 2'8 to 2'11
+  mixed.remove("a", 2);
+  mixed.write("a", 2);
+  link(mixed.entries, eversion_t(1, 7));
+  const auto is = priors(mixed.entries);
+  EXPECT_EQ(is[7], eversion_t(1, 7)) << "a's first: as sent";
+  EXPECT_EQ(is[8], eversion_t(2, 8)) << "b's first: as sent";
+  EXPECT_EQ(is[9], eversion_t(2, 8));
+  EXPECT_EQ(is[10], eversion_t(2, 9));
+  EXPECT_EQ(is[11], eversion_t(2, 10));
+  EXPECT_EQ(is[12], eversion_t()) << "made again";
+  std::list<pg_log_entry_t> none;
+  EXPECT_EQ(link(none, eversion_t()), 0u);
+}
+
+TEST_F(PriorVersion, RefusedOpsAreNotCounted) {
+  Copy c = common(true);
+  c.write("b", 2);
+  pg_log_entry_t error(pg_log_entry_t::ERROR, obj("b"), eversion_t(2, 9), eversion_t(2, 8), 9, osd_reqid_t(), utime_t(), -ENOENT);
+  c.entries.push_back(error);
+  c.head = error.version;
+  c.write("a", 2);
+  c.write("b", 2);
+  Copy auth = common(true);
+  auth.write("other", 3);
+  link(c.entries, eversion_t(1, 7));
+  EXPECT_EQ(c.prior(), eversion_t(2, 8)) << "not the refused op's";
+  EXPECT_EQ(std::prev(c.entries.end(), 3)->prior_version, eversion_t(2, 8)) << "left alone";
+  merge(c, auth);
+}
+
+TEST_F(PriorVersion, LastCommon) {
+  auto log = [](std::vector<eversion_t> v, eversion_t tail, eversion_t head) {
+    Copy c;
+    c.tail = tail;
+    for (auto e : v) c.entries.emplace_back(pg_log_entry_t::MODIFY, obj("a"), e, eversion_t(), 1, osd_reqid_t(), utime_t(), 0);
+    c.head = head;
+    return c.log();
+  };
+  const eversion_t a(1, 1), b(1, 2), c(2, 3), d(3, 3), e(3, 4);
+  EXPECT_EQ(last_common(log({a, b, c}, {}, c), log({a, b, d, e}, {}, e)), b);
+  EXPECT_EQ(last_common(log({a, b, c}, {}, c), log({a, b}, {}, b)), b) << "it only has more";
+  EXPECT_EQ(last_common(log({a, b}, {}, b), log({a, b, d}, {}, d)), b) << "it only has less";
+  EXPECT_EQ(last_common(log({c}, b, c), log({d}, b, d)), b) << "the tails";
+  EXPECT_EQ(last_common(log({b, c}, a, c), log({}, b, b)), b) << "an empty one";
+  EXPECT_EQ(last_common(log({}, {}, {}), log({a}, {}, a)), eversion_t());
+}
+
+// ---- merges
 
 struct Case {
   const char* name;
   std::function<void(Copy&)> alone;   // what only the OSD that comes back has
   std::function<void(Copy&)> others;  // what they did meanwhile
+  std::set<std::string> made = {};    // which of alone's objects are new
 };
 void PrintTo(const Case& c, std::ostream* out) { *out << c.name; }
 void nothing(Copy&) {}
 void goes_on(Copy& c) { c.write("other", 3); }
 const Case kCases[] = {
-    {"Created", [](Copy& c) { c.write("n", 2); }, goes_on},
-    {"CreatedLastOfAll", [](Copy& c) { c.write("n", 2); }, nothing},
-    {"CreatedWrittenTwice", [](Copy& c) { for (int i = 0; i < 3; ++i) c.write("n", 2); }, goes_on},
-    {"CreatedDeleted", [](Copy& c) { c.write("n", 2), c.remove("n", 2); }, goes_on},
+    {"Created", [](Copy& c) { c.write("n", 2); }, goes_on, {"n"}},
+    {"CreatedLastOfAll", [](Copy& c) { c.write("n", 2); }, nothing, {"n"}},
+    {"CreatedWrittenTwice", [](Copy& c) { for (int i = 0; i < 3; ++i) c.write("n", 2); }, goes_on, {"n"}},
+    {"CreatedDeleted", [](Copy& c) { c.write("n", 2), c.remove("n", 2); }, goes_on, {"n"}},
     {"CreatedByBoth", [](Copy& c) { c.write("n", 2); }, [](Copy& c) { c.write("n", 3); }},
     {"CreatedDeletedByOthers", [](Copy& c) { c.write("n", 2); }, [](Copy& c) { c.write("n", 3), c.remove("n", 3); }},
     {"Written", [](Copy& c) { c.write("a", 2); }, goes_on},
+    {"SeveralWritten", [](Copy& c) { c.write("a", 2), c.write("b", 2), c.write("c", 2); }, goes_on},
     {"WrittenTwice", [](Copy& c) { c.write("a", 2), c.write("a", 2); }, goes_on},
     {"WrittenTwiceOthersBetween", [](Copy& c) { c.write("a", 2), c.write("b", 2), c.write("a", 2); }, goes_on},
     {"WrittenByBoth", [](Copy& c) { c.write("a", 2), c.write("a", 2); }, [](Copy& c) { c.write("a", 3); }},
@@ -235,147 +444,195 @@ const Case kCases[] = {
     {"Deleted", [](Copy& c) { c.remove("a", 2); }, goes_on},
     {"DeletedByBoth", [](Copy& c) { c.remove("a", 2); }, [](Copy& c) { c.remove("a", 3); }},
     {"DeletedMadeAgain", [](Copy& c) { c.remove("a", 2), c.write("a", 2), c.write("a", 2); }, goes_on},
-    {"MadeAgainAfterACommonDelete", [](Copy& c) { c.write("d", 2), c.write("d", 2); }, goes_on},
-    {"NewCloned", [](Copy& c) { c.write("n", 2), c.clone("n", 2, 7), c.write("n", 2), c.clone("n", 2, 8); }, goes_on},
+    {"MadeAgainAfterACommonDelete", [](Copy& c) { c.write("d", 2), c.write("d", 2); }, goes_on, {"d"}},
+    {"NewCloned", [](Copy& c) { c.write("n", 2), c.clone("n", 2, 7), c.write("n", 2), c.clone("n", 2, 8); }, goes_on, {"n"}},
     {"OldCloned", [](Copy& c) { c.clone("a", 2, 7), c.clone("a", 2, 8); }, goes_on},
     {"ClonedBefore", [](Copy& c) { c.write("s", 2), c.clone("s", 2, 8); }, goes_on},  // s has clone 6
     {"ClonedByBoth", [](Copy& c) { c.clone("s", 2, 7); }, [](Copy& c) { c.clone("s", 3, 8), c.clone("a", 3, 8); }},
     {"ClonedDeletedByOthers", [](Copy& c) { c.clone("a", 2, 7); }, [](Copy& c) { c.remove("a", 3); }},
     {"All", [](Copy& c) { for (auto n : {"a", "n", "b", "n", "a", "d", "c"}) c.write(n, 2); c.remove("b", 2); },
-     [](Copy& c) { c.write("b", 3), c.write("m", 3), c.remove("c", 3); }},
+     [](Copy& c) { c.write("b", 3), c.write("m", 3), c.remove("c", 3); }, {"n", "d"}},
 };
-class Divergent : public PriorVersion, public ::testing::WithParamInterface<Case> {};
+class Divergent : public PriorVersion, public ::testing::WithParamInterface<Case> {
+ protected:
+  std::set<hobject_t> made() const {
+    std::set<hobject_t> s;
+    for (auto& n : GetParam().made) s.insert(obj(n));
+    return s;
+  }
+};
 
 TEST_P(Divergent, LeavesNothingBehind) {
-  Copy back = common(false, true), auth = back;
+  Copy back = common(), auth = back;
   GetParam().alone(back);
   GetParam().others(auth);
   merge(back, auth);
 }
 TEST_P(Divergent, WithATrimmedLog) {
-  Copy back = common(false, true), auth;
+  Copy back = common(), auth;
   back.trim(1);
   auth = back;
   GetParam().alone(back);
   GetParam().others(auth);
   merge(back, auth);
 }
-// Logs of a build before this, read or received by this one. Nothing was trimmed:
-// all of it can be told.
+// Objects of the older form, first written since by this build.
+TEST_P(Divergent, OnObjectsOfAnOlderBuild) {
+  for (size_t leave : {100, 1, 0}) {
+    SCOPED_TRACE(leave);
+    Copy back = common(true), auth;
+    back.trim(leave);
+    back.old_build = false;
+    auth = back;
+    GetParam().alone(back);
+    GetParam().others(auth);
+    merge(back, auth);
+  }
+}
+// The older build's logs. Never trimmed, all of it can be told. (An object made
+// again after a delete that both have cannot: its delete is its entry before.)
 TEST_P(Divergent, WrittenByAnOlderBuild) {
-  Copy back = common(true, true), auth = back;
+  Copy back = common(true), auth = back;
   GetParam().alone(back);
+  auth.old_build = false;
   GetParam().others(auth);
-  merge(back, auth, true);
+  back.restart();
+  auth.restart();
+  auto lost = made();
+  lost.erase(obj("n"));
+  if (auth.head > back.head) merge(back, auth, {}, lost);
+}
+// Trimmed, a new object is looked for, as before #113. No OSD stops.
+TEST_P(Divergent, WrittenByAnOlderBuildAndTrimmed) {
+  Copy back = common(true), auth;
+  back.trim(1);
+  auth = back;
+  GetParam().alone(back);
+  auth.old_build = false;
+  GetParam().others(auth);
+  back.restart();
+  if (auth.head > back.head) merge(back, auth, {}, made());
 }
 INSTANTIATE_TEST_SUITE_P(Logs, Divergent, ::testing::ValuesIn(kCases),
                          [](const auto& i) { return std::string(i.param.name); });
 
+// Review of #121, 1: X's log goes further back than Y's, both come back with
+// the same write.
+TEST_F(PriorVersion, TwoReturnWithDifferentTails) {
+  for (bool old_objects : {false, true})
+    for (bool old_write : {false, true})
+      for (bool restarted : {false, true})
+        for (size_t tail_of_y : {4, 1, 0}) {
+          SCOPED_TRACE(testing::Message() << old_objects << old_write << restarted << tail_of_y);
+          Copy x = common(old_objects), y = x, auth = x;
+          y.trim(tail_of_y);
+          y.old_build = old_write;  // the primary
+          for (auto n : {"a", "b", "a", "new", "new"}) y.write(n, 2), x.take(y);
+          y.clone("c", 2, 7), x.take(y);
+          y.remove("b", 2), x.take(y);
+          auth.old_build = false;
+          auth.write("other", 3);
+          if (restarted) x.restart(), y.restart();
+          agree(x, y, auth);
+          // Of a trimmed older log one cannot tell what is new.
+          const std::set<hobject_t> lost =
+              old_write ? std::set{obj("new")} : std::set<hobject_t>();
+          merge(x, auth, {}, lost);
+          merge(y, auth, {}, lost);
+        }
+}
+
+// Review of #121, 2: an OSD of the older build returns to primaries of this one.
+TEST_F(PriorVersion, OldReturnsToNew) {
+  Copy x = common(true), auth = x;
+  for (auto n : {"a", "b", "c"}) x.write(n, 2);
+  auth.old_build = false;
+  auth.restart();
+  auth.write("other", 3);
+  merge(x, auth, {.back_old = true});  // (it compares the needs)
+}
+// One written twice stops the older OSD, as before, but not the primary.
+TEST_F(PriorVersion, OldReturnsToNewWrittenTwice) {
+  Copy x = common(true), auth = x;
+  for (auto n : {"a", "b", "a"}) x.write(n, 2);
+  auth.old_build = false;
+  auth.write("other", 3);
+  EXPECT_EQ(as_primary(x, auth).size(), 3u) << "a, b, other";
+  EXPECT_DEATH(merge(x, auth, {.back_old = true}), "prior_version == last");
+  merge(x, auth);  // it runs this build then
+}
+// The other direction: what this build wrote suits an older primary; what the
+// older one wrote is sent as it is.
+TEST_F(PriorVersion, NewReturnsToOld) {
+  Copy x = common(true), auth = x;
+  x.old_build = false;
+  for (auto n : {"b", "n", "a", "n", "a"}) x.write(n, 2);
+  auth.write("other", 3);
+  // (a and b are of the older form: linked by the entry before, or first.)
+  merge(x, auth, {.auth_old = true});
+  Copy y = common(true);
+  for (auto n : {"a", "b", "a"}) y.write(n, 2);
+  EXPECT_DEATH(as_primary(y, auth, {.auth_old = true}), "prior_version == last");
+}
+
+// Review of #121, 3: X was not restarted, and its log has an entry of o that the
+// primary's, which wrote o again, has not. Then neither write is there any more.
+TEST_F(PriorVersion, ALongerLogOfItsOwn) {
+  for (bool old_object : {false, true}) {
+    SCOPED_TRACE(old_object);
+    Copy x = common(), auth = x;
+    x.old_build = old_object;
+    x.write("a", 2);
+    x.write("b", 2);
+    Copy y = x;  // the primary then
+    y.trim(1);
+    y.old_build = false;
+    y.write("a", 3), x.take(y);
+    y.write("a", 3), x.take(y);
+    if (!old_object) {
+      EXPECT_EQ(std::prev(x.entries.end(), 2)->prior_version, eversion_t(2, 8));
+    }
+    auth.write("other", 4);
+    merge(x, auth);
+  }
+}
+
+// Any history, by both builds in turn, with a second OSD whose log is shorter.
 TEST_F(PriorVersion, RandomLogs) {
   std::mt19937 rng(113);
-  auto some = [&](Copy& c, epoch_t e, int n) {
+  auto some = [&](Copy& c, epoch_t e, int n, bool old, Copy* replica = nullptr) {
     for (int i = 0; i < n; ++i) {
+      c.old_build = old && rng() % 2;
       const std::string o = "o" + std::to_string(rng() % 12);
       const bool there = c.objects.contains(obj(o));
-      c.write(o, e, there && rng() % 3 == 0);
+      if (there && rng() % 5 == 0) c.clone(o, e, c.head.version + 100);
+      else c.write(o, e, there && rng() % 3 == 0);
+      if (replica) replica->take(c);
     }
+    c.old_build = false;
   };
-  for (int round = 0; round < 3000 && !HasFailure(); ++round) {
-    Copy back;
-    back.old_build = round % 3 == 2;  // (never trimmed: what cannot be told is below)
-    some(back, 1, rng() % 30);
-    if (!back.old_build && rng() % 2) back.trim(rng() % 10);
-    Copy auth = back;
-    if (back.head == eversion_t()) continue;
-    some(back, 2, 1 + rng() % 20);
-    some(auth, 3, rng() % 20);
+  int divergent = 0;
+  for (int round = 0; round < 4000 && !HasFailure(); ++round) {
     SCOPED_TRACE(round);
-    merge(back, auth, back.old_build);
+    const bool old_before = round % 4 == 1 || round % 4 == 3, old_alone = round % 4 >= 2;
+    Copy x;
+    some(x, 1, 1 + rng() % 30, old_before);
+    if (rng() % 2) x.trim(rng() % 10);
+    Copy auth = x, y = x;
+    y.trim(rng() % 10);
+    some(y, 2, 1 + rng() % 20, old_alone, &x);
+    some(auth, 3, 1 + rng() % 20, false);
+    if (rng() % 2) x.restart();
+    if (rng() % 2) y.restart();
+    std::set<hobject_t> lost;
+    if (old_alone)
+      for (auto& e : x.entries) lost.insert(e.soid);
+    agree(x, y, auth);
+    merge(x, auth, {}, lost);
+    merge(y, auth, {}, lost);
+    ++divergent;
   }
-}
-
-TEST_F(PriorVersion, CorrectsOldLogs) {
-  Copy old = common(true);
-  old.write("a", 1);
-  old.write("n", 1);
-  old.write("n", 1);
-  Copy right = common();
-  right.write("a", 1);
-  right.write("n", 1);
-  right.write("n", 1);
-  auto priors = [](const Copy& c) {
-    std::vector<eversion_t> v;
-    for (auto& e : c.entries) v.push_back(e.prior_version);
-    return v;
-  };
-  EXPECT_NE(priors(old), priors(right));
-  EXPECT_EQ(osd::correct_prior_versions(old.entries, old.tail), 5u);
-  EXPECT_EQ(priors(old), priors(right));
-  EXPECT_EQ(osd::correct_prior_versions(old.entries, old.tail), 0u) << "again";
-  EXPECT_EQ(osd::correct_prior_versions(right.entries, right.tail), 0u) << "a right one";
-  std::list<pg_log_entry_t> none;
-  EXPECT_EQ(osd::correct_prior_versions(none, eversion_t(1, 5)), 0u);
-}
-
-// A peer sends only what we lack, and entries of refused ops may be among them.
-TEST_F(PriorVersion, PartsOfLogsAndErrors) {
-  Copy c = common();
-  c.write("a", 1);
-  c.write("a", 1);
-  for (size_t cut = 0; cut <= c.entries.size(); ++cut) {
-    Copy part = c;
-    part.trim(cut);
-    EXPECT_EQ(osd::correct_prior_versions(part.entries, part.tail), 0u) << cut;
-  }
-  Copy old = common(true);
-  pg_log_entry_t error(pg_log_entry_t::ERROR, obj("b"), eversion_t(1, 6), old.head, 6, osd_reqid_t(), utime_t(), -ENOENT);
-  old.entries.push_back(error);
-  old.head = error.version;
-  old.write("b", 1);
-  osd::correct_prior_versions(old.entries, old.tail);
-  EXPECT_EQ(old.prior(), eversion_t(1, 2)) << "not the refused op's";
-  EXPECT_EQ(std::prev(old.entries.end(), 2)->prior_version, eversion_t(1, 5)) << "left alone";
-  EXPECT_FALSE(osd::correct_prior_version(error, common().log(), [] { return true; }));
-}
-
-// What cannot be told of an old log that was trimmed: whether an object was new.
-// It is asked for (and nobody has it), rather than given up; no OSD stops.
-TEST_F(PriorVersion, OldAndTrimmed) {
-  Copy back = common(true);
-  back.trim(2);
-  back.write("a", 1);
-  back.write("n", 1);
-  back.write("n", 1);
-  osd::correct_prior_versions(back.entries, back.tail);
-  std::map<std::string, std::vector<eversion_t>> prior;
-  for (auto& e : back.entries) prior[e.soid.oid.name].push_back(e.prior_version);
-  EXPECT_EQ(prior["a"], std::vector{back.tail});
-  EXPECT_EQ(prior["n"], (std::vector{back.tail, eversion_t(1, 7)}));
-}
-
-// A write from a primary of an older build, while a cluster is upgraded.
-TEST_F(PriorVersion, FromAnOlderPrimary) {
-  Copy replica = common();
-  auto entry = [&](const std::string& n, eversion_t prior) {
-    return pg_log_entry_t(pg_log_entry_t::MODIFY, obj(n), eversion_t(2, 6), prior, 6, osd_reqid_t(), utime_t(), 0);
-  };
-  int asked = 0;
-  auto fix = [&](pg_log_entry_t e, bool stored) {
-    osd::correct_prior_version(e, replica.log(), [&] { return ++asked, stored; });
-    return e.prior_version;
-  };
-  EXPECT_EQ(fix(entry("n", replica.head), false), eversion_t());
-  EXPECT_EQ(fix(entry("a", replica.head), true), eversion_t(1, 1));
-  EXPECT_EQ(fix(entry("d", replica.head), false), eversion_t()) << "deleted by the entry before";
-  EXPECT_EQ(asked, 3);
-  // Right ones stay, and cost no look at the store.
-  EXPECT_EQ(fix(entry("n", eversion_t()), false), eversion_t());
-  EXPECT_EQ(fix(entry("a", eversion_t(1, 1)), true), eversion_t(1, 1));
-  replica.write("b", 1);
-  EXPECT_EQ(fix(entry("b", replica.head), true), replica.head);
-  EXPECT_EQ(asked, 3);
-  replica.trim(0);
-  EXPECT_EQ(fix(entry("a", replica.head), true), replica.head) << "an empty log";
+  EXPECT_EQ(divergent, 4000);
 }
 
 }  // namespace

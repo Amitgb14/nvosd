@@ -108,6 +108,45 @@ TEST_F(PushTest, WholeObject) {
   });
 }
 
+// Recovery, backfill and scrub's repair all send an object so: with the attribute
+// that has its version, or with the older form, as it is. The copies stay equal.
+TEST_F(PushTest, TheVersionTravelsAsItIs) {
+  run([&](Store& s) -> rt::Task<void> {
+    const coll_t c(spg_t(pg_t(0, 1)));
+    for (unsigned n : {8, 20})
+      for (snapid_t snap : {snapid_t(CEPH_NOSNAP), snapid_t(4)}) {
+        auto o = obj("v" + std::to_string(n));
+        o.snap = snap;
+        const auto mtime = bl(std::string(n, 'm'));
+        Txn t;
+        t.write(o, 0, bl(std::string(kB, 'a')));
+        t.setattr(o, "@mtime", mtime);
+        t.set_version(ghobject_t(o), 7);
+        EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+        int err = 1;
+        // (What is asked for is a label, and does not get into the object.)
+        std::vector<PushOp> pushes{co_await read_push(s, o, eversion_t(9, 99), &err)};
+        EXPECT_EQ(err, 0);
+        Txn rm;
+        rm.remove(o);
+        EXPECT_EQ(co_await s.commit(std::move(rm)), 0);
+        std::vector<ceph::os::Transaction> before;
+        std::vector<hobject_t> temps;
+        ceph::os::Transaction last;
+        EXPECT_TRUE(place_pushes({&pushes[0]}, c, shard_id_t::NO_SHARD, 16 << 20, s.max_record(), &before, &temps, &last));
+        EXPECT_TRUE(before.empty());
+        Txn put;
+        EXPECT_EQ(store::from_ceph(last, &put, nullptr), 0);
+        EXPECT_EQ(co_await s.commit(std::move(put)), 0);
+        const auto on = s.lookup(o);
+        EXPECT_TRUE(on) << n;
+        if (!on) co_return;
+        EXPECT_TRUE(on->xattrs.at("@mtime").contents_equal(mtime)) << n;
+        EXPECT_EQ(on->version, 7u);
+      }
+  });
+}
+
 TEST_F(PushTest, SizesAroundABlock) {
   run([&](Store& s) -> rt::Task<void> {
     for (uint64_t n : {uint64_t(1), kB - 1, kB, kB + 1, 64 * kB, 1024 * kB + 1}) {

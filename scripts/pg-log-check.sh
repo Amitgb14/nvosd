@@ -20,19 +20,22 @@
 #              divergent objects are removed, then a start of the older build: it
 #              stops and takes nothing for complete, and the new build goes on
 #   upgrade    (only with OLD_NVOSD_OSD, a build from before prior versions were
-#              right) `twice` with the older build's logs: all OSDs new when the lost
-#              one is back, and only that one
+#              right) `twice` with the older build's logs, all OSDs new when the lost
+#              one is back
+#   back       (only with that, too) stores that the older build made, then written
+#              by this one, the older one, and this one again; with each two builds at
+#              once, too
 # At the end every copy is the same (deep scrub). About twelve minutes.
-#   scripts/pg-log-check.sh [behind|primary|divergent|created|twice|several|killed|strays|older|upgrade|all] [OLD_NVOSD_OSD]
+#   scripts/pg-log-check.sh [behind|primary|divergent|created|twice|several|killed|strays|older|upgrade|back|all] [OLD_NVOSD_OSD]
 # (default all; without an older build: all but that)
 # For a cluster of quickstart.sh --size 2 --cores 8: with fewer cores the log is
 # larger, and what is to be too large for a record fits.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
-[[ $WHAT =~ ^(behind|primary|divergent|created|twice|several|killed|strays|older|upgrade|all)$ ]] || { sed -n '2,29p' "$0"; exit 2; }
+[[ $WHAT =~ ^(behind|primary|divergent|created|twice|several|killed|strays|older|upgrade|back|all)$ ]] || { sed -n '2,32p' "$0"; exit 2; }
 OLD=${2:-}
-[[ ! $WHAT =~ ^(older|upgrade)$ || -x $OLD ]] || { echo "$WHAT needs the older build's nvosd-osd"; exit 2; }
+[[ ! $WHAT =~ ^(older|upgrade|back)$ || -x $OLD ]] || { echo "$WHAT needs the older build's nvosd-osd"; exit 2; }
 D=${NVOSD_CLUSTER:-build/cluster}
 POOL=nvpglog
 EXTRA=()  # options for a step
@@ -275,7 +278,7 @@ write_alone() {  # created | twice
   for op in "${ops[@]}"; do py $op 20 || return 1; done  # (set -e is off in here)
 }
 # $1: created | twice. $2: replica | primary, what osd.$X is when it is back.
-# $3: the build of osd.$A and osd.$B then (none: this one).
+# All run this build then, whatever NVOSD_OSD was.
 come_back() {
   local s name="$1, back as $2"
   for s in old dropped remade snapped; do py make $s 20 || fail "writes"; done
@@ -284,9 +287,7 @@ come_back() {
   write_alone "$1" || fail "writes to osd.$X alone"
   stop "$X"
   unset NVOSD_OSD
-  [[ -z ${3:-} ]] || export NVOSD_OSD=$3
   start "$A"; start "$B"
-  unset NVOSD_OSD
   c osd lost "$X" --yes-i-really-mean-it >/dev/null 2>&1
   wait_active "without osd.$X"
   py make kept 20 || fail "writes without osd.$X"
@@ -306,15 +307,59 @@ for kind in created twice; do
   done
 done
 if [[ -n $OLD && ( $WHAT == all || $WHAT == upgrade ) ]]; then
-  for others in "" "$OLD"; do
-    for as in replica primary; do
-      export NVOSD_OSD=$OLD
-      fresh
-      come_back twice $as "$others"
-      ok "logs of the older build, back as $as, the others ${others:+not }upgraded"
-      [[ -n $others ]] || grep -q "corrected the prior version" "build/osd$X.log" || fail "upgrade: osd.$X found nothing to correct"
-    done
+  for as in replica primary; do
+    export NVOSD_OSD=$OLD
+    fresh
+    come_back twice $as
+    grep -q "corrected the prior version" "build/osd$X.log" || fail "upgrade: osd.$X found nothing to correct"
+    ok "logs of the older build, back as $as"
   done
+fi
+if [[ -n $OLD && ( $WHAT == all || $WHAT == back ) ]]; then
+  # Which objects the builds of the turns before wrote last, and what each does
+  # to them: writes, clones, deletes, makes again.
+  turn() {  # NAME BUILD-OF-osd.$A BUILD-OF-THE-OTHERS ("": this one)
+    local o s
+    for o in "${OSDS[@]}"; do stop "$o"; done
+    for o in "${OSDS[@]}"; do
+      s=$3; [[ $o != "$A" ]] || s=$2
+      if [[ -n $s ]]; then NVOSD_OSD=$s start "$o"; else start "$o"; fi
+    done
+    wait_clean "$1"
+    for s in "${sets[@]}"; do py check "$s" 20 || fail "$1: objects of before"; done
+    for s in "${sets[@]}"; do
+      py snap "$s" 20 && py again "$s" 20 && py drop "$s" 20 && py make "$s" 20 || fail "$1: writes to $s"
+    done
+    s=t${#sets[@]}
+    py make "$s" 20 && py snap "$s" 20 || fail "$1: writes"
+    sets+=("$s")
+    scrub "$1"  # as all copies are the same, whoever wrote them
+    ok "$1"
+  }
+  export NVOSD_OSD=$OLD
+  fresh
+  unset NVOSD_OSD
+  sets=()
+  turn "a store of the older build" "$OLD" "$OLD"
+  turn "then an older primary, new replicas" "$OLD" ""
+  turn "a new primary, older replicas" "" "$OLD"
+  turn "this build" "" ""
+  turn "the older build again" "$OLD" "$OLD"
+  turn "and this build again" "" ""
+  # And peering, with objects and log entries of both.
+  stop "$A"; stop "$B"
+  wait_active "osd.$X alone"
+  for s in "${sets[@]}"; do py again "$s" 20 && py again "$s" 20 || fail "writes to osd.$X alone"; done
+  stop "$X"
+  start "$A"; start "$B"
+  c osd lost "$X" --yes-i-really-mean-it >/dev/null 2>&1
+  wait_active "without osd.$X"
+  py make kept 20 || fail "writes without osd.$X"
+  start "$X"
+  wait_clean "back"
+  scrub "back"
+  for s in kept "${sets[@]}"; do py check "$s" 20 || fail "back: objects"; done
+  ok "divergent writes after that"
 fi
 if [[ $WHAT == all || $WHAT == several ]]; then
   PG_NUM=16

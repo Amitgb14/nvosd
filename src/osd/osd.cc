@@ -37,7 +37,6 @@
 #include "osd/osd_perf_counters.h"
 #include "osd/mixed_pg.h"
 #include "osd/pg.h"
-#include "osd/prior_version.h"
 #include "osd/push.h"
 #include "osd/reply_size.h"
 #include "store/ceph_txn.h"
@@ -694,6 +693,7 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
       if (on && on->xattrs.count(kSnapsetAttr)) heads.push_back(o);
     }
   }
+  bool all = true;
   for (auto& head : heads) {
     ObjLock* l = co_await lock_obj(head, true);
     co_await store_->warm(head);
@@ -739,8 +739,11 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
         ss.clone_snaps.erase(cid);
         ss.clones.erase(ss.clones.begin() + i);
       }
-      if (changed) {
-        PG::WriteInfo w = before_write(on);
+      PG::WriteInfo w = before_write(on);
+      if (changed && w.damaged) {
+        pg->report_damaged(head);
+        all = false;  // tried again on the next pass
+      } else if (changed) {
         w.exists = w.existed;
         w.stored = whiteout && !ss.clones.empty();
         w.new_size = w.old_size;
@@ -767,7 +770,7 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
     unlock_obj(head, l);
     if (r < 0 || !find_pg(pgid)) co_return false;
   }
-  co_return true;
+  co_return all;
 }
 
 // Scrubs: one at a time on this OSD; queued requests first, then PGs whose
@@ -1924,10 +1927,6 @@ void Osd::handle_peering_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Messa
     return;
   }
   if (refuse_mixed(m->get_source().num(), *m)) return;
-  if (m->get_type() == MSG_OSD_PG_LOG) {  // (from an older build)
-    auto& log = static_cast<MOSDPGLog&>(*m).log;
-    correct_prior_versions(log.log, log.tail);
-  }
   PGPeeringEventRef evt(pm->get_event());
   run_pg_event(pm->get_spg(), std::move(evt));
 }
@@ -3008,6 +3007,10 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
   }
 
   ctx.finish_snaps(snapc);
+  if (int r = ctx.check_object(); r < 0) {
+    if (PG* p = find_pg(m.get_spg())) p->report_damaged(oid);  // (we may have waited)
+    co_return r;
+  }
   if (int r = ctx.check_record(); r < 0) {
     ldout(cct_, 0) << "refused a write of " << m.get_source() << " on " << oid
                    << ": its omap, xattrs and extents are more than an OSD's log takes at once ("

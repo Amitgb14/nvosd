@@ -23,6 +23,7 @@
 #include "osd/OSDMap.h"
 #include "osd/osd_types.h"
 #include "osd/pg.h"
+#include "osd/prior_version.h"
 #include "osd/write_limits.h"
 #include "store/ceph_txn.h"
 #include "store/store.h"
@@ -58,6 +59,10 @@ inline PG::WriteInfo before_write(const store::OnodeRef& on) {
   w.existed = !is_whiteout(on);
   w.old_size = w.existed ? on->size : 0;
   w.old_user_version = on->version;
+  const auto it = on->xattrs.find(kMtimeAttr);
+  const auto prior = prior_version(it == on->xattrs.end() ? nullptr : &it->second, on->version);
+  w.damaged = !prior;
+  if (prior) w.prior = *prior;
   return w;
 }
 // The object at snapshot s: *out = CEPH_NOSNAP for the head, else the
@@ -409,6 +414,9 @@ class OpCtx {
       t_.setattr(c_, g_, kSnapsetAttr, bl);
     }
   }
+
+  // The object's own version cannot be read: a log entry must not guess it.
+  int check_object() { return writes && wi.damaged ? -EIO : 0; }
 
   // After finish_snaps, for all that the ops, class methods and snapshots made
   // of it: can every OSD commit it? The last moment to say no: next, the PG log
