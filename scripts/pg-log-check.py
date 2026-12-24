@@ -8,6 +8,8 @@
 #   pg-log-check.py POOL drop SET COUNT   removes them
 #   pg-log-check.py POOL beside SET COUNT writes COUNT times 4 MiB, says so, writes 4 KiB
 #                                         again and again until stdin ends, and removes all
+#   pg-log-check.py POOL fill SET COUNT   writes COUNT times 1 MiB
+#   pg-log-check.py POOL free SET COUNT   removes them, also if the pool is full
 # With KEY,KEY,... after COUNT: in turn with these locator keys, so in their PGs.
 import atexit
 import select
@@ -63,6 +65,16 @@ elif cmd in ("check", "gone"):
             at(i)
             if io.get_xattr(key(i), "i") != str(i).encode():
                 sys.exit("object %d has another's xattr" % i)
+elif cmd == "fill":
+    for i in range(count):
+        at(i)
+        io.write_full("%s-%d" % (name, i), bytes(1 << 20))
+elif cmd == "free":
+    for i in range(count):
+        with rados.WriteOpCtx() as op:
+            op.remove()
+            at(i)
+            io.operate_write_op(op, "%s-%d" % (name, i), flags=64)  # LIBRADOS_OPERATION_FULL_TRY
 elif cmd == "beside":
     for i in range(count):
         io.write_full("%s-data-%d" % (name, i), bytes(4 << 20))

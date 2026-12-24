@@ -17,19 +17,24 @@
 #   older      (only with OLD_NVOSD_OSD, a build from before this) SIGKILL while the
 #              divergent objects are removed, then a start of the older build: it
 #              stops and takes nothing for complete, and the new build goes on
-# At the end every copy is the same (deep scrub). About eight minutes.
-#   scripts/pg-log-check.sh [behind|primary|divergent|several|killed|strays|older|all] [OLD_NVOSD_OSD]
+#   full       the OSD's core is too full for the log beside the old one. The PG waits,
+#              the OSD says it is full. Then: deletes make the room, and the log goes
+#              in; or the pool is removed; or none comes in 2 minutes, and it stops, says why,
+#              and stays down at each start until there is room
+#   fullout    the same, and the operator has it give up its PGs: noin, and out
+# At the end every copy is the same (deep scrub). About 16 minutes.
+#   scripts/pg-log-check.sh [behind|primary|divergent|several|killed|strays|full|fullout|older|all] [OLD_NVOSD_OSD]
 # (default all; without an older build: all but that)
 # For a cluster of quickstart.sh --size 2 --cores 8: with fewer cores the log is
 # larger, and what is to be too large for a record fits.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
-[[ $WHAT =~ ^(behind|primary|divergent|several|killed|strays|older|all)$ ]] || { sed -n '2,26p' "$0"; exit 2; }
+[[ $WHAT =~ ^(behind|primary|divergent|several|killed|strays|full|fullout|older|all)$ ]] || { sed -n '2,29p' "$0"; exit 2; }
 OLD=${2:-}
 [[ $WHAT != older || -x $OLD ]] || { echo "older needs the older build's nvosd-osd"; exit 2; }
 D=${NVOSD_CLUSTER:-build/cluster}
-POOL=nvpglog
+POOL=nvpglog FILL=nvpgfill
 EXTRA=()  # options for a step
 PG_NUM=1  # of the pool
 FAST=(--osd-heartbeat-interval 1 --osd-heartbeat-grace 6)
@@ -124,9 +129,13 @@ affinity() { for o in "${OSDS[@]}"; do c osd primary-affinity "$o" "$([[ $o == "
 own_reporters=$(c config get mon mon_osd_min_down_reporters)
 clean_up() {
   rm -f "$D"/osd/*/block.before
+  c osd pool rm $FILL $FILL --yes-i-really-really-mean-it >/dev/null 2>&1 || true
   c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1 || true
   c config set mon mon_osd_min_down_reporters "$own_reporters" >/dev/null 2>&1 || true
-  for o in "${OSDS[@]}"; do c osd primary-affinity "$o" 1 >/dev/null 2>&1 || true; done
+  for o in "${OSDS[@]}"; do
+    c osd primary-affinity "$o" 1 >/dev/null 2>&1 || true
+    [[ $WHAT != all && $WHAT != fullout ]] || { c osd rm-noin "$o"; c osd in "$o"; } >/dev/null 2>&1 || true
+  done
 }
 trap clean_up EXIT
 c config set mon mon_osd_min_down_reporters 1
@@ -343,6 +352,105 @@ if [[ $WHAT == all || $WHAT == strays ]]; then
   py check after 10 || fail "strays: objects"
   py gone strays 9000 || fail "strays: objects that are to be gone"
   ok "9000 objects that a backfill removes"
+fi
+# osd.$X, behind by 7000 writes, comes back, and its core has no room for the log. What
+# fills it is in a pool of one copy, in a PG that is on the same core of osd.$X.
+full_core() {
+  local pool fill i pg up
+  fresh "${LONG[@]}"
+  c osd pool create $FILL 128 128 replicated nv --autoscale-mode=off >/dev/null 2>&1
+  c osd pool set $FILL size 1 --yes-i-really-mean-it >/dev/null 2>&1 || fail "$1: a pool of one copy"
+  c osd pool set $FILL min_size 1 >/dev/null 2>&1
+  pool=${PG%%.*} FILL_KEY=
+  fill=$(c osd map $FILL x -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["pool_id"])')
+  for i in $(seq 300); do
+    read -r pg up <<<"$(c osd map $FILL "k$i" -f json | python3 -I -c 'import json,sys; m=json.load(sys.stdin); print(m["pgid"], *m["up"])')"
+    # (OsdShared::shard_of(), of 8 cores.)
+    if [[ $up == "$X" ]] && ((((0x${pg#*.} ^ fill) & 7) == (pool & 7))); then FILL_KEY=k$i; break; fi
+  done
+  [[ -n $FILL_KEY ]] || fail "$1: no PG on the core"
+  for _ in $(seq 60); do c pg stat 2>/dev/null | grep -qE '(creating|peering|unknown)' || break; sleep 1; done
+  filled "fill" || fail "$1: filling the core"
+  stop "$X"
+  py make "$1" 7000 || fail "$1: writes"
+  start "$X"
+  within 60 "$1: osd.$X did not wait for room" said 'no room for a PG log'
+  waits_since=$SECONDS
+}
+filled() { timeout 280 podman exec nvosd-mon python3 -I /tmp/pg-log-check.py $FILL "$1" data 145 "$FILL_KEY"; }
+said() { grep -q "$1" "build/osd$X.log"; }
+in_map() { c osd dump -f json 2>/dev/null | python3 -I -c 'import json,sys; o=[o for o in json.load(sys.stdin)["osds"] if o["osd"] == int(sys.argv[1])][0]; sys.exit(not o[sys.argv[2]])' "$X" "$1"; }
+not_in_map() { local r=0; in_map "$1" || r=$?; ((r == 1)); }
+active_now() { [[ $(state || true) == active* ]]; }
+stopped() { ! alive "$X"; }
+no_pool() { [[ $(pgs_too_many gone) == 0 ]]; }
+within() {  # SECONDS WHAT COMMAND...
+  local end=$((SECONDS + $1)) what=$2; shift 2
+  until "$@"; do ((SECONDS < end)) || fail "$what (not in time: $*)"; sleep 0.5; done
+}
+rm_fill() { c osd pool rm $FILL $FILL --yes-i-really-really-mean-it >/dev/null 2>&1; }
+# It waits for the 2 minutes, stops, and the PG goes on without it.
+stops_full() {
+  within 150 "$1: osd.$X did not stop" stopped
+  local took=$((SECONDS - waits_since))
+  ((took >= 100)) || fail "$1: osd.$X stopped after $took s: $(tail -3 "build/osd$X.log")"
+  said 'still no room for its PG log' || fail "$1: osd.$X does not say why it stopped"
+  within 10 "$1: osd.$X was not marked down" not_in_map up
+  within 30 "$1: the PG does not go on without osd.$X" active_now
+  py make beside 10 || fail "$1: writes without osd.$X"
+}
+stays_down() {
+  start "$X"
+  sleep 15
+  alive "$X" || fail "$1: osd.$X stopped again: $(tail -3 "build/osd$X.log")"
+  not_in_map up || fail "$1: osd.$X is up with a store as full"
+  said 'stays down' || fail "$1: osd.$X does not say why it is down"
+  active_now || fail "$1: the PG is not active"
+}
+if [[ $WHAT == all || $WHAT == full ]]; then
+  full_core full
+  within 20 "full: no OSD_FULL while it waits" eval 'c health detail 2>/dev/null | grep -q OSD_FULL'
+  filled free || fail "full: deletes"
+  within 90 "full: the log did not go in" said 'the PG log found its room'
+  wait_clean full; scrub full
+  py check full 7000 || fail "full: objects"
+  ok "a PG log waited for room, and deletes made it"
+  rm_fill
+
+  full_core gone
+  c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1
+  within 40 "gone: the PG is still there" no_pool
+  said 'the PG is removed: its log is not written' || fail "gone: osd.$X did not say so"
+  all_up gone
+  rm_fill
+  ok "a pool removed while a PG log of it waited"
+
+  full_core stopped
+  stops_full stopped
+  stays_down stopped
+  kill -9 "$(cat "build/osd$X.pid")"; sleep 1
+  stays_down stopped
+  rm_fill
+  within 60 "stopped: osd.$X did not boot when there was room" in_map up
+  wait_clean stopped; scrub stopped
+  py check stopped 7000 || fail "stopped: objects"
+  ok "no room: osd.$X stopped after 2 minutes, stayed down at each start, and is back since there is room"
+fi
+if [[ $WHAT == all || $WHAT == fullout ]]; then
+  full_core out
+  stops_full out
+  stays_down out
+  c osd add-noin "$X" >/dev/null 2>&1; c osd out "$X" >/dev/null 2>&1
+  c osd pool set $POOL size 2 >/dev/null 2>&1  # (two OSDs are left)
+  within 60 "out: osd.$X did not boot" in_map up
+  not_in_map in || fail "out: osd.$X is in again"
+  within 120 "out: osd.$X has no room yet" said 'there is room again'
+  all_up out
+  rm_fill
+  c osd rm-noin "$X" >/dev/null 2>&1; c osd in "$X" >/dev/null 2>&1; c osd pool set $POOL size 3 >/dev/null 2>&1
+  wait_clean out; scrub out
+  py check out 7000 || fail "out: objects"
+  ok "no room: osd.$X, out and noin, gave up its PGs, and is back"
 fi
 if [[ -n $OLD && ( $WHAT == all || $WHAT == older ) ]]; then
   fresh "${LONG[@]}"
