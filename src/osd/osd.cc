@@ -123,7 +123,7 @@ int OsdShared::start_mon(rt::Reactor& core0, std::string* err) {
 }
 
 Osd::Osd(OsdShared& sh, unsigned shard, rt::Reactor& reactor)
-    : sh_(sh), shard_(shard), cct_(sh.cct), cfg_(sh.cfg), reactor_(reactor) {
+    : sh_(sh), shard_(shard), cct_(sh.cct), cfg_(sh.cfg), reactor_(reactor), backoffs_(shard, sh.nshards) {
   watches_ = std::make_unique<WatchRegistry>(
       [this](double delay, std::function<void()> fn) { after(delay, std::move(fn)); });
 }
@@ -205,7 +205,7 @@ void Osd::start() {
   server_->set_authorizer_fn([this](int peer_type) { return mon_->build_authorizer(peer_type); });
   server_->set_sessions(&sh_.sessions);
   server_->set_cut_one_in(cfg_.cut_one_in);
-  sh_.client_budget.attach(shard_);
+  sh_.client_budget.attach(shard_, [this] { hand_back_held(); });
   update_client_limits();
   peers_ = std::make_unique<Peers>(cct_, cfg_.whoami, *server_, reactor_, *mon_, sh_.hb);
   peers_->set_core(shard_, sh_.nshards);
@@ -229,7 +229,8 @@ rt::Task<void> Osd::memory_loop() {
                                      cfg_.data_cache_fixed);
     store_->set_memory(s.data, s.index);
     update_client_limits();
-    release_backoffs();  // (what lets them go is seen at once, usually)
+    release_all_backoffs();  // (what lets them go is seen at once, usually)
+    hand_back_held();        // (an op held for a scrub, say, when its PG stopped serving)
     co_await reactor_.sleep_for(std::chrono::seconds(1));
   }
 }
@@ -505,7 +506,7 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
     it = waiting_for_map_.erase(it);
   }
   for (auto& fn : ready) fn();
-  release_backoffs_soon();
+  for (auto& pgid : backoffs_.pgs()) release_backoffs_soon(pgid);
 }
 
 // Core 0: are we up in this map?
@@ -1359,7 +1360,7 @@ void Osd::remove_pg(spg_t pgid) {
     set_hb_peers((uint64_t(pgid.pool()) << 32) | pgid.ps(), {});
     if (pgs_.erase(pgid)) --sh_.total_pgs;
     held_.erase(pgid);
-    release_backoffs();
+    release_backoffs(pgid, nullptr);
     ldout(cct_, 5) << "removed pg " << pgid << dendl;
   });
 }
@@ -1376,7 +1377,7 @@ WatchRegistry::InPg objects_of(const PG& pg) {
 // until it is active again (clients resend only when the primary changes).
 // No longer primary: they are dropped, and their clients resend.
 void Osd::pg_interval_change(spg_t pgid) {
-  release_backoffs_soon();
+  release_backoffs_soon(pgid);
   PG* pg = find_pg(pgid);
   if (pg && pg->ps().is_primary()) {
     if (auto it = held_.find(pgid); it != held_.end()) it->second.interval_change();
@@ -1402,16 +1403,20 @@ void Osd::pg_readable(spg_t pgid) {
   if (auto it = held_.find(pgid); it != held_.end() && !it->second.empty())
     reactor_.post([this, pgid] {
       run_held(pgid, [](HeldOps<hobject_t, HeldOp>& h) { return h.take_all(); });
+      release_backoffs_soon(pgid);
     });
-  release_backoffs_soon();
+  else
+    release_backoffs_soon(pgid);
 }
 
 void Osd::object_readable(spg_t pgid, const hobject_t& oid) {
   if (auto it = held_.find(pgid); it != held_.end() && it->second.any_for(oid))
     reactor_.post([this, pgid, oid] {
       run_held(pgid, [&oid](HeldOps<hobject_t, HeldOp>& h) { return h.take(oid); });
+      release_backoffs_soon(pgid, &oid);
     });
-  release_backoffs_soon();
+  else
+    release_backoffs_soon(pgid, &oid);
 }
 
 void Osd::chunk_scrubbed(spg_t pgid, const hobject_t& begin, const hobject_t& end) {
@@ -1458,27 +1463,43 @@ void Osd::drop_held(F gone) {
                 [&](auto& w) { return w.second.op && gone(w.second.conn.get(), *w.second.op); });
 }
 
-// Held ops keep their share of the budget. With half of it in use, and it is
-// not known when this one can run, others could soon get nothing because of one
-// PG: the client keeps the op, and all it has for that PG or object.
+bool Osd::can_keep_ops(const net::Msgr2Conn& c) {
+  return c.limited() && !c.closed() && (c.features() & CEPH_FEATURE_RADOS_BACKOFF);
+}
+
+// Held ops keep their share of the budget. With half of it in use, or when
+// somebody waits for it, and it is not known when this one can run, others could
+// get nothing because of one PG: the client keeps the op, and all it has for that
+// PG or object.
 bool Osd::back_off(const std::shared_ptr<net::Msgr2Conn>& c, const MOSDOp& op,
                    const hobject_t* oid, epoch_t map) {
-  if (!c->limited() || !(c->features() & CEPH_FEATURE_RADOS_BACKOFF)) return false;
-  const auto cap = sh_.client_budget.caps(), used = sh_.client_budget.used();
-  if (!(cap.messages && used.messages > cap.messages / 2) && !(cap.bytes && used.bytes > cap.bytes / 2))
-    return false;
-  const spg_t pgid = op.get_spg();
+  return can_keep_ops(*c) && sh_.client_budget.tight() &&
+         tell_to_wait(c, op.get_spg(), op.get_hobj().get_head(), oid, map);
+}
+
+// (By value: the op that head and oid are of can be one that is dropped here.)
+bool Osd::tell_to_wait(std::shared_ptr<net::Msgr2Conn> c, spg_t pgid, hobject_t head,
+                       const hobject_t* oid, epoch_t map) {
   const pg_pool_t* pool = map_ ? map_->get_pg_pool(pgid.pool()) : nullptr;
   if (!pool) return false;
-  const auto& b = backoffs_.add(c, pgid, oid ? *oid : pgid.pgid.get_hobj_start(),
-                                oid ? *oid : pgid.pgid.get_hobj_end(pool->get_pg_num()), map);
-  if (!b.contains(pgid, op.get_hobj().get_head())) {  // the client would not keep it
-    backoffs_.cancel_last();
-    return false;
+  ClientBackoffs::Backoff n;
+  n.conn = c;
+  n.pg = pgid;
+  n.map = map;
+  n.crowded = oid && backoffs_.crowded(c.get(), pgid);
+  if (oid && !n.crowded) {
+    n.begin = n.end = *oid;
+  } else {
+    n.begin = pgid.pgid.get_hobj_start();
+    n.end = pgid.pgid.get_hobj_end(pool->get_pg_num());
   }
+  if (!n.contains(pgid, head)) return false;  // the client would not keep it
+  const auto* added = backoffs_.add(std::move(n));
+  if (!added) return false;
+  const ClientBackoffs::Backoff b = *added;
   c->send(ceph::make_message<MOSDBackoff>(b.pg, epoch(), CEPH_OSD_BACKOFF_OP_BLOCK, b.id, b.begin, b.end));
   ldout(cct_, 5) << c->peer_entity() << " is to wait with its ops for " << pgid
-                 << (oid ? " " + oid->oid.name : std::string()) << dendl;
+                 << (b.one() ? " " + b.begin.oid.name : std::string()) << dendl;
   auto keeps = [&](const net::Msgr2Conn* from, const MOSDOp& o) {
     return from == c.get() && b.contains(o.get_spg(), o.get_hobj().get_head());
   };
@@ -1487,6 +1508,36 @@ bool Osd::back_off(const std::shared_ptr<net::Msgr2Conn>& c, const MOSDOp& op,
               [&](const HeldOp& o) { refuse_op(*o.conn, *o.op, -EBLOCKLISTED, "blocklisted"); });
   drop_held(keeps);  // those that wait for a map: none is fenced yet
   return true;
+}
+
+// Somebody waits for the budget: what is held here for a PG, an object or a map
+// must not keep it. (back_off() looks only when an op comes. But none can, as
+// long as nobody is read from.) Not what is held for a scrub, which ends.
+void Osd::hand_back_held() {
+  if (stopping_ || !sh_.client_budget.waiting()) return;
+  struct Of {
+    std::shared_ptr<net::Msgr2Conn> conn;
+    spg_t pg;
+    hobject_t head;
+    bool one;
+    epoch_t map;
+  };
+  std::vector<Of> all;
+  for (auto& [pgid, held] : held_) {
+    PG* pg = find_pg(pgid);
+    const bool ok = serves(pg);
+    held.for_each([&](const HeldOp& h) {
+      const hobject_t head = h.op->get_hobj().get_head();
+      if (can_keep_ops(*h.conn) && (!ok || pg->is_missing_anywhere(head)))
+        all.push_back({h.conn, h.op->get_spg(), head, ok, 0});
+    });
+  }
+  for (auto& [e, w] : waiting_for_map_)
+    if (w.op && can_keep_ops(*w.conn))
+      all.push_back({w.conn, w.op->get_spg(), w.op->get_hobj().get_head(), false, e});
+  for (auto& o : all)
+    if (!o.conn->closed() && !backoffs_.blocks(o.conn.get(), o.pg, o.head))
+      tell_to_wait(o.conn, o.pg, o.head, o.one ? &o.head : nullptr, o.map);
 }
 
 void Osd::refuse_op(net::Msgr2Conn& c, MOSDOp& op, int r, const char* why) {
@@ -1507,26 +1558,41 @@ void Osd::send_unblock(const ClientBackoffs::Backoff& b) {
                                                b.begin, b.end));
 }
 
-// Tell the clients whose ops can run now, or are another OSD's.
-void Osd::release_backoffs() {
-  if (backoffs_.empty()) return;
-  auto go = backoffs_.release([this](const ClientBackoffs::Backoff& b) {
-    if (b.map && epoch() < b.map) return false;
-    spg_t spg;
-    if (!is_primary_of(b.pg.pgid, &spg)) return true;
-    PG* pg = find_pg(spg);
-    if (!serves(pg)) return false;
-    auto h = held_.find(spg);
-    if (b.one())
-      return !pg->is_missing_anywhere(b.begin) && (h == held_.end() || !h->second.any_for(b.begin));
-    return h == held_.end() || !h->second.must_wait_for_pg(true);
-  });
-  for (auto& b : go) send_unblock(b);
+// Tell the clients whose ops for the PG can run now, or are another OSD's: all
+// of them, or those told to wait for oid.
+void Osd::release_backoffs(spg_t pgid, const hobject_t* oid) {
+  if (!backoffs_.any_in(pgid)) return;
+  PgNow now;
+  spg_t spg;
+  now.ours = is_primary_of(pgid.pgid, &spg);
+  PG* pg = now.ours ? find_pg(spg) : nullptr;
+  now.serves = serves(pg);
+  const auto h = held_.find(spg);
+  now.waits = h != held_.end() && h->second.must_wait_for_pg(true);
+  auto ready = [&](const ClientBackoffs::Backoff& b, size_t open) {
+    return backoffs_.may_go_on(
+        b, open, epoch(), now, [pg](const hobject_t& o) { return pg->is_missing_anywhere(o); },
+        [&](const hobject_t& o) { return h != held_.end() && h->second.any_for(o); });
+  };
+  for (auto& b : oid ? backoffs_.release(pgid, *oid, ready) : backoffs_.release(pgid, ready)) send_unblock(b);
 }
 
-// After what was posted before now: the held ops first.
-void Osd::release_backoffs_soon() {
-  if (!backoffs_.empty()) reactor_.post([this] { release_backoffs(); });
+void Osd::release_all_backoffs() {
+  for (auto& pgid : backoffs_.pgs()) release_backoffs(pgid, nullptr);
+}
+
+// Soon, and once for all that happens until then. (Held ops come first: call it
+// when they have run.)
+void Osd::release_backoffs_soon(spg_t pgid, const hobject_t* oid) {
+  if (!backoffs_.any_in(pgid)) return;
+  if (oid) release_objects_.emplace(pgid, *oid);
+  else release_pgs_.insert(pgid);
+  if (std::exchange(release_posted_, true)) return;
+  reactor_.post([this] {
+    release_posted_ = false;
+    for (auto& pg : std::exchange(release_pgs_, {})) release_backoffs(pg, nullptr);
+    for (auto& [pg, o] : std::exchange(release_objects_, {})) release_backoffs(pg, &o);
+  });
 }
 
 // Nobody waits for the answers to its held ops: a client that connects again

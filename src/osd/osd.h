@@ -310,8 +310,14 @@ class Osd {
                 epoch_t map = 0);
   void handle_backoff_ack(const std::shared_ptr<net::Msgr2Conn>& c, const MOSDBackoff& m);
   void send_unblock(const ClientBackoffs::Backoff& b);
-  void release_backoffs();
-  void release_backoffs_soon();
+  static bool can_keep_ops(const net::Msgr2Conn& c);
+  bool tell_to_wait(std::shared_ptr<net::Msgr2Conn> c, spg_t pgid, hobject_t head, const hobject_t* oid,
+                    epoch_t map);
+  void hand_back_held();
+  // oid: null for all of the PG.
+  void release_backoffs(spg_t pgid, const hobject_t* oid);
+  void release_all_backoffs();
+  void release_backoffs_soon(spg_t pgid, const hobject_t* oid = nullptr);
   void client_closed(const std::shared_ptr<net::Msgr2Conn>& c);
   // Forget the held ops for which gone(conn, op) is true.
   template <typename F>
@@ -386,6 +392,9 @@ class Osd {
   uint64_t last_op_seq_ = 0;
   std::map<spg_t, HeldOps<hobject_t, HeldOp>> held_;
   ClientBackoffs backoffs_;
+  std::set<spg_t> release_pgs_;  // to look at in the posted function
+  std::set<std::pair<spg_t, hobject_t>> release_objects_;
+  bool release_posted_ = false;
   template <typename Take>
   void run_held(spg_t pgid, Take take);
   // Recover an object that ops are held for, and run them.
