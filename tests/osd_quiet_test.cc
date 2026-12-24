@@ -164,6 +164,12 @@ class QuietTest : public ::testing::Test {
     return names[i];
   }
   rt::Task<void> write(int i, std::vector<snapid_t> snaps = {}) {
+    const auto before = osd->stats();
+    send_write(i, std::move(snaps));
+    EXPECT_TRUE(co_await until([&] { return osd->stats().ops > before.ops; })) << state();
+    EXPECT_EQ(osd->stats().errors, before.errors);
+  }
+  void send_write(int i, std::vector<snapid_t> snaps = {}) {
     if (!conn) {
       int fd[2];
       EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fd), 0);
@@ -189,10 +195,7 @@ class QuietTest : public ::testing::Test {
       m->set_snap_seq(snaps.front());
       m->set_snaps(snaps);
     }
-    const auto before = osd->stats();
     OsdTest::op(*osd, conn, m);
-    EXPECT_TRUE(co_await until([&] { return osd->stats().ops > before.ops; })) << state();
-    EXPECT_EQ(osd->stats().errors, before.errors);
   }
   size_t clones() {  // of all PGs
     hobject_t next;
@@ -217,10 +220,12 @@ class QuietTest : public ::testing::Test {
                   PG_FEATURE_CLASSIC_ALL);
     say(MNotifyRec(pg, pg_shard_t(1), n, CEPH_FEATURES_ALL));
   }
-  // backfill: it needs one. Else what it misses is in the log.
-  rt::Task<void> joins(bool backfill) {
-    on({0, 1});
-    bool temp = false;
+  // backfill: it needs one. Else what it misses is in the log. moved: the PG is to be there
+  // and not here, where it is until then.
+  rt::Task<void> joins(bool backfill, bool moved = false) {
+    if (moved) on({1}, {0});
+    else on({0, 1});
+    bool temp = moved;
     const char* end = backfill ? "/Backfilling" : "/Recovering";
     for (int i = 0; i < 2000 && state().find(end) == std::string::npos; ++i) {
       const std::string s = state();
@@ -398,7 +403,8 @@ TEST_F(QuietTest, NothingToTrim) {
 }
 
 // #142: a pass over the PGs waits (here for an object's lock) while more maps come than the
-// OSD keeps. The second PG is looked up in the map with which the pass began.
+// OSD keeps. The second PG was looked up in the map with which the pass began, and that was gone.
+// Nor may the pass keep it: core 0 would have to free a large map, which takes milliseconds.
 TEST_F(QuietTest, MapsDuringATrimPass) {
   run(1, [&]() -> rt::Task<void> {
     const spg_t first = pg, second(pg_t(1, pg.pool()));
@@ -426,12 +432,11 @@ TEST_F(QuietTest, MapsDuringATrimPass) {
       if (i % 10 == 0) co_await r.sleep_for(100us);
     }
     EXPECT_EQ(osd->maps().count(began), 0u);  // (the OSD keeps 200)
-    EXPECT_FALSE(pass.expired());
+    EXPECT_TRUE(pass.expired());
     for (auto& o : locked) osd->unlock_object(o);
     auto purged = [&](spg_t p) { return osd->find_pg(p)->ps().get_info().purged_snaps.contains(1); };
     EXPECT_TRUE(co_await until([&] { return purged(first) && purged(second); }));
     EXPECT_EQ(clones(), 0u);
-    EXPECT_TRUE(co_await until([&] { return pass.expired(); }));  // and it is let go
   });
 }
 
@@ -531,6 +536,34 @@ TEST_F(TrimMissingTest, InTheSameInterval) {
   });
 }
 
+// The queue is the newest map's for each PG: a snapshot that the monitors have pruned while the
+// pass was at the PG before is not marked purged again, as no later map would take it out.
+TEST_F(QuietTest, PrunedDuringATrimPass) {
+  run(1, [&]() -> rt::Task<void> {
+    const spg_t first = pg, second(pg_t(1, pg.pool()));
+    for (int i = 0; i < 2; ++i) co_await write(i);
+    for (int i = 0; i < 2; ++i) co_await write(i, {1});
+    std::sort(names.begin(), names.end());
+    const hobject_t last = names[1];
+    pg = second;
+    names.clear();
+    tried = 0;
+    co_await create();
+    co_await osd->lock_object(last);
+    change([&](OSDMap::Incremental& i) { i.new_removed_snaps[pg.pool()].insert(1, 1); });
+    auto purged = [&](spg_t p) { return osd->find_pg(p)->ps().get_info().purged_snaps.contains(1); };
+    osd->find_pg(second)->ps().adjust_purged_snaps([](interval_set<snapid_t>& s) { s.insert(1, 1); });
+    OsdTest::trim(*osd);
+    EXPECT_TRUE(co_await until([&] { return clones() == 1; }));  // at the first PG
+    change([&](OSDMap::Incremental& i) { i.new_purged_snaps[pg.pool()].insert(1, 1); });
+    EXPECT_FALSE(purged(second));
+    osd->unlock_object(last);
+    EXPECT_TRUE(co_await until([&] { return purged(first); }));
+    co_await r.sleep_for(20ms);
+    EXPECT_FALSE(purged(second));
+  });
+}
+
 // ---- recovery and backfill
 
 // osd.1 joins under the flag: nothing is sent to it once it could begin, whatever maps come; the
@@ -539,7 +572,8 @@ struct Case { bool backfill; uint32_t flag; bool waits; };
 class QuietPeerTest : public QuietTest, public ::testing::WithParamInterface<Case> {};
 INSTANTIATE_TEST_SUITE_P(Flags, QuietPeerTest, ::testing::Values(
     Case{false, CEPH_OSDMAP_NORECOVER, true}, Case{false, CEPH_OSDMAP_NOBACKFILL | CEPH_OSDMAP_NOREBALANCE, false},
-    Case{true, CEPH_OSDMAP_NOBACKFILL, true}, Case{true, CEPH_OSDMAP_NORECOVER, true}));
+    Case{true, CEPH_OSDMAP_NOBACKFILL, true}, Case{true, CEPH_OSDMAP_NORECOVER, true},
+    Case{true, CEPH_OSDMAP_NOREBALANCE, false}));  // (acting has one OSD of two: degraded)
 TEST_P(QuietPeerTest, Waits) {
   const Case c = GetParam();
   run(2, [&]() -> rt::Task<void> {
@@ -619,6 +653,39 @@ TEST_P(QuietPeerTest, IntervalChange) {
     co_await r.sleep_for(20ms);
     EXPECT_EQ(sent(), before);
     co_await write(1);
+  });
+}
+
+// norebalance holds the backfill of a PG that is only in the wrong place.
+TEST_F(QuietTest, MisplacedWaits) {
+  run(1, [&]() -> rt::Task<void> {
+    for (int i = 0; i < 20; ++i) co_await write(i);
+    flags(CEPH_OSDMAP_NOREBALANCE);
+    co_await joins(true, true);
+    co_await r.sleep_for(20ms);
+    EXPECT_FALSE(the_pg()->ps().is_degraded()) << state();
+    EXPECT_TRUE(the_pg()->held_back());
+    EXPECT_EQ(sent(), at_start);
+    flags(0);
+    EXPECT_TRUE(co_await until([&] { return sent() > at_start; })) << state();
+  });
+}
+
+// It becomes degraded while it is held, by a client's write, and no map comes.
+TEST_F(QuietTest, DegradedWithNoNewMap) {
+  run(2, [&]() -> rt::Task<void> {
+    flags(CEPH_OSDMAP_NOREBALANCE);
+    co_await joins(true);
+    co_await r.sleep_for(5ms);
+    EXPECT_FALSE(the_pg()->ps().is_degraded()) << state();  // (it has no objects)
+    EXPECT_TRUE(the_pg()->held_back());
+    EXPECT_EQ(sent(), at_start);
+    send_write(1);  // (osd.1 does not answer)
+    EXPECT_TRUE(co_await until([&] { return sent() == at_start + 1; }));
+    the_pg()->publish_stats_to_osd();  // as every few seconds
+    EXPECT_TRUE(the_pg()->ps().is_degraded()) << state();
+    EXPECT_TRUE(co_await until([&] { return sent() > at_start + 1; }));  // the scan
+    EXPECT_FALSE(the_pg()->held_back());
   });
 }
 

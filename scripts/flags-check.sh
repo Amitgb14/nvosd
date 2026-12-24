@@ -3,14 +3,15 @@
 # cluster of three nvosd OSDs (quickstart.sh --size 3). In each step the work is there and does
 # not move while the flag is set; unset, it ends, and no OSD was restarted for it.
 #   norecover           an OSD was down during writes; an object that is read is recovered
-#   nobackfill          an OSD goes out; and comes back, with the flag set in the middle
+#   nobackfill          an OSD goes out, and comes back if need be, until the flag was seen to
+#                       come in the middle. (By short PG logs, or recovery would do it all)
 #   norebalance         the same; and it does not hold a degraded PG
 #   norecover-backfill  the same as nobackfill: norecover holds backfill, too
 #   noscrub             periodic scrubs; one that is asked for runs
 #   noscrub-pool        the same with the pool's flag
 #   nodeep-scrub        periodic deep scrubs
 #   nosnaptrim          a removed snapshot
-# About ten minutes.
+# About a quarter of an hour.
 #   scripts/flags-check.sh [STEP...]     (all without one)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -27,10 +28,17 @@ read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
 [[ ${#OSDS[@]} == 3 ]] || fail "need exactly 3 nvosd OSDs (found: ${OSDS[*]:-none})"
 A=${OSDS[0]}
 alive() { kill -0 "$(cat "build/osd$1.pid" 2>/dev/null)" 2>/dev/null; }
-start() { scripts/test-cluster.sh nvosd-start "$1" --osd-heartbeat-interval 1 --osd-heartbeat-grace 6 "${@:2}" >/dev/null || fail "osd.$1 did not start"; }
+EXTRA=(unknown)  # options for a step; the first one starts the OSDs anew
+SHORT=(--osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1)
+start() { scripts/test-cluster.sh nvosd-start "$1" --osd-heartbeat-interval 1 --osd-heartbeat-grace 6 "${EXTRA[@]}" >/dev/null || fail "osd.$1 did not start"; }
 stop() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; }
-again() { local o; for o in "${OSDS[@]}"; do stop "$o"; start "$o" "$@"; done; }  # each OSD, with options
+again() {  # each OSD, with these options from now on
+  [[ "$*" != "${EXTRA[*]}" ]] || return 0
+  EXTRA=("$@")
+  local o; for o in "${OSDS[@]}"; do stop "$o"; start "$o"; done
+}
 clean_up() {
+  EXTRA=()  # (they may keep those of the last step)
   for f in norecover nobackfill norebalance noscrub nodeep-scrub nosnaptrim; do c osd unset "$f"; done
   for o in "${OSDS[@]}"; do alive "$o" || start "$o"; c osd in "$o"; done
   c osd pool rm flags flags --yes-i-really-really-mean-it
@@ -48,8 +56,14 @@ print(eval(sys.argv[2]))' "$POOL" "$1"; }
 count() { pgs "sum(x['stat_sum']['$1'] for x in p)"; }
 stamps() { pgs "' '.join(sorted(x['pgid'] + '=' + x['$1'] for x in p))"; }
 until_true() { local _; for _ in $(seq "$1"); do "${@:2}" && return; sleep 1; done; return 1; }
-some() { (($(count "$1") > 0)); }
-none() { (($(count "$1") == 0)); }
+degraded() { count num_objects_degraded; }
+misplaced() { count num_objects_misplaced; }
+clones() {  # of t1 to t30 (the PGs' stats do not count clones)
+  timeout 60 podman exec nvosd-mon sh -c 'for i in $(seq 30); do rados -p flags listsnaps t$i || exit 1; done' |
+    awk '$1 ~ /^[0-9]+$/ {n++} END {print n + 0}'
+}
+some() { (($("$1") > 0)); }
+none() { local n; n=$("$1") && ((n == 0)); }
 changed() { [[ $(stamps "$1") != "$2" ]]; }
 is_down() { c osd dump | grep -qE "^osd\.$1 +down"; }
 is_clean() { [[ $(pgs "all(x['state'].startswith('active+clean') and not x['stat_sum']['num_objects_misplaced'] and not x['stat_sum']['num_objects_degraded'] for x in all)" 2>/dev/null) == True ]]; }
@@ -57,9 +71,10 @@ wait_clean() { until_true 120 is_clean || fail "$1: not clean in time: $(c pg st
 stays() {  # COUNTER WHAT: it is above 0 and stays as it is
   until_true 30 some "$1" || fail "$2: no $1: nothing to hold back"
   sleep "$HOLD"
-  local a b; a=$(count "$1"); sleep "$HOLD"; b=$(count "$1")
+  local a b; a=$("$1"); sleep "$HOLD"; b=$("$1")
   [[ $a == "$b" && $a != 0 ]] || fail "$2: $1 went from $a to $b"
 }
+backfills() { local o; for o in "$@"; do cat "build/osd$o.log"; done | grep -c "backfill done" || true; }
 pids() { local o; for o in "${OSDS[@]}"; do cat "build/osd$o.pid"; done | tr '\n' ' '; }
 write() { R bench 60 write -b 4096 -t 64 --max-objects "$1" --no-cleanup --run-name "$2" >/dev/null || fail "writes"; }
 
@@ -71,15 +86,15 @@ recover() {
   write 3000 while-down
   set_flag norecover
   start "$A"
-  stays num_objects_degraded norecover
+  stays degraded norecover
   for i in $(seq 12); do  # one that osd.$A serves, which does not have it
     [[ $(c osd map flags "seen$i" -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["acting_primary"])') == "$A" ]] && n=seen$i
   done
   [[ $n ]] || fail "norecover: osd.$A has none of the objects to read"
-  before=$(count num_objects_degraded)
+  before=$(degraded)
   timeout 20 podman exec nvosd-mon rados -p flags get "$n" - | cmp -s - scripts/flags-check.sh || fail "norecover: a read waits"
   sleep "$HOLD"
-  (($(count num_objects_degraded) > before - 20)) || fail "norecover: one read had many recovered"
+  (($(degraded) > before - 20)) || fail "norecover: one read had many recovered"
   p=$(pids)
   unset_flag norecover
   wait_clean norecover
@@ -87,40 +102,63 @@ recover() {
   ok "norecover: held, a read is served, goes on"
 }
 
-backfill() {  # FLAG
-  local p; p=$(pids)
-  set_flag "$1"
-  c osd out "$A" >/dev/null 2>&1
-  stays num_objects_misplaced "$1"
-  unset_flag "$1"
-  wait_clean "$1"
-  ok "$1: backfill held, goes on"
-  c osd in "$A" >/dev/null 2>&1
-  until_true 30 some num_objects_misplaced || true  # (it may be done by now)
-  set_flag "$1"
-  sleep "$HOLD"
-  if some num_objects_misplaced; then
-    stays num_objects_misplaced "$1 in the middle"
-    ok "$1: held in the middle"
-  else
-    echo "note $1: the backfill was done before the flag came"
-  fi
-  unset_flag "$1"
-  wait_clean "$1, back"
-  [[ $p == "$(pids)" ]] || fail "$1: an OSD restarted"
+# With short logs, that are trimmed: an OSD that is new to a PG gets it by backfill.
+short_logs() {
+  again "${SHORT[@]}"
+  write 4000 "trims$RANDOM"  # (a write trims 200 entries at most)
+  wait_clean "short logs"
 }
 
-degraded() {
+backfill() {  # FLAG
+  local p n way total m= seen=
+  short_logs
+  p=$(pids) n=$(backfills "${OSDS[@]}")
+  for way in out in out in; do
+    set_flag "$1"
+    c osd "$way" "$A" >/dev/null 2>&1
+    stays misplaced "$1"
+    [[ $way != out || $m ]] || ok "$1: backfill held"
+    total=$(misplaced)
+    for _ in 1 2 3 4 5; do  # let it go on for one map, until some is done and not all
+      unset_flag "$1"; set_flag "$1"
+      sleep "$HOLD"
+      m=$(misplaced)
+      ((m == total)) || break
+    done
+    if ((m > 0 && m < total)); then
+      stays misplaced "$1 in the middle"
+      ok "$1: held in the middle ($m of $total left)"
+      seen=1
+    fi
+    unset_flag "$1"
+    wait_clean "$1"
+    [[ ! $seen ]] || break
+  done
+  [[ $seen ]] || fail "$1: the flag never came in the middle of a backfill ($m of $total left)"
+  (($(backfills "${OSDS[@]}") > n)) || fail "$1: no backfill: this shows nothing"
+  [[ $p == "$(pids)" ]] || fail "$1: an OSD restarted"
+  c osd in "$A" >/dev/null 2>&1
+  until_true 15 some misplaced || true
+  wait_clean "$1, end"
+  ok "$1: goes on"
+}
+
+degraded_pgs() {
+  local others=("${OSDS[@]:1}") n
+  short_logs
+  n=$(backfills "${others[@]}")
   set_flag norebalance
   stop "$A"
   until_true 40 is_down "$A" || fail "osd.$A is not down"
+  until_true 30 some degraded || fail "norebalance: no degraded PG"
   c osd out "$A" >/dev/null 2>&1
-  until_true 30 some num_objects_degraded || true
-  until_true 90 none num_objects_degraded || fail "norebalance held degraded PGs"
+  until_true 90 none degraded || fail "norebalance held degraded PGs"
+  (($(backfills "${others[@]}") > n)) || fail "norebalance: no backfill: this shows nothing"
   ok "norebalance: degraded PGs are backfilled"
   unset_flag norebalance
   start "$A"
   c osd in "$A" >/dev/null 2>&1
+  until_true 15 some misplaced || true
   wait_clean "norebalance, end"
 }
 
@@ -148,9 +186,10 @@ trim() {
   timeout 100 podman exec nvosd-mon sh -c "$put"
   set_flag nosnaptrim
   c osd pool rmsnap flags s1 >/dev/null 2>&1
-  stays num_object_clones nosnaptrim
+  stays clones nosnaptrim
+  [[ $(clones) == 30 ]] || fail "nosnaptrim: $(clones) clones of 30"
   unset_flag nosnaptrim
-  until_true 60 none num_object_clones || fail "nosnaptrim: clones stay after it was unset"
+  until_true 60 none clones || fail "nosnaptrim: clones stay after it was unset"
   ok "nosnaptrim: held, goes on"
 }
 
@@ -158,19 +197,18 @@ c osd pool create flags 16 16 --autoscale-mode=off >/dev/null 2>&1
 c osd pool set flags size 2 >/dev/null 2>&1
 c osd pool set flags min_size 1 >/dev/null 2>&1
 POOL=$(c osd pool ls detail -f json | python3 -I -c 'import json,sys; print([p["pool_id"] for p in json.load(sys.stdin) if p["pool_name"] == "flags"][0])')
-write 20000 first
+write 40000 first
 wait_clean "start"
 for s in "${STEPS[@]}"; do
   case $s in
-    norecover) recover ;;
+    norecover) again; wait_clean "$s"; recover ;;
     nobackfill) backfill nobackfill ;;
-    norebalance) backfill norebalance; degraded ;;
+    norebalance) backfill norebalance; degraded_pgs ;;
     norecover-backfill) backfill norecover ;;
     noscrub) again --osd-scrub-min-interval 2; wait_clean "$s"; scrub "$s" last_scrub_stamp "set_flag noscrub" "unset_flag noscrub" ;;
     noscrub-pool) again --osd-scrub-min-interval 2; wait_clean "$s"; scrub "$s" last_scrub_stamp "c osd pool set flags noscrub 1" "c osd pool set flags noscrub 0" ;;
     nodeep-scrub) again --osd-scrub-min-interval 1000000 --osd-deep-scrub-interval 2; wait_clean "$s"; scrub "$s" last_deep_scrub_stamp "set_flag nodeep-scrub" "unset_flag nodeep-scrub" ;;
-    nosnaptrim) trim ;;
+    nosnaptrim) again; wait_clean "$s"; trim ;;
   esac
-  [[ $s != *scrub* ]] || { again; wait_clean "$s, end"; }
 done
 echo "PASS"

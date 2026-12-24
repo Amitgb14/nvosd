@@ -653,16 +653,17 @@ rt::Task<void> Osd::snap_trim_loop() {
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(2));
     if (!up_ || stopping_ || !map_) continue;
-    // Kept for the pass: that can wait for longer than we keep the map (#142).
-    const OSDMapRef map = map_;
-    const auto& queue = map->get_removed_snaps_queue();
-    if (queue.empty()) continue;
+    if (map_->get_removed_snaps_queue().empty()) continue;
     std::vector<spg_t> pgids;
     for (auto& [pgid, pg] : pgs_) pgids.push_back(pgid);
     for (auto pgid : pgids) {
       if (!may_trim(map_->get_flags())) break;
       PG* pg = find_pg(pgid);
       if (!pg || !pg->can_trim() || pg->scrubbing()) continue;
+      // The newest queue for each PG: a snapshot that is out of it by then must not be marked
+      // purged again. And nothing of the map over a wait: trim_pg() can take longer than we
+      // keep it (#142).
+      const auto& queue = map_->get_removed_snaps_queue();
       auto q = queue.find(pgid.pool());
       if (q == queue.end()) continue;
       interval_set<snapid_t> to_trim;

@@ -49,7 +49,7 @@ inline constexpr uint32_t kQuietFlags = CEPH_OSDMAP_NORECOVER | CEPH_OSDMAP_NOBA
 // Where a PG's work waits until it may go on. It looks again when it is told to.
 class Gate {
  public:
-  // With each map; and when the PG changes, stops or goes.
+  // With each map; when the PG becomes degraded, or no more; and when it changes, stops or goes.
   void look_again() {
     if (auto e = std::exchange(changed_, nullptr)) e->set_if_on_reactor();
   }

@@ -1,5 +1,5 @@
 // What the cluster flags allow (osd/map_flags.h), and the gate at which recovery and
-// backfill wait. For scrub and trim in an Osd of its own: osd_removal_test.cc's way, below.
+// backfill wait. All of them in an Osd of its own: osd_quiet_test.cc.
 #include <gtest/gtest.h>
 
 #include <set>

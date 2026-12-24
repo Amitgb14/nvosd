@@ -443,8 +443,11 @@ void PG::clear_want_pg_temp() { osd_.clear_want_pg_temp(pgid_.pgid); }
 
 void PG::publish_stats_to_osd() {
   if (!ps_.is_primary()) return;
+  const bool degraded = ps_.is_degraded();
   if (auto s = ps_.prepare_stats_for_publish(pg_stats_, object_stat_collection_t()))
     pg_stats_ = std::move(s);
+  // This is where it becomes degraded, with no new map: norebalance holds it no more.
+  if (ps_.is_degraded() != degraded) gate_.look_again();
 }
 
 void PG::on_change(ObjectStore::Transaction&) {
