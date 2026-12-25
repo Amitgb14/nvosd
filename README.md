@@ -111,3 +111,9 @@ the other kind, copy its data to a new pool.
 containers, BlueStore and nvosd OSDs as processes); the checks run against
 it. `nvosd-store` looks at and changes a stopped OSD's store (as
 ceph-objectstore-tool does), for tests.
+
+## Licence
+
+LGPL-2.1 or LGPL-3, at your option, as Ceph: see `COPYING`. nvosd links
+Ceph's code, so whoever is given a binary or image must be able to get its
+source. Releases and changes: `CHANGELOG.md`.

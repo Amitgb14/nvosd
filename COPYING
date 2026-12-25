@@ -1,0 +1,27 @@
+nvosd: a Ceph OSD for NVMe
+Source: https://github.com/Amitgb14/nvosd
+Copyright (C) 2026 the nvosd authors (see the git history)
+
+nvosd is free software. You may redistribute it and/or modify it under the
+terms of the GNU Lesser General Public License, version 2.1 (COPYING-LGPL2.1)
+or version 3 (COPYING-LGPL3, which adds permissions to the GNU General Public
+License version 3, COPYING-GPL3), at your option.
+SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only
+
+These are Ceph's terms. nvosd compiles and links code from Ceph (Ceph's
+PeeringState, PG log, CRUSH, MonClient, messenger and libceph-common), so a
+binary of nvosd is also a work based on Ceph, and whoever is given one must
+be able to get its source.
+
+Parts under other terms:
+
+- third_party/ceph (a git submodule): Ceph, mostly LGPL-2.1 or LGPL-3, with
+  some files under other licences; see its own COPYING.
+- The container image (deploy/) adds to Ceph's v21.2.0 image the nvosd-osd
+  binary, the libceph-common it was built against, and, when the base image
+  lacks it, the GCC runtime library libatomic (GPL-3 with the GCC Runtime
+  Library Exception). The image's other contents keep their own licences.
+
+nvosd comes with NO WARRANTY, to the extent permitted by law; see the
+licence texts. It is lab software: do not keep data on it that you cannot
+lose.

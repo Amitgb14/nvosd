@@ -29,6 +29,7 @@
 #include "messages/MWatchNotify.h"
 #include "osd/cls_lock.h"
 #include "osd/crush_update.h"
+#include "version.h"
 #include "osd/full_state.h"
 #include "osd/objclass.h"
 #include "osd/op_caps.h"
@@ -618,7 +619,8 @@ void Osd::send_boot() {
       {"back_addr", addrs},
       {"hb_front_addr", addrs},
       {"hb_back_addr", addrs},
-      {"ceph_version", "nvosd 0.1 (Ceph v21.2.0 libraries)"},
+      {"ceph_version", std::string("nvosd ") + nvosd::version() + " (Ceph v21.2.0 libraries)"},
+      {"nvosd_version", nvosd::version()},
       {"ceph_release", "umbrella"},
   };
   mon_->send(boot);
