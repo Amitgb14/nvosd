@@ -25,6 +25,7 @@
 #include <errno.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -92,8 +93,11 @@ class Promises {
   void told(const Pg& pg, uint64_t bytes, Time now) {
     auto& t = told_[pg];
     sum_ += bytes - t.bytes;
-    if (now - t.since >= kKeep) t.before = std::exchange(t.most, 0), t.since = now;
-    t = {bytes, now, std::max(t.most, bytes), t.before, t.since};
+    t.bytes = bytes;
+    t.at = now;
+    t.pass(now);
+    auto& most = t.most[t.second % t.most.size()];
+    most = std::max(most, bytes);
   }
   void drop(const Pg& pg) {
     if (auto it = told_.find(pg); it != told_.end()) {
@@ -111,13 +115,15 @@ class Promises {
     return sum_;
   }
   // What may be on its way by those that count still: with any share at all a primary may
-  // send one usual write (PeerRoom::check()). By the largest of the last 4 s (or some more):
+  // send one usual write (PeerRoom::check()). By the largest of the last 4 s (5 at most):
   // writes sent by that can still be on their way when a smaller one is told.
   uint64_t may_come(Time now) {
     sum(now);
     uint64_t n = 0;
-    for (auto& [pg, t] : told_)
-      if (const uint64_t most = std::max(t.most, t.before)) n += std::max(most, kPeerWrite);
+    for (auto& [pg, t] : told_) {
+      t.pass(now);
+      if (const uint64_t most = *std::max_element(t.most.begin(), t.most.end())) n += std::max(most, kPeerWrite);
+    }
     return n;
   }
 
@@ -125,8 +131,16 @@ class Promises {
   struct Told {
     uint64_t bytes = 0;
     Time at{};
-    uint64_t most = 0, before = 0;  // the largest from `since` on, and in the time before
-    Time since{};
+    // The largest of each second, up to `second`.
+    std::array<uint64_t, kKeep / std::chrono::seconds(1) + 1> most{};
+    uint64_t second = 0;
+    void pass(Time now) {
+      const uint64_t to = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+      if (to <= second) return;
+      if (to - second >= most.size()) most.fill(0);
+      else for (uint64_t i = second; i < to;) most[++i % most.size()] = 0;
+      second = to;
+    }
   };
   std::map<Pg, Told> told_;
   uint64_t sum_ = 0;

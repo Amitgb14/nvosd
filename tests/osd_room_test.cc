@@ -591,6 +591,34 @@ TEST(Promises, OneForEachPgAndNotForLong) {
   EXPECT_EQ(p.at_most(), 0u);
 }
 
+// A primary that is told "full" asks again and again. The large share it had before counts for its
+// 4 s, or little more: a PG log that waits for it is in before the OSD says that it is full (7 s).
+TEST(Promises, AnOldShareEndsAlsoIfThePrimaryAsksOn) {
+  using namespace std::chrono_literals;
+  using nvosd::osd::kPeerWrite;
+  for (const auto every : {10ms, 500ms, 1000ms, 2000ms, 3999ms})
+    for (const auto begin : {0ms, 1ms, 999ms, 1500ms, 3999ms}) {
+      nvosd::osd::Promises<int> p;
+      for (auto t = 0ms; t < begin; t += 100ms) p.told(1, 1, t0 + t);  // (a window may have begun before)
+      p.told(1, 9 * kPeerWrite, t0 + begin);
+      auto ends = 0ms;
+      auto asked = 0ms;
+      for (auto t = 1ms; t < 20s && ends == 0ms; t += 1ms) {
+        if (t - asked >= every) p.told(1, 0, t0 + begin + (asked = t));
+        if (p.may_come(t0 + begin + t) == 0) ends = t;
+      }
+      EXPECT_GE(ends, p.kKeep) << every.count() << " " << begin.count();
+      EXPECT_LE(ends, p.kKeep + 1s) << every.count() << " " << begin.count();
+    }
+  // The largest that still counts, not the last one: 9, then 5, then 2, a second apart.
+  nvosd::osd::Promises<int> p;
+  for (int i = 0; i < 3; ++i) p.told(1, (i == 0 ? 9 : i == 1 ? 5 : 2) * kPeerWrite, t0 + i * 1000ms);
+  EXPECT_EQ(p.may_come(t0 + 3999ms), 9 * kPeerWrite);
+  p.told(1, 0, t0 + 4500ms);
+  EXPECT_GE(p.may_come(t0 + 4999ms), 5 * kPeerWrite);
+  EXPECT_EQ(p.may_come(t0 + 7001ms), 0u);
+}
+
 // A replica has told its PGs their shares. Its own clients then write as fast as
 // they are let in, and just before the shares are 2 s old all PGs send at once what
 // they may. Every commit must do. (Not so with 100 PGs on this 1 GiB: room_end()
