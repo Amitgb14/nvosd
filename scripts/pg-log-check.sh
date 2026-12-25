@@ -41,19 +41,22 @@
 #              them, and then it goes
 #   damaged    the attribute with an object's version is damaged in the primary's
 #              copy: writes to it are refused until a repair took another copy
+#   small      many PGs whose logs are just below 1 MiB come at once to a core that clients
+#              have filled as far as they may: they wait, the OSD stays up, and they go
+#              in once deletes make room
 # At the end every copy is the same (deep scrub). About 25 minutes.
-#   scripts/pg-log-check.sh [behind|primary|divergent|created|twice|several|killed|strays|full|fullout|older|upgrade|back|missed|stray|damaged|all] [OLD_NVOSD_OSD]
+#   scripts/pg-log-check.sh [behind|primary|divergent|created|twice|several|killed|strays|full|fullout|small|older|upgrade|back|missed|stray|damaged|all] [OLD_NVOSD_OSD]
 # (default all; without an older build: all but that)
 # For a cluster of quickstart.sh --size 2 --cores 8: with fewer cores the log is
 # larger, and what is to be too large for a record fits.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
-[[ $WHAT =~ ^(behind|primary|divergent|created|twice|several|killed|strays|full|fullout|older|upgrade|back|missed|stray|damaged|all)$ ]] || { sed -n '2,48p' "$0"; exit 2; }
+[[ $WHAT =~ ^(behind|primary|divergent|created|twice|several|killed|strays|full|fullout|small|older|upgrade|back|missed|stray|damaged|all)$ ]] || { sed -n '2,51p' "$0"; exit 2; }
 OLD=${2:-}
 [[ ! $WHAT =~ ^(older|upgrade|back|missed)$ || -x $OLD ]] || { echo "$WHAT needs the older build's nvosd-osd"; exit 2; }
 D=${NVOSD_CLUSTER:-build/cluster}
-POOL=nvpglog FILL=nvpgfill
+POOL=nvpglog FILL=nvpgfill SMALL=nvpgsmall
 EXTRA=()  # options for a step
 WAS=     # PGs too many before the fill pool was removed, for fresh()
 PG_NUM=1  # of the pool
@@ -151,6 +154,7 @@ clean_up() {
   c osd unset noup >/dev/null 2>&1 || true
   rm -f "$D"/osd/*/block.before
   c osd pool rm $FILL $FILL --yes-i-really-really-mean-it >/dev/null 2>&1 || true
+  c osd pool rm $SMALL $SMALL --yes-i-really-really-mean-it >/dev/null 2>&1 || true
   c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1 || true
   c config set mon mon_osd_min_down_reporters "$own_reporters" >/dev/null 2>&1 || true
   for o in "${OSDS[@]}"; do
@@ -578,7 +582,8 @@ if [[ $WHAT == all || $WHAT == strays ]]; then
   ok "9000 objects that a backfill removes"
 fi
 # osd.$X, behind by 7000 writes, comes back, and its core has no room for the log. What
-# fills it is in a pool of one copy, in a PG that is on the same core of osd.$X.
+# fills it is in a pool of one copy, in a PG that is on the same core of osd.$X. With "stop"
+# it ends once osd.$X is stopped.
 full_core() {
   local pool fill i pg up
   fresh "${LONG[@]}"
@@ -610,6 +615,7 @@ full_core() {
   stream=$STREAM_PID
   read -r -t 120 line <&$bout && [[ $line == ready ]] || fail "$1: the client beside it"
   stop "$X"
+  [[ ${2:-} != stop ]] || return 0
   py make "$1" 7000 || fail "$1: writes"
   start "$X"
   within 60 "$1: osd.$X did not wait for room" said 'no room for a PG log'
@@ -719,6 +725,41 @@ if [[ $WHAT == all || $WHAT == fullout ]]; then
   py check out 7000 || fail "out: objects"
   stream_end out
   ok "no room: osd.$X, out and noin, gave up its PGs, and is back"
+fi
+if [[ $WHAT == all || $WHAT == small ]]; then
+  # The fill first, while the core has few PGs: what clients leave free goes by their number.
+  # Then, while osd.$X is down, 128 PGs come, 16 on each core. Their logs of 440 entries are
+  # some 0.95 MiB each. Those of its fullest core have to wait.
+  full_core small stop
+  c osd pool create $SMALL 128 128 replicated nv --autoscale-mode=off >/dev/null 2>&1
+  c osd pool set $SMALL size 3 >/dev/null 2>&1; c osd pool set $SMALL min_size 1 >/dev/null 2>&1
+  small=$(c osd map $SMALL x -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["pool_id"])')
+  keys=() pgs=" "
+  while read -r k pg; do  # a key for each of its PGs on that core
+    ((((0x${pg#*.} ^ small) & 7) == (${PG%%.*} & 7))) && [[ $pgs != *" $pg "* ]] || continue
+    keys+=("$k") pgs+="$pg "
+  done < <(timeout 60 podman exec nvosd-mon python3 -I /tmp/pg-log-check.py $SMALL pgs k 1000)
+  ((${#keys[@]} >= 12)) || fail "small: only ${#keys[@]} PGs on the core"
+  IFS=, ; all_keys="${keys[*]}"; unset IFS
+  each=440
+  timeout 280 podman exec nvosd-mon python3 -I /tmp/pg-log-check.py $SMALL make small $((each * ${#keys[@]})) "$all_keys" || fail "small: writes"
+  start "$X"
+  within 60 "small: no log had to wait, so this shows nothing" said 'no room for a PG log of up to [0-9]* KiB'
+  sleep 15
+  all_up small
+  n=$(grep -c 'no room for a PG log of up to [0-9]* KiB' "build/osd$X.log")
+  filled free || fail "small: deletes"
+  for ((i = 0; i < 180; ++i)); do
+    all_up small
+    c pg ls-by-pool $SMALL -f json | python3 -I -c 'import json,sys; sys.exit(any(p["state"] != "active+clean" or len(p["acting"]) != 3 for p in json.load(sys.stdin)["pg_stats"]))' && break
+    sleep 1
+  done
+  ((i < 180)) || fail "small: not clean in time"
+  timeout 280 podman exec nvosd-mon python3 -I /tmp/pg-log-check.py $SMALL check small $((each * ${#keys[@]})) "$all_keys" || fail "small: objects"
+  stream_end small
+  ok "${#keys[@]} PG logs just below 1 MiB on a full core: $n waited, and all are in"
+  c osd pool rm $SMALL $SMALL --yes-i-really-really-mean-it >/dev/null 2>&1
+  rm_fill
 fi
 if [[ -n $OLD && ( $WHAT == all || $WHAT == older ) ]]; then
   fresh "${LONG[@]}"

@@ -14,8 +14,10 @@
 #                                         waits; then each is as written last. Removes them
 #   pg-log-check.py POOL fill SET COUNT   writes COUNT times 1 MiB
 #   pg-log-check.py POOL free SET COUNT   removes them, also if the pool is full
+#   pg-log-check.py POOL pgs SET COUNT    prints COUNT locator keys, each with its PG
 # With KEY,KEY,... after COUNT: in turn with these locator keys, so in their PGs.
 import atexit
+import json
 import select
 import sys
 import time
@@ -96,6 +98,14 @@ elif cmd == "fill":
     for i in range(count):
         at(i)
         io.write_full("%s-%d" % (name, i), bytes(1 << 20))
+elif cmd == "pgs":
+    for i in range(count):
+        k = "%s%d" % (name, i)
+        r, out, err = cluster.mon_command(
+            json.dumps({"prefix": "osd map", "pool": pool, "object": k, "format": "json"}), b"")
+        if r < 0:
+            sys.exit("osd map: %d %s" % (r, err))
+        print(k, json.loads(out)["pgid"])
 elif cmd == "free":
     for i in range(count):
         with rados.WriteOpCtx() as op:
