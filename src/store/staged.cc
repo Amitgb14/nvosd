@@ -59,7 +59,7 @@ class StagedCommit {
     // Only the store knows how large the record is, and it says so before it
     // changes anything. (No space for all at once: in steps there may be.)
     int whole = -E2BIG;
-    if (how_.try_whole) whole = co_await s_.commit(txn);
+    if (how_.try_whole) whole = co_await commit_new(txn);
     if (whole != -E2BIG && whole != -ENOSPC) co_return whole;
     if (std::none_of(txn.ops_.begin(), txn.ops_.end(), [&](auto& op) { return changes(op, meta); }))
       co_return whole;  // (a large push, say)
@@ -70,7 +70,7 @@ class StagedCommit {
     co_await s_.staged_turn().lock();
     const Turn turn(s_.staged_turn());
     if (waited && whole == -ENOSPC) {  // those before may have made room
-      whole = co_await s_.commit(txn);
+      whole = co_await commit_new(txn);
       if (whole != -E2BIG && whole != -ENOSPC) co_return whole;
     }
     // The new meta and the list, in pages half full, take some three times txn.
@@ -115,6 +115,10 @@ class StagedCommit {
     if (!removals_.empty()) co_return co_await work_off(live_list(meta));
     co_return 0;
   }
+
+  static Txn join(std::vector<Txn> txns, const ghobject_t& meta,
+                  const std::vector<std::pair<std::string, std::string>>& ranges,
+                  const std::function<void(const std::string&, ceph::bufferlist&)>& edit);
 
   // Removes the objects on the list, then the list, and gives meta its guard back.
   rt::Task<int> work_off(ghobject_t list) {
@@ -181,12 +185,17 @@ class StagedCommit {
         if (whole) t.omap_setkeys(meta, {{guard_name, guard}});
         t.on_applied = on_applied_;
       }
-      const int r = co_await commit(std::move(t));
+      int r = -ENOSPC;
+      if (!how_.refuse_removal || !how_.refuse_removal()) r = co_await commit(std::move(t));
       // Others can have filled the store since the list was made. It takes
       // removals then too, but not many at once.
       if (r == -ENOSPC && objects.size() > 1) {
         most = objects.size() / 2;
         continue;
+      }
+      if (r == -ENOSPC && how_.again) {
+        const bool again = co_await how_.again();
+        if (again) continue;
       }
       if (r < 0) co_return r;
       if (!more) co_return 0;
@@ -201,6 +210,25 @@ class StagedCommit {
     rt::Mutex& m;
   };
 
+  // What adds the new omap: all of txn at once, or a step of the second copy.
+  rt::Task<int> commit_new(Txn t) {
+    if (how_.leave) {
+      const Need n = co_await s_.need(t);
+      // (What only frees need not ask, and must not: it would wait for all that is announced.)
+      if (!n.frees()) {
+        Need all = n;
+        all.blocks += (how_.leave() + 4095) / 4096;
+        if (int r = co_await s_.admit(all); r < 0) co_return r;
+      }
+      t.need = n;
+    }
+    co_return co_await s_.commit(std::move(t));
+  }
+  rt::Task<int> commit_step(Txn t) {
+    int r = co_await commit_new(std::move(t));
+    if (r == 0 && how_.after_commit && !how_.after_commit()) r = -ECANCELED;
+    co_return r;
+  }
   rt::Task<int> commit(Txn t) {
     int r = co_await s_.commit(std::move(t));
     if (r == 0 && how_.after_commit && !how_.after_commit()) r = -ECANCELED;
@@ -271,7 +299,7 @@ class StagedCommit {
       Txn t;
       t.omap_setkeys(o, std::exchange(kv, {}));
       bytes = 0;
-      co_return co_await c.commit(std::move(t));
+      co_return co_await c.commit_step(std::move(t));
     }
     rt::Task<int> add(std::string k, ceph::bufferlist v) {
       if (full(k, v.length()))
@@ -312,7 +340,7 @@ class StagedCommit {
     });
     if (size) co_return -E2BIG;  // it has data: not what this is for
     if (there)
-      if (int r = co_await commit(std::move(attrs)); r < 0) co_return r;
+      if (int r = co_await commit_step(std::move(attrs)); r < 0) co_return r;
     std::string at;
     for (bool first = true, more = there && !cleared; more; first = false) {
       Pairs p{*this, fresh};
@@ -362,13 +390,13 @@ class StagedCommit {
           }
           Txn t;
           t.omap_rmkeys(fresh, std::move(keys));
-          if (int r = co_await commit(std::move(t)); r < 0) co_return r;
+          if (int r = co_await commit_step(std::move(t)); r < 0) co_return r;
         }
         continue;
       }
       Txn t;
       t.ops_.push_back(std::move(op));
-      if (int r = co_await commit(std::move(t)); r < 0) co_return r;
+      if (int r = co_await commit_step(std::move(t)); r < 0) co_return r;
     }
     co_return 0;
   }
@@ -407,6 +435,39 @@ class StagedCommit {
   Txn rest_;
   std::function<void()> on_applied_;
 };
+
+Txn StagedCommit::join(std::vector<Txn> txns, const ghobject_t& meta,
+                       const std::vector<std::pair<std::string, std::string>>& ranges,
+                       const std::function<void(const std::string&, ceph::bufferlist&)>& edit) {
+  Txn out;
+  for (auto& [first, last] : ranges) out.omap_rmkeyrange(meta, first, last);
+  std::vector<std::function<void()>> applied;
+  for (auto& t : txns) {
+    if (t.on_applied) applied.push_back(std::move(t.on_applied));
+    for (auto& op : t.ops_) {
+      if (op.kind == Txn::kOmapSet && op.oid == meta) {
+        std::erase_if(op.kv, [&](auto& kv) {
+          return std::any_of(ranges.begin(), ranges.end(),
+                             [&](auto& g) { return kv.first >= g.first && kv.first < g.second; });
+        });
+        if (edit)
+          for (auto& [k, v] : op.kv) edit(k, v);
+      }
+      out.ops_.push_back(std::move(op));
+    }
+  }
+  if (!applied.empty())
+    out.on_applied = [applied = std::move(applied)] {
+      for (auto& f : applied) f();
+    };
+  return out;
+}
+
+Txn join_without(std::vector<Txn> txns, const ghobject_t& meta,
+                 const std::vector<std::pair<std::string, std::string>>& ranges,
+                 const std::function<void(const std::string&, ceph::bufferlist&)>& edit) {
+  return StagedCommit::join(std::move(txns), meta, ranges, edit);
+}
 
 bool too_large(const Store& s, const Txn& txn) { return txn.record_bound() > s.max_record(); }
 
