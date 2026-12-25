@@ -25,6 +25,10 @@
 
 namespace nvosd::store {
 
+// What the new omap of an object takes, in bytes of it: pages half full, and those that the
+// checkpoints meanwhile write anew.
+inline constexpr uint64_t kOmapTakes = 3;
+
 struct Staged {
   ghobject_t meta;    // the object with the large omap (no data)
   std::string guard;  // a key of its omap
@@ -43,6 +47,10 @@ struct Staged {
   // -ENOSPC before it takes that. For a PG log, which can wait. (The switch and the removals
   // may take it.)
   std::function<uint64_t()> leave = {};
+  // With `leave`: so many bytes of the slack it may take all the same.
+  std::function<uint64_t()> into_slack = {};
+  // No space for it in one: do not try it in several, which takes more.
+  bool small = false;
   // For tests: true: the store has no space for the next step of the removals.
   std::function<bool()> refuse_removal = {};
 };

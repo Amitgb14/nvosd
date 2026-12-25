@@ -161,6 +161,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void leave_line(uint64_t place);
   // The replica that said it has the least room for this PG, and how much.
   std::optional<std::pair<pg_shard_t, uint64_t>> least_room() const { return peer_room_.least(); }
+  void tell_room();  // the primary, if that is another OSD
   rt::Task<void> wait_for_peers();  // for an ack, a while, or until the writes are cancelled
   // How many log entries the next write trims.
   uint64_t log_to_trim() const;

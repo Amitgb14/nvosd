@@ -48,7 +48,7 @@ uint64_t pair_bytes(std::string_view k, uint64_t v) { return Txn::kPairBytes + k
 class StagedCommit {
  public:
   StagedCommit(Store& s, Staged how)
-      : s_(s), how_(std::move(how)), step_(std::min(kStep, s.max_record())) {}
+      : s_(s), how_(std::move(how)), step_(std::min(kStep, s.max_record())), left_(s) {}
 
   static bool changes(const Txn::Op& op, const ghobject_t& o) {
     return !Txn::is_coll_op(op.kind) && (op.oid == o || op.oid2 == o);
@@ -61,11 +61,14 @@ class StagedCommit {
     int whole = -E2BIG;
     if (how_.try_whole) whole = co_await commit_new(txn);
     if (whole != -E2BIG && whole != -ENOSPC) co_return whole;
+    if (whole == -ENOSPC && how_.small) co_return whole;
     if (std::none_of(txn.ops_.begin(), txn.ops_.end(), [&](auto& op) { return changes(op, meta); }))
       co_return whole;  // (a large push, say)
     // One at a time, to the end of the removals: each has its second copy until
     // its switch, and many at once would refuse each other for want of space, at
     // each start of the OSD again. Whoever has the turn waits only for the store.
+    // (It counts from here on, also while it waits for its turn.)
+    to_write(txn.record_bound());
     const bool waited = s_.staged_turn().locked();
     co_await s_.staged_turn().lock();
     const Turn turn(s_.staged_turn());
@@ -75,10 +78,11 @@ class StagedCommit {
     }
     // The new meta and the list, in pages half full, take some three times txn.
     const StoreStats st = s_.stats();
-    const uint64_t more = 3 * txn.record_bound(), used = st.data_bytes_used + st.index_bytes;
+    const uint64_t bytes = txn.record_bound(), more = kOmapTakes * bytes, used = st.data_bytes_used + st.index_bytes;
     tight_ = used + more + 2 * (st.index_bytes + more) > st.data_bytes_total;
     if (tight_) step_ = std::min(step_, kSmallStep);
     if (!split(txn)) co_return whole;
+    to_write(bytes + co_await bytes_that_stay());
     if (how_.begins) how_.begins();
     // First what may be there from before; and once this is committed, so is
     // all that was called before it: meta is as txn is to find it.
@@ -112,6 +116,7 @@ class StagedCommit {
       }
       co_return r;
     }
+    to_write(0);
     if (!removals_.empty()) co_return co_await work_off(live_list(meta));
     co_return 0;
   }
@@ -218,6 +223,7 @@ class StagedCommit {
       if (!n.frees()) {
         Need all = n;
         all.blocks += (how_.leave() + 4095) / 4096;
+        if (how_.into_slack) all.into_slack = how_.into_slack() / 4096;
         if (int r = co_await s_.admit(all); r < 0) co_return r;
       }
       t.need = n;
@@ -298,8 +304,10 @@ class StagedCommit {
       if (kv.empty()) co_return 0;
       Txn t;
       t.omap_setkeys(o, std::exchange(kv, {}));
-      bytes = 0;
-      co_return co_await c.commit_step(std::move(t));
+      const uint64_t n = std::exchange(bytes, 0);
+      const int r = co_await c.commit_step(std::move(t));
+      if (r == 0) c.to_write(c.to_write_ - std::min(c.to_write_, n));
+      co_return r;
     }
     rt::Task<int> add(std::string k, ceph::bufferlist v) {
       if (full(k, v.length()))
@@ -310,21 +318,62 @@ class StagedCommit {
     }
   };
 
-  // `fresh`: meta as txn leaves it. First what it has and txn does not change.
-  rt::Task<int> build(ghobject_t fresh) {
+  void to_write(uint64_t bytes) {
+    to_write_ = bytes;
+    left_.set(kOmapTakes * bytes);
+  }
+
+  // Which keys of meta stay as they are.
+  struct Stays {
     std::set<std::string, std::less<>> changed;
     std::vector<std::pair<std::string, std::string>> gone;  // ranges
     bool cleared = false;
-    for (auto& op : meta_) {
-      if (op.kind == Txn::kOmapSet || op.kind == Txn::kOmapRm)
-        for (auto& [k, v] : op.kv) changed.insert(k);
-      if (op.kind == Txn::kOmapRmRange) gone.emplace_back(op.name, op.name2);
-      cleared |= op.kind == Txn::kOmapClear;
+
+    explicit Stays(const std::vector<Txn::Op>& ops) {
+      for (auto& op : ops) {
+        if (op.kind == Txn::kOmapSet || op.kind == Txn::kOmapRm)
+          for (auto& [k, v] : op.kv) changed.insert(k);
+        if (op.kind == Txn::kOmapRmRange) gone.emplace_back(op.name, op.name2);
+        cleared |= op.kind == Txn::kOmapClear;
+      }
     }
-    auto kept = [&](std::string_view k) {
+    bool operator()(std::string_view k) const {
       return !changed.contains(k) &&
              std::none_of(gone.begin(), gone.end(), [&](auto& g) { return k >= g.first && k < g.second; });
-    };
+    }
+  };
+  rt::Task<uint64_t> bytes_that_stay() {
+    const Stays stays(meta_);
+    uint64_t bytes = 0;
+    std::string at;
+    for (bool first = true, more = !stays.cleared; more; first = false) {
+      uint64_t here = 0;
+      std::string last;
+      co_await s_.read_index([&] {
+        more = false;
+        here = 0;
+        uint64_t seen = 0;
+        const OnodeRef on = s_.lookup(how_.meta);
+        if (!on) return;
+        s_.omap_scan(*on, at, !first, [&](std::string_view k, std::string_view v) {
+          if (++seen > kScan) {
+            more = true;
+            return false;
+          }
+          last = k;
+          if (stays(k)) here += pair_bytes(k, v.size());
+          return true;
+        });
+      });
+      bytes += here;
+      at = std::move(last);
+    }
+    co_return bytes;
+  }
+
+  // `fresh`: meta as txn leaves it. First what it has and txn does not change.
+  rt::Task<int> build(ghobject_t fresh) {
+    const Stays kept(meta_);
     bool there = false;
     Txn attrs;
     uint64_t size = 0;
@@ -342,7 +391,7 @@ class StagedCommit {
     if (there)
       if (int r = co_await commit_step(std::move(attrs)); r < 0) co_return r;
     std::string at;
-    for (bool first = true, more = there && !cleared; more; first = false) {
+    for (bool first = true, more = there && !kept.cleared; more; first = false) {
       Pairs p{*this, fresh};
       std::string last;
       co_await s_.read_index([&] {
@@ -429,6 +478,8 @@ class StagedCommit {
   Store& s_;
   Staged how_;
   uint64_t step_;
+  Store::StagedLeft left_;
+  uint64_t to_write_ = 0;
   bool tight_ = false;  // not much space: small transactions, and removals later
   std::vector<Txn::Op> meta_;
   std::vector<ghobject_t> removals_;

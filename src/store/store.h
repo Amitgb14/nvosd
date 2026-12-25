@@ -170,6 +170,8 @@ struct Need {
   // The PG log's part, which goes with it: an entry and the PG's info, and
   // `trimmed` entries that go away (each may leave a short one, its reqid).
   uint64_t log_keys = 0, log_bytes = 0;
+  // Blocks of Store::slack() that it may take, for Store::admit() and has_room().
+  uint64_t into_slack = 0;
   void set_log(uint64_t trimmed) {
     log_keys = 4 + std::min(3 * trimmed, 24 + trimmed / 2);  // (next to each other)
     log_bytes = 4096 + 256 * trimmed;
@@ -579,6 +581,21 @@ class Store {
   double used_ratio() const;
   // For commit_staged(): one at a time in a store.
   rt::Mutex& staged_turn();
+  // The bytes, about, that the commit_staged() calls under way have still to write, 0
+  // without one. Others leave them free. Not in fullness(): it is soon over.
+  uint64_t staged_left() const;
+  // One's part of that; given back when this goes.
+  class StagedLeft {
+   public:
+    explicit StagedLeft(Store& s) : s_(s) {}
+    ~StagedLeft() { set(0); }
+    StagedLeft(const StagedLeft&) = delete;
+    void set(uint64_t bytes);
+
+   private:
+    Store& s_;
+    uint64_t bytes_ = 0;
+  };
   // How full it is for new data, 0..1: also what the index's next pages and the
   // commits that cannot be refused need, and without what checkpoints will free.
   // At 1 nothing but small transactions and deletes goes in. As cheap.

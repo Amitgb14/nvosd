@@ -818,6 +818,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   std::shared_ptr<bool> alive = std::make_shared<bool>(true);
   bool idle_waiting = false;  // one idle_checkpoint() at most
   rt::Mutex staged_turn;      // store/staged.h
+  uint64_t staged_left = 0;
   uint64_t checkpoints = 0, replayed = 0;
   uint64_t log_waits = 0, log_wait_us = 0;  // commits that waited for log space
   int paced = 0;                            // commits waiting now
@@ -2799,7 +2800,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   }
   uint64_t slack() const { return spare() + reserve() / 2; }
   bool may_enter(Need n) const {
-    const uint64_t more = n.frees() ? 0 : slack();
+    uint64_t more = n.frees() ? 0 : slack();
+    more -= std::min(more, n.into_slack);
     n.blocks += queued.blocks;
     n.keys += queued.keys + n.log_keys;
     n.bytes += queued.bytes + n.log_bytes;
@@ -4805,6 +4807,11 @@ rt::Task<void> Store::close() {
 
 uint64_t Store::max_record() const { return impl_->max_record(); }
 rt::Mutex& Store::staged_turn() { return impl_->staged_turn; }
+uint64_t Store::staged_left() const { return impl_->staged_left; }
+void Store::StagedLeft::set(uint64_t bytes) {
+  s_.impl_->staged_left += bytes - bytes_;
+  bytes_ = bytes;
+}
 
 uint64_t Txn::record_bound() const {
   static_assert(kRecordBase >= sizeof(RecHdr) + sizeof(uint32_t) + kBlock + kInlinePerRecord);
