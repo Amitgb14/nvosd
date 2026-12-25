@@ -179,9 +179,13 @@ TEST_F(HealthTest, HealthyAgainAndBootsAfterAWhile) {
   EXPECT_EQ(wait(1), P(1, Change::kHealthy));
   EXPECT_TRUE(h.healthy());
   EXPECT_EQ(h.lasted(), 11 * S);
-  wait(14);
+  wait(14, [&] { answer(); });
   EXPECT_FALSE(h.may_boot());
-  wait(1);
+  wait(100);  // no hang, but nothing was asked
+  EXPECT_FALSE(h.may_boot());
+  wait(1, [&] { answer(100 * S); });  // nor is this one of after that time
+  EXPECT_FALSE(h.may_boot());
+  wait(1, [&] { answer(); });
   EXPECT_TRUE(h.may_boot());
   EXPECT_EQ(h.times(), 1u);
 }
@@ -216,8 +220,45 @@ TEST_F(HealthTest, ShortHangsPutTheBootOff) {
     done();
     EXPECT_FALSE(h.may_boot());
   }
-  wait(20);
+  wait(20, [&] { answer(); });
   EXPECT_TRUE(h.may_boot());
+}
+
+// It answers for 2 s and hangs for 6, in turn, with a limit of 4 s, and all that asks it
+// is a probe, a second after the last one was answered. However that falls together with
+// the looks: it has never answered for 4 s, so there is no boot. (In hung-check.sh there was.)
+TEST(HealthProbe, ShortTurnsNeverBoot) {
+  constexpr int64_t ms = 1'000'000;
+  const auto limits = Health::Limits::seconds(4, 0);
+  for (int turn = 0; turn < 8000; turn += 100)
+    for (int look = 0; look < 800; look += 100) {
+      Health h;
+      HungRule::Core c;
+      const int64_t t0 = 1'000'000;
+      int64_t sent = 0, next = t0;
+      bool was_down = false;
+      for (int64_t t = t0; t < t0 + 150'000; t += 100) {
+        // First a long one, then in turn.
+        const bool answers = t < t0 + 5000 || (t > t0 + 20'000 && (t - t0 + turn) % 8000 < 2000);
+        ++c.loops, ++c.loops;
+        if (!sent && t >= next) {
+          sent = t;
+          c.io = {t * ms, IoKind::kRead, 0, 4096};
+        }
+        if (sent && answers) {
+          c.last_answer = t * ms;
+          c.newest_answered = sent * ms;
+          c.io = {};
+          sent = 0;
+          next = t + 1000;
+        }
+        if ((t - t0) % 800 != look) continue;
+        h.look(t * ms, {c}, limits, true);
+        was_down |= !h.may_boot();
+        ASSERT_FALSE(was_down && h.may_boot()) << "turn " << turn << ", look " << look << ", after " << t - t0 << " ms";
+      }
+      ASSERT_TRUE(was_down);
+    }
 }
 
 TEST_F(HealthTest, ACoreThatStandsStill) {
@@ -842,7 +883,12 @@ TEST_P(HeldTest, IsNoticedAndGoesOn) {
     EXPECT_TRUE(kind == IoKind::kRead || std::is_sorted(order.begin(), order.end()));
     EXPECT_TRUE(co_await until([&] { return good == 1; }));
     EXPECT_TRUE(w->healthy());
-    EXPECT_TRUE(co_await until([&] { return w->may_boot(); }));
+    const auto end = rt::Clock::now() + 20s;
+    while (!w->may_boot() && rt::Clock::now() < end) {
+      EXPECT_TRUE(co_await s->probe());  // as the OSD does
+      co_await r.sleep_for(5ms);
+    }
+    EXPECT_TRUE(w->may_boot());
     EXPECT_GE(rt::Clock::now() - over, 300ms);
     EXPECT_EQ(w->times(), 1u);
     if (kind != IoKind::kRead) co_await check(*s, 9);

@@ -82,12 +82,16 @@ void HungRule::look(int64_t now, std::vector<Core> cores, int64_t late_after, bo
   cores_ = std::move(cores);
 }
 
+int64_t HungRule::newest_answered() const {
+  int64_t t = 0;
+  for (auto& c : cores_) t = std::max(t, c.newest_answered);
+  return t;
+}
+
 std::optional<HungRule::Hung> HungRule::hung(int64_t limit, int64_t flush_limit) const {
-  int64_t last = since_, newest = 0;
-  for (auto& c : cores_) {
-    last = std::max(last, c.last_answer);
-    newest = std::max(newest, c.newest_answered);
-  }
+  const int64_t newest = newest_answered();
+  int64_t last = since_;
+  for (auto& c : cores_) last = std::max(last, c.last_answer);
   std::optional<Hung> worst;
   // `io` had no answer at `known`, the last time that says something.
   auto check = [&](unsigned core, const Core::Io& io, int64_t known, Hung::Why silence, Hung::Why overtaken) {
@@ -139,9 +143,7 @@ Health::Change Health::look(int64_t now, std::vector<HungRule::Core> cores, cons
   if (!may_boot_) {
     // (A third of the time without an answer is no good sign.)
     if (l.unhealthy && rule_.hung(std::max<int64_t>(l.unhealthy / 3, 1), l.flush())) good_since_ = now;
-    // Nor just when something begins to hang again.
-    may_boot_ = now - good_since_ >= l.unhealthy &&
-                !(l.unhealthy && rule_.hung(std::max<int64_t>(l.unhealthy / 10, 1), l.flush()));
+    may_boot_ = !l.unhealthy || rule_.newest_answered() - good_since_ >= l.unhealthy;
   }
   return c;
 }

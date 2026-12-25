@@ -65,6 +65,8 @@ class HungRule {
   // Does something hang, for `limit` or longer? A flush that was overtaken may
   // take flush_limit.
   std::optional<Hung> hung(int64_t limit, int64_t flush_limit) const;
+  // When the last sent of all I/O that was answered was sent.
+  int64_t newest_answered() const;
 
  private:
   int64_t now_ = 0, since_ = 0;  // since_: nothing older counts
@@ -113,7 +115,9 @@ class Health {
   Change look(int64_t now, std::vector<HungRule::Core> cores, const Limits& l, bool cores_too);
   bool healthy() const { return healthy_; }
   // Once unhealthy, only after the device has answered for as long again: one
-  // that hangs now and then must not take the OSD up and down all the time.
+  // that hangs now and then must not take the OSD up and down all the time. That
+  // takes an answer to an I/O sent when that time was over: no hang seen is not
+  // enough, it may have just begun. So something has to ask the disk (Osd::boot_loop).
   bool may_boot() const { return may_boot_; }
   uint64_t times() const { return times_; }  // unhealthy, since the start
   const HungRule::Hung& why() const { return why_; }  // the last one
