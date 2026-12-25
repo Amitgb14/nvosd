@@ -618,6 +618,182 @@ TEST_F(StagedTest, ALargeLogStopsNobody) {
   });
 }
 
+// Recovery fills the store while large PG logs are written, as when an OSD comes back:
+// it leaves them the room they still need, waits, and goes on when they are done. (The
+// log had room when it began, and an OSD stopped 3 s later: 44 MiB had come in.)
+class StagedBesideTest : public StagedTest, public ::testing::WithParamInterface<std::pair<int, int>> {};
+TEST_P(StagedBesideTest, RecoveryLeavesTheRoom) {
+  const auto [logs, entries] = GetParam();
+  opts.log_size = 64 << 20;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    auto meta = [](int p) { return spg_t(pg_t(3 + 4 * p, 1)).make_pgmeta_oid(); };
+    int running = logs, pushed = 0, after = 0, refused = 0;
+    std::vector<int> r(logs, 1);
+    uint64_t most = 0;
+    rt::WaitGroup wg;
+    for (int p = 0; p < logs; ++p) {
+      wg.add();
+      rt::spawn_fn([&, p]() -> rt::Task<void> {
+        Staged how{meta(p), kGuard};
+        how.after_commit = [&] {
+          most = std::max(most, s->staged_left());
+          return true;
+        };
+        r[p] = co_await store::commit_staged(*s, log_txn(entries, 0, entries, "log", 1, meta(p)), how);
+        --running;
+        wg.done();
+      });
+    }
+    // Clients' data is a part of what comes; it stops by itself when there is no more room.
+    wg.add();
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      auto leave = [&] { return osd::leave_free(*s, 0.97, 5, 0); };
+      for (int i = 0; !refused && i < 100; ++i) {
+        Txn t;
+        t.write(obj("push" + std::to_string(i)), 0, bl(std::string(4 << 20, 'p')));
+        const store::Need need = co_await s->need(t);
+        std::optional<rt::Clock::time_point> until;
+        int got;
+        while ((got = co_await osd::own_room(*s, need, leave, rt::Clock::now(), &until,
+                                             [](auto d) { return rt::Reactor::current().sleep_for(d); },
+                                             std::chrono::milliseconds(500))) == -EAGAIN) {}
+        if (got == -ENOSPC) {
+          EXPECT_EQ(running, 0) << "refused for a log";
+          ++refused;
+          break;
+        }
+        EXPECT_EQ(got, 0);
+        const int c = co_await s->commit(std::move(t));
+        EXPECT_EQ(c, 0);
+        if (c) break;
+        ++(running ? pushed : after);
+      }
+      wg.done();
+    });
+    co_await wg.wait();
+    EXPECT_EQ(r, std::vector<int>(logs, 0)) << pushed << " pushes beside, " << after << " after";
+    EXPECT_GT(after, 0);
+    EXPECT_GT(most, uint64_t(entries) * 4096);
+    EXPECT_EQ(s->staged_left(), 0u);
+    co_await sound(*s);
+    co_await s->close();
+  });
+}
+INSTANTIATE_TEST_SUITE_P(LogsEntries, StagedBesideTest,
+                         ::testing::Values(std::pair{1, 7000}, std::pair{2, 3500}));
+
+// What a log still takes is left free, and is no part of what the primaries are told
+// they may send. But the store is as full as it is, and does not call itself full.
+TEST_F(StagedTest, ALogBeingWrittenIsNotFull) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    const uint64_t leave = osd::leave_free(*s, 0.97, 4, 0), share = osd::room_share(*s, 0.97, 4);
+    const double fullness = s->fullness();
+    EXPECT_EQ(share, osd::room_share(fullness, 0.97, s->data_size(), s->slack(), 4));
+    {
+      Store::StagedLeft a(*s), b(*s);
+      a.set(100 << 20);
+      b.set(30 << 20);
+      b.set(20 << 20);
+      EXPECT_EQ(osd::leave_free(*s, 0.97, 4, 0), leave + (120 << 20));
+      EXPECT_NEAR(double(osd::room_share(*s, 0.97, 4)), double(share) - double(120 << 20) / 16, 16);
+      EXPECT_EQ(s->fullness(), fullness);
+      EXPECT_TRUE(osd::has_usual_room(*s, 0.97, 4));
+      a.set(uint64_t(1) << 40);  // more than there is
+      EXPECT_EQ(osd::room_share(*s, 0.97, 4), 0u);
+      EXPECT_TRUE(osd::has_usual_room(*s, 0.97, 4));
+    }
+    EXPECT_EQ(osd::leave_free(*s, 0.97, 4, 0), leave);
+    EXPECT_EQ(osd::room_share(*s, 0.97, 4), share);
+    co_await s->close();
+  });
+}
+
+// What the change does not touch is written anew as well, so it counts; what it removes does not.
+TEST_F(StagedTest, WhatStaysCountsToo) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    auto keys = [](int from, int to) {
+      std::map<std::string, ceph::bufferlist> kv;
+      for (int i = from; i < to; ++i) kv["k" + std::to_string(10000 + i)] = bl(std::string(2000, 'x'));
+      return kv;
+    };
+    for (int i = 0; i < 6000; i += 200) {  // 12 MB, in steps that are no large ones
+      Txn t;
+      t.omap_setkeys(kMeta, keys(i, i + 200));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    for (bool clear : {false, true}) {
+      Txn t;
+      if (clear) t.omap_clear(kMeta);
+      t.omap_setkeys(kMeta, keys(5000, 7000));  // 1000 of them are there: 5000 stay
+      uint64_t first = 0;
+      Staged how = staged();
+      how.after_commit = [&] {
+        if (!first) first = s->staged_left();
+        return true;
+      };
+      EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), how), 0);
+      EXPECT_GT(first, 3u * (clear ? 2000 : 7000) * 2000);
+      EXPECT_LT(first, 3u * (clear ? 2000 : 7000) * 2200);
+      EXPECT_EQ(s->staged_left(), 0u);
+    }
+    co_await s->close();
+  });
+}
+
+// The PG's log is written again for the next interval, and then the PG goes, all while
+// the first is still written: each gives back what it counted, once. So does one for
+// which there is no room, and one that is no log.
+TEST_F(StagedTest, WhatIsLeftIsGivenBackOnce) {
+  opts.log_size = 64 << 20;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    osd::PgCommits c;
+    std::vector<int> r;
+    std::vector<uint64_t> left;
+    auto log = [&](int entries) {
+      c.start(kPg, true, [&, t = log_txn(entries, 0, entries, "log")]() mutable -> rt::Task<void> {
+        Staged how = staged();
+        how.after_commit = [&] {
+          left.push_back(s->staged_left());
+          return true;
+        };
+        const int got = co_await c.commit_large(*s, kPg, std::move(t), how);
+        r.push_back(got);
+      });
+    };
+    log(3500);
+    log(4000);
+    c.start(kPg, false, [&]() -> rt::Task<void> {
+      Txn t;
+      t.remove(kMeta);
+      const int got = co_await s->commit(std::move(t));
+      r.push_back(got);
+    });
+    while (r.size() < 3) co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(r, (std::vector<int>{0, 0, 0}));
+    EXPECT_FALSE(left.empty());
+    for (uint64_t l : left) EXPECT_LT(l, 256u << 20);  // (never below 0)
+    EXPECT_FALSE(s->lookup(kMeta));
+    EXPECT_EQ(s->staged_left(), 0u);
+    // Full: refused, as before.
+    for (int i = 0;; ++i) {
+      Txn t;
+      t.write(obj("fill" + std::to_string(i)), 0, bl(std::string(4 << 20, 'f')));
+      if (co_await s->commit(std::move(t)) != 0) break;
+    }
+    EXPECT_EQ(co_await store::commit_staged(*s, log_txn(7000, 0, 7000, "log"), staged()), -ENOSPC);
+    EXPECT_EQ(s->staged_left(), 0u);
+    Txn large;
+    large.write(obj("large"), 0, bl(std::string(20 << 20, 'l')));
+    EXPECT_LT(co_await store::commit_staged(*s, std::move(large), staged()), 0);
+    EXPECT_EQ(s->staged_left(), 0u);
+    co_await s->close();
+  });
+}
+
 // While one PG's large log is written, the PG's writes wait. Others, that fill the
 // store meanwhile, must leave the room for them.
 TEST_F(StagedTest, OthersLeaveRoomForThoseThatWait) {
@@ -775,6 +951,7 @@ TEST_P(StagedTurnTest, GivenBack) {
     co_await wg.wait();
     setrlimit(RLIMIT_FSIZE, &before);
     EXPECT_TRUE(s->staged_turn().idle());
+    EXPECT_EQ(s->staged_left(), 0u);
     const std::vector<int> want = how_ends == 0   ? std::vector<int>{0, -E2BIG, -ECANCELED, 0, 0}
                                   : how_ends == 1 ? std::vector<int>(5, -ESHUTDOWN)
                                                   : std::vector<int>(5, -EIO);

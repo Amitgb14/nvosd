@@ -2559,8 +2559,8 @@ void Osd::say_full() {
 int32_t Osd::room_result(spg_t pgid) {
   // A PG log waits: new shares would keep it out. What was promised before counts on.
   if (pg_commits_.short_of_room()) return room_to_result(0);
-  const uint64_t share = room_share(store_->fullness(), nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio),
-                                    store_->data_size(), store_->slack(), pgs_.size());
+  const uint64_t share =
+      room_share(*store_, nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio), pgs_.size());
   promises_.told(pgid, share, rt::Clock::now());
   return room_to_result(share);
 }

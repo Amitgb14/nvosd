@@ -900,6 +900,7 @@ TEST(OwnRoom, ACheckpointThatIsDueIsNoWantOfRoom) {
   struct Store {
     int asked = 0;
     bool room = false;
+    uint64_t staged_left() const { return 0; }
     bool has_room(const nvosd::store::Need&) const { return room; }
     nvosd::rt::Task<int> admit(nvosd::store::Need) {
       room = ++asked == 3;
@@ -922,6 +923,7 @@ TEST(OwnRoom, ACheckpointThatIsDueIsNoWantOfRoom) {
 TEST(OwnRoom, FullIsRefusedInTheEnd) {
   struct Store {
     int asked = 0;
+    uint64_t staged_left() const { return 0; }
     bool has_room(const nvosd::store::Need&) const { return false; }
     nvosd::rt::Task<int> admit(nvosd::store::Need) { ++asked; co_return -ENOSPC; }
   } s;
@@ -937,6 +939,59 @@ TEST(OwnRoom, FullIsRefusedInTheEnd) {
   r.run();
   EXPECT_EQ(got, -ENOSPC);
   EXPECT_EQ(s.asked, tries);  // each time: what it frees counts
+  EXPECT_EQ(now, t0 + nvosd::osd::kPromised);
+}
+
+// While only a PG log that is being written is in the way, the wait does not run out,
+// however long that takes: then there is room. If the store is full besides, or once
+// the log has taken it all, it is refused after its 4 s, counted from then.
+TEST(OwnRoom, ALogThatIsWrittenIsWaitedFor) {
+  for (uint64_t free : {100, 0}) {  // blocks when the log is done
+    struct Store {
+      uint64_t free = 100, log = 0;
+      uint64_t staged_left() const { return log * 4096; }
+      bool has_room(const nvosd::store::Need& n) const { return n.blocks <= free; }
+      nvosd::rt::Task<int> admit(nvosd::store::Need n) { co_return has_room(n) ? 0 : -ENOSPC; }
+    } s;
+    s.log = 200;
+    auto now = t0;
+    const auto done = t0 + std::chrono::seconds(60);
+    std::optional<Room::Time> until;
+    nvosd::store::Need need;
+    need.blocks = 10;
+    int got = 0;
+    nvosd::rt::Reactor r;
+    nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
+      auto sleep = [&](auto d) {
+        now += d;
+        if (now >= done) s.log = 0, s.free = free;
+        return r.sleep_for(d / 1000);
+      };
+      auto leave = [&] { return s.staged_left() + 5 * 4096; };
+      while ((got = co_await nvosd::osd::own_room(s, need, leave, now, &until, sleep)) == -EAGAIN) {}
+    });
+    r.run();
+    EXPECT_EQ(got, free ? 0 : -ENOSPC);
+    EXPECT_EQ(now, free ? done : done + nvosd::osd::kPromised);
+  }
+}
+TEST(OwnRoom, FullBesidesTheLogIsRefused) {
+  struct Store {
+    uint64_t staged_left() const { return 1 << 20; }
+    bool has_room(const nvosd::store::Need&) const { return false; }
+    nvosd::rt::Task<int> admit(nvosd::store::Need) { co_return -ENOSPC; }
+  } s;
+  auto now = t0;
+  std::optional<Room::Time> until;
+  int got = 0;
+  nvosd::rt::Reactor r;
+  nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
+    auto sleep = [&](auto d) { now += d; return r.sleep_for(d / 1000); };
+    auto leave = [&] { return s.staged_left(); };
+    while ((got = co_await nvosd::osd::own_room(s, nvosd::store::Need(), leave, now, &until, sleep)) == -EAGAIN) {}
+  });
+  r.run();
+  EXPECT_EQ(got, -ENOSPC);
   EXPECT_EQ(now, t0 + nvosd::osd::kPromised);
 }
 

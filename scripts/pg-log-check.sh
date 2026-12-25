@@ -216,8 +216,6 @@ fresh() {
 # A client beside step $1: 60 MiB for each of 8 cores, then writes of 4 KiB until
 # beside_end. None may be dropped for want of room, and no OSD may say it is full
 # (the monitor's log has that, also if it was short; the OSDs' logs do not).
-# Not beside "primary": what recovery brings then can take the room that the PG log
-# needs, and the OSD stops, before #98 too (#126).
 said_full() {
   local l
   l=$(podman logs nvosd-mon 2>&1) && [[ $l == *osdmap* ]] || return 1
@@ -259,9 +257,11 @@ fi
 if [[ $WHAT == all || $WHAT == primary ]]; then
   stop "$X"
   py make primary 7000 || fail "writes"
-  affinity "$X"
+  beside_begin primary
+  affinity "$X"  # also for the client beside it: its writes ask the store with the large log
   start "$X"
   wait_clean primary; large "$X" primary
+  beside_end primary
   scrub primary
   py check primary 7000 || fail "primary: objects"
   ok "a primary that missed 7000 writes"

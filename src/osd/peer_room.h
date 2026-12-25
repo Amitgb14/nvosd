@@ -71,6 +71,13 @@ inline uint64_t room_share(double fullness, double failsafe, uint64_t size, uint
   return left <= 0 ? 0 : uint64_t(left) / (4 * std::max<size_t>(1, pgs));
 }
 
+// Of a store as it is. What a PG log that is being written still takes is not to be had.
+template <typename Store>
+uint64_t room_share(const Store& s, double failsafe, size_t pgs) {
+  const double log = double(s.staged_left()) / double(std::max<uint64_t>(1, s.data_size()));
+  return room_share(s.fullness() + log, failsafe, s.data_size(), s.slack(), pgs);
+}
+
 // Whether a store has room for usual writes. If not, the OSD is full. Not by
 // Store::has_room(): that is for now, and there may be much more after the next
 // checkpoint.
@@ -147,10 +154,12 @@ class Promises {
 };
 
 // What all others leave free in a store for the writes that its PGs' primaries
-// send: one usual write from every PG, and what they were promised.
+// send: one usual write from every PG, and what they were promised. And for a large PG
+// log, while one is written (store/staged.h): its commit cannot be refused either.
 template <typename Store>
 uint64_t leave_free(const Store& s, double failsafe, size_t pgs, uint64_t promised) {
-  return uint64_t((1 - room_end(failsafe, s.data_size(), s.slack(), pgs)) * double(s.data_size())) + promised;
+  return uint64_t((1 - room_end(failsafe, s.data_size(), s.slack(), pgs)) * double(s.data_size())) + promised +
+         s.staged_left();
 }
 // The need of a write that leaves so many bytes free.
 template <typename Need>
@@ -163,14 +172,19 @@ Need beside(Need n, uint64_t bytes) {
 // -EAGAIN: it has waited, look again; -ENOSPC. The store makes what room it can at
 // each try (a checkpoint that is due is no want of room). Promises run out, so it
 // waits for those as well, but not longer than one counts (*until): new ones come
-// all the time.
+// all the time. A PG log that is being written ends soon: while only that is in the way,
+// none of the time counts.
 template <typename Store, typename Need, typename Leave, typename Sleep>
 rt::Task<int> own_room(Store& s, const Need& need, Leave leave, std::chrono::steady_clock::time_point now,
                        std::optional<std::chrono::steady_clock::time_point>* until, Sleep sleep,
                        std::chrono::milliseconds wait = kPromised) {
-  const Need all = beside(need, leave());
-  if (s.has_room(all)) co_return 0;
-  const int r = co_await s.admit(all);
+  const uint64_t free = leave(), log = std::min(free, s.staged_left());
+  if (s.has_room(beside(need, free))) co_return 0;
+  const int r = co_await s.admit(beside(need, free - log));
+  if (r == 0 && log) {
+    until->reset();
+    co_await sleep(std::chrono::milliseconds(50));
+  }
   if (r != -ENOSPC) co_return r == 0 ? -EAGAIN : r;
   if (!*until) *until = now + wait;
   if (now >= **until) co_return -ENOSPC;

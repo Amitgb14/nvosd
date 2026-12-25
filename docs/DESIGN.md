@@ -29,7 +29,7 @@ in `bench/results/`.
 | Client capabilities | cephx caps enforced as `ceph-osd` does | Every client op is checked against its key's osd caps with Ceph's `OSDCap` (`src/osd/op_caps.cc`); refused ops get EPERM, and caps that are missing or do not parse allow nothing. Stricter than `ceph-osd` here: a grant with an object prefix never allows a listing, whatever locator key the client sends; a client's id must be its ticket's; op codes that neither read nor write need a write cap; caps followed by other bytes count as broken. A connection keeps the caps it was opened with, as with classic OSDs. Whatever the caps, a client cannot reach a PG's own object (empty name), write at a snapshot or over a clone, answer a notify through another object, or use another client's id. Whether a message writes is decided by its ops, never by `CEPH_OSD_FLAG_WRITE`, also for duplicates, scrub and a full store. Classes must be in `osd_class_load_list`, read when the first class is called: a change needs a restart. |
 | Fencing | Blocklisted clients refused as `ceph-osd` does | Every client op is checked against the OSD map's blocklist (address and nonce, whole address, range) and refused with EBLOCKLISTED (`src/osd/fence.h`): when it comes, and once more just before its write gets its place in the PG log. Ops that wait in between (for a map, their PG, an object, a scrub) are marked when a map with the entry comes, and stay refused if the entry is removed or expires while they wait; `ceph-osd` would run them then. What was under way before is ordered before anything of the new owner, whose ops carry the epoch of the map with the entry and wait until the OSD has it. Listings are refused too. Blocklisted clients' watches are dropped. Clients are known by the address they give themselves (`IP:0/nonce`, the same after a reconnect), as in `ceph-osd`: in watches, locks, for object classes and in the blocklist. It is the client's word: one that lies can dodge the blocklist, or take a lock in another client's name, so that breaking the lock fences that one; with the address `IP:0/0` even every client on that IP, as such an entry stands for the whole address. Fencing stops clients that do not know they have lost their lock, not hostile ones: take away their key for that. Upgrading from a build without it: "Fencing after an upgrade". The capabilities' network check goes by the socket's address. |
 | Placement | CRUSH as classic OSDs | `crush_location` and `osd_crush_update_on_start` honoured at start, so a restarted OSD stays where it was put. |
-| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (19), msgr2 against misbehaving peers and its sessions (12), messages between OSDs while connections are cut (31), client capabilities and what no client may do (37), fencing (20), OSD placement and full state (14), the room in replicas' stores (49, with a real store filled by many primaries), the order of writes dropped for want of room (6, with a model of the clients), heartbeats (8), booting (20), objects as recovery sends them, and into a full store (27), which reply answers which recovery or scrub request (20), which OSD an object is pulled from, when again, and the order of a backfill (30), a backfill while clients write, delete and make objects again (7), the order of ops that wait or start again (38), when a PG's old copies go (15), what comes for a PG while its copy is removed, also from a full store (15), scrub's comparison and chunks (9) and store (138: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, stores filled to the end, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/caps-check.sh` (client capabilities), `scripts/fence-check.sh` (blocklisted clients), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
+| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (19), msgr2 against misbehaving peers and its sessions (12), messages between OSDs while connections are cut (31), client capabilities and what no client may do (37), fencing (20), OSD placement and full state (14), the room in replicas' stores (52, with a real store filled by many primaries), the order of writes dropped for want of room (6, with a model of the clients), heartbeats (8), booting (20), objects as recovery sends them, and into a full store (27), which reply answers which recovery or scrub request (20), which OSD an object is pulled from, when again, and the order of a backfill (30), a backfill while clients write, delete and make objects again (7), the order of ops that wait or start again (38), when a PG's old copies go (15), what comes for a PG while its copy is removed, and PG logs that wait for room (32), scrub's comparison and chunks (9) and store (138: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, stores filled to the end, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/caps-check.sh` (client capabilities), `scripts/fence-check.sh` (blocklisted clients), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
 | Memory allocator | Not specified | tcmalloc, as `ceph-osd` uses. |
 
 | Milestone | State |
@@ -698,8 +698,8 @@ and the other replicas have the write by then. Hence:
 - **Logged writes**: a replica commits what its primary has logged at once, from
   the spare part and half of the reserve. Nothing waits for room there. So that it
   is there, all else that brings data leaves free one usual write from every PG, and
-  the shares that this core told the primaries in the last 4 s (the 2 s that one
-  counts, and the way there): the store's own clients, what recovery and backfill
+  the shares that this core told the primaries in the last 4 to 5 s (the 2 s that one
+  counts, and the way there; kept by the second): the store's own clients, what recovery and backfill
   push or pull, and a repair (`Osd::leave_free()`). A pushed object without that room
   is refused, as below. Without other PGs' writes a store fills up to 97%; one of
   1 GiB per core up to 78% with 50 or 100 PGs, one of 10 GiB with 100 PGs up to 96%.
@@ -885,6 +885,14 @@ keep that rule, and do it in several (`src/store/staged.h`):
 - *A crash* leaves the old log or the new one, with the info, missing set and
   objects that belong to it. What is left under the other name goes at the next
   start. Without space it is refused in step 1, and the old log is there.
+- *Others beside it*: from when such a log begins until it ends, or is given up, what
+  it still has to write counts as three times its bytes (`Store::staged_left()`), and
+  clients, recovery and repair leave that free. It is off the shares that primaries
+  are told, too. They wait for it, and that wait does not run out: only when there is
+  no room besides the log are they refused after 4 s. It is no part of
+  `Store::fullness()`, so the OSD does not say it is full for it. If the share is
+  nothing for that time, a write that must not wait (FULL_TRY) gets ENOSPC. Before,
+  recovery could take the room of a log that had enough when it began.
 - *A full store* (#126): nothing is kept free for the second log. It takes room beside
   the first, with the list of divergent objects, and for twice the index as it then is
   (what the store keeps for a checkpoint). That is much more than the log: 6000 divergent
@@ -894,7 +902,7 @@ keep that rule, and do it in several (`src/store/staged.h`):
   or 16 and more. 10,000 entries with names of 2 KiB fit in one record of the default
   store log.
 - *What it leaves free*: the store's slack, and what this core has promised to other primaries
-  in the last 4 s (`Staged::leave`), a usual write for each at least. A replica must commit what its primary has logged, and takes it from there: the
+  in the last 4 to 5 s (`Staged::leave`), a usual write for each at least. A replica must commit what its primary has logged, and takes it from there: the
   OSD stopped when the second log had used it up. So a log that can wait is refused with a
   little more space free than it would fit in, also if it goes in one record. The switch, the
   removals, and what takes a log's place when its PG is removed may take the slack. It does
@@ -906,8 +914,18 @@ keep that rule, and do it in several (`src/store/staged.h`):
   minute, and at the end. Nothing in memory goes back for it: to all others it is a
   commit that takes long, and what counts as on the disk is only told after a commit. The
   PG's later transactions wait behind it, so a new interval gives it no more time. The OSD
-  says that it is full once that takes 7 s (OSD_FULL), so clients stop filling it. Only logs of 1 MiB
-  and more wait, and only for space; any other commit that fails stops the OSD.
+  says that it is full once that takes 7 s (OSD_FULL), so clients stop filling it. A PG log
+  waits only for space; any other commit that fails stops the OSD.
+- *Smaller logs* (#140): those below 1 MiB, from some 16 KiB up, wait in the same way. When an
+  OSD comes back, many PGs write theirs at once: on a full core of 256 MiB, 96 of 100 such
+  logs were refused. They may take half of the store's slack at once, and all of it
+  with the last try at the end of the 2 minutes. Nothing is reserved for them, and none is
+  written in several steps for want of space. What is smaller is a few entries, and
+  stops the OSD if there is no room for it, as before.
+- *The primaries hear it at once*: when the first log of a core starts to wait, the core sends
+  the primary of each of its other PGs an answer without a write that says "full". One that
+  had written nothing for some time would else send one more write by a share that no promise
+  covers any more. Older builds take it as the answer that it is.
 - *Why not for ever*: a PG is active once all its OSDs have the log. An OSD that is up and
   waits keeps the PG out of service on all of them; one that is down does not. So at the
   end it says why, has itself marked down, and stops.
@@ -947,8 +965,8 @@ keep that rule, and do it in several (`src/store/staged.h`):
   256 MiB was refused at 51% full.) 7600 such objects then need 93% of that core.
 - *Order*: the PG's later transactions wait until it is done (`PgCommits`);
   other PGs go on. What waits counts for the store's room as if it were being
-  committed (`Store::announce()`), or others would take it. Not behind a PG log of 1 MiB
-  and more: that would have to leave the room free, and while it waits for some, so would the
+  committed (`Store::announce()`), or others would take it. Not behind a PG log
+  that may wait: that would have to leave the room free, and while it waits for some, so would the
   deletes that make it.
 - *Formats*: none changes. An older build reads the log, old or new. It ignores
   a half made one, which takes space until a newer build starts. Only when an OSD
