@@ -17,6 +17,8 @@
 
 #include <functional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "rt/task.h"
 #include "store/store.h"
@@ -32,6 +34,17 @@ struct Staged {
   std::function<void()> begins = {};
   // For tests: false: in several, also when one would do.
   bool try_whole = true;
+  // The switch is done, and there is no space to remove a single object more: true
+  // once that is to be tried again. (Not set, or false: -ENOSPC. All is not as before
+  // then: the next start goes on with the removals.) It keeps its turn meanwhile.
+  std::function<rt::Task<bool>()> again = {};
+  // If set: leaves free what the store keeps for commits that nobody can refuse any more
+  // (Store::slack()), and so many bytes besides, asked at each step; in one or in several.
+  // -ENOSPC before it takes that. For a PG log, which can wait. (The switch and the removals
+  // may take it.)
+  std::function<uint64_t()> leave = {};
+  // For tests: true: the store has no space for the next step of the removals.
+  std::function<bool()> refuse_removal = {};
 };
 
 // Whether txn may be too large for one record, and has to go through
@@ -41,7 +54,7 @@ bool too_large(const Store& s, const Txn& txn);
 // Like Store::commit(), all or nothing. Nobody else may change txn's objects
 // until it returns (commits called before may still run: it lets them finish).
 // First it is tried in one, as Store::commit() does: what that takes is never
-// refused here. Else, with nothing changed: -E2BIG, if what is left of txn
+// refused here (but see Staged::leave). Else, with nothing changed: -E2BIG, if what is left of txn
 // without changes to meta's omap and removals is too large still, or a single
 // value is; or -ENOSPC.
 // Those that go in several take turns, one at a time in a store: the space for
@@ -53,5 +66,12 @@ rt::Task<int> commit_staged(Store& s, Txn txn, Staged how);
 // long as its meta is there without the guard: an older build may have made
 // the PG again, or removed it, since. Then the list goes, and nothing else.
 rt::Task<int> recover_staged(Store& s);
+
+// Several transactions as one, in their order, less all that they do to meta's omap
+// keys in `ranges` ([first, last)): these are removed. edit: called for each other
+// pair they set there, and may change it.
+Txn join_without(std::vector<Txn> txns, const ghobject_t& meta,
+                 const std::vector<std::pair<std::string, std::string>>& ranges,
+                 const std::function<void(const std::string&, ceph::bufferlist&)>& edit = {});
 
 }  // namespace nvosd::store

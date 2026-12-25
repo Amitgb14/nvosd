@@ -321,7 +321,7 @@ void PG::dispatch(PeeringCtx& ctx) {
   for (auto& [osd, msgs] : ctx.message_map)
     for (auto& m : msgs) osd_.send_to_osd(osd, m);
   ctx.message_map.clear();
-  if (!ctx.transaction.empty()) osd_.queue_transaction(*this, std::move(ctx.transaction));
+  if (!ctx.transaction.empty()) osd_.queue_transaction(*this, std::move(ctx.transaction), {}, nullptr, true);
   ctx.reset_transaction();
 }
 
@@ -346,8 +346,23 @@ void PG::prepare_write(pg_info_t& info, pg_info_t& last_written_info,
   std::map<std::string, ceph::bufferlist> km;
   std::string key_to_remove;
   auto i0 = std::chrono::steady_clock::now();
+  // While a waiting log is gone from the disk (LogWait) and the copy goes, the info says that
+  // there is none, however often it is written: after a crash the PG would be taken for one
+  // that knows what it misses. If a new interval ends the removal, all of the log in memory
+  // is written again once the PG is on this OSD: else nobody needs it, and it could wait for
+  // room, and stop the OSD, for nothing. (Not once the PG's object is removed: that would make it again.)
+  std::optional<pg_info_t> no_log;
+  if (log_dropped_ && !deleted_ && !ps_.is_deleting() && (ps_.is_up(whoami_) || ps_.is_acting(whoami_))) {
+    log_dropped_ = false;
+    pglog.mark_log_for_rewrite();
+    last_written_info = pg_info_t();  // the info goes with it, all of it
+    dirty_info = true;
+  } else if (log_dropped_) {
+    no_log = info;
+    no_log->log_tail = no_log->last_update;
+  }
   if (dirty_big_info || dirty_info) {
-    int r = prepare_info_keymap(osd_.cct(), &km, &key_to_remove, get_osdmap_epoch(), info,
+    int r = prepare_info_keymap(osd_.cct(), &km, &key_to_remove, get_osdmap_epoch(), no_log ? *no_log : info,
                                 last_written_info, past_intervals, dirty_big_info,
                                 need_write_epoch, true, nullptr, this);
     ceph_assert(r == 0);

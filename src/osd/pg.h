@@ -116,6 +116,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // Commits of this PG not yet complete (flushes wait for 0).
   int inflight_commits() const { return inflight_; }
   void commit_started() { ++inflight_; }
+  void log_dropped() { log_dropped_ = true; }
   void commit_finished();
 
   // ---- replication, primary side
@@ -438,6 +439,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   int placing_ = 0;  // stores of pushes that have, or may have, an object under another name
   uint64_t renew_gen_ = 0, readable_gen_ = 0;
   bool flush_waiting_ = false;
+  bool log_dropped_ = false;  // the log on the disk went, the one in memory did not
   bool deleted_ = false;
   StrayOrders stray_orders_;
   bool new_blocklist_ = false;  // a map since the last activate_map() had entries

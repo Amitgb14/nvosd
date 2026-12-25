@@ -1,5 +1,6 @@
 #include "osd/osd.h"
 
+#include <array>
 #include <charconv>
 #include <iostream>
 #include <sstream>
@@ -39,6 +40,7 @@
 #include "osd/pg.h"
 #include "osd/push.h"
 #include "osd/reply_size.h"
+#include "osd/short_note.h"
 #include "store/ceph_txn.h"
 #include "store/staged.h"
 
@@ -173,6 +175,10 @@ rt::Task<int> Osd::mount(std::string* err) {
       if (!maps_.empty()) map_ = maps_.rbegin()->second;
     }
   }
+  if (co_await noted_short(*store_)) {
+    short_ = true;
+    ++sh_.short_cores;
+  }
   auto st = store_->stats();
   std::ostringstream line;  // one write: the cores mount at once
   line << "store" << (sh_.nshards > 1 ? " shard " + std::to_string(shard_) : std::string())
@@ -237,6 +243,7 @@ rt::Task<void> Osd::memory_loop() {
 
 void Osd::run(net::TcpListener* listener) {
   rt::spawn(memory_loop());
+  rt::spawn(room_loop());
   load_pgs();
   if (shard_ == 0) {
     mon_->subscribe_osdmap(map_ ? map_->get_epoch() + 1 : 0);  // a new map is answered with a boot
@@ -554,7 +561,7 @@ void Osd::after_map_core0() {
   sh_.sessions.trim([this](int osd, const entity_addr_t& a) {
     return map_->is_up(osd) && map_->get_cluster_addrs(osd).contains(a);
   });
-  if (boot_.should_boot()) send_boot();
+  if (boot_.should_boot() && may_boot()) send_boot();
   if (pg_temp_dirty_) send_pg_temp();
   // Not recorded yet: ask again (the monitors may have dropped it).
   if (up_ && map_->get_up_thru(cfg_.whoami) < up_thru_wanted_)
@@ -623,7 +630,7 @@ void Osd::send_boot() {
 rt::Task<void> Osd::boot_loop() {
   auto state = [this] {
     return BootRetry::State{.up = up_, .leaving = boot_.leaving() || stopping_, .have = map_ ? map_->get_epoch() : 0,
-                            .may_boot = map_ && map_->exists(cfg_.whoami) && !map_->is_noup(cfg_.whoami)};
+                            .may_boot = map_ && map_->exists(cfg_.whoami) && !map_->is_noup(cfg_.whoami) && may_boot()};
   };
   while (!stopping_) {
     if (boot_retry_.ask(state(), rt::Clock::now()))
@@ -829,7 +836,9 @@ rt::Task<void> Osd::report_loop() {
     }
     r.store = store_->stats();
     r.pgs = pgs_.size();
-    r.room = has_usual_room();
+    // (Not at once for a log that waits: it may wait only for shares to run out, and
+    // the full flag stops the clients of all OSDs.)
+    r.room = has_usual_room() && !pg_commits_.short_of_room(kPromised + std::chrono::seconds(3));
     r.valid = true;
     std::lock_guard l(sh_.report_lock);
     sh_.reports[shard_] = std::move(r);
@@ -1292,15 +1301,99 @@ PG* Osd::create_pg(const PGCreateInfo& ci) {
   return raw;
 }
 
+struct Osd::PgTxn {
+  spg_t pgid;
+  store::Txn txn;
+  uint64_t bytes = 0;  // only a large one gets -E2BIG
+  std::array<Context*, 2> contexts{};  // on_applied, on_commit; or null
+  std::function<void(int)> refused;
+};
+
+// It is in the store, or was refused.
+void Osd::txn_done(PgTxn& t, int r) {
+  auto finished = [&] {
+    if (auto it = pgs_.find(t.pgid); it != pgs_.end()) it->second->commit_finished();
+  };
+  if (r == -ESHUTDOWN && stopping_) {  // too late: nothing was changed, and nobody is told
+    for (Context* c : t.contexts) delete c;
+    return;
+  }
+  if (t.refused && (r == -E2BIG || r == -ENOSPC)) {
+    for (Context* c : t.contexts) delete c;
+    finished();
+    t.refused(r);
+    return;
+  }
+  if (r < 0) {
+    std::cerr << "pg " << t.pgid << ": store commit failed: " << cpp_strerror(r);
+    if (r == -E2BIG)
+      std::cerr << ": a transaction of up to " << t.bytes << " bytes, of which one record of this store's log takes "
+                << store_->max_record();
+    std::cerr << std::endl;
+    ceph_abort_msg("store commit failed");
+  }
+  for (Context* c : t.contexts)
+    if (c) c->complete(0);
+  finished();
+}
+
+LogWait Osd::log_wait(spg_t pgid, std::optional<store::Need>* need) {
+  LogWait w;
+  w.limit = cfg_.log_wait;
+  w.need = need;
+  w.stopping = [this] { return stopping_; };
+  w.removing = [this, pgid] {
+    PG* pg = find_pg(pgid);
+    return pg && pg->ps().is_deleting();
+  };
+  w.dropped = [this, pgid] {
+    if (PG* pg = find_pg(pgid)) pg->log_dropped();
+  };
+  // Not leave_free(): that has one write from every PG in it, and clients fill a store up to
+  // there. Only what primaries may send by a share they were told: in 4 s that is over.
+  w.leave = [this] { return promises_.may_come(rt::Clock::now()); };
+  w.say = [pgid](const std::string& what) { std::cerr << "pg " + stringify(pgid) + ": " + what + "\n" << std::flush; };
+  return w;
+}
+
+// need: of the log. None: that is in, and removals that belong to it are left.
+rt::Task<void> Osd::stop_short(spg_t pgid, std::optional<store::Need> need) {
+  std::cerr << "pg " + stringify(pgid) + (need ? ": still no room for its PG log" : ": still no room to remove what its PG log has as removed") +
+                   ": this OSD stops, so that the PG's others go on without it" +
+                   (need ? ". It does not boot again before there is room\n" : ". The next start goes on with that\n") << std::flush;
+  int r = 0;
+  if (need) r = co_await note_short(*store_, pgid, *need);
+  if (r < 0)
+    std::cerr << "pg " + stringify(pgid) + ": cannot note that in the store: " + cpp_strerror(r) + "\n" << std::flush;
+  // Or its peers take some 20 s to find out.
+  auto down = std::make_shared<rt::Event>();
+  Osd* c0 = &core0();
+  c0->post([this, c0, down] {
+    rt::spawn_fn([this, c0, down]() -> rt::Task<void> {
+      co_await c0->mark_down();
+      post([down] { down->set(); });
+    });
+  });
+  co_await down->wait();
+  if (stopping_) co_return;  // by hand
+  if (cfg_.on_stop_short) {
+    cfg_.on_stop_short();
+    co_return;
+  }
+  ceph_abort_msg("no room for a PG log");
+}
+
 void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<void(int)> refused,
-                            const store::Need* need) {
+                            const store::Need* need, bool peering) {
   Context* on_applied_sync = t.get_on_applied_sync();
-  Context* on_applied = t.get_on_applied();
-  Context* on_commit = t.get_on_commit();
+  auto job = std::make_shared<PgTxn>();
+  job->pgid = pg.pgid();
+  job->refused = std::move(refused);
+  job->contexts = {t.get_on_applied(), t.get_on_commit()};
   // While it waits for a large one of its PG, others must not take its room.
   std::shared_ptr<void> expected;
-  if (pg_commits_.waits(pg.pgid())) expected = store_->announce(need ? *need : store::need_at_most(t));
-  store::Txn txn;
+  if (pg_commits_.waits(pg.pgid()) && !pg_commits_.log_runs(pg.pgid())) expected = store_->announce(need ? *need : store::need_at_most(t));
+  store::Txn& txn = job->txn;
   std::string err;
   auto tr0 = ceph::mono_clock::now();
   int tr = store::from_ceph(t, &txn, &err);
@@ -1317,58 +1410,82 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
   auto ss0 = ceph::mono_clock::now();
   // Ceph's on_applied_sync: when readers see it (the store's index), which
   // lets a caller order the next transaction on the object after it.
-  if (on_applied_sync)
-    txn.on_applied = [c = std::exchange(on_applied_sync, nullptr)] { c->complete(0); };
+  if (on_applied_sync) txn.on_applied = [c = on_applied_sync] { c->complete(0); };
   // Peering can write a whole PG log: too large for one record of the store's.
   // (A bound: large pushes come here too, and are then committed as any other.)
-  const bool large = store::too_large(*store_, txn);
-  auto commit = [this, pgid, large, meta = pg.pgmeta_oid(), txn = std::move(txn), on_applied_sync, on_applied,
-                 on_commit, refused = std::move(refused)]() mutable -> rt::Task<void> {
+  const uint64_t bound = txn.record_bound();
+  const bool large = bound > store_->max_record(), log = is_large_log(bound, peering);
+  if (large) job->bytes = bound;
+  auto commit = [this, pgid, large, log, meta = pg.pgmeta_oid(), job]() -> rt::Task<void> {
     auto t0 = ceph::mono_clock::now();
     int r;
-    const uint64_t bytes = large ? txn.record_bound() : 0;  // (only a large one gets -E2BIG)
-    if (large) {
+    if (large || log) {
       bool several = false;
       store::Staged how{meta, std::string(infover_key)};
-      how.begins = [&] {
-        several = true;
-        std::cout << "pg " + stringify(pgid) + ": a PG log of up to " + std::to_string(bytes >> 20) +
-                         " MiB, written in several transactions\n" << std::flush;
+      how.begins = [&, bytes = job->txn.record_bound()] {
+        if (!std::exchange(several, true))
+          std::cout << "pg " + stringify(pgid) + ": a PG log of up to " + std::to_string(bytes >> 20) +
+                           " MiB, written in several transactions\n" << std::flush;
       };
-      r = co_await pg_commits_.commit_large(*store_, pgid, std::move(txn), how);
+      if (log) {
+        std::optional<store::Need> takes;
+        r = co_await pg_commits_.commit_log(*store_, pgid, std::move(job->txn), how, log_wait(pgid, &takes));
+        if (r == -ENOSPC) {
+          co_await stop_short(pgid, takes);
+          if (!stopping_) co_return;  // (only with on_stop_short)
+          r = -ESHUTDOWN;
+        }
+      } else {
+        r = co_await pg_commits_.commit_large(*store_, pgid, std::move(job->txn), how);
+      }
       if (r == 0 && several) std::cout << "pg " + stringify(pgid) + ": the PG log in several transactions: done\n" << std::flush;
     } else {
-      r = co_await store_->commit(std::move(txn));
+      r = co_await store_->commit(std::move(job->txn));
     }
     if (g_lat_enabled)
       g_write_lat.store.add(
           std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - t0).count());
-    if (r == -ESHUTDOWN && stopping_) {  // too late: nothing was changed, and nobody is told
-      for (Context* c : {on_applied_sync, on_applied, on_commit}) delete c;
-      co_return;
-    }
-    if (refused && (r == -E2BIG || r == -ENOSPC)) {
-      for (Context* c : {on_applied_sync, on_applied, on_commit}) delete c;
-      if (auto it = pgs_.find(pgid); it != pgs_.end()) it->second->commit_finished();
-      refused(r);
-      co_return;
-    }
-    if (r < 0) {
-      std::cerr << "pg " << pgid << ": store commit failed: " << cpp_strerror(r);
-      if (r == -E2BIG)
-        std::cerr << ": a transaction of up to " << bytes << " bytes, of which one record of this store's log takes "
-                  << store_->max_record();
-      std::cerr << std::endl;
-      ceph_abort_msg("store commit failed");
-    }
-    for (Context* c : {on_applied_sync, on_applied, on_commit})
-      if (c) c->complete(0);
-    if (auto it = pgs_.find(pgid); it != pgs_.end()) it->second->commit_finished();
+    txn_done(*job, r);
   };
-  pg_commits_.start(pgid, large, std::move(commit), std::move(expected));
+  std::function<PgCommits::Taken()> take;
+  if (pg_commits_.waits(pgid))
+    take = [this, job] { return PgCommits::Taken{std::move(job->txn), [this, job](int r) { txn_done(*job, r); }}; };
+  pg_commits_.start(pgid, large || log, std::move(commit), std::move(expected), std::move(take));
   if (g_lat_enabled)
     g_write_lat.store_submit.add(
         std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - ss0).count());
+}
+
+// Until there is room for the PG logs that the OSD stopped for, or they need none.
+rt::Task<void> Osd::room_loop() {
+  std::string pgs, now;
+  auto need = co_await noted_short(*store_, &pgs);
+  const std::string me = std::to_string(cfg_.whoami);
+  if (need && cfg_.boot_without_room)
+    std::cerr << "osd." + me + " boots though its store has no room yet for the PG log of " + pgs +
+                     ", as --boot-without-room says. Without room it stops again\n" << std::flush;
+  else if (need)
+    std::cerr << "osd." + me + " stays down: it stopped as its store had no room for the PG log of " + pgs +
+                     ", and has none yet. It boots once there is, or if it is out and noin is set for it (ceph osd add-noin " +
+                     me + "): then its PGs are removed; or, for one start, with --boot-without-room\n" << std::flush;
+  while (!stopping_ && need && !store_->has_room(*need)) {
+    co_await reactor_.sleep_for(std::chrono::seconds(1));
+    if (!stopping_) need = co_await noted_short(*store_, &now);
+  }
+  if (stopping_) co_return;
+  if (store_->lookup(short_note_oid()))
+    if (int r = co_await forget_short(*store_); r < 0 && r != -ESHUTDOWN)
+      std::cerr << "cannot remove the note that there was no room: " + cpp_strerror(r) + "\n" << std::flush;
+  if (!std::exchange(short_, false)) co_return;
+  --sh_.short_cores;
+  std::cerr << (need ? "there is room again for the PG log of " + pgs : "the PG log of " + pgs + " needs no room any more") + "\n"
+            << std::flush;
+}
+
+bool Osd::may_boot() const {
+  const int me = cfg_.whoami;
+  return map_ && osd::may_boot(sh_.short_cores > 0, cfg_.boot_without_room, map_->is_out(me), map_->get_state(me) & CEPH_OSD_AUTOOUT,
+                               map_->is_noin(me));
 }
 
 void Osd::want_pg_temp(pg_t pgid, const std::vector<int>& acting) {
@@ -2436,6 +2553,8 @@ void Osd::say_full() {
 }
 
 int32_t Osd::room_result(spg_t pgid) {
+  // A PG log waits: new shares would keep it out. What was promised before counts on.
+  if (pg_commits_.short_of_room()) return room_to_result(0);
   const uint64_t share = room_share(store_->fullness(), nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio),
                                     store_->data_size(), store_->slack(), pgs_.size());
   promises_.told(pgid, share, rt::Clock::now());
