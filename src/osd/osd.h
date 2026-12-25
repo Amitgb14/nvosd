@@ -70,6 +70,9 @@ struct OsdConfig {
   std::string store_path;
   store::StoreOptions store_opts;
   int64_t data_cache_fixed = -1;  // bytes per core; -1: by osd_memory_target
+  rt::Clock::duration log_wait = LogWait().limit;  // (another one: for tests)
+  std::function<void()> on_stop_short = {};  // for tests: instead of the abort
+  bool boot_without_room = false;  // in spite of a note (short_note.h)
   uint32_t cut_one_in = 0;        // Msgr2Server::set_cut_one_in (tests)
 };
 
@@ -156,6 +159,7 @@ struct OsdShared {
   // by the next report.
   // This is the epoch of the core's map then (0: none). See FullReport.
   std::atomic<epoch_t> was_full{0};
+  std::atomic<int> short_cores{0};  // whose store has a note that keeps the OSD down (short_note.h)
 };
 
 class Osd {
@@ -225,8 +229,9 @@ class Osd {
   // size (-E2BIG) or for want of space (-ENOSPC). It says so before it changes
   // anything. Only for a transaction that nothing else depends on.
   // need: what room_for_write() found it needs, if it was asked.
+  // peering: a PG log that finds no space waits for it (LogWait).
   void queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<void(int)> refused = {},
-                         const store::Need* need = nullptr);
+                         const store::Need* need = nullptr, bool peering = false);
   void want_pg_temp(pg_t pgid, const std::vector<int>& acting);
   void clear_want_pg_temp(pg_t pgid);
   void remove_pg(spg_t pgid);
@@ -406,6 +411,15 @@ class Osd {
   BootRetry boot_retry_;  // core 0
   bool up_ = false;
   bool stopping_ = false;
+  // A transaction of a PG on its way to the store.
+  struct PgTxn;
+  void txn_done(PgTxn& t, int r);
+  LogWait log_wait(spg_t pgid, std::optional<store::Need>* need);
+  // No room for its log, for too long: stops the OSD.
+  rt::Task<void> stop_short(spg_t pgid, std::optional<store::Need> need);
+  rt::Task<void> room_loop();  // while a note of that holds (short_note.h)
+  bool short_ = false;         // it did when we started
+  bool may_boot() const;       // core 0: the disk answers, and there is room
   epoch_t up_epoch_ = 0;
   std::map<pg_t, rt::Clock::time_point> mixed_reported_;  // when last
   epoch_t last_pg_create_epoch_ = 0;

@@ -572,6 +572,20 @@ TEST(Promises, OneForEachPgAndNotForLong) {
   p.told(2, 9, t0 + keep);
   EXPECT_EQ(p.at_most(), 16u);
   EXPECT_EQ(p.sum(t0 + keep + keep / 2), 9u);
+  using nvosd::osd::kPeerWrite;
+  p.told(3, 0, t0 + keep);  // "full": it sends nothing
+  p.told(4, 3 * kPeerWrite, t0 + keep);
+  EXPECT_EQ(p.may_come(t0 + keep), 4 * kPeerWrite);  // (9 bytes are a share: one write)
+  EXPECT_EQ(p.may_come(t0 + 2 * keep), 0u);
+  // A smaller one does not take back what went by the larger one, for as long as that counts.
+  const auto t1 = t0 + 10 * keep;
+  p.told(5, 3 * kPeerWrite, t1);
+  for (int i = 1; i <= 4; ++i) p.told(5, i % 2, t1 + i * keep / 4 - std::chrono::milliseconds(1));
+  EXPECT_EQ(p.may_come(t1 + keep), 3 * kPeerWrite);
+  for (int i = 5; i <= 12; ++i) p.told(5, 0, t1 + i * keep / 4);
+  EXPECT_EQ(p.may_come(t1 + 3 * keep), 0u) << "for ever, as long as it writes";
+  EXPECT_EQ(p.sum(t1 + 4 * keep), 0u);
+  p.told(2, 9, t0 + keep);
   p.drop(2);
   EXPECT_EQ(p.sum(t0 + keep), 0u);
   EXPECT_EQ(p.at_most(), 0u);

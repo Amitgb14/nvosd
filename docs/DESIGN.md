@@ -886,17 +886,53 @@ keep that rule, and do it in several (`src/store/staged.h`):
 
 - *A crash* leaves the old log or the new one, with the info, missing set and
   objects that belong to it. What is left under the other name goes at the next
-  start. Without space it is refused in step 1, and the old log is there; but
-  the OSD stops, as with any commit of a PG that finds no space, until there is
-  room: for the second log beside the first, with the list of divergent objects,
-  and for twice the index as it then is (what the store keeps for a checkpoint).
-  That is much more than the log: 6000 divergent objects, a transaction of some
-  50 MiB, were refused with 105 MiB free.
-- *A full store*: nothing is kept free for the second log. On a store as full as
-  clients may fill it, a log too large for one record can find no space, and the OSD
-  stops (#126). That takes a log over a quarter of the core's store log: long object
-  names with small cores or 16 and more. 10,000 entries with names of 2 KiB fit in
-  one record of the default store log.
+  start. Without space it is refused in step 1, and the old log is there.
+- *A full store* (#126): nothing is kept free for the second log. It takes room beside
+  the first, with the list of divergent objects, and for twice the index as it then is
+  (what the store keeps for a checkpoint). That is much more than the log: 6000 divergent
+  objects, a transaction of some 50 MiB, were refused with 105 MiB free. So on a store as
+  full as clients may fill it, a log too large for one record can find no space. That
+  takes a log over a quarter of the core's store log: long object names with small cores
+  or 16 and more. 10,000 entries with names of 2 KiB fit in one record of the default
+  store log.
+- *What it leaves free*: the store's slack, and what this core has promised to other primaries
+  in the last 4 s (`Staged::leave`), a usual write for each at least. A replica must commit what its primary has logged, and takes it from there: the
+  OSD stopped when the second log had used it up. So a log that can wait is refused with a
+  little more space free than it would fit in, also if it goes in one record. The switch, the
+  removals, and what takes a log's place when its PG is removed may take the slack. It does
+  not leave one write free for every PG, as clients and recovery do: it would find no
+  room on any store that clients have filled. While it waits the core promises nothing new, so
+  the promises run out, and it is tried again then: some 5 s later.
+- *Then the PG waits* (`LogWait` in `src/osd/pg_commits.h`), at most 2 minutes from its
+  first refusal. The same transaction is tried again when there is more room, once a
+  minute, and at the end. Nothing in memory goes back for it: to all others it is a
+  commit that takes long, and what counts as on the disk is only told after a commit. The
+  PG's later transactions wait behind it, so a new interval gives it no more time. The OSD
+  says that it is full once that takes 7 s (OSD_FULL), so clients stop filling it. Only logs of 1 MiB
+  and more wait, and only for space; any other commit that fails stops the OSD.
+- *Why not for ever*: a PG is active once all its OSDs have the log. An OSD that is up and
+  waits keeps the PG out of service on all of them; one that is down does not. So at the
+  end it says why, has itself marked down, and stops.
+- *The next start* on a store still full does not boot (a note in the store,
+  `src/osd/short_note.h`): each boot would cost the PG 2 minutes more, and have the monitors
+  wait `mon_osd_down_out_interval` anew, so that the copies are never made elsewhere. It runs, stays down,
+  and boots once there is room. To have it give up its PGs, which makes room:
+  `ceph osd add-noin N`; once it is out, it boots, and they are removed. Then `ceph osd rm-noin N` and
+  `ceph osd in N`. An older build does not know the note, and boots. The note counts no PG
+  that is not in the store any more, nor one whose log has changed since. There is
+  none if the log went in and only removals that belong to it found no space: the next
+  start goes on with these.
+- *Several OSDs full at once*: if they stopped and stay down, PGs with too few OSDs left are
+  not active, no client can delete in them, and nothing makes room by itself. `noin` and `out`
+  do not help either, as nobody else can take the PGs. Then start them with
+  `nvosd-osd --boot-without-room`, for that one start (the note stays until the logs are in
+  or there is room). The PGs whose logs need no room are served at once: delete in them with
+  `rados --force-full`, or whole pools, from the first minute on. The logs that wait are tried again
+  as room comes. An OSD that has none after 2 minutes stops again: start it again so, and go on
+  deleting.
+- *The PG is removed while its log waits*: that would wait for the room it makes. So
+  the log and all behind it, with the first step of the removal, go in as one, without the
+  log's entries. Should a new interval end the removal, all of the log is written again.
 - *Several PGs*: an OSD mostly diverges in all its PGs. Each would have its second
   log before the first one switches, and they would refuse each other, at each
   start again. So large logs of a core are written one at a time, removals included
@@ -913,7 +949,9 @@ keep that rule, and do it in several (`src/store/staged.h`):
   256 MiB was refused at 51% full.) 7600 such objects then need 93% of that core.
 - *Order*: the PG's later transactions wait until it is done (`PgCommits`);
   other PGs go on. What waits counts for the store's room as if it were being
-  committed (`Store::announce()`), or others would take it.
+  committed (`Store::announce()`), or others would take it. Not behind a PG log of 1 MiB
+  and more: that would have to leave the room free, and while it waits for some, so would the
+  deletes that make it.
 - *Formats*: none changes. An older build reads the log, old or new. It ignores
   a half made one, which takes space until a newer build starts. Only when an OSD
   is killed while it works off a list is there no way back at once: an older

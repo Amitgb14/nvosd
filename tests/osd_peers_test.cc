@@ -254,11 +254,13 @@ class PeersTest : public ::testing::Test {
     nodes[from]->peers->send(to, numbered(n, bytes));
   }
   rt::Task<bool> until(std::function<bool()> f, rt::Clock::duration limit = 10s) {
-    for (auto end = rt::Clock::now() + limit; !f();) {
-      if (rt::Clock::now() > end) co_return false;
+    for (auto end = rt::Clock::now() + limit; rt::Clock::now() < end;) {
+      if (f()) co_return true;
       co_await r.sleep_for(1ms);
     }
-    co_return true;
+    // The whole process may have stood still until now: what has come meanwhile counts.
+    for (int i = 0; i < 100 && !f(); ++i) co_await r.sleep_for(1ms);
+    co_return f();
   }
   template <typename F>
   void run(F f) {
@@ -305,6 +307,9 @@ TEST_F(PeersTest, ArriveInOrderAndAreLetGo) {
 // At each byte of the first connection, in either direction: the banner, the
 // handshake, the messages and the ACK.
 TEST_F(PeersTest, CutAtEveryByte) {
+  // A handshake that hangs must fail here, and not end by its own limit and be tried again.
+  const auto limit = std::to_string(g_ctx->_conf->ms_connection_ready_timeout);
+  g_ctx->_conf.set_val_or_die("ms_connection_ready_timeout", "0");
   run([&]() -> rt::Task<void> {
     // More than an uncut connection takes, with 3 messages and their ACK.
     const int64_t whole[] = {4000, 2000};
@@ -323,13 +328,15 @@ TEST_F(PeersTest, CutAtEveryByte) {
           return way ? std::pair(Proxy::kNever, at) : std::pair(at, Proxy::kNever);
         };
         for (int i = 0; i < 3; ++i) send(0, 1, ++n);
-        const bool there = co_await until([&] { return b().got[0].size() >= 3; });
-        EXPECT_TRUE(there) << way << " " << at;
+        const bool there = co_await until([&] { return b().got[0].size() >= 3; }, 60s);
+        EXPECT_TRUE(there) << way << " " << at << ": " << b().got[0].size() << " came, " << b().proxy.links - links
+                           << " connections, " << b().proxy.cuts - cuts << " cut, " << b().proxy.open() << " open, "
+                           << a().peers->held(1) << " messages held";
         if (!there) co_return;
         EXPECT_EQ(b().got[0], upto(n, n - 2)) << way << " " << at;
         // The rest of the first connection: messages after the cut, too.
         send(0, 1, ++n);
-        EXPECT_TRUE(co_await until([&] { return b().got[0].size() >= 4; })) << way << " " << at;
+        EXPECT_TRUE(co_await until([&] { return b().got[0].size() >= 4; }, 60s)) << way << " " << at;
         EXPECT_EQ(b().got[0], upto(n, n - 3)) << way << " " << at;
         before_ident += b().proxy.links > links + 1;
         uncut[way] += b().proxy.cuts <= cuts + 1;  // (the last round's connection)
@@ -340,6 +347,7 @@ TEST_F(PeersTest, CutAtEveryByte) {
     for (int n : uncut) EXPECT_GT(n, 0);  // it went through all of it
     EXPECT_EQ(a().lost[1], 0);
   });
+  g_ctx->_conf.set_val_or_die("ms_connection_ready_timeout", limit);
 }
 
 // Both send to each other all the time, from the same moment on; connections
