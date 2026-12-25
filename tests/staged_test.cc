@@ -1448,6 +1448,104 @@ TEST_F(LogWaitTest, RoomJustBeforeAndJustAfterTheLimit) {
   }
 }
 
+// Deletes make room bit by bit while a log waits, and recovery takes what it may. It leaves
+// that to the log, or this would never get enough; then it goes on.
+TEST_F(LogWaitTest, RecoveryLeavesTheRoomThatDeletesMake) {
+  wait.limit = std::chrono::seconds(10);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    const int n = co_await fill(*s, 5 << 20);
+    osd::PgCommits c;
+    Result a;
+    Txn log = log_txn(3000, 0, 0, "new", 1000);
+    const uint64_t takes = store::kOmapTakes * log.record_bound();
+    EXPECT_EQ(c.wanted(), 0u);
+    EXPECT_FALSE(c.waits_since());
+    start(c, *s, kPg, 'a', std::move(log), true, &a);
+    co_await until([&] { return a.r != 1 || c.refused(kPg); });
+    EXPECT_EQ(c.wanted(), takes);
+    EXPECT_TRUE(c.waits_since());
+    bool stop = false;
+    int beside = 0, after = 0;
+    ++running;
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      auto leave = [&] { return osd::leave_free(*s, 0.97, 1, 0) + c.wanted(); };
+      for (int i = 0; !stop; ++i) {
+        Txn t;
+        t.write(obj("push" + std::to_string(i)), 0, bl(std::string(1 << 20, 'p')));
+        const store::Need need = co_await s->need(t);
+        std::optional<rt::Clock::time_point> end;
+        int got = -EAGAIN;
+        while (got == -EAGAIN && !stop)
+          got = co_await osd::own_room(*s, need, leave, rt::Clock::now(), &end,
+                                       [](auto d) { return rt::Reactor::current().sleep_for(d / 10); }, ms(100));
+        if (got) continue;
+        if (co_await s->commit(std::move(t)) != 0) {
+          ADD_FAILURE() << "a push that was let in found no room";
+          break;
+        }
+        ++(a.r == 1 ? beside : after);
+      }
+      --running;
+    });
+    for (int i = 0; i < n; ++i) {
+      co_await unfill(*s, i, i + 1);
+      co_await pass(ms(10));
+    }
+    co_await until([&] { return a.r != 1; });
+    EXPECT_EQ(a.r, 0) << beside << " pushes beside it";
+    EXPECT_EQ(c.wanted(), 0u);
+    EXPECT_FALSE(c.waits_since());
+    for (int i = 0; i < 1000 && !after; ++i) co_await pass(ms(2));
+    stop = true;
+    co_await all_done();
+    EXPECT_GT(after, 0) << "recovery does not go on";
+    std::cerr << beside << " pushes beside the log, " << after << " after\n";
+    co_await sound(*s);
+    co_await s->close();
+  });
+}
+
+// What waiting logs count is given back whichever way each ends, and once.
+TEST_F(LogWaitTest, WhatTheyWantIsGivenBack) {
+  enum { kIn, kRemoved, kStopped, kGaveUp };
+  for (const int how : {kIn, kRemoved, kStopped, kGaveUp}) {
+    SCOPED_TRACE(how);
+    removing = stopping = false;
+    wait.limit = how == kGaveUp ? ms(300) : ms(60000);
+    run([&]() -> rt::Task<void> {
+      auto s = co_await make(256 << 20);
+      const int n = co_await fill(*s, 5 << 20);
+      osd::PgCommits c;
+      Result a, b, d;
+      Txn la = log_txn(3000, 0, 0, "new", 1000), lb = log_txn(2000, 0, 0, "new", 1000, other.make_pgmeta_oid());
+      const uint64_t wa = store::kOmapTakes * la.record_bound(), wb = store::kOmapTakes * lb.record_bound();
+      start(c, *s, kPg, 'a', std::move(la), true, &a);
+      start(c, *s, other, 'b', std::move(lb), true, &b);
+      co_await until([&] { return c.refused(kPg) && c.refused(other); });
+      EXPECT_EQ(c.wanted(), wa + wb);
+      if (how == kIn) co_await unfill(*s, 0, n);
+      if (how == kRemoved) {
+        Txn t;
+        t.remove(kMeta);
+        start(c, *s, kPg, 'd', std::move(t), false, &d);
+        removing = true;  // (of `other` nothing more came: it waits on)
+        co_await until([&] { return d.r != 1; });
+        EXPECT_EQ(c.wanted(), wb);
+        removing = false;
+        stopping = true;
+      }
+      if (how == kStopped) stopping = true;
+      co_await all_done();
+      EXPECT_EQ(a.r, how == kIn || how == kRemoved ? 0 : how == kStopped ? -ESHUTDOWN : -ENOSPC);
+      // (It gave up: the OSD stops, and until then nobody is to take the room.)
+      EXPECT_EQ(c.wanted(), how == kGaveUp ? wa + wb : 0u);
+      co_await s->close();
+    });
+  }
+  removing = stopping = false;
+}
+
 // The PG's next log, of a new interval, comes behind it: no new clock. Only once
 // one went in, the next one has the whole time.
 TEST_F(LogWaitTest, ANewIntervalDoesNotExtendTheWait) {

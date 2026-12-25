@@ -40,10 +40,6 @@ constexpr uint64_t kStep = 2 << 20;
 // each commit, by the number of entries it changes: up to twice the index.
 constexpr uint64_t kSmallStep = 512 << 10;
 
-// What a new object's omap takes: pages half full, and those that the checkpoints
-// meanwhile write anew.
-constexpr uint64_t kPages = 3;
-
 uint64_t pair_bytes(std::string_view k, uint64_t v) { return Txn::kPairBytes + k.size() + v; }
 
 }  // namespace
@@ -82,7 +78,7 @@ class StagedCommit {
     }
     // The new meta and the list, in pages half full, take some three times txn.
     const StoreStats st = s_.stats();
-    const uint64_t bytes = txn.record_bound(), more = kPages * bytes, used = st.data_bytes_used + st.index_bytes;
+    const uint64_t bytes = txn.record_bound(), more = kOmapTakes * bytes, used = st.data_bytes_used + st.index_bytes;
     tight_ = used + more + 2 * (st.index_bytes + more) > st.data_bytes_total;
     if (tight_) step_ = std::min(step_, kSmallStep);
     if (!split(txn)) co_return whole;
@@ -324,7 +320,7 @@ class StagedCommit {
 
   void to_write(uint64_t bytes) {
     to_write_ = bytes;
-    left_.set(kPages * bytes);
+    left_.set(kOmapTakes * bytes);
   }
 
   // Which keys of meta stay as they are.

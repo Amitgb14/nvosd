@@ -995,6 +995,61 @@ TEST(OwnRoom, FullBesidesTheLogIsRefused) {
   EXPECT_EQ(now, t0 + nvosd::osd::kPromised);
 }
 
+// A PG log waits for room, and only that is in a write's way. The log may wait only for shares to
+// run out, so the write is not refused before the OSD says that it is full, but after 7 s in all,
+// whatever comes after that log. If the store is full besides, it is refused after 4 s.
+TEST(OwnRoom, BesideALogThatWaits) {
+  using std::chrono::milliseconds;
+  struct Case {
+    const char* what;
+    int log_since;      // ms before the write
+    int in;             // the log is in then
+    int next = -1;      // and every so often there is another one, that has just begun to wait
+    uint64_t free = 100;  // blocks: the log's 90 are of these
+    int want, after;
+  };
+  for (const Case& c : {Case{.what = "refused with the write", .log_since = 0, .in = 60000, .want = -ENOSPC, .after = 7000},
+                        Case{.what = "2 s before it", .log_since = 2000, .in = 60000, .want = -ENOSPC, .after = 5000},
+                        Case{.what = "just before 3 s", .log_since = 2950, .in = 60000, .want = -ENOSPC, .after = 4050},
+                        Case{.what = "3 s", .log_since = 3000, .in = 60000, .want = -ENOSPC, .after = 4000},
+                        Case{.what = "long ago", .log_since = 60000, .in = 60000, .want = -ENOSPC, .after = 4000},
+                        Case{.what = "in soon", .log_since = 0, .in = 1000, .want = 0, .after = 1000},
+                        Case{.what = "in just in time", .log_since = 0, .in = 6950, .want = 0, .after = 6950},
+                        Case{.what = "one after the other", .log_since = 0, .in = 60000, .next = 1000, .want = -ENOSPC, .after = 7000},
+                        Case{.what = "full besides", .log_since = 0, .in = 60000, .free = 5, .want = -ENOSPC, .after = 4000},
+                        Case{.what = "full besides, then not", .log_since = 0, .in = 2000, .free = 5, .want = -ENOSPC, .after = 4000}}) {
+    SCOPED_TRACE(c.what);
+    struct Store {
+      uint64_t free;
+      uint64_t staged_left() const { return 0; }
+      bool has_room(const nvosd::store::Need& n) const { return n.blocks <= free; }
+      nvosd::rt::Task<int> admit(nvosd::store::Need n) { co_return has_room(n) ? 0 : -ENOSPC; }
+    } s{c.free};
+    auto now = t0;
+    std::optional<Room::Time> until;
+    nvosd::store::Need need;
+    need.blocks = 20;
+    int got = 0;
+    nvosd::rt::Reactor r;
+    nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
+      auto sleep = [&](auto d) { now += d; return r.sleep_for(d / 1000); };
+      auto log = [&] { return now < t0 + milliseconds(c.in) ? uint64_t(90 * 4096) : 0; };
+      do {
+        nvosd::osd::LogsBeside logs{log()};
+        if (log()) {
+          auto since = t0 - milliseconds(c.log_since);
+          if (c.next > 0) since = t0 + (now - t0) / milliseconds(c.next) * milliseconds(c.next);
+          logs.until = since + nvosd::osd::kLogMayWait;
+        }
+        got = co_await nvosd::osd::own_room(s, need, log, now, &until, sleep, nvosd::osd::kPromised, logs);
+      } while (got == -EAGAIN);
+    });
+    r.run();
+    EXPECT_EQ(got, c.want);
+    EXPECT_EQ(std::chrono::duration_cast<milliseconds>(now - t0).count(), c.after);
+  }
+}
+
 // A push that waits for room stops when it is not wanted any more: not after 4 s.
 TEST(OwnRoom, APushThatIsNotWantedStopsWaiting) {
   namespace store = nvosd::store;

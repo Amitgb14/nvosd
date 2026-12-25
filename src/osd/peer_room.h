@@ -91,6 +91,9 @@ bool has_usual_room(const Store& s, double failsafe, size_t pgs) {
 // The primary goes by one for 2 s (PeerRoom::kFresh). The rest is for the way there
 // and for the writes that are sent by then.
 inline constexpr auto kPromised = std::chrono::seconds(4);
+// A PG log that waits for room may wait only for those to run out. Once it has waited for so
+// long, there is none: the OSD says that it is full.
+inline constexpr auto kLogMayWait = kPromised + std::chrono::seconds(3);
 template <typename Pg>
 class Promises {
  public:
@@ -168,26 +171,38 @@ Need beside(Need n, uint64_t bytes) {
   return n;
 }
 
+// The PG logs of a store that are written or wait for room (pg_commits.h).
+struct LogsBeside {
+  uint64_t bytes = 0;  // what they will take; a part of what is left free
+  // One waits: until then it may be only for promises. None: all are being written.
+  std::optional<std::chrono::steady_clock::time_point> until = {};
+};
+
 // Room in our own store for a client's write or a push, which leaves leave() bytes free. 0;
 // -EAGAIN: it has waited, look again; -ENOSPC. The store makes what room it can at
 // each try (a checkpoint that is due is no want of room). Promises run out, so it
 // waits for those as well, but not longer than one counts (*until): new ones come
 // all the time. A PG log that is being written ends soon: while only that is in the way,
-// none of the time counts.
+// none of the time counts. If one waits, and only logs are in the way, it is not refused before
+// logs.until, but after kLogMayWait in all: until then it would be a full flag for nothing.
 template <typename Store, typename Need, typename Leave, typename Sleep>
 rt::Task<int> own_room(Store& s, const Need& need, Leave leave, std::chrono::steady_clock::time_point now,
                        std::optional<std::chrono::steady_clock::time_point>* until, Sleep sleep,
-                       std::chrono::milliseconds wait = kPromised) {
-  const uint64_t free = leave(), log = std::min(free, s.staged_left());
+                       std::chrono::milliseconds wait = kPromised, std::optional<LogsBeside> logs = {}) {
+  if (!logs) logs = LogsBeside{s.staged_left()};
+  const uint64_t free = leave(), log = std::min(free, logs->bytes);
   if (s.has_room(beside(need, free))) co_return 0;
   const int r = co_await s.admit(beside(need, free - log));
-  if (r == 0 && log) {
+  const bool only_logs = r == 0 && log;
+  if (only_logs && !logs->until) {
     until->reset();
     co_await sleep(std::chrono::milliseconds(50));
   }
-  if (r != -ENOSPC) co_return r == 0 ? -EAGAIN : r;
+  if (r != -ENOSPC && !(only_logs && logs->until)) co_return r == 0 ? -EAGAIN : r;
   if (!*until) *until = now + wait;
-  if (now >= **until) co_return -ENOSPC;
+  auto end = **until;
+  if (only_logs) end = std::max(end, std::min(*logs->until, **until - wait + kLogMayWait));
+  if (now >= end) co_return -ENOSPC;
   co_await sleep(std::chrono::milliseconds(50));
   co_return -EAGAIN;
 }

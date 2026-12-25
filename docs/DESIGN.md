@@ -711,7 +711,8 @@ and the other replicas have the write by then. Hence:
 - **Waiting for our own store**: a client's write that finds no room beside all that
   asks again every 50 ms for up to 4 s, by when the shares have run out, and each
   time the store makes what room a checkpoint can. On a store that is full it is
-  refused after those 4 s. Those that wait have no order among them: new small ones
+  refused after those 4 s. (Longer beside PG logs that are written or wait for room: "PG
+  logs of any size".) Those that wait have no order among them: new small ones
   can pass a larger one, and one that gets no turn in 4 s is dropped with the full
   flag though usual writes have room (seen with 32 clients that write 500 keys at a
   time, within 5% of the end: 0 to 15 of 2000; #119). A write that also stood in its PG's
@@ -893,6 +894,13 @@ keep that rule, and do it in several (`src/store/staged.h`):
   `Store::fullness()`, so the OSD does not say it is full for it. If the share is
   nothing for that time, a write that must not wait (FULL_TRY) gets ENOSPC. Before,
   recovery could take the room of a log that had enough when it began.
+- *Others beside one that waits* (see "Then the PG waits"): it counts in the same way, or
+  clients and recovery would take what deletes free, bit by bit, and it would never have
+  enough. A client's write to the core's own store that would have room but for that log is
+  not refused before the log has waited 7 s: until then it may wait only for shares to run
+  out, and the full flag stops the clients of all OSDs. But it waits 7 s at most in all. Then
+  it is dropped until the flag has come and gone, also a large one; with FULL_TRY it gets
+  ENOSPC. Pushes are refused after 4 s.
 - *A full store* (#126): nothing is kept free for the second log. It takes room beside
   the first, with the list of divergent objects, and for twice the index as it then is
   (what the store keeps for a checkpoint). That is much more than the log: 6000 divergent

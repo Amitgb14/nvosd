@@ -25,6 +25,10 @@
 
 namespace nvosd::store {
 
+// What the new omap of an object takes, in bytes of it: pages half full, and those that the
+// checkpoints meanwhile write anew.
+inline constexpr uint64_t kOmapTakes = 3;
+
 struct Staged {
   ghobject_t meta;    // the object with the large omap (no data)
   std::string guard;  // a key of its omap

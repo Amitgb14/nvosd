@@ -194,7 +194,8 @@ class Osd {
   // The room this core's store has for one PG's writes, for a repop's reply.
   int32_t room_result(spg_t pgid);
   // The bytes that everything but those writes leaves free in this core's store: our
-  // own clients' and what recovery and repair bring. quick: or some more.
+  // own clients' and what recovery and repair bring. With what PG logs take that are written
+  // or wait. quick: or some more.
   uint64_t leave_free(bool quick = false);
   // With `more` bytes, and what the backfills that have a reservation will
   // bring, is this core's store past the map's backfillfull ratio?

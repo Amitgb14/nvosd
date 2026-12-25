@@ -838,7 +838,7 @@ rt::Task<void> Osd::report_loop() {
     r.pgs = pgs_.size();
     // (Not at once for a log that waits: it may wait only for shares to run out, and
     // the full flag stops the clients of all OSDs.)
-    r.room = has_usual_room() && !pg_commits_.short_of_room(kPromised + std::chrono::seconds(3));
+    r.room = has_usual_room() && !pg_commits_.short_of_room(kLogMayWait);
     r.valid = true;
     std::lock_guard l(sh_.report_lock);
     sh_.reports[shard_] = std::move(r);
@@ -2441,8 +2441,10 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     co_return;
   }
   if (got != Room::kYes) {
+    // (Not only its size, while a PG log waits: that keeps room from usual writes too.)
     const bool only_large = got == Room::kTooLarge || !store_->could_fit(need) ||
-                            (got == Room::kNoneHere && need.size() > kPeerWrite && has_usual_room());
+                            (got == Room::kNoneHere && need.size() > kPeerWrite && has_usual_room() &&
+                             !pg_commits_.short_of_room());
     const NoRoom no = no_room(got == Room::kNoneHere, only_large, cct_->_conf->osd_failsafe_full_ratio,
                               op->get_flags());
     const bool drop = no.action == nvosd::FullAction::kDrop;
@@ -2567,7 +2569,8 @@ int32_t Osd::room_result(spg_t pgid) {
 
 uint64_t Osd::leave_free(bool quick) {
   return osd::leave_free(*store_, nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio), pgs_.size(),
-                         quick ? promises_.at_most() : promises_.sum(rt::Clock::now()));
+                         quick ? promises_.at_most() : promises_.sum(rt::Clock::now())) +
+         pg_commits_.wanted();
 }
 
 bool Osd::has_usual_room() const {
@@ -2615,8 +2618,10 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
   need->set_log(pg->log_to_trim());
   std::optional<rt::Clock::time_point> until;
   auto own = [&] {
+    LogsBeside logs{store_->staged_left() + pg_commits_.wanted()};
+    if (const auto since = pg_commits_.waits_since()) logs.until = *since + kLogMayWait;
     return own_room(*store_, *need, [this] { return leave_free(); }, rt::Clock::now(), &until,
-                    [&](std::chrono::milliseconds d) { return reactor_.sleep_for(d); });
+                    [&](std::chrono::milliseconds d) { return reactor_.sleep_for(d); }, kPromised, logs);
   };
   // Nearly always: plenty.
   if (store_->has_room(beside(*need, leave_free(true))) &&

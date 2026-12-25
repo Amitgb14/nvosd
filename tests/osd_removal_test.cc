@@ -946,6 +946,78 @@ TEST_F(TurnsTest, ThoseOfAnotherPgAndTheLog) {
   });
 }
 
+// A client's write to another PG of the core, while a log waits that needs more than the write
+// would leave. There is room for the write alone. It waits; it goes as soon as the log is in;
+// if that does not come, it is dropped until the full flag has come and gone, after 7 s. Also a
+// large one: that is not told ENOSPC, as if its size were at fault. FULL_TRY is, as it asked.
+enum class Ends { kIn, kNever, kNeverLarge, kNeverFullTry };
+class WriteBesideLogTest : public LogRoomTest, public ::testing::WithParamInterface<Ends> {};
+INSTANTIATE_TEST_SUITE_P(TheLogIsIn, WriteBesideLogTest,
+                         ::testing::Values(Ends::kIn, Ends::kNever, Ends::kNeverLarge, Ends::kNeverFullTry));
+TEST_P(WriteBesideLogTest, WaitsSoLong) {
+  const Ends ends = GetParam();
+  const uint64_t size = ends == Ends::kNeverLarge ? 6 << 20 : 1 << 20;
+  store_size = 256 << 20;
+  run([&]() -> rt::Task<void> {
+    const spg_t other(pg_t(1, pg.pool()));
+    change_and_apply({1, 0}, 1, [&](OSDMap::Incremental& i) {
+      i.new_pg_upmap[other.pgid] = {0};
+      i.new_primary_temp[other.pgid] = 0;
+    });
+    OsdTest::event(*osd, other, std::make_shared<PGPeeringEvent>(
+                                    now(), now(), NullEvt(), true,
+                                    new PGCreateInfo(other, now(), history(now()), PastIntervals(), false)));
+    EXPECT_TRUE(co_await until([&] { return osd->find_pg(other) && osd->find_pg(other)->ps().is_active(); }));
+    const int n = co_await fill();
+    int freed = 0;
+    auto free_one = [&]() -> rt::Task<void> {
+      store::Txn t;
+      t.remove(ghobject_t(mine(freed++)));
+      EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+    };
+    store::Need need;
+    need.blocks = size / 4096;
+    need.keys = 8;
+    const uint64_t usual = OsdTest::leave_free(*osd);
+    while (freed < n && !osd->store().has_room(beside(need, usual + (4 << 20)))) co_await free_one();
+    co_await r.sleep_for(50ms);
+
+    log_from_primary(7000);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::log_waits(*osd); })) << state();
+    EXPECT_GT(OsdTest::leave_free(*osd), usual + 3 * 7000 * 2048);
+    EXPECT_TRUE(osd->store().has_room(beside(need, usual))) << "full without the log: this tests nothing";
+    const auto t0 = rt::Clock::now();
+    auto conn = client();
+    auto m = ceph::make_message<MOSDOp>(0, 1, hobject_t(object_t("w"), "", CEPH_NOSNAP, 1, pg.pool(), ""), other, now(),
+                                        CEPH_OSD_FLAG_WRITE | (ends == Ends::kNeverFullTry ? CEPH_OSD_FLAG_FULL_TRY : 0), 0);
+    m->ops.resize(1);
+    m->ops[0].op.op = CEPH_OSD_OP_WRITEFULL;
+    m->ops[0].op.extent.length = size;
+    m->ops[0].indata.append(std::string(size, 'w'));
+    OsdTest::op(*osd, conn, std::move(m));
+    co_await r.sleep_for(1s);
+    EXPECT_EQ(osd->stats().ops, 0u) << "took the log's room";
+    EXPECT_EQ(osd->stats().failsafe_drops, 0u);
+    EXPECT_TRUE(OsdTest::log_waits(*osd));
+    if (ends == Ends::kIn) {
+      while (freed < n) co_await free_one();
+      EXPECT_TRUE(co_await until([&] { return osd->stats().ops == 1; }, 15s));
+      EXPECT_FALSE(OsdTest::log_waits(*osd));
+      EXPECT_EQ(osd->stats().failsafe_drops, 0u);
+      EXPECT_TRUE(osd->store().lookup(ghobject_t(hobject_t(object_t("w"), "", CEPH_NOSNAP, 1, pg.pool(), ""))));
+    } else {
+      EXPECT_TRUE(co_await until([&] { return osd->stats().ops + osd->stats().failsafe_drops; }, 15s));
+      const double took = std::chrono::duration<double>(rt::Clock::now() - t0).count();
+      EXPECT_GT(took, 6);
+      EXPECT_LT(took, 9);
+      EXPECT_EQ(osd->stats().failsafe_drops, ends == Ends::kNeverFullTry ? 0u : 1u);
+      EXPECT_FALSE(osd->store().lookup(ghobject_t(hobject_t(object_t("w"), "", CEPH_NOSNAP, 1, pg.pool(), ""))));
+      EXPECT_TRUE(OsdTest::log_waits(*osd));
+    }
+    conn.reset();
+  });
+}
+
 // Behind a log that waits comes the one of the next interval. Deletes of other PGs go on.
 TEST_F(LogRoomTest, DeletesGoOnWhileLogsWait) {
   run([&]() -> rt::Task<void> {
