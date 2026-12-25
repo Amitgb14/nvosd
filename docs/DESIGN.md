@@ -1194,6 +1194,14 @@ the primary sends its replica ops again; so the hangs of #8 can still happen
 until all OSDs are upgraded. Nothing on the disk changes, and going back to an
 older build is possible.
 
+A connection is served on the core its peer's port names, `(port / 2) % cores`
+(`net::port_core`); a peer's core binds such a port. Builds before it used
+`port % cores`, which put clients only on even cores (Linux gives `connect()`
+even ports), and with 2 cores all on core 0. While builds are mixed, a peer's
+connection may land on another core than its own: its messages go to the PG's
+core as they do between OSDs with different numbers of cores, one hop more
+until both are upgraded.
+
 Limits:
 
 - What is held for a peer that cannot be reached, but is up in the map, has no

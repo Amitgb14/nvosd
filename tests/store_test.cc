@@ -1289,6 +1289,61 @@ TEST_F(StoreTest, DataCacheServesRepeatReadsAndNeverStaleData) {
   });
 }
 
+// NVOSD_LAT's profile (g_store_prof_on): where a commit's time goes (until
+// durable, log writes, flushes) and a read's (cache or disk, checksums); and
+// nothing counted when it is off.
+TEST_F(StoreTest, ProfileCountsWhereCommitsAndReadsSpendTime) {
+  opts.durability = store::Durability::kFlush;
+  opts.cache_bytes = 8 << 20;
+  const bool was = store::g_store_prof_on;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    store::g_store_prof_on = true;
+    store::g_commit_prof = store::CommitProf();
+    store::g_read_prof = store::ReadProf();
+    auto a = obj("a");
+    Txn t;
+    t.write(a, 0, bl(std::string(64 << 10, 'x')));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    const auto cp = store::g_commit_prof;
+    EXPECT_EQ(cp.n, 1u);
+    EXPECT_GT(cp.durable_ns, 0u);
+    EXPECT_EQ(cp.groups, 1u);
+    EXPECT_GT(cp.group_write_ns, 0u);
+    EXPECT_GE(cp.flushes, 1u);
+    EXPECT_GT(cp.flush_ns, 0u);
+
+    EXPECT_EQ(co_await read_all(*s, a), std::string(64 << 10, 'x'));  // from the disk
+    auto rp = store::g_read_prof;
+    EXPECT_EQ(rp.n, 1u);
+    EXPECT_EQ(rp.misses, 1u);
+    EXPECT_EQ(rp.hits, 0u);
+    EXPECT_GT(rp.disk_ns, 0u);
+    EXPECT_GT(rp.check_ns, 0u);
+    EXPECT_GE(rp.total_ns, rp.disk_ns);
+    EXPECT_EQ(co_await read_all(*s, a), std::string(64 << 10, 'x'));  // from the cache
+    ceph::bufferlist none;
+    EXPECT_EQ(co_await s->read(obj("none"), 0, 10, &none), -ENOENT);
+    rp = store::g_read_prof;
+    EXPECT_EQ(rp.n, 3u);  // the one that found nothing too
+    EXPECT_EQ(rp.hits, 1u);
+    EXPECT_EQ(rp.misses, 1u);
+
+    store::g_store_prof_on = false;
+    Txn t2;
+    t2.write(a, 0, bl("y"));
+    EXPECT_EQ(co_await s->commit(std::move(t2)), 0);
+    co_await read_all(*s, a);
+    EXPECT_EQ(store::g_read_prof.n, 3u);
+    EXPECT_EQ(store::g_read_prof.misses, 1u);
+    EXPECT_EQ(store::g_commit_prof.groups, 1u);
+    EXPECT_EQ(store::g_commit_prof.durable_ns, cp.durable_ns);
+    co_await s->close();
+  });
+  store::g_store_prof_on = was;
+}
+
 // Large read buffers go back to the store when the last reference drops and
 // are used again: a new one costs the kernel page faults and zeroing (most
 // of io_submit's time for a 2 MiB read when the allocator has returned the
