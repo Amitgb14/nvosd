@@ -571,6 +571,8 @@ class Store {
   // device.
   rt::Task<void> close();
   StoreStats stats() const;
+  // Reads one block of the disk, which no cache has: does it answer?
+  rt::Task<bool> probe();
   // The largest Txn::record_bound() that commit() takes for sure; for more it
   // may return -E2BIG.
   uint64_t max_record() const;

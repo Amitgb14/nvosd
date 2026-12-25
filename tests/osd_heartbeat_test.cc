@@ -93,6 +93,23 @@ class HeartbeatTest : public ::testing::Test {
   rt::Clock::time_point now = rt::Clock::now();
 };
 
+// Our disk hangs (osd/health.h): a ping gets no answer, but counts for the sender's
+// times; ours go on, and nobody is reported for it.
+TEST_F(HeartbeatTest, UnfitWeDoNotAnswerButStillPing) {
+  bool fit = true;
+  peers->healthy = [&] { return fit; };
+  rounds(2);
+  fit = false;
+  auto ping = ceph::make_message<MOSDPing>(mon.id, map->get_epoch(), MOSDPing::PING, utime_t(), ceph::signedspan{},
+                                           ceph::signedspan{}, 7, 0, std::nullopt);
+  ping->set_src(entity_name_t::OSD(kX));
+  peers->handle_ping(nullptr, ping, now);  // (an answer would need the connection)
+  EXPECT_EQ(peers->stats().pings_unanswered, 1u);
+  EXPECT_EQ(stamps.get(kX)->up_from, 7u);
+  rounds(past_grace());
+  EXPECT_EQ(reports(), std::vector<int>{});
+}
+
 TEST_F(HeartbeatTest, SilentPeerIsReportedOnceAndTakenBack) {
   rounds(3);
   EXPECT_EQ(reports(), V{});

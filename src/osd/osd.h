@@ -38,6 +38,7 @@
 #include "osd/dropped.h"
 #include "osd/fence.h"
 #include "osd/full_state.h"
+#include "osd/health.h"
 #include "osd/held.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/mon_session.h"
@@ -95,6 +96,14 @@ struct OsdShared {
   // 0's reactor), CRUSH location. Returns 0 or -errno; *err explains.
   int start_mon(rt::Reactor& core0, std::string* err);
 
+  // Watches the cores and their I/O, from before the stores are opened.
+  void watch(std::vector<const rt::IoSign*> cores);
+  // What a HealthWatch needs of an OSD that has no monitor session yet.
+  static HealthWatch::Env watch_alone(CephContext* cct, int whoami);
+  // Before the monitor session goes.
+  void end_mon();
+  void clog(clog_type prio, const std::string& text);  // any thread
+
   // The core that owns a PG (the same on every OSD with as many cores).
   unsigned shard_of(spg_t pgid) const { return shard_of(pgid.pgid); }
   unsigned shard_of(pg_t pgid) const {
@@ -108,6 +117,13 @@ struct OsdShared {
   net::ClientBudget client_budget;
   std::vector<Osd*> shards;              // core i's Osd
   std::unique_ptr<MonSession> mon;       // thread-safe
+  std::unique_ptr<HealthWatch> health;   // thread-safe; none in tests
+  bool healthy() const { return !health || health->healthy(); }
+  bool may_boot() const { return !health || health->may_boot(); }
+  // For threads that are not cores: mon, while there is a session.
+  std::mutex mon_lock;
+  MonSession* mon_up = nullptr;
+  std::atomic<epoch_t> epoch{0};         // of core 0's map
   std::unique_ptr<ClassHost> classes;    // thread-safe
   HbStamps hb;                           // thread-safe
   net::InSessions sessions;              // our peers', thread-safe
@@ -403,7 +419,7 @@ class Osd {
   rt::Task<void> stop_short(spg_t pgid, std::optional<store::Need> need);
   rt::Task<void> room_loop();  // while a note of that holds (short_note.h)
   bool short_ = false;         // it did when we started
-  bool may_boot() const;       // core 0
+  bool may_boot() const;       // core 0: the disk answers, and there is room
   epoch_t up_epoch_ = 0;
   std::map<pg_t, rt::Clock::time_point> mixed_reported_;  // when last
   epoch_t last_pg_create_epoch_ = 0;
