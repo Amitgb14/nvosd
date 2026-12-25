@@ -61,6 +61,7 @@ class StagedCommit {
     int whole = -E2BIG;
     if (how_.try_whole) whole = co_await commit_new(txn);
     if (whole != -E2BIG && whole != -ENOSPC) co_return whole;
+    if (whole == -ENOSPC && how_.small) co_return whole;
     if (std::none_of(txn.ops_.begin(), txn.ops_.end(), [&](auto& op) { return changes(op, meta); }))
       co_return whole;  // (a large push, say)
     // One at a time, to the end of the removals: each has its second copy until
@@ -218,6 +219,7 @@ class StagedCommit {
       if (!n.frees()) {
         Need all = n;
         all.blocks += (how_.leave() + 4095) / 4096;
+        if (how_.into_slack) all.into_slack = how_.into_slack() / 4096;
         if (int r = co_await s_.admit(all); r < 0) co_return r;
       }
       t.need = n;

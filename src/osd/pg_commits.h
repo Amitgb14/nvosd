@@ -42,11 +42,15 @@ uint32_t removals_at_once(const Store& s, uint32_t most) {
 }
 
 // A PG log from here on may find no room where the PG's next transaction does, also
-// if one record takes it: the next ones wait for it. (For less the store always
-// keeps room.)
+// if one record takes it: the next ones wait for it.
 inline constexpr uint64_t kLargeLog = 1 << 20;
+// A smaller one waits, too: many PGs write theirs at once when an OSD comes back. But it may
+// take half of the store's slack first, and all of it with its last try: the other half is for
+// what others have logged. What is below this is no log, or one of a few entries: a hundred of
+// these take some 2 MiB. (A bound is never less than kRecordBase.)
+inline constexpr uint64_t kSmallLog = store::Txn::kRecordBase + (16 << 10);
 // bound: Txn::record_bound(). peering: it is from there, not a write or a push.
-inline bool is_large_log(uint64_t bound, bool peering) { return peering && bound >= kLargeLog; }
+inline bool is_log(uint64_t bound, bool peering) { return peering && bound >= kSmallLog; }
 
 // How long a PG log waits for room. Its PG serves nobody meanwhile, on no OSD: a
 // PG is active once all its OSDs have the log. So the wait has an end, and then
@@ -147,6 +151,7 @@ class PgCommits {
     std::vector<std::function<void(int)>> others;
     const ghobject_t meta = how.meta;
     const uint64_t bytes = txn.record_bound();
+    how.small = bytes < kLargeLog;
     logs_.insert(pg);
     for (auto& n : running_.at(pg)) n.expected.reset();
     bool switched = false, dropped = false;
@@ -154,9 +159,10 @@ class PgCommits {
     int r;
     for (;;) {
       // Before the try: what a half made log gives back is no new room.
-      Try t{rt::Clock::now(), room(s), std::max<uint64_t>(1 << 20, bytes / 8)};
+      Try t{rt::Clock::now(), room(s), std::max(std::min<uint64_t>(1 << 20, bytes), bytes / 8)};
       // (What it gave last is what refused the log: a share can be told during the try.)
       if (!dropped) how.leave = [&] { return t.left = w.leave ? w.leave() : 0; };
+      if (how.small) how.into_slack = [&] { return t.last ? s.slack() : s.slack() / 2; };
       t.last = refused_.count(pg) && t.at >= refused_[pg] + w.limit;
       how.again = [&]() -> rt::Task<bool> {  // (removals after the switch: the log is in)
         switched = true;
@@ -201,6 +207,7 @@ class PgCommits {
         }
         txn = store::join_without(std::move(all), meta, kLogKeys, info_without_log);
         how.leave = {};  // it makes the room
+        how.small = false;
         dropped = true;
         if (w.dropped) w.dropped();
         if (w.say) w.say("the PG is removed: its log is not written");
@@ -262,7 +269,7 @@ class PgCommits {
                      std::optional<rt::Clock::time_point>* since) {
     refused_.try_emplace(pg, rt::Clock::now());
     if (!*since && w.say)
-      w.say("no room for a PG log of up to " + mib(bytes) + " (" + mib(room(s)) + " free). The PG waits for it, at most " +
+      w.say("no room for a PG log of up to " + (bytes < kLargeLog ? std::to_string(bytes >> 10) + " KiB" : mib(bytes)) + " (" + mib(room(s)) + " free). The PG waits for it, at most " +
             seconds(w.limit) + ", then the OSD stops");
     if (!*since) *since = refused_.at(pg);
   }

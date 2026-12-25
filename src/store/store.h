@@ -170,6 +170,8 @@ struct Need {
   // The PG log's part, which goes with it: an entry and the PG's info, and
   // `trimmed` entries that go away (each may leave a short one, its reqid).
   uint64_t log_keys = 0, log_bytes = 0;
+  // Blocks of Store::slack() that it may take, for Store::admit() and has_room().
+  uint64_t into_slack = 0;
   void set_log(uint64_t trimmed) {
     log_keys = 4 + std::min(3 * trimmed, 24 + trimmed / 2);  // (next to each other)
     log_bytes = 4096 + 256 * trimmed;

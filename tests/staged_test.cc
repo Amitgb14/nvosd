@@ -1078,6 +1078,28 @@ class LogWaitTest : public StagedTest {
     }
     co_return n;
   }
+  // As clients do, who ask admit() first: until only the slack is left, also once the index has
+  // given back what it no longer uses. How many objects; the first ones are of 1 MiB.
+  static rt::Task<int> fill_as_clients(Store& s) {
+    Txn c;
+    c.create_collection(coll_t(spg_t(pg_t(9, 9))), 4);
+    EXPECT_EQ(co_await s.commit(std::move(c)), 0);
+    int n = 0;
+    for (const uint64_t size : {1 << 20, 64 << 10})
+      for (int idle = 0; idle < 3;) {
+        Txn w;
+        w.write(fill_name(n), 0, bl(std::string(size, 'f')));
+        if (co_await s.admit(co_await s.need(w)) != 0) {
+          ++idle;
+          co_await pass(ms(20));
+          continue;
+        }
+        EXPECT_EQ(co_await s.commit(std::move(w)), 0);
+        idle = 0;
+        ++n;
+      }
+    co_return n;
+  }
   static rt::Task<void> unfill(Store& s, int from, int to) {
     for (; from < to; ++from) {
       Txn t;
@@ -1500,12 +1522,13 @@ TEST_F(LogWaitTest, ALeftoverRemovalIsTriedAgain) {
   }
 }
 
-// From kLargeLog on the PG's next one waits, and so can the log. What is smaller finds
-// its room also on a store that is as full as clients may fill it.
-TEST_F(LogWaitTest, JustBelowAtAndAboveALargeLog) {
+// From kSmallLog on the PG's next one waits, and so can the log. What is smaller finds
+// the room that the store keeps for it.
+// Also a log that one record takes: what comes after it must not be there before it.
+TEST_F(LogWaitTest, JustBelowAtAndAboveALog) {
   opts.log_size = 32 << 20;  // (one record takes all of these)
   auto sized = [&](uint64_t bound) {
-    Txn t = log_txn(300, 0, 0, "new", 1000);
+    Txn t = log_txn(3, 0, 0, "new", 1000);
     const uint64_t empty = [&] { Txn e = t; e.omap_setkeys(kMeta, {{"0pad", bl("")}}); return e.record_bound(); }();
     EXPECT_LT(empty, bound);
     t.omap_setkeys(kMeta, {{"0pad", bl(std::string(bound - empty, 'p'))}});
@@ -1517,10 +1540,10 @@ TEST_F(LogWaitTest, JustBelowAtAndAboveALargeLog) {
     applied.clear();
     run([&]() -> rt::Task<void> {
       auto s = co_await make(192 << 20);  // (an OSD has more than 128 MiB for a core)
-      Txn t = sized(osd::kLargeLog + more);
-      const bool large = osd::is_large_log(t.record_bound(), true);
+      Txn t = sized(osd::kSmallLog + more);
+      const bool large = osd::is_log(t.record_bound(), true);
       EXPECT_EQ(large, more >= 0);
-      EXPECT_FALSE(osd::is_large_log(t.record_bound(), false)) << "a client's write waits for nothing";
+      EXPECT_FALSE(osd::is_log(t.record_bound(), false)) << "a client's write waits for nothing";
       EXPECT_FALSE(store::too_large(*s, t));
       osd::PgCommits c;
       Result a, b;
@@ -1556,6 +1579,109 @@ TEST_F(LogWaitTest, JustBelowAtAndAboveALargeLog) {
       EXPECT_EQ(applied, "ab");
     });
   }
+}
+
+// A log below kLargeLog may take half of the slack, one from there on none: the difference is
+// one byte. With its last try the smaller one takes all there is, as nobody else uses it then.
+TEST_F(LogWaitTest, HowMuchOfTheSlackALogTakes) {
+  opts.log_size = 32 << 20;
+  wait.limit = ms(400);
+  for (const int more : {-1, 0, 1})
+    for (const bool half : {false, true}) run([&]() -> rt::Task<void> {  // others have taken half of it
+      SCOPED_TRACE(std::to_string(more) + ", " + std::to_string(half));
+      auto s = co_await make(512 << 20);
+      Txn t = log_txn(300, 0, 0, "new", 1000);
+      const uint64_t empty = [&] { Txn e = t; e.omap_setkeys(kMeta, {{"0pad", bl("")}}); return e.record_bound(); }();
+      EXPECT_LT(empty, osd::kLargeLog - 1);
+      t.omap_setkeys(kMeta, {{"0pad", bl(std::string(osd::kLargeLog + more - empty, 'p'))}});
+      EXPECT_EQ(t.record_bound(), osd::kLargeLog + more);
+      EXPECT_TRUE(osd::is_log(t.record_bound(), true));
+      const int n = co_await fill_as_clients(*s);
+      for (int i = n;; ++i) {  // until it would have to take from the slack, or from the second half
+        store::Need need = co_await s->need(t);
+        if (half) need.into_slack = s->slack() / 2 / 4096;
+        if (co_await s->admit(need) != 0) break;
+        Txn w;
+        w.write(fill_name(i), 0, bl(std::string(64 << 10, 'w')));
+        EXPECT_EQ(co_await s->commit(std::move(w)), 0);
+      }
+      osd::PgCommits c;
+      Result a;
+      start(c, *s, kPg, 'a', std::move(t), true, &a);
+      co_await until([&] { return a.r != 1; });
+      EXPECT_EQ(a.r, more < 0 ? 0 : -ENOSPC);
+      if (more < 0 && !half) {
+        EXPECT_LT(a.after, 0.3);
+      } else {
+        EXPECT_GE(a.after, 0.4) << "took what is for others";
+      }
+    });
+}
+
+// Many PGs write logs just below 1 MiB at once, on a store that clients have filled, beside one that is
+// far too large. Half of what is left goes to what others have logged. The logs wait, and go in as room
+// comes: each when there is some for it, whatever the others need.
+class SmallLogsTest : public LogWaitTest, public ::testing::WithParamInterface<std::tuple<int, int, int>> {};
+INSTANTIATE_TEST_SUITE_P(MiBEntriesPgs, SmallLogsTest,
+                         ::testing::Values(std::tuple{256, 420, 40}, std::tuple{512, 420, 100}, std::tuple{256, 100, 100}));
+TEST_P(SmallLogsTest, WaitForRoom) {
+  const auto [mib, entries, pgs] = GetParam();
+  const int kPgs = pgs;
+  opts.log_size = 32 << 20;
+  wait.limit = std::chrono::minutes(2);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(uint64_t(mib) << 20);
+    auto pg = [](int i) { return spg_t(pg_t(i, 20)); };
+    for (int i = 0; i < kPgs; ++i) {
+      Txn t;
+      t.create_collection(coll_t(pg(i)), 7);
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    const int filled = co_await fill_as_clients(*s);
+    const uint64_t slack = s->slack();
+    osd::PgCommits c;
+    std::vector<Result> r(kPgs);
+    Result big;
+    start(c, *s, kPg, 'L', log_txn(6000, 0, 0, "big"), true, &big);
+    for (int i = 0; i < kPgs; ++i) {
+      Txn t = log_txn(entries, 0, 0, "1", 1, ghobject_t(pg(i).make_pgmeta_oid()));
+      EXPECT_LT(t.record_bound(), osd::kLargeLog);
+      EXPECT_GT(t.record_bound(), entries * 2000u);
+      const bool log = osd::is_log(t.record_bound(), true);
+      start(c, *s, pg(i), 's', std::move(t), log, &r[i]);
+    }
+    auto in = [&] { return std::count_if(r.begin(), r.end(), [](auto& x) { return x.r == 0; }); };
+    auto lost = [&] { return std::count_if(r.begin(), r.end(), [](auto& x) { return x.r < 0; }); };
+    co_await until([&] {
+      for (int i = 0; i < kPgs; ++i)
+        if (r[i].r == 1 && !c.refused(pg(i))) return false;
+      return true;
+    });
+    const int at_once = in();
+    EXPECT_EQ(lost(), 0) << "the OSD would stop; " << at_once << " went in";
+    EXPECT_GT(at_once, 0) << "what is left is not used at all";
+    EXPECT_LT(at_once, kPgs) << "this tests nothing";
+    int refused = 0;
+    for (uint64_t n = 0; n < slack / 4 >> 20; ++n) {  // others' writes, which nobody can refuse
+      Txn w;
+      w.write(fill_name(1000000 + n), 0, bl(std::string(1 << 20, 'w')));
+      if (co_await s->commit(std::move(w)) != 0) ++refused;
+    }
+    EXPECT_EQ(refused, 0);
+    std::cerr << mib << " MiB, slack " << (slack >> 10) << " KiB: " << at_once << " logs at once, others lost " << refused << "\n";
+    // Some room: some more, but not the large one.
+    co_await unfill(*s, 0, 6);
+    co_await until([&] { return in() > at_once || lost(); });
+    EXPECT_EQ(big.r, 1);
+    co_await unfill(*s, 6, std::min(filled, 2 * kPgs + 70));
+    co_await until([&] { return in() + lost() == kPgs && big.r != 1; });
+    EXPECT_EQ(in(), kPgs);
+    EXPECT_EQ(big.r, 0);
+    co_await all_done();
+    EXPECT_FALSE(c.short_of_room());
+    co_await sound(*s);
+    co_await s->close();
+  });
 }
 
 // The removal takes the log's place, and finds no room either: it has all of the log's

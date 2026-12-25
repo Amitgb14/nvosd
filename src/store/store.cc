@@ -2799,7 +2799,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   }
   uint64_t slack() const { return spare() + reserve() / 2; }
   bool may_enter(Need n) const {
-    const uint64_t more = n.frees() ? 0 : slack();
+    uint64_t more = n.frees() ? 0 : slack();
+    more -= std::min(more, n.into_slack);
     n.blocks += queued.blocks;
     n.keys += queued.keys + n.log_keys;
     n.bytes += queued.bytes + n.log_bytes;
