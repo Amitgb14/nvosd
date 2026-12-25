@@ -69,6 +69,8 @@ struct LogWait {
   // Bytes that it leaves free besides the store's slack: for writes of other PGs that their
   // primaries may have logged by now. It is tried again once that is less.
   std::function<uint64_t()> leave = {};
+  // The first of the store's PG logs that has to wait: nobody else may count on room now.
+  std::function<void()> first = {};
   // Set when it gives up: what the log takes. Not if that is in, and only removals
   // that belong to it found no space.
   std::optional<store::Need>* need = nullptr;
@@ -267,7 +269,9 @@ class PgCommits {
 
   void first_refusal(const spg_t& pg, uint64_t bytes, const store::Store& s, const LogWait& w,
                      std::optional<rt::Clock::time_point>* since) {
+    const bool first = refused_.empty();
     refused_.try_emplace(pg, rt::Clock::now());
+    if (first && w.first) w.first();
     if (!*since && w.say)
       w.say("no room for a PG log of up to " + (bytes < kLargeLog ? std::to_string(bytes >> 10) + " KiB" : mib(bytes)) + " (" + mib(room(s)) + " free). The PG waits for it, at most " +
             seconds(w.limit) + ", then the OSD stops");

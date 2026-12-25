@@ -1352,6 +1352,10 @@ LogWait Osd::log_wait(spg_t pgid, std::optional<store::Need>* need) {
   // Not leave_free(): that has one write from every PG in it, and clients fill a store up to
   // there. Only what primaries may send by a share they were told: in 4 s that is over.
   w.leave = [this] { return promises_.may_come(rt::Clock::now()); };
+  // (A primary that has written nothing for some time would still send one write by its old share.)
+  w.first = [this] {
+    for (auto& [id, pg] : pgs_) pg->tell_room();
+  };
   w.say = [pgid](const std::string& what) { std::cerr << "pg " + stringify(pgid) + ": " + what + "\n" << std::flush; };
   return w;
 }

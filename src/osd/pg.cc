@@ -882,6 +882,19 @@ void PG::ask_for_room(pg_shard_t peer) {
   ceph::encode(std::vector<pg_log_entry_t>(), r.logbl);
   osd_.send_to_osd(peer.osd, make_repop(r, peer));
 }
+// A replica says unasked how much room it has: the answer to ask_for_room(), which older builds
+// take at any time as well.
+void PG::tell_room() {
+  if (deleted_ || ps_.is_primary() || !ps_.is_acting(whoami_) || ps_.get_primary().osd < 0) return;
+  auto q = ceph::make_message<MOSDRepOp>(osd_reqid_t(), ps_.get_primary(), spg_t(pgid_.pgid, whoami_.shard), hobject_t(),
+                                         CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, get_osdmap_epoch(),
+                                         ps_.get_info().history.same_interval_since, 0, eversion_t());
+  auto r = ceph::make_message<MOSDRepOpReply>(q.get(), whoami_, 0, get_osdmap_epoch(), q->min_epoch, CEPH_OSD_FLAG_ONDISK);
+  r->set_last_complete_ondisk(ps_.get_info().last_complete);
+  r->result = osd_.room_result(pgid_);
+  r->set_priority(CEPH_MSG_PRIO_HIGH);
+  osd_.send_to_osd(ps_.get_primary().osd, std::move(r));
+}
 void PG::leave_line(uint64_t place) {
   if (place == 0) return;
   peer_room_.leave_line(place);
