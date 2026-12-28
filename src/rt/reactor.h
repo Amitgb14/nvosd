@@ -74,6 +74,12 @@ struct ReactorOptions {
   // costs a wakeup (an eventfd write by the poster) when work arrives.
   unsigned poll_idle_us = 0;
   unsigned aio_depth = 256;
+  // What a task defers runs when the tasks ready with it have run, or between two of
+  // them once it has waited this long (0: after the task).
+  unsigned defer_us = 200;
+  // The same for what it hands to other reactors (post_batched()). Shorter: a batch
+  // has the work of many clients, some with little under way. And a post costs much less than the write to a socket that defer() is there to save.
+  unsigned batch_us = 20;
 };
 
 class Reactor {
@@ -101,6 +107,25 @@ class Reactor {
   // it first. False: none is, and fn waits for the next run(). The reactor
   // must outlive the call.
   bool post(std::function<void()> fn);
+
+  // Thread-safe, as post(). From another reactor's thread, while it runs:
+  // fn goes at the end of that reactor's round of ready tasks, or between two
+  // of them after ReactorOptions::batch_us, in one post() with all it handed
+  // to this one until then, in order (also with its
+  // plain post()s to this one, which send what it has first). Else post().
+  void post_batched(std::function<void()> fn);
+  // The post()s taken so far (a batch is one).
+  uint64_t posts();
+
+  // On this reactor's thread: run fn once the tasks ready now have run, or
+  // between two of them after ReactorOptions::defer_us, in order (e.g. to
+  // send in one write what several of them queued); the tasks they made ready
+  // run after it. What fn defers runs then too. Runs before run() returns;
+  // deferred outside run(), when that starts.
+  void defer(std::function<void()> fn) {
+    if (deferred_.empty()) deferred_since_ = Clock::now();
+    deferred_.push_back(std::move(fn));
+  }
 
   // Keep run() alive with no other work (a daemon's main reactor).
   void keep_alive(bool on) { keep_alive_ = on; }
@@ -228,6 +253,7 @@ class Reactor {
   int post_efd_ = -1;
   std::mutex post_lock_;
   std::vector<std::function<void()>> posted_;
+  uint64_t posts_ = 0;  // under post_lock_
   bool in_run_ = false;  // under post_lock_: run() will still look at posted_
   std::atomic<bool> have_posted_{false};
   std::atomic<bool> sleeping_{false};  // poll mode, in a blocking epoll wait
@@ -236,6 +262,25 @@ class Reactor {
   void note_stall(Clock::time_point t0, void* fn, const char* what);
 
   std::deque<std::coroutine_handle<>> ready_;
+  std::vector<std::function<void()>> deferred_, deferred_now_;
+  Clock::time_point deferred_since_;  // the first of deferred_
+  void run_deferred();
+  void run_deferred_if_late() {  // (looks at the clock only if there is something)
+    if (deferred_.empty() && !outbox_waits_) return;
+    const auto now = Clock::now();
+    if (outbox_waits_ && now - outbox_since_ >= std::chrono::microseconds(opts_.batch_us)) flush_outbox(nullptr);
+    if (!deferred_.empty() && now - deferred_since_ >= std::chrono::microseconds(opts_.defer_us)) run_deferred();
+  }
+  bool running_ = false;  // in run() (on this reactor's thread)
+  struct Outbox {
+    Reactor* to;
+    std::vector<std::function<void()>> fns;
+  };
+  std::vector<Outbox> outbox_;  // post_batched() to others in this round
+  bool outbox_waits_ = false;  // for the end of the round, since:
+  Clock::time_point outbox_since_;
+  void flush_outbox(Reactor* to);  // null: to all
+  void post_now(std::function<void()> fn, bool* taken);
   struct IdleWaiter {
     Clock::time_point due;  // resume by then even under load
     std::coroutine_handle<> h;

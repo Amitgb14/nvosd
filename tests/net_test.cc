@@ -8,7 +8,9 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <future>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -18,6 +20,8 @@
 #include "global/global_init.h"
 #include "include/crc32c.h"
 #include "messages/MCommand.h"
+#include "messages/MOSDOp.h"
+#include "messages/MOSDOpReply.h"
 #include "messages/MWatchNotify.h"
 #include "net/msgr2.h"
 
@@ -52,6 +56,7 @@ struct Msgr2ConnTest {
     c.outq_ = std::move(part);
     c.kick();
   }
+  static const std::shared_ptr<std::atomic<int>>& ops(Msgr2Conn& c) { return c.ops_; }
   static size_t queued(Msgr2Conn& c) { return c.outq_.length(); }
   static void send_ack(Msgr2Conn& c, uint64_t seq) {
     auto f = v2::AckFrame::Encode(seq);
@@ -87,7 +92,7 @@ std::string preamble(uint32_t segment_len, uint8_t flags) {
 
 class NetTest : public ::testing::Test {
  protected:
-  NetTest() : listener(r, "127.0.0.1", 0) {
+  explicit NetTest(rt::ReactorOptions o = {}) : r(o), listener(r, "127.0.0.1", 0) {
     addr.parse(("v2:127.0.0.1:" + std::to_string(listener.port())).c_str());
     srv = std::make_unique<net::Msgr2Server>(
         g_ctx.get(), &keys, entity_name_t::OSD(1), entity_addrvec_t(addr),
@@ -176,6 +181,7 @@ class NetTest : public ::testing::Test {
 
 class LimitTest : public NetTest {
  protected:
+  explicit LimitTest(rt::ReactorOptions o = {}) : NetTest(o) {}
   // In run(), first: what a client may cost.
   void limit(uint64_t messages, uint64_t bytes, std::function<void(net::ClientLimits&)> f = {}) {
     budget.attach(0);
@@ -213,6 +219,220 @@ class LimitTest : public NetTest {
     return a && (cap.messages == 1 || budget.try_take(cap.bytes - cap.bytes / 2)) && budget.waiting() == 0;
   }
 };
+
+// The server's replies to ops: when they go to the socket.
+class ReplyTest : public LimitTest {
+ protected:
+  // No limit by time, else a thread that loses its CPU for a while would write early.
+  explicit ReplyTest(rt::ReactorOptions o = {.defer_us = 1u << 31}) : LimitTest(o) {}
+  static ceph::ref_t<MOSDOp> op(int tid) {
+    spg_t pg(pg_t(0, 1));
+    return ceph::make_message<MOSDOp>(0, tid, hobject_t(object_t("o"), "", CEPH_NOSNAP, 0, 1, ""), pg, 1, 0, 0);
+  }
+  static void reply(net::Msgr2Conn& c, MOSDOp& op) {
+    c.send(ceph::make_message<MOSDOpReply>(&op, 0, 1, CEPH_OSD_FLAG_ONDISK, true), net::answered(op));
+  }
+  std::vector<ceph::ref_t<MOSDOp>> ops;
+  std::shared_ptr<net::Msgr2Conn> client, server;
+  // A client with n ops under way, all read.
+  rt::Task<void> begin(int n) {
+    limit(0, 0);
+    on_message = [this](auto& c, auto& m) {
+      if (m->get_type() != CEPH_MSG_OSD_OP) return;
+      server = c;
+      ops.push_back(ceph::ref_cast<MOSDOp>(m));
+    };
+    client = co_await peer("client.x");
+    for (int i = 0; i < n; ++i) client->send(op(i));
+    EXPECT_TRUE(co_await until([&] { return ops.size() == size_t(n); }));
+  }
+  void end() {
+    ops.clear();
+    client->close();
+    server->close();
+    client = server = nullptr;
+    on_message = {};
+  }
+};
+
+TEST_F(ReplyTest, TheOnlyOpIsAnsweredAtOnce) {
+  run([&]() -> rt::Task<void> {
+    co_await begin(1);
+    for (int i = 1; i <= 3; ++i) {
+      const uint64_t w = server->writes();
+      reply(*server, *ops.back());
+      EXPECT_EQ(server->writes(), w + 1);
+      // Its message may stay for a while: it counts no more.
+      client->send(op(i));
+      EXPECT_TRUE(co_await until([&] { return ops.size() == size_t(i + 1); }));
+    }
+    // An op that is dropped without an answer does not count, either.
+    client->send(op(4));
+    EXPECT_TRUE(co_await until([&] { return ops.size() == 5; }));
+    ops.erase(ops.begin() + 3);
+    const uint64_t w = server->writes();
+    reply(*server, *ops.back());
+    EXPECT_EQ(server->writes(), w + 1);
+    end();
+  });
+}
+
+TEST_F(ReplyTest, SeveralOpsAreAnsweredInOneWrite) {
+  run([&]() -> rt::Task<void> {
+    co_await begin(5);
+    uint64_t w = server->writes();
+    // By tasks of their own, with one op left: at the end of the round.
+    int ran = 0;
+    for (int i = 0; i < 4; ++i)
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        co_await r.yield();
+        reply(*server, *ops[i]);
+        if (++ran < 4) { EXPECT_EQ(server->writes(), w); }
+      });
+    while (ran < 4) co_await r.yield();
+    co_await r.yield();
+    EXPECT_EQ(server->writes(), w + 1);
+    // The last one takes along what still waits, and nothing is left for later.
+    client->send(op(5));
+    EXPECT_TRUE(co_await until([&] { return ops.size() == 6; }));
+    reply(*server, *ops[4]);
+    EXPECT_EQ(server->writes(), w + 1);
+    reply(*server, *ops[5]);
+    EXPECT_EQ(server->writes(), w + 2);
+    EXPECT_EQ(net::Msgr2ConnTest::queued(*server), 0u);
+    co_await r.yield();
+    EXPECT_EQ(server->writes(), w + 2);
+    // What is no reply to an op is collected with one op under way or none.
+    server->send(command());
+    EXPECT_EQ(server->writes(), w + 2);
+    co_await r.yield();
+    EXPECT_EQ(server->writes(), w + 3);
+    end();
+  });
+}
+
+// The same when the ops are answered on another core, for their PG is there: the
+// replies come over together, and the first knows of the others. The only one is
+// written at once here, too; and one that comes too late still counts down.
+TEST_F(ReplyTest, AnswersFromAnotherCore) {
+  std::atomic<rt::Reactor*> other{nullptr};
+  std::thread t([&] {
+    rt::Reactor o;
+    o.keep_alive(true);
+    other = &o;
+    o.run();
+  });
+  while (!other) std::this_thread::yield();
+  run([&]() -> rt::Task<void> {
+    for (int n : {1, 2, 16}) {
+      co_await begin(n);
+      const uint64_t w = server->writes(), posts = r.posts();
+      std::atomic<bool> done{false};
+      uint64_t writes = 0;
+      size_t queued = 1;
+      other.load()->post([&] {
+        for (auto& o : ops) reply(*server, *o);
+        // Runs here after the batch, and before what that deferred.
+        r.post([&] {
+          writes = server->writes() - w;
+          queued = net::Msgr2ConnTest::queued(*server);
+          done = true;
+        });
+      });
+      EXPECT_TRUE(co_await until([&] { return done.load(); }));
+      EXPECT_EQ(writes, 1u) << n;
+      EXPECT_EQ(queued, 0u) << n;
+      EXPECT_EQ(r.posts(), posts + 2);
+      end();
+    }
+    // The only op's reply is in the queue when send() returns; one of two waits for the
+    // end of the round. What was batched before goes first.
+    for (int n : {1, 2}) {
+      co_await begin(n);
+      std::vector<uint64_t> tids;
+      on_message = [&](auto&, auto& m) { tids.push_back(m->get_tid()); };
+      const uint64_t posts = r.posts();
+      std::atomic<uint64_t> batched{9}, sent{9};
+      other.load()->post([&] {
+        auto first = command();
+        first->set_tid(100);
+        server->send(std::move(first));
+        batched = r.posts() - posts;
+        reply(*server, *ops[0]);
+        sent = r.posts() - posts;
+      });
+      EXPECT_TRUE(co_await until([&] { return tids.size() == 2; }));
+      EXPECT_EQ(batched, 0u);
+      EXPECT_EQ(sent, n == 1 ? 2u : 0u);
+      EXPECT_EQ(r.posts() - posts, n == 1 ? 2u : 1u);
+      EXPECT_EQ(tids, (std::vector<uint64_t>{100, 0}));
+      end();
+    }
+    co_await begin(2);
+    auto count = net::Msgr2ConnTest::ops(*server);
+    EXPECT_EQ(*count, 2);
+    server->close();
+    std::atomic<bool> done{false};
+    other.load()->post([&] {
+      for (int i = 0; i < 2; ++i) reply(*server, *ops[0]);  // (once only)
+      r.post([&] { done = true; });
+    });
+    EXPECT_TRUE(co_await until([&] { return done.load(); }));
+    EXPECT_EQ(*count, 1);
+    ops.clear();
+    EXPECT_EQ(*count, 0);
+    end();
+  });
+  other.load()->post([&] { other.load()->stop(); });
+  t.join();
+}
+
+// Ops that came together and are answered while they are read: there is always one
+// under way at most, but more are here.
+TEST_F(ReplyTest, OpsThatCameTogetherAreAnsweredTogether) {
+  run([&]() -> rt::Task<void> {
+    co_await begin(1);
+    reply(*server, *ops[0]);
+    ops.clear();
+    const uint64_t w = server->writes();
+    int answers = 0;
+    on_message = [&](auto& c, auto& m) {
+      if (m->get_type() == CEPH_MSG_OSD_OP) reply(*c, static_cast<MOSDOp&>(*m)), ++answers;
+    };
+    for (int i = 0; i < 20; ++i) client->send(op(i));  // (in one write)
+    EXPECT_TRUE(co_await until([&] { return answers == 20; }));
+    EXPECT_EQ(server->writes(), w + 1);
+    EXPECT_EQ(net::Msgr2ConnTest::queued(*server), 0u);
+    end();
+  });
+}
+
+// With other ops under way a reply waits for 200 us, no longer.
+class LateReplyTest : public ReplyTest {
+ protected:
+  LateReplyTest() : ReplyTest({}) {}
+};
+TEST_F(LateReplyTest, AReplyDoesNotWaitForALongRound) {
+  run([&]() -> rt::Task<void> {
+    co_await begin(2);
+    const uint64_t w = server->writes();
+    int ran = 0, before = -1;
+    for (int i = 0; i < 16; ++i)
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        co_await r.yield();
+        if (i == 0) reply(*server, *ops[0]);
+        if (server->writes() > w && before < 0) before = i;
+        for (auto end = rt::Clock::now() + 110us; rt::Clock::now() < end;) {
+        }
+        ++ran;
+      });
+    while (ran < 16) co_await r.yield();
+    EXPECT_GE(before, 1);
+    EXPECT_LE(before, 2);  // (1: this thread lost its CPU for a while)
+    EXPECT_EQ(server->writes(), w + 1);
+    end();
+  });
+}
 
 TEST_F(LimitTest, ReadingStopsAtTheCap) {
   run([&]() -> rt::Task<void> {
@@ -782,6 +1002,219 @@ TEST_F(NetTest, InjectedCuts) {
     srv->set_cut_one_in(0);
     EXPECT_EQ(co_await survive(*srv), 20);
     co_await r.sleep_for(20ms);
+  });
+}
+
+// What one pass of the reactor sends on a connection goes out in one write,
+// in order; and also what functions posted from another thread send.
+TEST_F(NetTest, MessagesOfOnePassGoInOneWrite) {
+  run([&]() -> rt::Task<void> {
+    auto c = co_await srv->connect(addr, CEPH_ENTITY_TYPE_OSD);
+    c->start_reading();
+    co_await r.sleep_for(20ms);
+    const uint64_t w0 = c->writes();
+    for (int i = 0; i < 10; ++i) c->send(ceph::make_message<MCommand>(uuid_d()));
+    co_await r.yield();
+    EXPECT_EQ(c->writes() - w0, 1u);
+    for (int i = 0; i < 400 && got < 10; ++i) co_await r.sleep_for(5ms);
+    EXPECT_EQ(got, 10u);
+
+    std::thread t([&] {
+      for (int i = 0; i < 5; ++i) r.post([c] { c->send(ceph::make_message<MCommand>(uuid_d())); });
+    });
+    t.join();
+    for (int i = 0; i < 400 && got < 15; ++i) co_await r.sleep_for(5ms);
+    EXPECT_EQ(got, 15u);
+    c->close();
+  });
+}
+
+// After write_at_once(), as to other OSDs, a message is on the socket when send()
+// returns. What was queued before goes with the first one, and only once.
+TEST_F(NetTest, MessagesToOsdsAreWrittenAtOnce) {
+  std::vector<uint64_t> tids;
+  on_message = [&](auto&, auto& m) { tids.push_back(m->get_tid()); };
+  auto command = [](uint64_t tid) {
+    auto m = ceph::make_message<MCommand>(uuid_d());
+    m->set_tid(tid);
+    return m;
+  };
+  run([&]() -> rt::Task<void> {
+    auto c = co_await srv->connect(addr, CEPH_ENTITY_TYPE_OSD);
+    c->start_reading();
+    co_await r.sleep_for(20ms);
+    uint64_t w = c->writes();
+    c->send(command(1));
+    EXPECT_EQ(c->writes(), w);  // later: the test would show nothing else
+    c->write_at_once();
+    c->send(command(2));
+    EXPECT_EQ(c->writes(), ++w);
+    EXPECT_EQ(net::Msgr2ConnTest::queued(*c), 0u);
+    for (uint64_t i = 3; i <= 5; ++i) {
+      c->send(command(i));
+      EXPECT_EQ(c->writes(), ++w);
+      EXPECT_EQ(net::Msgr2ConnTest::queued(*c), 0u);
+    }
+    co_await r.yield();
+    EXPECT_EQ(c->writes(), w);  // nothing was left for the end of the round
+    for (int i = 0; i < 400 && got < 5; ++i) co_await r.sleep_for(5ms);
+    EXPECT_EQ(tids, (std::vector<uint64_t>{1, 2, 3, 4, 5}));
+    c->close();
+    c->send(command(6));
+    EXPECT_EQ(c->writes(), w);
+  });
+}
+
+// Every connection of an OutSession is of that kind, with a session or without.
+TEST_F(NetTest, SessionsWriteAtOnce) {
+  srv->set_sessions(&sessions);
+  name = "osd.1";
+  run([&]() -> rt::Task<void> {
+    for (bool offer : {true, false}) {
+      auto s = std::make_shared<net::OutSession>(0, offer);
+      got = 0;
+      s->send(ceph::make_message<MCommand>(uuid_d()));  // waits for the connection
+      auto c = co_await srv->connect(addr, CEPH_ENTITY_TYPE_OSD, 0, 0, s);
+      EXPECT_EQ(c->lossless(), offer);
+      c->start_reading();
+      uint64_t w = c->writes();
+      s->attach(c);
+      EXPECT_EQ(c->writes(), ++w);
+      s->send(ceph::make_message<MCommand>(uuid_d()));
+      EXPECT_EQ(c->writes(), ++w);
+      for (int i = 0; i < 400 && got < 2; ++i) co_await r.sleep_for(5ms);
+      EXPECT_EQ(got, 2u);
+      c->close();
+    }
+  });
+}
+
+// From another core's reactor: all arrive, in order, and before the close.
+TEST_F(NetTest, SendAndCloseFromAnotherCore) {
+  std::vector<uint64_t> tids;
+  on_message = [&](auto&, auto& m) { tids.push_back(m->get_tid()); };
+  std::atomic<rt::Reactor*> other{nullptr};
+  std::thread t([&] {
+    rt::Reactor o;
+    o.keep_alive(true);
+    other = &o;
+    o.run();
+  });
+  while (!other) std::this_thread::yield();
+  run([&]() -> rt::Task<void> {
+    for (int round = 0; round < 20; ++round) {
+      tids.clear();
+      auto c = co_await srv->connect(addr, CEPH_ENTITY_TYPE_OSD);
+      c->start_reading();
+      co_await r.sleep_for(1ms);
+      const uint64_t posts = r.posts();
+      std::atomic<bool> sent{false};
+      other.load()->post([&, c] {
+        for (uint64_t i = 1; i <= 3; ++i) {
+          auto m = ceph::make_message<MCommand>(uuid_d());
+          m->set_tid(i);
+          c->send(std::move(m));
+        }
+        c->close();
+        EXPECT_FALSE(c->closed());  // not on this thread
+        EXPECT_EQ(r.posts(), posts);
+        sent = true;
+      });
+      for (int i = 0; i < 400 && (tids.size() < 3 || !c->closed()); ++i) co_await r.sleep_for(5ms);
+      EXPECT_TRUE(sent);
+      EXPECT_TRUE(c->closed());
+      EXPECT_EQ(tids, (std::vector<uint64_t>{1, 2, 3}));
+      EXPECT_EQ(r.posts(), posts + 1);  // the four in one
+    }
+  });
+  // One that writes at once (the answer to a ping): in the queue when send() returns,
+  // after what was batched before.
+  run([&]() -> rt::Task<void> {
+    tids.clear();
+    auto c = co_await srv->connect(addr, CEPH_ENTITY_TYPE_OSD);
+    c->start_reading();
+    co_await r.sleep_for(1ms);
+    const uint64_t posts = r.posts();
+    std::promise<void> flag;
+    auto set = flag.get_future();
+    std::atomic<bool> first{false};
+    other.load()->post([&, c] {
+      auto send = [&](uint64_t tid) {
+        auto m = ceph::make_message<MCommand>(uuid_d());
+        m->set_tid(tid);
+        c->send(std::move(m));
+      };
+      send(1);
+      EXPECT_EQ(r.posts(), posts);
+      first = true;
+      set.wait();
+      send(2);
+      EXPECT_EQ(r.posts(), posts + 2);
+      send(3);
+      EXPECT_EQ(r.posts(), posts + 3);
+    });
+    while (!first) co_await r.yield();
+    c->write_at_once();
+    flag.set_value();
+    for (int i = 0; i < 400 && tids.size() < 3; ++i) co_await r.sleep_for(5ms);
+    EXPECT_EQ(tids, (std::vector<uint64_t>{1, 2, 3}));
+    c->close();
+  });
+  other.load()->post([&] { other.load()->stop(); });
+  t.join();
+}
+
+// A message sent just before close() still goes out, as one sent earlier
+// does; and the connection is freed.
+TEST_F(NetTest, CloseSendsWhatWasQueuedAndFreesTheConnection) {
+  run([&]() -> rt::Task<void> {
+    auto c = co_await srv->connect(addr, CEPH_ENTITY_TYPE_OSD);
+    c->start_reading();
+    co_await r.sleep_for(20ms);
+    c->send(ceph::make_message<MCommand>(uuid_d()));
+    c->close();
+    std::weak_ptr<net::Msgr2Conn> w = c;
+    c.reset();
+    for (int i = 0; i < 400 && got < 1; ++i) co_await r.sleep_for(5ms);
+    EXPECT_EQ(got, 1u);
+    co_await r.sleep_for(20ms);
+    EXPECT_TRUE(w.expired());
+  });
+}
+
+// The core a connection is served on, by its peer's port: Linux gives
+// connect() even ports (since 4.6), so the rule must spread those over all
+// cores, for any number of cores.
+TEST(PortCore, EvenPortsReachEveryCore) {
+  for (unsigned n : {1u, 2u, 3u, 4u, 6u, 8u}) {
+    std::set<unsigned> even, odd;
+    for (unsigned p = 32768; p < 32768 + 4 * n; ++p) {
+      const unsigned c = net::port_core(p, n);
+      EXPECT_LT(c, n);
+      (p % 2 ? odd : even).insert(c);
+    }
+    EXPECT_EQ(even.size(), n) << n << " cores";
+    EXPECT_EQ(odd.size(), n) << n << " cores";
+  }
+  EXPECT_EQ(net::port_core(40001, 0), 0u);
+}
+
+// tcp_connect with a port class binds a local port that names that core.
+TEST_F(NetTest, ConnectFromAPortThatNamesTheCore) {
+  run([&]() -> rt::Task<void> {
+    for (unsigned n : {2u, 3u, 4u}) {
+      for (unsigned core = 0; core < n; ++core) {
+        for (int i = 0; i < 4; ++i) {
+          int fd = co_await net::tcp_connect(r, addr.get_sockaddr(), addr.get_sockaddr_len(), n, core);
+          sockaddr_storage ss{};
+          socklen_t len = sizeof ss;
+          EXPECT_EQ(::getsockname(fd, reinterpret_cast<sockaddr*>(&ss), &len), 0);
+          const unsigned port = ntohs(reinterpret_cast<sockaddr_in*>(&ss)->sin_port);
+          EXPECT_EQ(net::port_core(port, n), core) << "port " << port << ", " << n << " cores";
+          ::close(fd);
+        }
+      }
+    }
   });
 }
 
