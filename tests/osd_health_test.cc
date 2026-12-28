@@ -183,9 +183,9 @@ TEST_F(HealthTest, HealthyAgainAndBootsAfterAWhile) {
   EXPECT_FALSE(h.may_boot());
   wait(100);  // no hang, but nothing was asked
   EXPECT_FALSE(h.may_boot());
-  wait(1, [&] { answer(100 * S); });  // nor is this one of after that time
+  wait(1, [&] { answer(101 * S); });  // sent a second before that time was over
   EXPECT_FALSE(h.may_boot());
-  wait(1, [&] { answer(); });
+  wait(1, [&] { answer(101 * S); });  // and this one just when it was
   EXPECT_TRUE(h.may_boot());
   EXPECT_EQ(h.times(), 1u);
 }
@@ -224,41 +224,54 @@ TEST_F(HealthTest, ShortHangsPutTheBootOff) {
   EXPECT_TRUE(h.may_boot());
 }
 
-// It answers for 2 s and hangs for 6, in turn, with a limit of 4 s, and all that asks it
-// is a probe, a second after the last one was answered. However that falls together with
-// the looks: it has never answered for 4 s, so there is no boot. (In hung-check.sh there was.)
+// It answers for 2 or 3 s and hangs for 6, in turn, with a limit of 4 s, and all that asks
+// it is a probe, a second after the last one was answered. However that falls together with
+// the looks: it has never answered for 4 s, so there is no boot. (With 3 s there was one, as
+// in hung-check.sh, while it was enough to see no hang: when the 4 s were over, the probe
+// that hung had only just been sent.)
 TEST(HealthProbe, ShortTurnsNeverBoot) {
   constexpr int64_t ms = 1'000'000;
   const auto limits = Health::Limits::seconds(4, 0);
-  for (int turn = 0; turn < 8000; turn += 100)
-    for (int look = 0; look < 800; look += 100) {
-      Health h;
-      HungRule::Core c;
-      const int64_t t0 = 1'000'000;
-      int64_t sent = 0, next = t0;
-      bool was_down = false;
-      for (int64_t t = t0; t < t0 + 150'000; t += 100) {
-        // First a long one, then in turn.
-        const bool answers = t < t0 + 5000 || (t > t0 + 20'000 && (t - t0 + turn) % 8000 < 2000);
-        ++c.loops, ++c.loops;
-        if (!sent && t >= next) {
-          sent = t;
-          c.io = {t * ms, IoKind::kRead, 0, 4096};
-        }
-        if (sent && answers) {
-          c.last_answer = t * ms;
-          c.newest_answered = sent * ms;
-          c.io = {};
-          sent = 0;
-          next = t + 1000;
-        }
-        if ((t - t0) % 800 != look) continue;
-        h.look(t * ms, {c}, limits, true);
-        was_down |= !h.may_boot();
-        ASSERT_FALSE(was_down && h.may_boot()) << "turn " << turn << ", look " << look << ", after " << t - t0 << " ms";
+  auto run = [&](int64_t good, int64_t turn, int64_t look, bool sleeps) {
+    Health h;
+    HungRule::Core c;
+    c.asleep = sleeps;
+    const int64_t t0 = 1'000'000;
+    int64_t sent = 0, next = t0;
+    bool was_down = false;
+    for (int64_t t = t0; t < t0 + 150'000; t += 100) {
+      // First a long one, then in turn.
+      const bool answers = t < t0 + 5000 || (t > t0 + 20'000 && (t - t0 + turn) % (6000 + good) < good);
+      if (!sleeps) c.loops += 2;
+      if (!sent && t >= next) {
+        sent = t;
+        c.io = {t * ms, IoKind::kRead, 0, 4096};
+        c.loops += 2;
       }
-      ASSERT_TRUE(was_down);
+      if (sent && answers) {
+        c.last_answer = t * ms;
+        c.newest_answered = sent * ms;
+        c.io = {};
+        c.loops += 2;
+        sent = 0;
+        next = t + 1000;
+      }
+      if ((t - t0) % 800 != look) continue;
+      h.look(t * ms, {c}, limits, true);
+      was_down |= !h.may_boot();
+      ASSERT_FALSE(was_down && h.may_boot()) << "after " << t - t0 << " ms";
     }
+    ASSERT_TRUE(was_down);
+  };
+  for (bool sleeps : {false, true})
+    for (int64_t good : {2000, 3000})
+      for (int64_t turn = 0; turn < 6000 + good; turn += 100)
+        for (int64_t look = 0; look < 800; look += 100) {
+          SCOPED_TRACE(testing::Message() << "answers for " << good << " ms, turn " << turn << ", look " << look
+                                          << (sleeps ? ", asleep" : ", awake"));
+          run(good, turn, look, sleeps);
+          if (HasFatalFailure()) return;
+        }
 }
 
 TEST_F(HealthTest, ACoreThatStandsStill) {
