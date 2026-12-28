@@ -343,6 +343,279 @@ TEST(Reactor, PostFromAnotherThread) {
   EXPECT_EQ(got, 5050);
 }
 
+constexpr unsigned kNoLimit = 1u << 31;  // of defer_us: half an hour
+
+// Keeps the reactor busy.
+void spin(std::chrono::microseconds d) {
+  for (auto end = Clock::now() + d; Clock::now() < end;) {
+  }
+}
+
+// What is deferred goes ahead of tasks that are ready once it has waited for defer_us,
+// and not before; its time starts when the first of it is deferred.
+TEST(Reactor, DeferredWaitsForALimitedTime) {
+  EXPECT_EQ(ReactorOptions{}.defer_us, 200u);
+  EXPECT_EQ(ReactorOptions{}.batch_us, 20u);
+  struct Case {
+    unsigned limit, spin_us;
+    const char* order;
+  };
+  for (bool poll : {false, true})
+    for (auto [limit, spin_us, order] : {Case{20, 0, nullptr}, Case{20, 25, "a1b2cd"}, Case{0, 0, "a1b2cd"},
+                                         Case{kNoLimit, 1000, "abcd12"}, Case{200000, 120000, "ab12cd"}}) {
+      Reactor r(ReactorOptions{.poll = poll, .defer_us = limit});
+      std::string s;
+      for (char t : {'a', 'b', 'c', 'd'})
+        spawn_fn([&, t]() -> Task<void> {
+          co_await r.yield();
+          if (t == 'a') r.defer([&] { s += '1'; });
+          if (t == 'b') r.defer([&] { s += '2'; });
+          s += t;
+          spin(std::chrono::microseconds(spin_us));
+        });
+      r.run();
+      if (order) {
+        EXPECT_EQ(s, order) << "limit " << limit << " poll " << poll;
+      } else {  // (this thread may lose its CPU for 20 us)
+        EXPECT_EQ(s.size(), 6u);
+        EXPECT_LT(s.find('1'), s.find('2'));
+      }
+    }
+}
+
+// The same between posted functions, and between those that another reactor's
+// round handed over in one.
+TEST(Reactor, DeferredGoesBetweenPostedFunctions) {
+  for (bool batched : {false, true})
+    for (unsigned limit : {20u, kNoLimit}) {
+      Reactor r(ReactorOptions{.defer_us = limit});
+      r.keep_alive(true);
+      std::string s;
+      std::thread t([&] {
+        Reactor other;
+        spawn_fn([&]() -> Task<void> {
+          co_await other.yield();
+          for (char c : {'a', 'b', 'c'}) {
+            auto fn = [&, c] {
+              if (c == 'a') r.defer([&] { s += '1'; });
+              s += c;
+              if (c == 'c') r.stop();
+              spin(25us);
+            };
+            batched ? r.post_batched(fn) : void(r.post(fn));
+          }
+        });
+        other.run();
+      });
+      t.join();  // all three are there when r starts
+      EXPECT_EQ(r.posts(), batched ? 1u : 3u);
+      r.run();
+      EXPECT_EQ(s, limit == 20 ? "a1bc" : "abc1") << "batched " << batched;
+    }
+}
+
+// What goes to other reactors has a limit of its own: it does not take along what is
+// deferred, nor wait for it. At the end of the round both go.
+TEST(Reactor, BatchesHaveTheirOwnLimit) {
+  struct Case {
+    unsigned defer_us, batch_us;
+    int posted, deferred;  // before which task (3: at the end)
+  };
+  for (auto [defer_us, batch_us, posted, deferred] :
+       {Case{kNoLimit, 20, 1, 3}, Case{20, kNoLimit, 1, 1}, Case{kNoLimit, kNoLimit, 3, 3}, Case{kNoLimit, 0, 1, 3}}) {
+    Reactor to;  // (does not run)
+    std::thread t([&, defer_us = defer_us, batch_us = batch_us, posted = posted, deferred = deferred] {
+      Reactor r(ReactorOptions{.defer_us = defer_us, .batch_us = batch_us});
+      const uint64_t before = to.posts();
+      int p = 3, d = 3, late = 0;
+      for (int i = 0; i < 3; ++i)
+        spawn_fn([&, i]() -> Task<void> {
+          co_await r.yield();
+          if (i == 0) {
+            to.post_batched([] {});
+            to.post_batched([] {});
+            r.defer([&] { late = 1; });
+          }
+          if (to.posts() > before) p = std::min(p, i);
+          if (late) d = std::min(d, i);
+          spin(25us);
+        });
+      r.run();
+      EXPECT_EQ(p, posted) << defer_us << " " << batch_us;
+      EXPECT_EQ(d, deferred) << defer_us << " " << batch_us;
+      EXPECT_EQ(to.posts(), before + 1);  // both in one
+      EXPECT_EQ(late, 1);
+    });
+    t.join();
+  }
+}
+
+// defer(): after the tasks ready now, in order, also what a deferred function
+// defers; then the tasks they made ready. A task that keeps yielding does not
+// hold it back.
+TEST(Reactor, DeferredRunsAfterThePassesTasks) {
+  for (bool poll : {false, true}) {
+    Reactor r(ReactorOptions{.poll = poll, .defer_us = kNoLimit});
+    std::string s;
+    spawn_fn([&]() -> Task<void> {
+      co_await r.yield();
+      s += "a";
+      r.defer([&] { s += "1"; });
+      r.defer([&] {
+        s += "2";
+        r.defer([&] { s += "3"; });
+      });
+      co_await r.yield();
+      s += "c";
+    });
+    spawn_fn([&]() -> Task<void> {
+      co_await r.yield();
+      s += "b";
+      co_await r.yield();
+      s += "d";
+    });
+    bool spinning = true;
+    int deferred = 0;
+    spawn_fn([&]() -> Task<void> {
+      while (spinning) co_await r.yield();
+    });
+    spawn_fn([&]() -> Task<void> {
+      co_await r.yield();
+      co_await r.yield();
+      co_await r.yield();
+      r.defer([&] { ++deferred; });
+      co_await r.yield();
+      EXPECT_EQ(deferred, 1);
+      spinning = false;
+    });
+    r.run();
+    EXPECT_EQ(s.substr(0, 7), "ab123cd") << "poll " << poll;
+    EXPECT_EQ(deferred, 1);
+  }
+}
+
+// What a task defers just before stop() runs before run() returns; so does
+// what a posted function defers, in the pass that runs it.
+TEST(Reactor, DeferredRunsBeforeRunReturns) {
+  Reactor r(ReactorOptions{.defer_us = kNoLimit});  // (this thread may lose its CPU for a while)
+  int n = 0;
+  spawn_fn([&]() -> Task<void> {
+    co_await r.yield();
+    r.defer([&] { ++n; });
+    r.stop();
+  });
+  r.run();
+  EXPECT_EQ(n, 1);
+
+  r.keep_alive(true);
+  std::string s;
+  std::thread t([&] {
+    r.post([&] {
+      s += "p";
+      r.defer([&] { s += "d"; });
+    });
+    r.post([&] { s += "q"; });
+    r.post([&] { r.stop(); });
+  });
+  r.run();
+  t.join();
+  EXPECT_EQ(s, "pqd");
+}
+
+// What is deferred outside run() runs when that starts, before anything else, also
+// if there is nothing else, or the reactor would sleep.
+TEST(Reactor, DeferredOutsideRun) {
+  Reactor r;
+  std::string s;
+  r.defer([&] {
+    s += "a";
+    r.defer([&] { s += "b"; });
+  });
+  EXPECT_EQ(s, "");
+  r.run();
+  EXPECT_EQ(s, "ab");
+  r.run();
+  EXPECT_EQ(s, "ab");
+
+  spawn_fn([&]() -> Task<void> {
+    co_await r.yield();
+    s += "t";
+  });
+  r.defer([&] { s += "c"; });
+  r.run();
+  EXPECT_EQ(s, "abct");
+
+  r.keep_alive(true);
+  r.defer([&] { r.stop(); });
+  r.run();  // (would sleep for ever)
+}
+
+// A reactor on its own thread, running until stopped.
+struct OtherReactor {
+  std::atomic<Reactor*> r{nullptr};
+  std::thread t;
+  OtherReactor() {
+    t = std::thread([this] {
+      Reactor own;
+      own.keep_alive(true);
+      r = &own;
+      own.run();
+    });
+    while (!r) std::this_thread::yield();
+  }
+  ~OtherReactor() {
+    r.load()->post([r = r.load()] { r->stop(); });
+    t.join();
+  }
+};
+
+// post_batched() from a running reactor: what one round hands to another
+// reactor goes in one post(), in order, also around a plain post() there;
+// and before run() returns.
+TEST(Reactor, PostBatchedHandsARoundOverInOnePost) {
+  std::vector<int> got;  // on b's thread until b stops
+  uint64_t posts = 0, at_end = 0;
+  {
+    OtherReactor ob;
+    Reactor& b = *ob.r;
+    Reactor a;
+    const uint64_t p0 = b.posts();
+    spawn_fn([&]() -> Task<void> {
+      co_await a.yield();
+      for (int i = 0; i < 100; ++i) b.post_batched([&got, i] { got.push_back(i); });
+      b.post([&got] { got.push_back(100); });
+      b.post_batched([&got] { got.push_back(101); });
+      co_await a.yield();
+      posts = b.posts() - p0;
+      b.post_batched([&got] { got.push_back(102); });
+      a.stop();
+    });
+    a.run();
+    at_end = b.posts() - p0;
+  }
+  EXPECT_EQ(posts, 3u);  // the hundred, the plain one, the last
+  EXPECT_EQ(at_end, 4u);
+  ASSERT_EQ(got.size(), 103u);
+  for (int i = 0; i < 103; ++i) EXPECT_EQ(got[i], i);
+}
+
+// Off a running reactor, post_batched() posts at once.
+TEST(Reactor, PostBatchedOffAReactorPostsAtOnce) {
+  OtherReactor ob;
+  Reactor& b = *ob.r;
+  std::atomic<int> ran{0};
+  const uint64_t p0 = b.posts();
+  std::thread([&] { b.post_batched([&] { ++ran; }); }).join();
+  EXPECT_EQ(b.posts() - p0, 1u);
+  {
+    Reactor a;  // made here, not running: nothing waits for its run()
+    b.post_batched([&] { ++ran; });
+    EXPECT_EQ(b.posts() - p0, 2u);
+  }
+  for (int i = 0; i < 1000 && ran < 2; ++i) std::this_thread::sleep_for(1ms);
+  EXPECT_EQ(ran, 2);
+}
+
 // An fd that io_submit refuses: the task gets the error in the same run(),
 // also when nothing else is left to do, and when stop() was called.
 TEST(Reactor, RefusedIoResumesBeforeRunReturns) {

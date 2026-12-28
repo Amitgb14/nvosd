@@ -36,6 +36,7 @@ void OutSession::send(ceph::ref_t<Message> m) {
 
 void OutSession::attach(const std::shared_ptr<Msgr2Conn>& c) {
   conn_ = c;
+  c->write_at_once();
   if (!c->lossless()) {
     last_ = 0;
     for (auto& m : std::exchange(q_, {})) c->send(std::move(m));
