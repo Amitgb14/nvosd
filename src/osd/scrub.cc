@@ -253,16 +253,17 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
     std::set<hobject_t> all;
     for (auto& [s, m] : maps)
       for (auto& [o, so] : m.objects) all.insert(o);
-    if (scrub_counts_) {
-      for (auto& [o, so] : maps[whoami_].objects) scrub_counts_->add(o, so.size, so.attrs.count(kWhiteoutAttr));
-      scrub_counts_->to = end;
-    }
+    if (scrub_counts_) scrub_counts_->to = end;
     for (auto& o : all) {
       ++objects;
       std::map<pg_shard_t, Signature> sigs;
       for (auto& [s, m] : maps) sigs[s] = sig_of(m, o, deep);
       const std::optional<pg_shard_t> good = authoritative(sigs, whoami_);
       const pg_shard_t auth = good.value_or(whoami_);
+      // (Not ours: we may be the one that lost it.)
+      if (scrub_counts_)
+        if (auto it = maps[auth].objects.find(o); it != maps[auth].objects.end())
+          scrub_counts_->add(o, it->second.size, it->second.attrs.count(kWhiteoutAttr));
       for (auto& [s, sig] : sigs) {
         if (good && sig == sigs[auth]) continue;
         bool deep_only = sig.read_error ||
