@@ -215,6 +215,19 @@ class PendingReplies {
     return true;
   }
 
+  // The waits for pulls from OSDs that went down end without a reply: that need
+  // not change the PG's interval, and nothing else would end them.
+  template <typename Down>
+  void cancel_pulls(Down down) {
+    std::vector<std::shared_ptr<Wait>> ended;
+    std::erase_if(waits_, [&](auto& e) {
+      if (e.first.kind != ReplyKind::kPull || !down(e.first.osd)) return false;
+      ended.push_back(e.second);
+      return true;
+    });
+    for (auto& w : ended) end(*w);
+  }
+
   // Every wait ends without a reply.
   void cancel_all() {
     for (auto& [k, w] : std::exchange(waits_, {})) end(*w);
