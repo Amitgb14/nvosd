@@ -13,8 +13,9 @@
 #                    "without=I": but lost<I> is gone
 #   wait old|new|gone I   reads lost<I> and appends to it, while it is unfound, says
 #                    "waiting", and ends once both are answered, as that state wants
+#   hold I S         reads lost<I>, which is not answered, and goes after S seconds
 #   count            objects and bytes, by listing the pool
-import atexit, sys, time
+import atexit, os, sys, time
 import rados
 
 pool, cmd, *args = sys.argv[1:]
@@ -96,6 +97,11 @@ elif cmd == "wait":
         io.remove_object(f"lost{i}")
     else:
         io.trunc(f"lost{i}", len(want))
+elif cmd == "hold":
+    r = io.aio_read(f"lost{args[0]}", 100000, 0, lambda comp, d: None)
+    print("waiting", flush=True)
+    time.sleep(float(args[1]))
+    os._exit(0)  # (a shutdown would wait for the answer)
 elif cmd == "count":
     names = [o.key for o in io.list_objects()]
     print(len(names), sum(io.stat(n)[0] for n in names))

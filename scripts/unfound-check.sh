@@ -4,28 +4,33 @@
 #   late      the one OSD that has them comes back too late for its log: it is taken for
 #             backfill, the primary says so with both bounds, and gets them from its disk
 #   revert    mark_unfound_lost revert: refused while an OSD is left to ask; then the older
-#             copies are back, a new object is gone,
-#             snapshots are right, waiting ops are answered; the lost OSD comes back
+#             copies are back, a new object is gone, snapshots are right, waiting ops are
+#             answered; the lost OSD comes back
 #   older     all three are there, and the new copies nowhere: a revert takes the older one
 #             of the primary or of a replica, whoever has it on its disk; where both lost
 #             it, the object stays unfound, and the next revert deletes it
-#   delete    the same with delete; and a deep scrub puts the PG's stats right
+#   delete    the same with delete; a deep scrub puts the PG's stats right, also when it
+#             finds that the primary's disk lost an object
 #   replica   a replica hangs in the middle of a revert, and is marked down
 #   primary   the primary is killed as soon as the command is answered
+#   early     the primary is killed before that, when the replica has not written the log
+#             entries; a client waits for an object: its older copy is still there
+#   again     the OSD that has them came back too late, was marked out and stopped before it
+#             was asked, and comes up again outside the PG, whose OSDs stay the same
 #   back      the OSD that has them comes back as the command runs: they are all as
 #             they were, or all reverted
 #   commands  what mark_unfound_lost answers without unfound objects, to nonsense, and to a
 #             client that may not
 #   old       a replica is of a build that does not know the command (OLD_OSD=...): refused,
 #             and nothing is changed; not in `all` without OLD_OSD
-# After each: all copies are the same (deep scrub). About five minutes.
+# After each: all copies are the same (deep scrub). About fifteen minutes.
 #   scripts/unfound-check.sh [STEP|all]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
-STEPS=(commands late revert older delete replica primary back)
+STEPS=(commands late revert older delete replica primary early again back)
 [[ -z ${OLD_OSD:-} ]] || STEPS+=(old)
-[[ " ${STEPS[*]} all " == *" $WHAT "* ]] || { sed -n '2,27p' "$0"; exit 2; }
+[[ " ${STEPS[*]} all " == *" $WHAT "* ]] || { sed -n '2,30p' "$0"; exit 2; }
 POOL=nvunfound N=6 T=$(mktemp -d)
 STORE=build/nvosd/tools/store/nvosd-store
 D=${NVOSD_CLUSTER:-build/cluster}
@@ -39,9 +44,11 @@ pid() { cat "build/osd$1.pid" 2>/dev/null; }
 alive() { kill -0 "$(pid "$1")" 2>/dev/null; }
 # A log of 20 entries: 21 writes, and an OSD comes back too late.
 start() {
-  scripts/test-cluster.sh nvosd-start "$1" --osd-heartbeat-interval 1 --osd-heartbeat-grace 6 \
+  : >"$T/hang$1"
+  scripts/test-cluster.sh nvosd-start "$1" "${@:2}" --inject-hung-io "$T/hang$1" --osd-heartbeat-interval 1 --osd-heartbeat-grace 6 \
     --osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1 >/dev/null || fail "osd.$1 did not start"
 }
+hang() { printf '%s\n' "$2" >"$T/new"; cat "$T/new" >"$T/hang$1"; }  # as hung-check.sh
 stop() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; }
 kill9() { local p; p=$(pid "$1"); kill -9 "$p"; while kill -0 "$p" 2>/dev/null; do sleep 0.1; done; }
 own_reporters=$(c config get mon mon_osd_min_down_reporters)
@@ -50,6 +57,8 @@ clean_up() {
   for o in "${OSDS[@]}"; do kill -CONT "$(pid "$o")"; c osd primary-affinity "$o" 1; done
   c config set mon mon_osd_min_down_reporters "$own_reporters"
   c auth del client.nvunfound
+  c osd unset noup
+  for o in "${OSDS[@]}"; do c osd in "$o"; done
   c osd pool rm $POOL $POOL --yes-i-really-really-mean-it
   for o in "${OSDS[@]}"; do alive "$o" || scripts/test-cluster.sh nvosd-start "$o"; done
   rm -rf "$T"
@@ -233,9 +242,28 @@ step_delete() {
   start "$L"
   same
   py see gone $N || fail "the objects with osd.$L"
-  py fill 7
-  [[ $(pg invalid) == False ]] || fail "the stats are not valid after a scrub"
   counted() { [[ $(pg count) == "$(py count)" ]]; }
+  until_ 20 "the stats: $(pg count), and there are $(py count)" counted
+  # The same if the scrub finds that the primary's disk lost one.
+  c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1
+  lose
+  py fill 7
+  give_up_l
+  mark delete || fail "delete: $(<"$T/mark")"
+  start "$L"
+  until_ 60 "active+clean" clean
+  stop "$P"
+  "$STORE" "$D/osd/$P/block" rm "$ID" fill3 >/dev/null || fail "rm of fill3"
+  start "$P"
+  until_ 60 "active+clean with osd.$P" is "$P,.*" "active\+clean" 0
+  [[ $(pg invalid) == True ]] || fail "the stats are valid before a scrub"
+  local t; t=$(pg scrubbed)
+  c pg repair "$PG" >/dev/null 2>&1
+  repaired() { [[ $(pg scrubbed) != "$t" && $(pg state) == active+clean ]]; }
+  until_ 60 "repair" repaired
+  until_ 20 "the stats after a repair: $(pg count), and there are $(py count)" counted
+  same
+  [[ $(pg invalid) == False ]] || fail "the stats are not valid after a scrub"
   until_ 20 "the stats: $(pg count), and there are $(py count)" counted
   ok "delete, and the stats are right"
 }
@@ -269,6 +297,62 @@ step_primary() {
   same
   py see old $N between || fail "the objects with osd.$L"
   ok "the primary killed right after the answer"
+}
+step_early() {
+  lose
+  give_up_l
+  py hold 1 10 >"$T/wait" 2>&1 &
+  until_ 20 "a read that waits" grep -q waiting "$T/wait"
+  hang "$R" "write hold"
+  timeout 20 podman exec nvosd-mon timeout 5 ceph pg "$PG" mark_unfound_lost revert >"$T/mark" 2>&1 &&
+    fail "answered though osd.$R has not written it: $(<"$T/mark")"
+  said "$P" "lost1:head at .* is given up" || fail "osd.$P did not begin: $(<"$T/mark")"
+  wait  # the reader goes: osd.R alone would tell it that the object is not there
+  kill9 "$P"
+  c osd down "$P" >/dev/null 2>&1
+  kill9 "$R"
+  c osd down "$R" >/dev/null 2>&1
+  start "$R"
+  until_ 60 "osd.$R alone" is "$R" ".*active.*" 0
+  py fill 1 || fail "a write that makes osd.$P's entries divergent"
+  start "$P"
+  until_ 60 "unfound objects again ($(pg state acting unfound))" is "$P,$R" ".*active.*recovery_unfound.*" $((N + 1))
+  mark revert || fail "revert: $(<"$T/mark")"
+  answered
+  until_ 40 "nothing unfound" is "$P,$R" ".*active.*" 0
+  py see old $N between || fail "the objects"
+  start "$L"
+  same
+  py see old $N between || fail "the objects with osd.$L"
+  ok "the primary killed before the replica had the log entries"
+}
+step_again() {
+  lose
+  py fill 60 || fail "writes to other objects"
+  # osd.L joins, but its disk does not answer the primary's pulls.
+  c osd set noup >/dev/null 2>&1
+  start "$L" --cache-mb 0 &
+  local s=$!
+  until_ 30 "osd.$L has started" said "$L" "^loaded"
+  kill -STOP "$(pid "$P")"
+  c osd unset noup >/dev/null 2>&1
+  until_ 5 "osd.$L up" said "$L" "is up in epoch"
+  hang "$L" "read hold"
+  kill -CONT "$(pid "$P")"
+  wait $s
+  until_ 10 "osd.$L taken for backfill" said "$P" "osd.$L came back too late for its log"
+  until_ 10 "osd.$L in the PG" is "[0-9]+,[0-9]+,[0-9]+" ".*active.*" "[1-9][0-9]*"
+  c osd out "$L" >/dev/null 2>&1
+  kill9 "$L"
+  c osd down "$L" >/dev/null 2>&1
+  until_ 60 "unfound objects without osd.$L ($(pg state acting unfound))" is "$P,$R" ".*active.*recovery_unfound.*" $((N + 1))
+  start "$L"
+  until_ 40 "the objects found on osd.$L ($(pg state acting unfound))" is "$P,$R" ".*active.*" 0
+  py see new $N between || fail "the objects"
+  c osd in "$L" >/dev/null 2>&1
+  same
+  py see new $N between || fail "the objects with osd.$L"
+  ok "an OSD that comes up outside the PG"
 }
 step_back() {
   lose
