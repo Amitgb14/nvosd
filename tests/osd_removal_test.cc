@@ -1142,6 +1142,37 @@ TEST_P(BehindLogTest, TheOsdStops) {
   });
   conn.reset();
 }
+// The log is on our own core, and what it has written so far brings the store past the failsafe
+// ratio. Neither ENOSPC nor the full flag for that, before the write has waited.
+TEST_P(BehindLogTest, OwnStorePastTheFailsafe) {
+  store_size = 256 << 20;
+  run([&]() -> rt::Task<void> {
+    change_and_apply({0}, 0);
+    create();
+    EXPECT_TRUE(co_await until([&] { return active(pg); })) << state();
+    const int n = co_await fill();
+    EXPECT_GE(osd->store().fullness(), 0.97) << "this tests nothing";
+    auto answers = [&] { return osd->stats().ops + osd->stats().failsafe_drops; };
+    send("refused");
+    EXPECT_TRUE(co_await until([&] { return answers() == 1; }, 1s)) << "full, without a log: at once";
+    {
+      store::Store::StagedLeft log(osd->store());
+      log.set(10 << 20);
+      send("waits");
+      co_await r.sleep_for(1s);
+      EXPECT_EQ(answers(), 1u);
+      EXPECT_FALSE(went("waits"));
+      for (int i = 0; i < std::min(n, 100); ++i) {
+        store::Txn t;
+        t.remove(ghobject_t(mine(i)));
+        EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+      }
+    }
+    EXPECT_TRUE(co_await until([&] { return went("waits"); }, 3s));
+    EXPECT_FALSE(went("refused"));
+  });
+  conn.reset();
+}
 // The log waits, and does not get in: the map has osd.1 as full. ENOSPC then, not for ever.
 TEST_P(BehindLogTest, NotForEver) {
   if (GetParam() == Sent::kLarge) GTEST_SKIP() << "that one waits for the full flag";

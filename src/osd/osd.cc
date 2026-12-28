@@ -2187,9 +2187,12 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // Failsafe full (as classic OSDs: osd_failsafe_full_ratio). The
   // cluster's full flag takes seconds to reach clients, and a fast writer
   // fills a core's region before that: see full_action().
-  const auto full = nvosd::full_action(
-      store_->fullness(), cct_->_conf->osd_failsafe_full_ratio, is_write,
-      nvosd::only_deletes(op->ops), op->get_flags());
+  // Not beside a PG log that is written or waits: what that has written so far can be what fills
+  // the store. room_for_write() keeps as much free, and knows how long to wait.
+  const bool log_here = store_->staged_left() > 0 || pg_commits_.short_of_room();
+  const auto full = log_here ? nvosd::FullAction::kRun
+                             : nvosd::full_action(store_->fullness(), cct_->_conf->osd_failsafe_full_ratio, is_write,
+                                                  nvosd::only_deletes(op->ops), op->get_flags());
   if (full == nvosd::FullAction::kDrop) {
     ++stats_.failsafe_drops;
     say_full();
