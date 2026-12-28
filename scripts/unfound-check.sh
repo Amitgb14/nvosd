@@ -16,7 +16,8 @@
 #   early     the primary is killed before that, when the replica has not written the log
 #             entries; a client waits for an object: its older copy is still there
 #   again     the OSD that has them came back too late, was marked out and stopped before it
-#             was asked, and comes up again outside the PG, whose OSDs stay the same
+#             was asked, and comes up again outside the PG, whose OSDs stay the same; one
+#             copy cannot be read, and is good when that OSD comes up once more
 #   back      the OSD that has them comes back as the command runs: they are all as
 #             they were, or all reverted
 #   commands  what mark_unfound_lost answers without unfound objects, to nonsense, and to a
@@ -30,7 +31,7 @@ cd "$(dirname "$0")/.."
 WHAT=${1:-all}
 STEPS=(commands late revert older delete replica primary early again back)
 [[ -z ${OLD_OSD:-} ]] || STEPS+=(old)
-[[ " ${STEPS[*]} all " == *" $WHAT "* ]] || { sed -n '2,27p' "$0"; exit 2; }
+[[ " ${STEPS[*]} all " == *" $WHAT "* ]] || { sed -n '2,28p' "$0"; exit 2; }
 POOL=nvunfound N=6 T=$(mktemp -d)
 STORE=build/nvosd/tools/store/nvosd-store
 D=${NVOSD_CLUSTER:-build/cluster}
@@ -346,8 +347,18 @@ step_again() {
   kill9 "$L"
   c osd down "$L" >/dev/null 2>&1
   until_ 60 "unfound objects without osd.$L ($(pg state acting unfound))" is "$P,$R" ".*active.*recovery_unfound.*" $((N + 1))
+  # One copy cannot be read, until osd.L was down once more.
+  local at b=$D/osd/$L/block
+  at=$("$STORE" "$b" where "$ID" lost1) || fail "where is lost1"
+  dd if="$b" of="$T/bytes" bs=1 skip="$at" count=16 2>/dev/null
+  "$STORE" "$b" rot "$ID" lost1 >/dev/null || fail "rot of lost1"
   start "$L"
-  until_ 40 "the objects found on osd.$L ($(pg state acting unfound))" is "$P,$R" ".*active.*" 0
+  until_ 40 "all but lost1 found on osd.$L" is "$P,$R" ".*active.*recovery_unfound.*" 1
+  said "$P" "osd.$L cannot read .*lost1:head" || fail "osd.$L was not asked for lost1"
+  stop "$L"
+  dd if="$T/bytes" of="$b" bs=1 seek="$at" conv=notrunc 2>/dev/null
+  start "$L"
+  until_ 40 "lost1 found on osd.$L" is "$P,$R" ".*active.*" 0
   py see new $N between || fail "the objects"
   c osd in "$L" >/dev/null 2>&1
   same
