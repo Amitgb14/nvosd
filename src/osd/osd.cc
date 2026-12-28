@@ -1938,7 +1938,7 @@ void Osd::handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message>
       });
   }
   // Its answer measures how long we take. Set here, on the connection's core.
-  const bool ping = m->get_type() == MSG_OSD_PING;
+  const bool ping = m->get_type() == MSG_OSD_PING, is_op = m->get_type() == CEPH_MSG_OSD_OP;
   if (ping && from_peer_osd(*c, *m)) c->write_at_once();
   int t = target_core(*m);
   if (t == int(shard_)) {
@@ -1963,9 +1963,10 @@ void Osd::handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message>
   Osd* o = &core(t);
   auto run = [o, c, m = std::move(m)]() mutable { o->handle_local(std::move(c), std::move(m)); };
   // A session's message is in o's queue before its lock goes (docs/DESIGN.md,
-  // "Connections between OSDs"), and a ping does not wait. A client's goes at the
-  // end of this round, with the others to o.
-  if (c->lossless() || ping) o->post_at_once(std::move(run));
+  // "Connections between OSDs"). A ping does not wait, nor does the only op that a
+  // client has under way. Else a client's goes at the end of this round, with the
+  // others to o.
+  if (c->lossless() || ping || (is_op && c->one_op())) o->post_at_once(std::move(run));
   else o->post(std::move(run));
 }
 

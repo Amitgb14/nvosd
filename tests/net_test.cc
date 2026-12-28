@@ -345,6 +345,29 @@ TEST_F(ReplyTest, AnswersFromAnotherCore) {
       EXPECT_EQ(r.posts(), posts + 2);
       end();
     }
+    // The only op's reply is in the queue when send() returns; one of two waits for the
+    // end of the round. What was batched before goes first.
+    for (int n : {1, 2}) {
+      co_await begin(n);
+      std::vector<uint64_t> tids;
+      on_message = [&](auto&, auto& m) { tids.push_back(m->get_tid()); };
+      const uint64_t posts = r.posts();
+      std::atomic<uint64_t> batched{9}, sent{9};
+      other.load()->post([&] {
+        auto first = command();
+        first->set_tid(100);
+        server->send(std::move(first));
+        batched = r.posts() - posts;
+        reply(*server, *ops[0]);
+        sent = r.posts() - posts;
+      });
+      EXPECT_TRUE(co_await until([&] { return tids.size() == 2; }));
+      EXPECT_EQ(batched, 0u);
+      EXPECT_EQ(sent, n == 1 ? 2u : 0u);
+      EXPECT_EQ(r.posts() - posts, n == 1 ? 2u : 1u);
+      EXPECT_EQ(tids, (std::vector<uint64_t>{100, 0}));
+      end();
+    }
     co_await begin(2);
     auto count = net::Msgr2ConnTest::ops(*server);
     EXPECT_EQ(*count, 2);

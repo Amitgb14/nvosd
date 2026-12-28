@@ -82,6 +82,9 @@ class OpUnderWay {
   ~OpUnderWay() { n_->fetch_sub(1, std::memory_order_relaxed); }
   OpUnderWay(const OpUnderWay&) = delete;
   OpUnderWay& operator=(const OpUnderWay&) = delete;
+  // The only one of its connection now. (Any core; those received and not read are
+  // not known here.)
+  bool alone() const { return n_->load(std::memory_order_relaxed) == 1; }
 
  private:
   const std::shared_ptr<std::atomic<int>> n_;  // (the connection may go first)
@@ -112,6 +115,9 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   void send(ceph::ref_t<Message> m, std::shared_ptr<OpUnderWay> op = nullptr);
   void close();  // any thread, like send
 
+  // One op of this (limited) connection is under way, and none is received that is not
+  // read: its client waits for this one. On the connection's reactor.
+  bool one_op() const { return ops_->load(std::memory_order_relaxed) == 1 && !more_received(); }
   // It carries a session: what is sent through its OutSession is not lost with it.
   bool lossless() const { return lossless_; }
   // It is limited by the server's ClientLimits (clients that connected to us).
@@ -242,6 +248,7 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   std::atomic<bool> at_once_{false};  // write_at_once(); send() reads it on any core
   // Ops of a limited connection that are read and not answered (OpUnderWay).
   const std::shared_ptr<std::atomic<int>> ops_ = std::make_shared<std::atomic<int>>(0);
+  bool more_received() const { return stream_.unread() || in_message_; }
   bool more_to_answer() const;
   void kick(bool now = false);
   bool limited_ = false;

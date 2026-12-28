@@ -76,8 +76,7 @@ struct ReactorOptions {
   // them once it has waited this long (0: after the task).
   unsigned defer_us = 200;
   // The same for what it hands to other reactors (post_batched()). Shorter: a batch
-  // has the work of many clients, and one of them may have nothing else under way. And
-  // a post costs much less than the write to a socket that defer() is there to save.
+  // has the work of many clients, some with little under way. And a post costs much less than the write to a socket that defer() is there to save.
   unsigned batch_us = 20;
 };
 

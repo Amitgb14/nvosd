@@ -427,6 +427,68 @@ TEST_F(RemovalTest, SessionsMessagesGoToTheOtherCoreAtOnce) {
   });
 }
 
+// The only op that a client has under way goes to its PG's core at once, behind what
+// this core had batched for that one; with a second one it waits for the round's end.
+TEST_F(RemovalTest, AClientsOnlyOpGoesToTheOtherCoreAtOnce) {
+  run([&]() -> rt::Task<void> {
+    std::promise<rt::Reactor*> made;
+    std::promise<void> start;
+    std::thread thread([&] {
+      rt::Reactor other;
+      other.keep_alive(true);
+      made.set_value(&other);
+      start.get_future().wait();
+      other.run();
+    });
+    rt::Reactor& other = *made.get_future().get();
+    std::string order;
+    {
+      OsdConfig cfg;
+      cfg.public_addrs = address(0);
+      OsdShared two(g_ctx.get(), cfg, 2);
+      two.mon = std::make_unique<MonSession>(g_ctx.get(), 0, cfg.public_addrs, r, [](ceph::ref_t<Message>) {});
+      Osd o0(two, 0, r), o1(two, 1, other);
+      two.shards = {&o0, &o1};
+      pg_t to(0, pg.pool());
+      while (two.shard_of(to) != 1) to.set_ps(to.ps() + 1);
+      spg_t spg(to);
+      auto c = client();
+      c->fanout_registered = true;
+      auto op = [&](int tid) {
+        auto m = ceph::make_message<MOSDOp>(0, tid, hobject_t(object_t("o"), "", CEPH_NOSNAP, to.ps(), to.pool(), ""),
+                                            spg, now(), 0, 0);
+        net::hold_share(*m, budget.try_take(4096), std::make_shared<net::OpUnderWay>(net::Msgr2ConnTest::ops(*c)));
+        return m;
+      };
+      auto seen = [&](char t) {  // what o1 has got by then: (it has no map)
+        return [&, t] { order += t + std::to_string(o1.stats().waited_for_map); };
+      };
+      const uint64_t before = other.posts();
+      other.post_batched(seen('a'));
+      EXPECT_EQ(other.posts(), before);
+      auto one = op(1);
+      OsdTest::message(o0, c, one);
+      EXPECT_EQ(other.posts(), before + 2);  // the batch, and the op
+      other.post_batched(seen('b'));
+      auto two_ops = op(2);
+      OsdTest::message(o0, c, two_ops);
+      EXPECT_EQ(other.posts(), before + 2);
+      co_await r.yield();
+      EXPECT_EQ(other.posts(), before + 3);
+      std::atomic<bool> done{false};
+      other.post(seen('c'));
+      other.post([&] {
+        done = true;
+        other.stop();
+      });
+      start.set_value();
+      EXPECT_TRUE(co_await until([&] { return done.load(); }));
+      thread.join();
+    }
+    EXPECT_EQ(order, "a0b1c2");
+  });
+}
+
 // An op counts as under way on its connection until its answer goes, also if its
 // message stays; one that gets no answer, until its message is freed.
 TEST_F(RemovalTest, AnOpIsUnderWayUntilItIsAnswered) {

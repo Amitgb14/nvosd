@@ -497,7 +497,7 @@ TEST(Reactor, DeferredRunsAfterThePassesTasks) {
 // What a task defers just before stop() runs before run() returns; so does
 // what a posted function defers, in the pass that runs it.
 TEST(Reactor, DeferredRunsBeforeRunReturns) {
-  Reactor r;
+  Reactor r(ReactorOptions{.defer_us = kNoLimit});  // (this thread may lose its CPU for a while)
   int n = 0;
   spawn_fn([&]() -> Task<void> {
     co_await r.yield();

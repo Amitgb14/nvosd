@@ -838,10 +838,12 @@ rt::Task<void> Msgr2Conn::run() {
 void Msgr2Conn::send(ceph::ref_t<Message> m, std::shared_ptr<OpUnderWay> op) {
   if (closed_) return;
   if (auto* cur = rt::Reactor::current_or_null(); cur && cur != r_) {
+    // The answer to a client's only op does not wait for a batch: nothing else comes for it.
+    const bool now = at_once_.load(std::memory_order_relaxed) || (op && op->alone());
     auto send = [self = shared_from_this(), m = std::move(m), op = std::move(op)]() mutable {
       self->send(std::move(m), std::move(op));
     };
-    if (at_once_.load(std::memory_order_relaxed)) r_->post(std::move(send));  // (after what was batched before)
+    if (now) r_->post(std::move(send));  // (after what was batched before)
     else r_->post_batched(std::move(send));
     return;
   }
@@ -886,7 +888,7 @@ void Msgr2Conn::transmit(Message* m, uint64_t seq) {
 // Is there an op of this client that we have yet to answer, or one that is here and
 // not read yet? If not, nothing will come soon that could go with a reply.
 bool Msgr2Conn::more_to_answer() const {
-  return ops_->load(std::memory_order_relaxed) > 0 || stream_.unread() || in_message_;
+  return ops_->load(std::memory_order_relaxed) > 0 || more_received();
 }
 
 // Send queued frames once the tasks ready in this pass of the reactor have
