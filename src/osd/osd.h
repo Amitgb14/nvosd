@@ -192,7 +192,8 @@ class Osd {
   store::Store& store() { return *store_; }
   PiecesTurn& pieces_turn() { return pieces_turn_; }  // for store_pieces()
   // The room this core's store has for one PG's writes, for a repop's reply.
-  int32_t room_result(spg_t pgid);
+  // *behind_log: a PG log is written or waits, so it may be more soon.
+  int32_t room_result(spg_t pgid, bool* behind_log = nullptr);
   // The bytes that everything but those writes leaves free in this core's store: our
   // own clients' and what recovery and repair bring. With what PG logs take that are written
   // or wait. quick: or some more.

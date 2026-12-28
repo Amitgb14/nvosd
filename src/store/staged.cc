@@ -67,11 +67,21 @@ class StagedCommit {
     // One at a time, to the end of the removals: each has its second copy until
     // its switch, and many at once would refuse each other for want of space, at
     // each start of the OSD again. Whoever has the turn waits only for the store.
-    // (It counts from here on, also while it waits for its turn.)
-    to_write(txn.record_bound());
+    // (It counts from here on. In line for its turn, not in full: only one is written at a time. But
+    // what those before it add must not take what it needs then, so that counts for the largest.)
+    uint64_t all = txn.record_bound();
+    to_write(all);
+    if (how_.counts) how_.counts();
     const bool waited = s_.staged_turn().locked();
+    if (waited) {
+      const Bytes old = co_await bytes_of(txn.ops_);
+      all += old.stay;
+      const uint64_t adds = kOmapKeeps * (all - std::min(all, old.all));
+      left_.set(adds, kOmapTakes * all - adds);
+    }
     co_await s_.staged_turn().lock();
     const Turn turn(s_.staged_turn());
+    to_write(all);
     if (waited && whole == -ENOSPC) {  // those before may have made room
       whole = co_await commit_new(txn);
       if (whole != -E2BIG && whole != -ENOSPC) co_return whole;
@@ -82,7 +92,7 @@ class StagedCommit {
     tight_ = used + more + 2 * (st.index_bytes + more) > st.data_bytes_total;
     if (tight_) step_ = std::min(step_, kSmallStep);
     if (!split(txn)) co_return whole;
-    to_write(bytes + co_await bytes_that_stay());
+    to_write(bytes + (co_await bytes_of(meta_)).stay);
     if (how_.begins) how_.begins();
     // First what may be there from before; and once this is committed, so is
     // all that was called before it: meta is as txn is to find it.
@@ -329,8 +339,9 @@ class StagedCommit {
     std::vector<std::pair<std::string, std::string>> gone;  // ranges
     bool cleared = false;
 
-    explicit Stays(const std::vector<Txn::Op>& ops) {
+    Stays(const std::vector<Txn::Op>& ops, const ghobject_t& meta) {
       for (auto& op : ops) {
+        if (!changes(op, meta)) continue;
         if (op.kind == Txn::kOmapSet || op.kind == Txn::kOmapRm)
           for (auto& [k, v] : op.kv) changed.insert(k);
         if (op.kind == Txn::kOmapRmRange) gone.emplace_back(op.name, op.name2);
@@ -338,20 +349,24 @@ class StagedCommit {
       }
     }
     bool operator()(std::string_view k) const {
-      return !changed.contains(k) &&
+      return !cleared && !changed.contains(k) &&
              std::none_of(gone.begin(), gone.end(), [&](auto& g) { return k >= g.first && k < g.second; });
     }
   };
-  rt::Task<uint64_t> bytes_that_stay() {
-    const Stays stays(meta_);
-    uint64_t bytes = 0;
+  // Of meta's omap as it is: all, and what `ops` leave as it is.
+  struct Bytes {
+    uint64_t all = 0, stay = 0;
+  };
+  rt::Task<Bytes> bytes_of(const std::vector<Txn::Op>& ops) {
+    const Stays stays(ops, how_.meta);
+    Bytes bytes;
     std::string at;
-    for (bool first = true, more = !stays.cleared; more; first = false) {
-      uint64_t here = 0;
+    for (bool first = true, more = true; more; first = false) {
+      Bytes here;
       std::string last;
       co_await s_.read_index([&] {
         more = false;
-        here = 0;
+        here = {};
         uint64_t seen = 0;
         const OnodeRef on = s_.lookup(how_.meta);
         if (!on) return;
@@ -361,11 +376,13 @@ class StagedCommit {
             return false;
           }
           last = k;
-          if (stays(k)) here += pair_bytes(k, v.size());
+          here.all += pair_bytes(k, v.size());
+          if (stays(k)) here.stay += pair_bytes(k, v.size());
           return true;
         });
       });
-      bytes += here;
+      bytes.all += here.all;
+      bytes.stay += here.stay;
       at = std::move(last);
     }
     co_return bytes;
@@ -373,7 +390,7 @@ class StagedCommit {
 
   // `fresh`: meta as txn leaves it. First what it has and txn does not change.
   rt::Task<int> build(ghobject_t fresh) {
-    const Stays kept(meta_);
+    const Stays kept(meta_, how_.meta);
     bool there = false;
     Txn attrs;
     uint64_t size = 0;

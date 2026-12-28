@@ -20,6 +20,11 @@
 //
 // A write that needs more than its PG's share, and more than kPeerWrite, does not
 // go at all: it could be more than the replica has.
+//
+// A PG log that the replica writes, or that waits there, makes the share small or
+// nothing for a while, and the reply says so (net::kRepBehindLog). That refuses no
+// write: a large one waits, and so does one whose client would get ENOSPC, but that
+// one not for ever.
 #pragma once
 
 #include <errno.h>
@@ -94,6 +99,9 @@ inline constexpr auto kPromised = std::chrono::seconds(4);
 // A PG log that waits for room may wait only for those to run out. Once it has waited for so
 // long, there is none: the OSD says that it is full.
 inline constexpr auto kLogMayWait = kPromised + std::chrono::seconds(3);
+// A log that is being written is soon done, but others can be in line behind it. A write that gets
+// ENOSPC for want of room (FULL_TRY, the MDS's, exec()) waits for them no longer than this.
+inline constexpr auto kLogsWritten = std::chrono::seconds(30);
 template <typename Pg>
 class Promises {
  public:
@@ -105,9 +113,12 @@ class Promises {
     sum_ += bytes - t.bytes;
     t.bytes = bytes;
     t.at = now;
-    t.pass(now);
-    auto& most = t.most[t.second % t.most.size()];
-    most = std::max(most, bytes);
+    t.count(bytes, now);
+  }
+  // It is told that there is no room now, for a PG log that waits. What it was promised before
+  // counts on.
+  void told_full(const Pg& pg, Time now) {
+    if (auto it = told_.find(pg); it != told_.end()) it->second.count(0, now);
   }
   void drop(const Pg& pg) {
     if (auto it = told_.find(pg); it != told_.end()) {
@@ -119,31 +130,45 @@ class Promises {
   uint64_t sum(Time now) {
     std::erase_if(told_, [&](auto& t) {
       if (now - t.second.at < kKeep) return false;
-      sum_ -= t.second.bytes;
-      return true;
+      sum_ -= std::exchange(t.second.bytes, 0);
+      if (now - t.second.heard < kKeep) return false;
+      t.second.most.fill(0);
+      return !t.second.may_send;  // (one write, however long ago that was)
     });
     return sum_;
   }
   // What may be on its way by those that count still: with any share at all a primary may
   // send one usual write (PeerRoom::check()). By the largest of the last 4 s (5 at most):
   // writes sent by that can still be on their way when a smaller one is told.
-  uint64_t may_come(Time now) {
+  // And one that heard a share long ago and has written nothing since may still send that one
+  // write, until it is told "full". idle_most: so much for all of these at most (as room_end():
+  // or no log would go into a small store with many PGs that is half empty).
+  uint64_t may_come(Time now, uint64_t idle_most) {
     sum(now);
-    uint64_t n = 0;
+    uint64_t n = 0, idle = 0;
     for (auto& [pg, t] : told_) {
       t.pass(now);
-      if (const uint64_t most = *std::max_element(t.most.begin(), t.most.end())) n += std::max(most, kPeerWrite);
+      if (const uint64_t most = t.largest()) n += std::max(most, kPeerWrite);
+      else if (t.may_send) idle += kPeerWrite;
     }
-    return n;
+    return n + std::min(idle, idle_most);
   }
 
  private:
   struct Told {
     uint64_t bytes = 0;
-    Time at{};
+    Time at{}, heard{};  // when it was told a share, or that and "full"
     // The largest of each second, up to `second`.
     std::array<uint64_t, kKeep / std::chrono::seconds(1) + 1> most{};
     uint64_t second = 0;
+    bool may_send = false;  // the last one was a share, not "full"
+    uint64_t largest() const { return *std::max_element(most.begin(), most.end()); }
+    void count(uint64_t bytes, Time now) {
+      pass(heard = now);
+      auto& m = most[second % most.size()];
+      m = std::max({m, bytes, uint64_t(may_send)});  // (until it hears this it goes by the last one)
+      may_send = bytes > 0;
+    }
     void pass(Time now) {
       const uint64_t to = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
       if (to <= second) return;
@@ -176,6 +201,8 @@ struct LogsBeside {
   uint64_t bytes = 0;  // what they will take; a part of what is left free
   // One waits: until then it may be only for promises. None: all are being written.
   std::optional<std::chrono::steady_clock::time_point> until = {};
+  // Refused then, if all are being written. None: it waits until they are done.
+  std::optional<std::chrono::steady_clock::time_point> give_up = {};
 };
 
 // Room in our own store for a client's write or a push, which leaves leave() bytes free. 0;
@@ -192,13 +219,16 @@ rt::Task<int> own_room(Store& s, const Need& need, Leave leave, std::chrono::ste
   if (!logs) logs = LogsBeside{s.staged_left()};
   const uint64_t free = leave(), log = std::min(free, logs->bytes);
   if (s.has_room(beside(need, free))) co_return 0;
-  const int r = co_await s.admit(beside(need, free - log));
-  const bool only_logs = r == 0 && log;
+  // (With what the logs take: there can be room for all after a checkpoint, and this makes it.)
+  const int r = co_await s.admit(beside(need, free));
+  if (r != -ENOSPC) co_return r == 0 ? -EAGAIN : r;
+  const bool only_logs = log && s.has_room(beside(need, free - log));
   if (only_logs && !logs->until) {
+    if (logs->give_up && now >= *logs->give_up) co_return -ENOSPC;
     until->reset();
     co_await sleep(std::chrono::milliseconds(50));
+    co_return -EAGAIN;
   }
-  if (r != -ENOSPC && !(only_logs && logs->until)) co_return r == 0 ? -EAGAIN : r;
   if (!*until) *until = now + wait;
   auto end = **until;
   if (only_logs) end = std::max(end, std::min(*logs->until, **until - wait + kLogMayWait));
@@ -238,6 +268,7 @@ class PeerRoom {
     kWait,    // a little, or for an answer
     kNoRoom,
     kTooLarge,  // there is room, but not for this one
+    kBehindLog,  // one of these two, but only because of a PG log there: wait a little
   };
 
   void sent(const Peer& p, uint64_t size) {
@@ -251,10 +282,12 @@ class PeerRoom {
     it->second.inflight -= std::min(it->second.inflight, size);
     --it->second.n;
   }
-  void told(const Peer& p, int32_t result, Time now) {
+  // behind_log: net::kRepBehindLog.
+  void told(const Peer& p, int32_t result, Time now, bool behind_log = false) {
     auto& s = peers_[p];
     s.heard = true;
     s.says = room_from_result(result, &s.room);
+    s.behind_log = behind_log;
     s.at = now;
   }
   // The interval is over: nothing is in flight, and all may be different.
@@ -265,15 +298,19 @@ class PeerRoom {
 
   // May a write of `size` bytes go to p? full: in the OSD map. dropped: without
   // room the client gets no answer. That has to wait until the map says so too:
-  // from it the client hears when to send the write again.
-  Go check(const Peer& p, uint64_t size, bool full, bool dropped, Time now) const {
+  // from it the client hears when to send the write again. waited: for so long it has heard
+  // kBehindLog.
+  Go check(const Peer& p, uint64_t size, bool full, bool dropped, Time now, Time::duration waited = {}) const {
     auto it = peers_.find(p);
     static const State none;
     const State& s = it == peers_.end() ? none : it->second;
     if (s.heard && !s.says) return Go::kYes;
     if (unsure(s, size, full, now)) return Go::kWait;
-    if (!s.room) return full || !dropped ? Go::kNoRoom : Go::kWait;
-    if (size > std::max(s.room, kPeerWrite)) return Go::kTooLarge;
+    // One that waits is over, or in the map as full, after kLogMayWait.
+    const bool log = s.behind_log && (dropped || waited < (full ? Time::duration(kLogMayWait) : kLogsWritten));
+    if (!s.room && dropped) return full ? Go::kNoRoom : Go::kWait;
+    if (!s.room) return log ? Go::kBehindLog : Go::kNoRoom;
+    if (size > std::max(s.room, kPeerWrite)) return log ? Go::kBehindLog : Go::kTooLarge;
     return s.n == 0 || (fresh(s, now) && s.inflight + size <= s.room) ? Go::kYes : Go::kWait;
   }
   // After a kWait for a write of `size`: is p to be asked now how much room it
@@ -311,7 +348,7 @@ class PeerRoom {
 
  private:
   struct State {
-    bool heard = false, says = false;
+    bool heard = false, says = false, behind_log = false;
     uint64_t room = 0;
     Time at{};
     uint64_t inflight = 0;  // bytes of the writes it has not acked

@@ -154,11 +154,7 @@ class PgCommits {
     const ghobject_t meta = how.meta;
     const uint64_t bytes = txn.record_bound();
     how.small = bytes < kLargeLog;
-    // (From there on it counts in Store::staged_left(). Both do while it waits for its turn.)
-    how.begins = [this, pg, then = std::move(how.begins)] {
-      wants_.erase(pg);
-      if (then) then();
-    };
+    how.counts = [this, pg] { wants_.erase(pg); };  // (from there on in Store::staged_left())
     logs_.insert(pg);
     for (auto& n : running_.at(pg)) n.expected.reset();
     bool switched = false, dropped = false;

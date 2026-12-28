@@ -28,6 +28,8 @@ namespace nvosd::store {
 // What the new omap of an object takes, in bytes of it: pages half full, and those that the
 // checkpoints meanwhile write anew.
 inline constexpr uint64_t kOmapTakes = 3;
+// What of that stays, once the checkpoints are through.
+inline constexpr uint64_t kOmapKeeps = 2;
 
 struct Staged {
   ghobject_t meta;    // the object with the large omap (no data)
@@ -36,6 +38,8 @@ struct Staged {
   std::function<bool()> after_commit = {};
   // Called when the store has refused it in one: it goes in several.
   std::function<void()> begins = {};
+  // Called before that, when it begins to count in Store::staged_left(): in line for its turn.
+  std::function<void()> counts = {};
   // For tests: false: in several, also when one would do.
   bool try_whole = true;
   // The switch is done, and there is no space to remove a single object more: true

@@ -1351,8 +1351,9 @@ LogWait Osd::log_wait(spg_t pgid, std::optional<store::Need>* need) {
   };
   // Not leave_free(): that has one write from every PG in it, and clients fill a store up to
   // there. Only what primaries may send by a share they were told: in 4 s that is over.
-  w.leave = [this] { return promises_.may_come(rt::Clock::now()); };
-  // (A primary that has written nothing for some time would still send one write by its old share.)
+  // And one write for each that heard one longer ago, up to a fifth of the store as leave_free():
+  // if the log does not fit beside those, it is refused, they are told, and it goes in after that.
+  w.leave = [this] { return promises_.may_come(rt::Clock::now(), store_->data_size() / 5); };
   w.first = [this] {
     for (auto& [id, pg] : pgs_) pg->tell_room();
   };
@@ -1549,6 +1550,7 @@ WatchRegistry::InPg objects_of(const PG& pg) {
 // until it is active again (clients resend only when the primary changes).
 // No longer primary: they are dropped, and their clients resend.
 void Osd::pg_interval_change(spg_t pgid) {
+  promises_.drop(pgid);  // what is sent by it from now on is of the old interval, and not taken
   release_backoffs_soon(pgid);
   PG* pg = find_pg(pgid);
   if (pg && pg->ps().is_primary()) {
@@ -2427,6 +2429,11 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
                          nvosd::FullAction::kDrop;
     got = co_await room_for_write(spg, interval, oid, w.t, dropped, &need);
   }
+  if (stopping_) {  // (its client sends it to the next primary)
+    unlock_obj(oid, l);
+    OPTRACE(op, "dropped: the OSD stops");
+    co_return;
+  }
   // The last time it waited before its write is in the log.
   if (accepted->stopped()) {
     unlock_obj(oid, l);
@@ -2558,12 +2565,16 @@ void Osd::say_full() {
   for (epoch_t was = sh_.was_full; was < e && !sh_.was_full.compare_exchange_weak(was, e);) {}
 }
 
-int32_t Osd::room_result(spg_t pgid) {
+int32_t Osd::room_result(spg_t pgid, bool* behind_log) {
   // A PG log waits: new shares would keep it out. What was promised before counts on.
-  if (pg_commits_.short_of_room()) return room_to_result(0);
+  const bool waits = pg_commits_.short_of_room();
   const uint64_t share =
-      room_share(*store_, nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio), pgs_.size());
-  promises_.told(pgid, share, rt::Clock::now());
+      waits ? 0 : room_share(*store_, nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio), pgs_.size());
+  // (Not by what the share would be without it: what the log has written so far, also in a try
+  // that was refused, makes the store look full until the next checkpoint.)
+  if (behind_log) *behind_log = waits || store_->staged_left() > 0;
+  if (waits) promises_.told_full(pgid, rt::Clock::now());
+  else promises_.told(pgid, share, rt::Clock::now());
   return room_to_result(share);
 }
 
@@ -2616,10 +2627,12 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
   if (!pg) co_return Room::kYes;
   *need = store::need_at_most(t);
   need->set_log(pg->log_to_trim());
-  std::optional<rt::Clock::time_point> until;
+  std::optional<rt::Clock::time_point> until, behind_log;
+  const auto began = rt::Clock::now();
   auto own = [&] {
     LogsBeside logs{store_->staged_left() + pg_commits_.wanted()};
     if (const auto since = pg_commits_.waits_since()) logs.until = *since + kLogMayWait;
+    if (!dropped) logs.give_up = began + kLogsWritten;
     return own_room(*store_, *need, [this] { return leave_free(); }, rt::Clock::now(), &until,
                     [&](std::chrono::milliseconds d) { return reactor_.sleep_for(d); }, kPromised, logs);
   };
@@ -2639,7 +2652,14 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
     *need = co_await store_->need(txn);  // (again after each wait: the tree changes)
     if (!(pg = find())) co_return done(Room::kYes);
     need->set_log(pg->log_to_trim());
-    const Go go = need->frees() ? Go::kYes : pg->peers_have_room(oid, need->size(), dropped, &place);
+    const auto waited = behind_log ? rt::Clock::now() - *behind_log : rt::Clock::duration();
+    const Go go = need->frees() ? Go::kYes : pg->peers_have_room(oid, need->size(), dropped, &place, waited);
+    if (go == Go::kBehindLog) {
+      if (!behind_log) behind_log = rt::Clock::now();
+      co_await reactor_.sleep_for(std::chrono::milliseconds(50));
+      if (stopping_) co_return Room::kYes;  // execute() drops it
+      continue;
+    }
     if (go == Go::kNoRoom) co_return done(Room::kNoPeer);
     if (go == Go::kTooLarge) co_return done(Room::kTooLarge);
     if (go == Go::kWait) {

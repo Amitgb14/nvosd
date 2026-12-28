@@ -582,19 +582,21 @@ class Store {
   // For commit_staged(): one at a time in a store.
   rt::Mutex& staged_turn();
   // The bytes, about, that the commit_staged() calls under way have still to write, 0
-  // without one. Others leave them free. Not in fullness(): it is soon over.
+  // without one. Others leave them free. Not in fullness(): it is soon over. Of those in line
+  // for their turn: what each adds in the end, and once what the largest takes meanwhile.
   uint64_t staged_left() const;
   // One's part of that; given back when this goes.
   class StagedLeft {
    public:
     explicit StagedLeft(Store& s) : s_(s) {}
     ~StagedLeft() { set(0); }
+    // peak: so much more, which those with one take one after the other.
     StagedLeft(const StagedLeft&) = delete;
-    void set(uint64_t bytes);
+    void set(uint64_t bytes, uint64_t peak = 0);
 
    private:
     Store& s_;
-    uint64_t bytes_ = 0;
+    uint64_t bytes_ = 0, peak_ = 0;
   };
   // How full it is for new data, 0..1: also what the index's next pages and the
   // commits that cannot be refused need, and without what checkpoints will free.
