@@ -14,6 +14,7 @@
 #include <bit>
 #include <chrono>
 #include <iostream>
+#include <filesystem>
 #include <map>
 #include <optional>
 #include <random>
@@ -5270,6 +5271,198 @@ TEST_F(StoreTest, BadInlineDataMovedInPartsStaysBad) {
     co_await fsck_clean(*s);
     co_await s->close();
   });
+}
+
+// One sector of an inline write cannot be read when it is moved: only its block
+// is lost, whether the write goes in parts or whole.
+TEST_F(StoreTest, UnreadableBlockOfInlineDataLosesNoOther) {
+  opts.inline_max = 16 << 10;
+  opts.verify_reads = true;
+  opts.cache_bytes = 0;
+  const std::string v = mixed(16 << 10, 5);
+  for (const bool parts : {true, false}) {
+    SCOPED_TRACE(parts);
+    run([&]() -> rt::Task<void> {
+      EXPECT_EQ(co_await Store::mkfs(path, 24 << 20, opts), 0);
+      auto s = co_await open();
+      if (parts) {
+        co_await inline_into_single_blocks(*s, [&](Txn& t, int i) {
+          for (int k = 0; k < 4; ++k) t.write(obj("i" + std::to_string(i) + "." + std::to_string(k)), 0, bl(v));
+        });
+      } else {
+        Txn t;
+        t.write(obj("i0.0"), 0, bl(v));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+      // The read of all four blocks fails, then that of the first one.
+      s->inject_data_error(obj("i0.0"), Store::ReadFault::kError, 2 * (opts.read_retries + 1));
+      co_await s->checkpoint();
+      EXPECT_EQ(s->failure(), "");
+      EXPECT_EQ(s->stats().split_moves > 0, parts);
+      // crash: no close
+    });
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      if (!s) co_return;
+      ceph::bufferlist b;
+      EXPECT_EQ(co_await s->read(obj("i0.0"), 0, 4096, &b), -EIO);
+      b.clear();
+      EXPECT_EQ(co_await s->read(obj("i0.0"), 4096, 12 << 10, &b), 0);
+      EXPECT_TRUE(str(b) == v.substr(4096));
+      co_await s->close();
+    });
+  }
+}
+
+// Inline writes from before format 5 have no checksums by block, and a piece of
+// one uses all its blocks. Moved in parts it uses its own only: the others are
+// free again, and stay so when the pieces go.
+TEST_F(StoreTest, InlineWritesWithoutCsumsMoveInParts) {
+  opts.inline_max = 16 << 10;
+  opts.verify_reads = true;
+  opts.cache_bytes = 0;
+  std::map<std::string, std::string> want;
+  auto check = [&](Store& s) -> rt::Task<void> {
+    for (auto& [n, v] : want) EXPECT_TRUE(co_await read_all(s, obj(n)) == v) << n;
+    co_await fsck_clean(s);
+  };
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 24 << 20, opts), 0);
+    auto s = co_await open();
+    auto commit = [&](Txn t) -> rt::Task<void> {
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0) << s->failure();
+    };
+    co_await inline_into_single_blocks(*s, [&](Txn& t, int i) {
+      for (int k = 0; k < 4; ++k) {
+        const auto n = "i" + std::to_string(i) + "." + std::to_string(k);
+        t.write(obj(n), 0, bl(want[n] = mixed(16 << 10, unsigned(i * 4 + k))));
+      }
+    });
+    for (auto& [n, v] : want) s->forget_csums(ghobject_t(obj(n)));
+    Txn t;
+    t.truncate(obj("i0.0"), 1);  // one block of four is left
+    want["i0.0"].resize(1);
+    // Two clones, of the first two blocks and of the last, and then only they.
+    t.clone_range(ghobject_t(obj("i0.1")), ghobject_t(obj("c0")), 0, 5000, 0);
+    t.clone_range(ghobject_t(obj("i0.1")), ghobject_t(obj("c1")), 13000, 2000, 0);
+    want["c0"] = want["i0.1"].substr(0, 5000);
+    want["c1"] = want["i0.1"].substr(13000, 2000);
+    co_await commit(std::move(t));
+    Txn d;
+    d.remove(obj("i0.1"));
+    want.erase("i0.1");
+    co_await commit(std::move(d));
+    co_await s->checkpoint();
+    EXPECT_EQ(s->failure(), "");
+    EXPECT_GT(s->stats().split_moves, 0u);
+    co_await check(*s);
+    // crash: no close
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    if (!s) co_return;
+    co_await check(*s);
+    for (const std::string n : {"c0", "c1", "i0.0"}) {
+      Txn t;
+      t.remove(obj(n));
+      want.erase(n);
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      co_await s->checkpoint();
+      co_await check(*s);
+    }
+    co_await s->close();
+  });
+}
+
+// Crashes at any point of a checkpoint that moves writes in parts, with commits
+// going on: images of the disk taken meanwhile open with all that was acked, and
+// the commit under way in full or not at all.
+TEST_F(StoreTest, CrashWhileInlineWritesMoveInParts) {
+  opts.inline_max = 16 << 10;
+  opts.verify_reads = true;
+  opts.cache_bytes = 0;
+  using Model = std::map<std::string, std::string>;
+  struct Image {
+    std::string path;
+    Model acked, next;  // next: with the commit that was under way
+  };
+  std::vector<Image> images;
+  size_t during = 0, writes = 0;
+  const std::string first = path;
+  for (int round = 0; round < 2; ++round) {
+    run([&]() -> rt::Task<void> {
+      EXPECT_EQ(co_await Store::mkfs(path, 24 << 20, opts), 0);
+      auto s = co_await open();
+      Model acked;
+      co_await inline_into_single_blocks(*s, [&](Txn& t, int i) {
+        for (int k = 0; k < 4; ++k) {
+          const auto n = "i" + std::to_string(i) + "." + std::to_string(k);
+          t.write(obj(n), 0, bl(acked[n] = mixed(16 << 10, unsigned(i * 4 + k + round))));
+        }
+      });
+      Model next = acked;
+      bool moved = false, stop = false;
+      rt::WaitGroup wg;
+      wg.add(2);
+      rt::spawn_fn([&]() -> rt::Task<void> {
+        co_await s->checkpoint();
+        moved = true;
+        wg.done();
+      });
+      rt::spawn_fn([&]() -> rt::Task<void> {
+        for (int i = 0; !stop && i < 200; ++i, ++writes) {
+          const auto n = "i0." + std::to_string(i % 4), c = "c" + std::to_string(i % 3);
+          const std::string v = mixed(6000, unsigned(1000 + i));
+          Txn t;  // over a part of what is being moved, and a clone of the result
+          t.write(obj(n), 4096 * (i % 3), bl(v));
+          t.clone(obj(n), obj(c));
+          next[n].replace(4096 * (i % 3), v.size(), v);
+          next[c] = next[n];
+          EXPECT_EQ(co_await s->commit(std::move(t)), 0) << s->failure();
+          acked = next;
+        }
+        wg.done();
+      });
+      // An image in every pass of the reactor at first, then in fewer.
+      size_t taken = 0;
+      for (size_t pass = 0; !moved; ++pass) {
+        if (taken < 6 && pass % (1 + taken * (3 * round + 2)) == 0) {
+          Image im{first + "." + std::to_string(images.size()), acked, next};
+          std::filesystem::copy_file(path, im.path);
+          images.push_back(std::move(im));
+          ++taken;
+        }
+        co_await rt::Reactor::current().yield_idle(rt::Clock::duration(0));  // (after its I/O)
+      }
+      during += taken;
+      stop = true;
+      co_await wg.wait();
+      EXPECT_GT(s->stats().split_moves, 0u);
+      EXPECT_EQ(s->failure(), "");
+      // no close
+    });
+  }
+  EXPECT_GE(during, 8u);
+  EXPECT_GT(writes, 10u);
+  for (auto& im : images) {
+    SCOPED_TRACE(im.path);
+    path = im.path;
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      if (!s) co_return;
+      Model got;
+      for (auto& [n, v] : im.next)
+        if (s->lookup(obj(n))) got[n] = co_await read_all(*s, obj(n));
+      EXPECT_TRUE(got == im.acked || got == im.next);
+      co_await fsck_clean(*s, false);  // (all data at the end)
+      co_await s->checkpoint();
+      for (auto& [n, v] : got) EXPECT_TRUE(co_await read_all(*s, obj(n)) == v) << n;
+      co_await fsck_clean(*s);
+      co_await s->close();
+    });
+    unlink(im.path.c_str());
+  }
+  path = first;
 }
 
 // Data stays right on a store kept nearly full, where the holes in old

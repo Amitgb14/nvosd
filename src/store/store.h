@@ -505,6 +505,9 @@ class Store {
   void inject_mdata_error(const ghobject_t& o);
   bool has_mdata_error(const ghobject_t& o) const;
   void inject_index_error(ReadFault fault, int64_t times);
+  // For tests: the object's pieces have no checksums by block, as those a store
+  // wrote before format 5 (all of an allocation is read to check it).
+  void forget_csums(const ghobject_t& o);
   // [off, off + len) of o into *out without I/O, when every piece of it
   // is in the data cache (holes read as zeros; nothing past the end):
   // true. Else false and nothing done: read() it. With

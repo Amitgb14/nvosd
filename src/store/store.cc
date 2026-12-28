@@ -969,7 +969,10 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     if (!data_faults.empty())
       if (auto f = data_faults.find(o); f != data_faults.end()) {
         buf[0] ^= 1;
-        if (f->second.fault == ReadFault::kError) rc = -EIO;
+        if (f->second.fault == ReadFault::kError) {
+          rc = -EIO;
+          std::memset(buf, 0x5a, u.n * kBlock);  // (nothing came from the disk)
+        }
         if (f->second.left > 0 && --f->second.left == 0) data_faults.erase(f);
       }
     if (rc == 0 && check) {
@@ -2288,6 +2291,15 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
           // store, which needs this checkpoint, goes on.
           int rc = co_await s->read_blocks(o, x, {0, x.alloc_blocks}, b.data(), true);
           const bool good = rc == 0;
+          // An error of the disk, maybe of one sector: what else can be read is
+          // kept. (Zeros for the rest: its checksum says that they are wrong.)
+          if (rc < 0 && rc != -EILSEQ && rc != -EBADF && s->opts.verify_reads && x.alloc_blocks > 1)
+            for (uint32_t k = 0; k < x.alloc_blocks; ++k) {
+              char* p = b.data() + uint64_t(k) * kBlock;
+              const int one = co_await s->read_blocks(o, x, {k, 1}, p, true);
+              if (one == -EBADF) rc = one;
+              else if (one < 0 && one != -EILSEQ) std::memset(p, 0, kBlock);
+            }
           // (With no check on reads nobody would see it: then an error of the disk
           // ends the checkpoint.)
           if (rc == -EILSEQ || (rc < 0 && rc != -EBADF && s->opts.verify_reads)) rc = 0;
@@ -2319,11 +2331,14 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
             ++x;
             continue;
           }
-          const auto u = blocks_used(e);
-          for (uint64_t i = u.first; i < u.end(); ++i) ++m->second.pieces[i];
+          auto uses = [&m](const Extent& x, uint64_t first) {
+            const auto u = blocks_used(x);
+            for (uint64_t i = u.first; i < u.end(); ++i) ++m->second.pieces[first + i];
+          };
           m->second.shared |= e.shared;
           const auto& runs = m->second.runs;
           if (runs.size() == 1) {
+            uses(e, 0);
             e.alloc = runs[0].to;
             index.extent_changed(*on, off);
             ++x;
@@ -2343,6 +2358,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
             part.skip = uint32_t(lo - uint64_t(run.first) * kBlock);
             part.len = uint32_t(hi - lo);
             part.shared = was.shared;
+            // (Its own: without csums `was` used all of the write, the parts do not.)
+            uses(part, run.first);
             index.put_extent(*on, at + (lo - was.skip), std::move(part));
           }
           x = on->extents.lower_bound(at + was.len);
@@ -5000,6 +5017,22 @@ uint64_t Store::slack() const { return impl_->slack() * kBlock; }
 uint64_t Store::data_size() const { return impl_->nblocks * kBlock; }
 
 const std::string& Store::failure() const { return impl_->failure; }
+void Store::forget_csums(const ghobject_t& o) {
+  Impl& m = *impl_;
+  auto l = m.lock_index();
+  Onode* on = m.index.mutate(o, false);
+  if (!on) return;
+  std::vector<uint64_t> at;
+  for (auto& [off, e] : on->extents)
+    if (e.csums) at.push_back(off);
+  for (uint64_t off : at) {
+    auto it = on->extents.find(off);
+    Extent e = it->second;
+    m.index.erase_extent(*on, it);
+    e.csums.reset();
+    m.index.put_extent(*on, off, std::move(e));
+  }
+}
 double Store::used_ratio() const {
   const Impl& m = *impl_;
   return m.nblocks ? double(m.used_blocks) / double(m.nblocks) : 0;
