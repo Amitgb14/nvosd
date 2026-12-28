@@ -315,6 +315,10 @@ class Osd {
   void handle_pg_create(ceph::ref_t<MOSDPGCreate2> m);
   void handle_repop(ceph::ref_t<MOSDRepOp> m);
   void handle_recovery_msg(ceph::ref_t<Message> m);
+  // `ceph pg <id> ...`, `ceph tell <id> ...` (commands.h).
+  void handle_command(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MCommand> m);
+  using AnswerFn = std::function<void(int r, const std::string& text)>;
+  rt::Task<void> run_pg_command(spg_t pgid, std::string mode, AnswerFn answer);
   // PGs shared with other kinds of OSD (mixed_pg.h): true if m, to or from
   // peer, is to be dropped (and says so in the cluster log).
   bool refuse_mixed(int peer, const Message& m);

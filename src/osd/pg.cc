@@ -504,6 +504,8 @@ void PG::on_change(ObjectStore::Transaction&) {
   cancel_repops();
   cancel_recovery();
   written_bytes_.clear();
+  asked_late_.clear();
+  late_.clear();
   osd_.pg_interval_change(pgid_);
 }
 
@@ -517,6 +519,7 @@ void PG::on_activate_complete() {
     queue_event(std::make_shared<PGPeeringEvent>(e, e, PeeringState::AllReplicasRecovered()));
   }
   publish_stats_to_osd();
+  say_late();
   osd_.pg_readable(pgid_);
 }
 
@@ -597,6 +600,12 @@ PerfCounters& PG::get_perf_logger() { return osd_.perf_osd(); }
 
 void PG::log_state_enter(const char* state) {
   ldout(osd_.cct(), 5) << "enter " << state << dendl;
+  // The logs are merged, and the others' infos still as they sent them: activation
+  // replaces those of the ones that get a backfill.
+  if (std::string_view(state).ends_with("/GetMissing")) {
+    late_ = late_osds(ps_.get_peer_info(), ps_.get_info().log_tail, ps_.get_info().last_update);
+    std::erase_if(late_, [&](auto& l) { return !ps_.get_acting_recovery_backfill().count(l.first); });
+  }
 }
 
 OstreamTemp PG::get_clog_info() { return OstreamTemp(CLOG_INFO, &clog_sink); }
@@ -678,6 +687,7 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   auto mark = [&] { if (g_lat_enabled) tp[ntp++] = SC::now(); };
   mark();
   ps_.apply_op_stats(oid, d);
+  if (scrub_counts_) scrub_counts_->written(oid, d.num_objects, d.num_bytes);
   mark();
 
   r->trim_to = calc_trim_to();
@@ -811,7 +821,7 @@ void PG::repop_ack(ceph_tid_t tid, pg_shard_t from, eversion_t lcod, bool client
               [](auto& a, auto& b) { return a.total > b.total; });
     if (g_slowest.size() > 5) g_slowest.resize(5);
   }
-  ps_.complete_write(r.v, r.lc);
+  if (!r.gives_up || !r.lost.empty()) ps_.complete_write(r.v, r.lc);
   r.result = 0;
   r.done.set();
   repops_.erase(it);
@@ -838,7 +848,10 @@ void PG::handle_repop_reply(ceph::ref_t<MOSDRepOpReply> m) {
 void PG::resend_repops(int osd) {
   for (auto& [tid, r] : repops_)
     for (auto& s : r->waiting)
-      if (s.osd == osd && s != whoami_) osd_.send_to_osd(osd, make_repop(*r, s));
+      if (s.osd == osd && s != whoami_) {
+        if (r->gives_up) osd_.send_to_osd(osd, make_give_up(*r, s));
+        else osd_.send_to_osd(osd, make_repop(*r, s));
+      }
 }
 
 void PG::cancel_repops() {
