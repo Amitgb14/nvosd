@@ -90,12 +90,15 @@ class Peers {
 
   ceph::signedspan mnow() const { return hb_.mnow(); }
 
+  // Are we fit to be up? If not, pings get no answer, as ceph-osd does: the
+  // others report us. Ours go on, so that we do not report them. Unset: yes.
+  std::function<bool()> healthy;
   // Messages sent to osd may be lost: a lossy connection closed, or the peer
   // does not know our session any more.
   std::function<void(int osd)> on_reset;
 
   struct Stats {
-    uint64_t connects = 0, connect_failures = 0, resets = 0, failures_reported = 0;
+    uint64_t connects = 0, connect_failures = 0, resets = 0, failures_reported = 0, pings_unanswered = 0;
   };
   const Stats& stats() const { return stats_; }
   // Messages kept for osd, which it may not have.

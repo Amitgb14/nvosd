@@ -3,6 +3,8 @@
 // monitor messages are handed to the reactor with Reactor::post().
 #pragma once
 
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -49,6 +51,9 @@ class MonSession : public Dispatcher {
   void newest_osdmap(std::function<void(std::optional<uint64_t>)> fn);
   void subscribe_pg_creates(epoch_t from);
   void send(Message* m);  // takes the reference
+  // Asks to be marked down, and waits for the answer, on any thread and without
+  // the reactor's help: it may be stuck. False: none in time.
+  bool mark_down_now(epoch_t e, std::chrono::milliseconds timeout);
 
   // PG and OSD stats for the mgr: the reactor publishes a snapshot, the
   // MgrClient (on Ceph's threads) reports the latest one.
@@ -76,6 +81,11 @@ class MonSession : public Dispatcher {
   MgrClient mgrc_;
   std::mutex stats_lock_;
   ceph::ref_t<MPGStats> stats_;
+  std::mutex down_lock_;
+  std::condition_variable down_cv_;
+  bool down_answered_ = false;
+  int whoami_;
+  entity_addrvec_t public_addrs_;
   bool started_ = false;
 };
 
