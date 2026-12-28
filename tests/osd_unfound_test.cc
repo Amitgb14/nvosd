@@ -1,0 +1,409 @@
+// Unfound objects (osd/unfound.h, osd/commands.h), with Ceph's own PGLog and
+// MissingLoc: mark_unfound_lost, and which OSDs may still have a copy.
+#include <gtest/gtest.h>
+
+#include "common/ceph_context.h"
+#include "common/dout.h"
+#include "osd/MissingLoc.h"
+#include "osd/commands.h"
+#include "osd/log_handler.h"
+#include "osd/unfound.h"
+
+using namespace nvosd;
+using namespace nvosd::osd;
+
+namespace {
+
+const pg_shard_t P(0), A(1), B(2), C(3);  // the primary, and others
+hobject_t obj(const std::string& n, uint32_t hash = 1) {
+  return hobject_t(object_t(n), "", CEPH_NOSNAP, hash, 1, "");
+}
+eversion_t at(epoch_t e, version_t v) { return eversion_t(e, v); }
+
+struct Readable : IsPGReadablePredicate {
+  bool operator()(const std::set<pg_shard_t>& have) const override { return have.count(P); }
+};
+struct Recoverable : IsPGRecoverablePredicate {
+  bool operator()(const std::set<pg_shard_t>& have) const override { return !have.empty(); }
+};
+
+// The primary's view of a PG, where `oids` are missing at `need` everywhere; the
+// OSDs have older versions, or nothing. submit() does as
+// PeeringState::merge_new_log_entries().
+struct Pg : MissingLoc::MappingInfo, DoutPrefixProvider {
+  Pg() {
+    info.last_update = head;
+    info.last_backfill = hobject_t::get_max();
+    log.log.head = head;
+    log.log.tail = tail;
+    mine.may_include_deletes = true;
+    for (auto s : {A, B}) {
+      peer_info[s] = info;
+      peers[s].may_include_deletes = true;
+    }
+    loc.set_backend_predicates(new Readable, new Recoverable);
+  }
+  void lose(const hobject_t& o, eversion_t p, eversion_t a, eversion_t b) {
+    mine.add(o, need, p, false);
+    peers[A].add(o, need, a, false);
+    peers[B].add(o, need, b, false);
+    rebuild(o);
+  }
+  void rebuild(const hobject_t& o) { loc.rebuild(o, P, acting, info, mine, peers, peer_info); }
+  eversion_t newest(const hobject_t& o) const { return newest_available(o, P, mine, acting, peers); }
+  LogEntries give_up(bool revert, const std::vector<hobject_t>& oids) {
+    std::vector<std::pair<hobject_t, eversion_t>> l;
+    for (auto& o : oids) l.emplace_back(o, mine.get_items().at(o).need);
+    auto e = lost_entries(revert, l, info.last_update, 9, utime_t(77, 0), [&](auto& o) { return newest(o); });
+    submit(e);
+    return e;
+  }
+  void submit(const LogEntries& e) {
+    pg_pool_t pool;
+    PGLog::append_log_entries_update_missing(info.last_backfill, e, true, &log.log, mine, nullptr, pool, P.shard, this);
+    info.last_update = log.log.head;
+    for (auto& [s, m] : peers) {
+      PGLog::append_log_entries_update_missing(peer_info[s].last_backfill, e, true, nullptr, m, nullptr, pool, s.shard,
+                                               this);
+      peer_info[s].last_update = info.last_update;
+    }
+    for (auto& x : e) rebuild(x.soid);
+  }
+  std::optional<eversion_t> goes_back(const hobject_t& o) const {
+    return reverts_to(log.log, o, mine.get_items().at(o).need);
+  }
+  const std::set<pg_shard_t>& get_upset() const override { return acting; }
+  bool is_ec_pg() const override { return false; }
+  int get_pg_size() const override { return acting.size(); }
+  std::ostream& gen_prefix(std::ostream& o) const override { return o; }
+  CephContext* get_cct() const override { return cct.get(); }
+  unsigned get_subsys() const override { return ceph_subsys_osd; }
+
+  boost::intrusive_ptr<CephContext> cct{new CephContext(CEPH_ENTITY_TYPE_OSD), false};
+  const eversion_t tail = at(5, 10), need = at(6, 30), head = at(8, 40);
+  std::set<pg_shard_t> acting{P, A, B};
+  pg_info_t info;
+  struct { PGLog::IndexedLog log; } log;
+  pg_missing_tracker_t mine;
+  std::map<pg_shard_t, pg_missing_t> peers;
+  std::map<pg_shard_t, pg_info_t> peer_info;
+  MissingLoc loc{spg_t(pg_t(1, 1)), this, this, cct.get()};
+};
+
+PushOp copy(eversion_t v, bool old_form = false) {
+  PushOp p;
+  auto& m = p.attrset[kMtimeAttr];
+  if (old_form) encode(utime_t(5, 0), m);
+  else m = encode_mtime(utime_t(5, 0), v);
+  encode(uint64_t(v.version), p.attrset[store::kVersionAttr]);
+  return p;
+}
+
+// ---- the checks
+
+MarkState lost(uint64_t n = 3) { return {true, true, "active", n, true}; }
+
+TEST(MarkUnfound, ChecksInCephsOrder) {
+  MarkState bad;  // all wrong at once
+  EXPECT_EQ(refuse_mark("mark", bad)->first, -EINVAL);
+  EXPECT_EQ(refuse_mark("", bad)->second, "mode must be 'revert' or 'delete'; mark not yet implemented");
+  EXPECT_EQ(*refuse_mark("revert", bad), CommandAnswer(-EROFS, "not primary"));
+  EXPECT_FALSE(refuse_mark("revert", lost()));
+  EXPECT_FALSE(refuse_mark("delete", lost()));
+}
+TEST(MarkUnfound, NothingUnfoundIsNoError) {
+  auto s = lost(0);
+  s.all_asked = false;
+  EXPECT_EQ(*refuse_mark("delete", s), CommandAnswer(0, "pg has no unfound objects"));
+}
+TEST(MarkUnfound, NotWhileThePgPeers) {
+  auto s = lost(0);
+  s.active = false, s.state = "peering";
+  EXPECT_EQ(*refuse_mark("delete", s), CommandAnswer(-EBUSY, "pg is peering, not active: try again"));
+}
+TEST(MarkUnfound, NotWhileAnOsdIsLeftToAsk) {
+  auto s = lost(2);
+  s.all_asked = false;
+  auto a = refuse_mark("revert", s);
+  EXPECT_EQ(a->first, -EINVAL);
+  EXPECT_EQ(a->second, "pg has 2 unfound objects but we haven't probed all sources, not marking lost");
+}
+
+// ---- the log entries, and what they make of the missing sets
+
+TEST(MarkUnfound, RevertTakesTheNewestCopy) {
+  Pg pg;
+  const auto o = obj("a");
+  pg.lose(o, at(5, 11), at(6, 20), at(4, 9));
+  ASSERT_TRUE(pg.loc.is_unfound(o));
+  auto e = pg.give_up(true, {o});
+  ASSERT_EQ(e.size(), 1u);
+  EXPECT_TRUE(e.front().is_lost_revert());
+  EXPECT_EQ(e.front().version, at(9, 41));
+  EXPECT_EQ(e.front().prior_version, pg.need);
+  EXPECT_EQ(e.front().reverting_to, at(6, 20));
+  EXPECT_EQ(pg.goes_back(o), at(6, 20));
+  EXPECT_EQ(pg.mine.get_items().at(o).have, at(5, 11));
+  const auto from = revert_sources(o, at(6, 20), pg.peers);
+  EXPECT_EQ(from, std::set<pg_shard_t>({A}));
+  EXPECT_TRUE(pg.loc.is_unfound(o));  // until it is told
+  for (auto s : from) pg.loc.add_location(o, s);
+  EXPECT_FALSE(pg.loc.is_unfound(o));
+}
+TEST(MarkUnfound, RevertToOurOwn) {
+  Pg pg;
+  const auto o = obj("a");
+  pg.lose(o, at(6, 20), at(6, 20), at(4, 9));
+  pg.give_up(true, {o});
+  EXPECT_EQ(older_copy(pg.mine, o), *pg.goes_back(o));
+  EXPECT_EQ(revert_sources(o, at(6, 20), pg.peers), std::set<pg_shard_t>({A}));
+}
+// Made by the write that is lost: there is nothing to go back to, in either mode.
+TEST(MarkUnfound, RevertOfANewObjectDeletesIt) {
+  Pg pg;
+  const auto n = obj("new"), o = obj("old");
+  pg.lose(n, {}, {}, {});
+  pg.lose(o, at(5, 11), {}, {});
+  auto e = pg.give_up(true, {n, o});
+  EXPECT_TRUE(e.front().is_lost_delete());
+  EXPECT_TRUE(e.back().is_lost_revert());
+  EXPECT_EQ(e.back().version, at(9, 42));
+  EXPECT_TRUE(pg.mine.get_items().at(n).is_delete());
+  EXPECT_TRUE(pg.peers[A].get_items().at(n).is_delete());
+  EXPECT_FALSE(pg.loc.is_unfound(n));
+  EXPECT_FALSE(pg.goes_back(n));
+  EXPECT_FALSE(pg.mine.get_items().at(o).is_delete());
+}
+TEST(MarkUnfound, DeleteThoughOlderCopiesAreThere) {
+  Pg pg;
+  const auto o = obj("a");
+  pg.lose(o, at(5, 11), at(6, 20), at(4, 9));
+  auto e = pg.give_up(false, {o});
+  EXPECT_TRUE(e.front().is_lost_delete());
+  EXPECT_FALSE(pg.loc.is_unfound(o));
+  for (auto* m : {&pg.peers[A], &pg.peers[B]}) EXPECT_TRUE(m->get_items().at(o).is_delete());
+}
+// The copy that it was to go back to is not there: the next command takes the next.
+TEST(MarkUnfound, AgainWhenTheOlderCopyIsGone) {
+  Pg pg;
+  const auto o = obj("a");
+  pg.lose(o, at(5, 11), at(6, 20), {});
+  pg.give_up(true, {o});
+  const auto need = pg.mine.get_items().at(o).need;
+  pg.peers[A].add(o, need, eversion_t(), false);  // force_object_missing()
+  pg.rebuild(o);
+  EXPECT_TRUE(revert_sources(o, at(6, 20), pg.peers).empty());
+  EXPECT_TRUE(pg.loc.is_unfound(o));
+  auto e = pg.give_up(true, {o});
+  EXPECT_EQ(e.front().reverting_to, at(5, 11));
+  EXPECT_EQ(e.front().prior_version, need);
+  EXPECT_EQ(pg.goes_back(o), at(5, 11));
+}
+TEST(MarkUnfound, NothingAndMany) {
+  Pg pg;
+  EXPECT_TRUE(lost_entries(true, {}, pg.head, 9, utime_t(), [](auto&) { return eversion_t(); }).empty());
+  std::vector<std::pair<hobject_t, eversion_t>> l;
+  for (unsigned i = 0; i < kLostAtOnce; ++i) l.emplace_back(obj(std::to_string(i)), pg.need);
+  auto e = lost_entries(true, l, pg.head, 9, utime_t(), [](auto&) { return at(5, 11); });
+  version_t v = pg.head.version;
+  for (auto& x : e) EXPECT_EQ(x.version, at(9, ++v));
+  EXPECT_EQ(v, pg.head.version + kLostAtOnce);
+}
+// A restart, or another primary: all is worked out from the log and the missing set.
+TEST(MarkUnfound, GoesOnFromTheLogAlone) {
+  Pg pg;
+  const auto o = obj("a");
+  pg.lose(o, at(5, 11), at(6, 20), {});
+  auto sent = pg.give_up(true, {o});
+  ceph::bufferlist bl;
+  encode(sent.front(), bl);
+  pg_log_entry_t e;
+  auto p = bl.cbegin();
+  decode(e, p);
+  PGLog::IndexedLog log;
+  log.head = pg.head;
+  log.add(e);
+  EXPECT_EQ(reverts_to(log, o, e.version), at(6, 20));
+  EXPECT_FALSE(reverts_to(log, o, at(9, 50)));       // missing at another version
+  EXPECT_FALSE(reverts_to(log, obj("b"), e.version));
+  EXPECT_FALSE(reverts_to(PGLog::IndexedLog(), o, e.version));  // trimmed
+  // Written again since.
+  log.add(pg_log_entry_t(pg_log_entry_t::MODIFY, o, at(9, 60), e.version, 1, osd_reqid_t(), utime_t(), 0));
+  EXPECT_FALSE(reverts_to(log, o, at(9, 60)));
+}
+// An OSD whose disk lost the objects, and whose log says that it has them: nothing is
+// missing there before. It gets one after the other, and does not count as complete
+// before the last. (PeeringState::recover_got() asserts this.)
+TEST(MarkUnfound, ReplicaThatDidNotKnow) {
+  for (bool revert : {true, false}) {
+    boost::intrusive_ptr<CephContext> cct(new CephContext(CEPH_ENTITY_TYPE_OSD), false);
+    LogHandler handler([](const hobject_t&) {});
+    PGLog log(cct.get());
+    const_cast<pg_missing_tracker_t&>(log.get_missing()).may_include_deletes = true;
+    pg_info_t info;
+    info.last_backfill = hobject_t::get_max();
+    pg_pool_t pool;
+    std::vector<std::pair<hobject_t, eversion_t>> l;
+    for (version_t v = 1; v <= 3; ++v) {
+      const auto o = obj(std::to_string(v));
+      log.add(pg_log_entry_t(pg_log_entry_t::MODIFY, o, at(6, v), eversion_t(), v, osd_reqid_t(), utime_t(), 0));
+      l.emplace_back(o, at(6, v));
+    }
+    info.last_update = info.last_complete = at(6, 3);
+    log.reset_complete_to(nullptr, false);
+    log.reset_recovery_pointers();
+    auto e = lost_entries(revert, l, info.last_update, 9, utime_t(), [](auto&) { return at(5, 1); });
+    log.append_new_log_entries(info.last_backfill, e, &info, &handler, pool, P.shard, false);
+    info.last_update = log.get_head();
+    point_at_missing(log);
+    log.roll_forward_to(info.last_update, &info, &handler);
+    size_t left = e.size();
+    for (auto& x : e) {
+      log.recover_got(x.soid, x.version, info);
+      const bool end = log.get_log().complete_to == log.get_log().log.end();
+      EXPECT_EQ(end, --left == 0) << revert << " " << left;
+      EXPECT_EQ(info.last_complete == info.last_update, left == 0) << revert << " " << left;
+    }
+  }
+}
+// A backfill target misses only what backfill has passed.
+TEST(MarkUnfound, BackfillTargetGetsItLater) {
+  Pg pg;
+  const auto o = obj("a", 0x80);
+  pg.lose(o, at(5, 11), at(5, 11), at(5, 11));
+  pg.peers[B] = pg_missing_t();
+  pg.peer_info[B].last_backfill = hobject_t();
+  pg.give_up(true, {o});
+  EXPECT_FALSE(pg.peers[B].is_missing(o));
+  EXPECT_TRUE(pg.peers[A].is_missing(o));
+}
+
+// ---- whose copy is taken
+
+TEST(LateOsd, AskedForWhatBackfillHasNotReached) {
+  std::map<pg_shard_t, pg_info_t> peers;
+  auto put = [&](pg_shard_t s, hobject_t reached, eversion_t v = at(8, 40)) {
+    auto& i = peers[s];
+    i.pgid = spg_t(pg_t(1, 1));
+    i.history.epoch_created = 1;
+    i.last_update = v;
+    i.last_backfill = reached;
+  };
+  std::vector<hobject_t> o{obj("a", 1), obj("b", 2), obj("c", 3)};
+  std::sort(o.begin(), o.end());
+  put(P, hobject_t());
+  put(A, hobject_t::get_max());  // its log tells all
+  put(B, hobject_t());           // begins anew
+  put(C, o[1]);                  // in the middle
+  EXPECT_EQ(not_backfilled(o[0], P, peers), std::set<pg_shard_t>({B}));
+  EXPECT_EQ(not_backfilled(o[1], P, peers), std::set<pg_shard_t>({B}));
+  EXPECT_EQ(not_backfilled(o[2], P, peers), std::set<pg_shard_t>({B, C}));
+  put(B, hobject_t(), eversion_t());  // a new OSD: empty
+  EXPECT_EQ(not_backfilled(o[0], P, peers), std::set<pg_shard_t>());
+  peers[C].history.epoch_created = 0;  // does not know the PG
+  EXPECT_EQ(not_backfilled(o[2], P, peers), std::set<pg_shard_t>());
+}
+TEST(LateOsd, OnlyTheRightVersionIsTaken) {
+  const auto want = at(6, 30);
+  EXPECT_TRUE(is_copy_at(copy(want), want, Known::kNo));
+  EXPECT_FALSE(is_copy_at(copy(at(6, 29)), want, Known::kNo));
+  EXPECT_FALSE(is_copy_at(copy(at(7, 30)), want, Known::kNo));  // never acked, of another interval
+  EXPECT_FALSE(is_copy_at(copy(at(6, 29)), want, Known::kYes));
+  // Written last before #113: only when the missing set says so.
+  EXPECT_FALSE(is_copy_at(copy(want, true), want, Known::kNo));
+  EXPECT_TRUE(is_copy_at(copy(want, true), want, Known::kYes));
+  EXPECT_FALSE(is_copy_at(PushOp(), want, Known::kYes));  // damaged
+  auto p = copy(want);
+  p.attrset[kMtimeAttr].append("x");
+  EXPECT_FALSE(is_copy_at(p, want, Known::kYes));
+}
+TEST(LateOsd, RevertedCopySaysItsNewVersionAndKeepsItsTime) {
+  for (bool old_form : {false, true}) {
+    auto p = copy(at(5, 11), old_form);
+    const auto user = p.attrset[store::kVersionAttr];
+    p.attrset[kMtimeAttr] = reverted(p.attrset[kMtimeAttr], at(9, 41));
+    EXPECT_TRUE(is_copy_at(p, at(9, 41), Known::kNo));
+    EXPECT_TRUE(p.attrset[store::kVersionAttr].contents_equal(user));
+    utime_t t;
+    auto i = p.attrset[kMtimeAttr].cbegin();
+    decode(t, i);
+    EXPECT_EQ(t, utime_t(5, 0));
+  }
+}
+TEST(LateOsd, LineHasBothBounds) {
+  std::map<pg_shard_t, pg_info_t> peers;
+  auto put = [&](pg_shard_t s, eversion_t tail, eversion_t head) {
+    auto& i = peers[s];
+    i.pgid = spg_t(pg_t(1, 1));
+    i.history.epoch_created = 1;
+    i.log_tail = tail, i.last_update = head;
+  };
+  put(A, at(3, 1), at(5, 9));    // one too few
+  put(B, at(3, 1), at(5, 10));   // reaches our tail
+  put(C, {}, {});                // empty
+  auto l = late_osds(peers, at(5, 10), at(8, 40));
+  ASSERT_EQ(l.size(), 1u);
+  const auto text = l.at(A).text(1, 7);
+  for (auto s : {"osd.1 ", "5'9", "3'1", "5'10", "8'40", "7 objects"}) EXPECT_NE(text.find(s), std::string::npos) << s;
+  EXPECT_TRUE(late_osds(peers, eversion_t(), at(8, 40)).empty());  // never trimmed
+}
+
+// ---- the stats after it
+
+TEST(ObjectCount, HeadsThatClientsSeeAndWritesMeanwhile) {
+  ObjectCount n;
+  std::vector<hobject_t> o{obj("a", 1), obj("b", 2), obj("c", 3)};
+  std::sort(o.begin(), o.end());
+  auto clone = o[0];
+  clone.snap = 4;
+  n.written(o[0], 1, 5);  // nothing is counted yet: it will be
+  n.add(o[0], 100, false);
+  n.add(clone, 50, false);
+  n.add(o[1], 0, true);  // a whiteout
+  n.to = o[2];
+  n.written(o[1], 1, 10);
+  n.written(o[2], 1, 1000);
+  n.written(o[0], -1, -100);
+  EXPECT_EQ(n.objects, 1);
+  EXPECT_EQ(n.bytes, 10);
+}
+
+// ---- commands
+
+Command cmd(const std::string& s) { return parse_command({s}); }
+
+TEST(Commands, BothForms) {
+  for (std::string mode : {"revert", "delete"}) {
+    for (auto& s : {R"({"prefix":"pg","pgid":"1.7","cmd":"mark_unfound_lost","mulcmd":")" + mode + "\"}",
+                    R"({"prefix":"mark_unfound_lost","pgid":"1.7","mulcmd":")" + mode + R"(","format":"json"})"}) {
+      auto c = cmd(s);
+      EXPECT_EQ(c.r, 0) << c.text;
+      EXPECT_EQ(c.name, "mark_unfound_lost");
+      EXPECT_EQ(c.pgid, "1.7");
+      EXPECT_EQ(c.mode, mode);
+    }
+  }
+  auto c = cmd(R"({"prefix":"mark_unfound_lost","mulcmd":"revert"})");
+  EXPECT_EQ(c.r, 0);
+  EXPECT_EQ(c.pgid, "");  // "no pgid specified"
+  EXPECT_EQ(cmd(R"({"prefix":"get_command_descriptions"})").name, "get_command_descriptions");
+}
+TEST(Commands, NonsenseIsRefused) {
+  for (auto s : {"", "{", "[]", "7", "{}", R"({"prefix":""})", R"({"prefix":7})", R"({"prefix":"scrub"})",
+                 R"({"prefix":["pg"]})", R"({"prefix":{"a":1}})", R"({"prefix":"pg"})",
+                 R"({"prefix":"pg","pgid":"1.7","cmd":"query","mulcmd":"revert"})",
+                 R"({"prefix":"pg","pgid":"1.7","cmd":"mark_unfound_lost"})",
+                 R"({"prefix":"mark_unfound_lost","pgid":"1.7","mulcmd":"mark"})",
+                 R"({"prefix":"mark_unfound_lost","pgid":7,"mulcmd":"revert"})"}) {
+    auto c = cmd(s);
+    EXPECT_EQ(c.r, -EINVAL) << s;
+    EXPECT_FALSE(c.text.empty()) << s;
+  }
+  EXPECT_EQ(parse_command({}).r, -EINVAL);
+}
+TEST(Commands, Descriptions) {
+  const std::string s = command_descriptions().to_str();
+  for (auto t : {"cmd000", "cmd002", "mark_unfound_lost", "revert|delete", "\"pg\""}) EXPECT_NE(s.find(t), std::string::npos) << t << s;
+}
+
+}  // namespace
