@@ -56,6 +56,7 @@ struct Msgr2ConnTest {
     c.outq_ = std::move(part);
     c.kick();
   }
+  static const std::shared_ptr<std::atomic<int>>& ops(Msgr2Conn& c) { return c.ops_; }
   static size_t queued(Msgr2Conn& c) { return c.outq_.length(); }
   static void send_ack(Msgr2Conn& c, uint64_t seq) {
     auto f = v2::AckFrame::Encode(seq);
@@ -229,8 +230,7 @@ class ReplyTest : public LimitTest {
     return ceph::make_message<MOSDOp>(0, tid, hobject_t(object_t("o"), "", CEPH_NOSNAP, 0, 1, ""), pg, 1, 0, 0);
   }
   static void reply(net::Msgr2Conn& c, MOSDOp& op) {
-    net::answered(op);
-    c.send(ceph::make_message<MOSDOpReply>(&op, 0, 1, CEPH_OSD_FLAG_ONDISK, true));
+    c.send(ceph::make_message<MOSDOpReply>(&op, 0, 1, CEPH_OSD_FLAG_ONDISK, true), net::answered(op));
   }
   std::vector<ceph::ref_t<MOSDOp>> ops;
   std::shared_ptr<net::Msgr2Conn> client, server;
@@ -309,6 +309,59 @@ TEST_F(ReplyTest, SeveralOpsAreAnsweredInOneWrite) {
     EXPECT_EQ(server->writes(), w + 3);
     end();
   });
+}
+
+// The same when the ops are answered on another core, for their PG is there: the
+// replies come over together, and the first knows of the others. The only one is
+// written at once here, too; and one that comes too late still counts down.
+TEST_F(ReplyTest, AnswersFromAnotherCore) {
+  std::atomic<rt::Reactor*> other{nullptr};
+  std::thread t([&] {
+    rt::Reactor o;
+    o.keep_alive(true);
+    other = &o;
+    o.run();
+  });
+  while (!other) std::this_thread::yield();
+  run([&]() -> rt::Task<void> {
+    for (int n : {1, 2, 16}) {
+      co_await begin(n);
+      const uint64_t w = server->writes(), posts = r.posts();
+      std::atomic<bool> done{false};
+      uint64_t writes = 0;
+      size_t queued = 1;
+      other.load()->post([&] {
+        for (auto& o : ops) reply(*server, *o);
+        // Runs here after the batch, and before what that deferred.
+        r.post([&] {
+          writes = server->writes() - w;
+          queued = net::Msgr2ConnTest::queued(*server);
+          done = true;
+        });
+      });
+      EXPECT_TRUE(co_await until([&] { return done.load(); }));
+      EXPECT_EQ(writes, 1u) << n;
+      EXPECT_EQ(queued, 0u) << n;
+      EXPECT_EQ(r.posts(), posts + 2);
+      end();
+    }
+    co_await begin(2);
+    auto count = net::Msgr2ConnTest::ops(*server);
+    EXPECT_EQ(*count, 2);
+    server->close();
+    std::atomic<bool> done{false};
+    other.load()->post([&] {
+      for (int i = 0; i < 2; ++i) reply(*server, *ops[0]);  // (once only)
+      r.post([&] { done = true; });
+    });
+    EXPECT_TRUE(co_await until([&] { return done.load(); }));
+    EXPECT_EQ(*count, 1);
+    ops.clear();
+    EXPECT_EQ(*count, 0);
+    end();
+  });
+  other.load()->post([&] { other.load()->stop(); });
+  t.join();
 }
 
 // Ops that came together and are answered while they are read: there is always one

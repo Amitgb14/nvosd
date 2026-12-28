@@ -53,18 +53,12 @@ constexpr uint64_t kMaxControlFrame = 4096;
 
 // A client's message holds its share until it is freed, wherever that is.
 struct ShareHook final : Message::CompletionHook {
-  ShareHook(Message* m, ClientBudget::Share s, std::shared_ptr<std::atomic<int>> o)
-      : CompletionHook(m), share(std::move(s)), ops(std::move(o)) {
-    if (ops) ops->fetch_add(1, std::memory_order_relaxed);
-  }
-  ~ShareHook() override { answered(); }
+  ShareHook(Message* m, ClientBudget::Share s, std::shared_ptr<OpUnderWay> o)
+      : CompletionHook(m), share(std::move(s)), op(std::move(o)) {}
   void finish(int) override {}
-  void answered() {
-    if (auto o = std::exchange(ops, nullptr)) o->fetch_sub(1, std::memory_order_relaxed);
-  }
   ClientBudget::Share share;
   uint64_t more = 0;  // of it: charge_more()
-  std::shared_ptr<std::atomic<int>> ops;  // null: not an op, or answered
+  std::shared_ptr<OpUnderWay> op;  // null: not an op, or answered
 };
 
 // A peer whose host is gone, or the network to it, closes nothing. Only this
@@ -97,13 +91,14 @@ class NoCompression final : public Compressor {
 };
 }  // namespace
 
-void hold_share(Message& m, ClientBudget::Share s, std::shared_ptr<std::atomic<int>> ops) {
-  m.set_completion_hook(new ShareHook(&m, std::move(s), std::move(ops)));
+void hold_share(Message& m, ClientBudget::Share s, std::shared_ptr<OpUnderWay> op) {
+  m.set_completion_hook(new ShareHook(&m, std::move(s), std::move(op)));
 }
 
-void answered(Message& m) {
+std::shared_ptr<OpUnderWay> answered(Message& m) {
   // (Only we set these hooks.)
-  if (auto* h = static_cast<ShareHook*>(m.get_completion_hook())) h->answered();
+  auto* h = static_cast<ShareHook*>(m.get_completion_hook());
+  return h ? std::exchange(h->op, nullptr) : nullptr;
 }
 
 void charge_more(Message& m, uint64_t bytes) {
@@ -752,7 +747,7 @@ void Msgr2Conn::handle_message(RxFrame& f) {
   t0 = std::chrono::steady_clock::now();
   if (stall_us) c0 = cpu_now();
   auto m = ceph::ref_t<Message>(raw, false);
-  if (m && f.share) hold_share(*m, std::move(f.share), type == CEPH_MSG_OSD_OP ? ops_ : nullptr);
+  if (m && f.share) hold_share(*m, std::move(f.share), type == CEPH_MSG_OSD_OP ? std::make_shared<OpUnderWay>(ops_) : nullptr);
   if (!m && !in_) protocol_error("cannot decode message type " + std::to_string(h2.type));
   if (h2.seq <= in_seq_) return;  // old message, drop
   // A session: held until the handler has it, so that a later connection's
@@ -840,14 +835,17 @@ rt::Task<void> Msgr2Conn::run() {
   close();
 }
 
-void Msgr2Conn::send(ceph::ref_t<Message> m) {
+void Msgr2Conn::send(ceph::ref_t<Message> m, std::shared_ptr<OpUnderWay> op) {
   if (closed_) return;
   if (auto* cur = rt::Reactor::current_or_null(); cur && cur != r_) {
-    auto send = [self = shared_from_this(), m = std::move(m)]() mutable { self->send(std::move(m)); };
+    auto send = [self = shared_from_this(), m = std::move(m), op = std::move(op)]() mutable {
+      self->send(std::move(m), std::move(op));
+    };
     if (at_once_.load(std::memory_order_relaxed)) r_->post(std::move(send));  // (after what was batched before)
     else r_->post_batched(std::move(send));
     return;
   }
+  op.reset();  // now, and not where it was answered: see OpUnderWay
   transmit(m.get(), ++out_seq_);
 }
 

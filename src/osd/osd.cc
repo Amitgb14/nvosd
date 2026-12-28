@@ -1750,8 +1750,8 @@ void Osd::refuse_op(net::Msgr2Conn& c, MOSDOp& op, int r, const char* why) {
   ++stats_.errors;
   OPTRACE(&op, "refused: " << why);
   ldout(cct_, 10) << "refused " << op << " from " << c.peer_entity() << ": " << why << dendl;
-  net::answered(op);
-  c.send(ceph::make_message<MOSDOpReply>(&op, r, epoch(), CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, true));
+  c.send(ceph::make_message<MOSDOpReply>(&op, r, epoch(), CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, true),
+         net::answered(op));
 }
 
 void Osd::handle_backoff_ack(const std::shared_ptr<net::Msgr2Conn>& c, const MOSDBackoff& m) {
@@ -2182,8 +2182,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
                                             CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, r < 0);
     m->set_reply_versions(v, uv);
     answered = answered || !c->closed();
-    net::answered(*op);
-    c->send(std::move(m));
+    c->send(std::move(m), net::answered(*op));
   };
   if (!op_in_pg(*map_, *op)) {
     ++stats_.misdirected;
@@ -2511,8 +2510,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
         m->set_reply_versions(v, uv);
         ++stats_.fanout_replies;
         answered = !c->closed();
-        net::answered(*op);
-        c->send(std::move(m));
+        c->send(std::move(m), net::answered(*op));
         early = true;
       };
     }

@@ -439,7 +439,7 @@ TEST_F(RemovalTest, AnOpIsUnderWayUntilItIsAnswered) {
     auto op = [&](int tid) {
       auto m = client_op(tid);
       auto share = budget.try_take(4096);
-      net::hold_share(*m, std::move(share), net::Msgr2ConnTest::ops(*c));
+      net::hold_share(*m, std::move(share), std::make_shared<net::OpUnderWay>(net::Msgr2ConnTest::ops(*c)));
       return m;
     };
     // The PG runs it.
@@ -463,7 +463,8 @@ TEST_F(RemovalTest, AnOpIsUnderWayUntilItIsAnswered) {
     auto none = client();
     none->osd_caps = nullptr;
     auto refused = client_op(3);
-    net::hold_share(*refused, budget.try_take(4096), net::Msgr2ConnTest::ops(*none));
+    net::hold_share(*refused, budget.try_take(4096),
+                    std::make_shared<net::OpUnderWay>(net::Msgr2ConnTest::ops(*none)));
     OsdTest::op(*osd, none, refused);
     EXPECT_EQ(*net::Msgr2ConnTest::ops(*none), 0);
     EXPECT_EQ(none->writes(), 1u);
