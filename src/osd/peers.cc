@@ -273,6 +273,10 @@ void Peers::handle_ping(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDPing>
     ceph::signedspan sender_delta_ub{};
     p.hb_stamps->got_ping(m->up_from, mnow(), m->mono_send_stamp, m->delta_ub,
                           &sender_delta_ub);
+    if (healthy && !healthy()) {
+      ++stats_.pings_unanswered;
+      return;
+    }
     c->send(ceph::make_message<MOSDPing>(mon_.fsid(), map_->get_epoch(), MOSDPing::PING_REPLY,
                                          m->ping_stamp, m->mono_ping_stamp, mnow(), up_epoch_,
                                          0, sender_delta_ub));

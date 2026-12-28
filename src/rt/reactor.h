@@ -22,6 +22,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "rt/io_faults.h"
+#include "rt/io_sign.h"
 #include "rt/task.h"
 
 namespace nvosd::rt {
@@ -158,6 +160,9 @@ class Reactor {
     iocb cb{};
     long res = 0;
     std::coroutine_handle<> h;
+    int64_t begun = 0, sent = 0;  // before and after the call that sent it; 0: not yet
+    AioOp *prev = nullptr, *next = nullptr;  // sent before and after it, no answer yet
+    IoFaults::Fault* fault = nullptr;    // tests
     bool await_ready() noexcept { return false; }
     bool await_suspend(std::coroutine_handle<> handle);
     long await_resume() noexcept { return res; }
@@ -167,8 +172,22 @@ class Reactor {
   AioOp pwritev(int fd, const iovec* iov, int iovcnt, uint64_t off);
   AioOp fdatasync(int fd);
 
+  // Around a call on this thread that waits for the disk itself, and does not
+  // come back before that answers. (Threads without a reactor: nothing.)
+  class Blocking {
+   public:
+    explicit Blocking(IoKind k);
+    ~Blocking();
+    Blocking(const Blocking&) = delete;
+
+   private:
+    Reactor* r_;
+  };
+
   // Counters for tests and metrics.
   uint64_t loops() const { return loops_; }
+  // For a thread that watches this one. Goes with the reactor.
+  const IoSign& sign() const { return sign_; }
 
  private:
   void add_timer(Clock::time_point t, std::coroutine_handle<> h);
@@ -179,7 +198,20 @@ class Reactor {
   // Ops started since the last batch, and ops waiting while the context is
   // full (aio_depth in flight).
   void submit_pending_aio();
+  // At most so much in one io_submit (or one I/O): the call waits while the device's
+  // queue is full, and nobody takes answers meanwhile.
+  static constexpr uint64_t kMaxSubmitBytes = 1 << 20;
   void poll_events(bool block);
+  // I/Os sent that have no answer yet, in the order they were sent.
+  struct Sent {
+    AioOp *first = nullptr, *last = nullptr;
+  };
+  Sent& sent_list(const AioOp& op) { return op.cb.aio_lio_opcode == IO_CMD_FDSYNC ? sent_flushes_ : sent_ios_; }
+  void link(AioOp* op, int64_t begun, int64_t now);
+  void unlink(AioOp* op);
+  void answered(AioOp* op, int64_t now);
+  static void show(const Sent& l, IoSign::Oldest& o);
+  static Task<void> hold(Reactor& r, AioOp* op);
   void run_posted();
   bool end_run_unless_posted();
 
@@ -189,6 +221,8 @@ class Reactor {
   io_context_t aio_ = nullptr;
   unsigned aio_inflight_ = 0;
   std::deque<AioOp*> aio_pending_;
+  Sent sent_ios_, sent_flushes_;
+  IoSign sign_;
   bool stopping_ = false;
   bool keep_alive_ = false;
   int post_efd_ = -1;

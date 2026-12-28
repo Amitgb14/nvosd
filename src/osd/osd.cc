@@ -99,6 +99,7 @@ OsdShared::OsdShared(CephContext* cct, OsdConfig c, unsigned n)
 }
 
 OsdShared::~OsdShared() {
+  health.reset();
   if (mon) mon->shutdown();
   delete perf_osd;
   delete perf_rs;
@@ -110,6 +111,10 @@ int OsdShared::start_mon(rt::Reactor& core0, std::string* err) {
                                        shards[0]->handle_mon_message(std::move(m));
                                      });
   if (int r = mon->start(30, err); r < 0) return r;
+  {
+    std::lock_guard l(mon_lock);
+    mon_up = mon.get();
+  }
 
   // As classic OSDs: to crush_location, unless osd_crush_update_on_start
   // is off (an OSD placed in a root of its own stays there).
@@ -122,6 +127,64 @@ int OsdShared::start_mon(rt::Reactor& core0, std::string* err) {
     return r;
   }
   return 0;
+}
+
+void OsdShared::end_mon() {
+  {
+    std::lock_guard l(mon_lock);
+    mon_up = nullptr;
+  }
+  mon->shutdown();
+}
+
+HealthWatch::Env OsdShared::watch_alone(CephContext* cct, int whoami) {
+  return HealthWatch::alone("osd." + std::to_string(whoami) + ": ", [cct] {
+    return Health::Limits::seconds(cct->_conf.get_val<int64_t>("osd_op_thread_timeout"),
+                                   cct->_conf.get_val<int64_t>("osd_op_thread_suicide_timeout"));
+  });
+}
+
+void OsdShared::watch(std::vector<const rt::IoSign*> cores) {
+  const std::string osd = "osd." + std::to_string(cfg.whoami) + ": ";
+  auto env = watch_alone(cct, cfg.whoami);
+  // The log last, and not waited for: it may be on the same disk.
+  env.tell = [this, osd](const std::string& what, bool bad) {
+    clog(bad ? CLOG_ERROR : CLOG_INFO, osd + what);
+    say(osd + what, std::chrono::seconds(0));
+  };
+  env.end = [this, osd](const std::string& what) {
+    const std::string why = osd + what + HealthWatch::kStopping;
+    end_hung(
+        [&] {
+          // Whatever we think: a map that says something else may wait for the
+          // disk. And now, not when we are gone: the kernel keeps the process,
+          // and its connections, until the I/O under way is over.
+          bool down = true;
+          {
+            std::lock_guard l(mon_lock);
+            if (mon_up) down = mon_up->mark_down_now(epoch, std::chrono::seconds(2));
+          }
+          clog(CLOG_ERROR, why);
+          if (!down) say(osd + "the monitors did not mark us down in time");
+        },
+        why);
+  };
+  health = std::make_unique<HealthWatch>(std::move(cores), std::move(env));
+}
+
+void OsdShared::clog(clog_type prio, const std::string& text) {
+  std::lock_guard l(mon_lock);
+  if (!mon_up) return;
+  LogEntry e;
+  e.name = cct->_conf->name;
+  e.rank = entity_name_t::OSD(cfg.whoami);
+  e.addrs = cfg.public_addrs;
+  e.stamp = ceph_clock_now();
+  e.seq = ++clog_seq;
+  e.prio = prio;
+  e.msg = text;
+  e.channel = CLOG_CHANNEL_CLUSTER;
+  mon_up->send(new MLog(mon_up->fsid(), std::deque<LogEntry>{std::move(e)}));
 }
 
 Osd::Osd(OsdShared& sh, unsigned shard, rt::Reactor& reactor)
@@ -215,6 +278,7 @@ void Osd::start() {
   update_client_limits();
   peers_ = std::make_unique<Peers>(cct_, cfg_.whoami, *server_, reactor_, *mon_, sh_.hb);
   peers_->set_core(shard_, sh_.nshards);
+  peers_->healthy = [this] { return sh_.healthy(); };
   // Repops to that OSD may be lost (it is of an older build, without sessions):
   // send them again (replicas recognise the ones they already have by version).
   peers_->on_reset = [this](int osd) {
@@ -347,16 +411,7 @@ void Osd::report_mixed(pg_t pgid, int peer) {
     << " (not nvosd), which is not supported: it waits, with its data untouched, until its "
     << "pool's CRUSH rule takes OSDs of one kind only (the kind that has the data)";
   std::cerr << s.str() << std::endl;
-  LogEntry e;
-  e.name = cct_->_conf->name;
-  e.rank = entity_name_t::OSD(cfg_.whoami);
-  e.addrs = cfg_.public_addrs;
-  e.stamp = ceph_clock_now();
-  e.seq = ++sh_.clog_seq;
-  e.prio = CLOG_ERROR;
-  e.msg = s.str();
-  e.channel = CLOG_CHANNEL_CLUSTER;
-  send_to_mon(new MLog(mon_->fsid(), std::deque<LogEntry>{std::move(e)}));
+  sh_.clog(CLOG_ERROR, s.str());
 }
 
 void Osd::send_to_mon(Message* m) { mon_->send(m); }
@@ -551,13 +606,15 @@ void Osd::update_up(const OSDMap& m) {
   } else if (change == BootState::Change::kDown) {
     up_ = false;
     std::cout << "osd." << cfg_.whoami << " marked down in epoch " << e
-              << (boot_.leaving() ? "" : ", booting again") << std::endl;
+              << (boot_.leaving() ? "" : sh_.may_boot() ? ", booting again" : ", booting again once the disk has answered for a while")
+              << std::endl;
   }
 }
 
 // Core 0, after its PGs saw the new maps.
 void Osd::after_map_core0() {
   epoch_t e = map_->get_epoch();
+  sh_.epoch = e;
   sh_.sessions.trim([this](int osd, const entity_addr_t& a) {
     return map_->is_up(osd) && map_->get_cluster_addrs(osd).contains(a);
   });
@@ -633,6 +690,9 @@ rt::Task<void> Osd::boot_loop() {
                             .may_boot = map_ && map_->exists(cfg_.whoami) && !map_->is_noup(cfg_.whoami) && may_boot()};
   };
   while (!stopping_) {
+    // While we wait to boot, nobody else may ask the disk for anything.
+    if (!up_ && !sh_.may_boot()) co_await store_->probe();
+    if (stopping_) break;
     if (boot_retry_.ask(state(), rt::Clock::now()))
       mon_->newest_osdmap([this, state](std::optional<uint64_t> newest) {
         switch (boot_retry_.answered(state(), newest)) {
@@ -1483,6 +1543,7 @@ rt::Task<void> Osd::room_loop() {
 }
 
 bool Osd::may_boot() const {
+  if (!sh_.may_boot()) return false;  // the disk has not answered for long enough
   const int me = cfg_.whoami;
   return map_ && osd::may_boot(sh_.short_cores > 0, cfg_.boot_without_room, map_->is_out(me), map_->get_state(me) & CEPH_OSD_AUTOOUT,
                                map_->is_noin(me));
