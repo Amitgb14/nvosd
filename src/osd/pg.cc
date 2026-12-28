@@ -58,6 +58,7 @@ ClogSink clog_sink;
 
 bool g_lat_enabled = getenv("NVOSD_LAT") != nullptr;
 thread_local WriteLat g_write_lat;
+thread_local ReadLat g_read_lat;
 thread_local std::vector<SlowWrite> g_slowest;
 
 void LatHist::add(double us) {
@@ -695,7 +696,8 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   ps_.pre_submit_op(oid, log, r->v);
   mark();
 
-  // Replicas first: their copies travel while we commit ours.
+  // Replicas first: their copies travel while we commit ours. (send_to_osd()
+  // writes to the socket: Msgr2Conn::write_at_once().)
   t.encode(r->txn_p, r->txn_d, ps_.get_min_peer_features());
   ceph::encode(log, r->logbl);
   mark();
