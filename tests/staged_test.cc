@@ -697,7 +697,11 @@ TEST_F(StagedTest, TheLogsOfTheSmallStep) {
 
 // Many logs in line, each in the place of one as large: an OSD comes back. Only one is written at
 // a time, so little is kept free, and clients go on.
-TEST_F(StagedTest, LogsInLineDoNotCountInFull) {
+// fresh: there is no log yet, so what each adds stays, and all of that must be kept.
+class LogsInLineTest : public StagedTest, public ::testing::WithParamInterface<bool> {};
+INSTANTIATE_TEST_SUITE_P(Fresh, LogsInLineTest, ::testing::Bool());
+TEST_P(LogsInLineTest, DoNotCountInFull) {
+  const bool fresh = GetParam();
   run([&]() -> rt::Task<void> {
     constexpr int kLogs = 8, kEntries = 1000;
     auto s = co_await make(256 << 20);
@@ -706,7 +710,7 @@ TEST_F(StagedTest, LogsInLineDoNotCountInFull) {
     for (int p = 0; p < kLogs; ++p) {
       Txn t = log_txn(kEntries, 0, 0, "old", 1, meta(p));
       one[p] = store::kOmapTakes * t.record_bound();
-      EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), Staged{meta(p), kGuard}), 0);
+      if (!fresh) { EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), Staged{meta(p), kGuard}), 0); }
     }
     uint64_t most = 0, in_line = 0;
     int left = kLogs, steps = 0;
@@ -724,8 +728,14 @@ TEST_F(StagedTest, LogsInLineDoNotCountInFull) {
         --left;
       });
     while (left) co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
-    EXPECT_LT(most, 3 * one[0]) << kLogs << " logs, each " << one[0];
-    EXPECT_GT(in_line, one[0]) << "the next one's room is not kept";
+    // One is written, and counts in full; six are in line. Two thirds of a new log stay.
+    if (fresh) {
+      EXPECT_GT(in_line, 5 * one[0]) << "what they add is not kept";
+      EXPECT_LT(in_line, 6 * one[0]) << "all in full";
+    } else {
+      EXPECT_LT(most, 3 * one[0]) << kLogs << " logs, each " << one[0];
+      EXPECT_GT(in_line, one[0] * 3 / 2) << "the next one's room is not kept";
+    }
     EXPECT_EQ(s->staged_left(), 0u);
     co_await s->close();
   });
