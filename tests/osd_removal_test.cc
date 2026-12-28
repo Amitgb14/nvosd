@@ -13,6 +13,7 @@
 #include "auth/KeyRing.h"
 #include "auth/none/AuthNoneProtocol.h"
 #include "global/global_init.h"
+#include "messages/MOSDPing.h"
 #include "messages/MOSDPGCreate2.h"
 #include "messages/MOSDPGLog.h"
 #include "osd/op_caps.h"
@@ -31,6 +32,7 @@ boost::intrusive_ptr<CephContext> g_ctx;
 namespace nvosd::net {
 struct Msgr2ConnTest {
   static int fd(Msgr2Conn& c) { return c.stream_.fd(); }
+  static bool at_once(Msgr2Conn& c) { return c.at_once_; }
   static void set_lossless(Msgr2Conn& c) { c.lossless_ = true; }
 };
 }  // namespace nvosd::net
@@ -376,7 +378,7 @@ TEST_F(RemovalTest, SessionsMessagesGoToTheOtherCoreAtOnce) {
       cfg.public_addrs = address(0);
       OsdShared two(g_ctx.get(), cfg, 2);
       two.mon = std::make_unique<MonSession>(g_ctx.get(), 0, cfg.public_addrs, r, [](ceph::ref_t<Message>) {});
-      Osd o0(two, 0, r), o1(two, 1, other);
+      Osd o0(two, 0, r), o1(two, 1, other), o1_here(two, 1, r), o0_there(two, 0, other);
       two.shards = {&o0, &o1};
       pg_t to(0, pg.pool());
       while (two.shard_of(to) != 1) to.set_ps(to.ps() + 1);
@@ -400,6 +402,24 @@ TEST_F(RemovalTest, SessionsMessagesGoToTheOtherCoreAtOnce) {
       EXPECT_EQ(other.posts(), before + 3);
       co_await r.yield();
       EXPECT_EQ(other.posts(), before + 4);
+
+      // A ping for core 0 goes at once, too, and its answer will; not what a client
+      // calls a ping.
+      two.shards = {&o0_there, &o1_here};
+      auto ping = [&](entity_name_t from) {
+        auto m = ceph::make_message<MOSDPing>(uuid_d(), now(), MOSDPing::PING, utime_t(), ceph::signedspan::zero(),
+                                              ceph::signedspan::zero(), now(), 0);
+        m->set_src(from);
+        return m;
+      };
+      auto hb = client();
+      OsdTest::message(o1_here, hb, ping(entity_name_t::CLIENT(7)));
+      EXPECT_FALSE(net::Msgr2ConnTest::at_once(*hb));
+      const uint64_t then = other.posts();
+      OsdTest::message(o1_here, hb, ping(entity_name_t::OSD(1)));
+      EXPECT_TRUE(net::Msgr2ConnTest::at_once(*hb));
+      EXPECT_EQ(other.posts(), then + 1);
+      EXPECT_FALSE(net::Msgr2ConnTest::at_once(*theirs));
     }
     end.set_value();
     thread.join();

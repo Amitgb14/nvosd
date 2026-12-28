@@ -828,7 +828,9 @@ rt::Task<void> Msgr2Conn::run() {
 void Msgr2Conn::send(ceph::ref_t<Message> m) {
   if (closed_) return;
   if (auto* cur = rt::Reactor::current_or_null(); cur && cur != r_) {
-    r_->post_batched([self = shared_from_this(), m = std::move(m)]() mutable { self->send(std::move(m)); });
+    auto send = [self = shared_from_this(), m = std::move(m)]() mutable { self->send(std::move(m)); };
+    if (at_once_.load(std::memory_order_relaxed)) r_->post(std::move(send));  // (after what was batched before)
+    else r_->post_batched(std::move(send));
     return;
   }
   transmit(m.get(), ++out_seq_);
@@ -877,7 +879,7 @@ void Msgr2Conn::kick() {
   // look at it before the next message is read, in this round.
   queue_changed();
   if (writing_) return;
-  if (at_once_ || rt::Reactor::current_or_null() != r_) {
+  if (at_once_.load(std::memory_order_relaxed) || rt::Reactor::current_or_null() != r_) {
     write_queued();
     return;
   }

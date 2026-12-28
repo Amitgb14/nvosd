@@ -72,6 +72,9 @@ struct ReactorOptions {
   // costs a wakeup (an eventfd write by the poster) when work arrives.
   unsigned poll_idle_us = 0;
   unsigned aio_depth = 256;
+  // What a task defers runs when the tasks ready with it have run, or between two of
+  // them once it has waited this long (0: after the task).
+  unsigned defer_us = 20;
 };
 
 class Reactor {
@@ -108,11 +111,14 @@ class Reactor {
   // The post()s taken so far (a batch is one).
   uint64_t posts();
 
-  // On this reactor's thread: run fn once the tasks ready now have run, in
-  // order (e.g. to send in one write what several of them queued); the
+  // On this reactor's thread: run fn once the tasks ready now have run, or
+  // between two of them after ReactorOptions::defer_us, in order (e.g. to send in one write what several of them queued); the
   // tasks they made ready run after it. What fn defers runs then too. Runs
   // before run() returns; deferred outside run(), when that starts.
-  void defer(std::function<void()> fn) { deferred_.push_back(std::move(fn)); }
+  void defer(std::function<void()> fn) {
+    if (deferred_.empty()) deferred_since_ = Clock::now();
+    deferred_.push_back(std::move(fn));
+  }
 
   // Keep run() alive with no other work (a daemon's main reactor).
   void keep_alive(bool on) { keep_alive_ = on; }
@@ -218,7 +224,11 @@ class Reactor {
 
   std::deque<std::coroutine_handle<>> ready_;
   std::vector<std::function<void()>> deferred_, deferred_now_;
+  Clock::time_point deferred_since_;  // the first of deferred_
   void run_deferred();
+  void run_deferred_if_late() {  // (looks at the clock only if there is something)
+    if (!deferred_.empty() && Clock::now() - deferred_since_ >= std::chrono::microseconds(opts_.defer_us)) run_deferred();
+  }
   bool running_ = false;  // in run() (on this reactor's thread)
   struct Outbox {
     Reactor* to;

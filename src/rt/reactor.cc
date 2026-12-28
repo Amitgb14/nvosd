@@ -222,8 +222,11 @@ void Reactor::flush_outbox(Reactor* to) {
     if (fns.size() == 1) {
       b.to->post_now(std::move(fns[0]), &taken);
     } else {
-      b.to->post_now([fns = std::move(fns)]() mutable {
-        for (auto& fn : fns) fn();
+      b.to->post_now([to = b.to, fns = std::move(fns)]() mutable {
+        for (auto& fn : fns) {
+          fn();
+          to->run_deferred_if_late();
+        }
       }, &taken);
     }
   }
@@ -273,6 +276,7 @@ void Reactor::run_posted() {
     auto t0 = Clock::now();
     fn();
     if (stall_us_) note_stall(t0, nullptr, "posted");
+    run_deferred_if_late();
   }
 }
 
@@ -371,7 +375,8 @@ void Reactor::run() {
     ++loops_;
     bool worked = !ready_.empty();
     while (!ready_.empty()) {
-      // Those ready now, then what they deferred; then those they made ready.
+      // Those ready now, then what they deferred (or before, if that takes long: a
+      // reply does not wait for all the writes behind it); then those they made ready.
       for (size_t n = ready_.size(); n > 0; --n) {
         auto h = ready_.front();
         ready_.pop_front();
@@ -383,6 +388,7 @@ void Reactor::run() {
         } else {
           h.resume();
         }
+        run_deferred_if_late();
       }
       run_deferred();
     }

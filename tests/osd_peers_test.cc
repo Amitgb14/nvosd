@@ -639,6 +639,7 @@ TEST_F(PeersTest, WrittenBeforeTheCallerGoesOn) {
     bool answered = false;
     b().on_ping = [&](std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDPing> m) {
       EXPECT_FALSE(b().proxy.waiting_in_a_link(true));
+      c->write_at_once();  // as Osd::handle_message() does
       b().peers->handle_ping(std::move(c), std::move(m), rt::Clock::now());
       answered = b().proxy.waiting_in_a_link(true);
     };

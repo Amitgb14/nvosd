@@ -343,12 +343,82 @@ TEST(Reactor, PostFromAnotherThread) {
   EXPECT_EQ(got, 5050);
 }
 
+constexpr unsigned kNoLimit = 1u << 31;  // of defer_us: half an hour
+
+// Keeps the reactor busy.
+void spin(std::chrono::microseconds d) {
+  for (auto end = Clock::now() + d; Clock::now() < end;) {
+  }
+}
+
+// What is deferred goes ahead of tasks that are ready once it has waited for defer_us,
+// and not before; its time starts when the first of it is deferred.
+TEST(Reactor, DeferredWaitsForALimitedTime) {
+  EXPECT_EQ(ReactorOptions{}.defer_us, 20u);
+  struct Case {
+    unsigned limit, spin_us;
+    const char* order;
+  };
+  for (bool poll : {false, true})
+    for (auto [limit, spin_us, order] : {Case{20, 0, nullptr}, Case{20, 25, "a1b2cd"}, Case{0, 0, "a1b2cd"},
+                                         Case{kNoLimit, 1000, "abcd12"}, Case{200000, 120000, "ab12cd"}}) {
+      Reactor r(ReactorOptions{.poll = poll, .defer_us = limit});
+      std::string s;
+      for (char t : {'a', 'b', 'c', 'd'})
+        spawn_fn([&, t]() -> Task<void> {
+          co_await r.yield();
+          if (t == 'a') r.defer([&] { s += '1'; });
+          if (t == 'b') r.defer([&] { s += '2'; });
+          s += t;
+          spin(std::chrono::microseconds(spin_us));
+        });
+      r.run();
+      if (order) {
+        EXPECT_EQ(s, order) << "limit " << limit << " poll " << poll;
+      } else {  // (this thread may lose its CPU for 20 us)
+        EXPECT_EQ(s.size(), 6u);
+        EXPECT_LT(s.find('1'), s.find('2'));
+      }
+    }
+}
+
+// The same between posted functions, and between those that another reactor's
+// round handed over in one.
+TEST(Reactor, DeferredGoesBetweenPostedFunctions) {
+  for (bool batched : {false, true})
+    for (unsigned limit : {20u, kNoLimit}) {
+      Reactor r(ReactorOptions{.defer_us = limit});
+      r.keep_alive(true);
+      std::string s;
+      std::thread t([&] {
+        Reactor other;
+        spawn_fn([&]() -> Task<void> {
+          co_await other.yield();
+          for (char c : {'a', 'b', 'c'}) {
+            auto fn = [&, c] {
+              if (c == 'a') r.defer([&] { s += '1'; });
+              s += c;
+              if (c == 'c') r.stop();
+              spin(25us);
+            };
+            batched ? r.post_batched(fn) : void(r.post(fn));
+          }
+        });
+        other.run();
+      });
+      t.join();  // all three are there when r starts
+      EXPECT_EQ(r.posts(), batched ? 1u : 3u);
+      r.run();
+      EXPECT_EQ(s, limit == 20 ? "a1bc" : "abc1") << "batched " << batched;
+    }
+}
+
 // defer(): after the tasks ready now, in order, also what a deferred function
 // defers; then the tasks they made ready. A task that keeps yielding does not
 // hold it back.
 TEST(Reactor, DeferredRunsAfterThePassesTasks) {
   for (bool poll : {false, true}) {
-    Reactor r(ReactorOptions{.poll = poll});
+    Reactor r(ReactorOptions{.poll = poll, .defer_us = kNoLimit});
     std::string s;
     spawn_fn([&]() -> Task<void> {
       co_await r.yield();

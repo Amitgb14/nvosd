@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <future>
 #include <memory>
 #include <set>
 #include <string>
@@ -846,6 +847,30 @@ TEST_F(NetTest, MessagesToOsdsAreWrittenAtOnce) {
   });
 }
 
+// A client's reply does not wait for all the tasks that were ready with it.
+TEST_F(NetTest, AMessageDoesNotWaitForALongRound) {
+  run([&]() -> rt::Task<void> {
+    auto c = co_await srv->connect(addr, CEPH_ENTITY_TYPE_OSD);
+    c->start_reading();
+    co_await r.sleep_for(20ms);
+    const uint64_t w = c->writes();
+    int ran = 0, before = -1;
+    for (int i = 0; i < 16; ++i)
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        co_await r.yield();
+        if (i == 0) c->send(ceph::make_message<MCommand>(uuid_d()));
+        if (c->writes() > w && before < 0) before = i;
+        for (auto end = rt::Clock::now() + 30us; rt::Clock::now() < end;) {
+        }
+        ++ran;
+      });
+    while (ran < 16) co_await r.yield();
+    EXPECT_EQ(before, 1);  // written before the second of them
+    EXPECT_EQ(c->writes(), w + 1);
+    c->close();
+  });
+}
+
 // Every connection of an OutSession is of that kind, with a session or without.
 TEST_F(NetTest, SessionsWriteAtOnce) {
   srv->set_sessions(&sessions);
@@ -907,6 +932,39 @@ TEST_F(NetTest, SendAndCloseFromAnotherCore) {
       EXPECT_EQ(tids, (std::vector<uint64_t>{1, 2, 3}));
       EXPECT_EQ(r.posts(), posts + 1);  // the four in one
     }
+  });
+  // One that writes at once (the answer to a ping): in the queue when send() returns,
+  // after what was batched before.
+  run([&]() -> rt::Task<void> {
+    tids.clear();
+    auto c = co_await srv->connect(addr, CEPH_ENTITY_TYPE_OSD);
+    c->start_reading();
+    co_await r.sleep_for(1ms);
+    const uint64_t posts = r.posts();
+    std::promise<void> flag;
+    auto set = flag.get_future();
+    std::atomic<bool> first{false};
+    other.load()->post([&, c] {
+      auto send = [&](uint64_t tid) {
+        auto m = ceph::make_message<MCommand>(uuid_d());
+        m->set_tid(tid);
+        c->send(std::move(m));
+      };
+      send(1);
+      EXPECT_EQ(r.posts(), posts);
+      first = true;
+      set.wait();
+      send(2);
+      EXPECT_EQ(r.posts(), posts + 2);
+      send(3);
+      EXPECT_EQ(r.posts(), posts + 3);
+    });
+    while (!first) co_await r.yield();
+    c->write_at_once();
+    flag.set_value();
+    for (int i = 0; i < 400 && tids.size() < 3; ++i) co_await r.sleep_for(5ms);
+    EXPECT_EQ(tids, (std::vector<uint64_t>{1, 2, 3}));
+    c->close();
   });
   other.load()->post([&] { other.load()->stop(); });
   t.join();
