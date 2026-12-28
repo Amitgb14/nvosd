@@ -728,19 +728,21 @@ if [[ $WHAT == all || $WHAT == fullout ]]; then
 fi
 if [[ $WHAT == all || $WHAT == small ]]; then
   # The fill first, while the core has few PGs: what clients leave free goes by their number.
-  # Then, while osd.$X is down, 128 PGs come, 16 on each core, with 140 entries each. It misses all
+  # Even so clients leave a fifth of the core free, some 38 MiB: 16 such logs fit, 32 do not.
+  # Then, while osd.$X is down, 256 PGs come, 32 on each core, with 140 entries each. It misses all
   # the objects, so an entry takes up to 7 KiB (three times the name), and a log is just below
   # 1 MiB: the OSD writes it in one transaction. Those of its fullest core have to wait.
   full_core small stop
-  c osd pool create $SMALL 128 128 replicated nv --autoscale-mode=off >/dev/null 2>&1
+  c config set global mon_max_pg_per_osd 500 >/dev/null 2>&1
+  c osd pool create $SMALL 256 256 replicated nv --autoscale-mode=off >/dev/null 2>&1
   c osd pool set $SMALL size 3 >/dev/null 2>&1; c osd pool set $SMALL min_size 1 >/dev/null 2>&1
   small=$(c osd map $SMALL x -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["pool_id"])')
   keys=() pgs=" "
   while read -r k pg; do  # a key for each of its PGs on that core
     ((((0x${pg#*.} ^ small) & 7) == (${PG%%.*} & 7))) && [[ $pgs != *" $pg "* ]] || continue
     keys+=("$k") pgs+="$pg "
-  done < <(timeout 60 podman exec nvosd-mon python3 -I /tmp/pg-log-check.py $SMALL pgs k 1000)
-  ((${#keys[@]} >= 12)) || fail "small: only ${#keys[@]} PGs on the core"
+  done < <(timeout 60 podman exec nvosd-mon python3 -I /tmp/pg-log-check.py $SMALL pgs k 2000)
+  ((${#keys[@]} >= 28)) || fail "small: only ${#keys[@]} PGs on the core"
   IFS=, ; all_keys="${keys[*]}"; unset IFS
   each=140
   timeout 280 podman exec nvosd-mon python3 -I /tmp/pg-log-check.py $SMALL make small $((each * ${#keys[@]})) "$all_keys" || fail "small: writes"
