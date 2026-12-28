@@ -115,7 +115,9 @@ class RemovalTest : public ::testing::Test {
         co_await before(*s);
         co_await s->close();
       }
-      co_await serve(cfg, f);
+      // A try to connect to a peer sleeps for up to 1 s (Peers::connect()), and then looks at its
+      // OSD: that must still be there, unless the reactor ends before, as at a process's end.
+      co_await serve(cfg, f, then ? 1200ms : 150ms);
       if (then) co_await serve(cfg, then);
       done = true;
       r.stop();
@@ -123,7 +125,9 @@ class RemovalTest : public ::testing::Test {
     r.run();
     EXPECT_TRUE(done);
   }
-  rt::Task<void> serve(OsdConfig cfg, std::function<rt::Task<void>()> f) {
+  // It is there for `stays` after its stop.
+  rt::Task<void> serve(OsdConfig cfg, std::function<rt::Task<void>()> f,
+                       std::chrono::milliseconds stays = 150ms) {
     if (configure) configure(cfg);
     OsdShared shared(g_ctx.get(), cfg, 1);
     shared.mon = std::make_unique<MonSession>(g_ctx.get(), 0, cfg.public_addrs, r,
@@ -139,7 +143,7 @@ class RemovalTest : public ::testing::Test {
       OsdTest::apply(*osd, map);
       co_await f();
       co_await osd->stop();
-      co_await r.sleep_for(150ms);  // (what waits for room looks every 50 ms)
+      co_await r.sleep_for(stays);  // (what waits for room looks every 50 ms)
     }
     o.reset();
   }
