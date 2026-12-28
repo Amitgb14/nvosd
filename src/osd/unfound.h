@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "osd/MissingLoc.h"
 #include "osd/PGLog.h"
 #include "osd/prior_version.h"
 #include "osd/osd_types.h"
@@ -113,6 +114,50 @@ inline bool gives_up(const LogEntries& entries, eversion_t need) {
   return !entries.empty() && entries.front().version <= need && need <= entries.back().version;
 }
 
+// The reverts of a PG in an interval. The log says what an object goes back to, but its
+// entry can be trimmed before the object is recovered.
+class Reverts {
+ public:
+  void add(const LogEntries& entries) {
+    for (auto& e : entries) {
+      if (e.is_lost_revert()) add(e.soid, e.version, e.reverting_to);
+      else to_.erase(e.soid);
+    }
+  }
+  void add(const hobject_t& oid, eversion_t need, eversion_t to) { to_[oid] = {need, to}; }
+  void recovered(const hobject_t& oid) { to_.erase(oid); }
+  void clear() { to_.clear(); }
+  std::optional<eversion_t> to(const PGLog::IndexedLog& log, const hobject_t& oid, eversion_t need) const {
+    if (auto t = reverts_to(log, oid, need)) return t;
+    const auto i = to_.find(oid);
+    return i == to_.end() || i->second.first != need ? std::nullopt : std::optional(i->second.second);
+  }
+  // MissingLoc finds out by itself that a source is down, but not for those that
+  // add_location() told it of.
+  template <class Down>
+  void drop_sources(MissingLoc& loc, Down down) const {
+    for (auto& [oid, r] : to_)
+      for (auto& s : std::set<pg_shard_t>(loc.get_locations(oid)))
+        if (down(s.osd)) loc.remove_location(oid, s);
+  }
+
+ private:
+  std::map<hobject_t, std::pair<eversion_t, eversion_t>> to_;
+};
+
+// What a command gives up next: of `todo`, which it takes them from, those that are
+// unfound now, at the version they are missing at now. Another command can have given
+// some up since, or they were found.
+inline std::vector<std::pair<hobject_t, eversion_t>> next_batch(
+    std::set<hobject_t>* todo, const std::vector<std::pair<hobject_t, eversion_t>>& unfound) {
+  std::vector<std::pair<hobject_t, eversion_t>> v;
+  for (auto& o : unfound) {
+    if (v.size() == kLostAtOnce) break;
+    if (todo->erase(o.first)) v.push_back(o);
+  }
+  return v;
+}
+
 // Who has the copy that a revert goes back to.
 inline std::set<pg_shard_t> revert_sources(const hobject_t& oid, eversion_t to,
                                            const std::map<pg_shard_t, pg_missing_t>& peers) {
@@ -123,40 +168,37 @@ inline std::set<pg_shard_t> revert_sources(const hobject_t& oid, eversion_t to,
 }
 
 // OSDs whose log says nothing of oid, as a backfill has not got there (or they came
-// back so late that it starts anew). Their copies stay on their disks until then,
+// back so late that it starts anew; at last_backfill itself Ceph is not sure and does
+// not ask either). Their copies stay on their disks until then,
 // and backfill waits for the unfound objects. Ceph does not ask them.
 inline std::set<pg_shard_t> not_backfilled(const hobject_t& oid, pg_shard_t me,
                                            const std::map<pg_shard_t, pg_info_t>& peers) {
   std::set<pg_shard_t> s;
   for (auto& [shard, info] : peers)
-    if (shard != me && !info.dne() && !info.is_empty() && info.last_backfill < oid) s.insert(shard);
+    if (shard != me && !info.dne() && !info.is_empty() && info.last_backfill <= oid) s.insert(shard);
   return s;
 }
 
-// Which of those are left to ask, in an interval of the PG.
+// Which of those were asked, in an interval of the PG.
 class LateAsked {
  public:
   void asked(const hobject_t& oid, pg_shard_t s) { asked_[oid].insert(s); }
   void recovered(const hobject_t& oid) { asked_.erase(oid); }
-  void clear() { asked_.clear(), silent_.clear(); }
-  // It can come back with other objects, or without the PG: what we know of it is
-  // of no use until it speaks again, and then it is asked again.
-  void down(pg_shard_t s) {
-    silent_.insert(s);
-    for (auto& [oid, a] : asked_) a.erase(s);
+  void clear() { asked_.clear(); }
+  // down(osd): one that went down can have its copies again when it is back. (Not by
+  // peer_info: PeeringState has removed it from there before it tells us.)
+  template <class Down>
+  void forget(Down down) {
+    for (auto& [oid, a] : asked_) std::erase_if(a, [&](const pg_shard_t& s) { return down(s.osd); });
   }
-  void heard(pg_shard_t s) { silent_.erase(s); }
   std::set<pg_shard_t> left(const hobject_t& oid, std::set<pg_shard_t> of) const {
-    const auto a = asked_.find(oid);
-    std::erase_if(of, [&](const pg_shard_t& s) {
-      return silent_.count(s) || (a != asked_.end() && a->second.count(s));
-    });
+    if (const auto a = asked_.find(oid); a != asked_.end())
+      for (auto& s : a->second) of.erase(s);
     return of;
   }
 
  private:
   std::map<hobject_t, std::set<pg_shard_t>> asked_;
-  std::set<pg_shard_t> silent_;
 };
 
 // Whether a copy that says nothing of itself but its attributes is the one at

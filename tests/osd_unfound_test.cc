@@ -266,6 +266,79 @@ TEST(MarkUnfound, ReplicaThatDidNotKnow) {
     }
   }
 }
+// The log entry is trimmed before the object is recovered.
+TEST(MarkUnfound, RevertOutlivesItsLogEntry) {
+  Pg pg;
+  const auto a = obj("a"), b = obj("b");
+  pg.lose(a, at(6, 20), {}, {});
+  pg.lose(b, {}, {}, {});
+  Reverts r;
+  r.add(pg.give_up(true, {a, b}));
+  const auto need = pg.mine.get_items().at(a).need;
+  const PGLog::IndexedLog trimmed;
+  EXPECT_EQ(r.to(trimmed, a, need), at(6, 20));
+  EXPECT_EQ(r.to(pg.log.log, a, need), at(6, 20));
+  EXPECT_FALSE(r.to(trimmed, a, at(9, 99)));
+  EXPECT_FALSE(r.to(trimmed, b, pg.mine.get_items().at(b).need));  // it was deleted
+  r.add(pg.give_up(false, {a}));  // the next command
+  EXPECT_FALSE(r.to(trimmed, a, need));
+  r.add(a, need, at(5, 11));
+  r.recovered(a);
+  EXPECT_FALSE(r.to(trimmed, a, need));
+}
+// An OSD outside the PG has the older copy, and goes down.
+TEST(MarkUnfound, RevertSourceThatWentDown) {
+  Pg pg;
+  const auto o = obj("a");
+  pg.lose(o, {}, at(6, 20), {});
+  Reverts r;
+  r.add(pg.give_up(true, {o}));
+  pg.loc.add_location(o, C);
+  auto down = [](int osd) { return osd == C.osd; };
+  r.drop_sources(pg.loc, [](int) { return false; });
+  EXPECT_FALSE(pg.loc.is_unfound(o));
+  pg.loc.add_location(o, A);
+  r.drop_sources(pg.loc, down);
+  EXPECT_EQ(pg.loc.get_locations(o), std::set<pg_shard_t>({A}));
+  pg.loc.remove_location(o, A);
+  pg.loc.add_location(o, C);
+  r.drop_sources(pg.loc, down);
+  EXPECT_TRUE(pg.loc.is_unfound(o));
+}
+// Another command gives up what is left while the first waits for its first batch: the
+// first must not name the version from before that.
+TEST(MarkUnfound, TwoCommandsAtOnce) {
+  Pg pg;
+  std::vector<hobject_t> all;
+  for (unsigned i = 0; i < kLostAtOnce + 2; ++i) {
+    all.push_back(obj(std::to_string(i)));
+    pg.lose(all.back(), at(5, 11), {}, {});
+  }
+  LogEntries flying;
+  auto unfound = [&] {  // PG::unfound_objects()
+    std::vector<std::pair<hobject_t, eversion_t>> v;
+    for (auto& [o, item] : pg.loc.get_needs_recovery())
+      if (pg.loc.is_unfound(o) && !gives_up(flying, item.need)) v.emplace_back(o, item.need);
+    return v;
+  };
+  auto objects = [](auto& batch) {
+    std::vector<hobject_t> v;
+    for (auto& [o, need] : batch) v.push_back(o);
+    return v;
+  };
+  std::set<hobject_t> a(all.begin(), all.end()), b;
+  auto first = next_batch(&a, unfound());
+  EXPECT_EQ(first.size(), kLostAtOnce);
+  flying = pg.give_up(true, objects(first));
+  for (auto& [o, need] : unfound()) b.insert(o);
+  auto second = next_batch(&b, unfound());
+  EXPECT_EQ(second.size(), 2u);
+  EXPECT_TRUE(b.empty());
+  pg.give_up(true, objects(second));
+  flying.clear();
+  for (auto& [o, need] : next_batch(&a, unfound())) EXPECT_EQ(need, pg.mine.get_items().at(o).need) << o;
+  EXPECT_TRUE(next_batch(&a, unfound()).empty());  // never one twice
+}
 // Two batches, of which one is on its way.
 TEST(MarkUnfound, NothingIsRevertedBeforeAllHaveTheEntry) {
   std::vector<std::pair<hobject_t, eversion_t>> l{{obj("a"), at(6, 1)}, {obj("b"), at(6, 2)}, {obj("c"), at(6, 3)}};
@@ -305,35 +378,30 @@ TEST(LateOsd, AskedForWhatBackfillHasNotReached) {
   put(B, hobject_t());           // begins anew
   put(C, o[1]);                  // in the middle
   EXPECT_EQ(not_backfilled(o[0], P, peers), std::set<pg_shard_t>({B}));
-  EXPECT_EQ(not_backfilled(o[1], P, peers), std::set<pg_shard_t>({B}));
+  EXPECT_EQ(not_backfilled(o[1], P, peers), std::set<pg_shard_t>({B, C}));  // (it gets its writes)
   EXPECT_EQ(not_backfilled(o[2], P, peers), std::set<pg_shard_t>({B, C}));
   put(B, hobject_t(), eversion_t());  // a new OSD: empty
   EXPECT_EQ(not_backfilled(o[0], P, peers), std::set<pg_shard_t>());
   peers[C].history.epoch_created = 0;  // does not know the PG
   EXPECT_EQ(not_backfilled(o[2], P, peers), std::set<pg_shard_t>());
 }
-// It is asked once; and again when it was down, but not before it says what it has.
+// It is asked once; and again when it was down. Only its number is known then.
 TEST(LateOsd, AskedAgainAfterItWasDown) {
   const auto o = obj("a"), p = obj("b");
-  const std::set<pg_shard_t> all{A, B}, none;
+  const std::set<pg_shard_t> all{A, B};
   LateAsked l;
   EXPECT_EQ(l.left(o, all), all);
-  l.asked(o, A);
-  EXPECT_EQ(l.left(o, all), std::set<pg_shard_t>({B}));
-  EXPECT_EQ(l.left(p, all), all);
-  l.down(A);
-  EXPECT_EQ(l.left(p, all), std::set<pg_shard_t>({B}));
-  l.heard(B);
-  EXPECT_EQ(l.left(o, {A}), none);
-  l.heard(A);
-  EXPECT_EQ(l.left(o, all), all);
-  l.asked(o, A), l.asked(o, B);
-  EXPECT_EQ(l.left(o, all), none);
+  l.asked(o, A), l.asked(o, B), l.asked(p, B);
+  EXPECT_TRUE(l.left(o, all).empty());
+  EXPECT_EQ(l.left(p, all), std::set<pg_shard_t>({A}));
+  l.forget([](int) { return false; });
+  EXPECT_TRUE(l.left(o, all).empty());
+  l.forget([](int osd) { return osd == A.osd; });
+  EXPECT_EQ(l.left(o, all), std::set<pg_shard_t>({A}));
   l.recovered(o);  // and lost again
   EXPECT_EQ(l.left(o, all), all);
-  l.asked(o, A), l.down(B);
   l.clear();
-  EXPECT_EQ(l.left(o, all), all);
+  EXPECT_EQ(l.left(p, all), all);
 }
 TEST(LateOsd, OnlyTheRightVersionIsTaken) {
   const auto want = at(6, 30);

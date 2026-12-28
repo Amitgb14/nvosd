@@ -384,6 +384,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
     return !ps_.get_missing_loc().is_unfound(oid) || !late_sources(oid).empty();
   }
   LateAsked late_asked_;
+  Reverts reverts_;
   // Recovery stopped with objects unfound, and now there is an OSD to ask.
   void recover_if_found();
   // The log entry that gives oid up, at `need`, is not yet on every OSD of the PG.

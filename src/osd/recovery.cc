@@ -495,7 +495,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
     bool del = it->second.is_delete();
     const eversion_t have = it->second.have;
     // Set: it is given up at `need`, and gets this older version back.
-    const auto back_to = del ? std::nullopt : reverts_to(ps_.get_pg_log().get_log(), oid, need);
+    const auto back_to = del ? std::nullopt : reverts_.to(ps_.get_pg_log().get_log(), oid, need);
     ObjectStore::Transaction t;
     bool here = false;
     if (back_to && have == *back_to) {
@@ -655,6 +655,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
   ps_.object_recovered(oid, st);
   read_errors_.recovered(oid);
   late_asked_.recovered(oid);
+  reverts_.recovered(oid);
   osd->object_readable(pgid_, oid);  // the ops held for it
   co_return 0;
 }
@@ -665,7 +666,7 @@ std::set<pg_shard_t> PG::late_sources(const hobject_t& oid) const {
   if (deleted_ || !ps_.is_primary()) return {};
   eversion_t need;
   if (!ps_.get_missing_loc().needs_recovery(oid, &need) ||
-      reverts_to(ps_.get_pg_log().get_log(), oid, need))
+      reverts_.to(ps_.get_pg_log().get_log(), oid, need))
     return {};
   auto s = late_asked_.left(oid, not_backfilled(oid, whoami_, ps_.get_peer_info()));
   std::erase_if(s, [&](const pg_shard_t& p) { return !ps_.get_osdmap()->is_up(p.osd); });
@@ -674,9 +675,9 @@ std::set<pg_shard_t> PG::late_sources(const hobject_t& oid) const {
 
 // PeeringState starts recovery again only for an OSD whose log has an object.
 void PG::recover_if_found() {
-  if (deleted_ || !ps_.is_primary() || !ps_.is_active() || !ps_.is_recovery_unfound() || recovery_runs_ ||
-      recoverable_objects().empty())
-    return;
+  if (deleted_ || !ps_.is_primary() || !ps_.is_active() || !ps_.is_recovery_unfound() || recovery_runs_) return;
+  find_all_reverted();
+  if (recoverable_objects().empty()) return;
   const epoch_t e = get_osdmap_epoch();
   queue_event(std::make_shared<PGPeeringEvent>(e, e, PeeringState::DoRecovery()));
 }
@@ -697,8 +698,9 @@ void PG::find_reverted(const hobject_t& oid) {
   eversion_t need;
   const auto& loc = ps_.get_missing_loc();
   if (!loc.is_unfound(oid) || !loc.needs_recovery(oid, &need) || being_given_up(need)) return;
-  const auto to = reverts_to(ps_.get_pg_log().get_log(), oid, need);
+  const auto to = reverts_.to(ps_.get_pg_log().get_log(), oid, need);
   if (!to) return;
+  reverts_.add(oid, need, *to);
   auto s = revert_sources(oid, *to, ps_.get_peer_missing());
   std::erase_if(s, [&](const pg_shard_t& p) { return !ps_.get_osdmap()->is_up(p.osd); });
   if (older_copy(ps_.get_pg_log().get_missing(), oid) == *to) s.insert(whoami_);
@@ -725,8 +727,8 @@ void PG::say_late() {
 void PG::check_recovery_sources(const OSDMapRef& map) {
   auto down = [&](int osd) { return !map->is_up(osd); };
   replies_.cancel_pulls(down);
-  for (auto& [s, info] : ps_.get_peer_info())
-    if (down(s.osd)) late_asked_.down(s);
+  late_asked_.forget(down);
+  reverts_.drop_sources(const_cast<MissingLoc&>(ps_.get_missing_loc()), down);  // (ps_ is ours)
 }
 
 ceph::ref_t<MOSDPGUpdateLogMissing> PG::make_give_up(const Repop& r, pg_shard_t to) const {
@@ -754,6 +756,7 @@ std::shared_ptr<PG::Repop> PG::submit_lost(LogEntries entries) {
     r->oid = r->lost.back().soid;
     ps_.merge_new_log_entries(r->lost, t, r->trim_to, r->committed_to);
     lost_entries_added();
+    reverts_.add(r->lost);
     r->waiting.insert(whoami_);
   }
   repops_[r->tid] = r;
@@ -817,13 +820,13 @@ rt::Task<CommandAnswer> PG::mark_unfound_lost(std::string mode) {
   }
   if (auto a = refuse()) co_return *a;  // (they may have been found)
 
-  const auto lost = unfound_objects();
-  const std::string n = std::to_string(lost.size());
-  for (size_t i = 0; i < lost.size(); i += kLostAtOnce) {
-    std::vector<std::pair<hobject_t, eversion_t>> now;
-    for (size_t j = i; j < std::min(lost.size(), i + kLostAtOnce); ++j)
-      if (ps_.get_missing_loc().is_unfound(lost[j].first)) now.push_back(lost[j]);
-    if (now.empty()) continue;
+  // What the revert of one batch leaves unfound is for the next command, not for this.
+  std::set<hobject_t> todo;
+  for (auto& [oid, need] : unfound_objects()) todo.insert(oid);
+  const std::string n = std::to_string(todo.size());
+  for (;;) {
+    const auto now = next_batch(&todo, unfound_objects());
+    if (now.empty()) break;
     auto entries = lost_entries(mode == "revert", now, ps_.get_info().last_update, get_osdmap_epoch(),
                                 ceph_clock_now(), [&](const hobject_t& oid) {
                                   return newest_available(oid, whoami_, ps_.get_pg_log().get_missing(),
