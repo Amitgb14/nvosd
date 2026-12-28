@@ -320,6 +320,7 @@ class PgCommits {
 
   // Nothing of the PG is committed any more.
   void stop(const spg_t& pg) {
+    wants_.erase(pg);
     auto q = std::exchange(running_.at(pg), {});
     for (auto& n : q)
       if (n.take) n.take().done(-ESHUTDOWN);

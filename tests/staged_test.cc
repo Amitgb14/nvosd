@@ -1518,7 +1518,7 @@ TEST_F(LogWaitTest, WhatTheyWantIsGivenBack) {
       const int n = co_await fill(*s, 5 << 20);
       osd::PgCommits c;
       Result a, b, d;
-      Txn la = log_txn(3000, 0, 0, "new", 1000), lb = log_txn(2000, 0, 0, "new", 1000, other.make_pgmeta_oid());
+      Txn la = log_txn(3000, 0, 0, info_of(3999), 1000), lb = log_txn(2000, 0, 0, info_of(2999), 1000, other.make_pgmeta_oid());
       const uint64_t wa = store::kOmapTakes * la.record_bound(), wb = store::kOmapTakes * lb.record_bound();
       start(c, *s, kPg, 'a', std::move(la), true, &a);
       start(c, *s, other, 'b', std::move(lb), true, &b);

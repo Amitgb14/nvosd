@@ -125,7 +125,7 @@ class RemovalTest : public ::testing::Test {
       OsdTest::apply(*osd, map);
       co_await f();
       co_await osd->stop();
-      co_await r.sleep_for(50ms);
+      co_await r.sleep_for(150ms);  // (what waits for room looks every 50 ms)
     }
     o.reset();
   }
@@ -947,19 +947,21 @@ TEST_F(TurnsTest, ThoseOfAnotherPgAndTheLog) {
 }
 
 // A client's write to another PG of the core, while a log waits that needs more than the write
-// would leave. There is room for the write alone. It waits; it goes as soon as the log is in;
+// would leave. There is room for the write alone. It waits; it goes once there is room for both;
 // if that does not come, it is dropped until the full flag has come and gone, after 7 s. Also a
 // large one: that is not told ENOSPC, as if its size were at fault. FULL_TRY is, as it asked.
-enum class Ends { kIn, kNever, kNeverLarge, kNeverFullTry };
+// Several at once, two of them to one object: all go, in their order.
+enum class Ends { kIn, kNever, kNeverLarge, kNeverFullTry, kOsdStops };
 class WriteBesideLogTest : public LogRoomTest, public ::testing::WithParamInterface<Ends> {};
 INSTANTIATE_TEST_SUITE_P(TheLogIsIn, WriteBesideLogTest,
-                         ::testing::Values(Ends::kIn, Ends::kNever, Ends::kNeverLarge, Ends::kNeverFullTry));
+                         ::testing::Values(Ends::kIn, Ends::kNever, Ends::kNeverLarge, Ends::kNeverFullTry, Ends::kOsdStops));
 TEST_P(WriteBesideLogTest, WaitsSoLong) {
   const Ends ends = GetParam();
+  constexpr int kEntries = 14000;  // with 7000 the log goes in, too
   const uint64_t size = ends == Ends::kNeverLarge ? 6 << 20 : 1 << 20;
   store_size = 256 << 20;
   run([&]() -> rt::Task<void> {
-    const spg_t other(pg_t(1, pg.pool()));
+    spg_t other(pg_t(1, pg.pool()));
     change_and_apply({1, 0}, 1, [&](OSDMap::Incremental& i) {
       i.new_pg_upmap[other.pgid] = {0};
       i.new_primary_temp[other.pgid] = 0;
@@ -979,33 +981,48 @@ TEST_P(WriteBesideLogTest, WaitsSoLong) {
     need.blocks = size / 4096;
     need.keys = 8;
     const uint64_t usual = OsdTest::leave_free(*osd);
-    while (freed < n && !osd->store().has_room(beside(need, usual + (4 << 20)))) co_await free_one();
+    // (By admit(): what is removed is free only after a checkpoint, which that makes.)
+    auto room_beside = [&](uint64_t bytes) -> rt::Task<bool> {
+      const int got = co_await osd->store().admit(beside(need, bytes));
+      co_return got == 0;
+    };
+    for (bool room = false; freed < n && !room;) {
+      co_await free_one();
+      room = co_await room_beside(usual + (10 << 20));
+    }
     co_await r.sleep_for(50ms);
 
-    log_from_primary(7000);
+    log_from_primary(kEntries);
     EXPECT_TRUE(co_await until([&] { return OsdTest::log_waits(*osd); })) << state();
-    EXPECT_GT(OsdTest::leave_free(*osd), usual + 3 * 7000 * 2048);
-    EXPECT_TRUE(osd->store().has_room(beside(need, usual))) << "full without the log: this tests nothing";
+    EXPECT_GT(OsdTest::leave_free(*osd), usual + 3 * kEntries * 2048);
+    EXPECT_TRUE(co_await room_beside(usual)) << "full without the log: this tests nothing";
     const auto t0 = rt::Clock::now();
     auto conn = client();
-    auto m = ceph::make_message<MOSDOp>(0, 1, hobject_t(object_t("w"), "", CEPH_NOSNAP, 1, pg.pool(), ""), other, now(),
-                                        CEPH_OSD_FLAG_WRITE | (ends == Ends::kNeverFullTry ? CEPH_OSD_FLAG_FULL_TRY : 0), 0);
-    m->ops.resize(1);
-    m->ops[0].op.op = CEPH_OSD_OP_WRITEFULL;
-    m->ops[0].op.extent.length = size;
-    m->ops[0].indata.append(std::string(size, 'w'));
-    OsdTest::op(*osd, conn, std::move(m));
+    const unsigned writes = ends == Ends::kIn ? 6 : 1;
+    for (unsigned i = 1; i <= writes; ++i) {  // the last one to the object of the first, and shorter
+      const uint64_t bytes = i > 1 && i == writes ? 4096 : size;
+      auto m = ceph::make_message<MOSDOp>(0, i, hobject_t(object_t(i == 1 || i == writes ? "w" : "w" + std::to_string(i)), "", CEPH_NOSNAP, 1, pg.pool(), ""),
+                                          other, now(),
+                                          CEPH_OSD_FLAG_WRITE | (ends == Ends::kNeverFullTry ? CEPH_OSD_FLAG_FULL_TRY : 0), 0);
+      m->ops.resize(1);
+      m->ops[0].op.op = CEPH_OSD_OP_WRITEFULL;
+      m->ops[0].op.extent.length = bytes;
+      m->ops[0].indata.append(std::string(bytes, 'w'));
+      OsdTest::op(*osd, conn, std::move(m));
+    }
     co_await r.sleep_for(1s);
     EXPECT_EQ(osd->stats().ops, 0u) << "took the log's room";
     EXPECT_EQ(osd->stats().failsafe_drops, 0u);
     EXPECT_TRUE(OsdTest::log_waits(*osd));
     if (ends == Ends::kIn) {
       while (freed < n) co_await free_one();
-      EXPECT_TRUE(co_await until([&] { return osd->stats().ops == 1; }, 15s));
-      EXPECT_FALSE(OsdTest::log_waits(*osd));
+      EXPECT_TRUE(co_await until([&] { return osd->stats().ops == writes; }, 15s)) << osd->stats().ops;
+      EXPECT_TRUE(co_await until([&] { return !OsdTest::log_waits(*osd); }, 15s));
       EXPECT_EQ(osd->stats().failsafe_drops, 0u);
-      EXPECT_TRUE(osd->store().lookup(ghobject_t(hobject_t(object_t("w"), "", CEPH_NOSNAP, 1, pg.pool(), ""))));
-    } else {
+      const auto on = osd->store().lookup(ghobject_t(hobject_t(object_t("w"), "", CEPH_NOSNAP, 1, pg.pool(), "")));
+      EXPECT_TRUE(on);
+      if (on) { EXPECT_EQ(on->size, 4096u); }
+    } else if (ends != Ends::kOsdStops) {
       EXPECT_TRUE(co_await until([&] { return osd->stats().ops + osd->stats().failsafe_drops; }, 15s));
       const double took = std::chrono::duration<double>(rt::Clock::now() - t0).count();
       EXPECT_GT(took, 6);

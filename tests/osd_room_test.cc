@@ -1050,6 +1050,33 @@ TEST(OwnRoom, BesideALogThatWaits) {
   }
 }
 
+// The store fails or closes meanwhile: the write hears that at once.
+TEST(OwnRoom, BesideALogTheStoreFails) {
+  for (const int err : {-EIO, -ESHUTDOWN})
+    for (const bool waits : {false, true}) {
+      struct Store {
+        int err, asked = 0;
+        uint64_t staged_left() const { return 0; }
+        bool has_room(const nvosd::store::Need&) const { return false; }
+        nvosd::rt::Task<int> admit(nvosd::store::Need) { co_return ++asked < 3 ? 0 : err; }
+      } s{err};
+      std::optional<Room::Time> until;
+      int got = 0;
+      nvosd::rt::Reactor r;
+      nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
+        nvosd::osd::LogsBeside logs{1 << 20};
+        if (waits) logs.until = t0 + nvosd::osd::kLogMayWait;
+        do got = co_await nvosd::osd::own_room(s, nvosd::store::Need(), [] { return uint64_t(1 << 20); }, t0, &until,
+                                               [&](auto) { return r.sleep_for(std::chrono::microseconds(10)); },
+                                               nvosd::osd::kPromised, logs);
+        while (got == -EAGAIN);
+      });
+      r.run();
+      EXPECT_EQ(got, err);
+      EXPECT_EQ(s.asked, 3);
+    }
+}
+
 // A push that waits for room stops when it is not wanted any more: not after 4 s.
 TEST(OwnRoom, APushThatIsNotWantedStopsWaiting) {
   namespace store = nvosd::store;
