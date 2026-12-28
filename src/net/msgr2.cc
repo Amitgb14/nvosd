@@ -864,32 +864,39 @@ void Msgr2Conn::transmit(Message* m, uint64_t seq) {
     notifies_.push_back({stream_.sent() + outq_.length(), outq_.length() - before});
     notify_bytes_ += notifies_.back().bytes;
   }
-  if (g_send_stats_on) {
-    g_send_stats.frame_us += us_since(t0);
-    t0 = std::chrono::steady_clock::now();
-  }
+  if (g_send_stats_on) g_send_stats.frame_us += us_since(t0);
   kick();
-  if (g_send_stats_on) g_send_stats.write_us += us_since(t0);
 }
 
 // Send queued frames once the tasks ready in this pass of the reactor have
-// run: what they queue for this connection goes out in one write. (On
-// another thread, as at exit, at once.)
+// run: what they queue for this connection goes out in one write. At once to
+// other OSDs (write_at_once()), and on another thread, as at exit.
 void Msgr2Conn::kick() {
   if (closed_) return;
   // Counted now, not when written: the limits on what clients have queued
   // look at it before the next message is read, in this round.
   queue_changed();
-  if (writing_ || kick_queued_) return;
-  if (rt::Reactor::current_or_null() != r_) {
+  if (writing_) return;
+  if (at_once_ || rt::Reactor::current_or_null() != r_) {
     write_queued();
     return;
   }
-  kick_queued_ = true;
+  if (std::exchange(kick_queued_, true)) return;
   r_->defer([self = shared_from_this()] {
     self->kick_queued_ = false;
-    self->write_queued();
+    if (self->outq_.length()) self->write_queued();  // (else written meanwhile)
   });
+}
+
+// What the socket takes of them now. True: all of it.
+bool Msgr2Conn::write_some() {
+  ++writes_;
+  if (!g_send_stats_on) return stream_.try_write(outq_);
+  g_send_stats.writes++;
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool all = stream_.try_write(outq_);
+  g_send_stats.write_us += us_since(t0);
+  return all;
 }
 
 // Straight from here while the socket takes them (the usual case), else by
@@ -905,9 +912,7 @@ void Msgr2Conn::write_queued() {
     return;
   }
   try {
-    ++writes_;
-    if (g_send_stats_on) g_send_stats.writes++;
-    const bool all = stream_.try_write(outq_);
+    const bool all = write_some();
     queue_changed();
     if (all) return;
   } catch (const std::exception& e) {
@@ -931,9 +936,7 @@ rt::Task<void> Msgr2Conn::flush() {
       // once.)
       co_await stream_.wait_writable();
       if (closed_) break;
-      ++writes_;
-      if (g_send_stats_on) g_send_stats.writes++;
-      stream_.try_write(outq_);
+      write_some();
       queue_changed();
     }
   } catch (const std::exception& e) {

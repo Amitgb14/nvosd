@@ -366,6 +366,7 @@ void Reactor::run() {
     }
   } in_run(*this);
   auto last_work = Clock::now();
+  run_deferred();  // from before run()
   for (;;) {
     ++loops_;
     bool worked = !ready_.empty();

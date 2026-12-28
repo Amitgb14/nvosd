@@ -415,6 +415,34 @@ TEST(Reactor, DeferredRunsBeforeRunReturns) {
   EXPECT_EQ(s, "pqd");
 }
 
+// What is deferred outside run() runs when that starts, before anything else, also
+// if there is nothing else, or the reactor would sleep.
+TEST(Reactor, DeferredOutsideRun) {
+  Reactor r;
+  std::string s;
+  r.defer([&] {
+    s += "a";
+    r.defer([&] { s += "b"; });
+  });
+  EXPECT_EQ(s, "");
+  r.run();
+  EXPECT_EQ(s, "ab");
+  r.run();
+  EXPECT_EQ(s, "ab");
+
+  spawn_fn([&]() -> Task<void> {
+    co_await r.yield();
+    s += "t";
+  });
+  r.defer([&] { s += "c"; });
+  r.run();
+  EXPECT_EQ(s, "abct");
+
+  r.keep_alive(true);
+  r.defer([&] { r.stop(); });
+  r.run();  // (would sleep for ever)
+}
+
 // A reactor on its own thread, running until stopped.
 struct OtherReactor {
   std::atomic<Reactor*> r{nullptr};

@@ -111,7 +111,7 @@ class Reactor {
   // On this reactor's thread: run fn once the tasks ready now have run, in
   // order (e.g. to send in one write what several of them queued); the
   // tasks they made ready run after it. What fn defers runs then too. Runs
-  // before run() returns.
+  // before run() returns; deferred outside run(), when that starts.
   void defer(std::function<void()> fn) { deferred_.push_back(std::move(fn)); }
 
   // Keep run() alive with no other work (a daemon's main reactor).

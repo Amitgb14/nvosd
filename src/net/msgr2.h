@@ -102,6 +102,11 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   // It is limited by the server's ClientLimits (clients that connected to us).
   bool limited() const { return limited_; }
   bool closed() const { return closed_.load(std::memory_order_relaxed); }
+  // From now on what is sent is on the socket when send() returns, as far as the
+  // socket takes it, and not once the ready tasks have run: for other OSDs, which
+  // then work while we go on (a write's copies, before our own commit). On the
+  // connection's reactor.
+  void write_at_once() { at_once_ = true; }
   // Writes to the socket of queued frames so far (on the connection's reactor).
   uint64_t writes() const { return writes_; }
   // Higher for a later one, among all of this process. A client opens a new
@@ -219,6 +224,7 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   bool writing_ = false;
   uint64_t writes_ = 0;
   bool kick_queued_ = false;  // a deferred write_queued() is to come
+  bool at_once_ = false;      // write_at_once()
   void kick();
   bool limited_ = false;
   bool in_message_ = false;                 // its preamble is here, the rest is not
@@ -231,6 +237,7 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   std::deque<QueuedNotify> notifies_;       // of a limited connection, not sent yet (or not looked at)
   uint64_t notify_bytes_ = 0;               // theirs
   void write_queued();
+  bool write_some();
   rt::Reactor* r_;  // the reactor this connection runs on
   std::atomic<bool> closed_{false};
   bool client_ = false;

@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <arpa/inet.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -51,6 +52,19 @@ class Proxy {
     int n = 0;
     for (auto& l : links_) n += !l->cut;
     return n;
+  }
+
+  // Within a second, bytes are on the way in a link that is open, to the one that
+  // connected or from it. Without running the reactor: they were written before.
+  bool waiting_in_a_link(bool to_it) const {
+    for (int i = 0; i < 100; ++i) {
+      for (auto& l : links_) {
+        pollfd p{l->fd[to_it], POLLIN, 0};
+        if (!l->cut && ::poll(&p, 1, 0) == 1) return true;
+      }
+      ::usleep(10000);
+    }
+    return false;
   }
 
   // The bytes that go through before a new link is cut, in each direction.
@@ -180,6 +194,7 @@ struct Node {
                 [this](std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
                   if (m->get_type() == MSG_OSD_PING) {
                     ++pings;
+                    if (on_ping) on_ping(c, ceph::ref_cast<MOSDPing>(m));
                     return;
                   }
                   EXPECT_EQ(m->get_connection()->get_peer_type(), CEPH_ENTITY_TYPE_OSD);
@@ -207,6 +222,7 @@ struct Node {
   std::map<int, std::vector<uint64_t>> got;  // by sender
   std::map<int, int> lost;                   // on_reset, by peer
   int pings = 0;
+  std::function<void(std::shared_ptr<net::Msgr2Conn>, ceph::ref_t<MOSDPing>)> on_ping;
   uint64_t bytes = 0;
 };
 
@@ -600,6 +616,38 @@ TEST_F(PeersTest, HeartbeatsAreLossy) {
     EXPECT_EQ(a().lost[1], 0);  // nothing of a PG's was lost
     a().peers->heartbeat_round(now + 6s);
     EXPECT_TRUE(co_await until([&] { return b().pings == 2; }));
+  });
+}
+
+// What an OSD sends another is written before send() returns, not once the tasks that
+// are ready have run: messages of PGs, heartbeats, and the answers to these.
+TEST_F(PeersTest, WrittenBeforeTheCallerGoesOn) {
+  run([&]() -> rt::Task<void> {
+    send(0, 1, 1);
+    EXPECT_TRUE(co_await until([&] { return a().peers->held(1) == 0; }));
+    co_await r.sleep_for(50ms);  // nothing is on the way any more
+    EXPECT_FALSE(b().proxy.waiting_in_a_link(false));
+    send(0, 1, 2);
+    EXPECT_TRUE(b().proxy.waiting_in_a_link(false));
+    EXPECT_TRUE(co_await until([&] { return a().peers->held(1) == 0; }));
+
+    a().peers->set_hb_peers(1, {1});
+    const auto now = rt::Clock::now();
+    a().peers->heartbeat_round(now);
+    EXPECT_TRUE(co_await until([&] { return b().pings == 1; }));
+    co_await r.sleep_for(50ms);
+    bool answered = false;
+    b().on_ping = [&](std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDPing> m) {
+      EXPECT_FALSE(b().proxy.waiting_in_a_link(true));
+      b().peers->handle_ping(std::move(c), std::move(m), rt::Clock::now());
+      answered = b().proxy.waiting_in_a_link(true);
+    };
+    EXPECT_FALSE(b().proxy.waiting_in_a_link(false));
+    a().peers->heartbeat_round(now + 6s);
+    EXPECT_TRUE(b().proxy.waiting_in_a_link(false));
+    EXPECT_TRUE(co_await until([&] { return b().pings == 2; }));
+    EXPECT_TRUE(answered);
+    b().on_ping = {};
   });
 }
 
