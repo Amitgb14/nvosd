@@ -225,7 +225,10 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   uint64_t writes_ = 0;
   bool kick_queued_ = false;  // a deferred write_queued() is to come
   std::atomic<bool> at_once_{false};  // write_at_once(); send() reads it on any core
-  void kick();
+  // Ops of a limited connection that are read and not answered. Any core counts down.
+  const std::shared_ptr<std::atomic<int>> ops_ = std::make_shared<std::atomic<int>>(0);
+  bool more_to_answer() const;
+  void kick(bool now = false);
   bool limited_ = false;
   bool in_message_ = false;                 // its preamble is here, the rest is not
   ClientBudget::Waiter share_wait_;
@@ -260,8 +263,11 @@ struct ClientLimits {
   // send, or without one from it in the middle of a message.
   std::chrono::milliseconds stalled = std::chrono::seconds(60);
 };
-// The message keeps its share until it is freed.
-void hold_share(Message& m, ClientBudget::Share s);
+// The message keeps its share until it is freed. ops: it is one of the ops under way
+// that this counts, until answered(), or until it is freed (dropped, say).
+void hold_share(Message& m, ClientBudget::Share s, std::shared_ptr<std::atomic<int>> ops = nullptr);
+// The answer to it is about to be sent. (To say it again changes nothing.)
+void answered(Message& m);
 // A message of a limited connection needs so many bytes besides its own size,
 // until it is freed (the reply to a read). To say it again changes nothing.
 void charge_more(Message& m, uint64_t bytes);

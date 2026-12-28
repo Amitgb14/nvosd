@@ -20,6 +20,8 @@
 #include "global/global_init.h"
 #include "include/crc32c.h"
 #include "messages/MCommand.h"
+#include "messages/MOSDOp.h"
+#include "messages/MOSDOpReply.h"
 #include "messages/MWatchNotify.h"
 #include "net/msgr2.h"
 
@@ -89,7 +91,7 @@ std::string preamble(uint32_t segment_len, uint8_t flags) {
 
 class NetTest : public ::testing::Test {
  protected:
-  NetTest() : listener(r, "127.0.0.1", 0) {
+  explicit NetTest(rt::ReactorOptions o = {}) : r(o), listener(r, "127.0.0.1", 0) {
     addr.parse(("v2:127.0.0.1:" + std::to_string(listener.port())).c_str());
     srv = std::make_unique<net::Msgr2Server>(
         g_ctx.get(), &keys, entity_name_t::OSD(1), entity_addrvec_t(addr),
@@ -178,6 +180,7 @@ class NetTest : public ::testing::Test {
 
 class LimitTest : public NetTest {
  protected:
+  explicit LimitTest(rt::ReactorOptions o = {}) : NetTest(o) {}
   // In run(), first: what a client may cost.
   void limit(uint64_t messages, uint64_t bytes, std::function<void(net::ClientLimits&)> f = {}) {
     budget.attach(0);
@@ -215,6 +218,145 @@ class LimitTest : public NetTest {
     return a && (cap.messages == 1 || budget.try_take(cap.bytes - cap.bytes / 2)) && budget.waiting() == 0;
   }
 };
+
+// The server's replies to ops: when they go to the socket.
+class ReplyTest : public LimitTest {
+ protected:
+  // No limit by time, else a thread that loses its CPU for a while would write early.
+  explicit ReplyTest(rt::ReactorOptions o = {.defer_us = 1u << 31}) : LimitTest(o) {}
+  static ceph::ref_t<MOSDOp> op(int tid) {
+    spg_t pg(pg_t(0, 1));
+    return ceph::make_message<MOSDOp>(0, tid, hobject_t(object_t("o"), "", CEPH_NOSNAP, 0, 1, ""), pg, 1, 0, 0);
+  }
+  static void reply(net::Msgr2Conn& c, MOSDOp& op) {
+    net::answered(op);
+    c.send(ceph::make_message<MOSDOpReply>(&op, 0, 1, CEPH_OSD_FLAG_ONDISK, true));
+  }
+  std::vector<ceph::ref_t<MOSDOp>> ops;
+  std::shared_ptr<net::Msgr2Conn> client, server;
+  // A client with n ops under way, all read.
+  rt::Task<void> begin(int n) {
+    limit(0, 0);
+    on_message = [this](auto& c, auto& m) {
+      if (m->get_type() != CEPH_MSG_OSD_OP) return;
+      server = c;
+      ops.push_back(ceph::ref_cast<MOSDOp>(m));
+    };
+    client = co_await peer("client.x");
+    for (int i = 0; i < n; ++i) client->send(op(i));
+    EXPECT_TRUE(co_await until([&] { return ops.size() == size_t(n); }));
+  }
+  void end() {
+    ops.clear();
+    client->close();
+    server->close();
+    client = server = nullptr;
+    on_message = {};
+  }
+};
+
+TEST_F(ReplyTest, TheOnlyOpIsAnsweredAtOnce) {
+  run([&]() -> rt::Task<void> {
+    co_await begin(1);
+    for (int i = 1; i <= 3; ++i) {
+      const uint64_t w = server->writes();
+      reply(*server, *ops.back());
+      EXPECT_EQ(server->writes(), w + 1);
+      // Its message may stay for a while: it counts no more.
+      client->send(op(i));
+      EXPECT_TRUE(co_await until([&] { return ops.size() == size_t(i + 1); }));
+    }
+    // An op that is dropped without an answer does not count, either.
+    client->send(op(4));
+    EXPECT_TRUE(co_await until([&] { return ops.size() == 5; }));
+    ops.erase(ops.begin() + 3);
+    const uint64_t w = server->writes();
+    reply(*server, *ops.back());
+    EXPECT_EQ(server->writes(), w + 1);
+    end();
+  });
+}
+
+TEST_F(ReplyTest, SeveralOpsAreAnsweredInOneWrite) {
+  run([&]() -> rt::Task<void> {
+    co_await begin(5);
+    uint64_t w = server->writes();
+    // By tasks of their own, with one op left: at the end of the round.
+    int ran = 0;
+    for (int i = 0; i < 4; ++i)
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        co_await r.yield();
+        reply(*server, *ops[i]);
+        if (++ran < 4) { EXPECT_EQ(server->writes(), w); }
+      });
+    while (ran < 4) co_await r.yield();
+    co_await r.yield();
+    EXPECT_EQ(server->writes(), w + 1);
+    // The last one takes along what still waits, and nothing is left for later.
+    client->send(op(5));
+    EXPECT_TRUE(co_await until([&] { return ops.size() == 6; }));
+    reply(*server, *ops[4]);
+    EXPECT_EQ(server->writes(), w + 1);
+    reply(*server, *ops[5]);
+    EXPECT_EQ(server->writes(), w + 2);
+    EXPECT_EQ(net::Msgr2ConnTest::queued(*server), 0u);
+    co_await r.yield();
+    EXPECT_EQ(server->writes(), w + 2);
+    // What is no reply to an op is collected with one op under way or none.
+    server->send(command());
+    EXPECT_EQ(server->writes(), w + 2);
+    co_await r.yield();
+    EXPECT_EQ(server->writes(), w + 3);
+    end();
+  });
+}
+
+// Ops that came together and are answered while they are read: there is always one
+// under way at most, but more are here.
+TEST_F(ReplyTest, OpsThatCameTogetherAreAnsweredTogether) {
+  run([&]() -> rt::Task<void> {
+    co_await begin(1);
+    reply(*server, *ops[0]);
+    ops.clear();
+    const uint64_t w = server->writes();
+    int answers = 0;
+    on_message = [&](auto& c, auto& m) {
+      if (m->get_type() == CEPH_MSG_OSD_OP) reply(*c, static_cast<MOSDOp&>(*m)), ++answers;
+    };
+    for (int i = 0; i < 20; ++i) client->send(op(i));  // (in one write)
+    EXPECT_TRUE(co_await until([&] { return answers == 20; }));
+    EXPECT_EQ(server->writes(), w + 1);
+    EXPECT_EQ(net::Msgr2ConnTest::queued(*server), 0u);
+    end();
+  });
+}
+
+// With other ops under way a reply waits for 200 us, no longer.
+class LateReplyTest : public ReplyTest {
+ protected:
+  LateReplyTest() : ReplyTest({}) {}
+};
+TEST_F(LateReplyTest, AReplyDoesNotWaitForALongRound) {
+  run([&]() -> rt::Task<void> {
+    co_await begin(2);
+    const uint64_t w = server->writes();
+    int ran = 0, before = -1;
+    for (int i = 0; i < 16; ++i)
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        co_await r.yield();
+        if (i == 0) reply(*server, *ops[0]);
+        if (server->writes() > w && before < 0) before = i;
+        for (auto end = rt::Clock::now() + 110us; rt::Clock::now() < end;) {
+        }
+        ++ran;
+      });
+    while (ran < 16) co_await r.yield();
+    EXPECT_GE(before, 1);
+    EXPECT_LE(before, 2);  // (1: this thread lost its CPU for a while)
+    EXPECT_EQ(server->writes(), w + 1);
+    end();
+  });
+}
 
 TEST_F(LimitTest, ReadingStopsAtTheCap) {
   run([&]() -> rt::Task<void> {
@@ -844,30 +986,6 @@ TEST_F(NetTest, MessagesToOsdsAreWrittenAtOnce) {
     c->close();
     c->send(command(6));
     EXPECT_EQ(c->writes(), w);
-  });
-}
-
-// A client's reply does not wait for all the tasks that were ready with it.
-TEST_F(NetTest, AMessageDoesNotWaitForALongRound) {
-  run([&]() -> rt::Task<void> {
-    auto c = co_await srv->connect(addr, CEPH_ENTITY_TYPE_OSD);
-    c->start_reading();
-    co_await r.sleep_for(20ms);
-    const uint64_t w = c->writes();
-    int ran = 0, before = -1;
-    for (int i = 0; i < 16; ++i)
-      rt::spawn_fn([&, i]() -> rt::Task<void> {
-        co_await r.yield();
-        if (i == 0) c->send(ceph::make_message<MCommand>(uuid_d()));
-        if (c->writes() > w && before < 0) before = i;
-        for (auto end = rt::Clock::now() + 30us; rt::Clock::now() < end;) {
-        }
-        ++ran;
-      });
-    while (ran < 16) co_await r.yield();
-    EXPECT_EQ(before, 1);  // written before the second of them
-    EXPECT_EQ(c->writes(), w + 1);
-    c->close();
   });
 }
 

@@ -204,17 +204,12 @@ void Reactor::post_batched(std::function<void()> fn) {
   auto it = std::find_if(cur->outbox_.begin(), cur->outbox_.end(), [this](const Outbox& b) { return b.to == this; });
   if (it == cur->outbox_.end()) it = cur->outbox_.insert(it, Outbox{this, {}});
   it->fns.push_back(std::move(fn));
-  if (!cur->outbox_deferred_) {
-    cur->outbox_deferred_ = true;
-    cur->defer([cur] {
-      cur->outbox_deferred_ = false;
-      cur->flush_outbox(nullptr);
-    });
-  }
+  if (!std::exchange(cur->outbox_waits_, true)) cur->outbox_since_ = Clock::now();
 }
 
 void Reactor::flush_outbox(Reactor* to) {
   bool taken;
+  if (!to) outbox_waits_ = false;
   for (auto& b : outbox_) {
     if ((to && b.to != to) || b.fns.empty()) continue;
     auto fns = std::move(b.fns);
@@ -354,6 +349,7 @@ void Reactor::run_deferred() {
     for (auto& fn : deferred_now_) fn();
     deferred_now_.clear();
   }
+  if (outbox_waits_) flush_outbox(nullptr);  // (defers nothing)
 }
 
 void Reactor::run() {

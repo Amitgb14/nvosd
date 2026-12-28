@@ -354,7 +354,8 @@ void spin(std::chrono::microseconds d) {
 // What is deferred goes ahead of tasks that are ready once it has waited for defer_us,
 // and not before; its time starts when the first of it is deferred.
 TEST(Reactor, DeferredWaitsForALimitedTime) {
-  EXPECT_EQ(ReactorOptions{}.defer_us, 20u);
+  EXPECT_EQ(ReactorOptions{}.defer_us, 200u);
+  EXPECT_EQ(ReactorOptions{}.batch_us, 20u);
   struct Case {
     unsigned limit, spin_us;
     const char* order;
@@ -411,6 +412,42 @@ TEST(Reactor, DeferredGoesBetweenPostedFunctions) {
       r.run();
       EXPECT_EQ(s, limit == 20 ? "a1bc" : "abc1") << "batched " << batched;
     }
+}
+
+// What goes to other reactors has a limit of its own: it does not take along what is
+// deferred, nor wait for it. At the end of the round both go.
+TEST(Reactor, BatchesHaveTheirOwnLimit) {
+  struct Case {
+    unsigned defer_us, batch_us;
+    int posted, deferred;  // before which task (3: at the end)
+  };
+  for (auto [defer_us, batch_us, posted, deferred] :
+       {Case{kNoLimit, 20, 1, 3}, Case{20, kNoLimit, 1, 1}, Case{kNoLimit, kNoLimit, 3, 3}, Case{kNoLimit, 0, 1, 3}}) {
+    Reactor to;  // (does not run)
+    std::thread t([&, defer_us = defer_us, batch_us = batch_us, posted = posted, deferred = deferred] {
+      Reactor r(ReactorOptions{.defer_us = defer_us, .batch_us = batch_us});
+      const uint64_t before = to.posts();
+      int p = 3, d = 3, late = 0;
+      for (int i = 0; i < 3; ++i)
+        spawn_fn([&, i]() -> Task<void> {
+          co_await r.yield();
+          if (i == 0) {
+            to.post_batched([] {});
+            to.post_batched([] {});
+            r.defer([&] { late = 1; });
+          }
+          if (to.posts() > before) p = std::min(p, i);
+          if (late) d = std::min(d, i);
+          spin(25us);
+        });
+      r.run();
+      EXPECT_EQ(p, posted) << defer_us << " " << batch_us;
+      EXPECT_EQ(d, deferred) << defer_us << " " << batch_us;
+      EXPECT_EQ(to.posts(), before + 1);  // both in one
+      EXPECT_EQ(late, 1);
+    });
+    t.join();
+  }
 }
 
 // defer(): after the tasks ready now, in order, also what a deferred function

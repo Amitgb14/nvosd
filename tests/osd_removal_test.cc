@@ -32,6 +32,7 @@ boost::intrusive_ptr<CephContext> g_ctx;
 namespace nvosd::net {
 struct Msgr2ConnTest {
   static int fd(Msgr2Conn& c) { return c.stream_.fd(); }
+  static const std::shared_ptr<std::atomic<int>>& ops(Msgr2Conn& c) { return c.ops_; }
   static bool at_once(Msgr2Conn& c) { return c.at_once_; }
   static void set_lossless(Msgr2Conn& c) { c.lossless_ = true; }
 };
@@ -423,6 +424,62 @@ TEST_F(RemovalTest, SessionsMessagesGoToTheOtherCoreAtOnce) {
     }
     end.set_value();
     thread.join();
+  });
+}
+
+// An op counts as under way on its connection until its answer goes, also if its
+// message stays; one that gets no answer, until its message is freed.
+TEST_F(RemovalTest, AnOpIsUnderWayUntilItIsAnswered) {
+  run([&]() -> rt::Task<void> {
+    change_and_apply({0}, 0);
+    create();
+    EXPECT_TRUE(co_await until([&] { return clean(); })) << state();
+    auto c = client();
+    auto& ops = *net::Msgr2ConnTest::ops(*c);
+    auto op = [&](int tid) {
+      auto m = client_op(tid);
+      auto share = budget.try_take(4096);
+      net::hold_share(*m, std::move(share), net::Msgr2ConnTest::ops(*c));
+      return m;
+    };
+    // The PG runs it.
+    auto m = op(1), other = op(2);
+    EXPECT_EQ(ops, 2);
+    uint64_t w = c->writes();
+    OsdTest::op(*osd, c, m);
+    EXPECT_TRUE(co_await until([&] { return c->writes() == w + 1; }));
+    EXPECT_EQ(ops, 1);
+    // The only one now: written before anything else runs.
+    w = c->writes();
+    bool answered = false;
+    for (int i = 0; i < 200 && !answered; ++i) {
+      if (!i) OsdTest::op(*osd, c, other);
+      answered = ops == 0;
+      EXPECT_EQ(c->writes(), w + answered);
+      if (!answered) co_await r.yield();
+    }
+    EXPECT_TRUE(answered);
+    // Refused.
+    auto none = client();
+    none->osd_caps = nullptr;
+    auto refused = client_op(3);
+    net::hold_share(*refused, budget.try_take(4096), net::Msgr2ConnTest::ops(*none));
+    OsdTest::op(*osd, none, refused);
+    EXPECT_EQ(*net::Msgr2ConnTest::ops(*none), 0);
+    EXPECT_EQ(none->writes(), 1u);
+    // Dropped: this OSD is not the primary any more.
+    change_and_apply({1}, 1);
+    auto dropped = op(4);
+    OsdTest::op(*osd, c, dropped);
+    co_await r.sleep_for(5ms);
+    EXPECT_EQ(ops, 1);
+    dropped = nullptr;
+    EXPECT_EQ(ops, 0);
+    // The connection may go before the message.
+    auto last = op(5);
+    c->close();
+    c = nullptr;
+    last = nullptr;
   });
 }
 

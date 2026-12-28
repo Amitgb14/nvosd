@@ -43,6 +43,8 @@ class TcpStream {
   rt::Task<void> wait_writable();
   // Bytes since the start, both ways.
   uint64_t received() const { return received_; }
+  // Received, and not taken by a read yet.
+  size_t unread() const { return rend_ - rstart_; }
   uint64_t sent() const { return sent_; }
   // Of those sent, what the peer's machine has taken. (It stops when the peer
   // does not read and its receive buffer is full.)

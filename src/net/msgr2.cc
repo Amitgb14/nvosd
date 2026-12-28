@@ -53,10 +53,18 @@ constexpr uint64_t kMaxControlFrame = 4096;
 
 // A client's message holds its share until it is freed, wherever that is.
 struct ShareHook final : Message::CompletionHook {
-  ShareHook(Message* m, ClientBudget::Share s) : CompletionHook(m), share(std::move(s)) {}
+  ShareHook(Message* m, ClientBudget::Share s, std::shared_ptr<std::atomic<int>> o)
+      : CompletionHook(m), share(std::move(s)), ops(std::move(o)) {
+    if (ops) ops->fetch_add(1, std::memory_order_relaxed);
+  }
+  ~ShareHook() override { answered(); }
   void finish(int) override {}
+  void answered() {
+    if (auto o = std::exchange(ops, nullptr)) o->fetch_sub(1, std::memory_order_relaxed);
+  }
   ClientBudget::Share share;
   uint64_t more = 0;  // of it: charge_more()
+  std::shared_ptr<std::atomic<int>> ops;  // null: not an op, or answered
 };
 
 // A peer whose host is gone, or the network to it, closes nothing. Only this
@@ -89,7 +97,14 @@ class NoCompression final : public Compressor {
 };
 }  // namespace
 
-void hold_share(Message& m, ClientBudget::Share s) { m.set_completion_hook(new ShareHook(&m, std::move(s))); }
+void hold_share(Message& m, ClientBudget::Share s, std::shared_ptr<std::atomic<int>> ops) {
+  m.set_completion_hook(new ShareHook(&m, std::move(s), std::move(ops)));
+}
+
+void answered(Message& m) {
+  // (Only we set these hooks.)
+  if (auto* h = static_cast<ShareHook*>(m.get_completion_hook())) h->answered();
+}
 
 void charge_more(Message& m, uint64_t bytes) {
   // (Only we set these hooks.)
@@ -737,7 +752,7 @@ void Msgr2Conn::handle_message(RxFrame& f) {
   t0 = std::chrono::steady_clock::now();
   if (stall_us) c0 = cpu_now();
   auto m = ceph::ref_t<Message>(raw, false);
-  if (m && f.share) hold_share(*m, std::move(f.share));
+  if (m && f.share) hold_share(*m, std::move(f.share), type == CEPH_MSG_OSD_OP ? ops_ : nullptr);
   if (!m && !in_) protocol_error("cannot decode message type " + std::to_string(h2.type));
   if (h2.seq <= in_seq_) return;  // old message, drop
   // A session: held until the handler has it, so that a later connection's
@@ -867,19 +882,26 @@ void Msgr2Conn::transmit(Message* m, uint64_t seq) {
     notify_bytes_ += notifies_.back().bytes;
   }
   if (g_send_stats_on) g_send_stats.frame_us += us_since(t0);
-  kick();
+  kick(m->get_type() == CEPH_MSG_OSD_OPREPLY && !more_to_answer());
+}
+
+// Is there an op of this client that we have yet to answer, or one that is here and
+// not read yet? If not, nothing will come soon that could go with a reply.
+bool Msgr2Conn::more_to_answer() const {
+  return ops_->load(std::memory_order_relaxed) > 0 || stream_.unread() || in_message_;
 }
 
 // Send queued frames once the tasks ready in this pass of the reactor have
-// run: what they queue for this connection goes out in one write. At once to
-// other OSDs (write_at_once()), and on another thread, as at exit.
-void Msgr2Conn::kick() {
+// run (or after ReactorOptions::defer_us): what they queue for this connection
+// goes out in one write. now: at once, as to other OSDs (write_at_once()), and
+// on another thread, as at exit.
+void Msgr2Conn::kick(bool now) {
   if (closed_) return;
   // Counted now, not when written: the limits on what clients have queued
   // look at it before the next message is read, in this round.
   queue_changed();
   if (writing_) return;
-  if (at_once_.load(std::memory_order_relaxed) || rt::Reactor::current_or_null() != r_) {
+  if (now || at_once_.load(std::memory_order_relaxed) || rt::Reactor::current_or_null() != r_) {
     write_queued();
     return;
   }
