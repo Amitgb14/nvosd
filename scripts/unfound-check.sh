@@ -46,6 +46,7 @@ stop() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; }
 kill9() { local p; p=$(pid "$1"); kill -9 "$p"; while kill -0 "$p" 2>/dev/null; do sleep 0.1; done; }
 own_reporters=$(c config get mon mon_osd_min_down_reporters)
 clean_up() {
+  set +e  # an OSD that a step stopped has no process to signal
   for o in "${OSDS[@]}"; do kill -CONT "$(pid "$o")"; c osd primary-affinity "$o" 1; done
   c config set mon mon_osd_min_down_reporters "$own_reporters"
   c auth del client.nvunfound
