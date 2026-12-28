@@ -224,6 +224,67 @@ TEST_F(HealthTest, ShortHangsPutTheBootOff) {
   EXPECT_TRUE(h.may_boot());
 }
 
+// Core 1's flush is lost, and there is no other load. Once core 0's I/O is answered it is
+// healthy, as a flush may be overtaken for 60 s; but if it booted after 15, it would be up
+// only until then.
+TEST_F(HealthTest, AHungFlushPutsTheBootOff) {
+  cores.resize(2);
+  run = {1, 1};
+  wait(1);
+  send(1, IoKind::kFlush);
+  EXPECT_EQ(wait(20), P(16, Change::kUnhealthy));
+  wait(24);  // 40 s
+  EXPECT_EQ(wait(1, [&] { answer(); }), P(1, Change::kHealthy));
+  EXPECT_EQ(wait(17, [&] {  // 58 s
+              answer();
+              EXPECT_FALSE(h.may_boot());
+            }),
+            P(17, Change::kNone));
+  EXPECT_FALSE(h.may_boot());
+  wait(1, [&] {
+    answer(now - cores[1].flush.sent, 1);
+    cores[1].flush = {};
+    answer();
+  });
+  wait(13, [&] { answer(); });
+  EXPECT_FALSE(h.may_boot());
+  wait(1, [&] { answer(); });
+  EXPECT_TRUE(h.may_boot());
+  EXPECT_EQ(h.times(), 1u);
+}
+
+// The boot waits for the shorter one of the time when it became unhealthy and that of now.
+TEST_F(HealthTest, AnotherTimeWhileTheBootWaits) {
+  struct { int64_t before, now; int waits; } cases[] = {
+      {15, 15, 15}, {15, 16, 15}, {15, 3600, 15}, {15, INT64_MAX, 15}, {60, 15, 15}, {15, 5, 5}, {15, 1, 1}};
+  for (auto& c : cases)
+    for (bool healthy_first : {true, false}) {
+      SCOPED_TRACE(testing::Message() << c.before << ", then " << c.now << (healthy_first ? "" : ", while unhealthy"));
+      h = {};
+      cores.assign(1, {});
+      limits = Health::Limits::seconds(c.before, 0);
+      look();
+      send();
+      EXPECT_EQ(wait(100).second, Change::kUnhealthy);
+      if (!healthy_first) limits = Health::Limits::seconds(c.now, 0);
+      done();
+      EXPECT_EQ(wait(1), P(1, Change::kHealthy));
+      limits = Health::Limits::seconds(c.now, 0);
+      wait(c.waits - 1, [&] { answer(); });
+      EXPECT_FALSE(h.may_boot());
+      wait(1, [&] { answer(); });
+      EXPECT_TRUE(h.may_boot());
+    }
+  // Off: at once.
+  limits = kDefaults;
+  send();
+  EXPECT_EQ(wait(100).second, Change::kUnhealthy);
+  limits = Health::Limits::seconds(0, 0);
+  EXPECT_FALSE(h.may_boot());
+  wait(1);
+  EXPECT_TRUE(h.may_boot());
+}
+
 // It answers for 2 or 3 s and hangs for 6, in turn, with a limit of 4 s, and all that asks
 // it is a probe, a second after the last one was answered. However that falls together with
 // the looks: it has never answered for 4 s, so there is no boot. (With 3 s there was one, as

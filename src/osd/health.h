@@ -118,6 +118,7 @@ class Health {
   // that hangs now and then must not take the OSD up and down all the time. That
   // takes an answer to an I/O sent when that time was over: no hang seen is not
   // enough, it may have just begun. So something has to ask the disk (Osd::boot_loop).
+  // A longer time that is set meanwhile does not make this one longer.
   bool may_boot() const { return may_boot_; }
   uint64_t times() const { return times_; }  // unhealthy, since the start
   const HungRule::Hung& why() const { return why_; }  // the last one
@@ -128,6 +129,7 @@ class Health {
   bool healthy_ = true, may_boot_ = true, ended_ = false;
   uint64_t times_ = 0;
   int64_t since_ = 0, lasted_ = 0, good_since_ = 0;
+  int64_t wait_ = 0;  // Limits::unhealthy when it became that
   HungRule::Hung why_{};
 };
 

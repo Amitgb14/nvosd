@@ -1244,8 +1244,10 @@ Both are read at each look, so `ceph config set` works at once; 0 turns either o
 - **We were stopped** (SIGSTOP, a paused machine): the times begin anew.
 - **It answers again**: so do we, and reports are taken back. If we were marked down, we
   boot once the disk has answered for the first time again, 15 s: when it has answered an
-  I/O that was sent after that time. For that we read a block each second. So a disk that hangs in turns does not take the OSD up and down.
-  The log says how often it was.
+  I/O that was sent after that time. For that we read a block each second. So a disk that
+  hangs in turns does not take the OSD up and down. Nor do we boot while a flush is
+  overtaken for longer than that, though it may take 4 times as long. If the first time is
+  changed meanwhile, the shorter one counts. The log says how often it was.
 - **Two OSDs**: the monitors want two others to report an OSD
   (`mon_osd_min_down_reporters`), and there is only one. Clients wait until the end, when
   the OSD asks for it itself. `osd_op_thread_suicide_timeout` can be made shorter there.

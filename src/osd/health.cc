@@ -130,6 +130,7 @@ Health::Change Health::look(int64_t now, std::vector<HungRule::Core> cores, cons
     if (!healthy_) return Change::kNone;
     healthy_ = false;
     since_ = now;
+    wait_ = l.unhealthy;
     ++times_;
     return Change::kUnhealthy;
   }
@@ -141,9 +142,10 @@ Health::Change Health::look(int64_t now, std::vector<HungRule::Core> cores, cons
     c = Change::kHealthy;
   }
   if (!may_boot_) {
-    // (A third of the time without an answer is no good sign.)
-    if (l.unhealthy && rule_.hung(std::max<int64_t>(l.unhealthy / 3, 1), l.flush())) good_since_ = now;
-    may_boot_ = !l.unhealthy || rule_.newest_answered() - good_since_ >= l.unhealthy;
+    // (A third of the time without an answer is no good sign. Nor is a flush that was
+    // overtaken for all of it, though it may take longer: we would be up only until it has.)
+    if (l.unhealthy && rule_.hung(std::max<int64_t>(l.unhealthy / 3, 1), l.unhealthy)) good_since_ = now;
+    may_boot_ = rule_.newest_answered() - good_since_ >= std::min(wait_, l.unhealthy) || !l.unhealthy;
   }
   return c;
 }
