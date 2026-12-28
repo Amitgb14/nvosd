@@ -59,6 +59,16 @@ struct OsdTest {
   static int32_t room_result(Osd& o, spg_t pg) { return o.room_result(pg); }
   static uint64_t leave_free(Osd& o) { return o.leave_free(); }
   static uint64_t promised(Osd& o) { return o.promises_.may_come(rt::Clock::now(), 0); }
+  // As a usual write of 4 KiB asks for room; returns once it has an answer, whichever.
+  static rt::Task<void> asks_for_room(Osd& o, spg_t pg, hobject_t oid) {
+    ObjectStore::Transaction t;
+    ceph::bufferlist b;
+    b.append(std::string(4096, 'w'));
+    t.write(coll_t(pg), ghobject_t(oid), 0, b.length(), b);
+    store::Need need;
+    co_await o.room_for_write(pg, o.find_pg(pg)->ps().get_info().history.same_interval_since, oid, t, true,
+                              rt::Clock::now(), &need);
+  }
   static uint64_t log_leaves(Osd& o) { return o.log_wait({}, nullptr).leave(); }
   static bool says_full(Osd& o) { return o.pg_commits_.short_of_room(kPromised + 3s); }
   static size_t tries(Osd& o) { return o.recovery_turns_.tries(); }
@@ -1230,6 +1240,30 @@ TEST_P(BehindLogStopTest, TheOsdStops) {
     EXPECT_EQ(osd->stats().ops, 0u);
   });
   conn.reset();
+}
+// A usual write that was a step earlier at stop(): it comes to its wait for the replica only then,
+// and nobody wakes it any more.
+TEST_F(TurnsTest, TheOsdStopsBeforeAWriteWaits) {
+  store_size = 256 << 20;
+  bool done = false;
+  run([&]() -> rt::Task<void> {
+    both_ours(spg_t(pg_t(1, pg.pool())));
+    co_await peer(pg, 5);
+    EXPECT_TRUE(co_await until([&] { return active(pg); })) << state();
+    auto q = ceph::make_message<MOSDRepOp>(osd_reqid_t(), pg_shard_t(0), pg, hobject_t(), CEPH_OSD_FLAG_ONDISK, now(),
+                                           now(), 0, eversion_t());
+    auto m = ceph::make_message<MOSDRepOpReply>(q.get(), pg_shard_t(1), 0, now(), now(), CEPH_OSD_FLAG_ONDISK);
+    m->result = room_to_result(0);
+    osd->find_pg(pg)->handle_repop_reply(m);
+    co_await osd->stop();
+    EXPECT_TRUE(osd->find_pg(pg) && active(pg)) << "this tests nothing";
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      co_await OsdTest::asks_for_room(*osd, pg, hobject_t(object_t("late"), "", CEPH_NOSNAP, pg.ps(), pg.pool(), ""));
+      done = true;
+    });
+    co_await r.sleep_for(100ms);
+    EXPECT_TRUE(done);
+  });
 }
 // The log is on our own core, and what it has written so far brings the store past the failsafe
 // ratio. Neither ENOSPC nor the full flag for that, before the write has waited.

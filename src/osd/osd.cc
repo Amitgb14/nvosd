@@ -2667,6 +2667,7 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
     if (go == Go::kNoRoom) co_return done(Room::kNoPeer);
     if (go == Go::kTooLarge) co_return done(Room::kTooLarge);
     if (go == Go::kWait) {
+      if (stopping_) co_return Room::kYes;  // (nothing would wake it any more)
       co_await pg->wait_for_peers();
       if (stopping_) co_return Room::kYes;
       continue;
