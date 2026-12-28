@@ -585,6 +585,12 @@ class Store {
   // without one. Others leave them free. Not in fullness(): it is soon over. Of those in line
   // for their turn: what each adds in the end, and once what the largest takes meanwhile.
   uint64_t staged_left() const;
+  // A PG log has written, all of it or a part before it was refused or given up. What it wrote
+  // counts twice in fullness(), the old pages and the new, until a checkpoint has taken it in:
+  // log_settles() until then. That checkpoint starts at once, so this ends soon. (Not on a store
+  // half empty at most: there it refuses nobody.) StagedLeft calls it as it goes to 0.
+  void log_wrote();
+  bool log_settles() const;
   // One's part of that; given back when this goes.
   class StagedLeft {
    public:

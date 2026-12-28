@@ -292,7 +292,10 @@ rt::Task<void> Osd::stop() {
   if (stopping_) co_return;
   stopping_ = true;
   if (peers_) peers_->shutdown();
-  for (auto& [id, pg] : pgs_) pg->ps().shutdown();
+  for (auto& [id, pg] : pgs_) {
+    pg->ps().shutdown();
+    pg->wake_writes();  // those that wait for a replica's room: after() does it no more
+  }
   after_removal_.clear();
   if (store_) co_await store_->close();
 }
@@ -2139,6 +2142,7 @@ int Osd::method_flags(const std::string& cls, const std::string& method, bool* a
 rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
                             std::shared_ptr<AcceptedOp> accepted, uint64_t seq) {
   auto arrived = ceph::mono_clock::now();
+  const auto came = rt::Clock::now();
   spg_t spg = op->get_spg();
   PG* pg = find_pg(spg);
   if (!pg) {
@@ -2187,12 +2191,11 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // Failsafe full (as classic OSDs: osd_failsafe_full_ratio). The
   // cluster's full flag takes seconds to reach clients, and a fast writer
   // fills a core's region before that: see full_action().
-  // Not beside a PG log that is written or waits: what that has written so far can be what fills
-  // the store. room_for_write() keeps as much free, and knows how long to wait.
-  const bool log_here = store_->staged_left() > 0 || pg_commits_.short_of_room();
-  const auto full = log_here ? nvosd::FullAction::kRun
-                             : nvosd::full_action(store_->fullness(), cct_->_conf->osd_failsafe_full_ratio, is_write,
-                                                  nvosd::only_deletes(op->ops), op->get_flags());
+  // Not beside a PG log that is written or waits, nor right after it: what that has written can be
+  // what fills the store. room_for_write() keeps as much free, and knows how long to wait.
+  const auto full = log_here() ? nvosd::FullAction::kRun
+                               : nvosd::full_action(store_->fullness(), cct_->_conf->osd_failsafe_full_ratio, is_write,
+                                                    nvosd::only_deletes(op->ops), op->get_flags());
   if (full == nvosd::FullAction::kDrop) {
     ++stats_.failsafe_drops;
     say_full();
@@ -2430,7 +2433,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   if (r >= 0 && w.writes) {
     const bool dropped = no_room(false, false, cct_->_conf->osd_failsafe_full_ratio, op->get_flags()).action ==
                          nvosd::FullAction::kDrop;
-    got = co_await room_for_write(spg, interval, oid, w.t, dropped, &need);
+    got = co_await room_for_write(spg, interval, oid, w.t, dropped, came, &need);
   }
   if (stopping_) {  // (its client sends it to the next primary)
     unlock_obj(oid, l);
@@ -2575,7 +2578,7 @@ int32_t Osd::room_result(spg_t pgid, bool* behind_log) {
       waits ? 0 : room_share(*store_, nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio), pgs_.size());
   // (Not by what the share would be without it: what the log has written so far, also in a try
   // that was refused, makes the store look full until the next checkpoint.)
-  if (behind_log) *behind_log = waits || store_->staged_left() > 0;
+  if (behind_log) *behind_log = log_here();
   if (waits) promises_.told_full(pgid, rt::Clock::now());
   else promises_.told(pgid, share, rt::Clock::now());
   return room_to_result(share);
@@ -2619,7 +2622,7 @@ void Osd::log_no_room(PG* pg, const hobject_t& oid, uint64_t need, bool here, bo
 
 // (kYes also when the PG has changed: what follows looks at that.)
 rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t oid, ObjectStore::Transaction& t,
-                                        bool dropped, store::Need* need) {
+                                        bool dropped, rt::Clock::time_point came, store::Need* need) {
   using Go = PeerRoom<pg_shard_t>::Go;
   uint64_t place = 0;  // in the line of writes that wait for replicas
   auto find = [&]() -> PG* {
@@ -2630,12 +2633,11 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
   if (!pg) co_return Room::kYes;
   *need = store::need_at_most(t);
   need->set_log(pg->log_to_trim());
-  std::optional<rt::Clock::time_point> until, behind_log;
-  const auto began = rt::Clock::now();
+  std::optional<rt::Clock::time_point> until;
   auto own = [&] {
     LogsBeside logs{store_->staged_left() + pg_commits_.wanted()};
     if (const auto since = pg_commits_.waits_since()) logs.until = *since + kLogMayWait;
-    if (!dropped) logs.give_up = began + kLogsWritten;
+    if (!dropped) logs.give_up = came + kLogsWritten;
     return own_room(*store_, *need, [this] { return leave_free(); }, rt::Clock::now(), &until,
                     [&](std::chrono::milliseconds d) { return reactor_.sleep_for(d); }, kPromised, logs);
   };
@@ -2655,10 +2657,9 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
     *need = co_await store_->need(txn);  // (again after each wait: the tree changes)
     if (!(pg = find())) co_return done(Room::kYes);
     need->set_log(pg->log_to_trim());
-    const auto waited = behind_log ? rt::Clock::now() - *behind_log : rt::Clock::duration();
-    const Go go = need->frees() ? Go::kYes : pg->peers_have_room(oid, need->size(), dropped, &place, waited);
+    const Go go = need->frees() ? Go::kYes
+                                : pg->peers_have_room(oid, need->size(), dropped, &place, rt::Clock::now() - came);
     if (go == Go::kBehindLog) {
-      if (!behind_log) behind_log = rt::Clock::now();
       co_await reactor_.sleep_for(std::chrono::milliseconds(50));
       if (stopping_) co_return Room::kYes;  // execute() drops it
       continue;
@@ -2667,6 +2668,7 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
     if (go == Go::kTooLarge) co_return done(Room::kTooLarge);
     if (go == Go::kWait) {
       co_await pg->wait_for_peers();
+      if (stopping_) co_return Room::kYes;
       continue;
     }
     const int r = co_await own();

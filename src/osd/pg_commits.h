@@ -175,7 +175,7 @@ class PgCommits {
         co_return then == Then::kAgain;
       };
       bool done = false;
-      r = co_await commit_once(s, pg, txn, how, &done);
+      r = co_await commit_once(s, pg, txn, how, &done, true);
       if (r == 0) {
         if (since && w.say) w.say("the PG log found its room after " + seconds(rt::Clock::now() - *since));
         break;
@@ -272,10 +272,11 @@ class PgCommits {
   }
   static std::string mib(uint64_t bytes) { return std::to_string(bytes >> 20) + " MiB"; }
 
-  rt::Task<int> commit_once(store::Store& s, spg_t pg, store::Txn txn, store::Staged how, bool* done) {
-    txn.on_applied = [this, pg, done, then = std::move(txn.on_applied)] {
+  rt::Task<int> commit_once(store::Store& s, spg_t pg, store::Txn txn, store::Staged how, bool* done, bool log = false) {
+    txn.on_applied = [this, &s, pg, done, log, then = std::move(txn.on_applied)] {
       if (then) then();
       *done = true;
+      if (log) s.log_wrote();  // (also in one transaction)
       logs_.erase(pg);
       wants_.erase(pg);
       refused_.erase(pg);  // (first: the next one may be a log too, with a clock of its own)

@@ -2272,6 +2272,21 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     ckpt_wanted = true;
     rt::spawn(checkpoint());
   }
+  // Store::log_wrote(). It can be called with the index locked, so the checkpoint starts a little
+  // later; and also if one runs, which may have begun before the log was in: it is the next then.
+  void log_wrote() {
+    if (failed || closing) return;
+    if (!std::exchange(log_changes, true))
+      rt::Reactor::current().post([w = weak_from_this()] {
+        auto s = w.lock();
+        if (!s || !*s->alive || s->failed || s->closing || !s->log_changes) return;
+        if (s->fullness() <= 0.5) s->log_changes = false;
+        else if (!s->ckpt_wanted) {
+          s->ckpt_wanted = true;
+          rt::spawn(s->checkpoint());
+        }
+      });
+  }
   rt::Task<void> checkpoint() {
     auto self = shared_from_this();
     co_await ckpt_lock.lock();
@@ -2309,6 +2324,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       auto l = lock_index();
       index.freeze();
       removed = false;
+      log_taken = std::exchange(log_changes, false);
     }
     h.seq = ckpt_seq + 1;
     h.gen = gen;
@@ -2368,6 +2384,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     for (auto* v : {&b.data, &b.meta})
       for (auto& [block, n] : *v) limbo_blocks += n;
     limbo.push_back(std::move(b));
+    log_taken = false;
     release_frees();
     co_await index.free_retired();
     co_return 0;
@@ -2382,6 +2399,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   bool space_waits() const { return !pending_free.empty() || removed || (index.dirty() && fullness() > 0.5); }
   rt::Clock::time_point last_ckpt{};  // when it was done
   bool removed = false;  // objects or omaps, since the last one began
+  bool log_changes = false, log_taken = false;  // of PG logs: since then; in the one that runs
 
   void maybe_checkpoint() {
     if (ckpt_wanted || ckpt_lock.locked()) return;
@@ -4819,7 +4837,7 @@ void Store::StagedLeft::set(uint64_t bytes, uint64_t peak) {
     peak_ = peak;
   }
   s_.impl_->staged_left += bytes - bytes_;
-  bytes_ = bytes;
+  if (std::exchange(bytes_, bytes) && !bytes) s_.log_wrote();
 }
 
 uint64_t Txn::record_bound() const {
@@ -4836,6 +4854,8 @@ uint64_t Txn::record_bound() const {
   }
   return n;
 }
+void Store::log_wrote() { impl_->log_wrote(); }
+bool Store::log_settles() const { return (impl_->log_changes || impl_->log_taken) && !impl_->failed; }
 bool Store::has_room(const Need& n) const { return impl_->may_enter(n); }
 rt::Task<Need> Store::need(const Txn& txn) {
   Impl& m = *impl_;

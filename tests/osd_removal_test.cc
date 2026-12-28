@@ -871,6 +871,7 @@ TEST_F(LogRoomTest, SaysThatALogTakesTheRoom) {
       t.log = m->ack_type & net::kRepBehindLog;
       return t;
     };
+    co_await r.sleep_for(10ms);  // (the end of a log counts for a moment, also with room)
     const Told usual = told();
     EXPECT_GT(usual.room, kPeerWrite);
     EXPECT_FALSE(usual.log);
@@ -884,6 +885,7 @@ TEST_F(LogRoomTest, SaysThatALogTakesTheRoom) {
       EXPECT_EQ(told().room, 0u);
       EXPECT_TRUE(told().log);
     }
+    co_await r.sleep_for(10ms);
     EXPECT_FALSE(told().log);
     const int n = co_await fill();
     EXPECT_EQ(told().room, 0u);
@@ -903,6 +905,90 @@ TEST_F(LogRoomTest, SaysThatALogTakesTheRoom) {
     EXPECT_TRUE(co_await until([&] { return OsdTest::log_waits(*osd); })) << state();
     EXPECT_EQ(told().room, 0u);
     EXPECT_TRUE(told().log);
+  });
+}
+
+// A log goes in on a store that is some 95 % full, and until the next checkpoint the store looks
+// full. A write that gets an answer (FULL_FORCE) comes right then, and another one has waited
+// for the log at a primary whose replica we are: neither gets ENOSPC. That has an end by itself.
+// (One transaction: a log that takes several goes in only with more room than that, or waits.)
+TEST_F(LogRoomTest, AfterALogNoWriteIsRefused) {
+  constexpr int entries = 1500, removed = 11;
+  store_size = 256 << 20;
+  log_size = 64 << 20;
+  run([&]() -> rt::Task<void> {
+    spg_t other(pg_t(1, pg.pool()));
+    change_and_apply({1, 0}, 1, [&](OSDMap::Incremental& i) {
+      i.new_pg_upmap[other.pgid] = {0};
+      i.new_primary_temp[other.pgid] = 0;
+    });
+    OsdTest::event(*osd, other, std::make_shared<PGPeeringEvent>(
+                                    now(), now(), NullEvt(), true,
+                                    new PGCreateInfo(other, now(), history(now()), PastIntervals(), false)));
+    log_from_primary(entries);
+    EXPECT_TRUE(co_await until([&] {
+      return entries_on_disk() == size_t(entries) && osd->find_pg(other) && osd->find_pg(other)->ps().is_active();
+    }));
+    const int n = co_await fill();
+    for (int i = 0; i < std::min(n, removed); ++i) {
+      store::Txn t;
+      t.remove(ghobject_t(mine(i)));
+      EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+    }
+    co_await osd->store().checkpoint();
+    change_and_apply({1}, 1);
+    change_and_apply({1, 0}, 1);
+    co_await r.sleep_for(50ms);
+    co_await osd->store().checkpoint();
+    const double before = osd->store().fullness();
+    // What the primary hears, each time it asks.
+    PeerRoom<int> at_primary;
+    auto hears = [&] {
+      auto q = ceph::make_message<MOSDRepOp>(osd_reqid_t(), pg_shard_t(1), pg, hobject_t(), CEPH_OSD_FLAG_ONDISK, now(),
+                                             now(), 0, eversion_t());
+      auto m = ceph::make_message<MOSDRepOpReply>(q.get(), pg_shard_t(0), 0, now(), now(), CEPH_OSD_FLAG_ONDISK);
+      osd->find_pg(pg)->set_room(*m);
+      const auto t = rt::Clock::now();
+      at_primary.told(1, m->result, t, m->ack_type & net::kRepBehindLog);
+      return at_primary.check(1, 8192, false, false, t, 1s);
+    };
+    auto newest = [&] {  // the new log is in: its names have this epoch
+      auto on = osd->store().lookup(ghobject_t(pg.make_pgmeta_oid()));
+      ceph::bufferlist b;
+      return on && osd->store().omap_get(*on, eversion_t(now(), entries).get_key_name(), &b);
+    };
+    log_from_primary(entries);
+    bool waited = false;
+    for (const auto t0 = rt::Clock::now(); !newest() && !waited && rt::Clock::now() - t0 < 10s;) {
+      waited = OsdTest::log_waits(*osd);
+      co_await r.sleep_for(200us);
+    }
+    const double after = osd->store().fullness();
+    std::cerr << removed << " removed: " << before << " full, then " << after << (waited ? ", the log waits" : "") << "\n";
+    EXPECT_FALSE(waited);
+    EXPECT_LT(before, 0.97);
+    EXPECT_GE(after, 0.97) << "this tests nothing";
+    auto conn = client();
+    auto m = ceph::make_message<MOSDOp>(0, 1, hobject_t(object_t("w"), "", CEPH_NOSNAP, 1, pg.pool(), ""), other, now(),
+                                        CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_FULL_FORCE, 0);
+    m->ops.resize(1);
+    m->ops[0].op.op = CEPH_OSD_OP_WRITEFULL;
+    m->ops[0].op.extent.length = 4096;
+    m->ops[0].indata.append(std::string(4096, 'w'));
+    OsdTest::op(*osd, conn, std::move(m));
+    using Go = PeerRoom<int>::Go;
+    Go go = hears();
+    const auto t0 = rt::Clock::now();
+    while (go == Go::kBehindLog && rt::Clock::now() - t0 < 10s) {
+      co_await r.sleep_for(1ms);
+      go = hears();
+    }
+    EXPECT_EQ(go, Go::kYes) << "refused for the log";
+    EXPECT_LT(rt::Clock::now() - t0, 3s);
+    EXPECT_TRUE(co_await until([&] { return osd->stats().ops == 1; }, 5s));
+    EXPECT_TRUE(osd->store().lookup(ghobject_t(hobject_t(object_t("w"), "", CEPH_NOSNAP, 1, pg.pool(), "")))) << "refused";
+    EXPECT_TRUE(co_await until([&] { return !osd->store().log_settles(); }, 3s)) << "for ever";
+    conn.reset();
   });
 }
 
@@ -1029,7 +1115,7 @@ TEST_F(TurnsTest, NoneInThePgWhoseLogWaits) {
 // ENOSPC for that: not a large one, nor one whose client gets an answer (the MDS's, with
 // FULL_FORCE, and exec(), which is sent as a read). They go once there is room. Without a log
 // they are refused at once, and with one after some time.
-enum class Sent { kLarge, kForced, kExec };
+enum class Sent { kLarge, kForced, kExec, kUsual };
 class BehindLogTest : public TurnsTest, public ::testing::WithParamInterface<Sent> {
  protected:
   // osd.1 says how much room it has.
@@ -1044,7 +1130,7 @@ class BehindLogTest : public TurnsTest, public ::testing::WithParamInterface<Sen
   hobject_t object(const std::string& name) { return hobject_t(object_t(name), "", CEPH_NOSNAP, pg.ps(), pg.pool(), ""); }
   void send(const std::string& name) {
     if (!conn) conn = client();
-    const unsigned flags = GetParam() == Sent::kLarge    ? CEPH_OSD_FLAG_WRITE
+    const unsigned flags = GetParam() == Sent::kLarge || GetParam() == Sent::kUsual ? CEPH_OSD_FLAG_WRITE
                            : GetParam() == Sent::kForced ? CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_FULL_FORCE
                                                          : CEPH_OSD_FLAG_READ;
     auto m = ceph::make_message<MOSDOp>(0, ++tid, object(name), pg, now(), flags, 0);
@@ -1071,6 +1157,9 @@ class BehindLogTest : public TurnsTest, public ::testing::WithParamInterface<Sen
   uint64_t little() const { return GetParam() == Sent::kLarge ? 1 << 20 : 0; }
 };
 INSTANTIATE_TEST_SUITE_P(Write, BehindLogTest, ::testing::Values(Sent::kLarge, Sent::kForced, Sent::kExec));
+class BehindLogStopTest : public BehindLogTest {};
+INSTANTIATE_TEST_SUITE_P(Write, BehindLogStopTest,
+                         ::testing::Values(Sent::kLarge, Sent::kForced, Sent::kExec, Sent::kUsual));
 TEST_P(BehindLogTest, WaitsAndGoes) {
   store_size = 256 << 20;
   run([&]() -> rt::Task<void> {
@@ -1125,7 +1214,7 @@ TEST_P(BehindLogTest, LargeGoesInTheEnd) {
   conn.reset();
 }
 // The OSD stops: so does what waits, or it would go on with an OSD that is no more.
-TEST_P(BehindLogTest, TheOsdStops) {
+TEST_P(BehindLogStopTest, TheOsdStops) {
   store_size = 256 << 20;
   run([&]() -> rt::Task<void> {
     both_ours(spg_t(pg_t(1, pg.pool())));

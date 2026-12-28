@@ -791,6 +791,72 @@ TEST_F(StagedTest, WhatStaysCountsToo) {
   });
 }
 
+// Until a checkpoint has taken in what a log wrote, the store says so: whether the log went in,
+// was refused or was given up, and also if a checkpoint runs already as it ends. No commit comes
+// after it, so the store has to see to the end by itself.
+enum class LogEnds { kIn, kRefused, kGivenUp, kBesideCheckpoint, kStoreCloses };
+class SettlesTest : public StagedTest, public ::testing::WithParamInterface<LogEnds> {};
+INSTANTIATE_TEST_SUITE_P(Log, SettlesTest,
+                         ::testing::Values(LogEnds::kIn, LogEnds::kRefused, LogEnds::kGivenUp, LogEnds::kBesideCheckpoint,
+                                           LogEnds::kStoreCloses));
+TEST_P(SettlesTest, UntilTheCheckpoint) {
+  opts.idle_ckpt_ms = 0;  // (nor does that one help)
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    EXPECT_FALSE(s->log_settles());
+    const double up_to = GetParam() == LogEnds::kRefused ? 0.93 : 0.6;
+    for (int i = 0; s->fullness() < up_to; ++i) {
+      Txn t;
+      t.write(obj("fill" + std::to_string(i)), 0, bl(std::string(1 << 20, 'f')));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    EXPECT_FALSE(s->log_settles()) << "for data that is no log";
+    Staged how = staged();
+    how.try_whole = false;
+    int steps = 0;
+    bool checkpoint = false;
+    how.after_commit = [&] {
+      EXPECT_FALSE(s->log_settles()) << "(it still counts itself)";
+      if (++steps == 3 && GetParam() == LogEnds::kBesideCheckpoint)
+        rt::spawn_fn([&]() -> rt::Task<void> {
+          co_await s->checkpoint();
+          checkpoint = true;
+        });
+      return GetParam() != LogEnds::kGivenUp || steps < 4;
+    };
+    const int r = co_await store::commit_staged(*s, log_txn(3000, 0, 3000, "log"), how);
+    EXPECT_EQ(r, GetParam() == LogEnds::kRefused ? -ENOSPC : GetParam() == LogEnds::kGivenUp ? -ECANCELED : 0);
+    EXPECT_GT(steps, 2);
+    EXPECT_TRUE(s->log_settles());
+    const double after = s->fullness();
+    if (GetParam() != LogEnds::kStoreCloses) {
+      const auto t0 = rt::Clock::now();
+      while (s->log_settles() && rt::Clock::now() - t0 < std::chrono::seconds(5))
+        co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+      EXPECT_FALSE(s->log_settles()) << "for ever";
+      // (Far from full it can be a little more than before: the new pages are half empty.)
+      EXPECT_LT(s->fullness(), after + 0.02);
+      const double settled = s->fullness();
+      co_await s->checkpoint();
+      EXPECT_NEAR(s->fullness(), settled, 0.002) << "it was not all taken in";
+      if (GetParam() == LogEnds::kBesideCheckpoint) { EXPECT_TRUE(checkpoint); }
+    }
+    co_await s->close();
+  });
+}
+TEST_F(StagedTest, NothingSettlesOnAStoreWithRoom) {
+  opts.log_size = 64 << 20;  // (it does not fill that, which would need a checkpoint)
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    const uint64_t before = s->stats().checkpoints;
+    EXPECT_EQ(co_await store::commit_staged(*s, log_txn(1000, 0, 1000, "log"), staged()), 0);
+    co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(20));
+    EXPECT_FALSE(s->log_settles());
+    EXPECT_EQ(s->stats().checkpoints, before) << "each PG log would cost one";
+    co_await s->close();
+  });
+}
+
 // The PG's log is written again for the next interval, and then the PG goes, all while
 // the first is still written: each gives back what it counted, once. So does one for
 // which there is no room, and one that is no log.

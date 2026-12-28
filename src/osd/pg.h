@@ -166,6 +166,9 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void tell_room();  // the primary, if that is another OSD
   void set_room(MOSDRepOpReply& r);  // what there is here for this PG's writes
   rt::Task<void> wait_for_peers();  // for an ack, a while, or until the writes are cancelled
+  void wake_writes() {
+    if (auto e = std::move(repop_acked_)) e->set();
+  }
   // How many log entries the next write trims.
   uint64_t log_to_trim() const;
   // As a backfill target: what the primary has more than we.
@@ -454,9 +457,6 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   PeerRoom<pg_shard_t> peer_room_;
   std::shared_ptr<rt::Event> repop_acked_;  // or a place in the line is free
   void ask_for_room(pg_shard_t peer);
-  void wake_writes() {
-    if (auto e = std::move(repop_acked_)) e->set();
-  }
   std::string last_state_;
 };
 

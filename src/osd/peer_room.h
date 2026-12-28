@@ -298,8 +298,8 @@ class PeerRoom {
 
   // May a write of `size` bytes go to p? full: in the OSD map. dropped: without
   // room the client gets no answer. That has to wait until the map says so too:
-  // from it the client hears when to send the write again. waited: for so long it has heard
-  // kBehindLog.
+  // from it the client hears when to send the write again. waited: so long ago
+  // it came to the OSD.
   Go check(const Peer& p, uint64_t size, bool full, bool dropped, Time now, Time::duration waited = {}) const {
     auto it = peers_.find(p);
     static const State none;
