@@ -5026,6 +5026,197 @@ TEST_F(StoreTest, ClonesGiveBackWhatNoneUses) {
   });
 }
 
+// Inline writes, 64 KiB of them for each call of `put`, and then no two free
+// blocks next to each other: more data than one record takes inline goes to
+// the data region, so two-block writes behind them use up every longer run.
+template <typename Put>
+rt::Task<void> inline_into_single_blocks(Store& s, Put put) {
+  const uint64_t blocks = s.stats().data_bytes_total / 4096;
+  uint64_t n = 0;
+  for (int rc = 0; rc == 0;) {  // fill it
+    Txn t;
+    for (int k = 0; k < 64; ++k) t.write(obj("f" + std::to_string(n + k)), 0, bl(std::string(4096, 'f')));
+    rc = co_await s.commit(std::move(t));
+    if (rc == 0) n += 64;
+    else EXPECT_EQ(rc, -ENOSPC);
+  }
+  EXPECT_GT(n, blocks / 2);
+  for (uint64_t i = 0; i < n; i += 64) {  // every other one goes
+    Txn t;
+    for (uint64_t k = i; k < i + 64; k += 2) t.remove(obj("f" + std::to_string(k)));
+    EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+  }
+  co_await s.checkpoint();  // the frees take effect
+  const auto before = s.stats();
+  for (int i = 0; i < 40 && s.stats().split_writes == before.split_writes; ++i) {
+    Txn t;
+    put(t, i);
+    for (int k = 0; k < 32; ++k)
+      t.write(obj("p" + std::to_string(i) + "." + std::to_string(k)), 0, bl(std::string(8192, 'p')));
+    const int rc = co_await s.commit(std::move(t));
+    EXPECT_EQ(rc, 0) << i << ": " << s.failure();
+    if (rc) co_return;
+  }
+  EXPECT_GT(s.stats().split_writes, before.split_writes);  // so there is no longer run
+  EXPECT_EQ(s.stats().checkpoints, before.checkpoints);    // and the inline data is in the log
+}
+
+std::string mixed(size_t n, unsigned seed) {
+  std::string v(n, 0);
+  for (size_t i = 0; i < n; ++i) v[i] = char('a' + (i * 7919 + i / 4096 + seed) % 26);
+  return v;
+}
+
+// A checkpoint moves inline writes of several blocks into single free ones. It
+// used to fail with "no space for the index", and the store with it (#117).
+TEST_F(StoreTest, InlineWritesMoveIntoSingleBlocks) {
+  opts.inline_max = 64 << 10;
+  opts.verify_reads = true;
+  opts.cache_bytes = 0;
+  for (const size_t len : {size_t(4096), size_t(4097), size_t(8192), size_t(12000), size_t(64 << 10)}) {
+    SCOPED_TRACE(len);
+    std::map<std::string, std::string> want;
+    auto check = [&](Store& s) -> rt::Task<void> {
+      for (auto& [n, v] : want) EXPECT_TRUE(co_await read_all(s, obj(n)) == v) << n;
+      EXPECT_EQ(co_await read_all(s, obj("f1")), std::string(4096, 'f'));
+      co_await fsck_clean(s);
+    };
+    run([&]() -> rt::Task<void> {
+      EXPECT_EQ(co_await Store::mkfs(path, 24 << 20, opts), 0);
+      auto s = co_await open();
+      const size_t each = (len + 4095) / 4096;
+      co_await inline_into_single_blocks(*s, [&](Txn& t, int i) {
+        for (size_t k = 0; k < 16 / each; ++k) {
+          const auto n = "i" + std::to_string(i) + "." + std::to_string(k);
+          t.write(obj(n), 0, bl(want[n] = mixed(len, unsigned(i * 16 + k))));
+        }
+        // (What is left of the 64 KiB, so that the two-block writes find none.)
+        for (size_t k = 16 / each * each; k < 16; ++k) t.write(obj("r" + std::to_string(k)), 0, bl("rest"));
+      });
+      co_await s->checkpoint();
+      EXPECT_EQ(s->failure(), "");
+      if (len > 4096) EXPECT_GT(s->stats().split_moves, 0u);
+      else EXPECT_EQ(s->stats().split_moves, 0u);
+      co_await check(*s);
+      Txn t;  // it goes on
+      t.write(obj("after"), 0, bl(want["after"] = "x"));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0) << s->failure();
+      // crash: no close
+    });
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      if (!s) co_return;
+      co_await check(*s);
+      Txn t;  // the parts give their blocks back
+      for (auto& [n, v] : want) t.remove(obj(n));
+      want.clear();
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0) << s->failure();
+      co_await s->checkpoint();
+      co_await check(*s);
+      co_await s->close();
+    });
+  }
+}
+
+// The same for writes that clones share, of which later writes and truncates
+// have left only parts, and for one that is all written over.
+TEST_F(StoreTest, SharedInlineWritesMoveIntoSingleBlocks) {
+  opts.inline_max = 16 << 10;
+  opts.verify_reads = true;
+  opts.cache_bytes = 0;
+  std::map<std::string, std::string> want;
+  auto check = [&](Store& s) -> rt::Task<void> {
+    for (auto& [n, v] : want) EXPECT_TRUE(co_await read_all(s, obj(n)) == v) << n;
+    co_await fsck_clean(s);
+  };
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 24 << 20, opts), 0);
+    auto s = co_await open();
+    co_await inline_into_single_blocks(*s, [&](Txn& t, int i) {
+      for (int k = 0; k < 4; ++k) {
+        const auto n = "i" + std::to_string(i) + "." + std::to_string(k);
+        t.write(obj(n), 0, bl(want[n] = mixed(16 << 10, unsigned(i * 4 + k))));
+      }
+    });
+    auto commit = [&](Txn t) -> rt::Task<void> {
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0) << s->failure();
+    };
+    Txn c;
+    c.clone(obj("i0.0"), obj("c0"));
+    c.clone(obj("i0.0"), obj("c1"));
+    c.clone_range(ghobject_t(obj("i0.1")), ghobject_t(obj("c2")), 5000, 6000, 100);
+    co_await commit(std::move(c));
+    want["c0"] = want["c1"] = want["i0.0"];
+    want["c2"] = std::string(100, '\0') + want["i0.1"].substr(5000, 6000);
+    Txn w;
+    w.write(obj("i0.0"), 6000, bl(std::string(3000, 'W')));  // within its blocks 1 and 2
+    w.truncate(obj("c1"), 4097);
+    w.truncate(obj("i0.2"), 1);
+    w.write(obj("i0.3"), 0, bl(std::string(16 << 10, 'O')));
+    co_await commit(std::move(w));
+    want["i0.0"].replace(6000, 3000, 3000, 'W');
+    want["c1"].resize(4097);
+    want["i0.2"].resize(1);
+    want["i0.3"] = std::string(16 << 10, 'O');
+    co_await s->checkpoint();
+    EXPECT_EQ(s->failure(), "");
+    EXPECT_GT(s->stats().split_moves, 0u);
+    co_await check(*s);
+    Txn d;  // what the others share stays
+    d.remove(obj("i0.0"));
+    d.remove(obj("c0"));
+    co_await commit(std::move(d));
+    want.erase("i0.0");
+    want.erase("c0");
+    co_await s->checkpoint();
+    co_await check(*s);
+    // crash: no close
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    if (!s) co_return;
+    co_await check(*s);
+    co_await s->close();
+  });
+}
+
+// A write of which one block is bad, moved in parts: that block stays bad (no
+// new checksum makes it good), and the others can still be read.
+TEST_F(StoreTest, BadInlineDataMovedInPartsStaysBad) {
+  opts.inline_max = 16 << 10;
+  opts.verify_reads = true;
+  opts.cache_bytes = 0;
+  const std::string v = mixed(16 << 10, 3);
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 24 << 20, opts), 0);
+    auto s = co_await open();
+    co_await inline_into_single_blocks(*s, [&](Txn& t, int i) {
+      for (int k = 0; k < 4; ++k) t.write(obj("i" + std::to_string(i) + "." + std::to_string(k)), 0, bl(v));
+    });
+    s->inject_data_error(obj("i0.0"), Store::ReadFault::kBadData, opts.read_retries + 1);  // (its first block)
+    co_await s->checkpoint();
+    EXPECT_EQ(s->failure(), "");
+    EXPECT_GT(s->stats().split_moves, 0u);
+    // crash: no close
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    if (!s) co_return;
+    ceph::bufferlist b;
+    EXPECT_EQ(co_await s->read(obj("i0.0"), 0, 4096, &b), -EIO);
+    b.clear();
+    EXPECT_EQ(co_await s->read(obj("i0.0"), 4096, 12 << 10, &b), 0);
+    EXPECT_TRUE(str(b) == v.substr(4096));
+    EXPECT_TRUE(co_await read_all(*s, obj("i0.1")) == v);
+    Txn t;  // a repair
+    t.write(obj("i0.0"), 0, bl(v.substr(0, 4096)));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    EXPECT_TRUE(co_await read_all(*s, obj("i0.0")) == v);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
 // Data stays right on a store kept nearly full, where the holes in old
 // extents are written again at once: with clones, writes of any size and
 // place, checkpoints under way, inline data, and crashes.
@@ -5040,7 +5231,8 @@ TEST_F(StoreTest, ReusedHolesMatchModel) {
   const size_t kMax = 1 << 20;
   size_t refused = 0, done = 0;
   double fullest = 0;
-  for (int round = 0; round < 6; ++round)
+  bool failed = false;  // the store: what comes after it says nothing
+  for (int round = 0; round < 6 && !failed; ++round)
     run([&]() -> rt::Task<void> {
       if (round == 0) EXPECT_EQ(co_await Store::mkfs(path, 14 << 20, opts), 0);
       opts.inline_max = round % 4 == 3 ? 8192 : 0;
@@ -5093,13 +5285,21 @@ TEST_F(StoreTest, ReusedHolesMatchModel) {
           else model.erase(to_name);
           ++done;
         } else {
-          EXPECT_EQ(rc, -ENOSPC);
-          ++refused;
-          Txn u;  // make room
-          const auto victim = std::next(model.begin(), rnd(model.size()));
-          u.remove(obj(victim->first));
-          EXPECT_EQ(co_await s->commit(std::move(u)), 0);
-          model.erase(victim);
+          int now = rc;
+          if (rc == -ENOSPC && !model.empty()) {
+            ++refused;
+            Txn u;  // make room
+            const auto victim = std::next(model.begin(), rnd(model.size()));
+            u.remove(obj(victim->first));
+            now = co_await s->commit(std::move(u));
+            model.erase(victim);
+          }
+          if (now != 0) {
+            ADD_FAILURE() << "round " << round << ", commit " << i << ": " << rc << ", then " << now
+                          << "; the store: " << (s->failure().empty() ? "has not failed" : s->failure());
+            failed = true;
+            co_return;
+          }
         }
         fullest = std::max(fullest, s->stats().used_ratio());
         if (rnd(16) == 0 && !model.empty()) {

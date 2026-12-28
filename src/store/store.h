@@ -392,6 +392,7 @@ struct StoreStats {
   uint64_t replayed_records = 0;
   uint64_t flushes = 0;
   uint64_t split_writes = 0;  // writes put in pieces: no free run was long enough
+  uint64_t split_moves = 0;   // and inline writes, when a checkpoint moved them
   uint64_t log_waits = 0, log_wait_us = 0;  // commits that waited for a checkpoint, and how long
   uint64_t memory_waits = 0;                // ... as the changes took too much memory
 
@@ -571,6 +572,8 @@ class Store {
   // device.
   rt::Task<void> close();
   StoreStats stats() const;
+  // Why the store takes no commits any more (they return -EIO). Empty: it does.
+  const std::string& failure() const;
   // Reads one block of the disk, which no cache has: does it answer?
   rt::Task<bool> probe();
   // The largest Txn::record_bound() that commit() takes for sure; for more it
