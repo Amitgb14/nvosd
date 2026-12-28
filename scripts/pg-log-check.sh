@@ -728,8 +728,9 @@ if [[ $WHAT == all || $WHAT == fullout ]]; then
 fi
 if [[ $WHAT == all || $WHAT == small ]]; then
   # The fill first, while the core has few PGs: what clients leave free goes by their number.
-  # Then, while osd.$X is down, 128 PGs come, 16 on each core. Their logs of 440 entries are
-  # some 0.95 MiB each. Those of its fullest core have to wait.
+  # Then, while osd.$X is down, 128 PGs come, 16 on each core, with 140 entries each. It misses all
+  # the objects, so an entry takes up to 7 KiB (three times the name), and a log is just below
+  # 1 MiB: the OSD writes it in one transaction. Those of its fullest core have to wait.
   full_core small stop
   c osd pool create $SMALL 128 128 replicated nv --autoscale-mode=off >/dev/null 2>&1
   c osd pool set $SMALL size 3 >/dev/null 2>&1; c osd pool set $SMALL min_size 1 >/dev/null 2>&1
@@ -741,13 +742,17 @@ if [[ $WHAT == all || $WHAT == small ]]; then
   done < <(timeout 60 podman exec nvosd-mon python3 -I /tmp/pg-log-check.py $SMALL pgs k 1000)
   ((${#keys[@]} >= 12)) || fail "small: only ${#keys[@]} PGs on the core"
   IFS=, ; all_keys="${keys[*]}"; unset IFS
-  each=440
+  each=140
   timeout 280 podman exec nvosd-mon python3 -I /tmp/pg-log-check.py $SMALL make small $((each * ${#keys[@]})) "$all_keys" || fail "small: writes"
   start "$X"
-  within 60 "small: no log had to wait, so this shows nothing" said 'no room for a PG log of up to [0-9]* KiB'
+  # (Of 1 MiB and more it says MiB.)
+  within 60 "small: no log below 1 MiB had to wait, so this shows nothing" said "pg $small\\.[0-9a-f]*: no room for a PG log of up to [0-9]* KiB"
   sleep 15
   all_up small
-  n=$(grep -c 'no room for a PG log of up to [0-9]* KiB' "build/osd$X.log")
+  waited=$(grep -o "pg $small\.[0-9a-f]*: no room for a PG log of up to [0-9]* [KM]iB" "build/osd$X.log")
+  n=$(wc -l <<<"$waited")
+  ! grep -q "pg $small\.[0-9a-f]*: a PG log of .*in several transactions" "build/osd$X.log" || fail "small: a log of 1 MiB or more"
+  awk '$(NF) != "KiB" || $(NF-1) < 800 { bad = 1 } END { exit bad }' <<<"$waited" || fail "small: not just below 1 MiB: $waited"
   filled free || fail "small: deletes"
   for ((i = 0; i < 180; ++i)); do
     all_up small
