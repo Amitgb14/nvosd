@@ -179,6 +179,7 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
   publish_stats_to_osd();
   auto finish = [&](bool done) {
     scrub_active_ = false;
+    scrub_counts_.reset();
     end_scrub_range();
     ps_.state_clear(PG_STATE_SCRUBBING | PG_STATE_DEEP_SCRUB | PG_STATE_REPAIR);
     if (!done) publish_stats_to_osd();
@@ -190,6 +191,9 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
   std::vector<pg_shard_t> shards(ps_.get_acting_recovery_backfill().begin(),
                                  ps_.get_acting_recovery_backfill().end());
   uint64_t shallow_errors = 0, deep_errors = 0, fixed = 0, later = 0, objects = 0;
+  // Nobody knows how large the objects were that mark_unfound_lost gave up. So
+  // count them all, as Ceph's scrub does.
+  scrub_counts_ = ps_.get_info().stats.stats_invalid ? std::optional(ObjectCount()) : std::nullopt;
   for (hobject_t start = pg_begin; start < pg_end;) {
     hobject_t end;
     const auto names = co_await store.list(start, pg_end, kScrubChunk, &end);
@@ -249,6 +253,10 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
     std::set<hobject_t> all;
     for (auto& [s, m] : maps)
       for (auto& [o, so] : m.objects) all.insert(o);
+    if (scrub_counts_) {
+      for (auto& [o, so] : maps[whoami_].objects) scrub_counts_->add(o, so.size, so.attrs.count(kWhiteoutAttr));
+      scrub_counts_->to = end;
+    }
     for (auto& o : all) {
       ++objects;
       std::map<pg_shard_t, Signature> sigs;
@@ -318,6 +326,11 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
         }
         st.last_scrub_duration = std::max<double>(1, double(now - t0));
         auto& sum = st.stats.sum;
+        if (scrub_counts_) {
+          sum.num_objects = scrub_counts_->objects;
+          sum.num_bytes = scrub_counts_->bytes;
+          st.stats_invalid = false;
+        }
         sum.num_shallow_scrub_errors = repair ? 0 : shallow_errors;
         sum.num_deep_scrub_errors = repair ? 0 : deep_errors;
         if (repair && left) sum.num_shallow_scrub_errors = left;
