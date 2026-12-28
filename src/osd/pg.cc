@@ -279,6 +279,8 @@ void PG::do_peering_event(PGPeeringEventRef evt, PeeringCtx& ctx) {
   ldout(osd_.cct(), 10) << "handling " << evt->get_desc() << dendl;
   link_before_merge(*evt);
   ps_.handle_event(evt, &ctx);
+  if (const auto* n = dynamic_cast<const MNotifyRec*>(evt->evt.get())) late_asked_.heard(n->from);
+  recover_if_found();
   if (const auto* n = dynamic_cast<const MNotifyRec*>(evt->evt.get());
       n && !n->notify.info.dne() && ps_.get_osdmap()->is_up(n->from.osd) && stray_orders_.owed(ps_, n->from)) {
     // (One that starts speaks before it is up: nothing would reach it yet.)
@@ -505,7 +507,7 @@ void PG::on_change(ObjectStore::Transaction&) {
   cancel_repops();
   cancel_recovery();
   written_bytes_.clear();
-  asked_late_.clear();
+  late_asked_.clear();
   late_.clear();
   osd_.pg_interval_change(pgid_);
 }

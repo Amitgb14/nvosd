@@ -383,7 +383,13 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   bool can_recover(const hobject_t& oid) const {
     return !ps_.get_missing_loc().is_unfound(oid) || !late_sources(oid).empty();
   }
-  std::map<hobject_t, std::set<pg_shard_t>> asked_late_;
+  LateAsked late_asked_;
+  // Recovery stopped with objects unfound, and now there is an OSD to ask.
+  void recover_if_found();
+  // The log entry that gives oid up, at `need`, is not yet on every OSD of the PG.
+  bool being_given_up(eversion_t need) const;
+  // Those that a command would give up, and the versions they are missing at.
+  std::vector<std::pair<hobject_t, eversion_t>> unfound_objects() const;
   // If oid is being reverted: tells PeeringState who has the older copy.
   void find_reverted(const hobject_t& oid);
   void find_all_reverted();

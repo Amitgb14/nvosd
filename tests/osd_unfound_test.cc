@@ -266,6 +266,15 @@ TEST(MarkUnfound, ReplicaThatDidNotKnow) {
     }
   }
 }
+// Two batches, of which one is on its way.
+TEST(MarkUnfound, NothingIsRevertedBeforeAllHaveTheEntry) {
+  std::vector<std::pair<hobject_t, eversion_t>> l{{obj("a"), at(6, 1)}, {obj("b"), at(6, 2)}, {obj("c"), at(6, 3)}};
+  auto e = lost_entries(true, l, at(8, 40), 9, utime_t(), [](auto&) { return at(5, 1); });
+  EXPECT_FALSE(gives_up(e, at(8, 40)));
+  for (version_t v = 41; v <= 43; ++v) EXPECT_TRUE(gives_up(e, at(9, v))) << v;
+  EXPECT_FALSE(gives_up(e, at(9, 44)));
+  EXPECT_FALSE(gives_up({}, at(9, 41)));  // only the question
+}
 // A backfill target misses only what backfill has passed.
 TEST(MarkUnfound, BackfillTargetGetsItLater) {
   Pg pg;
@@ -302,6 +311,29 @@ TEST(LateOsd, AskedForWhatBackfillHasNotReached) {
   EXPECT_EQ(not_backfilled(o[0], P, peers), std::set<pg_shard_t>());
   peers[C].history.epoch_created = 0;  // does not know the PG
   EXPECT_EQ(not_backfilled(o[2], P, peers), std::set<pg_shard_t>());
+}
+// It is asked once; and again when it was down, but not before it says what it has.
+TEST(LateOsd, AskedAgainAfterItWasDown) {
+  const auto o = obj("a"), p = obj("b");
+  const std::set<pg_shard_t> all{A, B}, none;
+  LateAsked l;
+  EXPECT_EQ(l.left(o, all), all);
+  l.asked(o, A);
+  EXPECT_EQ(l.left(o, all), std::set<pg_shard_t>({B}));
+  EXPECT_EQ(l.left(p, all), all);
+  l.down(A);
+  EXPECT_EQ(l.left(p, all), std::set<pg_shard_t>({B}));
+  l.heard(B);
+  EXPECT_EQ(l.left(o, {A}), none);
+  l.heard(A);
+  EXPECT_EQ(l.left(o, all), all);
+  l.asked(o, A), l.asked(o, B);
+  EXPECT_EQ(l.left(o, all), none);
+  l.recovered(o);  // and lost again
+  EXPECT_EQ(l.left(o, all), all);
+  l.asked(o, A), l.down(B);
+  l.clear();
+  EXPECT_EQ(l.left(o, all), all);
 }
 TEST(LateOsd, OnlyTheRightVersionIsTaken) {
   const auto want = at(6, 30);

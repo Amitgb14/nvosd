@@ -575,7 +575,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
       // is unfound when nobody else has it.
       auto drop = [&](pg_shard_t from) {
         if (!ps_.get_missing_loc().get_locations(oid).count(from)) {
-          asked_late_[oid].insert(from);
+          late_asked_.asked(oid, from);
         } else {
           ps_.force_object_missing(from, oid, need);
           find_reverted(oid);
@@ -654,7 +654,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
   if (const auto on = osd->store().lookup(oid)) st.num_bytes_recovered = on->size;
   ps_.object_recovered(oid, st);
   read_errors_.recovered(oid);
-  asked_late_.erase(oid);
+  late_asked_.recovered(oid);
   osd->object_readable(pgid_, oid);  // the ops held for it
   co_return 0;
 }
@@ -667,18 +667,36 @@ std::set<pg_shard_t> PG::late_sources(const hobject_t& oid) const {
   if (!ps_.get_missing_loc().needs_recovery(oid, &need) ||
       reverts_to(ps_.get_pg_log().get_log(), oid, need))
     return {};
-  auto s = not_backfilled(oid, whoami_, ps_.get_peer_info());
-  const auto asked = asked_late_.find(oid);
-  std::erase_if(s, [&](const pg_shard_t& p) {
-    return !ps_.get_osdmap()->is_up(p.osd) || (asked != asked_late_.end() && asked->second.count(p));
-  });
+  auto s = late_asked_.left(oid, not_backfilled(oid, whoami_, ps_.get_peer_info()));
+  std::erase_if(s, [&](const pg_shard_t& p) { return !ps_.get_osdmap()->is_up(p.osd); });
   return s;
+}
+
+// PeeringState starts recovery again only for an OSD whose log has an object.
+void PG::recover_if_found() {
+  if (deleted_ || !ps_.is_primary() || !ps_.is_active() || !ps_.is_recovery_unfound() || recovery_runs_ ||
+      recoverable_objects().empty())
+    return;
+  const epoch_t e = get_osdmap_epoch();
+  queue_event(std::make_shared<PGPeeringEvent>(e, e, PeeringState::DoRecovery()));
+}
+
+bool PG::being_given_up(eversion_t need) const {
+  return std::any_of(repops_.begin(), repops_.end(),
+                     [&](auto& r) { return r.second->gives_up && gives_up(r.second->lost, need); });
+}
+
+std::vector<std::pair<hobject_t, eversion_t>> PG::unfound_objects() const {
+  std::vector<std::pair<hobject_t, eversion_t>> v;
+  for (auto& [oid, item] : ps_.get_missing_loc().get_needs_recovery())
+    if (ps_.get_missing_loc().is_unfound(oid) && !being_given_up(item.need)) v.emplace_back(oid, item.need);
+  return v;
 }
 
 void PG::find_reverted(const hobject_t& oid) {
   eversion_t need;
   const auto& loc = ps_.get_missing_loc();
-  if (!loc.is_unfound(oid) || !loc.needs_recovery(oid, &need)) return;
+  if (!loc.is_unfound(oid) || !loc.needs_recovery(oid, &need) || being_given_up(need)) return;
   const auto to = reverts_to(ps_.get_pg_log().get_log(), oid, need);
   if (!to) return;
   auto s = revert_sources(oid, *to, ps_.get_peer_missing());
@@ -707,7 +725,8 @@ void PG::say_late() {
 void PG::check_recovery_sources(const OSDMapRef& map) {
   auto down = [&](int osd) { return !map->is_up(osd); };
   replies_.cancel_pulls(down);
-  for (auto& [oid, s] : asked_late_) std::erase_if(s, [&](const pg_shard_t& p) { return down(p.osd); });
+  for (auto& [s, info] : ps_.get_peer_info())
+    if (down(s.osd)) late_asked_.down(s);
 }
 
 ceph::ref_t<MOSDPGUpdateLogMissing> PG::make_give_up(const Repop& r, pg_shard_t to) const {
@@ -767,10 +786,11 @@ rt::Task<CommandAnswer> PG::mark_unfound_lost(std::string mode) {
     s.state = pg_state_string(ps_.get_state());
     if (s.active) {
       find_all_reverted();
-      s.unfound = ps_.get_num_unfound();
-      s.all_asked = ps_.all_unfound_are_queried_or_lost(ps_.get_osdmap());
-      for (auto& [oid, item] : ps_.get_missing_loc().get_needs_recovery())
-        if (s.all_asked && ps_.get_missing_loc().is_unfound(oid)) s.all_asked = late_sources(oid).empty();
+      const auto unfound = unfound_objects();
+      s.unfound = unfound.size();
+      s.all_asked = ps_.all_unfound_are_queried_or_lost(ps_.get_osdmap()) &&
+                    std::all_of(unfound.begin(), unfound.end(), [&](auto& o) { return late_sources(o.first).empty(); });
+      if (!s.all_asked) recover_if_found();  // asks those that are up
     }
     return refuse_mark(mode, s);
   };
@@ -797,9 +817,7 @@ rt::Task<CommandAnswer> PG::mark_unfound_lost(std::string mode) {
   }
   if (auto a = refuse()) co_return *a;  // (they may have been found)
 
-  std::vector<std::pair<hobject_t, eversion_t>> lost;
-  for (auto& [oid, item] : ps_.get_missing_loc().get_needs_recovery())
-    if (ps_.get_missing_loc().is_unfound(oid)) lost.emplace_back(oid, item.need);
+  const auto lost = unfound_objects();
   const std::string n = std::to_string(lost.size());
   for (size_t i = 0; i < lost.size(); i += kLostAtOnce) {
     std::vector<std::pair<hobject_t, eversion_t>> now;
@@ -815,9 +833,9 @@ rt::Task<CommandAnswer> PG::mark_unfound_lost(std::string mode) {
       std::cerr << "pg " << pgid_ << ": " << e.soid << " at " << e.prior_version << " is given up: "
                 << (e.is_lost_revert() ? "back to " + stringify(e.reverting_to) : std::string("deleted")) << std::endl;
     auto r = submit_lost(std::move(entries));
-    for (auto& [oid, need] : now) find_reverted(oid);
     co_await r->done.wait();
     if (!*alive || r->result < 0) co_return changed;
+    for (auto& [oid, need] : now) find_reverted(oid);
     publish_stats_to_osd();
     if (ps_.is_recovery_unfound()) {
       const epoch_t e = get_osdmap_epoch();

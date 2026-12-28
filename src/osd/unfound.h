@@ -105,6 +105,14 @@ inline std::optional<eversion_t> reverts_to(const PGLog::IndexedLog& log, const 
   return e.reverting_to;
 }
 
+// Whether one of these entries is an object's at `need`. While they are on their way to
+// the PG's OSDs nothing is to be reverted: if we did, and died, and nobody else had the
+// entry, it would be divergent. Then our copy, which is not missing any more, is removed
+// (PGLog::_merge_object_divergent_entries()), and with it perhaps the last older one.
+inline bool gives_up(const LogEntries& entries, eversion_t need) {
+  return !entries.empty() && entries.front().version <= need && need <= entries.back().version;
+}
+
 // Who has the copy that a revert goes back to.
 inline std::set<pg_shard_t> revert_sources(const hobject_t& oid, eversion_t to,
                                            const std::map<pg_shard_t, pg_missing_t>& peers) {
@@ -124,6 +132,32 @@ inline std::set<pg_shard_t> not_backfilled(const hobject_t& oid, pg_shard_t me,
     if (shard != me && !info.dne() && !info.is_empty() && info.last_backfill < oid) s.insert(shard);
   return s;
 }
+
+// Which of those are left to ask, in an interval of the PG.
+class LateAsked {
+ public:
+  void asked(const hobject_t& oid, pg_shard_t s) { asked_[oid].insert(s); }
+  void recovered(const hobject_t& oid) { asked_.erase(oid); }
+  void clear() { asked_.clear(), silent_.clear(); }
+  // It can come back with other objects, or without the PG: what we know of it is
+  // of no use until it speaks again, and then it is asked again.
+  void down(pg_shard_t s) {
+    silent_.insert(s);
+    for (auto& [oid, a] : asked_) a.erase(s);
+  }
+  void heard(pg_shard_t s) { silent_.erase(s); }
+  std::set<pg_shard_t> left(const hobject_t& oid, std::set<pg_shard_t> of) const {
+    const auto a = asked_.find(oid);
+    std::erase_if(of, [&](const pg_shard_t& s) {
+      return silent_.count(s) || (a != asked_.end() && a->second.count(s));
+    });
+    return of;
+  }
+
+ private:
+  std::map<hobject_t, std::set<pg_shard_t>> asked_;
+  std::set<pg_shard_t> silent_;
+};
 
 // Whether a copy that says nothing of itself but its attributes is the one at
 // `want`: a version is given once in a PG, so equal versions are equal objects.
