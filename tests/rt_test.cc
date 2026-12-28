@@ -343,6 +343,144 @@ TEST(Reactor, PostFromAnotherThread) {
   EXPECT_EQ(got, 5050);
 }
 
+// defer(): after the tasks ready now, in order, also what a deferred function
+// defers; then the tasks they made ready. A task that keeps yielding does not
+// hold it back.
+TEST(Reactor, DeferredRunsAfterThePassesTasks) {
+  for (bool poll : {false, true}) {
+    Reactor r(ReactorOptions{.poll = poll});
+    std::string s;
+    spawn_fn([&]() -> Task<void> {
+      co_await r.yield();
+      s += "a";
+      r.defer([&] { s += "1"; });
+      r.defer([&] {
+        s += "2";
+        r.defer([&] { s += "3"; });
+      });
+      co_await r.yield();
+      s += "c";
+    });
+    spawn_fn([&]() -> Task<void> {
+      co_await r.yield();
+      s += "b";
+      co_await r.yield();
+      s += "d";
+    });
+    bool spinning = true;
+    int deferred = 0;
+    spawn_fn([&]() -> Task<void> {
+      while (spinning) co_await r.yield();
+    });
+    spawn_fn([&]() -> Task<void> {
+      co_await r.yield();
+      co_await r.yield();
+      co_await r.yield();
+      r.defer([&] { ++deferred; });
+      co_await r.yield();
+      EXPECT_EQ(deferred, 1);
+      spinning = false;
+    });
+    r.run();
+    EXPECT_EQ(s.substr(0, 7), "ab123cd") << "poll " << poll;
+    EXPECT_EQ(deferred, 1);
+  }
+}
+
+// What a task defers just before stop() runs before run() returns; so does
+// what a posted function defers, in the pass that runs it.
+TEST(Reactor, DeferredRunsBeforeRunReturns) {
+  Reactor r;
+  int n = 0;
+  spawn_fn([&]() -> Task<void> {
+    co_await r.yield();
+    r.defer([&] { ++n; });
+    r.stop();
+  });
+  r.run();
+  EXPECT_EQ(n, 1);
+
+  r.keep_alive(true);
+  std::string s;
+  std::thread t([&] {
+    r.post([&] {
+      s += "p";
+      r.defer([&] { s += "d"; });
+    });
+    r.post([&] { s += "q"; });
+    r.post([&] { r.stop(); });
+  });
+  r.run();
+  t.join();
+  EXPECT_EQ(s, "pqd");
+}
+
+// A reactor on its own thread, running until stopped.
+struct OtherReactor {
+  std::atomic<Reactor*> r{nullptr};
+  std::thread t;
+  OtherReactor() {
+    t = std::thread([this] {
+      Reactor own;
+      own.keep_alive(true);
+      r = &own;
+      own.run();
+    });
+    while (!r) std::this_thread::yield();
+  }
+  ~OtherReactor() {
+    r.load()->post([r = r.load()] { r->stop(); });
+    t.join();
+  }
+};
+
+// post_batched() from a running reactor: what one round hands to another
+// reactor goes in one post(), in order, also around a plain post() there;
+// and before run() returns.
+TEST(Reactor, PostBatchedHandsARoundOverInOnePost) {
+  std::vector<int> got;  // on b's thread until b stops
+  uint64_t posts = 0, at_end = 0;
+  {
+    OtherReactor ob;
+    Reactor& b = *ob.r;
+    Reactor a;
+    const uint64_t p0 = b.posts();
+    spawn_fn([&]() -> Task<void> {
+      co_await a.yield();
+      for (int i = 0; i < 100; ++i) b.post_batched([&got, i] { got.push_back(i); });
+      b.post([&got] { got.push_back(100); });
+      b.post_batched([&got] { got.push_back(101); });
+      co_await a.yield();
+      posts = b.posts() - p0;
+      b.post_batched([&got] { got.push_back(102); });
+      a.stop();
+    });
+    a.run();
+    at_end = b.posts() - p0;
+  }
+  EXPECT_EQ(posts, 3u);  // the hundred, the plain one, the last
+  EXPECT_EQ(at_end, 4u);
+  ASSERT_EQ(got.size(), 103u);
+  for (int i = 0; i < 103; ++i) EXPECT_EQ(got[i], i);
+}
+
+// Off a running reactor, post_batched() posts at once.
+TEST(Reactor, PostBatchedOffAReactorPostsAtOnce) {
+  OtherReactor ob;
+  Reactor& b = *ob.r;
+  std::atomic<int> ran{0};
+  const uint64_t p0 = b.posts();
+  std::thread([&] { b.post_batched([&] { ++ran; }); }).join();
+  EXPECT_EQ(b.posts() - p0, 1u);
+  {
+    Reactor a;  // made here, not running: nothing waits for its run()
+    b.post_batched([&] { ++ran; });
+    EXPECT_EQ(b.posts() - p0, 2u);
+  }
+  for (int i = 0; i < 1000 && ran < 2; ++i) std::this_thread::sleep_for(1ms);
+  EXPECT_EQ(ran, 2);
+}
+
 // An fd that io_submit refuses: the task gets the error in the same run(),
 // also when nothing else is left to do, and when stop() was called.
 TEST(Reactor, RefusedIoResumesBeforeRunReturns) {

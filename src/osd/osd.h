@@ -170,7 +170,11 @@ class Osd {
   // On the core's reactor: stop the PGs, close the store.
   rt::Task<void> stop();
   // Run fn on this core's reactor (any thread).
-  void post(std::function<void()> fn) { reactor_.post(std::move(fn)); }
+  // From another core: with the others it posts to this one in its round.
+  void post(std::function<void()> fn) { reactor_.post_batched(std::move(fn)); }
+  // Into this core's queue before returning (after what this thread's core
+  // has handed it).
+  void post_at_once(std::function<void()> fn) { reactor_.post(std::move(fn)); }
   unsigned shard() const { return shard_; }
 
   bool is_up() const { return up_; }

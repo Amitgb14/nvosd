@@ -224,10 +224,15 @@ Msgr2Conn::~Msgr2Conn() = default;
 void Msgr2Conn::close() {
   // (No reactor on this thread: the reactors are stopped, at exit.)
   if (auto* cur = rt::Reactor::current_or_null(); cur && cur != r_) {
-    r_->post([self = shared_from_this()] { self->close(); });
+    r_->post_batched([self = shared_from_this()] { self->close(); });
     return;
   }
   if (closed_) return;
+  // What was sent before goes out first, as it would have at once.
+  if (kick_queued_) {
+    kick_queued_ = false;  // (write_queued() may close)
+    write_queued();
+  }
   closed_ = true;
   stream_.close();
   outq_.clear();
@@ -823,7 +828,7 @@ rt::Task<void> Msgr2Conn::run() {
 void Msgr2Conn::send(ceph::ref_t<Message> m) {
   if (closed_) return;
   if (auto* cur = rt::Reactor::current_or_null(); cur && cur != r_) {
-    r_->post([self = shared_from_this(), m = std::move(m)]() mutable { self->send(std::move(m)); });
+    r_->post_batched([self = shared_from_this(), m = std::move(m)]() mutable { self->send(std::move(m)); });
     return;
   }
   transmit(m.get(), ++out_seq_);
@@ -867,9 +872,29 @@ void Msgr2Conn::transmit(Message* m, uint64_t seq) {
   if (g_send_stats_on) g_send_stats.write_us += us_since(t0);
 }
 
-// Send queued frames: straight from the caller while the socket takes them
-// (the usual case), else by the flush task once it is writable again.
+// Send queued frames once the tasks ready in this pass of the reactor have
+// run: what they queue for this connection goes out in one write. (On
+// another thread, as at exit, at once.)
 void Msgr2Conn::kick() {
+  if (closed_) return;
+  // Counted now, not when written: the limits on what clients have queued
+  // look at it before the next message is read, in this round.
+  queue_changed();
+  if (writing_ || kick_queued_) return;
+  if (rt::Reactor::current_or_null() != r_) {
+    write_queued();
+    return;
+  }
+  kick_queued_ = true;
+  r_->defer([self = shared_from_this()] {
+    self->kick_queued_ = false;
+    self->write_queued();
+  });
+}
+
+// Straight from here while the socket takes them (the usual case), else by
+// the flush task once it is writable again.
+void Msgr2Conn::write_queued() {
   if (closed_) return;
   if (writing_) {
     queue_changed();
@@ -880,9 +905,11 @@ void Msgr2Conn::kick() {
     return;
   }
   try {
+    ++writes_;
     if (g_send_stats_on) g_send_stats.writes++;
-    if (stream_.try_write(outq_)) return;
+    const bool all = stream_.try_write(outq_);
     queue_changed();
+    if (all) return;
   } catch (const std::exception& e) {
     ldout(srv_.cct_, 1) << "write failed: " << e.what() << dendl;
     close();
@@ -904,6 +931,7 @@ rt::Task<void> Msgr2Conn::flush() {
       // once.)
       co_await stream_.wait_writable();
       if (closed_) break;
+      ++writes_;
       if (g_send_stats_on) g_send_stats.writes++;
       stream_.try_write(outq_);
       queue_changed();

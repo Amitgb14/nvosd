@@ -647,6 +647,8 @@ class FreeRuns {
 }  // namespace
 
 thread_local CommitProf g_commit_prof;
+thread_local ReadProf g_read_prof;
+bool g_store_prof_on = getenv("NVOSD_LAT") != nullptr;
 
 struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   std::string path;
@@ -931,7 +933,11 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         if (f->second.fault == ReadFault::kError) rc = -EIO;
         if (f->second.left > 0 && --f->second.left == 0) data_faults.erase(f);
       }
-    if (rc == 0 && check && !blocks_good(e, u.first, u.n, buf)) rc = -EILSEQ;
+    if (rc == 0 && check) {
+      const auto c0 = g_store_prof_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+      if (!blocks_good(e, u.first, u.n, buf)) rc = -EILSEQ;
+      if (g_store_prof_on) g_read_prof.check_ns += (std::chrono::steady_clock::now() - c0).count();
+    }
     if (rc == 0) {
       if (tries) ++reread_ok;
       return 0;
@@ -2040,7 +2046,13 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     auto self = shared_from_this();
     while (durable.value() < written.value()) {
       uint64_t target = written.value();
-      if (co_await device_flush() < 0) {
+      const auto f0 = std::chrono::steady_clock::now();
+      const int fr = co_await device_flush();
+      if (g_store_prof_on) {
+        ++g_commit_prof.flushes;
+        g_commit_prof.flush_ns += (std::chrono::steady_clock::now() - f0).count();
+      }
+      if (fr < 0) {
         fail_store();
         break;
       }
@@ -3037,6 +3049,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // Record(s) and data in parallel, neighbours in one write.
   static rt::Task<void> write_group(Impl* s, std::shared_ptr<Group> g) {
     auto self = s->shared_from_this();
+    const auto w0 = std::chrono::steady_clock::now();
     auto& w = g->writes;
     std::sort(w.begin(), w.end(), [](auto& a, auto& b) { return a.second < b.second; });
     auto io = [](Impl* s, Group* g, size_t i, size_t j) -> rt::Task<void> {
@@ -3053,6 +3066,10 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       rt::spawn(io(s, g.get(), i, j));
     }
     co_await g->wg.wait();
+    if (g_store_prof_on) {
+      ++g_commit_prof.groups;
+      g_commit_prof.group_write_ns += (std::chrono::steady_clock::now() - w0).count();
+    }
     if (g->err < 0) {
       s->fail_store();  // the index already has the change; stop accepting writes
       co_return;
@@ -3377,6 +3394,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     else if (first) rt::spawn(seal_soon(shared_from_this(), g));
     // (Commits wait in the order they came, so they are acked in it.)
     co_await durable.wait_for(lsn + 1);
+    if (g_store_prof_on) g_commit_prof.durable_ns += (std::chrono::steady_clock::now() - pt3).count();
     if (failed) co_return -EIO;
     maybe_checkpoint();
     co_return 0;
@@ -3707,6 +3725,10 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       }
     }
     if (use_cache) cache_misses += miss.size();
+    if (use_cache && g_store_prof_on) {
+      g_read_prof.hits += units.size() - miss.size();
+      g_read_prof.misses += miss.size();
+    }
     for (size_t i = 0; i < miss.size();) {
       std::vector<ceph::bufferptr> got(miss.size() - i);
       rt::WaitGroup wg;
@@ -3720,7 +3742,9 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         rt::spawn(read_unit(this, &o, &pc, check, &got[j - i], &wg, &err));
       }
       most_reads = std::max<uint64_t>(most_reads, j - i);
+      const auto d0 = std::chrono::steady_clock::now();
       co_await wg.wait();
+      if (use_cache && g_store_prof_on) g_read_prof.disk_ns += (std::chrono::steady_clock::now() - d0).count();
       if (err) co_return err;
       for (size_t k = i; k < j; ++k) {
         ceph::bufferptr& b = got[k - i];
@@ -3801,19 +3825,33 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     return true;
   }
 
+  // Counts a read's time in g_read_prof, however it ends.
+  struct ProfRead {
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    ~ProfRead() {
+      ++g_read_prof.n;
+      g_read_prof.total_ns += (std::chrono::steady_clock::now() - t0).count();
+    }
+  };
   rt::Task<int> read(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
+    std::optional<ProfRead> prof;
+    if (g_store_prof_on) prof.emplace();
+    auto since = [](std::chrono::steady_clock::time_point t) { return uint64_t((std::chrono::steady_clock::now() - t).count()); };
     // Data not on disk yet: wait for it (commits complete in lsn order),
     // then look again, as the object may have changed meanwhile.
     OnodeRef found;
     auto find = [&] { found = index.find(o); };
     for (;;) {
+      const auto w0 = std::chrono::steady_clock::now();
       if (auto u = unwritten.find(o); u != unwritten.end()) {
         if (lost(o)) co_return -EIO;
         co_await written.wait_for(u->second + 1);
+        if (prof) ++g_read_prof.unwritten_waits, g_read_prof.unwritten_ns += since(w0);
       } else if (read_ready(find)) {
         break;
       } else {
         co_await index.read(find);
+        if (prof) ++g_read_prof.index_reads, g_read_prof.index_ns += since(w0);
       }
     }
     if (!found) co_return -ENOENT;
