@@ -1,0 +1,311 @@
+#!/usr/bin/env bash
+# Objects that no OSD in reach has (docs/DESIGN.md, "Unfound objects"), on a test
+# cluster of three nvosd OSDs (quickstart.sh --size 3), in a pool with one PG:
+#   late      the one OSD that has them comes back too late for its log: it is taken for
+#             backfill, the primary says so with both bounds, and gets them from its disk
+#   revert    mark_unfound_lost revert: refused while an OSD is left to ask; then the older
+#             copies are back, a new object is gone,
+#             snapshots are right, waiting ops are answered; the lost OSD comes back
+#   older     all three are there, and the new copies nowhere: a revert takes the older one
+#             of the primary or of a replica, whoever has it on its disk; where both lost
+#             it, the object stays unfound, and the next revert deletes it
+#   delete    the same with delete; and a deep scrub puts the PG's stats right
+#   replica   a replica hangs in the middle of a revert, and is marked down
+#   primary   the primary is killed as soon as the command is answered
+#   back      the OSD that has them comes back as the command runs: they are all as
+#             they were, or all reverted
+#   commands  what mark_unfound_lost answers without unfound objects, to nonsense, and to a
+#             client that may not
+#   old       a replica is of a build that does not know the command (OLD_OSD=...): refused,
+#             and nothing is changed; not in `all` without OLD_OSD
+# After each: all copies are the same (deep scrub). About five minutes.
+#   scripts/unfound-check.sh [STEP|all]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+WHAT=${1:-all}
+STEPS=(commands late revert older delete replica primary back)
+[[ -z ${OLD_OSD:-} ]] || STEPS+=(old)
+[[ " ${STEPS[*]} all " == *" $WHAT "* ]] || { sed -n '2,27p' "$0"; exit 2; }
+POOL=nvunfound N=6 T=$(mktemp -d)
+STORE=build/nvosd/tools/store/nvosd-store
+D=${NVOSD_CLUSTER:-build/cluster}
+c() { timeout 60 podman exec nvosd-mon ceph "$@"; }
+fail() { echo "FAIL $*"; tail -n 5 "$T"/* 2>/dev/null || true; exit 1; }
+ok() { echo "ok   $*"; }
+py() { timeout 100 podman exec nvosd-mon python3 -I /tmp/unfound-check.py $POOL "$@"; }
+read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
+[[ ${#OSDS[@]} == 3 ]] || fail "need exactly 3 nvosd OSDs (found: ${OSDS[*]:-none})"
+pid() { cat "build/osd$1.pid" 2>/dev/null; }
+alive() { kill -0 "$(pid "$1")" 2>/dev/null; }
+# A log of 20 entries: 21 writes, and an OSD comes back too late.
+start() {
+  scripts/test-cluster.sh nvosd-start "$1" --osd-heartbeat-interval 1 --osd-heartbeat-grace 6 \
+    --osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1 >/dev/null || fail "osd.$1 did not start"
+}
+stop() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; }
+kill9() { local p; p=$(pid "$1"); kill -9 "$p"; while kill -0 "$p" 2>/dev/null; do sleep 0.1; done; }
+own_reporters=$(c config get mon mon_osd_min_down_reporters)
+clean_up() {
+  for o in "${OSDS[@]}"; do kill -CONT "$(pid "$o")"; c osd primary-affinity "$o" 1; done
+  c config set mon mon_osd_min_down_reporters "$own_reporters"
+  c auth del client.nvunfound
+  c osd pool rm $POOL $POOL --yes-i-really-really-mean-it
+  for o in "${OSDS[@]}"; do alive "$o" || scripts/test-cluster.sh nvosd-start "$o"; done
+  rm -rf "$T"
+} >/dev/null 2>&1
+trap clean_up EXIT
+until_() {  # until_ SECONDS WHAT COMMAND...
+  local n=$(($1 * 2)) what=$2
+  shift 2
+  for ((; n > 0; n--)); do "$@" && return 0; sleep 0.5; done
+  fail "not in time: $what"
+}
+# pg FIELD...: of the PG, as reported since the last change of its interval.
+pg() {
+  c pg ls-by-pool $POOL -f json 2>/dev/null | python3 -I -c '
+import json, sys
+p = json.load(sys.stdin)["pg_stats"][0]
+f = {"state": p["state"], "acting": ",".join(map(str, p["acting"])), "unfound": p["stat_sum"]["num_objects_unfound"],
+     "scrubbed": p["last_deep_scrub_stamp"], "errors": p["stat_sum"]["num_scrub_errors"], "invalid": p["stats_invalid"],
+     "count": "%d %d" % (p["stat_sum"]["num_objects"], p["stat_sum"]["num_bytes"])}
+print(*[f[x] for x in sys.argv[1:]])' "$@"
+}
+# is ACTING STATE UNFOUND: just now, not from before a restart.
+is() { local s; s=$(pg acting unfound state) || return 1; [[ $s =~ ^$1\ $3\ $2$ ]]; }
+osd_up() { c osd dump | grep -q "^osd.$1 $2 "; }
+clean() { is "[0-9]+,[0-9]+,[0-9]+" "active\+clean" 0; }
+said() { grep -qE -- "$2" "build/osd$1.log"; }
+mark() {  # mark MODE: again while the PG peers (the monitor tells us of that late)
+  local r
+  for _ in $(seq 40); do
+    r=0
+    c pg "$PG" mark_unfound_lost "$1" >"$T/mark" 2>&1 || r=$?
+    grep -q "EBUSY.*try again" "$T/mark" || return $r
+    sleep 0.5
+  done
+  return $r
+}
+# The same everywhere, by a deep scrub, which also counts the objects anew.
+same() {
+  until_ 60 "active+clean ($(pg state acting unfound))" clean
+  local t; t=$(pg scrubbed)
+  c pg deep-scrub "$PG" >/dev/null 2>&1
+  scrubbed() { [[ $(pg scrubbed) != "$t" && $(pg state) == active+clean ]]; }
+  until_ 60 "deep scrub" scrubbed
+  [[ $(pg errors) == 0 ]] || fail "$(pg errors) scrub errors"
+}
+podman cp scripts/unfound-check.py nvosd-mon:/tmp/unfound-check.py
+c config set mon mon_osd_min_down_reporters 1
+
+# A new pool. P: its primary; R, L: the others.
+fresh() {
+  for o in "${OSDS[@]}"; do alive "$o" || start "$o"; done
+  c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1 || true
+  c osd pool create $POOL 1 1 replicated nv --autoscale-mode=off >/dev/null 2>&1
+  c osd pool set $POOL size 3 >/dev/null 2>&1
+  c osd pool set $POOL min_size 1 >/dev/null 2>&1
+  until_ 60 "a new pool" clean
+  read -r P R L <<<"$(pg acting | tr , ' ')"
+  PG=$(c osd map $POOL x -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["pgid"])')
+  ID=${PG%%.*}
+}
+# The objects are written, and written again without osd.P, while R and L are there. Then R
+# loses the new ones, as if its disk had lost them (its log says that it has them), and L
+# goes away. So P has the older ones and knows of the new; they are on osd.L alone.
+lose() {
+  fresh
+  py put old $N || fail "writes"
+  stop "$P"
+  until_ 40 "osd.$R as the primary" is "$R,$L" ".*active.*" 0
+  py put new $N || fail "writes"
+  stop "$R"
+  until_ 40 "osd.$L alone" is "$L" ".*active.*" 0
+  local o s n=0
+  while read -r _ o s _; do
+    [[ $o == lost* ]] || continue
+    "$STORE" "$D/osd/$R/block" rm "$ID" "$o" "$s" >/dev/null || fail "rm of $o"
+    n=$((n + 1))
+  done <<<"$("$STORE" "$D/osd/$R/block" list "$ID")"
+  ((n == 2 * N + 1)) || fail "$n objects and clones on osd.$R (want $((2 * N + 1)))"
+  start "$R"
+  until_ 40 "osd.$L and osd.$R" is "$R,$L" ".*active.*" 0
+  stop "$L"
+  start "$P"
+  until_ 60 "$((N + 1)) unfound objects ($(pg state acting unfound))" is "$P,$R" ".*active.*recovery_unfound.*" $((N + 1))
+}
+give_up_l() { c osd lost "$L" --yes-i-really-mean-it >/dev/null 2>&1 || fail "osd lost"; }
+answered() { grep -q "pg has $((N + 1)) objects unfound and apparently lost marking" "$T/mark" || fail "the answer: $(<"$T/mark")"; }
+waits() {  # waits STATE I: a client in the background, until its ops wait
+  py wait "$1" "$2" >"$T/wait" 2>&1 &
+  W=$!
+  until_ 20 "ops that wait" grep -q waiting "$T/wait"
+}
+
+step_commands() {
+  fresh
+  py put old $N
+  for m in revert delete; do
+    mark $m || fail "$m without unfound objects: $(<"$T/mark")"
+    grep -q "pg has no unfound objects" "$T/mark" || fail "$m: $(<"$T/mark")"
+  done
+  ! mark mark || fail "mode mark"
+  c tell "$PG" mark_unfound_lost revert 2>&1 | grep -q "no unfound" || fail "ceph tell"
+  ! c pg "$ID.77" mark_unfound_lost revert >"$T/mark" 2>&1 || fail "a PG that is not there"
+  c auth get-or-create client.nvunfound mon 'allow r' osd 'allow rwx' >"$T/key"
+  podman cp "$T/key" nvosd-mon:/tmp/nvunfound.key
+  ! c -n client.nvunfound -k /tmp/nvunfound.key tell "$PG" mark_unfound_lost revert >"$T/mark" 2>&1 || fail "without the caps"
+  grep -qE "EACCES|Permission|denied" "$T/mark" || fail "without the caps: $(<"$T/mark")"
+  py see old $N || fail "the objects"
+  ok "mark_unfound_lost without unfound objects, for a PG that is not there, and without the caps"
+}
+step_late() {
+  lose
+  py fill 60 || fail "writes to other objects"
+  waits new 1
+  start "$L"
+  wait $W || fail "the ops that waited"
+  same
+  py see new $N between || fail "the objects"
+  said "$P" "osd.$L came back too late for its log: that ends at [0-9]+'[0-9]+ .* begins at [0-9]+'[0-9]+ .* [0-9]+ objects are unfound" ||
+    fail "osd.$P does not say why"
+  ok "objects of an OSD that came back too late for its log"
+}
+step_revert() {
+  lose
+  ! mark revert || fail "revert with osd.$L only down: $(<"$T/mark")"
+  grep -q "haven't probed all sources" "$T/mark" || fail "revert with osd.$L only down: $(<"$T/mark")"
+  waits old 1
+  give_up_l
+  mark revert || fail "revert: $(<"$T/mark")"
+  answered
+  wait $W || fail "the ops that waited"
+  until_ 40 "nothing unfound" is "$P,$R" ".*active.*" 0
+  py see old $N between || fail "the objects"
+  start "$L"
+  same
+  py see old $N between || fail "the objects with osd.$L"
+  for o in "$P" "$R"; do stop "$o"; done
+  until_ 60 "osd.$L alone" is "$L" ".*active.*" 0
+  py see old $N between || fail "the objects on osd.$L"
+  ok "revert, and the lost OSD is back"
+}
+rm_on() {  # rm_on OSD I...: the heads lost<I> go from its disk
+  local o=$1 i
+  shift
+  for i; do "$STORE" "$D/osd/$o/block" rm "$ID" "lost$i" >/dev/null || fail "rm of lost$i on osd.$o"; done
+}
+step_older() {
+  fresh
+  py put old $N || fail "writes"
+  stop "$P"
+  stop "$R"
+  until_ 40 "osd.$L alone" is "$L" ".*active.*" 0
+  py put new $N || fail "writes"
+  stop "$L"
+  local o s
+  while read -r _ o s _; do
+    [[ $o != lost* ]] || "$STORE" "$D/osd/$L/block" rm "$ID" "$o" "$s" >/dev/null || fail "rm of $o"
+  done <<<"$("$STORE" "$D/osd/$L/block" list "$ID")"
+  rm_on "$P" 0 1 4
+  rm_on "$R" 3 4
+  start "$L"
+  start "$P"
+  start "$R"
+  until_ 60 "unfound objects ($(pg state acting unfound))" is "$P,$R,$L" ".*active.*recovery_unfound.*" $((N + 1))
+  mark revert || fail "revert: $(<"$T/mark")"
+  answered
+  until_ 40 "lost4 alone unfound ($(pg state unfound))" is "$P,$R,$L" ".*active.*recovery_unfound.*" 1
+  mark revert || fail "the second revert: $(<"$T/mark")"
+  grep -q "pg has 1 objects unfound" "$T/mark" || fail "the second revert: $(<"$T/mark")"
+  same
+  py see old $N without=4 || fail "the objects"
+  ok "older copies of the primary, of a replica, and of nobody"
+}
+step_delete() {
+  lose
+  give_up_l
+  waits gone 2
+  mark delete || fail "delete: $(<"$T/mark")"
+  answered
+  wait $W || fail "the ops that waited"
+  py see gone $N || fail "the objects"
+  start "$L"
+  same
+  py see gone $N || fail "the objects with osd.$L"
+  py fill 7
+  [[ $(pg invalid) == False ]] || fail "the stats are not valid after a scrub"
+  counted() { [[ $(pg count) == "$(py count)" ]]; }
+  until_ 20 "the stats: $(pg count), and there are $(py count)" counted
+  ok "delete, and the stats are right"
+}
+step_replica() {
+  lose
+  give_up_l
+  kill -STOP "$(pid "$R")"
+  mark revert &
+  local m=$!
+  until_ 40 "osd.$R down" osd_up "$R" down
+  wait $m || true  # (an error, as osd.R did not answer; or it was sent again)
+  kill -CONT "$(pid "$R")"
+  until_ 60 "osd.$R again" is "$P,$R" ".*active.*" "[0-9]+"
+  mark revert || fail "revert, again: $(<"$T/mark")"
+  until_ 40 "nothing unfound" is "$P,$R" ".*active.*" 0
+  py see old $N between || fail "the objects"
+  start "$L"
+  same
+  ok "a replica that hangs in the middle"
+}
+step_primary() {
+  lose
+  give_up_l
+  mark revert || fail "revert: $(<"$T/mark")"
+  kill9 "$P"
+  answered
+  start "$P"
+  until_ 60 "nothing unfound" is "$P,$R" ".*active.*" 0
+  py see old $N between || fail "the objects"
+  start "$L"
+  same
+  py see old $N between || fail "the objects with osd.$L"
+  ok "the primary killed right after the answer"
+}
+step_back() {
+  lose
+  give_up_l
+  start "$L" &
+  local s=$! r=0
+  sleep 0.$((RANDOM % 9))
+  mark revert || r=$?
+  wait $s
+  same
+  if py see new $N between >"$T/new" 2>&1; then ok "osd.$L came just then: it was in time (the command: $r)"
+  else
+    py see old $N between || fail "the objects are neither"
+    ok "osd.$L came just then: reverted before (the command: $r)"
+  fi
+}
+step_old() {
+  lose
+  give_up_l
+  stop "$R"
+  NVOSD_OSD=$OLD_OSD start "$R"
+  until_ 60 "unfound objects with the old build" is "$P,$R" ".*active.*recovery_unfound.*" $((N + 1))
+  ! mark revert || fail "revert with an old build: $(<"$T/mark")"
+  grep -q "no answer from osd.$R" "$T/mark" || fail "revert with an old build: $(<"$T/mark")"
+  is "$P,$R" ".*active.*" $((N + 1)) || fail "something changed"
+  py fill 3 || fail "writes after it"
+  stop "$R"
+  start "$R"
+  until_ 60 "the new build" is "$P,$R" ".*active.*recovery_unfound.*" $((N + 1))
+  mark delete || fail "delete: $(<"$T/mark")"
+  # Now with the old build: what is left to do is Ceph's usual recovery of a deletion.
+  start "$L"
+  same
+  py see gone $N || fail "the objects"
+  ok "refused with an old build in the PG"
+}
+for o in "${OSDS[@]}"; do stop "$o"; start "$o"; done
+for s in "${STEPS[@]}"; do
+  [[ $WHAT != all && $WHAT != "$s" ]] || "step_$s"
+done
+echo "unfound check passed"
