@@ -30,7 +30,7 @@ cd "$(dirname "$0")/.."
 WHAT=${1:-all}
 STEPS=(commands late revert older delete replica primary early again back)
 [[ -z ${OLD_OSD:-} ]] || STEPS+=(old)
-[[ " ${STEPS[*]} all " == *" $WHAT "* ]] || { sed -n '2,30p' "$0"; exit 2; }
+[[ " ${STEPS[*]} all " == *" $WHAT "* ]] || { sed -n '2,27p' "$0"; exit 2; }
 POOL=nvunfound N=6 T=$(mktemp -d)
 STORE=build/nvosd/tools/store/nvosd-store
 D=${NVOSD_CLUSTER:-build/cluster}
