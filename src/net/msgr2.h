@@ -72,6 +72,24 @@ class CephConnection : public Connection {
   entity_addr_t socket_addr_;
 };
 
+// A client's op is under way on its connection for as long as there is one of these:
+// from when it is read until its answer is queued there, on the connection's core.
+// Not until it is answered on the core of its PG: the answers of one round come over
+// together, and the first of them must see that the others are to come.
+class OpUnderWay {
+ public:
+  explicit OpUnderWay(std::shared_ptr<std::atomic<int>> n) : n_(std::move(n)) { n_->fetch_add(1, std::memory_order_relaxed); }
+  ~OpUnderWay() { n_->fetch_sub(1, std::memory_order_relaxed); }
+  OpUnderWay(const OpUnderWay&) = delete;
+  OpUnderWay& operator=(const OpUnderWay&) = delete;
+  // The only one of its connection now. (Any core; those received and not read are
+  // not known here.)
+  bool alone() const { return n_->load(std::memory_order_relaxed) == 1; }
+
+ private:
+  const std::shared_ptr<std::atomic<int>> n_;  // (the connection may go first)
+};
+
 class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
  public:
   // client: we connected (to peer_type at peer_socket_addr); else accepted.
@@ -93,15 +111,25 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
 
   // Queue a message; frames are written in order by one writer task.
   // Any thread: from another reactor's thread, the message is posted to
-  // ours (messages from one thread keep their order).
-  void send(ceph::ref_t<Message> m);
+  // ours (messages from one thread keep their order). op: m is the answer to it.
+  void send(ceph::ref_t<Message> m, std::shared_ptr<OpUnderWay> op = nullptr);
   void close();  // any thread, like send
 
+  // One op of this (limited) connection is under way, and none is received that is not
+  // read: its client waits for this one. On the connection's reactor.
+  bool one_op() const { return ops_->load(std::memory_order_relaxed) == 1 && !more_received(); }
   // It carries a session: what is sent through its OutSession is not lost with it.
   bool lossless() const { return lossless_; }
   // It is limited by the server's ClientLimits (clients that connected to us).
   bool limited() const { return limited_; }
   bool closed() const { return closed_.load(std::memory_order_relaxed); }
+  // From now on what is sent is on the socket when send() returns, as far as the
+  // socket takes it, and not once the ready tasks have run: for other OSDs, which
+  // then work while we go on (a write's copies, before our own commit). From another
+  // core: in its queue at once. Call it on the connection's reactor.
+  void write_at_once() { at_once_.store(true, std::memory_order_relaxed); }
+  // Writes to the socket of queued frames so far (on the connection's reactor).
+  uint64_t writes() const { return writes_; }
   // Higher for a later one, among all of this process. A client opens a new
   // connection only when it has given up the one before.
   uint64_t number() const { return number_; }
@@ -215,7 +243,14 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   bool ack_timer_ = false;
   ceph::bufferlist outq_;
   bool writing_ = false;
-  void kick();
+  uint64_t writes_ = 0;
+  bool kick_queued_ = false;  // a deferred write_queued() is to come
+  std::atomic<bool> at_once_{false};  // write_at_once(); send() reads it on any core
+  // Ops of a limited connection that are read and not answered (OpUnderWay).
+  const std::shared_ptr<std::atomic<int>> ops_ = std::make_shared<std::atomic<int>>(0);
+  bool more_received() const { return stream_.unread() || in_message_; }
+  bool more_to_answer() const;
+  void kick(bool now = false);
   bool limited_ = false;
   bool in_message_ = false;                 // its preamble is here, the rest is not
   ClientBudget::Waiter share_wait_;
@@ -226,6 +261,8 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   };
   std::deque<QueuedNotify> notifies_;       // of a limited connection, not sent yet (or not looked at)
   uint64_t notify_bytes_ = 0;               // theirs
+  void write_queued();
+  bool write_some();
   rt::Reactor* r_;  // the reactor this connection runs on
   std::atomic<bool> closed_{false};
   bool client_ = false;
@@ -248,8 +285,11 @@ struct ClientLimits {
   // send, or without one from it in the middle of a message.
   std::chrono::milliseconds stalled = std::chrono::seconds(60);
 };
-// The message keeps its share until it is freed.
-void hold_share(Message& m, ClientBudget::Share s);
+// The message keeps its share until it is freed; and op, if it is one, until
+// answered(), or until it is freed (dropped, say).
+void hold_share(Message& m, ClientBudget::Share s, std::shared_ptr<OpUnderWay> op = nullptr);
+// For Msgr2Conn::send(), with the answer. (Null if said before.)
+std::shared_ptr<OpUnderWay> answered(Message& m);
 // A message of a limited connection needs so many bytes besides its own size,
 // until it is freed (the reply to a read). To say it again changes nothing.
 void charge_more(Message& m, uint64_t bytes);

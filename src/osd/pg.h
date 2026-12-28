@@ -66,6 +66,7 @@ struct LatHist {
 };
 struct WriteLat {
   LatHist queue, local, replicas, total;  // arrival->submit, submit->commits, arrival->reply
+  LatHist hop;                            // received on the connection's core -> arrival (on the PG's)
   LatHist replica;                        // on replicas: repop received->committed
   LatHist sends, store;                   // primary: sending repops; any PG store commit
   LatHist append_log, translate;          // PeeringState::append_log; Ceph txn -> store txn
@@ -75,6 +76,13 @@ struct WriteLat {
   LatHist rep_rtt, rep_ack, rep_pre, rep_post, rep_total;
   LatHist rep_decode, rep_stats, rep_append, rep_queue, store_submit;  // replica steps; store's sync part
 };
+// Reads (ops that write nothing), with g_lat_enabled: received on the
+// connection's core -> run on the PG's (the hop between them and the wait
+// for the core), run -> reply, and the store's reads in it.
+struct ReadLat {
+  LatHist hop, total, store;
+};
+extern thread_local ReadLat g_read_lat;  // per core
 // The slowest writes' timelines (µs from submit), kept per report.
 struct SlowWrite {
   double total = 0, sent = 0, logged = 0, queued = 0, local = 0, replicas = 0;
