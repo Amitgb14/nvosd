@@ -79,20 +79,23 @@ backfills() { local o; for o in "$@"; do cat "build/osd$o.log"; done | grep -c "
 pids() { local o; for o in "${OSDS[@]}"; do cat "build/osd$o.pid"; done | tr '\n' ' '; }
 write() { R bench 60 write -b 4096 -t 64 --max-objects "$1" --no-cleanup --run-name "$2" >/dev/null || fail "writes"; }
 
-# (No async recovery: osd.$A is to be in acting while it misses objects, and serve some of them.)
+primary_of() { c osd map flags "$1" -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["acting_primary"])'; }
+
+# osd.$A is to be the primary of PGs while it misses objects of them, and serve one: so no async
+# recovery, and no other primary because it misses more than 100 (RECOVER).
+RECOVER=(--osd-async-recovery-min-cost 1000000 --osd-force-auth-primary-missing-objects 1000000)
 recover() {
   local i n= before p
+  for i in $(seq 100); do [[ $(primary_of "seen$i") != "$A" ]] || { n=seen$i; break; }; done
+  [[ $n ]] || fail "norecover: osd.$A is the primary of nothing"
   stop "$A"
   until_true 40 is_down "$A" || fail "osd.$A is not down"
-  for i in $(seq 12); do R put "seen$i" - <scripts/flags-check.sh; done
+  R put "$n" - <scripts/flags-check.sh
   write 3000 while-down
   set_flag norecover
   start "$A"
   stays degraded norecover
-  for i in $(seq 12); do  # one that osd.$A serves, which does not have it
-    [[ $(c osd map flags "seen$i" -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["acting_primary"])') == "$A" ]] && n=seen$i
-  done
-  [[ $n ]] || fail "norecover: osd.$A has none of the objects to read"
+  [[ $(primary_of "$n") == "$A" ]] || fail "norecover: osd.$A does not serve $n, which it misses"
   before=$(degraded)
   timeout 20 podman exec nvosd-mon rados -p flags get "$n" - | cmp -s - scripts/flags-check.sh || fail "norecover: a read waits"
   sleep "$HOLD"
@@ -212,7 +215,7 @@ write 40000 first
 wait_clean "start"
 for s in "${STEPS[@]}"; do
   case $s in
-    norecover) again --osd-async-recovery-min-cost 1000000; wait_clean "$s"; recover ;;
+    norecover) again "${RECOVER[@]}"; wait_clean "$s"; recover ;;
     nobackfill) backfill nobackfill ;;
     norebalance) backfill norebalance; degraded_pgs ;;
     norecover-backfill) backfill norecover ;;
