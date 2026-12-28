@@ -65,6 +65,8 @@ inline bool pg_of(const Message& m, spg_t* pgid) {
     case MSG_OSD_PG_BACKFILL_REMOVE:
     case MSG_OSD_REP_SCRUB:
     case MSG_OSD_REP_SCRUBMAP:
+    case MSG_OSD_PG_UPDATE_LOG_MISSING:
+    case MSG_OSD_PG_UPDATE_LOG_MISSING_REPLY:
       *pgid = static_cast<const MOSDFastDispatchOp&>(m).get_spg();
       return true;
     default:
