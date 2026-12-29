@@ -517,8 +517,8 @@ TEST(Reactor, DeferredRunsBeforeRunReturns) {
     r.post([&] { s += "q"; });
     r.post([&] { r.stop(); });
   });
+  t.join();  // all three are there when r starts, or "p" may get a pass of its own
   r.run();
-  t.join();
   EXPECT_EQ(s, "pqd");
 }
 

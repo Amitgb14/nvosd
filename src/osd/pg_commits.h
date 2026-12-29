@@ -143,6 +143,8 @@ class PgCommits {
     logs_.insert(pg);
     for (auto& n : running_.at(pg)) n.expected.reset();
     bool switched = false, dropped = false;
+    std::optional<store::OldKeys> old_keys;  // once a try has read them
+    how.old_keys = &old_keys;
     std::optional<rt::Clock::time_point> since;  // it waits
     int r;
     for (;;) {
@@ -172,7 +174,7 @@ class PgCommits {
         break;
       }
       first_refusal(pg, bytes, s, w, &since);
-      if (!switched && !dropped) wants_[pg] = store::kOmapTakes * bytes;
+      if (!switched && !dropped) wants_[pg] = Wants(bytes, old_keys.value_or(store::OldKeys()), how.small);
       const Then then = co_await wait(s, pg, w, t, !switched);
       if (then == Then::kStop) {
         r = -ESHUTDOWN;
@@ -198,6 +200,7 @@ class PgCommits {
         how.leave = {};  // it makes the room
         wants_.erase(pg);
         how.small = false;
+        old_keys.reset();  // (another transaction)
         dropped = true;
         if (w.dropped) w.dropped();
         if (w.say) w.say("the PG is removed: its log is not written");
@@ -221,10 +224,14 @@ class PgCommits {
   }
   // The bytes, about, that those which wait will take. Others leave them free, or the room that
   // deletes make would go to clients and recovery, and the log would never have enough.
+  // What each adds in the end, and once what the largest takes meanwhile: they go in one by one.
   uint64_t wanted() const {
-    uint64_t n = 0;
-    for (auto& [pg, bytes] : wants_) n += bytes;
-    return n;
+    uint64_t n = 0, peak = 0;
+    for (auto& [pg, w] : wants_) {
+      n += w.adds;
+      peak = std::max(peak, w.peak);
+    }
+    return n + peak;
   }
   // One of this PG is on its way. What comes behind it must not be announced to the store: the
   // log would have to leave room for it, and once that waits it would hold up the deletes that
@@ -310,7 +317,17 @@ class PgCommits {
 
   std::map<spg_t, std::deque<Waiting>> running_;  // PGs with a large one running: those after it
   std::set<spg_t> logs_;  // PGs with a log running, see log_runs()
-  std::map<spg_t, uint64_t> wants_;  // of those: what they will take, but not while one is written
+  struct Wants {
+    uint64_t adds = 0, peak = 0;
+    Wants() = default;
+    Wants(uint64_t bytes, const store::OldKeys& old, bool small) {
+      const uint64_t all = bytes + old.stay;
+      // (Small ones have no turns: they go in one, and many at once.)
+      adds = small ? store::kOmapTakes * all : store::kOmapKeeps * (all - std::min(all, old.all));
+      peak = store::kOmapTakes * all - adds;
+    }
+  };
+  std::map<spg_t, Wants> wants_;  // of those: what they will take, but not while one is written
   friend struct OsdTest;
   std::map<spg_t, rt::Clock::time_point> refused_;  // PGs whose log waits for room: since when
 };

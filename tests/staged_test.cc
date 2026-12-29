@@ -16,6 +16,7 @@
 #include "osd/PGLog.h"
 #include "osd/peer_room.h"
 #include "osd/pg_commits.h"
+#include "osd/room_line.h"
 #include "osd/short_note.h"
 #include "rt/reactor.h"
 #include "store/ceph_txn.h"
@@ -822,6 +823,336 @@ TEST_F(StagedTest, WhatStaysCountsToo) {
   });
 }
 
+// The same from the moment it counts: before the old keys are read, and in line for its turn.
+TEST_F(StagedTest, WhatStaysCountsBeforeItIsRead) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    auto keys = [](int from, int to) {
+      std::map<std::string, ceph::bufferlist> kv;
+      for (int i = from; i < to; ++i) kv["k" + std::to_string(10000 + i)] = bl(std::string(2000, 'x'));
+      return kv;
+    };
+    for (int i = 0; i < 6000; i += 200) {
+      Txn t;
+      t.omap_setkeys(kMeta, keys(i, i + 200));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    for (bool line : {false, true}) {
+      if (line) co_await s->staged_turn().lock();
+      uint64_t least = UINT64_MAX;
+      bool begun = false;
+      int r = 1;
+      Staged how = staged();
+      how.counts = [&] { least = UINT64_MAX - 1; };
+      how.after_commit = [&] {
+        begun = true;
+        return true;
+      };
+      rt::spawn_fn([&]() -> rt::Task<void> {
+        Txn t;
+        t.omap_setkeys(kMeta, keys(5000, 7000));  // 5000 at least stay
+        r = co_await store::commit_staged(*s, std::move(t), how);
+      });
+      for (int i = 0; i < 100 || !line; ++i) {
+        if (begun || r != 1) break;
+        if (least != UINT64_MAX) least = std::min(least, s->staged_left() + s->staged_unknown());
+        co_await rt::Reactor::current().yield_idle(std::chrono::milliseconds(0));
+      }
+      EXPECT_GT(least, 3u * 7000 * 2000) << (line ? "in line" : "at once");
+      if (line) {
+        co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(50));
+        EXPECT_GT(s->staged_left(), 3u * 7000 * 2000);
+        EXPECT_LT(s->staged_left(), 3u * 7000 * 2200) << "it has read them by now";
+        s->staged_turn().unlock();
+      }
+      while (r == 1) co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+      EXPECT_EQ(r, 0);
+      EXPECT_EQ(s->staged_left(), 0u);
+    }
+    co_await s->close();
+  });
+}
+
+// What one try has read is told, and the next has it from the start: it does not count for the
+// whole store again. (Looked at from inside: with the index in memory nobody else has a turn then.)
+TEST_F(StagedTest, TheNextTryKnowsWhatStays) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    for (int i = 0; i < 6000; i += 200) {
+      std::map<std::string, ceph::bufferlist> kv;
+      for (int k = i; k < i + 200; ++k) kv["k" + std::to_string(10000 + k)] = bl(std::string(2000, 'x'));
+      Txn t;
+      t.omap_setkeys(kMeta, std::move(kv));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    std::optional<store::OldKeys> old_keys;
+    for (bool again : {false, true}) {
+      uint64_t first = 0;
+      Staged how = staged();
+      how.old_keys = &old_keys;
+      how.counts = [&] { first = s->staged_left(); };
+      how.after_commit = [&] { return again; };  // the first try is given up
+      std::map<std::string, ceph::bufferlist> kv;
+      for (int k = 5000; k < 7000; ++k) kv["k" + std::to_string(10000 + k)] = bl(std::string(2000, 'y'));
+      Txn t;
+      t.omap_setkeys(kMeta, std::move(kv));
+      EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), how), again ? 0 : -ECANCELED);
+      EXPECT_TRUE(old_keys.has_value());
+      const store::OldKeys o = old_keys.value_or(store::OldKeys());
+      EXPECT_GE(o.all, 6000u * 2000);
+      EXPECT_GE(o.stay, 5000u * 2000);
+      EXPECT_LT(o.stay, 5000u * 2200);
+      if (again) {
+        EXPECT_GT(first, 3u * 7000 * 2000);
+        EXPECT_LT(first, 3u * 8000 * 2200) << "it knows them";
+      } else {
+        EXPECT_LT(first, 3u * 2000 * 2200) << "nobody knows yet";
+      }
+      EXPECT_EQ(s->staged_left(), 0u);
+    }
+    co_await s->close();
+  });
+}
+
+// A PG log whose old keys are on the disk only: it has to read them to know how much it writes.
+class ColdLogTest : public StagedTest {
+ protected:
+  static std::map<std::string, ceph::bufferlist> keys(int from, int to) {
+    std::map<std::string, ceph::bufferlist> kv;
+    for (int i = from; i < to; ++i) kv["k" + std::to_string(100000 + i)] = bl(std::string(2000, 'x'));
+    return kv;
+  }
+  static Txn log(int from, int to) {
+    Txn t;
+    t.omap_setkeys(kMeta, keys(from, to));
+    return t;
+  }
+  // 6000 keys of 2000 bytes, and nothing of the index in memory.
+  rt::Task<std::unique_ptr<Store>> make_cold(uint64_t size) {
+    auto s = co_await make(size);
+    for (int i = 0; i < 6000; i += 200) EXPECT_EQ(co_await s->commit(log(i, i + 200)), 0);
+    co_await s->close();
+    s.reset();
+    s = co_await open();
+    co_return s;
+  }
+  static rt::Task<void> tick() { co_await rt::Reactor::current().yield_idle(std::chrono::milliseconds(0)); }
+};
+
+// With much room in the store a client's write does not wait for that, no checkpoint starts for it,
+// and primaries still hear a share.
+TEST_F(ColdLogTest, AWriteGoesInMeanwhile) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make_cold(1 << 30);
+    const auto leave = [&] { return osd::leave_free(*s, 0.97, 4, 0); };
+    const uint64_t left_before = leave(), checkpoints = s->stats().checkpoints;
+    int r = 1;
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      Txn t = log(5000, 9000);
+      r = co_await store::commit_staged(*s, std::move(t), staged());
+    });
+    while (r == 1 && !s->staged_unknown()) co_await tick();
+    EXPECT_EQ(r, 1) << "this tests nothing";
+    EXPECT_GT(leave(), left_before + 3u * 9000 * 2000) << "less than it can be";
+    // (What it writes itself is off the share, what is not known yet is not.)
+    const double itself = double(s->staged_left()) / double(s->data_size());
+    EXPECT_EQ(osd::room_share(*s, 0.97, 4), osd::room_share(s->fullness() + itself, 0.97, s->data_size(), s->slack(), 4));
+    EXPECT_GT(osd::room_share(*s, 0.97, 4), osd::kPeerWrite);
+    int slept = 0;
+    std::optional<rt::Clock::time_point> until;
+    osd::RoomLine line;
+    {
+      osd::RoomLine::Place place(line);
+      Txn t;
+      t.write(obj("w"), 0, bl(std::string(4096, 'w')));
+      const store::Need need = co_await s->need(t);
+      const auto sleep = [&](auto d) {
+        ++slept;
+        return rt::Reactor::current().sleep_for(d);
+      };
+      const int got = co_await osd::own_room(place, *s, need, leave, rt::Clock::now(), &until, sleep);
+      EXPECT_EQ(got, 0);
+      EXPECT_TRUE(s->staged_unknown()) << "this tests nothing";
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    EXPECT_EQ(slept, 0);
+    EXPECT_EQ(s->stats().checkpoints, checkpoints);
+    while (r == 1) co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(r, 0);
+    EXPECT_EQ(s->staged_unknown(), 0u);
+    EXPECT_EQ(s->staged_left(), 0u);
+    co_await s->close();
+  });
+}
+
+// One that does not fit beside all that the old keys can be waits until they are read, not for a
+// checkpoint, and none of that counts as its time.
+TEST_F(ColdLogTest, AWriteThatMayNotFitLooksAgain) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make_cold(256 << 20);
+    const auto leave = [&] { return osd::leave_free(*s, 0.97, 4, 0); };
+    Store::StagedLeft log(*s);
+    Txn t;
+    const uint64_t most = [&] {
+      log.unknown(true);
+      const uint64_t n = s->staged_unknown();
+      log.unknown(false);
+      return n;
+    }();
+    EXPECT_GT(most, 3u * 6000 * 2000);
+    // So large that it fits, but not beside that.
+    store::Need need;
+    while (need.blocks += 256, s->has_room(osd::beside(need, leave()))) {}
+    need.blocks -= 512;
+    EXPECT_TRUE(s->has_room(osd::beside(need, leave())));
+    log.unknown(true);
+    EXPECT_FALSE(s->has_room(osd::beside(need, leave())));
+    const uint64_t checkpoints = s->stats().checkpoints;
+    osd::RoomLine line;
+    osd::RoomLine::Place place(line);
+    const auto t0 = rt::Clock::now();
+    std::optional<rt::Clock::time_point> until;
+    rt::Clock::duration slept{};
+    int looks = 0, got = -EAGAIN;
+    while (got == -EAGAIN && looks < 1000) {
+      if (++looks == 600) log.unknown(false);  // 6 s by its clock: longer than it would wait for room
+      got = co_await osd::own_room(place, *s, need, leave, t0 + slept, &until, [&](auto d) {
+        slept += d;
+        return rt::Reactor::current().sleep_for(std::chrono::milliseconds(0));
+      });
+    }
+    EXPECT_EQ(got, 0);
+    EXPECT_EQ(looks, 600);
+    EXPECT_EQ(s->stats().checkpoints, checkpoints);
+    co_await s->close();
+  });
+}
+
+// The log before it ends while it reads: it may go in one now, though it has not waited for its turn.
+TEST_F(ColdLogTest, TheOneBeforeEndsMeanwhile) {
+  opts.log_size = 64 << 20;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make_cold(256 << 20);
+    co_await s->staged_turn().lock();
+    int r = 1, asked = 0, steps = 0;
+    Staged how = staged();
+    how.leave = [&] { return ++asked == 1 ? uint64_t(1) << 40 : 0; };  // no room for the first try
+    how.after_commit = [&] {
+      ++steps;
+      return true;
+    };
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      Txn t = log(5000, 7000);
+      r = co_await store::commit_staged(*s, std::move(t), how);
+    });
+    while (r == 1 && !s->staged_unknown()) co_await tick();
+    EXPECT_EQ(r, 1) << "this tests nothing";
+    s->staged_turn().unlock();
+    while (r == 1) co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(r, 0);
+    EXPECT_EQ(steps, 0) << "it went in several";
+    co_await s->close();
+  });
+}
+
+// What it writes itself counts from the first try on, in one, which can wait for room.
+TEST_F(ColdLogTest, ItsOwnBytesCountFromTheStart) {
+  opts.log_size = 64 << 20;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make_cold(256 << 20);
+    for (const bool small : {false, true}) {
+      uint64_t first = 0;
+      Staged how = staged();
+      how.small = small;
+      how.leave = [&] {
+        if (!first) first = s->staged_left() + 1;
+        return 0;
+      };
+      EXPECT_EQ(co_await store::commit_staged(*s, log(5000, 7000), how), 0);
+      if (small) EXPECT_EQ(first, 1u);
+      else EXPECT_GT(first, 3u * 2000 * 2000);
+      EXPECT_EQ(s->staged_left(), 0u);
+    }
+    co_await s->close();
+  });
+}
+
+// Several logs read at once, and two writes stand in line that do not fit beside all that the old
+// keys can be: that counts until the last log has read, it is no less than what they then have to
+// write, and neither write is refused.
+TEST_F(ColdLogTest, SeveralReadAtOnce) {
+  run([&]() -> rt::Task<void> {
+    constexpr int kLogs = 3;
+    auto s = co_await make(1 << 30);
+    std::vector<ghobject_t> metas;
+    for (int l = 0; l < kLogs; ++l) {
+      metas.emplace_back(spg_t(pg_t(20 + l, 1)).make_pgmeta_oid());
+      for (int i = 0; i < 6000; i += 200) {
+        Txn t;
+        t.omap_setkeys(metas[l], keys(i, i + 200));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+    }
+    co_await s->close();
+    s.reset();
+    s = co_await open();
+    std::vector<int> res(kLogs, 1);
+    std::vector<std::optional<store::OldKeys>> old(kLogs);
+    int began = 0;
+    for (int l = 0; l < kLogs; ++l)
+      rt::spawn_fn([&, l]() -> rt::Task<void> {
+        Staged how = staged();
+        how.meta = metas[l];
+        how.try_whole = false;
+        how.old_keys = &old[l];
+        how.counts = [&] { ++began; };
+        Txn t;
+        t.omap_setkeys(metas[l], keys(5000, 5600));
+        res[l] = co_await store::commit_staged(*s, std::move(t), how);
+      });
+    const auto reading = [&] { return std::count(old.begin(), old.end(), std::nullopt); };
+    while (reading() == kLogs && (began < kLogs || !s->staged_unknown())) co_await tick();
+    EXPECT_EQ(reading(), kLogs) << "this tests nothing";
+    const uint64_t most = s->staged_unknown();
+    const auto leave = [&] { return osd::leave_free(*s, 0.97, 4, 0); };
+    store::Need need;
+    while (need.blocks += 256, s->has_room(osd::beside(need, leave()))) {}
+    need.blocks += most / 8 / 4096;
+    osd::RoomLine line;
+    std::vector<int> got(2, 1);
+    int looked = 0;
+    for (int w = 0; w < 2; ++w)
+      rt::spawn_fn([&, w]() -> rt::Task<void> {
+        osd::RoomLine::Place place(line);
+        std::optional<rt::Clock::time_point> until;
+        int rc = -EAGAIN;
+        while (rc == -EAGAIN) {
+          rc = co_await osd::own_room(place, *s, need, leave, rt::Clock::now(), &until, [&](auto d) {
+            ++looked;
+            return rt::Reactor::current().sleep_for(d);
+          });
+        }
+        got[w] = rc;
+      });
+    while (reading()) {
+      EXPECT_GT(s->staged_unknown(), 0u) << reading() << " still read";
+      co_await tick();
+    }
+    EXPECT_EQ(s->staged_unknown(), 0u);
+    EXPECT_GT(looked, 0) << "this tests nothing";
+    uint64_t stay = 0;
+    for (auto& o : old) stay += o->stay;
+    EXPECT_GT(stay, kLogs * 5400u * 2000);
+    EXPECT_GE(most, store::kOmapTakes * stay);
+    while (std::count(res.begin(), res.end(), 1) || std::count(got.begin(), got.end(), 1))
+      co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(res, std::vector<int>(kLogs, 0));
+    EXPECT_EQ(got, std::vector<int>(2, 0));
+    EXPECT_EQ(s->staged_left(), 0u);
+    co_await s->close();
+  });
+}
+
 // Until a checkpoint has taken in what a log wrote, the store says so: whether the log went in,
 // was refused or was given up, and also if a checkpoint runs already as it ends. No commit comes
 // after it, so the store has to see to the end by itself.
@@ -1429,6 +1760,12 @@ class LogWaitTest : public StagedTest {
       EXPECT_EQ(co_await s.commit(std::move(t)), 0);
     }
   }
+  // The same all at once: where it must be done by some time, also on a busy machine.
+  static rt::Task<void> unfill_at_once(Store& s, int n) {
+    Txn t;
+    for (int i = 0; i < n; ++i) t.remove(fill_name(i));
+    EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+  }
   static rt::Task<void> pass(rt::Clock::duration d) { co_await rt::Reactor::current().sleep_for(d); }
 
   static std::string info_of(version_t head) {
@@ -1472,16 +1809,21 @@ class LogWaitTest : public StagedTest {
   }
   // At most 20 s: what never comes is a failure, not a test that hangs.
   template <typename F>
-  static rt::Task<void> until(F cond) {
+  static rt::Task<void> until(F cond, int line = __builtin_LINE()) {
     const auto end = rt::Clock::now() + std::chrono::seconds(20);
     while (!cond()) {
       if (rt::Clock::now() > end) {
-        ADD_FAILURE() << "never came";
+        ADD_FAILURE() << "never came: line " << line;
         fflush(stdout);
         _exit(1);  // (what still runs has pointers to all this)
       }
       co_await pass(ms(1));
     }
+  }
+  // Until then, or so long.
+  template <typename F>
+  static rt::Task<void> at_most(rt::Clock::duration d, F cond) {
+    for (const auto end = rt::Clock::now() + d; !cond() && rt::Clock::now() < end;) co_await pass(ms(1));
   }
   rt::Task<void> all_done() { co_await until([&] { return !running; }); }
   static Txn mark(const std::string& v, const ghobject_t& meta = kMeta) {
@@ -1551,6 +1893,7 @@ TEST_F(LogWaitTest, RoomJustBeforeAndJustAfterTheLimit) {
   wait.every = wait.pause = std::chrono::minutes(10);
   for (const bool before : {true, false}) {
     applied.clear();
+    wait.limit = ms(3000);
     run([&]() -> rt::Task<void> {
       auto s = co_await make(256 << 20);
       EXPECT_EQ(co_await s->commit(log_txn(100, 10, 5, "old")), 0);
@@ -1561,9 +1904,10 @@ TEST_F(LogWaitTest, RoomJustBeforeAndJustAfterTheLimit) {
       start(c, *s, kPg, 'a', log_txn(1000, 0, 0, "new", 1000), true, &a);
       start(c, *s, kPg, 'b', mark("after"), false, &b);
       if (before) {
-        co_await pass(wait.limit - ms(400));
-        co_await unfill(*s, 0, n);
-        EXPECT_EQ(a.r, 1);
+        // (Time enough for the deletes on a busy machine. That it went in no earlier than at the
+        // limit is seen by a.after below, however long they take.)
+        co_await pass(wait.limit - ms(1500));
+        co_await unfill_at_once(*s, n);
         co_await all_done();
         EXPECT_EQ(a.r, 0);
         EXPECT_EQ(applied, "ab");
@@ -1578,8 +1922,9 @@ TEST_F(LogWaitTest, RoomJustBeforeAndJustAfterTheLimit) {
         EXPECT_TRUE(need);
         if (need) EXPECT_GT(need->size(), 2u * 1000 * 2048);
       }
-      EXPECT_GE(a.after, 1.5);
-      EXPECT_LT(a.after, 3);
+      const double limit = std::chrono::duration<double>(wait.limit).count();
+      EXPECT_GE(a.after, limit);
+      EXPECT_LT(a.after, 2 * limit) << "not at the limit";
       EXPECT_EQ(leftovers(*s), 0);
     });  // a crash
     run([&]() -> rt::Task<void> {
@@ -1651,6 +1996,122 @@ TEST_F(LogWaitTest, RecoveryLeavesTheRoomThatDeletesMake) {
   });
 }
 
+// A log that waits, with old keys that stay: others leave room for these as well, at each moment
+// from its first refusal until it is in, also while it is tried again.
+TEST_F(LogWaitTest, WhatStaysIsLeftFreeToo) {
+  wait.every = ms(300);
+  wait.limit = std::chrono::seconds(20);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    for (int i = 0; i < 6000; i += 200) {  // 12 MB that no log changes
+      std::map<std::string, ceph::bufferlist> kv;
+      for (int k = i; k < i + 200; ++k) kv["zz" + std::to_string(10000 + k)] = bl(std::string(2000, 'x'));
+      Txn t;
+      t.omap_setkeys(ghobject_t(kPg.make_pgmeta_oid()), std::move(kv));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    const int n = co_await fill(*s, 5 << 20);
+    osd::PgCommits c;
+    Result a;
+    Txn log = log_txn(3000, 0, 0, "new", 1000);
+    const uint64_t takes = store::kOmapTakes * (log.record_bound() + 6000 * 2000);
+    start(c, *s, kPg, 'a', std::move(log), true, &a);
+    co_await until([&] { return a.r != 1 || c.refused(kPg); });
+    EXPECT_EQ(a.r, 1) << "this tests nothing";
+    uint64_t least = UINT64_MAX, least_waiting = UINT64_MAX, most = 0;
+    const auto end = rt::Clock::now() + std::chrono::seconds(1);
+    int tries = 0;
+    bool was = true;
+    while (rt::Clock::now() < end) {
+      least = std::min(least, s->staged_left() + c.wanted());
+      most = std::max(most, s->staged_left() + c.wanted());
+      if (c.wanted()) least_waiting = std::min(least_waiting, c.wanted());
+      tries += was && !c.wanted();
+      was = c.wanted() > 0;
+      co_await rt::Reactor::current().yield_idle(ms(0));
+    }
+    EXPECT_GT(tries, 0) << "this tests nothing";
+    EXPECT_GE(least_waiting, takes) << "while it waits";
+    EXPECT_GE(least, takes) << "while it is tried";
+    EXPECT_LT(most, takes * 5 / 4) << "it knows them from the first try";
+    co_await unfill(*s, 0, n);
+    co_await until([&] { return a.r != 1; });
+    EXPECT_EQ(a.r, 0);
+    EXPECT_EQ(c.wanted(), 0u);
+    EXPECT_EQ(s->staged_left(), 0u);
+    co_await s->close();
+  });
+}
+
+// Several that wait, each with old keys: what each adds counts, and once what the largest takes
+// meanwhile. The old keys are there already, they add nothing.
+TEST_F(LogWaitTest, SeveralThatWaitCountTheirOldKeysOnce) {
+  wait.every = wait.limit = std::chrono::minutes(2);
+  // By their own clocks they may never be tried at the same time. Less to leave free for the
+  // primaries: all are tried again at once.
+  uint64_t share = 200 << 20;
+  wait.leave = [&] { return share; };
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    constexpr int kLogs = 4;
+    auto meta = [](int i) { return spg_t(pg_t(20 + i, 1)); };
+    for (int l = 0; l < kLogs; ++l)
+      for (int i = 0; i < 2000; i += 200) {  // 4 MB each that the log leaves
+        std::map<std::string, ceph::bufferlist> kv;
+        for (int k = i; k < i + 200; ++k) kv["zz" + std::to_string(10000 + k)] = bl(std::string(2000, 'x'));
+        Txn t;
+        t.omap_setkeys(ghobject_t(meta(l).make_pgmeta_oid()), std::move(kv));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+    co_await fill(*s, 5 << 20);
+    osd::PgCommits c;
+    std::vector<Result> res(kLogs);
+    uint64_t bytes = 0;
+    for (int l = 0; l < kLogs; ++l) {
+      Txn t = log_txn(1000, 0, 0, "new", 1000, ghobject_t(meta(l).make_pgmeta_oid()));
+      bytes = t.record_bound();
+      start(c, *s, meta(l), char('a' + l), std::move(t), true, &res[l]);
+    }
+    co_await until([&] {
+      for (int l = 0; l < kLogs; ++l)
+        if (!c.refused(meta(l))) return false;
+      return true;
+    });
+    const uint64_t old = 2000 * 2000;
+    EXPECT_GE(c.wanted(), kLogs * 2 * bytes + bytes + 3 * old);
+    EXPECT_LT(c.wanted(), kLogs * 2 * bytes + bytes + 3 * old * 11 / 10);
+    // They are tried again, all at the same time: what they take meanwhile still does not count for
+    // each, but once at each place: those that wait, those in line, and the one that has the turn.
+    const uint64_t peak = bytes + 3 * old * 11 / 10;
+    uint64_t in_tries = 0, all = 0;
+    const auto look = [&] {
+      in_tries = std::max(in_tries, s->staged_left());
+      all = std::max(all, s->staged_left() + c.wanted());
+    };
+    for (int round = 0; round < 10; ++round) {
+      co_await until([&] {
+        look();
+        return s->staged_left() == 0;
+      });
+      co_await pass(2 * wait.pause);
+      share -= 4 << 20;
+      const auto end = rt::Clock::now() + ms(200);
+      while (rt::Clock::now() < end) {
+        look();
+        co_await rt::Reactor::current().yield_idle(ms(0));
+      }
+    }
+    EXPECT_GE(in_tries, 2 * 2 * bytes + bytes + 3 * old) << "two at once, or this tests nothing";
+    EXPECT_LE(all, kLogs * 2 * bytes + 3 * peak);
+    stopping = true;
+    co_await all_done();
+    EXPECT_EQ(c.wanted(), 0u);
+    stopping = false;
+    co_await s->close();
+  });
+  wait.leave = {};
+}
+
 // What waiting logs count is given back whichever way each ends, and once.
 TEST_F(LogWaitTest, WhatTheyWantIsGivenBack) {
   enum { kIn, kRemoved, kStopped, kGaveUp };
@@ -1668,7 +2129,8 @@ TEST_F(LogWaitTest, WhatTheyWantIsGivenBack) {
       start(c, *s, kPg, 'a', std::move(la), true, &a);
       start(c, *s, other, 'b', std::move(lb), true, &b);
       co_await until([&] { return c.refused(kPg) && c.refused(other); });
-      EXPECT_EQ(c.wanted(), wa + wb);
+      const uint64_t both = (wa + wb) / 3 * 2 + std::max(wa, wb) / 3;  // (one second copy at a time)
+      EXPECT_EQ(c.wanted(), both);
       if (how == kIn) co_await unfill(*s, 0, n);
       if (how == kRemoved) {
         Txn t;
@@ -1684,7 +2146,7 @@ TEST_F(LogWaitTest, WhatTheyWantIsGivenBack) {
       co_await all_done();
       EXPECT_EQ(a.r, how == kIn || how == kRemoved ? 0 : how == kStopped ? -ESHUTDOWN : -ENOSPC);
       // (It gave up: the OSD stops, and until then nobody is to take the room.)
-      EXPECT_EQ(c.wanted(), how == kGaveUp ? wa + wb : 0u);
+      EXPECT_EQ(c.wanted(), how == kGaveUp ? both : 0u);
       co_await s->close();
     });
   }
@@ -2457,7 +2919,9 @@ TEST_P(IdleLogTest, GoesIn) {
       EXPECT_EQ(a.r, 1) << "it did not wait for them";
       skew += std::chrono::seconds(5);
       EXPECT_EQ(promises.may_come(now()), 0u);
-      for (int i = 0; i < 1000 && a.r == 1; ++i) co_await pass(ms(1));
+      // Without their writes there is room now: it only has to be written, which takes long on a busy
+      // machine. With them it may be that it has to wait on.
+      co_await at_most(std::chrono::seconds(c.send ? 1 : 15), [&] { return a.r != 1; });
       if (a.r == 1) {  // their writes took the room: deletes make it
         EXPECT_TRUE(c.send);
         for (int n = 0; n < c.pgs; ++n) {
@@ -2488,21 +2952,23 @@ TEST_F(LogWaitTest, AShareToldDuringTheTry) {
     SCOPED_TRACE(during);
     auto s = co_await make(256 << 20);
     co_await fill(*s, 60 << 20);
-    std::optional<rt::Clock::time_point> told;
-    if (!during) told = rt::Clock::now();
-    wait.leave = [&] { return told && rt::Clock::now() - *told < ms(500) ? 40 << 20 : 0; };
+    bool told = !during, over = false;  // (not by the clock: it must not be over before the log is refused)
+    wait.leave = [&] { return told && !over ? 40 << 20 : 0; };
     osd::PgCommits c;
     Result a;
     int steps = 0;
     Staged how;
     how.after_commit = [&] {
-      if (++steps == 3 && !told) told = rt::Clock::now();
+      if (++steps == 3) told = true;
       return true;
     };
     start(c, *s, kPg, 'a', log_txn(8000, 0, 0, "1", 1000), true, &a, how);
     co_await until([&] { return a.r != 1 || c.refused(kPg); });
     EXPECT_EQ(a.r, 1) << "this tests nothing";
-    for (int i = 0; i < 5000 && a.r == 1; ++i) co_await pass(ms(1));
+    co_await pass(ms(100));
+    EXPECT_EQ(a.r, 1) << "went in though the share is not over";
+    over = true;
+    co_await at_most(std::chrono::seconds(15), [&] { return a.r != 1; });
     EXPECT_EQ(a.r, 0) << "waits on though the share is over";
     stopping = true;
     co_await all_done();
@@ -2539,24 +3005,30 @@ TEST_F(LogWaitTest, ARemovalNeedNotLeaveTheSlack) {
 // its own. And the first one's end does not hide that the next one waits.
 TEST_F(LogWaitTest, TheNextLogHasItsOwnClock) {
   wait.every = wait.pause = std::chrono::minutes(10);
+  wait.limit = ms(3000);
   run([&]() -> rt::Task<void> {
     auto s = co_await make(256 << 20);
     const int n = co_await fill(*s, 5 << 20);
     osd::PgCommits c;
     Result a, b;
+    const auto t0 = rt::Clock::now();
     start(c, *s, kPg, 'a', log_txn(1000, 0, 0, "1", 1000), true, &a);
     start(c, *s, kPg, 'b', log_txn(12000, 0, 0, "2", 3000), true, &b);
-    co_await pass(wait.limit - ms(400));
+    co_await pass(wait.limit - ms(1500));  // (time enough for the deletes on a busy machine)
     EXPECT_EQ(a.r, 1);
     co_await unfill(*s, 0, std::min(n, 15));
     co_await until([&] { return a.r != 1; });
     EXPECT_EQ(a.r, 0);
+    co_await until([&] { return b.r != 1 || c.refused(kPg); });  // (its first try takes a while)
     co_await pass(ms(700));
     EXPECT_EQ(b.r, 1) << "gave up with the clock of the one before";
     EXPECT_TRUE(c.short_of_room());
     co_await until([&] { return b.r != 1; });
     EXPECT_EQ(b.r, -ENOSPC);
-    EXPECT_GE(b.after - a.after, 1.4);
+    // The first one went in with its last try, at its limit, and the clock of this one began after
+    // that: two whole waits, one after the other. (Not by a.after: that is once the first one is on
+    // the disk, some time later.)
+    EXPECT_GE(rt::Clock::now() - t0, 2 * wait.limit);
   });
 }
 

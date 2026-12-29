@@ -117,6 +117,9 @@ add_test(NAME net_budget_test COMMAND net_budget_test)
 add_executable(osd_boot_test tests/osd_boot_test.cc)
 target_link_libraries(osd_boot_test PRIVATE nvosd_rt GTest::gtest_main)
 add_test(NAME osd_boot_test COMMAND osd_boot_test)
+add_executable(cache_sim_test tests/cache_sim_test.cc)  # bench/cache-sim, header only
+target_link_libraries(cache_sim_test PRIVATE GTest::gtest_main)
+add_test(NAME cache_sim_test COMMAND cache_sim_test)
 add_executable(store_test tests/store_test.cc)
 target_link_libraries(store_test PRIVATE nvosd_store GTest::gtest_main)
 target_compile_definitions(store_test PRIVATE NVOSD_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data"
@@ -262,3 +265,6 @@ add_test(NAME osd_watch_test COMMAND osd_watch_test)
 add_executable(client_test tests/client_test.cc)
 target_link_libraries(client_test PRIVATE nvosd_client GTest::gtest)
 add_test(NAME client_test COMMAND client_test)
+add_executable(key_length_test tests/key_length_test.cc)  # bench/key-length
+target_link_libraries(key_length_test PRIVATE GTest::gtest_main)
+add_test(NAME key_length_test COMMAND key_length_test)
