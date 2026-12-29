@@ -77,7 +77,7 @@ bool place_pushes(const std::vector<const PushOp*>& pushes, const coll_t& c, sha
 // the bytes that stay free beside it, for the writes of the PGs' primaries
 // (Osd::leave_free()). line: where it waits, with all others of the store.
 using Leave = std::function<uint64_t()>;
-bool room_now(const store::Store& store, ceph::os::Transaction& t, uint64_t leave, const RoomLine* line = nullptr);  // with no wait: false if in doubt
+bool room_now(const store::Store& store, ceph::os::Transaction& t, uint64_t leave, RoomLine* line = nullptr);  // with no wait: false if in doubt
 rt::Task<int> room_for_push(store::Store& store, ceph::os::Transaction& t, Leave leave, std::function<bool()> live,
                             std::chrono::milliseconds wait = kPromised, RoomLine* line = nullptr, bool front = false);
 

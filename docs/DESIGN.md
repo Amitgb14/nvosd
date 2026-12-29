@@ -803,7 +803,9 @@ and the other replicas have the write by then. Hence:
   logs of any size".) Clients' writes and pushes wait in one
   line for each core (`RoomLine`), in the order they came. Only the first makes the
   store try. A smaller one goes past it if there is room for that now; during the first
-  one's tries all of those together take no more than it needs itself, so it gets in.
+  one's tries all of those together, pushes too, take no more than it needs itself, so it
+  gets in. One that has to wait for a replica meanwhile holds up nobody in this line, and
+  comes back to where it stood.
   The 4 s begin again when a first one gets its room: while the line moves nobody is
   refused. A write that also stood in its PG's
   line for the replicas keeps its place there meanwhile, and the PG's others wait

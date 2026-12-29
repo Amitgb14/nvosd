@@ -79,15 +79,16 @@ struct OsdTest {
     for (int i = 0; i < pgs; ++i) o.promises_.told(spg_t(pg_t(100000 + i, 77)), 1, rt::Clock::now());
   }
   static uint64_t promised(Osd& o) { return o.promises_.may_come(rt::Clock::now(), 0); }
-  // As a usual write of 4 KiB asks for room; returns once it has an answer, whichever.
-  static rt::Task<void> asks_for_room(Osd& o, spg_t pg, hobject_t oid) {
+  // As a write (a usual one of 4 KiB) asks for room; returns once it has an answer: is there any?
+  static rt::Task<bool> asks_for_room(Osd& o, spg_t pg, hobject_t oid, size_t size = 4096) {
     ObjectStore::Transaction t;
     ceph::bufferlist b;
-    b.append(std::string(4096, 'w'));
+    b.append(std::string(size, 'w'));
     t.write(coll_t(pg), ghobject_t(oid), 0, b.length(), b);
     store::Need need;
-    co_await o.room_for_write(pg, o.find_pg(pg)->ps().get_info().history.same_interval_since, oid, t, true,
-                              rt::Clock::now(), &need);
+    const auto got = co_await o.room_for_write(pg, o.find_pg(pg)->ps().get_info().history.same_interval_since, oid, t, true,
+                                               rt::Clock::now(), &need);
+    co_return got == Osd::Room::kYes;
   }
   static uint64_t log_leaves(Osd& o) { return o.log_wait({}, nullptr).leave(); }
   static bool says_full(Osd& o) { return o.pg_commits_.short_of_room(kPromised + 3s); }
@@ -1751,6 +1752,55 @@ TEST_P(BehindLogStopTest, TheOsdStops) {
     EXPECT_EQ(osd->stats().ops, 0u);
   });
   conn.reset();
+}
+// Two large writes of two PGs wait for room in our own store. The older one has to ask its replica again
+// after 2 s, and keeps its place meanwhile: it gets the room first.
+TEST_F(TurnsTest, ALargeWriteKeepsItsPlace) {
+  store_size = 256 << 20;
+  std::vector<std::string> order;
+  run([&]() -> rt::Task<void> {
+    const spg_t other(pg_t(1, pg.pool()));
+    both_ours(other);
+    co_await peer(pg, 5);
+    co_await peer(other, 5);
+    EXPECT_TRUE(co_await until([&] { return active(pg) && active(other); })) << state();
+    const int n = co_await fill();
+    auto tell = [&](spg_t p) {
+      auto q = ceph::make_message<MOSDRepOp>(osd_reqid_t(), pg_shard_t(0), p, hobject_t(), CEPH_OSD_FLAG_ONDISK, now(), now(), 0, eversion_t());
+      auto m = ceph::make_message<MOSDRepOpReply>(q.get(), pg_shard_t(1), 0, now(), now(), CEPH_OSD_FLAG_ONDISK);
+      m->result = room_to_result(64 << 20);
+      osd->find_pg(p)->handle_repop_reply(m);
+    };
+    int waiting = 0;
+    auto ask = [&](std::string name, spg_t p) {
+      ++waiting;
+      rt::spawn_fn([&, name, p]() -> rt::Task<void> {
+        const hobject_t o(object_t(name), "", CEPH_NOSNAP, p.ps(), p.pool(), "");
+        const bool yes = co_await OsdTest::asks_for_room(*osd, p, o, 8 << 20);
+        order.push_back(name + (yes ? "" : " refused"));
+        --waiting;
+      });
+    };
+    tell(pg);
+    tell(other);
+    ask("first", pg);
+    co_await r.sleep_for(100ms);
+    ask("second", other);
+    for (int i = 0; i < 24; ++i) {  // the second one's replica says it all the time
+      co_await r.sleep_for(100ms);
+      tell(other);
+      if (i == 21) tell(pg);
+    }
+    EXPECT_EQ(waiting, 2) << "this tests nothing";
+    for (int i = 0; i < n && waiting; ++i) {
+      store::Txn t;
+      t.remove(ghobject_t(mine(i)));
+      EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+      co_await r.sleep_for(5ms);
+    }
+    EXPECT_TRUE(co_await until([&] { return waiting == 0; }));
+  });
+  EXPECT_EQ(order, (std::vector<std::string>{"first", "second"}));
 }
 // A usual write that was a step earlier at stop(): it comes to its wait for the replica only then,
 // and nobody wakes it any more.

@@ -214,18 +214,16 @@ rt::Task<int> remove_pieces(store::Store& store, std::vector<hobject_t> temps) {
   co_return co_await store.commit(std::move(t));
 }
 
-bool room_now(const store::Store& store, T& t, uint64_t leave, const RoomLine* line) {
+bool room_now(const store::Store& store, T& t, uint64_t leave, RoomLine* line) {
   store::Need n = store::need_at_most(t);
   n.removes = false;  // (what it replaces: it is no delete, for which there is always room)
-  return (!line || line->lets_pass(n.size())) && store.has_room(beside(n, leave));
+  auto room = [&] { return store.has_room(beside(n, leave)); };
+  return line ? line->passes(n.size(), room) : room();
 }
 
 rt::Task<int> room_for_push(store::Store& store, T& t, Leave leave, std::function<bool()> live,
                             std::chrono::milliseconds wait, RoomLine* line, bool front) {
-  if (room_now(store, t, leave(), line)) {
-    if (line) line->passes(store::need_at_most(t).size());
-    co_return 0;
-  }
+  if (room_now(store, t, leave(), line)) co_return 0;
   Txn txn;
   if (int r = store::from_ceph(t, &txn, nullptr); r < 0) co_return r;
   std::optional<rt::Clock::time_point> until;
