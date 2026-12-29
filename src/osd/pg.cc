@@ -800,15 +800,20 @@ void PG::write_looked_up(const MOSDOp& op, const std::shared_ptr<net::Msgr2Conn>
 }
 void PG::write_dropped(const MOSDOp& op, const std::shared_ptr<net::Msgr2Conn>& c) {
   if (deleted_ || !ps_.is_primary() || osd_.resent_wait() == rt::Clock::duration(0)) return;
-  if (!op.has_flag(CEPH_OSD_FLAG_WRITE)) return;
   eversion_t v;
+  std::optional<eversion_t> at;
   version_t uv = 0;
   int rc = 0;
   std::vector<pg_log_op_return_item_t> rets;
   const auto& log = ps_.get_pg_log().get_log();
   // (One that only the dups know: it is not in the log for us to keep.)
-  if (!log.get_request(op.get_reqid(), &v, &uv, &rc, &rets) || v <= log.tail) v = eversion_t();
-  resent_.dropped(op.get_reqid(), v, op.get_hobj().get_head(), c, rt::Clock::now());
+  if (!log.get_request(op.get_reqid(), &v, &uv, &rc, &rets) || v <= log.tail) {
+    if (!osd_.writes(op)) return;
+    if (osd_.has_another_copy(op)) at = log.head;
+  } else {
+    at = v;
+  }
+  resent_.dropped(op.get_reqid(), at, op.get_hobj().get_head(), c, rt::Clock::now());
 }
 void PG::write_answered(const MOSDOp& op, const std::shared_ptr<net::Msgr2Conn>& c, bool by_us) {
   resent_.answered(op.get_reqid(), op.get_retry_attempt(), c, rt::Clock::now(), by_us);

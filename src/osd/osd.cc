@@ -2401,6 +2401,7 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
   if (!map_ || op->get_map_epoch() > map_->get_epoch()) {
     ++stats_.waited_for_map;
     if (back_off(c, *op, nullptr, op->get_map_epoch())) {
+      if (PG* p = find_pg(op->get_spg())) p->write_dropped(*op, c);
       want_map(op->get_map_epoch());  // the client goes on once we have it
       return;
     }
@@ -2431,7 +2432,10 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
   auto held = held_.find(spg);
   if (const bool ok = serves(pg);
       !ok || (held != held_.end() && held->second.must_wait_for_pg(ok))) {
-    if (back_off(c, *op, nullptr)) return;
+    if (back_off(c, *op, nullptr)) {
+      if (pg) pg->write_dropped(*op, c);
+      return;
+    }
     ++stats_.waited_for_pg;
     OPTRACE(op, "held: pg " << (pg ? pg_state_string(pg->ps().get_state()) : "missing"));
     held_[spg].hold({seq, std::move(c), std::move(op), std::move(accepted)});
@@ -2440,7 +2444,23 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
   rt::spawn(execute(std::move(c), std::move(op), std::move(accepted), seq));
 }
 
-int Osd::method_flags(const std::string& cls, const std::string& method, bool* allowed) {
+bool Osd::writes(const MOSDOp& op) const {
+  return std::any_of(op.ops.begin(), op.ops.end(), [&](const OSDOp& o) {
+    if (o.op.op != CEPH_OSD_OP_CALL) return ceph_osd_op_mode_modify(o.op.op) != 0;
+    std::string cls, method;
+    auto p = o.indata.cbegin();
+    try {
+      p.copy(o.op.cls.class_len, cls);
+      p.copy(o.op.cls.method_len, method);
+    } catch (const ceph::buffer::error&) {
+      return false;
+    }
+    bool allowed = false;
+    const int flags = method_flags(cls, method, &allowed);
+    return flags < 0 || (flags & CLS_METHOD_WR);
+  });
+}
+int Osd::method_flags(const std::string& cls, const std::string& method, bool* allowed) const {
   int r = sh_.classes->method_flags(cls, method, allowed);
   if (r == -EOPNOTSUPP && cls == "lock" && !sh_.classes->loaded(cls))
     r = cls_lock_method_flags(method);  // the built-in class: see do_ops

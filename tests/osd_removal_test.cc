@@ -37,6 +37,11 @@ struct Msgr2ConnTest {
   static int fd(Msgr2Conn& c) { return c.stream_.fd(); }
   static const std::shared_ptr<std::atomic<int>>& ops(Msgr2Conn& c) { return c.ops_; }
   static bool at_once(Msgr2Conn& c) { return c.at_once_; }
+  // As a client's after its handshake: it can be told to wait.
+  static void can_wait(Msgr2Conn& c) {
+    c.limited_ = true;
+    c.features_ = CEPH_FEATURES_ALL;
+  }
   static void set_lossless(Msgr2Conn& c) { c.lossless_ = true; }
 };
 }  // namespace nvosd::net
@@ -66,6 +71,7 @@ struct OsdTest {
     const auto* added = o.backoffs_.add(b);
     return added && !o.backoffs_.ack(c.get(), added->id, &now);
   }
+  static net::ClientBudget& budget(Osd& o) { return o.sh_.client_budget; }
   static size_t clients_waiting(Osd& o) { return o.backoffs_.size(); }
   static void room_loop(Osd& o) { rt::spawn(o.room_loop()); }
   static bool may_boot(Osd& o) { return o.may_boot(); }
@@ -92,6 +98,11 @@ struct OsdTest {
   static bool told_to_wait_with(Osd& o, std::shared_ptr<net::Msgr2Conn> c, spg_t pg, hobject_t oid) {
     return o.tell_to_wait(std::move(c), pg, oid, &oid, 0);
   }
+  // Nobody else may use the object until free_object().
+  static void take_object(Osd& o, hobject_t oid) {
+    rt::spawn_fn([&o, oid]() -> rt::Task<void> { co_await o.lock_object(oid); });
+  }
+  static void free_object(Osd& o, const hobject_t& oid) { o.unlock_object(oid); }
   static void forget(Osd& o, const net::Msgr2Conn* c) { o.backoffs_.forget(c); }
   static size_t wait_for_map(Osd& o) { return o.waiting_for_map_.size(); }
   static size_t tries(Osd& o) { return o.recovery_turns_.tries(); }
@@ -410,9 +421,11 @@ class ResentTest : public RemovalTest {
     g_ctx->_conf.set_val_or_die(o, v);
   }
   // An append of one byte, as a client sends it with the map of epoch e, or of now.
-  ceph::ref_t<MOSDOp> append(int tid, const char* name = "o", int who = 7, epoch_t e = 0) {
+  ceph::ref_t<MOSDOp> append(int tid, const char* name = "o", int who = 7, epoch_t e = 0,
+                             int flags = CEPH_OSD_FLAG_WRITE, int attempt = 0) {
     auto m = ceph::make_message<MOSDOp>(0, tid, hobject_t(object_t(name), "", CEPH_NOSNAP, 0, pg.pool(), ""), pg,
-                                        e ? e : now(), CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_ONDISK, 0);
+                                        e ? e : now(), flags | CEPH_OSD_FLAG_ONDISK, 0);
+    m->set_retry_attempt(attempt);
     m->add_simple_op(CEPH_OSD_OP_APPEND, 0, 1);
     m->ops.back().indata.append('x');
     m->encode_payload(CEPH_FEATURES_ALL);
@@ -423,6 +436,9 @@ class ResentTest : public RemovalTest {
     got->decode_payload();
     got->set_src(entity_name_t::CLIENT(who));
     return got;
+  }
+  hobject_t object(const char* name = "o") {
+    return hobject_t(object_t(name), "", CEPH_NOSNAP, 0, pg.pool(), "");
   }
   uint64_t size(const char* name = "o") {
     const auto on = osd->store().lookup(hobject_t(object_t(name), "", CEPH_NOSNAP, 0, pg.pool(), ""));
@@ -438,15 +454,16 @@ class ResentTest : public RemovalTest {
     create();
     co_await wait_active();
   }
+  void resize(OSDMap::Incremental& i) {
+    pg_pool_t p = *map->get_pg_pool(pg.pool());
+    p.size = 3 - p.size;  // 1 or 2
+    p.last_change = i.epoch;
+    i.new_pools[pg.pool()] = p;
+  }
   // The same OSD stays the primary.
   rt::Task<void> new_interval() {
     const epoch_t was = osd->find_pg(pg)->ps().get_info().history.same_interval_since;
-    change_and_apply({0}, 0, [&](OSDMap::Incremental& i) {
-      pg_pool_t p = *map->get_pg_pool(pg.pool());
-      p.size = 3 - p.size;  // 1 or 2
-      p.last_change = i.epoch;
-      i.new_pools[pg.pool()] = p;
-    });
+    change_and_apply({0}, 0, [&](OSDMap::Incremental& i) { resize(i); });
     co_await wait_active();
     EXPECT_GT(osd->find_pg(pg)->ps().get_info().history.same_interval_since, was);
   }
@@ -614,6 +631,79 @@ TEST_F(ResentTest, DroppedWhileItWaitsForAMap) {
     co_await appends(c, 100, 100);
     EXPECT_EQ(size(), 3u * kLog + 1);
   });
+}
+// The same with a class call: librados sends all of them as reads (rados_exec()).
+TEST_F(ResentTest, DroppedWithoutTheFlagForWrites) {
+  run([&]() -> rt::Task<void> {
+    co_await begin();
+    auto c = client(), d = client();
+    co_await appends(c, 100, 100);
+    co_await new_interval();
+    EXPECT_TRUE(OsdTest::told_to_wait_with(*osd, c, pg, object()));
+    OsdTest::op(*osd, c, append(100, "o", 7, 0, CEPH_OSD_FLAG_READ));
+    co_await appends(c, 101, 101, "p");
+    co_await appends(d, 1, 3 * kLog, "o", 8);
+    OsdTest::forget(*osd, c.get());
+    co_await appends(c, 100, 100);
+    EXPECT_EQ(size(), 3u * kLog + 1);
+  });
+}
+// The write waits for its object when the connection is cut. It comes again over the next one and
+// is dropped: it is in no log yet. Then the first copy runs.
+TEST_F(ResentTest, DroppedWhileTheFirstCopyWaits) {
+  run([&]() -> rt::Task<void> {
+    co_await begin();
+    co_await new_interval();
+    auto c = client(), d = client();
+    OsdTest::take_object(*osd, object());
+    OsdTest::op(*osd, c, append(100));
+    co_await r.sleep_for(5ms);
+    EXPECT_EQ(size(), 0u);
+    c->close();
+    c = client();
+    EXPECT_TRUE(OsdTest::told_to_wait_with(*osd, c, pg, object()));
+    OsdTest::op(*osd, c, append(100, "o", 7, 0, CEPH_OSD_FLAG_WRITE, 1));
+    OsdTest::free_object(*osd, object());
+    EXPECT_TRUE(co_await until([&] { return size() == 1; }));
+    co_await appends(c, 101, 101, "p");
+    co_await appends(d, 1, 3 * kLog, "o", 8);
+    OsdTest::forget(*osd, c.get());
+    co_await appends(c, 100, 100);
+    EXPECT_EQ(size(), 3u * kLog + 1);
+  });
+}
+// The write itself makes us tell its client to wait: for a map, or for the PG.
+TEST_F(ResentTest, DroppedAndToldToWaitByIt) {
+  for (bool for_map : {true, false}) {
+    configure = [](OsdConfig& cfg) { cfg.resent_wait = 300ms; };
+    run([&]() -> rt::Task<void> {
+      co_await begin();
+      auto c = client(), d = client();
+      net::Msgr2ConnTest::can_wait(*c);
+      co_await appends(c, 100, 100);
+      co_await new_interval();
+      if (!for_map) change_and_apply({0}, 0, [&](OSDMap::Incremental& i) { resize(i); });
+      auto& budget = OsdTest::budget(*osd);
+      budget.set_caps(3, 1 << 20);
+      std::vector<net::ClientBudget::Share> used;
+      for (int i = 0; i < 2; ++i) used.push_back(budget.try_take(1));
+      OsdTest::op(*osd, c, append(100, "o", 7, now() + for_map));
+      EXPECT_EQ(OsdTest::clients_waiting(*osd), 1u);
+      used.clear();
+      budget.set_caps(1000, 1 << 28);
+      if (!for_map) co_await wait_active();
+      // Longer than a client is waited for that may send it.
+      for (int i = 0; i < 10; ++i) {
+        co_await r.sleep_for(50ms);
+        osd->find_pg(pg)->check_resent();
+      }
+      co_await appends(d, 1, 3 * kLog, "o", 8);
+      OsdTest::forget(*osd, c.get());
+      co_await appends(c, 100, 100);
+      EXPECT_EQ(size(), 3u * kLog + 1) << for_map;
+    });
+    if (HasFailure()) break;
+  }
 }
 // At the limit only the oldest entries go. One client has come, and is owed an answer; the
 // entry of the other, which has not, is one of the newest.

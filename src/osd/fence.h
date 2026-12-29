@@ -113,6 +113,12 @@ class AcceptedOps {
     for (auto& a : ops_)
       if (a.client.get() == c && a.op && which(*a.op)) a.sent_again = true;
   }
+  // One with the same request id: its client sent it before, perhaps over another connection.
+  bool has_another(const MOSDOp& op) const {
+    return std::any_of(ops_.begin(), ops_.end(), [&](const AcceptedOp& a) {
+      return a.op && a.op.get() != &op && a.op->get_tid() == op.get_tid() && a.op->get_reqid() == op.get_reqid();
+    });
+  }
   bool empty() const { return ops_.empty(); }
 
  private:

@@ -228,6 +228,10 @@ class Osd {
     const auto d = dropped_.find(pgid);
     return backoffs_.blocks(c.get(), pgid, head) || (d != dropped_.end() && d->second.marked(head, c, tid));
   }
+  // Another copy of a client's op waits or runs here.
+  bool has_another_copy(const MOSDOp& op) const { return op.get_retry_attempt() && accepted_.has_another(op); }
+  // By its ops: the message's flags do not say it of a class call.
+  bool writes(const MOSDOp& op) const;
   bool refuses(const net::Msgr2Conn& c) const { return c.fence && map_ && c.fence->listed(*map_); }
   // By its map of epoch e a client holds back writes to the PG.
   bool pauses_writes(spg_t pgid, epoch_t e) const;
@@ -428,7 +432,7 @@ class Osd {
   void drop_held(F gone);
 
   // The flags of an object class's method (op_caps.h).
-  int method_flags(const std::string& cls, const std::string& method, bool* allowed);
+  int method_flags(const std::string& cls, const std::string& method, bool* allowed) const;
   rt::Task<void> execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
                          std::shared_ptr<AcceptedOp> accepted, uint64_t seq);
   // What do_ops leaves for submit_write: the object transaction, how it

@@ -27,6 +27,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <utility>
@@ -46,8 +47,10 @@ class Resent {
   // nothing tells us. No longer, as after each change a busy client is owed answers, and
   // all that others write meanwhile is held with them.)
   static constexpr auto kArrives = std::chrono::seconds(2);
+  static inline Duration arrives = kArrives;
   // The same where it costs nothing to be surer: a client that has nothing under way.
   static constexpr auto kIdle = std::chrono::seconds(30);
+  static inline Duration idle = kIdle;  // (tests of an OSD do not wait so long)
 
   // The PG is active in the interval that began with the map `since`, with this log (a list
   // of pg_log_entry_t). wait: how long we wait for a client of which nothing comes, and for
@@ -56,6 +59,7 @@ class Resent {
   void begin(const Log& log, uint32_t since, Time now, Duration wait) {
     wait_ = wait;
     since_ = since;
+    began_ = now;
     std::map<Client, Open> were = std::exchange(open_, {});
     oldest_.clear();
     // Those that the client was told to keep: it sends them when it may go on, perhaps after
@@ -105,7 +109,8 @@ class Resent {
     if (!of_client(r)) return;
     auto it = open_.find(client(r));
     if (is_old(epoch)) {
-      Open& o = open(client(r), at, now)->second;
+      // Until it has the new map. But if it never gets it: not for ever, whatever it writes.
+      Open& o = open(client(r), at, began_)->second;
       o.last = std::max(o.last, r.tid);
       o.came = false;
       return;
@@ -116,16 +121,19 @@ class Resent {
     if (r.tid >= o.last && !o.came && sent_all()) o.came = true;
     o.last = std::max(o.last, r.tid);
     o.until = std::max(o.until, now + wait_);
-    settle(it, now);
+    // (Not settle(): that goes over all it is owed, and this is for each write.)
+    if (done(o, now)) close(it);
   }
   // A write is dropped, not looked up: its client sends it again, perhaps after later ones
-  // for other objects. at: its entry in the log, or eversion_t() if it has none.
-  void dropped(const osd_reqid_t& r, eversion_t at, const Object& object, const ConnRef& conn, Time now) {
+  // for other objects. at: its entry in the log; the log's head, if it has none, but a copy of
+  // it runs and may get one; or nothing.
+  void dropped(const osd_reqid_t& r, std::optional<eversion_t> at, const Object& object, const ConnRef& conn,
+               Time now) {
     if (!of_client(r) || conn->closed()) return;
     auto it = open_.find(client(r));
-    // (Without an entry: a copy that was sent before it may run, and get one.)
-    if (at == eversion_t() && (it == open_.end() || r.tid > it->second.last)) return;
-    if (at != eversion_t()) it = open(client(r), at, now);
+    // (Without either: one with an older map may have been here, and be under way.)
+    if (!at && (it == open_.end() || r.tid > it->second.last)) return;
+    if (at) it = open(client(r), *at, now);
     Open& o = it->second;
     if (!over(o, conn, now)) return;
     o.last = std::max(o.last, r.tid);
@@ -232,7 +240,7 @@ class Resent {
   }
   bool was_idle(const Client& c, Time now) const {
     const auto a = answered_.find(c);
-    return a != answered_.end() && now - a->second.at >= kIdle && !gone(a->second.conn) && all_sent(a->second.conn);
+    return a != answered_.end() && now - a->second.at >= idle && !gone(a->second.conn) && all_sent(a->second.conn);
   }
   void prune() {
     std::erase_if(answered_, [](auto& a) { return gone(a.second.conn); });
@@ -269,17 +277,18 @@ class Resent {
     }
     return true;
   }
-  // The one place where a client's entries are let go.
+  // Now and then: what it is owed no more, and whether it is done.
   void settle(It it, Time now) {
     Open& o = it->second;
     if (gone(o)) anew(o, now);
     // (Whatever a write waits for: not for ever.)
     std::erase_if(o.owed, [&](auto& w) {
       return now >= w.second.since + wait_ ||
-             (w.second.state == Write::kAnswered && now >= w.second.since + kArrives && all_sent(o.conn));
+             (w.second.state == Write::kAnswered && now >= w.second.since + arrives && all_sent(o.conn));
     });
-    if (o.owed.empty() && (o.came || now >= o.until)) close(it);
+    if (done(o, now)) close(it);
   }
+  static bool done(const Open& o, Time now) { return o.owed.empty() && (o.came || now >= o.until); }
   void close(It it) {
     oldest_.erase({it->second.oldest, it->first});
     open_.erase(it);
@@ -291,6 +300,7 @@ class Resent {
   size_t prune_at_ = 64;
   Duration wait_{};
   uint32_t since_ = 0;
+  Time began_{};
 };
 
 // How many of the oldest entries of the log may go, `most` at most: those before `from`.

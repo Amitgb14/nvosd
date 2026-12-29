@@ -68,7 +68,7 @@ struct ResentUnit : ::testing::Test {
     r.answered(req(client, tid), attempt, conn(client), now);
   }
   void drop(int client, ceph_tid_t tid, const char* o = "o") {
-    r.dropped(req(client, tid), entry(req(client, tid)).value_or(eversion_t()), o, conn(client), now);
+    r.dropped(req(client, tid), entry(req(client, tid)), o, conn(client), now);
   }
   std::set<std::string> kept;  // objects with which clients are to wait
   std::set<int> refused;
@@ -200,6 +200,25 @@ TEST_F(ResentUnit, CopiesFromBefore) {
   EXPECT_LE(r.hold_from(), at(3));
   EXPECT_GE(r.hold_from(), at(2));
   comes(2, 8);
+  EXPECT_FALSE(r.holds());
+}
+// A client that never gets the new map: that it writes on does not hold all entries for ever.
+TEST_F(ResentUnit, AClientThatKeepsItsOldMap) {
+  add(1, req(1, 1));
+  begin();
+  int held = 0;
+  for (int i = 2; i <= 3600; ++i) {
+    comes_with(epoch - 1, 1, i);
+    answer(1, i, 0);
+    add(i, req(1, i));
+    later(1s);
+    held += r.hold_from() == at(1);
+  }
+  EXPECT_EQ(held, 119);
+  comes(1, 1);  // it has got it after all
+  comes(1, 3601);
+  answer(1, 1);
+  later(2s);
   EXPECT_FALSE(r.holds());
 }
 // While writes are paused (a flag, a full pool) it holds back some, and later ones that
@@ -536,7 +555,7 @@ struct Model {
         r.told_to_keep(c.conn, [&](const std::string& x) { return x == o; });
       }
       if (e != log.end()) e->comes_again = true;
-      r.dropped(q, e != log.end() ? e->version : eversion_t(), o, c.conn, now);
+      r.dropped(q, e != log.end() ? std::optional(e->version) : std::nullopt, o, c.conn, now);
       return;
     }
     r.looked_up(q, e != log.end() ? e->version : log.empty() ? eversion_t() : log.back().version, o, op.epoch, op.attempt,
