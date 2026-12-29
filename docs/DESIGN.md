@@ -276,6 +276,7 @@ nobody has yet run them from scratch on another machine.
 | Hung disk | `scripts/hung-check.sh` (`quickstart.sh --size 3`) | reads, writes, flushes or a single write of one OSD are never answered: it is marked down, clients go on, no write is lost or done twice, and it is back once the disk answers; it ends when that takes too long, also with one other OSD only; a disk that takes a second for each I/O is left alone |
 | Old copies | `scripts/stray-check.sh` (`quickstart.sh --size 3`) | copies of a PG on OSDs that no longer serve it go once the PG is clean, and none that is needed: moves; restarts of all OSDs, of the primary and of the OSD with the old copy; an OSD that was away; copies in use again while they are removed; SIGKILL of all OSDs during recovery, backfill and removals. Pools of one, two and three copies: the PGs in the stores compared with the map, every object read, a deep scrub at the end |
 | Flags | `scripts/flags-check.sh` (`quickstart.sh --size 3`), or only some of its steps | `norecover`, `nobackfill`, `norebalance`, `noscrub`, `nodeep-scrub` and `nosnaptrim`: with the flag set the work is there and does not move, unset it ends, with no restart; also set in the middle of a backfill. A read under `norecover`, a degraded PG under `norebalance`, a scrub that is asked for under `noscrub` |
+| Compression options | `osd_compression_test`; `scripts/compression-check.sh` (`quickstart.sh --size 3`) | which options warn, where and how often; on a cluster the warning comes and goes, the cluster log has it once, and data is written and read meanwhile |
 | PG log size | `scripts/pg-log-check.sh` (`quickstart.sh --size 2 --cores 8`) | logs of thousands of entries with names of 2 KiB, on the smallest store log: merged by a replica and by a primary, divergent, written while the OSD is killed; objects that only a lost OSD had, also in logs of an older build (`created`, `twice`, `upgrade`), and stores written by both builds in turn (`back`); an OSD that is behind and one with writes of its own, back at once on objects of an older build (`missed`); objects that only an OSD has which no longer serves the PG (`stray`); an object whose version is damaged (`damaged`); and a backfill that removes 9000 objects |
 | Full OSDs | `scripts/full-check.sh`, on a cluster of its own with small stores (`quickstart.sh --osds 3 --size 2 --cores 1`; `toofull` and `noroom` put all their data on one core, and stop at once where it does not fit) | pools filled with omap (small, middle, large values), data, and all of it, until writes are refused: no OSD stops, also when one restarts, what was acked is there, and deletes give the space back; `recovery_toofull` and `backfill_toofull`, by the ratios, half way through a backfill, and for one object that does not fit beside its old copy; writes of one client to one object, some of them without room, arrive in the order it sent them |
 | Stored maps | `osd_maps_test`; `scripts/old-maps-check.sh`; `scripts/maps-check.sh OLD_NVOSD_OSD` | maps against those of simulated monitors, with crashes, damage, wrong CRCs, no room and maps larger than a log record; what clients with an older map are sent; on the cluster, with a build from before maps were stored as incrementals: upgrade, refusal by the old build, a damaged map, the way back and up again, with data |
@@ -331,7 +332,12 @@ Ceph's own Reef tests reported under 500 µs average for BlueStore on NVMe.
 | Monitor traffic | Ceph's own `MonClient` and messenger on core 0 (not on the hot path) | A few Ceph threads in the process |
 
 Not in scope at first: HDD, mixed PGs with classic OSDs, erasure coding,
-CephFS, RGW pools, cache tiering, msgr v1, compression.
+CephFS, RGW pools, cache tiering, msgr v1.
+
+No compression, decided on 2026-12-28 (#70): data is stored as it was written. The
+options for it are refused as clearly as an OSD can: the monitors take them without
+asking it, so it warns (see "Compression options" below). `NvStore` under `ceph-osd`
+does not compress either, and does not say so yet (#199).
 
 ### The path to production: `nvosd-osd`
 
@@ -1002,6 +1008,23 @@ fit.
   - `nosnaptrim`: clones stay, and the snapshot is not marked purged.
   - Only the two for scrub exist for a pool. Not shown, with or without the flag: the PG
     states `snaptrim` and `snaptrim_wait`.
+- **Compression options** (`osd/no_compression.h`) do nothing here. The monitors take
+  `ceph osd pool set POOL compression_mode force` for any pool. Writes go on, are stored
+  uncompressed, and get no error. What the operator sees:
+  - `NVOSD_NO_COMPRESSION` in `ceph health detail`, a warning with a line for each OSD that
+    leads PGs of the pool: the pool, its options, and the command that ends it. It goes when
+    the options do, or with `compression_mode none` (or `compression_algorithm none`). Mode and
+    algorithm are taken away with `unset`, the numbers with 0. An OSD can have such a warning by any name
+    (`osd_stat_t::os_alerts`); the manager's summary says only how many OSDs have it. The line of
+    an OSD that is down stays as it was until that OSD is back, out or removed: the manager keeps
+    its last report, as for BlueStore's warnings.
+  - One line in the cluster log for each setting, from the primary of the pool's first PG, and
+    one in the log of each OSD that leads PGs of it. Not with each map; again when the
+    setting changes, and when an OSD starts.
+  - The same warning, and a line in the OSD's own log, for `bluestore_compression_*` options
+    that the OSD was given in `ceph.conf` or by `ceph config` and that are not at their default,
+    if `bluestore_compression_mode` is one of them. With mode `none`, the default, nobody asks for
+    compression, and the others mean nothing.
 - **The cluster log** (`osd/cluster_log.h`): what a PG says of damaged, unreadable and unfound
   objects, and what the OSD says of itself, goes to the monitors as in `ceph-osd` (`ceph -w`,
   `ceph log last`), and warnings and errors also to the OSD's own log. A core only queues its
