@@ -56,7 +56,7 @@ class MonSession : public Dispatcher {
   // The monitors' newest epoch, to fn on the reactor; none if the session was
   // lost before they answered.
   virtual void newest_osdmap(std::function<void(std::optional<uint64_t>)> fn);
-  void subscribe_pg_creates(epoch_t from);
+  virtual void subscribe_pg_creates(epoch_t from);
   virtual void send(Message* m);  // takes the reference
   // Asks to be marked down, and waits for the answer, on any thread and without
   // the reactor's help: it may be stuck. False: none in time.

@@ -277,7 +277,7 @@ nobody has yet run them from scratch on another machine.
 | Flags | `scripts/flags-check.sh` (`quickstart.sh --size 3`), or only some of its steps | `norecover`, `nobackfill`, `norebalance`, `noscrub`, `nodeep-scrub` and `nosnaptrim`: with the flag set the work is there and does not move, unset it ends, with no restart; also set in the middle of a backfill. A read under `norecover`, a degraded PG under `norebalance`, a scrub that is asked for under `noscrub` |
 | PG log size | `scripts/pg-log-check.sh` (`quickstart.sh --size 2 --cores 8`) | logs of thousands of entries with names of 2 KiB, on the smallest store log: merged by a replica and by a primary, divergent, written while the OSD is killed; objects that only a lost OSD had, also in logs of an older build (`created`, `twice`, `upgrade`), and stores written by both builds in turn (`back`); an OSD that is behind and one with writes of its own, back at once on objects of an older build (`missed`); objects that only an OSD has which no longer serves the PG (`stray`); an object whose version is damaged (`damaged`); and a backfill that removes 9000 objects |
 | Full OSDs | `scripts/full-check.sh`, on a cluster of its own with small stores (`quickstart.sh --osds 3 --size 2 --cores 1`; `toofull` and `noroom` put all their data on one core, and stop at once where it does not fit) | pools filled with omap (small, middle, large values), data, and all of it, until writes are refused: no OSD stops, also when one restarts, what was acked is there, and deletes give the space back; `recovery_toofull` and `backfill_toofull`, by the ratios, half way through a backfill, and for one object that does not fit beside its old copy; writes of one client to one object, some of them without room, arrive in the order it sent them |
-| Stored maps | `osd_maps_test`; `scripts/maps-check.sh OLD_NVOSD_OSD` | maps against those of simulated monitors, with crashes, damage, wrong CRCs, no room and maps larger than a log record; on the cluster, with a build from before maps were stored as incrementals: upgrade, refusal by the old build, a damaged map, the way back and up again, with data |
+| Stored maps | `osd_maps_test`; `scripts/old-maps-check.sh`; `scripts/maps-check.sh OLD_NVOSD_OSD` | maps against those of simulated monitors, with crashes, damage, wrong CRCs, no room and maps larger than a log record; on the cluster, with a build from before maps were stored as incrementals: upgrade, refusal by the old build, a damaged map, the way back and up again, with data |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
 | Cost of a change | `bench/write-cost.sh cpu\|iops BEFORE AFTER` | 4 KiB overwrites at QD1, 16 and 64 with two builds of `nvosd-osd` in turn: CPU time per write or IOPS, and how far off the difference can be. For single steps of a write without a cluster: `build/nvosd/tools/bench/nvosd-op-cost` |
 | Checkpoints | `build/nvosd/tools/bench/nvosd-ckpt-stall FILE --size-gb 3` | no cluster: commits per second, the longest commit while new objects are written, and what commits waited for; `--overwrites N` after them, `--full PERCENT`, `--omap 1`, `--qd`, `--log-mb`, `--index-mb` |
@@ -679,6 +679,31 @@ from the epoch each had when it stopped. A map is stored before any PG sees it.
   from the monitors before it loads a PG; also if it is the full map that all
   others need. If no map comes for 60 s it does not
   start.
+- **In memory** are the newest `osd_map_cache_size` maps (50, as in `ceph-osd`; at
+  least 1, at most 200), decoded once for all cores: about 1 MiB each with 1,000
+  OSDs, 4 MiB with 4,000. A running PG goes along with each new map and needs no
+  old one. For the client whose write is dropped for want of room, the OSD keeps
+  which pools were full in each of the last 200 epochs. `osd_memory_target` covers the maps, as all
+  that the process has.
+- **Older ones stay as long as a PG may ask for them**, 200 in all at most. A PG that
+  is made here starts with the map of the epoch that the message names, and goes through all after
+  it. Notifies and the monitors name a new one, but a primary's log the one in which it began to
+  peer, which is old if another OSD did not answer for long. Two rules cover it:
+  - That primary has asked us about the PG before, and said since when its interval
+    is. The maps from there on stay until the PG is here, is no longer to be, or has
+    another primary.
+  - Every map stays for 20 minutes after the next one came: an OSD that hung gets many at once,
+    and only then what was sent to it meanwhile. And a primary that hung itself asks late; after
+    `mon_osd_report_timeout` (15 minutes) it is marked down, which is a new interval.
+
+  So many new maps within 20 minutes, or a PG that peers for long, cost the memory of up to 200.
+  A PG that asks for a map that is not there is not made, nor one with a hole in the
+  maps after its epoch: a change of its OSDs in there would be missing in its history. The log says
+  so. No stored map is read again while the OSD runs.
+- **Not covered**: a primary that hung for more than 20 minutes and 50 epochs, and was not marked down
+  (`nodown`). It asks too late, and then wants its PG made from an epoch whose map has gone (with
+  all 200 maps in memory, after 200 epochs). The PG is not made, and its primary waits for that until a new interval. The
+  cluster log names the PG, once for each interval, and the way out: `ceph pg repeer PGID`.
 - **Upgrade**: maps that older builds stored (full ones, omap of `nvosd_osdmaps`) are read
   and age out. The commit of the first new map also puts a value there that
   is no map: `nvosd-osd` of older builds decodes all of them when it starts,
@@ -692,9 +717,9 @@ from the epoch each had when it stopped. A map is stored before any PG sees it.
   changed, if core 0's store has no room for them (200 full maps; 100 MB with
   1,000 OSDs), if one is too large for a log record, or if one is damaged.
 
-Not solved: 200 decoded maps stay in memory, about 190 MiB with 1,000 OSDs and
-750 MiB with 4,000 (sharing equal parts with `OSDMap::dedup()` saves 8%). And each
-core still works out the placement of its PGs for every new map.
+Not solved: a start decodes all 200 maps, and has them in memory for its first 20
+minutes: about 190 MiB with 1,000 OSDs and 750 MiB with 4,000. And each core
+still works out the placement of its PGs for every new map.
 
 ### Full OSDs
 
