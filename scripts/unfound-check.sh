@@ -9,7 +9,7 @@
 #   older     all three are there, and the new copies nowhere: a revert takes the older one
 #             of the primary or of a replica, whoever has it on its disk; where both lost
 #             it, the object stays unfound, and the next revert deletes it; a copy of the
-#             primary that cannot be read is no copy
+#             primary or of a replica that cannot be read is no copy
 #   twice     a second command while the first waits for a replica: it is not answered
 #             before the first is done
 #   delete    the same with delete; a deep scrub puts the PG's stats right, also when it
@@ -224,6 +224,7 @@ step_older() {
   rm_on "$P" 0 1 4
   rm_on "$R" 3 4
   "$STORE" "$D/osd/$P/block" rot "$ID" lost2 >/dev/null || fail "rot of lost2"
+  "$STORE" "$D/osd/$R/block" rot "$ID" lost1 >/dev/null || fail "rot of lost1"
   start "$L"
   start "$P"
   start "$R"
@@ -231,11 +232,12 @@ step_older() {
   mark revert || fail "revert: $(<"$T/mark")"
   answered
   until_ 20 "lost2 read on osd.$P" said "$P" "lost2:head is to go back to .* or cannot be read"
-  until_ 40 "lost4 alone unfound ($(pg state unfound))" is "$P,$R,$L" ".*active.*recovery_unfound.*" 1
+  until_ 40 "lost1 and lost4 alone unfound ($(pg state unfound))" is "$P,$R,$L" ".*active.*recovery_unfound.*" 2
+  said "$P" "osd.$R cannot read .*lost1:head" || fail "osd.$R was not asked for lost1"
   mark revert || fail "the second revert: $(<"$T/mark")"
-  grep -q "pg has 1 objects unfound" "$T/mark" || fail "the second revert: $(<"$T/mark")"
+  grep -q "pg has 2 objects unfound" "$T/mark" || fail "the second revert: $(<"$T/mark")"
   same
-  py see old $N without=4 || fail "the objects"
+  py see old $N without=1 without=4 || fail "the objects"
   ok "older copies of the primary, of a replica, and of nobody"
 }
 step_twice() {
