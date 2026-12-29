@@ -350,18 +350,14 @@ class Osd {
   void after_map_core0();
   // One of those in memory: see maps_.
   OSDMapRef get_map(epoch_t e) const;
-  using Maps = std::map<epoch_t, OSDMapRef>;
   void note_epoch(const OSDMap& m);
-  void let_maps_go();
-  // A PG made here starts with the map of the epoch that the message names: the newest of the
-  // sender's, or for a log the one in which its primary began to peer. If that one is only in
-  // the store, all that comes for the PG waits (but for questions, which are answered as
-  // without it), and core 0 reads the maps for all cores that ask meanwhile at once.
-  bool needs_old_maps(const PGCreateInfo& ci) const;
-  void wait_for_old_maps(spg_t pgid, PGPeeringEventRef evt);
-  void ask_old_maps();
-  rt::Task<void> read_old_maps();  // core 0
-  rt::Task<void> old_maps_here(int r, Maps maps, std::string why);
+  void let_maps_go();  // also each second
+  // A PG made here starts with the map of the epoch that the message names, and goes through all
+  // that follow. A notify or the monitors name their newest, a primary's log the one in which it
+  // began to peer, long ago if another OSD did not answer. But it has asked us about the PG
+  // before, and said since when the interval is: from there on it may ask.
+  void may_ask(const MQuery& q);
+  epoch_t oldest_asked_for();
   void send_boot();
   rt::Task<void> boot_loop();       // core 0: until we are up, and when we no longer are
   rt::Task<void> beacon_loop();
@@ -480,27 +476,21 @@ class Osd {
   PiecesTurn pieces_turn_;
   std::unique_ptr<Peers> peers_;
   OSDMapRef map_;
-  // The newest osd_map_cache_size, decoded. All that the store has: until the PGs are loaded,
-  // and while older ones are on their way (so there is never a gap).
+  // Decoded, without a gap (but what the monitors lack): the newest osd_map_cache_size; those that
+  // came in the last minutes (what was sent to an OSD that hung names old ones); and those that a
+  // PG that is to be made here may ask for. At most all that the store has, as until the PGs are loaded.
   std::map<epoch_t, OSDMapRef> maps_;
-  // For all that the store has: what of a map is needed when it is no longer in memory.
+  rt::Clock::duration maps_stay_ = std::chrono::minutes(5);
+  std::map<spg_t, epoch_t> may_ask_;  // PGs that are not here, by may_ask()
+  // For the last MapStore::kKept: what of a map is needed when it is no longer in memory.
   struct FullIn {
     bool all = false;             // the cluster's full flag
     std::vector<int64_t> pools;   // those with their own
+    rt::Clock::time_point came;
     bool has(int64_t pool) const { return all || std::find(pools.begin(), pools.end(), pool) != pools.end(); }
   };
   std::map<epoch_t, FullIn> epochs_;
   bool pgs_loaded_ = false;
-  std::map<spg_t, std::vector<PGPeeringEventRef>> waits_old_maps_;  // the first one makes the PG
-  bool old_maps_on_way_ = false;  // asked for, or here and in use
-  bool old_maps_later_ = false;   // that failed: again in a while
-  bool old_maps_said_ = false;
-  struct OldMapsAsked {
-    Osd* by;
-    epoch_t from, to;
-  };
-  std::vector<OldMapsAsked> old_maps_asked_;  // core 0
-  bool old_maps_reading_ = false;             // core 0
   std::deque<ceph::ref_t<MOSDMap>> map_queue_;
   bool map_busy_ = false;
   bool map_helping_ = false;      // the helper has a message of ours
