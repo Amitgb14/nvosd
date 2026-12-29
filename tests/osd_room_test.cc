@@ -849,7 +849,7 @@ TEST_P(PromiseTest, OwnClientsLeaveTheRoom) {
       primaries[p].told(0, room_to_result(share), now);
     }
     bool stop = false;
-    int own = 0;
+    int own = 0, looks = 0, committing = 0;
     rt::WaitGroup clients, sent;
     auto leave = [&] { return nvosd::osd::leave_free(*s, 0.97, c.pgs, promises.sum(now)); };
     const int kClients = c.pushes ? 0 : 32, kPushes = c.pushes ? 8 : 0;
@@ -860,10 +860,13 @@ TEST_P(PromiseTest, OwnClientsLeaveTheRoom) {
           // As PG::apply_pushes() does.
           ceph::os::Transaction last = push("p" + std::to_string(k) + "." + std::to_string(n), *s);
           const int rc = co_await nvosd::osd::room_for_push(*s, last, leave, [] { return true; }, std::chrono::milliseconds(0));
+          ++looks;
           if (rc == 0) {
             store::Txn t;
             EXPECT_EQ(store::from_ceph(last, &t, nullptr), 0);
+            ++committing;
             EXPECT_EQ(co_await s->commit(std::move(t)), 0) << "a push";
+            --committing;
             ++own;
             ++n;
           } else {
@@ -881,11 +884,14 @@ TEST_P(PromiseTest, OwnClientsLeaveTheRoom) {
           const store::Need need = co_await s->need(t);
           const int rc = co_await nvosd::osd::own_room(*s, need, leave, now, &until,
                                                        [&](auto) { return r.sleep_for(std::chrono::milliseconds(1)); });
+          ++looks;
           if (rc == -EAGAIN) continue;
           until.reset();
           if (rc == 0) {
             t.need = need;
+            ++committing;
             EXPECT_EQ(co_await s->commit(std::move(t)), 0) << "one of its own";
+            --committing;
             ++own;
           } else {
             EXPECT_EQ(rc, -ENOSPC);
@@ -894,11 +900,18 @@ TEST_P(PromiseTest, OwnClientsLeaveTheRoom) {
         }
         clients.done();
       });
-    // Until no more go in.
+    // Until no more go in: they have looked again and again, and none is on its way. (Not by the
+    // time alone: on a busy disk the first ones can take longer than any wait here.)
     auto settled = [&]() -> rt::Task<void> {
-      for (int last = -1; last != own;) {
-        last = own;
+      const auto end = rt::Clock::now() + std::chrono::seconds(60);
+      for (bool more = true; more;) {
+        const int went = own, looked = looks;
         co_await r.sleep_for(std::chrono::milliseconds(200));
+        more = own != went || committing || looks - looked < 2 * (kClients + kPushes);
+        if (more && rt::Clock::now() > end) {
+          ADD_FAILURE() << "they neither go in nor stop";
+          co_return;
+        }
       }
     };
     co_await settled();
