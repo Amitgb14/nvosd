@@ -247,18 +247,23 @@ void Peers::send_alive(int osd) {
                             MOSDFailure::FLAG_ALIVE));
 }
 
+void Peers::report_again() {
+  for (auto& [osd, p] : peers_) p.again = p.reported;
+}
+
 void Peers::check_failures(rt::Clock::time_point now) {
   auto grace = std::chrono::seconds(cct_->_conf->osd_heartbeat_grace);
   for (auto& [osd, p] : peers_) {
     if (p.first_tx == rt::Clock::time_point{} || !map_->is_up(osd)) continue;
     auto since = p.last_rx == rt::Clock::time_point{} ? p.first_tx : p.last_rx;
-    if (now - since <= grace || p.reported) continue;
+    if (now - since <= grace || (p.reported && !p.again)) continue;
     int failed_for = std::chrono::duration_cast<std::chrono::seconds>(now - since).count();
     std::cerr << "osd." << whoami_ << ": no heartbeat reply from osd." << osd << " for "
               << failed_for << "s, reporting it to the monitor" << std::endl;
     mon_.send(new MOSDFailure(mon_.fsid(), osd, map_->get_addrs(osd), failed_for,
                               map_->get_epoch()));
     p.reported = true;
+    p.again = false;
     ++stats_.failures_reported;
   }
 }

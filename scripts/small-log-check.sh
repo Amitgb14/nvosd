@@ -26,7 +26,11 @@ read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
 [[ ${#OSDS[@]} == 3 ]] || fail "need exactly 3 nvosd OSDs (found: ${OSDS[*]:-none})"
 running=()
 stop() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; for i in "${!running[@]}"; do [[ ${running[i]} != "$1" ]] || unset "running[i]"; done; }
-start() { NVOSD_OSD=$2 scripts/test-cluster.sh nvosd-start "$1" "${@:3}" >/dev/null || fail "osd.$1 did not start"; running+=("$1"); }
+start() {
+  # (The older build refuses the maps as this one stores them.)
+  [[ $2 != "$OLD" ]] || "$STORE" "${NVOSD_CLUSTER:-build/cluster}/osd/$1/block" maps-to-old-form >/dev/null || fail "osd.$1: maps-to-old-form"
+  NVOSD_OSD=$2 scripts/test-cluster.sh nvosd-start "$1" "${@:3}" >/dev/null || fail "osd.$1 did not start"; running+=("$1")
+}
 all_up() { for o in "${running[@]}"; do kill -0 "$(cat "build/osd$o.pid")" 2>/dev/null || fail "$1: osd.$o stopped"; done; }
 # Both with the large log, on build $1, with options.
 bigs() { for o in $A $B; do stop $o; done; for o in $A $B; do start $o "$@"; done; }
