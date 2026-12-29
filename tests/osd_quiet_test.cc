@@ -36,9 +36,11 @@ struct OsdTest {
     o.dispatch_op(std::move(c), std::move(m));
   }
   static net::Msgr2Server& server(Osd& o) { return *o.server_; }
+  static void send_clog(Osd& o) { o.sh_.send_clog(true); }  // (each second, by itself)
+  static void new_session(Osd& o) { o.sh_.mon->on_connect(); }
   static bool scrub(Osd& o, utime_t now) { return o.start_next_scrub(now); }
   static void remove(Osd& o, spg_t pg, int from, epoch_t e) { o.handle_pg_remove(pg, from, e); }
-  static void no_scrubs_by_itself(Osd& o) { o.scrubs_by_itself_ = false; }
+  static void stats(Osd& o) { rt::spawn(o.stats_loop()); }
   static void from_mgr(Osd& o, spg_t pg, epoch_t e, bool deep, bool repair) {
     std::vector<spg_t> pgs{pg};
     o.handle_mon_message(ceph::make_message<MOSDScrub2>(uuid_d(), e, pgs, repair, deep));
@@ -53,17 +55,53 @@ constexpr int kOsds = 3;
 // The monitors, as far as the cluster log goes: they get it, and nobody else is there.
 struct LogMon : MonSession {
   using MonSession::MonSession;
+  uuid_d fsid() const override { return there ? cluster() : uuid_d(); }
+  static uuid_d cluster() {
+    uuid_d u;
+    u.parse("11111111-2222-3333-4444-555555555555");
+    return u;
+  }
   void send(Message* m) override {
     ceph::ref_t<Message> ref(m, false);
     if (m->get_type() != MSG_LOG) return;
+    std::lock_guard l(lock);
+    if (ceph::ref_cast<MLog>(ref)->fsid != cluster()) {  // the monitors drop it, and say nothing
+      ++dropped;
+      return;
+    }
     for (auto& e : ceph::ref_cast<MLog>(ref)->entries) entries.push_back(e);
+    if (!answers) return;
+    late.emplace_back([this, last = entries.back().seq] {
+      std::this_thread::sleep_for(100ms);
+      ++answered;
+      on_log_ack(last);
+    });
   }
   int count(const std::string& what, clog_type prio) const {
+    std::lock_guard l(lock);
     return std::count_if(entries.begin(), entries.end(), [&](auto& e) {
       return e.prio == prio && e.msg.find(what) != std::string::npos;
     });
   }
+  mutable std::mutex lock;  // (it comes on the session's thread)
   std::vector<LogEntry> entries;
+  std::atomic<bool> there = true;  // the monitors' map
+  std::atomic<int> dropped = 0;
+  std::atomic<bool> answers = false;  // 0.1 s later
+  std::atomic<int> answered = 0;
+  std::vector<std::jthread> late;
+};
+
+// A connection to a monitor, as the messenger shows it to a dispatcher.
+struct MonCon : Connection {
+  MonCon() : Connection(g_ctx.get(), nullptr) { set_peer_type(CEPH_ENTITY_TYPE_MON); }
+  bool is_connected() override { return true; }
+  int send_msg(MessageRef&&) override { return 0; }
+  void shutdown() override {}
+  void send_keepalive() override {}
+  void mark_down() override {}
+  void mark_disposable() override {}
+  entity_addr_t get_peer_socket_addr() const override { return {}; }
 };
 
 class QuietTest : public ::testing::Test {
@@ -98,8 +136,8 @@ class QuietTest : public ::testing::Test {
       auto monitors = std::make_unique<LogMon>(g_ctx.get(), 0, cfg.public_addrs, r,
                                                 [](ceph::ref_t<Message>) {});
       mon = monitors.get();
-      shared->mon = std::move(monitors);
-      shared->mon_up = mon;
+      shared->use_mon(std::move(monitors));
+      shared->mon_ready();
       auto o = std::make_unique<Osd>(*shared, 0, r);
       shared->shards[0] = o.get();
       osd = o.get();
@@ -381,6 +419,111 @@ TEST_F(QuietTest, ScrubGivenUp) {
   });
 }
 
+// ---- the cluster log
+
+// A deep scrub finds an object that cannot be read: the monitors hear of the object and of the sum.
+TEST_F(QuietTest, DamageIsInTheClusterLog) {
+  run(1, [&]() -> rt::Task<void> {
+    for (int i = 0; i < 3; ++i) co_await write(i);
+    osd->store().inject_data_error(name(1), store::Store::ReadFault::kError);
+    OsdTest::stats(*osd);
+    the_pg()->request_scrub(true, false);
+    EXPECT_TRUE(OsdTest::scrub(*osd, ceph_clock_now()));
+    const std::string id = stringify(pg);
+    EXPECT_TRUE(co_await until([&] { return mon->count("deep-scrub 1 errors", CLOG_ERROR) > 0; }, 10s));
+    EXPECT_EQ(mon->count(id + " shard osd.0 " + stringify(name(1)), CLOG_ERROR), 1);
+    EXPECT_EQ(mon->count(id + " deep-scrub 1 errors", CLOG_ERROR), 1);
+    EXPECT_EQ(mon->count(stringify(name(0)), CLOG_ERROR), 0);
+  });
+}
+
+// What each PG says goes there with its priority; what was not acked goes again in a new session.
+TEST_F(QuietTest, ThePgsMessages) {
+  run(1, [&]() -> rt::Task<void> {
+    OsdTest::stats(*osd);
+    the_pg()->get_clog_error() << "an error " << 1;
+    the_pg()->get_clog_info() << "an info";
+    the_pg()->get_clog_debug() << "a small one";
+    EXPECT_EQ(mon->count("an error 1", CLOG_ERROR), 0);  // the core does not send it itself
+    EXPECT_TRUE(co_await until([&] { return mon->count("an error 1", CLOG_ERROR) == 1; }));
+    EXPECT_EQ(mon->count("an info", CLOG_INFO), 1);
+    EXPECT_EQ(mon->count("a small one", CLOG_DEBUG), 1);
+    OsdTest::new_session(*osd);
+    EXPECT_TRUE(co_await until([&] { return mon->count("an error 1", CLOG_ERROR) == 2; }));
+  });
+}
+
+// Core 0 hangs, and there is a new session: what the last one lost is sent again.
+TEST_F(QuietTest, SentAgainWhileCore0Hangs) {
+  run(1, [&]() -> rt::Task<void> {
+    OsdTest::stats(*osd);
+    the_pg()->get_clog_error() << "damage";
+    EXPECT_TRUE(co_await until([&] { return mon->count("damage", CLOG_ERROR) == 1; }));
+    ceph::ref_t<Connection> con(new MonCon, false);
+    mon->ms_handle_connect(con.get());
+    for (int i = 0; i < 300 && mon->count("damage", CLOG_ERROR) < 2; ++i) std::this_thread::sleep_for(10ms);
+    EXPECT_EQ(mon->count("damage", CLOG_ERROR), 2);
+  });
+}
+
+// Said before there is a session, as of a slow disk while the store is mounted. MonClient connects,
+// and has no map of the monitors yet: the message goes once it has, with the cluster's fsid.
+TEST(EarlyTest, SaidBeforeTheFirstSession) {
+  rt::Reactor r;
+  OsdConfig cfg;
+  cfg.whoami = 0;
+  OsdShared shared(g_ctx.get(), cfg, 1);
+  shared.clog(CLOG_ERROR, "a slow disk");
+  entity_addr_t a;
+  a.parse("v2:127.0.0.1:1/1");
+  auto m = std::make_unique<LogMon>(g_ctx.get(), 0, entity_addrvec_t(a), r, [](ceph::ref_t<Message>) {});
+  LogMon* mon = m.get();
+  mon->there = false;
+  shared.use_mon(std::move(m));
+  mon->on_connect();
+  shared.clog(CLOG_ERROR, "and another");
+  std::this_thread::sleep_for(200ms);
+  EXPECT_EQ(mon->dropped.load(), 0);
+  mon->there = true;
+  shared.mon_ready();
+  for (int i = 0; i < 300 && mon->count("and another", CLOG_ERROR) < 1; ++i) std::this_thread::sleep_for(10ms);
+  EXPECT_EQ(mon->count("a slow disk", CLOG_ERROR), 1);
+  EXPECT_EQ(mon->count("and another", CLOG_ERROR), 1);
+  EXPECT_EQ(mon->dropped.load(), 0);
+}
+
+// The OSD stops: it waits until the monitors have what was said last, and what was left out.
+TEST_F(QuietTest, LastWords) {
+  run(1, [&]() -> rt::Task<void> { co_return; });
+  auto& shared = *gone.back().first;
+  auto say = [&](int n) {
+    for (int i = 0; i < n; ++i) shared.cluster_log.add(CLOG_ERROR, "damage " + std::to_string(i), false, rt::Clock::now());
+  };
+  say(100);
+  shared.send_clog(true);
+  shared.cluster_log.acked(~0ull);
+  say(50);
+  shared.send_clog(true);  // with a count
+  say(70);
+  mon->answers = true;
+  shared.end_mon();
+  EXPECT_GE(mon->answered.load(), 1);
+  EXPECT_FALSE(shared.cluster_log.waits());
+  EXPECT_EQ(mon->count("70 more messages were left out", CLOG_WARN), 1);
+}
+// They do not answer: it does not wait for long.
+TEST_F(QuietTest, LastWordsToNobody) {
+  run(1, [&]() -> rt::Task<void> { co_return; });
+  auto& shared = *gone.back().first;
+  const auto t0 = std::chrono::steady_clock::now();
+  shared.cluster_log.add(CLOG_ERROR, "damage", false, rt::Clock::now());
+  shared.end_mon();
+  const auto took = std::chrono::steady_clock::now() - t0;
+  EXPECT_GE(took, OsdShared::kLastWords);
+  EXPECT_LT(took, OsdShared::kLastWords + 5s);
+  EXPECT_EQ(mon->count("damage", CLOG_ERROR), 1);
+}
+
 // ---- which PG is scrubbed next
 
 // Six more PGs on osd.0 alone, clean; none is due by itself.
@@ -405,7 +548,6 @@ class ScrubTurnsTest : public QuietTest {
         co_await create();
         EXPECT_TRUE(co_await until([&] { return the_pg()->ps().is_clean(); })) << state();
       }
-      OsdTest::no_scrubs_by_itself(*osd);
       told.clear();
       hold(true);
       co_await f();
@@ -434,6 +576,7 @@ class ScrubTurnsTest : public QuietTest {
   }
   // How often the cluster log was told so, since the last time.
   int refused(const std::string& what = "ask for it again") {
+    OsdTest::send_clog(*osd);
     const int n = mon->count(what, CLOG_ERROR);
     return n - std::exchange(told[what], n);
   }
@@ -744,6 +887,42 @@ TEST_F(ScrubTurnsTest, ARequestBeforeItsMap) {
     ask(4, 0);  // refused at once
     co_await r.sleep_for(5ms);
     EXPECT_EQ(refused(), 1);
+    // A pool that is made by then: its PG here comes later, by a message of its own, and another
+    // one is on osd.1 alone. Nothing of either is here.
+    auto ask_new = [&](int i, int ahead) { OsdTest::from_mgr(*osd, spg_t(pg_t(i, pool + 1)), now() + ahead, true, false); };
+    ask_new(0, 1);
+    ask_new(1, 1);
+    ask_new(kPgs, 1);  // no such PG
+    ask(kPgs, 0);
+    co_await r.sleep_for(5ms);
+    EXPECT_EQ(refused(), 0);
+    change([&](OSDMap::Incremental& i) {
+      i.new_pool_max = pool + 1;
+      i.new_pools[pool + 1] = *map->get_pg_pool(pool);
+      i.new_pool_names[pool + 1] = "new";
+      for (int p : {0, 1}) {
+        i.new_pg_upmap[pg_t(p, pool + 1)] = mempool::osdmap::vector<int32_t>({p});
+        i.new_primary_temp[pg_t(p, pool + 1)] = p;
+      }
+    });
+    co_await r.sleep_for(5ms);
+    EXPECT_EQ(refused("the scrub that was asked for is not done: the PG is not on this OSD yet; ask for it again"), 1);
+    EXPECT_EQ(refused("the scrub that was asked for is not done: another OSD is its primary; ask for it again"), 1);
+    EXPECT_EQ(refused(), 2);
+    // For thousands of PGs: some are named, and the others counted.
+    for (int i = 0; i < 3000; ++i) ask_new(1, 0);
+    co_await r.sleep_for(5ms);
+    const int named = refused();
+    EXPECT_GE(named, 90);
+    EXPECT_LE(named, 105);
+    OsdTest::send_clog(*osd);
+    EXPECT_GE(mon->count("more messages were left out", CLOG_WARN), 1);
+    // Deleted by the time the map is there: there is nobody to ask again.
+    co_await r.sleep_for(200ms);  // (there is room for one message again)
+    ask_new(0, 1);
+    change([&](OSDMap::Incremental& i) { i.old_pools.insert(pool + 1); });
+    co_await r.sleep_for(5ms);
+    EXPECT_EQ(refused(), 0);
   });
 }
 
