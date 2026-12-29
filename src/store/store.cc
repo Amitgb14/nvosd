@@ -3945,7 +3945,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
           }
         },
         problem, &r.lone_pages, &counted);
-    if (r.errors == copy_errors + (counted ? counted->wrong : 0)) {
+    const bool sound = r.errors == copy_errors + (counted ? counted->wrong : 0);
+    if (sound) {
       ghobject_t at;
       for (bool more = true; more;) {
         std::vector<std::pair<ghobject_t, OnodeRef>> batch;
@@ -4049,7 +4050,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       for (size_t i = 0; i < seen.size(); ++i) lost += uint64_t(std::popcount(bitmap[i] & ~seen[i]));
       if (lost && next_turn == turn.value()) problem(std::to_string(lost) + " blocks in use belong to nothing");
     }
-    const bool numbers = repair && counted && (counted->wrong || !index.root().keys_known);
+    // (Of a damaged tree nothing is written: the older header may name one that is whole.)
+    const bool numbers = repair && sound && counted && (counted->wrong || !index.root().keys_known);
     if (numbers) {
       auto l = lock_index();
       index.set_numbers(*counted);

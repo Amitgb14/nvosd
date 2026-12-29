@@ -308,7 +308,8 @@ void Index::count_big(Onode& on) {
 //       what they have beyond it: as much as the largest page each, or as the longest three
 //       references that the merge before puts there, and all of them no more than all in the
 //       tree has (Root::wide).
-//    h. The levels are three, or as many as the tree has, and what the merge before can add.
+//    h. The levels are three, or as many as the tree has and the merge before can add: one,
+//       or with long keys, in it or in the tree, as many as its leaves could have.
 //    Root::above and Root::wide are what the tree has, by the header, or counted at the mount
 //    (Index::measure()).
 // 6. A merge under way, and a layer that waits for the next: both must have their room,
@@ -367,10 +368,12 @@ uint64_t Index::blocks_for(const Change& c, const Change* before) const {
   if (past_old > usual) old += long_above(parted, olds, past_old, olds * past_old, leaves);
   // (A page above can be larger: a large page in many runs has a long reference.)
   const uint64_t all_above = root_.above + (before ? before->leaves_out() / 32 + 4 + before->refs : 0) + 4, wide = 1 + root_.largest / 512;
-  const uint64_t more_levels = before && before->longest > kLongKey ? uint64_t(std::bit_width(before->leaves_out())) : 0;
+  // (h. With long keys in either of them, a few new leaves can give more levels than one.)
+  const bool long_keys = before && std::max(root_.longest, before->longest) > kLongKey;
+  const uint64_t more_levels = long_keys ? uint64_t(std::bit_width(before->leaves_out())) : before ? 1 : 0;
   const uint64_t levels = std::max<uint64_t>(3, root_.levels + more_levels);
   const uint64_t counted = (c.counts + 4) / 5;
-  const uint64_t most_wide = std::max<uint64_t>(root_.largest, before && before->longest > kLongKey ? 3 * std::max(root_.longest, before->longest) / kPageBlock + 2 : 1);
+  const uint64_t most_wide = std::max<uint64_t>(root_.largest, long_keys ? 3 * std::max(root_.longest, before->longest) / kPageBlock + 2 : 1);
   const uint64_t larger = std::min(root_.wide + (before ? before->refs : 0), levels * (c.leaves + counted) * (most_wide - 1));
   // (With one level more: the tree can get a new root.)
   const uint64_t large = c.longest > kHalfPage ? (levels + 1) * (c.long_bytes + second(c).second) / kPageBlock : 0;

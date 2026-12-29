@@ -15,6 +15,7 @@
 #include <chrono>
 #include <iostream>
 #include <filesystem>
+#include <fstream>
 #include <map>
 #include <optional>
 #include <random>
@@ -9190,6 +9191,93 @@ TEST_F(StoreTest, WrongNumbersOfTheIndexAreRepaired) {
       co_await s->close();
     });
   }
+}
+
+// A few short keys in a checkpoint give a tree of long keys one level more, and what is
+// committed while it runs is reckoned with that level: when it is done, no more is needed for
+// these than was kept.
+TEST_F(StoreTest, ALevelThatARunningCheckpointAdds) {
+  opts.idle_ckpt_ms = 0;
+  opts.log_size = 64 << 20;
+  opts.index_memory = 256 << 20;
+  bool held = false;
+  opts.hold_ckpt = [&] { return held; };
+  std::mt19937 rng(5);
+  constexpr int kPairs = 14500;  // (so many that the root is nearly full)
+  auto key = [](int i) { return key_of("d", i / 40) + std::string(240, char('a' + i / 40 % 26)) + key_of("", i % 40).substr(2); };
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 400 << 20, opts), 0);
+    auto s = co_await open();
+    for (int i = 0; i < kPairs; i += 500) {
+      Txn t;
+      std::map<std::string, ceph::bufferlist> kv;
+      for (int k = i; k < i + 500; ++k) kv[key(k)] = bl(std::string(900, 'v'));
+      t.omap_setkeys(obj("o"), std::move(kv));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    co_await s->checkpoint();
+    const uint64_t levels = s->stats().index_levels;
+    EXPECT_GE(levels, 3u);
+    int turns = 0;
+    for (; s->stats().index_levels == levels && turns < 100 && !HasFailure(); ++turns) {
+      Txn t;  // four short ones
+      std::map<std::string, ceph::bufferlist> kv;
+      for (int k = 0; k < 4; ++k) kv[key_of("d", int(rng() % (kPairs / 40))) + key_of("", int(rng() % 1000000))] = bl(std::string(900, 's'));
+      t.omap_setkeys(obj("o"), std::move(kv));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      held = true;
+      rt::WaitGroup wg;
+      wg.add();
+      rt::spawn_fn([&]() -> rt::Task<void> {
+        co_await s->checkpoint();
+        wg.done();
+      });
+      co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+      for (int k = 0; k < 70; ++k) {
+        Txn c;
+        c.omap_setkeys(obj("o"), {{key(int(rng() % kPairs)), bl(std::string(900, 'w'))}});
+        EXPECT_EQ(co_await s->commit(std::move(c)), 0);
+      }
+      held = false;
+      co_await wg.wait();
+      no_shortage(*s);
+    }
+    std::cout << "level " << s->stats().index_levels << " after " << turns << " checkpoints, index " << s->stats().index_bytes / 4096 << " blocks" << std::endl;
+    EXPECT_EQ(s->stats().index_levels, levels + 1);
+    co_await s->checkpoint();
+    no_shortage(*s);
+    co_await fsck_clean(*s, false);
+    co_await s->close();
+  });
+}
+
+// A store that a build from before #182 has damaged (tests/data/make_damaged_tree_store.cc): all
+// its pages can be read, but keys are missing. fsck with repair does not count what is left
+// and write it into a header: the older one may name a tree that is whole.
+TEST_F(StoreTest, RepairLeavesTheHeadersOfADamagedTree) {
+  ASSERT_EQ(system(("xz -dc " NVOSD_TEST_DATA "/store-damaged-tree.img.xz > " + path).c_str()), 0);
+  opts.idle_ckpt_ms = 0;
+  opts.log_size = 4 << 20;
+  auto bytes = [&] {
+    std::ifstream f(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(f), {});
+  };
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_TRUE(s);
+    if (!s) co_return;
+    EXPECT_FALSE(s->stats().index_keys_known);
+    const std::string before = bytes();
+    const auto checkpoints = s->stats().checkpoints;
+    const auto r = co_await s->fsck(true, true, true);
+    EXPECT_GE(r.errors, 1u);
+    EXPECT_EQ(r.orphans, 0u);
+    EXPECT_TRUE(std::any_of(r.problems.begin(), r.problems.end(), [](auto& w) { return w.find("keys out of order") != w.npos; }));
+    EXPECT_EQ(r.repaired, 0u);
+    EXPECT_EQ(s->stats().checkpoints, checkpoints);
+    EXPECT_FALSE(s->stats().index_keys_known);
+    EXPECT_TRUE(bytes() == before);
+  });
 }
 
 // Orders that could make a tree of long keys grow at one place, a checkpoint after each step
