@@ -214,24 +214,27 @@ rt::Task<int> remove_pieces(store::Store& store, std::vector<hobject_t> temps) {
   co_return co_await store.commit(std::move(t));
 }
 
-bool room_now(const store::Store& store, T& t, uint64_t leave) {
+bool room_now(const store::Store& store, T& t, uint64_t leave, RoomLine* line) {
   store::Need n = store::need_at_most(t);
   n.removes = false;  // (what it replaces: it is no delete, for which there is always room)
-  return store.has_room(beside(n, leave));
+  auto room = [&] { return store.has_room(beside(n, leave)); };
+  return line ? line->passes(n.size(), room) : room();
 }
 
 rt::Task<int> room_for_push(store::Store& store, T& t, Leave leave, std::function<bool()> live,
-                            std::chrono::milliseconds wait) {
-  if (room_now(store, t, leave())) co_return 0;
+                            std::chrono::milliseconds wait, RoomLine* line, bool front) {
+  if (room_now(store, t, leave(), line)) co_return 0;
   Txn txn;
   if (int r = store::from_ceph(t, &txn, nullptr); r < 0) co_return r;
   std::optional<rt::Clock::time_point> until;
+  RoomLine alone;
+  RoomLine::Place place(line ? *line : alone);
   for (;;) {
     store::Need need = co_await store.need(txn);
     need.set_log(0);
     need.removes = false;
-    const int r = co_await own_room(store, need, leave, rt::Clock::now(), &until,
-                                    [](auto d) { return rt::Reactor::current().sleep_for(d); }, wait);
+    const int r = co_await own_room(place, store, need, leave, rt::Clock::now(), &until,
+                                    [](auto d) { return rt::Reactor::current().sleep_for(d); }, wait, {}, front);
     if (r < 0 && r != -EAGAIN) co_return r;
     if (!live()) co_return -ERESTART;
     if (r == 0) co_return 0;
@@ -258,11 +261,12 @@ rt::Task<std::chrono::milliseconds> wait_for_turn(PiecesTurn& turn, std::chrono:
 
 rt::Task<int> store_pieces(store::Store& store, std::vector<T> before,
                            std::vector<hobject_t> temps, Leave leave, std::function<bool()> live,
-                           std::chrono::milliseconds wait) {
+                           std::chrono::milliseconds wait, RoomLine* line) {
   int r = 0;
+  bool first = true;
   for (auto& b : before) {
     Txn t;
-    r = co_await room_for_push(store, b, leave, live, wait);
+    r = co_await room_for_push(store, b, leave, live, wait, line, !std::exchange(first, false));
     if (r == 0) r = store::from_ceph(b, &t, nullptr);
     b = T();  // (its data is in t now)
     if (r == 0) r = co_await store.commit(std::move(t));
