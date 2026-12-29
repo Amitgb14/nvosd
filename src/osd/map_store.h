@@ -71,6 +71,9 @@ class MapStore {
   bool full_due() const;
   rt::Task<int> put_full(epoch_t e, ceph::bufferlist bytes);
 
+  // What is stored of an epoch. -ENOENT: nothing (or only what an older build has written).
+  rt::Task<int> get(bool full, epoch_t e, ceph::bufferlist* out);
+
   unsigned chain() const { return since_full().first; }  // incrementals after the newest full map
   std::vector<epoch_t> fulls() const;
   std::vector<epoch_t> incrementals() const;

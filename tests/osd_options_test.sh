@@ -14,6 +14,12 @@ try() {  # WANT OPTION VALUE
 }
 for v in 0 1 200 4294967295; do try "cannot read the OSD uuid" --inject-socket-failures "$v"; done
 for v in -1 4294967296 1.5 ten 5x ""; do try "--inject-socket-failures must be a number" --inject-socket-failures "$v"; done
+for o in --resent-wait-s --resent-log-entries; do
+  for v in 0 1 40000 4294967295; do try "cannot read the OSD uuid" $o "$v"; done
+  for v in -1 4294967296 1.5 ten 5x ""; do try "$o must be a number" $o "$v"; done
+done
+# (Either one switches it off, whatever the other says.)
+try "cannot read the OSD uuid" --resent-wait-s 0 --resent-log-entries 4294967295
 try "cannot read the OSD uuid" --inject-hung-io "$d/none"  # (the file may come later)
 try "cannot read the OSD uuid" --boot-without-room  # (it takes no value)
 [[ $bad == 0 ]] && echo ok

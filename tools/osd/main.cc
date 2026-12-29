@@ -12,6 +12,10 @@
 //   core a physical core of its own: a busy-polling thread on the other
 //   hyperthread slows it ~30% (QD1 write 131 -> 162 us in a test). Across
 //   OSDs on one host that is the deployer's job; within one OSD it warns.
+//   --resent-wait-s N, --resent-log-entries N: after an interval change a PG keeps the log
+//                entries of writes that clients may send again: for so long if nothing
+//                comes of a client (120), so many in all PGs beyond the usual (40000).
+//                0, either: none (osd/resent.h).
 //   --poll-idle-us N: sleep after N us without work (default 2000). A core
 //   that sleeps between two requests must be woken for the second, and wait
 //   for whatever has its CPU by then: most of the slowest requests at low
@@ -62,6 +66,7 @@ int main(int argc, const char** argv) {
   uint64_t size_gib = 4;
   uint32_t cut_one_in = 0;
   std::string hung_io;
+  uint32_t resent_wait_s = 120, resent_entries = 40000;
   long cache_mb = -1;  // data cache per OSD core; -1: by osd_memory_target
   unsigned mkfs_cores = 1;
   for (auto i = args.begin(); i != args.end();) {
@@ -87,6 +92,20 @@ int main(int argc, const char** argv) {
       auto [end, ec] = std::from_chars(val.data(), val.data() + val.size(), cut_one_in);
       if (ec != std::errc() || end != val.data() + val.size()) {
         std::cerr << "--inject-socket-failures must be a number, at most 4294967295 (0: none)\n";
+        return 2;
+      }
+    }
+    else if (ceph_argparse_witharg(args, i, &val, "--resent-wait-s", (char*)nullptr)) {
+      auto [end, ec] = std::from_chars(val.data(), val.data() + val.size(), resent_wait_s);
+      if (ec != std::errc() || end != val.data() + val.size()) {
+        std::cerr << "--resent-wait-s must be a number of seconds, at most 4294967295 (0: none)\n";
+        return 2;
+      }
+    }
+    else if (ceph_argparse_witharg(args, i, &val, "--resent-log-entries", (char*)nullptr)) {
+      auto [end, ec] = std::from_chars(val.data(), val.data() + val.size(), resent_entries);
+      if (ec != std::errc() || end != val.data() + val.size()) {
+        std::cerr << "--resent-log-entries must be a number, at most 4294967295 (0: none)\n";
         return 2;
       }
     }
@@ -120,6 +139,8 @@ int main(int argc, const char** argv) {
     return 2;
   }
   cfg.cut_one_in = cut_one_in;
+  cfg.resent_wait = std::chrono::seconds(resent_wait_s);
+  cfg.resent_entries = resent_entries;
   cfg.boot_without_room = boot_without_room;
   cfg.store_path = (fs::path(data) / "block").string();
   if (cache_mb >= 0) cfg.data_cache_fixed = int64_t(cfg.store_opts.cache_bytes = uint64_t(cache_mb) << 20);

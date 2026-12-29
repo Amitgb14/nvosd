@@ -46,11 +46,14 @@ read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
 [[ ${#OSDS[@]} == 3 ]] || fail "need exactly 3 nvosd OSDs (found: ${OSDS[*]:-none})"
 pid() { cat "build/osd$1.pid" 2>/dev/null; }
 alive() { kill -0 "$(pid "$1")" 2>/dev/null; }
-# A log of 20 entries: 21 writes, and an OSD comes back too late.
+# A log of 20 entries: 21 writes, and an OSD comes back too late. (So none is held for clients
+# that are gone. An older build does not know that option.)
 start() {
+  local short=(--osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1)
+  [[ ${NVOSD_OSD:-} ]] || short+=(--resent-log-entries 0)
   : >"$T/hang$1"
   scripts/test-cluster.sh nvosd-start "$1" "${@:2}" --inject-hung-io "$T/hang$1" --osd-heartbeat-interval 1 --osd-heartbeat-grace 6 \
-    --osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1 >/dev/null || fail "osd.$1 did not start"
+    "${short[@]}" >/dev/null || fail "osd.$1 did not start"
 }
 hang() { printf '%s\n' "$2" >"$T/new"; cat "$T/new" >"$T/hang$1"; }  # as hung-check.sh
 stop() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; }
