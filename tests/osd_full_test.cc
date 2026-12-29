@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "osd/full_state.h"
+#include "osd/store_waits.h"
 
 using nvosd::full_bits;
 using nvosd::full_state;
@@ -200,3 +201,45 @@ TEST(FullReport, LongerEachTime) {
 }
 
 }  // namespace
+
+// The OSD's log says that commits waited for the store: when it is worth a line,
+// and not over and over (#116).
+TEST(StoreWaits, SaysWhatCommitsWaitedFor) {
+  using namespace std::chrono_literals;
+  nvosd::StoreWaits w;
+  nvosd::store::StoreStats s;
+  auto t = std::chrono::steady_clock::now();
+  EXPECT_EQ(w.report(s, t), "");  // nothing yet
+  s.room_waits = 3;
+  s.room_wait_us = 99999;
+  EXPECT_EQ(w.report(s, t), "");  // just below
+  s.room_wait_us = 100000;
+  s.fullness = 0.74;
+  s.last_ckpt_us = 1941000;
+  EXPECT_EQ(w.report(s, t),
+            "commits waited for the store: 3 for free space, 100 ms; 0 for the log or the memory of the index, 0 ms "
+            "(74% full, last checkpoint 1941 ms)");
+  EXPECT_EQ(w.report(s, t + 1h), "");  // idle since
+  // Within a minute: kept for the next line, which counts only what is new.
+  s.room_waits += 1;
+  s.room_wait_us += 853000;
+  s.log_waits += 2;
+  s.memory_waits += 5;
+  s.log_wait_us += 60000;
+  EXPECT_EQ(w.report(s, t + 59s), "");
+  const std::string line = w.report(s, t + 60s);
+  EXPECT_NE(line.find(" 1 for free space, 853 ms; 7 for the log or the memory of the index, 60 ms"), std::string::npos)
+      << line;
+  // The two count together.
+  s.room_wait_us += 50000;
+  s.log_wait_us += 50000;
+  EXPECT_NE(w.report(s, t + 2min), "");
+}
+
+TEST(StoreWaits, LargestCountsFit) {
+  nvosd::StoreWaits w;
+  nvosd::store::StoreStats s;
+  s.room_waits = s.log_waits = s.room_wait_us = s.last_ckpt_us = UINT64_MAX / 2;
+  const std::string line = w.report(s, {});
+  EXPECT_EQ(line.back(), ')') << line;
+}

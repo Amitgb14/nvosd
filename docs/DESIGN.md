@@ -29,7 +29,7 @@ in `bench/results/`.
 | Client capabilities | cephx caps enforced as `ceph-osd` does | Every client op is checked against its key's osd caps with Ceph's `OSDCap` (`src/osd/op_caps.cc`); refused ops get EPERM, and caps that are missing or do not parse allow nothing. Stricter than `ceph-osd` here: a grant with an object prefix never allows a listing, whatever locator key the client sends; a client's id must be its ticket's; op codes that neither read nor write need a write cap; caps followed by other bytes count as broken. A connection keeps the caps it was opened with, as with classic OSDs. Whatever the caps, a client cannot reach a PG's own object (empty name), write at a snapshot or over a clone, answer a notify through another object, or use another client's id. Whether a message writes is decided by its ops, never by `CEPH_OSD_FLAG_WRITE`, also for duplicates, scrub and a full store. Classes must be in `osd_class_load_list`, read when the first class is called: a change needs a restart. |
 | Fencing | Blocklisted clients refused as `ceph-osd` does | Every client op is checked against the OSD map's blocklist (address and nonce, whole address, range) and refused with EBLOCKLISTED (`src/osd/fence.h`): when it comes, and once more just before its write gets its place in the PG log. Ops that wait in between (for a map, their PG, an object, a scrub) are marked when a map with the entry comes, and stay refused if the entry is removed or expires while they wait; `ceph-osd` would run them then. What was under way before is ordered before anything of the new owner, whose ops carry the epoch of the map with the entry and wait until the OSD has it. Listings are refused too. Blocklisted clients' watches are dropped. Clients are known by the address they give themselves (`IP:0/nonce`, the same after a reconnect), as in `ceph-osd`: in watches, locks, for object classes and in the blocklist. It is the client's word: one that lies can dodge the blocklist, or take a lock in another client's name, so that breaking the lock fences that one; with the address `IP:0/0` even every client on that IP, as such an entry stands for the whole address. Fencing stops clients that do not know they have lost their lock, not hostile ones: take away their key for that. Upgrading from a build without it: "Fencing after an upgrade". The capabilities' network check goes by the socket's address. |
 | Placement | CRUSH as classic OSDs | `crush_location` and `osd_crush_update_on_start` honoured at start, so a restarted OSD stays where it was put. |
-| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (24), msgr2 against misbehaving peers and its sessions (12), messages between OSDs while connections are cut (32), client capabilities and what no client may do (37), fencing (20), OSD placement and full state (14), the room in replicas' stores (80, with a real store filled by many primaries), the order of writes dropped for want of room (6, with a model of the clients), heartbeats (8), booting (20), objects as recovery sends them, and into a full store (27), which reply answers which recovery or scrub request (21), which OSD an object is pulled from, when again, and the order of a backfill (30), a backfill while clients write, delete and make objects again (7), the order of ops that wait or start again (38), unfound objects (28), which log entries stay for writes that are sent again (32, two of them with a model of clients, and 50 in an OSD, one with a model of clients, too), when a PG's old copies go (15), what comes for a PG while its copy is removed, and PG logs that wait for room (70), scrub's comparison and chunks (9), the cluster's flags and trimming, and the order of scrubs (48) and store (146: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, stores filled to the end, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/caps-check.sh` (client capabilities), `scripts/fence-check.sh` (blocklisted clients), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
+| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (24), msgr2 against misbehaving peers and its sessions (12), messages between OSDs while connections are cut (32), client capabilities and what no client may do (37), fencing (20), OSD placement and full state (16), the room in replicas' stores (85, with a real store filled by many primaries), the order of writes dropped for want of room (6, with a model of the clients), heartbeats (8), booting (20), objects as recovery sends them, and into a full store (27), which reply answers which recovery or scrub request (21), which OSD an object is pulled from, when again, and the order of a backfill (30), a backfill while clients write, delete and make objects again (7), the order of ops that wait or start again (38), unfound objects (28), which log entries stay for writes that are sent again (32, two of them with a model of clients, and 50 in an OSD, one with a model of clients, too), when a PG's old copies go (15), what comes for a PG while its copy is removed, and PG logs that wait for room (72), scrub's comparison and chunks (9), the cluster's flags and trimming, and the order of scrubs, and what a PG tells the cluster log (54), what is kept, sent again and left out for the cluster log (17) and store (213: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, stores filled to the end, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/caps-check.sh` (client capabilities), `scripts/fence-check.sh` (blocklisted clients), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
 | Memory allocator | Not specified | tcmalloc, as `ceph-osd` uses. |
 
 | Milestone | State |
@@ -279,6 +279,7 @@ nobody has yet run them from scratch on another machine.
 | Stored maps | `osd_maps_test`; `scripts/maps-check.sh OLD_NVOSD_OSD` | maps against those of simulated monitors, with crashes, damage, wrong CRCs, no room and maps larger than a log record; what clients with an older map are sent; on the cluster, with a build from before maps were stored as incrementals: upgrade, refusal by the old build, a damaged map, the way back and up again, with data |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
 | Cost of a change | `bench/write-cost.sh cpu\|iops BEFORE AFTER` | 4 KiB overwrites at QD1, 16 and 64 with two builds of `nvosd-osd` in turn: CPU time per write or IOPS, and how far off the difference can be. For single steps of a write without a cluster: `build/nvosd/tools/bench/nvosd-op-cost` |
+| Checkpoints | `build/nvosd/tools/bench/nvosd-ckpt-stall FILE --size-gb 3` | no cluster: commits per second, the longest commit while new objects are written, and what commits waited for; `--overwrites N` after them, `--full PERCENT`, `--omap 1`, `--qd`, `--log-mb`, `--index-mb` |
 | Loading a model | `bench/model-load/prepare.sh` once, then `bench/model-load/run.sh MODEL_DIR` | seconds, GB/s and CPU to load safetensors through S3, CephFS and RBD, from nvosd, nvosd `--no-poll`, BlueStore and a local file |
 | Fan-out | `build/nvosd/tools/bench/nvosd-bench --pool nv3 --qd 1 --mode both` | with and without client fan-out |
 | Load | `rados bench`, `rbd bench` | throughput; deep-scrub the pool afterwards |
@@ -505,6 +506,9 @@ from the hot path.
   a quarter of it. While it runs, commits may add to the new layer in step
   with its progress, up to half of the limit for both layers: when it cannot
   keep up they slow down a little all along instead of stopping at the end.
+  The log and freed blocks only come back at the end of a checkpoint: commits that
+  run out of either wait until then (#167). The OSD's log says so when they waited
+  100 ms and more in all, at most once a minute, and for what.
   The caches of pages and objects share the rest. Each second every core sets its data cache and index from
   `osd_memory_target`: what the rest of the process leaves, two fifths for
   the index, at least 32 MiB. nvstore does the same.
@@ -961,6 +965,23 @@ fit.
   - `nosnaptrim`: clones stay, and the snapshot is not marked purged.
   - Only the two for scrub exist for a pool. Not shown, with or without the flag: the PG
     states `snaptrim` and `snaptrim_wait`.
+- **The cluster log** (`osd/cluster_log.h`): what a PG says of damaged, unreadable and unfound
+  objects, and what the OSD says of itself, goes to the monitors as in `ceph-osd` (`ceph -w`,
+  `ceph log last`), and warnings and errors also to the OSD's own log. A core only queues its
+  message; the monitor session's thread sends them, within a second. They are kept until the
+  monitors have them, also while there is no session, 1000 at most.
+  - At most 100 at once and then ten a second, for warnings and errors, and as many of the
+    others. The sum of a scrub and what the health watch says are not held to that, and have the
+    last 100 of the 1000 to themselves. What is left out is counted, and the count is in the
+    cluster log.
+  - What a lost session took with it is sent again. An answer of the monitors counts only for what
+    it is surely for: MonClient may deliver a message from before the new session first. A message
+    can be in the cluster log twice, as with `ceph-osd`: the monitors know only the last 50 again.
+    So no more than 50 are on their way at once, unless no answer comes for 5 s.
+  - Nothing is sent before the start of the session is over: until then the cluster's fsid may not be
+    known (if `ceph.conf` has none), and the monitors drop what has another one, without an answer.
+  - A clean stop waits until the monitors have the last ones, 2 s at most. Without monitors it
+    takes up to 7 s, with the 5 s for being marked down, and the time to close the stores.
 - **Which PG is scrubbed next** (`osd/scrub_turn.h`): each core scrubs one PG at a time.
   What somebody asked for comes first, repairs before scrubs, each in the order they came;
   then the periodic scrub that is due for longest. After eight requests in a row one periodic
@@ -973,7 +994,7 @@ fit.
   - A request is dropped after the third, and when another OSD is the PG's primary (by the map
     that the mgr had when it sent it, or a newer one). The cluster log says so, as an error, and
     to ask for it again; not when the pool was deleted. It is not kept over a restart.
-    Not said yet (#176): a request whose PG is not on this OSD once that map has come.
+    So is a request whose PG is not here (yet) once that map has come.
   - At most one begins a second on each core: with an interval of fewer seconds than a core has
     PGs, all get their turn, but less often than that.
 - Ack only after **all** replicas in the acting set are durable (Ceph's
