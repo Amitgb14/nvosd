@@ -593,11 +593,55 @@ TEST(TrimClones, OnlyThoseNobodyNeeds) {
   EXPECT_TRUE(ss.clones.empty() && ss.clone_size.empty() && ss.clone_overlap.empty() && ss.clone_snaps.empty());
 }
 
+// Which scrub corrects, and which tells the cluster log: every combination.
+TEST(Judge, AllCombinations) {
+  int alarms = 0, left = 0;
+  for (int bits = 0; bits < 32; ++bits) {
+    const bool invalid = bits & 1, clones = bits & 2, differs = bits & 4, damaged = bits & 8, repair = bits & 16;
+    ObjectCount n;
+    n.sum = change(4, 2, 1, 100);
+    pg_stat_t had;
+    had.stats.sum = differs ? change(4, 2, 1, 99) : n.sum;
+    had.stats_invalid = invalid;
+    if (clones) set_counts_clones(&had);
+    const Verdict v = judge(n, had, damaged ? 2 : 0, repair);
+    // Only numbers that were right once, and now may be wrong because of what is damaged.
+    const bool suspect = differs && !invalid && clones && damaged;
+    EXPECT_EQ(v.correct, !suspect || repair) << bits;
+    EXPECT_EQ(v.alarm, suspect) << bits;
+    EXPECT_EQ(v.text, !differs || invalid ? "" :
+              std::string("stat mismatch, got 4/4 objects, 2/2 clones, 1/1 whiteouts, 100/99 bytes") +
+                  (suspect && !repair ? ": a repair corrects it" : ": corrected")) << bits;
+    alarms += v.alarm;
+    left += !v.correct;
+  }
+  EXPECT_EQ(alarms, 2);
+  EXPECT_EQ(left, 1);
+}
+
+// The mark goes with the statistics to the replicas and to the disk, and older builds have none.
+TEST(CountsClones, IsKeptAndNotThereAtFirst) {
+  pg_stat_t s;
+  EXPECT_FALSE(counts_clones(s));
+  set_counts_clones(&s);
+  ceph::bufferlist b;
+  encode(s, b);
+  pg_stat_t t;
+  auto p = b.cbegin();
+  decode(t, p);
+  EXPECT_TRUE(counts_clones(t));
+  EXPECT_FALSE(t.stats_invalid);
+}
+
 // The statistics of an older build: 5 heads that clients see, and no word of the rest.
 TEST(NeverCounted, NothingGoesThatWasNotThere) {
   const auto old = change(5, 0, 0, 500);
-  auto after = [](object_stat_sum_t have, object_stat_sum_t d) {
-    have.add(never_counted(d, have));
+  bool scrubbed = false;
+  auto after = [&](object_stat_sum_t have, object_stat_sum_t d) {
+    pg_stat_t s;
+    s.stats.sum = have;
+    if (scrubbed) set_counts_clones(&s);
+    have.add(never_counted(d, s));
     return have;
   };
   ObjectCount n;
@@ -610,6 +654,12 @@ TEST(NeverCounted, NothingGoesThatWasNotThere) {
   EXPECT_TRUE(is(change(5, 0, 1, 400), after(old, change(0, 0, 1, -100)))); // deleted, with a clone
   EXPECT_TRUE(is(change(5, 0, 0, 510), after(change(6, 1, 0, 510), change(-2, -2, 0, -80))));  // one of two
   EXPECT_TRUE(is(change(5, 0, 0, 0), after(old, change(0, 0, 0, -900))));
+  // A new clone is counted, and an old one goes: it takes none of the heads' bytes.
+  EXPECT_TRUE(is(change(5, 0, 0, 510), after(change(6, 1, 0, 510), change(-1, -1, 0, -80))));
+  EXPECT_TRUE(is(change(6, 1, 0, 400), after(change(6, 1, 0, 510), change(0, 0, 0, -110))));  // a head's do go
+  scrubbed = true;
+  EXPECT_TRUE(is(change(5, 0, 0, 430), after(change(6, 1, 0, 510), change(-1, -1, 0, -80))));
+  EXPECT_TRUE(is(old, after(old, change(-1, -1, 0, -80))));  // (an older build was primary meanwhile)
   const auto now = change(9, 3, 1, 700);  // all counted: as it is
   EXPECT_TRUE(is(change(6, 1, 0, 600), after(now, change(-3, -2, -1, -100))));
 }

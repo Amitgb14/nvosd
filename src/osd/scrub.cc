@@ -358,13 +358,7 @@ rt::Task<void> PG::scrub_loop(ScrubTurn turn) {
   uint64_t left = errors - std::min(errors, fixed);
   utime_t now = ceph_clock_now();
   ObjectStore::Transaction t;
-  // Counted wrong, with no object at fault: put right without an alarm, as Ceph. Else
-  // it can come from what is damaged, and is for the repair.
-  const pg_stat_t& had = ps_.get_info().stats;
-  const bool differs = !had.stats_invalid && !scrub_counts_->matches(had.stats.sum);
-  const bool correct = !differs || !errors || repair;
-  const std::string mismatch =
-      differs ? scrub_counts_->text(had.stats.sum) + (correct ? ": corrected" : ": a repair corrects it") : "";
+  const Verdict v = judge(*scrub_counts_, ps_.get_info().stats, errors, repair);
   ps_.update_stats(
       [&](pg_history_t& h, pg_stat_t& st) {
         h.last_scrub = ps_.get_info().last_update;
@@ -383,9 +377,10 @@ rt::Task<void> PG::scrub_loop(ScrubTurn turn) {
         }
         st.last_scrub_duration = std::max<double>(1, double(now - t0));
         auto& sum = st.stats.sum;
-        if (correct) {
+        if (v.correct) {
           scrub_counts_->correct(&sum);
           st.stats_invalid = false;
+          set_counts_clones(&st);
         }
         if (deep) scrub_counts_->set_omap(&sum);
         sum.num_shallow_scrub_errors = repair ? 0 : shallow_errors;
@@ -404,10 +399,8 @@ rt::Task<void> PG::scrub_loop(ScrubTurn turn) {
   std::cerr << "pg " << pgid_ << (deep ? " deep-scrub" : " scrub") << (repair ? " (repair)" : "")
             << ": " << objects << " objects, " << errors << " errors"
             << (repair ? repair_result(fixed, later) : "") << std::endl;
-  if (differs) {
-    std::cerr << "pg " << pgid_ << " scrub: " << mismatch << std::endl;
-    if (errors) OstreamTemp(CLOG_ERROR, &osd_.clog_sink(true)) << pgid_ << " scrub : " << mismatch;
-  }
+  if (!v.text.empty()) std::cerr << "pg " << pgid_ << " scrub: " << v.text << std::endl;
+  if (v.alarm) OstreamTemp(CLOG_ERROR, &osd_.clog_sink(true)) << pgid_ << " scrub : " << v.text;
   if (errors)
     OstreamTemp(CLOG_ERROR, &osd_.clog_sink(true)) << pgid_ << (deep ? " deep-scrub " : " scrub ") << errors << " errors"
                      << (repair ? repair_result(fixed, later) : "");

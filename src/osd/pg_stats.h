@@ -52,12 +52,20 @@ bool trim_clones(SnapSet& ss, Gone gone, std::vector<snapid_t>* removed) {
   return changed;
 }
 
+// Whether the statistics have all clones in them: the PG was made, or scrubbed since, by a
+// build that counts them. Older ones leave the mark as it is (false), and hand it on. It is
+// one that Ceph has and is true here: nothing counts num_objects_dirty (of cache tiers).
+inline bool counts_clones(const pg_stat_t& s) { return s.dirty_stats_invalid; }
+inline void set_counts_clones(pg_stat_t* s) { s->dirty_stats_invalid = true; }
+
 // The change d, where `have` may be of an older build, which counted neither clones
 // nor whiteouts: when one goes that was never counted, it was not among the objects
-// either, nor were its bytes (clones go in a trim, which leaves the head's data as
-// it is). The next scrub counts them all.
-inline object_stat_sum_t never_counted(object_stat_sum_t d, const object_stat_sum_t& have) {
-  if (have.num_object_clones + d.num_object_clones < 0) d.num_bytes = std::max<int64_t>(0, d.num_bytes);
+// either. Nor were its bytes, and nobody can tell which clones are new: until a scrub
+// has counted them all no trim takes any (it leaves the head's data as it is).
+inline object_stat_sum_t never_counted(object_stat_sum_t d, const pg_stat_t& stats) {
+  const object_stat_sum_t& have = stats.stats.sum;
+  if (d.num_object_clones < 0 && (!counts_clones(stats) || have.num_object_clones + d.num_object_clones < 0))
+    d.num_bytes = std::max<int64_t>(0, d.num_bytes);
   for (auto n : {&object_stat_sum_t::num_object_clones, &object_stat_sum_t::num_whiteouts}) {
     const int64_t less = std::max<int64_t>(0, -(have.*n + d.*n));
     d.*n += less;
@@ -121,5 +129,23 @@ struct ObjectCount {
     s->num_omap_bytes = sum.num_omap_bytes;
   }
 };
+
+// What a scrub that counted n makes of the statistics.
+struct Verdict {
+  bool correct = false;  // take what it counted
+  bool alarm = false;    // for the cluster log
+  std::string text;      // for the logs, if they differ
+};
+// Counted wrong with no object at fault: put right without an alarm, as Ceph. Else it can come
+// from what is damaged, and is for the repair. Of statistics that nobody takes for right
+// (invalid, or without the clones) the scrub's are the first.
+inline Verdict judge(const ObjectCount& n, const pg_stat_t& had, uint64_t errors, bool repair) {
+  Verdict v;
+  const bool differs = !had.stats_invalid && !n.matches(had.stats.sum);
+  v.correct = !differs || !counts_clones(had) || !errors || repair;
+  v.alarm = differs && counts_clones(had) && errors;
+  if (differs) v.text = n.text(had.stats.sum) + (v.correct ? ": corrected" : ": a repair corrects it");
+  return v;
+}
 
 }  // namespace nvosd::osd

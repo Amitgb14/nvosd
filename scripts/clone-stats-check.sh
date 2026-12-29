@@ -191,17 +191,23 @@ if [[ $OLD ]]; then
   unset NVOSD_OSD
   for o in "${OSDS[@]}"; do stop "$o"; start "$o"; done
   wait_clean upgrade
+  # A new clone is counted; the trim of an old one takes nothing of the visible objects then, either.
+  snap 3; change s3
+  sleep 12
+  seen() { pgs "' '.join(str(sum(f(x['stat_sum']) for x in p)) for f in (lambda s: s['num_objects'] - s['num_object_clones'] - s['num_whiteouts'], lambda s: s['num_bytes'], lambda s: s['num_object_clones']))"; }
+  read -r heads bytes clones <<<"$(seen)"
+  ((clones > 0)) || fail "upgrade: no new clone is counted"
   R rmsnap s1 >/dev/null
   until_ 60 "upgrade: trim" eval '[[ $(R listsnaps o1 | grep -c "^1") == 0 ]]'
   sleep 12
-  read -r now left _ <<<"$(told)"
-  ((now - left == heads)) || fail "upgrade: $heads objects, and $now with $left clones after a trim"
-  ok "upgrade: $heads visible objects before and after a trim"
+  read -r now left _ <<<"$(seen)"
+  [[ "$now $left" == "$heads $bytes" ]] || fail "upgrade: $heads visible objects and $bytes bytes, and $now and $left after a trim"
+  ok "upgrade: $heads visible objects and $bytes bytes before and after a trim, $clones new clones"
   scrub
   same "upgrade, scrubbed"
   (($(mismatches) > 0)) || fail "upgrade: the scrubs corrected nothing"
   ! c log last 200 | grep -q "stat mismatch" || fail "upgrade: an alarm in the cluster log"
-  R rmsnap s2 >/dev/null
+  R rmsnap s2 >/dev/null; R rmsnap s3 >/dev/null
   until_ 60 "upgrade: the last clones" eval '[[ $(stored) =~ ^[0-9]+\ 0\  ]]'
   same "upgrade, trimmed"
 fi

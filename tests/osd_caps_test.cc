@@ -1077,7 +1077,8 @@ TEST_F(OpTest, StatsMatchModel) {
     std::mt19937 rng(146);
     auto rnd = [&](uint32_t n) { return uint32_t(rng() % n); };
     std::vector<CephObject> model(kObjects);
-    object_stat_sum_t old;  // of a build that counted heads only, until halfway
+    pg_stat_t old_pg;
+    object_stat_sum_t& old = old_pg.stats.sum;  // of a build that counted heads only, until halfway
     int rollbacks = 0;
     object_stat_sum_t stats;
     ObjectCount scrub;
@@ -1121,7 +1122,7 @@ TEST_F(OpTest, StatsMatchModel) {
           }
           co_await commit(std::move(t));
           stats.add(w.stats());
-          if (step >= 1500) old.add(never_counted(w.stats(), old));
+          if (step >= 1500) old.add(never_counted(w.stats(), old_pg));
           scrub.written(head(k), w.stats());
         }
       } else {
@@ -1158,7 +1159,7 @@ TEST_F(OpTest, StatsMatchModel) {
         d = x->wi.stats();
         co_await commit(std::move(x->t));
         stats.add(d);
-        if (step >= 1500) old.add(never_counted(d, old));
+        if (step >= 1500) old.add(never_counted(d, old_pg));
         scrub.written(head(i), d);
       }
       ObjectCount all;
@@ -1184,7 +1185,7 @@ TEST_F(OpTest, StatsMatchModel) {
       // Never less than there is of heads, whatever goes.
       EXPECT_EQ(old.num_objects - old.num_object_clones - old.num_whiteouts, visible) << "step " << step;
       EXPECT_GE(std::min(old.num_object_clones, old.num_whiteouts), 0);
-      EXPECT_GE(old.num_bytes, 0);
+      EXPECT_GE(old.num_bytes, heads) << "step " << step;
       if (rnd(4) == 0) {  // the scrub's next chunk
         count(scrub, scrubbed++);
         scrub.to = head(scrubbed - 1).get_max_object_boundary();

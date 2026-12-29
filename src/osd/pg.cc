@@ -686,7 +686,9 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   int ntp = 0;
   auto mark = [&] { if (g_lat_enabled) tp[ntp++] = SC::now(); };
   mark();
-  ps_.apply_op_stats(oid, never_counted(d, info.stats.stats.sum));
+  if (info.last_update == eversion_t())  // the PG's first write: there is nothing that was not counted
+    ps_.update_stats([](pg_history_t&, pg_stat_t& s) { set_counts_clones(&s); return false; });
+  ps_.apply_op_stats(oid, never_counted(d, info.stats));
   if (scrub_counts_) scrub_counts_->written(oid, d);
   mark();
 
