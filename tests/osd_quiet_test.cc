@@ -450,6 +450,7 @@ TEST_F(QuietTest, WrongCountsAndDamage) {
     };
     const std::vector<int64_t> right{4, 1, 0, 400};
     EXPECT_EQ(counts(sum()), right);
+    EXPECT_TRUE(counts_clones(the_pg()->ps().get_info().stats));  // since the first write, with no scrub
     object_stat_sum_t d;
     d.num_objects = 5;
     d.num_object_clones = 2;
@@ -499,7 +500,6 @@ TEST_F(QuietTest, WrongCountsAndDamage) {
     d.num_objects = d.num_object_clones = -1;
     the_pg()->ps().apply_op_stats(name(0), d);
     the_pg()->ps().update_stats([](pg_history_t&, pg_stat_t& s) {
-      EXPECT_TRUE(counts_clones(s));  // (since its first write)
       s.dirty_stats_invalid = false;
       return false;
     });

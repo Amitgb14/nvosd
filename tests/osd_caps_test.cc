@@ -915,6 +915,19 @@ TEST_F(OpTest, BytesAfterARollback) {
     EXPECT_EQ(co_await op({5}, write(1, 10)), 100010);
     EXPECT_EQ(co_await op({9, 5}, write(50000, 20)), 100030);
     EXPECT_EQ(co_await op({9, 5}, back(5)), 100040);
+    // With one in between: what changed only between those two is not shared either.
+    fresh();
+    co_await op({}, write(0, 100000));
+    EXPECT_EQ(co_await op({5}, write(1, 10)), 100010);
+    EXPECT_EQ(co_await op({9, 5}, write(50000, 20)), 100030);
+    EXPECT_EQ(co_await op({12, 9, 5}, write(70000, 40)), 100070);
+    EXPECT_EQ(co_await op({12, 9, 5}, back(5)), 100100);
+    // The same with a snapshot just before, so that the clone in between is the newest until then.
+    fresh();
+    co_await op({}, write(0, 100000));
+    EXPECT_EQ(co_await op({5}, write(1, 10)), 100010);
+    EXPECT_EQ(co_await op({9, 5}, write(50000, 20)), 100030);
+    EXPECT_EQ(co_await op({12, 9, 5}, back(5)), 100060);
     // With a snapshot just before: the head is cloned first.
     fresh();
     co_await op({}, write(0, 100000));
@@ -1079,7 +1092,7 @@ TEST_F(OpTest, StatsMatchModel) {
     std::vector<CephObject> model(kObjects);
     pg_stat_t old_pg;
     object_stat_sum_t& old = old_pg.stats.sum;  // of a build that counted heads only, until halfway
-    int rollbacks = 0;
+    int rollbacks = 0, far = 0;  // far: past two clones and more
     object_stat_sum_t stats;
     ObjectCount scrub;
     int scrubbed = 0, clones_seen = 0, whiteouts_seen = 0, scrubs = 0;
@@ -1090,7 +1103,7 @@ TEST_F(OpTest, StatsMatchModel) {
       object_stat_sum_t d;
       if (const uint32_t what = rnd(20); what == 0 && last < 390) {
         snaps.insert(snaps.begin(), ++last);
-      } else if (what <= 2 && !snaps.empty()) {  // trimmed, on every object
+      } else if (what == 1 && snaps.size() > rnd(8)) {  // trimmed, on every object: some 4 stay
         const auto at = snaps.begin() + rnd(snaps.size());
         const snapid_t gone = *at;
         snaps.erase(at);
@@ -1143,7 +1156,11 @@ TEST_F(OpTest, StatsMatchModel) {
                 const snapid_t s = snaps[rnd(snaps.size())];
                 snapid_t to;
                 if (resolve_snap(c.snapset, existed, s, &to) < 0) m.truncate(0);
-                else if (to != CEPH_NOSNAP) m.rollback(to), ++rollbacks;
+                else if (to != CEPH_NOSNAP) {
+                  far += m.clones.size() > 2 && m.clones[m.clones.size() - 3].id >= to;
+                  m.rollback(to);
+                  ++rollbacks;
+                }
                 c.rollback(s);
               }
               ops = 1;
@@ -1201,6 +1218,7 @@ TEST_F(OpTest, StatsMatchModel) {
     EXPECT_GT(whiteouts_seen, 100);
     EXPECT_GT(scrubs, 50);
     EXPECT_GT(rollbacks, 100);
+    EXPECT_GT(far, 20);
   });
 }
 
