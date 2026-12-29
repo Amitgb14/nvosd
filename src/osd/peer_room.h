@@ -190,11 +190,13 @@ class Promises {
 
 // What all others leave free in a store for the writes that its PGs' primaries
 // send: one usual write from every PG, and what they were promised. And for a large PG
-// log, while one is written (store/staged.h): its commit cannot be refused either.
+// log, while one is written (store/staged.h): its commit cannot be refused either. As long as
+// the log does not know yet how much that is, all that it can be. (The shares go without that,
+// see room_share(). They are promises, and the log leaves them free.)
 template <typename Store>
 uint64_t leave_free(const Store& s, double failsafe, size_t pgs, uint64_t promised) {
   return uint64_t((1 - room_end(failsafe, s.data_size(), s.slack(), pgs)) * double(s.data_size())) + promised +
-         s.staged_left();
+         s.staged_left() + s.staged_unknown();
 }
 // The need of a write that leaves so many bytes free.
 template <typename Need>
@@ -226,6 +228,15 @@ rt::Task<int> own_room(Store& s, const Need& need, Leave leave, std::chrono::ste
   if (!logs) logs = LogsBeside{s.staged_left()};
   const uint64_t free = leave(), log = std::min(free, logs->bytes);
   if (s.has_room(beside(need, free))) co_return 0;
+  // A log reads yet how much it has to write. That is no want of room: no checkpoint is started
+  // for it, and the time does not count, about. (That is for the first in line, who alone comes here.)
+  if (s.staged_unknown() && !need.frees()) {
+    if (logs->give_up && now >= *logs->give_up) co_return -ENOSPC;
+    constexpr auto kLook = std::chrono::milliseconds(10);
+    if (*until) **until += kLook;
+    co_await sleep(kLook);
+    co_return -EAGAIN;
+  }
   // (With what the logs take: there can be room for all after a checkpoint, and this makes it.)
   const int r = co_await s.admit(beside(need, free));
   if (r != -ENOSPC) co_return r == 0 ? -EAGAIN : r;
