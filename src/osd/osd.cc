@@ -457,8 +457,8 @@ void Osd::handle_mon_message(ceph::ref_t<Message> m) {
       auto s = ceph::ref_cast<MOSDScrub2>(m);
       for (auto& pgid : s->scrub_pgs) {
         Osd* o = &core(sh_.shard_of(pgid));
-        o->post([o, pgid, deep = s->deep, repair = s->repair] {
-          if (PG* pg = o->find_pg(pgid)) pg->request_scrub(deep, repair);
+        o->post([o, pgid, e = s->epoch, deep = s->deep, repair = s->repair] {
+          o->handle_scrub_request(pgid, e, deep, repair);
         });
       }
       break;
@@ -1004,19 +1004,47 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
   co_return damaged == 0;  // (the snapshots are marked purged with no wait after this)
 }
 
-// Scrubs: one at a time on this OSD; queued requests first, then PGs whose
-// scrub is due.
+// The mgr takes the PG's primary from its map, which can be newer than ours.
+void Osd::handle_scrub_request(spg_t pgid, epoch_t e, bool deep, bool repair) {
+  if (stopping_) return;
+  if (!map_ || e > map_->get_epoch()) {
+    wait_for_map(e, [this, pgid, e, deep, repair] { handle_scrub_request(pgid, e, deep, repair); });
+    return;
+  }
+  if (PG* pg = find_pg(pgid)) pg->request_scrub(deep, repair);
+}
+
+// Scrubs: one at a time on this core, and at most one begins each second.
 rt::Task<void> Osd::scrub_sched_loop() {
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(1));
-    if (!up_ || stopping_) continue;
-    bool busy = false;
-    for (auto& [id, pg] : pgs_) busy = busy || pg->scrubbing();
-    if (busy) continue;
-    utime_t now = ceph_clock_now();
-    for (auto& [id, pg] : pgs_)
-      if (pg->maybe_start_scrub(now)) break;
+    if (up_ && !stopping_ && scrubs_by_itself_) start_next_scrub(ceph_clock_now());
   }
+}
+
+bool Osd::start_next_scrub(utime_t now) {
+  struct {
+    PG* pg = nullptr;
+    ScrubTurn turn;
+  } request, periodic;
+  for (auto& [id, pg] : pgs_) {
+    if (pg->scrubbing()) return false;
+    const auto t = pg->scrub_turn(now);
+    if (!t) continue;
+    auto& first = t->asked ? request : periodic;
+    if (!first.pg || t->before(first.turn)) first = {pg.get(), *t};
+  }
+  // Requests that keep coming do not hold up the periodic ones for ever.
+  const bool ask = request.pg && !(periodic.pg && requests_in_a_row_ >= kRequestsInARow);
+  requests_in_a_row_ = ask ? std::min(requests_in_a_row_ + 1, kRequestsInARow) : periodic.pg ? 0 : requests_in_a_row_;
+  const auto& next = ask ? request : periodic;
+  if (next.pg) next.pg->start_scrub(next.turn, now);
+  return next.pg != nullptr;
+}
+
+void Osd::warn_operator(const std::string& text) {
+  std::cerr << text + "\n";
+  sh_.clog(CLOG_ERROR, text);
 }
 
 rt::Task<void> Osd::watch_sweep_loop() {

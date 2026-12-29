@@ -278,8 +278,8 @@ void Index::count_big(Onode& on) {
 //    if a checkpoint has made another one meanwhile. (One leaf may be thousands then.)
 //    What an object has already counts from its first change in a layer on, all of it
 //    (Need::held). Stats: need_over, kept_over and ckpt_over say if 7, 6 or 1 to 5 fail.
-// 8. The counts of who shares blocks, one entry for kRefGroup of them: as leaves (
-//    count_span()), each written as two, with those above. All of them together are never
+// 8. The counts of who shares blocks, one entry for kRefGroup of them: as leaves
+//    (count_span()), each written as two, with those above. All of them together are never
 //    more than count_blocks_, wherever in the store the shared blocks are: that is what they
 //    have if every block is shared, and no two neighbours by the same number.
 // 9. A transaction that only removes objects goes in as long as the store works at all: for
