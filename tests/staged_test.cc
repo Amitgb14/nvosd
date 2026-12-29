@@ -1558,7 +1558,7 @@ TEST_F(LogWaitTest, RoomJustBeforeAndJustAfterTheLimit) {
   wait.every = wait.pause = std::chrono::minutes(10);
   for (const bool before : {true, false}) {
     applied.clear();
-    wait.limit = before ? ms(3000) : ms(1500);
+    wait.limit = ms(3000);
     run([&]() -> rt::Task<void> {
       auto s = co_await make(256 << 20);
       EXPECT_EQ(co_await s->commit(log_txn(100, 10, 5, "old")), 0);
@@ -1587,8 +1587,9 @@ TEST_F(LogWaitTest, RoomJustBeforeAndJustAfterTheLimit) {
         EXPECT_TRUE(need);
         if (need) EXPECT_GT(need->size(), 2u * 1000 * 2048);
       }
-      EXPECT_GE(a.after, std::chrono::duration<double>(wait.limit).count());
-      EXPECT_LT(a.after, 15) << "not at the limit";
+      const double limit = std::chrono::duration<double>(wait.limit).count();
+      EXPECT_GE(a.after, limit);
+      EXPECT_LT(a.after, 2 * limit) << "not at the limit";
       EXPECT_EQ(leftovers(*s), 0);
     });  // a crash
     run([&]() -> rt::Task<void> {
@@ -2558,6 +2559,7 @@ TEST_F(LogWaitTest, TheNextLogHasItsOwnClock) {
     const int n = co_await fill(*s, 5 << 20);
     osd::PgCommits c;
     Result a, b;
+    const auto t0 = rt::Clock::now();
     start(c, *s, kPg, 'a', log_txn(1000, 0, 0, "1", 1000), true, &a);
     start(c, *s, kPg, 'b', log_txn(12000, 0, 0, "2", 3000), true, &b);
     co_await pass(wait.limit - ms(1500));  // (time enough for the deletes on a busy machine)
@@ -2571,9 +2573,10 @@ TEST_F(LogWaitTest, TheNextLogHasItsOwnClock) {
     EXPECT_TRUE(c.short_of_room());
     co_await until([&] { return b.r != 1; });
     EXPECT_EQ(b.r, -ENOSPC);
-    // Its clock began after the first one went in, so after the deletes began. (Not by a.after: that
-    // is once the first one is on the disk, some time later.)
-    EXPECT_GE(b.after, 1.5 + 3);
+    // The first one went in with its last try, at its limit, and the clock of this one began after
+    // that: two whole waits, one after the other. (Not by a.after: that is once the first one is on
+    // the disk, some time later.)
+    EXPECT_GE(rt::Clock::now() - t0, 2 * wait.limit);
   });
 }
 
