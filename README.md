@@ -55,6 +55,15 @@ older OSDs are still there, they count some clones wrong.
 snapshots are removed, and its scrubs and repairs do not correct it. The data is not affected. If you go back
 to one, raise or remove the quotas of pools with snapshots, or clients can wait though there is space.
 
+### No compression
+
+nvosd stores data as it was written. `ceph osd pool set POOL compression_mode ...` and the other
+`compression_*` options succeed for any pool, as the monitors do not ask the OSDs, but do nothing here:
+writes go on, uncompressed. While one is set, `ceph health detail` has `NVOSD_NO_COMPRESSION` with the pool's
+name, and the cluster log has a line. To end it: `ceph osd pool set POOL compression_mode none`.
+`bluestore_compression_*` options for the OSDs themselves, in `ceph.conf` or `ceph config`, warn as well;
+in a cluster that also has BlueStore OSDs, set them for those only (`ceph config set osd/class:CLASS ...`).
+
 ### Cores
 
 An OSD runs one reactor thread per core. The store is formatted for a
