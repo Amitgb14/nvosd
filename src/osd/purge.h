@@ -31,10 +31,10 @@ rt::Task<int> purge(Store& s, hobject_t begin, hobject_t end, Purge how, uint64_
   uint32_t limit = how.most;  // less after a commit that found no room all the same
   bool said = false;
   while (!how.stopping()) {
-    const uint32_t batch = std::min(limit, removals_at_once(s, how.most));
     hobject_t next;
-    const auto objs = co_await s.list(begin, end, batch, &next);
+    auto objs = co_await s.list(begin, end, limit, &next);
     if (objs.empty()) break;
+    objs.resize(s.removals_that_fit(objs));
     store::Txn t;
     for (auto& o : objs) t.remove(o);
     const int r = co_await s.commit(std::move(t));

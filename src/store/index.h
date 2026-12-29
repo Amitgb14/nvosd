@@ -89,6 +89,12 @@ class Index : public PageFetcher {
   explicit Index(Io& io) : io_(io) {}
   void set_shared(bool shared);
   void set_limit(uint64_t bytes);
+  // The store's size. (An entry for kRefGroup blocks has 400 bytes at most: 128 runs of one
+  // block, and a count of up to 16383. In pages half full, and 1/32 for those above.)
+  void set_blocks(uint64_t n) { count_blocks_ = n / 630 + 7; }
+  // The most blocks of a page that there is, or that the changes will make.
+  uint64_t largest() const;
+  const Root& now() const { return root_; }
   void set_read_retries(uint32_t n) { read_retries_ = n; }
   uint64_t reread_ok() const { return reread_ok_.load(std::memory_order_relaxed); }
   uint64_t limit() const { return limit_; }
@@ -109,6 +115,18 @@ class Index : public PageFetcher {
   static constexpr uint64_t kPairBytes = 40;        // of an omap pair, besides key and value
   static constexpr uint64_t kBigEntry = Page::kTarget - Page::kHeader;  // one of more has a page of its own
   using Refs = std::array<uint32_t, kRefGroup>;
+  // How many leaves the counts of some groups are in, at most, in fifths of a leaf. They
+  // are next to each other in the tree, in the order of the groups: two that are d groups
+  // apart have less than d leaves / 5 between them (400 bytes each, and two leaves have more
+  // than 4072), and each stretch has two at its ends. More groups never make it less, and
+  // the sum for two sets is enough for both together.
+  static constexpr uint64_t kApart = 10;
+  static uint64_t count_span(std::vector<uint64_t> groups) {
+    std::sort(groups.begin(), groups.end());
+    uint64_t n = groups.empty() ? 0 : kApart;
+    for (size_t i = 1; i < groups.size(); ++i) n += std::min(kApart, groups[i] - groups[i - 1]);
+    return n;
+  }
   Refs refs(uint64_t group) const;
   uint64_t objects() const { return objects_; }
 
@@ -286,6 +304,9 @@ class Index : public PageFetcher {
     // pairs that do, the blocks and bytes of those, and how many of them have none
     // before them that is large, too.
     uint64_t big = 0, big_pairs = 0, big_blocks = 0, big_bytes = 0, runs = 0;
+    uint64_t ref_span = 0;                 // count_span() of refs
+    uint64_t ref_bytes = 0;                // of `bytes`, what the counts of shared blocks are
+    uint64_t largest = 0;                  // bytes of the largest pair or object put into it
     // What goes into the tree, about.
     uint64_t tree_bytes() const;
   };
@@ -296,14 +317,18 @@ class Index : public PageFetcher {
     uint64_t bytes = 0;   // of what goes in, but for `blocks`
     uint64_t blocks = 0;  // of omap pairs that have pages of their own
     uint64_t apart = 0;   // pages of small entries that large ones may part
+    uint64_t counts = 0;  // where the entries are that count who shares blocks: count_span()
     uint64_t fresh() const { return blocks + (bytes + kHalfPage - 1) / kHalfPage; }
     uint64_t grown() const { return fresh() + apart + (fresh() + apart) / 32; }
     uint64_t leaves_out() const { return 2 * leaves + std::min(shared, leaves + apart) + fresh() + apart + 1; }
   };
   static constexpr uint64_t kHalfPage = kBigEntry / 2;
+  // Pages that the counts of shared blocks take at most, all of them, with those above.
+  uint64_t count_blocks_ = UINT64_MAX / 4;
   static Change change_of(const Layer& l, uint64_t again, uint64_t split, const Need& more);
   uint64_t blocks_for(const Change& c, const Change* before) const;
   void count_big(Onode& on);
+  uint64_t span_of(std::map<uint64_t, RefEntry>::iterator it) const;
   // Counts the pairs from b to e, and the one at e as the next, in the live layer or out of it.
   using OmapIt = std::map<std::string, std::optional<std::string>, std::less<>>::const_iterator;
   void count_pairs(const OmapChanges& ch, OmapIt b, OmapIt e, bool in);

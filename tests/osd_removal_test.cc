@@ -85,6 +85,7 @@ struct OsdTest {
     co_await o.room_for_write(pg, o.find_pg(pg)->ps().get_info().history.same_interval_since, oid, t, true,
                               rt::Clock::now(), &need);
   }
+  static rt::Task<int> remove_from_full(Osd& o, spg_t pg, store::Txn t) { return o.remove_from_full(pg, std::move(t)); }
   static uint64_t log_leaves(Osd& o) { return o.log_wait({}, nullptr).leave(); }
   static bool says_full(Osd& o) { return o.pg_commits_.short_of_room(kPromised + 3s); }
   static size_t tries(Osd& o) { return o.recovery_turns_.tries(); }
@@ -826,6 +827,66 @@ TEST_P(RemovalFullTest, GoesThrough) {
   g_ctx->_conf.set_val_or_die("osd_target_transaction_size", "30");
 }
 
+// A step of a removal that is larger than what there is room for, as others have filled the
+// store since: it goes in with fewer objects, and nothing stops. The next step takes more.
+TEST_F(RemovalTest, AStepThatFindsNoRoomIsHalved) {
+  run([&]() -> rt::Task<void> {
+    change_and_apply({0}, 0);
+    create();
+    EXPECT_TRUE(co_await until([&] { return clean(); })) << state();
+    auto& s = osd->store();
+    auto name = [&](int i) { return ghobject_t(hobject_t(object_t("o" + std::to_string(i)), "", CEPH_NOSNAP, uint32_t(i) * 7919 * 65537, 77, "")); };
+    int n = 0;
+    for (const int size : {4000, 100})
+      for (;; ++n) {
+        store::Txn t;
+        ceph::bufferlist v;
+        v.append(std::string(size, 'v'));
+        t.omap_setkeys(name(n), {{"k", v}});
+        if (co_await s.commit(std::move(t)) != 0) break;
+      }
+    for (int left = n; left > 0;) {
+      store::Txn t;
+      const int k = std::min(left, 1000);
+      for (int i = left - k; i < left; ++i) t.remove(name(i));
+      if (left == n) EXPECT_FALSE(s.commit_has_room(co_await s.need(t))) << "this tests nothing";
+      EXPECT_EQ(co_await OsdTest::remove_from_full(*osd, pg, std::move(t)), 0);
+      EXPECT_EQ(s.lookup(name(left - k)), nullptr);
+      if (left == n) EXPECT_NE(s.lookup(name(left - 1)), nullptr) << "all at once";
+      if (testing::Test::HasFailure()) co_return;
+      int there = 0;  // what was left of the step
+      for (int i = left - k; i < left; ++i)
+        if (s.lookup(name(i))) ++there;
+      EXPECT_LT(there, k);
+      store::Txn rest;
+      for (int i = left - k; i < left; ++i)
+        if (s.lookup(name(i))) rest.remove(name(i));
+      while (rest.removals() > 0) {
+        EXPECT_EQ(co_await OsdTest::remove_from_full(*osd, pg, rest), 0);
+        rest = store::Txn();
+        for (int i = left - k; i < left; ++i)
+          if (s.lookup(name(i))) rest.remove(name(i));
+      }
+      left -= k;
+    }
+    co_await s.checkpoint();
+    EXPECT_LT(s.fullness(), 0.3);
+    EXPECT_EQ(s.failure(), "");
+  });
+}
+
+// What a write needs is looked up in the index only on a store that is nearly full.
+TEST_F(RemovalTest, WithPlentyOfRoomNothingIsLookedUp) {
+  run([&]() -> rt::Task<void> {
+    change_and_apply({0}, 0);
+    create();
+    EXPECT_TRUE(co_await until([&] { return clean(); })) << state();
+    for (int i = 0; i < 100; ++i)
+      co_await OsdTest::asks_for_room(*osd, pg, hobject_t(object_t("o" + std::to_string(i)), "", CEPH_NOSNAP, pg.ps(), pg.pool(), ""));
+    EXPECT_EQ(osd->store().stats().needs, 0u);
+  });
+}
+
 // What is left of a deleted pool fills the store to the brim, as with a build that let it:
 // it goes at the start, which nobody else could make room for. Another pool's objects stay.
 class PurgeFullTest : public RemovalTest, public ::testing::WithParamInterface<std::pair<int, int>> {};
@@ -877,7 +938,7 @@ struct RefusingStore {
   std::function<int(size_t)> refuses;  // of so many objects: 0 or -errno
   std::vector<size_t> tried = {};
   size_t listed = 0;
-  bool has_room(const store::Need& n) const { return s.has_room(n); }
+  size_t removals_that_fit(const std::vector<hobject_t>& o) const { return s.removals_that_fit(o); }
   rt::Task<std::vector<hobject_t>> list(hobject_t b, hobject_t e, uint32_t max, hobject_t* next) {
     auto v = co_await s.list(b, e, max, next);
     listed = v.size();

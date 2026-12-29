@@ -1633,6 +1633,24 @@ rt::Task<void> Osd::stop_short(spg_t pgid, std::optional<store::Need> need) {
   ceph_abort_msg("no room for a PG log");
 }
 
+// A step of a PG's removal. No room, as others have filled the store since its size was
+// chosen: half of it, down to one object, and that one later. The PG's next step finds
+// what is left.
+rt::Task<int> Osd::remove_from_full(spg_t pgid, store::Txn t) {
+  for (bool said = false;;) {
+    const int r = co_await store_->commit(t);
+    if (r != -ENOSPC) co_return r;
+    if (t.removals() > 1) {
+      t.keep_half();
+      continue;
+    }
+    if (!std::exchange(said, true))
+      std::cerr << "pg " + stringify(pgid) + ": no room to remove even one object: tried again until there is\n" << std::flush;
+    co_await reactor_.sleep_for(cfg_.removal_pause);
+    if (stopping_) co_return -ESHUTDOWN;
+  }
+}
+
 void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<void(int)> refused,
                             const store::Need* need, bool peering) {
   Context* on_applied_sync = t.get_on_applied_sync();
@@ -1666,7 +1684,8 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
   const uint64_t bound = txn.record_bound();
   const bool large = bound > store_->max_record(), log = is_log(bound, peering);
   if (large) job->bytes = bound;
-  auto commit = [this, pgid, large, log, meta = pg.pgmeta_oid(), job]() -> rt::Task<void> {
+  const bool removal = txn.only_removes() && pg.ps().is_deleting();
+  auto commit = [this, pgid, large, log, removal, meta = pg.pgmeta_oid(), job]() -> rt::Task<void> {
     auto t0 = ceph::mono_clock::now();
     int r;
     if (large || log) {
@@ -1689,6 +1708,8 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
         r = co_await pg_commits_.commit_large(*store_, pgid, std::move(job->txn), how);
       }
       if (r == 0 && several) std::cout << "pg " + stringify(pgid) + ": the PG log in several transactions: done\n" << std::flush;
+    } else if (removal) {
+      r = co_await remove_from_full(pgid, std::move(job->txn));
     } else {
       r = co_await store_->commit(std::move(job->txn));
     }

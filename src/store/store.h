@@ -105,6 +105,7 @@ struct StoreOptions {
   std::function<uint64_t(Write, uint64_t)> cut_write = {};
   // For tests: asked before each write of a checkpoint but the header, which
   // waits as long as this is true. So a test does not depend on the disk's speed.
+  bool keep_own = true;  // for tests: false fills it as builds before #167 do, which kept nothing for removals
   std::function<bool()> hold_ckpt = {};
   // Let other threads read the index while holding Store::share_index():
   // the store's thread then takes it exclusively whenever it changes the
@@ -183,8 +184,14 @@ struct Need {
   uint64_t large = 0;
   // Bytes of the objects it changes that the index has already, and will write again.
   uint64_t held = 0;
+  // Where the entries of the index are that count who shares blocks (Index::count_span()).
+  uint64_t counts = 0;
+  // Bytes of the largest omap pair in it, or attributes.
+  uint64_t largest = 0;
+  // It removes objects, and does nothing else: what the store keeps for that is for it.
+  bool only_removes = false;
   // In bytes, as the store counts it: a leaf is written as two, half full.
-  uint64_t size() const { return (blocks + 2 * keys) * 4096 + 2 * bytes; }
+  uint64_t size() const { return (blocks + 2 * (keys + (counts + 4) / 5)) * 4096 + 2 * bytes; }
   // The PG log's part, which goes with it: an entry and the PG's info, and
   // `trimmed` entries that go away (each may leave a short one, its reqid).
   uint64_t log_keys = 0, log_bytes = 0;
@@ -336,6 +343,9 @@ class Txn {
   // the data region, but a write takes a log entry for each of its blocks when
   // no two free ones are next to each other. A clone takes little: its entry
   // names the source.
+  bool only_removes() const;  // objects, or collections
+  size_t removals() const;           // objects
+  void keep_half();                  // of one that only removes objects: the first half, or one
   uint64_t record_bound() const;
   // Its parts: a record with no ops; an op on o, less the attr names, values
   // and omap pairs it has (kPairBytes more for each pair); a write to o.
@@ -444,6 +454,7 @@ struct StoreStats {
   // Blocks, at most, and more than 0 is a bug: that a checkpoint took past what was kept
   // for it; that a commit needed past its Need; and that the next checkpoint needs past
   // what was kept for it while the one before ran.
+  uint64_t needs = 0, need_reads = 0;  // calls of Store::need(), and those that read the index from the disk
   uint64_t ckpt_over = 0, need_over = 0, kept_over = 0;
 
   // As Store::used_ratio().
@@ -497,6 +508,9 @@ class Store {
   // The same as commit() goes by, without what the others keep to spare. For the
   // OSD's own, which may use the last of the room.
   bool commit_has_room(const Need& n) const;
+  // How many of these objects, from the first, one transaction can remove now, by what its
+  // commit reckons: one at least, which goes in if it waits. Reads what it needs of the index.
+  size_t removals_that_fit(const std::vector<hobject_t>& objects) const;
   // Would there be, if the store were nearly empty?
   bool could_fit(const Need& n) const;
   // Bytes that commit() takes when has_room() says no.
