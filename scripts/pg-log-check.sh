@@ -628,8 +628,8 @@ sys.exit(len(s) != int(sys.argv[2]) or not all(x.startswith("active") for x in s
 # fills it is in a pool of one copy, in a PG that is on the same core of osd.$X. With "stop"
 # it ends once osd.$X is stopped.
 # FILL_PGS, FILL_MB: the fill pool's PGs, and what it puts on the core. CORE_PGS: the most PGs that
-# the core may have then. AS_PRIMARY: it comes back as the primary, and a client writes to the PG and
-# reads from it, until tick_end.
+# the core may have then. AS_PRIMARY: it comes back as the primary, and two clients of the PG, one that
+# writes and one that reads, go on until tick_end.
 full_core() {
   local pool fill i pg up on n=${FILL_PGS:-128}
   fresh "${LONG[@]}"
@@ -673,8 +673,9 @@ full_core() {
   [[ ${2:-} != stop ]] || return 0
   py make "$1" 7000 || fail "$1: writes"
   if [[ -n ${AS_PRIMARY:-} ]]; then
-    exec {tin}> >(timeout 900 podman exec -i nvosd-mon python3 -I /tmp/pg-log-check.py $POOL tick tick 20 >build/tick.out 2>&1; echo "rc $?" >>build/tick.out)
-    within 60 "$1: the PG's client" grep -q ready build/tick.out
+    rm -f build/tick.out  # of the run before
+    exec {tin}> >(r=0; timeout 900 podman exec -i nvosd-mon python3 -I /tmp/pg-log-check.py $POOL tick tick 20 >build/tick.out 2>&1 || r=$?; echo "rc $r" >>build/tick.out)
+    within 60 "$1: the PG's clients" grep -q ready build/tick.out
     affinity "$X"
     EXTRA+=("${STAYS[@]}")
   fi
@@ -691,15 +692,20 @@ stream_end() {
   exec {bin}>&- {bout}<&-
   echo "     beside it: $line"
 }
-# The PG's client got no error, and what it wrote is there. Its slowest took $2 to $3 seconds.
+# The PG's clients got no error, and what they wrote is there. The slowest write took $2 to $3
+# seconds, and the slowest read.
 tick_end() {
-  local s
-  echo >&$tin; exec {tin}>&-
-  within 280 "$1: the PG's client does not end" grep -q '^rc ' build/tick.out
-  grep -q '^rc 0$' build/tick.out || fail "$1: the PG's client: $(tail -3 build/tick.out)"
-  s=$(grep -oE 'took [0-9]+' build/tick.out | cut -d' ' -f2)
-  ((s >= $2 && s <= $3)) || fail "$1: the PG's client waited $s s, not $2 to $3"
-  echo "     in the PG: $(grep slowest build/tick.out)"
+  local s took
+  (trap '' PIPE; echo >&$tin) 2>/dev/null || true  # (they may have ended, with an error)
+  exec {tin}>&-
+  within 280 "$1: the PG's clients do not end" grep -q '^rc ' build/tick.out
+  grep -q '^rc 0$' build/tick.out || fail "$1: the PG's clients: $(tail -3 build/tick.out)"
+  took=$(grep -oE 'took [0-9]+' build/tick.out | cut -d' ' -f2)
+  (($(wc -w <<<"$took") == 2)) || fail "$1: the PG's clients: $(tail -3 build/tick.out)"
+  for s in $took; do
+    ((s >= $2 && s <= $3)) || fail "$1: a client of the PG waited $s s, not $2 to $3: $(grep slowest build/tick.out)"
+  done
+  grep slowest build/tick.out | sed 's/^/     in the PG: /'
 }
 in_map() { c osd dump -f json 2>/dev/null | python3 -I -c 'import json,sys; o=[o for o in json.load(sys.stdin)["osds"] if o["osd"] == int(sys.argv[1])][0]; sys.exit(not o[sys.argv[2]])' "$X" "$1"; }
 not_in_map() { local r=0; in_map "$1" || r=$?; ((r == 1)); }
@@ -813,12 +819,14 @@ if [[ $WHAT == all || $WHAT == fullprimary ]]; then
   stops_full pstopped
   ! is_primary "$X" || fail "pstopped: osd.$X is still the primary"
   stays_down pstopped
-  tick_end pstopped 100 160
   rm_fill
   within 60 "pstopped: osd.$X did not boot when there was room" in_map up
   wait_clean pstopped; scrub pstopped
   is_primary "$X" || fail "pstopped: osd.$X did not become the primary again"
   py check pstopped 7000 || fail "pstopped: objects"
+  # What was written while osd.$X was down, and since: also now that it is the primary again.
+  py check beside 10 || fail "pstopped: objects written while osd.$X was down"
+  tick_end pstopped 100 160
   stream_end pstopped
   AS_PRIMARY=
   ok "no room for the primary's PG log: it stopped after 2 minutes, osd.$A or osd.$B went on, and it is back"

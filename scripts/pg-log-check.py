@@ -12,9 +12,10 @@
 #   pg-log-check.py POOL stream SET COUNT writes COUNT objects of 1 MiB, says so, and writes
 #                                         them again and again until stdin ends, however long one
 #                                         waits; then each is as written last. Removes them
-#   pg-log-check.py POOL tick SET COUNT   gives COUNT objects in turn another xattr and reads it, ten
-#                                         times a second until stdin ends, however long one waits;
-#                                         then each is as written last. Removes them
+#   pg-log-check.py POOL tick SET COUNT   gives COUNT objects in turn another xattr, ten times a second
+#                                         until stdin ends, however long one waits; then each is as
+#                                         written last. A second client reads COUNT others meanwhile,
+#                                         and each is as written. Removes them all
 #   pg-log-check.py POOL fill SET COUNT   writes COUNT times 1 MiB
 #   pg-log-check.py POOL free SET COUNT   removes them, also if the pool is full
 #   pg-log-check.py POOL pgs SET COUNT    prints COUNT locator keys, each with its PG
@@ -23,6 +24,7 @@ import atexit
 import json
 import select
 import sys
+import threading
 import time
 
 import rados
@@ -98,23 +100,57 @@ elif cmd == "stream":
         io.remove_object("%s-%d" % (name, i))
     print("%d writes of 1 MiB, the slowest took %.1f s" % (n, slowest))
 elif cmd == "tick":
+    # Two clients, so that a read is sent also while a write waits.
+    other = rados.Rados(conffile="/etc/ceph/ceph.conf", conf={"rados_osd_op_timeout": "270"})
+    atexit.register(other.shutdown)
+    other.connect()
+    reads, end, bad = [], threading.Event(), []
+
+    def reader():
+        try:
+            rio, n = other.open_ioctx(pool), 0
+            while not end.is_set():
+                o, t = "%s-read-%d" % (name, n % count), time.time()
+                if rio.read(o) != o.encode():
+                    raise ValueError("object %s is not as written" % o)
+                reads.append(time.time() - t)
+                n += 1
+                end.wait(0.1)
+        except Exception as e:
+            bad.append("a read failed: %r" % e)
+
+    for i in range(count):
+        o = "%s-read-%d" % (name, i)
+        io.write_full(o, o.encode())
+    second = threading.Thread(target=reader)
+    second.start()
     n, slowest, last = 0, 0, {}
-    while n < count or not select.select([sys.stdin], [], [], 0.1)[0]:
-        o, t = "%s-%d" % (name, n % count), time.time()
-        with rados.WriteOpCtx() as op:
-            op.set_xattr("n", b"%d" % n)
-            io.operate_write_op(op, o)
-        last[o] = b"%d" % n
-        if io.get_xattr(o, "n") != last[o]:
-            sys.exit("object %s is not as just written" % o)
-        n, slowest = n + 1, max(slowest, time.time() - t)
-        if n == count:
-            print("ready", flush=True)
+    try:
+        while n < count or not reads or not select.select([sys.stdin], [], [], 0.1)[0]:
+            if bad:
+                break
+            o, t = "%s-%d" % (name, n % count), time.time()
+            with rados.WriteOpCtx() as op:
+                op.set_xattr("n", b"%d" % n)
+                io.operate_write_op(op, o)
+            last[o] = b"%d" % n
+            n, slowest = n + 1, max(slowest, time.time() - t)
+            if n == count:
+                print("ready", flush=True)
+    except Exception as e:
+        bad.append("a write failed: %r" % e)
+    end.set()
+    second.join()
+    if bad:
+        sys.exit("; ".join(bad))
     for o, v in last.items():
         if io.get_xattr(o, "n") != v:
             sys.exit("object %s is not as written last" % o)
         io.remove_object(o)
-    print("%d writes and reads, the slowest took %.1f s" % (n, slowest))
+    for i in range(count):
+        io.remove_object("%s-read-%d" % (name, i))
+    print("%d writes, the slowest took %.1f s" % (n, slowest))
+    print("%d reads, the slowest took %.1f s" % (len(reads), max(reads)))
 elif cmd == "fill":
     for i in range(count):
         at(i)
