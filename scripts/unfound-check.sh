@@ -371,7 +371,7 @@ step_again() {
   kill -CONT "$(pid "$P")"
   wait $s
   until_ 10 "osd.$L taken for backfill" said "$P" "osd.$L came back too late for its log"
-  until_ 10 "osd.$L in the PG" is "[0-9]+,[0-9]+,[0-9]+" ".*active.*" "[1-9][0-9]*"
+  until_ 20 "osd.$L a backfill target ($(pg state acting unfound))" is "$P,$R" ".*active.*remapped.*" "[1-9][0-9]*"
   c osd unset nodown >/dev/null 2>&1
   c osd out "$L" >/dev/null 2>&1
   kill9 "$L"
