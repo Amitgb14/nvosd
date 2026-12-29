@@ -46,14 +46,6 @@ struct PGLogAccess : PGLog {
   static pg_missing_tracker_t& missing_of(PGLog& p) { return p.*(&PGLogAccess::missing); }
 };
 
-// Cluster-log lines from PeeringState: to our stderr.
-struct ClogSink : OstreamTemp::OstreamTempSink {
-  void do_log(clog_type t, std::stringstream& ss) override {
-    if (t >= CLOG_WARN) std::cerr << "cluster log: " << ss.str() << std::endl;
-  }
-};
-ClogSink clog_sink;
-
 }  // namespace
 
 bool g_lat_enabled = getenv("NVOSD_LAT") != nullptr;
@@ -620,9 +612,9 @@ void PG::log_state_enter(const char* state) {
   }
 }
 
-OstreamTemp PG::get_clog_info() { return OstreamTemp(CLOG_INFO, &clog_sink); }
-OstreamTemp PG::get_clog_error() { return OstreamTemp(CLOG_ERROR, &clog_sink); }
-OstreamTemp PG::get_clog_debug() { return OstreamTemp(CLOG_DEBUG, &clog_sink); }
+OstreamTemp PG::get_clog_info() { return OstreamTemp(CLOG_INFO, &osd_.clog_sink()); }
+OstreamTemp PG::get_clog_error() { return OstreamTemp(CLOG_ERROR, &osd_.clog_sink()); }
+OstreamTemp PG::get_clog_debug() { return OstreamTemp(CLOG_DEBUG, &osd_.clog_sink()); }
 
 // ------------------------------------------------------------ replication
 //

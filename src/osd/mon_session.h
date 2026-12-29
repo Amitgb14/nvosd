@@ -62,9 +62,18 @@ class MonSession : public Dispatcher {
   // the reactor's help: it may be stuck. False: none in time.
   bool mark_down_now(epoch_t e, std::chrono::milliseconds timeout);
 
+  // Runs fn on a thread of ours that is no core. Not after shutdown().
+  void run(std::function<void()> fn);
+
   // On the reactor, with each new session: what was sent in the last one may be
   // lost. Set before start().
   std::function<void()> on_session;
+  // The same on a thread of the messenger, before anything comes from the new one.
+  std::function<void()> on_connect;
+
+  // On a thread of the messenger: the monitors have our messages for the cluster log up to this
+  // one. Set before start().
+  std::function<void(uint64_t seq)> on_log_ack;
 
   // PG and OSD stats for the mgr: the reactor publishes a snapshot, the
   // MgrClient (on Ceph's threads) reports the latest one.
@@ -73,7 +82,8 @@ class MonSession : public Dispatcher {
   const KeyStore* service_keys() const;
   // A cephx authorizer for connecting to a peer of this type (thread-safe).
   AuthAuthorizer* build_authorizer(int peer_type) const { return monc_.build_authorizer(peer_type); }
-  uuid_d fsid() const { return monc_.get_fsid(); }
+  // Once start() is over: before, MonClient may not have the monitors' map, and says zeros. (Virtual: tests.)
+  virtual uuid_d fsid() const { return fsid_; }
   uint64_t global_id() const { return monc_.get_global_id(); }
 
   // Dispatcher
@@ -99,6 +109,7 @@ class MonSession : public Dispatcher {
   int whoami_;
   entity_addrvec_t public_addrs_;
   bool started_ = false;
+  uuid_d fsid_;
 };
 
 }  // namespace nvosd::osd
