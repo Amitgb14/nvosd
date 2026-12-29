@@ -199,6 +199,15 @@ are chosen, not taken from a real KV cache: objects that are read more often tha
 without the hint, too. No BlueStore beside it: its cache did not come to hold all of the hot objects (11 of 200 MiB
 still missed the tenth time), so its hits would not compare.
 
+**A read without a hint is not slower with #188.** 4 KiB reads from the cache, `rados bench` with 157676 objects, nothing read from the drive;
+the OSD on 4 cores, the client on 4 others; the OSD of main 4539b2a and of #188 (6c53dfd) in turns on the same store, 8 rounds, the
+order changed with each. Medians:
+
+| Reads at once | main | #188 | #188 against main in the 8 rounds |
+|---|---|---|---|
+| 1 | 28599 IOPS, 34.1 us | 28686 IOPS, 34.1 us | -1.2 to +1.3 %, median +0.2 % |
+| 16 | 116985 IOPS, 135.6 us | 118707 IOPS, 133.6 us | -0.2 to +2.7 %, median +0.8 % |
+
 ## What was not possible, and what this does not show
 
 - **S3 does not work on nvosd as it is** (#169). Here it ran with the object classes of Ceph's image and one missing
