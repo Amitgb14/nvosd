@@ -11,12 +11,20 @@
 // restart, or with another primary, they are found in the log and held anew.
 //
 // A client sends its unanswered writes again in the order of their tids, and only then
-// new ones (Objecter::handle_osd_map(), ceph's kernel client too). So when one with the
-// tid of its last entry, or a later one, is looked up in the log, the others were.
+// new ones (Objecter::handle_osd_map(), ceph's kernel client too). The same when it has a
+// new connection. The rule, for each client with entries in the log, and its connection:
+//
+//   It is done when a write came over the connection that is open now, sent with a map of
+//   this interval, with the tid of its last entry or a later one, and it is owed nothing.
+//
+// Owed are those up to that tid which came, but were dropped, or whose answer is not sent, or
+// was sent just now. When the connection is gone, all begins again for the client. A copy
+// that was sent with an older map says only that a newer copy is to come.
 #pragma once
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <set>
@@ -27,136 +35,150 @@
 
 namespace nvosd::osd {
 
-template <typename Conn>
+// Conn: closed(), all_sent(), and number(), which is higher for a client's later one.
+template <typename Conn, typename Object>
 class Resent {
  public:
   using Time = std::chrono::steady_clock::time_point;
   using Duration = std::chrono::steady_clock::duration;
   using ConnRef = std::shared_ptr<Conn>;
-  // An answer that was sent so long ago has arrived, if the connection is still open;
-  // surely so for a client that has nothing under way.
-  static constexpr auto kArrived = std::chrono::seconds(30);
-  // The answer to a write that was found in the log can be lost, too. It is known for so
-  // long. (No longer: after each change a busy client has such writes, and all that come
-  // meanwhile are held with them.)
-  static constexpr auto kFound = std::chrono::seconds(2);
+  // An answer that left so long ago has arrived, if the connection is still open. (A guess:
+  // nothing tells us. No longer, as after each change a busy client is owed answers, and
+  // all that others write meanwhile is held with them.)
+  static constexpr auto kArrives = std::chrono::seconds(2);
+  // The same where it costs nothing to be surer: a client that has nothing under way.
+  static constexpr auto kIdle = std::chrono::seconds(30);
 
-  // The PG is active, with this log (a list of pg_log_entry_t). wait: how long a client
-  // is waited for of which nothing comes.
+  // The PG is active in the interval that began with the map `since`, with this log (a list
+  // of pg_log_entry_t). wait: how long we wait for a client of which nothing comes, and for
+  // a write that it owes us.
   template <typename Log>
-  void begin(const Log& log, Time now, Duration wait) {
+  void begin(const Log& log, uint32_t since, Time now, Duration wait) {
     wait_ = wait;
-    given_up_ = false;
+    since_ = since;
     std::map<Client, Open> were = std::exchange(open_, {});
     oldest_.clear();
-    std::unordered_map<ClientTid, eversion_t, Hash> owed;  // their entries, if still there
+    // Those that the client was told to keep: it sends them when it may go on, perhaps after
+    // later ones. All others come in their order.
+    std::unordered_map<ClientTid, Write*, Hash> kept;
     for (auto& [c, o] : were)
-      for (auto& [tid, conn] : o.owed) owed.emplace(ClientTid{c, tid}, eversion_t());
+      if (!gone(o))
+        for (auto& [tid, w] : o.owed)
+          if (w.state == Write::kDropped || w.told_to_keep) kept.emplace(ClientTid{c, tid}, &w);
     for (auto& e : log) {
       if (!of_client(e.reqid)) continue;
       const Client c = client(e.reqid);
       auto [it, first] = open_.try_emplace(c);  // (the log is in the order of versions)
-      if (first) it->second.oldest = e.version, it->second.until = now + wait;
-      it->second.last = std::max(it->second.last, e.reqid.tid);
-      if (!owed.empty())
-        if (auto i = owed.find({c, e.reqid.tid}); i != owed.end()) i->second = e.version;
+      Open& o = it->second;
+      if (first) o.oldest = e.version, o.until = now + wait;
+      o.last = std::max(o.last, e.reqid.tid);
+      if (kept.empty()) continue;
+      if (auto k = kept.find({c, e.reqid.tid}); k != kept.end()) {
+        const Open& was = were.at(c);
+        o.conn = was.conn;
+        o.number = was.number;
+        o.owed[e.reqid.tid] = {k->second->object, Write::kDropped, false, now};
+      }
     }
-    for (auto& [c, o] : were)
-      for (auto& [tid, conn] : o.owed)
-        if (owed.at({c, tid}) != eversion_t()) open_.at(c).owed.emplace(tid, conn);
     // One that was idle: the last answer of this OSD, the primary before, has arrived.
     for (auto it = open_.begin(); it != open_.end();) {
       const bool idle = it->second.owed.empty() && was_idle(it->first, now);
       it = idle ? open_.erase(it) : std::next(it);
     }
     for (auto& [c, o] : open_) oldest_.emplace(o.oldest, c);
-    std::erase_if(answered_, [](auto& a) { return gone(a.second.conn); });
-    prune_at_ = 2 * answered_.size() + 64;
+    prune();
   }
 
   // The entries from here on are to stay; eversion_t::max(): none has to.
   eversion_t hold_from() const { return oldest_.empty() ? eversion_t::max() : oldest_.begin()->first; }
   bool holds() const { return !oldest_.empty(); }
+  // Sent before this interval: its client sends it again.
+  bool is_old(uint32_t epoch) const { return epoch < since_; }
 
-  // A write is looked up in the log, and was there or not. sent_all(): whether its client
-  // had nothing to hold back when it sent it (asked only if that matters).
+  // A write is looked up in the log. at: its entry, or if it is not there, the log's head:
+  // it may get one after that. epoch: of the client's map. attempt: which copy it is
+  // (the client counts them, and ignores the answers to older ones). sent_all(): whether its
+  // client had nothing to hold back when it sent it (asked only if that matters).
   template <typename SentAll>
-  void looked_up(const osd_reqid_t& r, bool there, Time now, SentAll sent_all) {
-    if (open_.empty()) return;
+  void looked_up(const osd_reqid_t& r, eversion_t at, const Object& object, uint32_t epoch, int attempt,
+                 const ConnRef& conn, Time now, SentAll sent_all) {
+    if (!of_client(r)) return;
     auto it = open_.find(client(r));
-    if (it == open_.end()) return;
-    Open& o = it->second;
-    o.owed.erase(r.tid);
-    o.until = std::max(o.until, now + wait_);
-    if (there) o.keep = now + kFound;
-    if (r.tid >= o.last && !o.came && sent_all()) o.came = true;
-    if (o.came && o.owed.empty() && now >= o.keep) close(it);
-  }
-  // A write that is in the log at v is dropped, not looked up: its client sends it again,
-  // perhaps after later ones for other objects.
-  void dropped(const osd_reqid_t& r, eversion_t v, const ConnRef& conn, Time now) {
-    if (given_up_ || !of_client(r)) return;
-    auto [it, added] = open_.try_emplace(client(r));
-    Open& o = it->second;
-    if (added || v < o.oldest) {
-      if (!added) oldest_.erase({o.oldest, it->first});
-      o.oldest = v;
-      oldest_.emplace(v, it->first);
+    if (is_old(epoch)) {
+      Open& o = open(client(r), at, now)->second;
+      o.last = std::max(o.last, r.tid);
+      o.came = false;
+      return;
     }
-    if (added) o.last = r.tid;
+    if (it == open_.end() || !over(it->second, conn, now)) return;
+    Open& o = it->second;
+    if (r.tid <= o.last) o.owed[r.tid] = {object, Write::kRuns, false, now, attempt};
+    if (r.tid >= o.last && !o.came && sent_all()) o.came = true;
+    o.last = std::max(o.last, r.tid);
     o.until = std::max(o.until, now + wait_);
-    o.owed[r.tid] = conn;
+    settle(it, now);
+  }
+  // A write is dropped, not looked up: its client sends it again, perhaps after later ones
+  // for other objects. at: its entry in the log, or eversion_t() if it has none.
+  void dropped(const osd_reqid_t& r, eversion_t at, const Object& object, const ConnRef& conn, Time now) {
+    if (!of_client(r) || conn->closed()) return;
+    auto it = open_.find(client(r));
+    // (Without an entry: a copy that was sent before it may run, and get one.)
+    if (at == eversion_t() && (it == open_.end() || r.tid > it->second.last)) return;
+    if (at != eversion_t()) it = open(client(r), at, now);
+    Open& o = it->second;
+    if (!over(o, conn, now)) return;
+    o.last = std::max(o.last, r.tid);
+    o.owed[r.tid] = {object, Write::kDropped, false, now};
+  }
+  // The client was told to keep its writes to the objects for which these() is true. After
+  // the next change it does so also with those that run now.
+  template <typename These>
+  void told_to_keep(const ConnRef& conn, These these) {
+    for (auto& [c, o] : open_)
+      if (o.conn.lock() == conn)
+        for (auto& [tid, w] : o.owed) w.told_to_keep |= these(w.object);
   }
 
-  // The answer to a client's write is sent, by us alone.
-  void answered(const osd_reqid_t& r, const ConnRef& conn, Time now) {
+  // The answer to a client's write is sent, by us alone. Or by the replicas: over connections
+  // that we do not see, so it does not show that the client was idle.
+  void answered(const osd_reqid_t& r, int attempt, const ConnRef& conn, Time now, bool by_us = true) {
     if (!of_client(r)) return;
-    if (answered_.size() >= prune_at_) {
-      std::erase_if(answered_, [](auto& a) { return gone(a.second.conn); });
-      prune_at_ = 2 * answered_.size() + 64;
-    }
-    auto& a = answered_[client(r)];
-    a.conn = conn;
-    a.at = now;
+    if (answered_.size() >= prune_at_) prune();
+    if (by_us) answered_[client(r)] = {conn, now};
+    else unanswered(r);
+    const auto it = open_.find(client(r));
+    if (it == open_.end() || it->second.conn.lock() != conn) return;
+    if (auto w = it->second.owed.find(r.tid); w != it->second.owed.end() && w->second.state == Write::kRuns &&
+                                                    w->second.attempt == attempt)
+      w->second.state = Write::kAnswered, w->second.since = now;
   }
-  // It is not, or we cannot know that it arrived.
+  // It is not sent.
   void unanswered(const osd_reqid_t& r) { answered_.erase(client(r)); }
 
   // Now and then. paused: clients hold back writes that they have not sent again.
-  void tick(Time now, bool paused) {
+  // keeps(conn, object, tid): the client still has to keep a write that was dropped.
+  // refused(conn): it may write no more (blocklisted).
+  template <typename Keeps, typename Refused>
+  void tick(Time now, bool paused, Keeps keeps, Refused refused) {
     for (auto it = open_.begin(); it != open_.end();) {
       auto next = std::next(it);
       Open& o = it->second;
+      const ConnRef conn = o.conn.lock();
       if (paused) o.until = std::max(o.until, now + wait_);
-      // On its new connection it sends all again.
-      if (!o.owed.empty() && std::all_of(o.owed.begin(), o.owed.end(), [](auto& w) { return gone(w.second); })) {
-        o.owed.clear();
-        o.came = false;
-        o.until = now + wait_;
-      }
-      if (o.owed.empty() && now >= o.keep && (o.came || now >= o.until)) close(it);
+      if (conn)
+        for (auto& [tid, w] : o.owed)
+          if (w.state == Write::kDropped && (paused || keeps(conn, w.object, tid))) w.since = now;
+      if (conn && refused(conn)) close(it);
+      else settle(it, now);
       it = next;
     }
   }
-  // Too many: first those that have sent all again go.
-  void let_answered_go() {
-    for (auto it = open_.begin(); it != open_.end();) {
-      auto next = std::next(it);
-      if (it->second.came && it->second.owed.empty()) close(it);
-      it = next;
-    }
-  }
-  // How many clients are waited for, and how many writes that were dropped.
+  // How many clients are waited for, and how many writes that came and are owed.
   std::pair<size_t, size_t> waits_for() const {
     size_t n = 0;
     for (auto& [c, o] : open_) n += o.owed.size();
     return {open_.size(), n};
-  }
-  // Too many, or no room for them: as without all this, until the next interval.
-  void give_up() {
-    open_.clear();
-    oldest_.clear();
-    given_up_ = true;
   }
   // Another OSD is the primary now, or nobody.
   void clear() {
@@ -174,18 +196,28 @@ class Resent {
     }
     size_t operator()(const ClientTid& c) const { return (*this)(c.first) * 1000003 + c.second; }
   };
+  struct Write {
+    Object object;
+    enum State { kDropped, kRuns, kAnswered } state = kDropped;
+    bool told_to_keep = false;
+    Time since{};
+    int attempt = 0;  // of the copy that came last
+  };
   struct Open {
     ceph_tid_t last = 0;
     eversion_t oldest;
-    Time until{};  // it is gone, if nothing comes
-    Time keep{};
-    bool came = false;                             // one with `last` or a later one
-    std::map<ceph_tid_t, std::weak_ptr<Conn>> owed;  // but these were dropped
+    Time until{};               // it is gone, if nothing comes
+    std::weak_ptr<Conn> conn;   // that its writes came over
+    uint64_t number = 0;        // its number; 0: none came yet
+    bool came = false;          // one with `last` or a later one, over conn
+    std::map<ceph_tid_t, Write> owed;
   };
   struct Answered {
     std::weak_ptr<Conn> conn;
     Time at{};
   };
+  using It = typename std::map<Client, Open>::iterator;
+
   // (Not of an OSD: snapshot trimming; nor of nobody: objects that are given up.)
   static bool of_client(const osd_reqid_t& r) { return r.name.type() && !r.name.is_osd(); }
   static Client client(const osd_reqid_t& r) { return {r.name, r.inc}; }
@@ -193,11 +225,62 @@ class Resent {
     const auto c = w.lock();
     return !c || c->closed();
   }
+  static bool gone(const Open& o) { return o.number && gone(o.conn); }
+  static bool all_sent(const std::weak_ptr<Conn>& w) {
+    const auto c = w.lock();
+    return c && c->all_sent();
+  }
   bool was_idle(const Client& c, Time now) const {
     const auto a = answered_.find(c);
-    return a != answered_.end() && now - a->second.at >= kArrived && !gone(a->second.conn);
+    return a != answered_.end() && now - a->second.at >= kIdle && !gone(a->second.conn) && all_sent(a->second.conn);
   }
-  void close(typename std::map<Client, Open>::iterator it) {
+  void prune() {
+    std::erase_if(answered_, [](auto& a) { return gone(a.second.conn); });
+    prune_at_ = 2 * answered_.size() + 64;
+  }
+
+  // The client is waited for, and the entries from `at` on stay.
+  It open(const Client& c, eversion_t at, Time now) {
+    auto [it, added] = open_.try_emplace(c);
+    Open& o = it->second;
+    if (added || at < o.oldest) {
+      if (!added) oldest_.erase({o.oldest, c});
+      o.oldest = at;
+      oldest_.emplace(at, c);
+    }
+    o.until = std::max(o.until, now + wait_);
+    return it;
+  }
+  // It sends all again, as after an interval change.
+  void anew(Open& o, Time now) {
+    o.came = false;
+    o.owed.clear();
+    o.conn.reset();
+    o.number = 0;
+    o.until = std::max(o.until, now + wait_);
+  }
+  // Something came over conn. False: over one that the client has given up.
+  bool over(Open& o, const ConnRef& conn, Time now) {
+    if (conn->closed() || conn->number() < o.number) return false;
+    if (conn->number() > o.number) {
+      if (o.number) anew(o, now);
+      o.conn = conn;
+      o.number = conn->number();
+    }
+    return true;
+  }
+  // The one place where a client's entries are let go.
+  void settle(It it, Time now) {
+    Open& o = it->second;
+    if (gone(o)) anew(o, now);
+    // (Whatever a write waits for: not for ever.)
+    std::erase_if(o.owed, [&](auto& w) {
+      return now >= w.second.since + wait_ ||
+             (w.second.state == Write::kAnswered && now >= w.second.since + kArrives && all_sent(o.conn));
+    });
+    if (o.owed.empty() && (o.came || now >= o.until)) close(it);
+  }
+  void close(It it) {
     oldest_.erase({it->second.oldest, it->first});
     open_.erase(it);
   }
@@ -207,16 +290,44 @@ class Resent {
   std::unordered_map<Client, Answered, Hash> answered_;
   size_t prune_at_ = 64;
   Duration wait_{};
-  bool given_up_ = false;
+  uint32_t since_ = 0;
 };
 
-// Of the oldest `most` entries of the log, how many are before `from`.
+// How many of the oldest entries of the log may go, `most` at most: those before `from`.
+// But `over` of them in any case: they are too many. (The oldest, whoever's they are. The
+// others stay: they may be of a client that is waited for, too.)
 template <typename Log>
-uint64_t entries_before(const Log& log, eversion_t from, uint64_t most) {
+uint64_t entries_to_trim(const Log& log, eversion_t from, uint64_t most, uint64_t over) {
   if (from == eversion_t::max()) return most;
   uint64_t n = 0;
   for (auto it = log.begin(); n < most && it != log.end() && it->version < from; ++it) ++n;
-  return n;
+  return std::max(n, std::min(over, most));
 }
+
+// The entries of one PG's log that count for what an OSD may hold (OsdConfig::resent_entries):
+// what the log has beyond its usual length, from an interval change on until it is trimmed,
+// also if nobody is waited for any more. But not what it had before: an OSD that gets more
+// PGs has shorter logs from then on, and all of them are too long at once.
+class HeldCount {
+ public:
+  uint64_t held() const { return held_; }
+  void begin(uint64_t length, uint64_t usual) {
+    // (Of a log that another primary has held we cannot tell what is what: no more than as
+    // much again as usual is taken for its own.)
+    base_ = std::min(length - std::min(length, held_), 2 * usual);
+    on_ = true;
+    count(length, usual);
+  }
+  void count(uint64_t length, uint64_t usual) {
+    base_ = std::max(usual, std::min(base_, length));
+    held_ = on_ && length > base_ ? length - base_ : 0;
+  }
+  // We are not the primary.
+  void end() { *this = {}; }
+
+ private:
+  uint64_t base_ = 0, held_ = 0;
+  bool on_ = false;
+};
 
 }  // namespace nvosd::osd

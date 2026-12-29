@@ -342,6 +342,14 @@ class PeerRoom {
     return r;
   }
 
+  // One has no room for a usual write, and not only until a PG log there is written.
+  bool any_short() const {
+    return std::any_of(peers_.begin(), peers_.end(), [](auto& p) {
+      const State& s = p.second;
+      return s.heard && s.says && !s.behind_log && s.room < kPeerWrite;
+    });
+  }
+
   bool idle() const {
     return std::all_of(peers_.begin(), peers_.end(), [](auto& p) { return p.second.n == 0; });
   }

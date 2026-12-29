@@ -277,6 +277,20 @@ TEST(PeerRoom, BehindALog) {
   }
 }
 
+TEST(PeerRoom, AnyShort) {
+  Room r;
+  EXPECT_FALSE(r.any_short());
+  r.told(1, 0, t0);  // an older build: says nothing
+  r.told(2, room_to_result(kPeerWrite), t0);
+  EXPECT_FALSE(r.any_short());
+  r.told(3, room_to_result(kPeerWrite / 2), t0);
+  EXPECT_TRUE(r.any_short());
+  r.told(3, room_to_result(0), t0, true);  // it writes a PG log
+  EXPECT_FALSE(r.any_short());
+  r.told(3, room_to_result(0), t0);
+  EXPECT_TRUE(r.any_short());
+}
+
 // For the log: who has the least room.
 TEST(PeerRoom, Least) {
   PeerRoom<int> p;

@@ -14,6 +14,8 @@
 #        cannot be done yet. Until they are (240 s at most), numbers are appended to
 #        other objects without a break, MOST under way at once: each must be there in
 #        the end, once and in order
+#   overload-check.py resent POOL N           appends N numbers to one object, and says how many
+#        have an answer after 3 s. Each must be there in the end, once and in order
 import os, signal, sys, threading, time
 import rados
 
@@ -155,6 +157,22 @@ def order():  # (pool with one PG)
     return not wrong
 
 
+def resent():  # (stopped after it has said so, and let go on after the interval has changed)
+    c, io = client()
+    n, done = int(sys.argv[3]), []
+    for k in range(n):
+        done.append(io.aio_append("resent", b"%09d\n" % k))
+    time.sleep(3)
+    print(f"{n} appends sent, {sum(d.is_complete() for d in done)} answered", flush=True)
+    for d in done:
+        d.wait_for_complete()
+    bad = [d.get_return_value() for d in done if d.get_return_value() != 0]
+    got = [int(x) for x in io.read("resent", 1 << 20).split()]
+    twice = len(got) - len(set(got))
+    print(f"{len(got)} appends in the object, {twice} of them twice; errors: {bad[:3]}", flush=True)
+    return not bad and got == list(range(n))
+
+
 def live():
     c, io = client()
     end, n, slowest = time.time() + float(sys.argv[3]), 0, 0
@@ -216,6 +234,8 @@ elif what == "names":
     ok = True
 elif what == "order":
     ok = order()
+elif what == "resent":
+    ok = resent()
 elif what == "live":
     live()
 else:

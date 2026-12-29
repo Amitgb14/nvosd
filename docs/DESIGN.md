@@ -29,7 +29,7 @@ in `bench/results/`.
 | Client capabilities | cephx caps enforced as `ceph-osd` does | Every client op is checked against its key's osd caps with Ceph's `OSDCap` (`src/osd/op_caps.cc`); refused ops get EPERM, and caps that are missing or do not parse allow nothing. Stricter than `ceph-osd` here: a grant with an object prefix never allows a listing, whatever locator key the client sends; a client's id must be its ticket's; op codes that neither read nor write need a write cap; caps followed by other bytes count as broken. A connection keeps the caps it was opened with, as with classic OSDs. Whatever the caps, a client cannot reach a PG's own object (empty name), write at a snapshot or over a clone, answer a notify through another object, or use another client's id. Whether a message writes is decided by its ops, never by `CEPH_OSD_FLAG_WRITE`, also for duplicates, scrub and a full store. Classes must be in `osd_class_load_list`, read when the first class is called: a change needs a restart. |
 | Fencing | Blocklisted clients refused as `ceph-osd` does | Every client op is checked against the OSD map's blocklist (address and nonce, whole address, range) and refused with EBLOCKLISTED (`src/osd/fence.h`): when it comes, and once more just before its write gets its place in the PG log. Ops that wait in between (for a map, their PG, an object, a scrub) are marked when a map with the entry comes, and stay refused if the entry is removed or expires while they wait; `ceph-osd` would run them then. What was under way before is ordered before anything of the new owner, whose ops carry the epoch of the map with the entry and wait until the OSD has it. Listings are refused too. Blocklisted clients' watches are dropped. Clients are known by the address they give themselves (`IP:0/nonce`, the same after a reconnect), as in `ceph-osd`: in watches, locks, for object classes and in the blocklist. It is the client's word: one that lies can dodge the blocklist, or take a lock in another client's name, so that breaking the lock fences that one; with the address `IP:0/0` even every client on that IP, as such an entry stands for the whole address. Fencing stops clients that do not know they have lost their lock, not hostile ones: take away their key for that. Upgrading from a build without it: "Fencing after an upgrade". The capabilities' network check goes by the socket's address. |
 | Placement | CRUSH as classic OSDs | `crush_location` and `osd_crush_update_on_start` honoured at start, so a restarted OSD stays where it was put. |
-| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (24), msgr2 against misbehaving peers and its sessions (12), messages between OSDs while connections are cut (32), client capabilities and what no client may do (37), fencing (20), OSD placement and full state (14), the room in replicas' stores (58, with a real store filled by many primaries), the order of writes dropped for want of room (6, with a model of the clients), heartbeats (8), booting (20), objects as recovery sends them, and into a full store (27), which reply answers which recovery or scrub request (21), which OSD an object is pulled from, when again, and the order of a backfill (30), a backfill while clients write, delete and make objects again (7), the order of ops that wait or start again (38), unfound objects (28), which log entries stay for writes that are sent again (13, and 9 in an OSD), when a PG's old copies go (15), what comes for a PG while its copy is removed, and PG logs that wait for room (62), scrub's comparison and chunks (9) and store (146: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, stores filled to the end, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/caps-check.sh` (client capabilities), `scripts/fence-check.sh` (blocklisted clients), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
+| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (24), msgr2 against misbehaving peers and its sessions (12), messages between OSDs while connections are cut (32), client capabilities and what no client may do (37), fencing (20), OSD placement and full state (14), the room in replicas' stores (58, with a real store filled by many primaries), the order of writes dropped for want of room (6, with a model of the clients), heartbeats (8), booting (20), objects as recovery sends them, and into a full store (27), which reply answers which recovery or scrub request (21), which OSD an object is pulled from, when again, and the order of a backfill (30), a backfill while clients write, delete and make objects again (7), the order of ops that wait or start again (38), unfound objects (28), which log entries stay for writes that are sent again (23, two of them with a model of clients, and 18 in an OSD), when a PG's old copies go (15), what comes for a PG while its copy is removed, and PG logs that wait for room (62), scrub's comparison and chunks (9) and store (146: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, stores filled to the end, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/caps-check.sh` (client capabilities), `scripts/fence-check.sh` (blocklisted clients), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
 | Memory allocator | Not specified | tcmalloc, as `ceph-osd` uses. |
 
 | Milestone | State |
@@ -266,7 +266,7 @@ nobody has yet run them from scratch on another machine.
 | Fencing | `scripts/fence-check.sh` | an RBD image's lock is taken over while its owner writes, or wakes up later: none of its writes land in the new owner's data; the same with a lock that an older build stored; ops that wait in the OSD when the blocklist entry comes; every kind of op and entry; a client that reconnects keeps its address and its lock |
 | RBD | `scripts/m3-check.sh` (pools `nvrbd`, `nvsnap`) | librbd, locks, watch/notify, snapshots |
 | Write limits | `scripts/limits-check.sh` | writes that no store's log takes are refused, every OSD stays up; an object with more omap than a log record is recovered, backfilled and scrubbed. Smallest log per core, with room for that object twice: `quickstart.sh --size 6 --cores 16`. Three large writes are tested only with room for them, 330 MiB free for each PG on an OSD: `quickstart.sh --size 16 --cores 1`, or `--size 5` with pool `nv3` made again with 4 PGs |
-| Overload | `scripts/overload-check.sh` | 2 GiB of writes for inactive PGs, 4 GiB of replies to clients that do not read: every OSD's memory stays bounded, others are served, no OSD is marked down, and in the end every op is done; also with the caps changed at runtime; appends are done once and in order when a client is told to wait with many objects, then with their PG, also with far more under way than the PG log holds. By itself: `net_budget_test`, `net_test`, `osd_held_test` |
+| Overload | `scripts/overload-check.sh` | 2 GiB of writes for inactive PGs, 4 GiB of replies to clients that do not read: every OSD's memory stays bounded, others are served, no OSD is marked down, and in the end every op is done; also with the caps changed at runtime; appends are done once and in order when a client is told to wait with many objects, then with their PG; and appends that were applied, but not answered, when the interval changed are done once, with 5000 writes of another client before they come again and a log of 1000, with another primary and with the same. By itself: `net_budget_test`, `net_test`, `osd_held_test` |
 | Different logs | `scripts/small-log-check.sh OLD_NVOSD_OSD` | an object that one OSD's log cannot take: backfill, recovery and repair go on with the others. Needs a build from before the limits, and a cluster of `quickstart.sh --size 7 --cores 1` |
 | Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9 of one OSD and of all at once, scrub, a primary with unreadable copies, client reads of damaged copies, a recovery source without the object, resent writes, thrash (with `mon_osd_min_down_reporters` at 1 meanwhile, put back after); every object checked against a model. With `M4_CUT=100` the OSDs also cut the connections between them at random meanwhile |
 | Hung disk, without a cluster | `osd_health_test`, `osd_hung_start_test.sh` (in `ctest`) | the rule by itself, against a model, and with the real reactor and store; an OSD started on a dead disk, also with a log that takes nothing |
@@ -1174,31 +1174,40 @@ it trims, so the entries are on every OSD's disk, and after a restart, or with a
 primary, they are found in the log and held anew. No format and no message changes for it.
 
 - **From when a PG is active,** the entries of every client in the log stay, from its
-  oldest on, until a write with the request number of its newest one, or a later one, has been
-  looked up. Clients send in the order of these numbers, so all older ones were before it.
-- **One that is dropped** before it is looked up (its client is told to wait, the store is
-  full) can be passed by later ones: it is waited for by itself, as long as its client is
-  connected. While the client's map pauses writes, or the pool is full, no later write
-  counts.
-- **One that was found and answered** stays for 2 s more: that answer can be lost, too. At
-  the limit these go first.
+  oldest on. Clients send in the order of their request numbers, on a new connection too. So
+  a client is done when a write came over the connection that is open now, sent with a
+  map of this interval, with the number of its newest entry or a later one, and it is
+  owed nothing.
+- **Owed** is a write up to that number that came, but was dropped before it was looked up (its client
+  is told to wait, the store is full), or whose answer is not sent, or was sent less than
+  2 s ago. When the connection is gone, the client starts anew.
+- **A copy from before the change** that still runs says only that the client sends that
+  write again. While the client's map pauses writes, or the pool is full, no later write counts.
 - **A client of which nothing comes** is waited for `--resent-wait-s` (120): one with
-  unanswered writes sends them as soon as it has the map. Not at all, if the OSD was the
-  primary before, and its last answer went out over 30 s ago on a connection that is
-  still open. Otherwise one idle client is enough to let the log grow for that long.
-- **Limit:** `--resent-log-entries` (40000) more entries than usual in all PGs that an OSD is
-  primary of. One has some 750 bytes in memory and 215 on the disk, with names as RBD's:
-  30 MB, and up to 90 MB with those that it holds as a replica of two others. (300,000 would
-  be 224 MB, and half a second of work for the core that reads, indexes and sends such a
-  log whole.) At the limit the PG trims as usual again until the next
-  interval, and says so in the OSD's log: a write can then be applied twice.
-- **Room:** nothing is held, or no longer, when the store here is over 80% full, or when it, or a
-  replica, has no more than one usual write for each PG. With either option at 0 nothing is
-  held.
-- **Older builds** as replicas trim as they are told. One that is primary trims as before.
+  unanswered writes sends them as soon as it has the map. The same time holds for a dropped
+  write once its client may go on: it can have given it up. Not waited for at all: a
+  blocklisted client, once we know its connection; and one whose last answer this OSD, the primary
+  before too, sent over 30 s ago on a connection that is still open and has taken all. Otherwise
+  one idle client is enough to let the log grow for that long.
+- **Limit:** `--resent-log-entries` (40000) more entries than usual, about, in all PGs that an
+  OSD is primary of. At the limit the oldest go, whoever's they are, and the others stay. One has
+  some 750 bytes in memory and 215 on the disk, with names as RBD's: 30 MB for the OSD's own,
+  and more for those that it holds as a replica. (300,000 would be 224 MB.) They count until
+  they are trimmed: with the next writes, or by themselves within seconds when none come. What a log
+  had beyond the usual length before the change does not count, up to as much again: the
+  usual length falls when an OSD gets more PGs.
+- **Room:** the log grows no longer than usual while the store here is over 80% full, or while it, or
+  a replica's, has less than 18 MiB for each PG of the core. With many PGs on a small store that is
+  always so. What was not trimmed by then stays when there is room again.
+- When an entry goes that a client may ask for, the OSD's log says so, once in each interval, with
+  the reason. With either option at 0 nothing is held.
+- **Older builds** as replicas trim as they are told, but not without a write. One that is
+  primary trims as before.
 
 Not solved: an answer that is lost, more writes than the log holds after it, and only then
-an interval change, or a new connection. Nothing tells an OSD that an answer arrived.
+an interval change, or a new connection. Nothing tells an OSD that an answer arrived, so the
+same is true of an answer that is lost more than 2 s after it was sent, and of a client that
+was stopped for longer than 30 s and has not read what its machine has for it.
 
 ### Prior versions
 

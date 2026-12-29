@@ -883,7 +883,13 @@ void PG::handle_update_log_missing(ceph::ref_t<MOSDPGUpdateLogMissing> m) {
                                   m->min_epoch, m->rep_tid, lc));
   };
   const eversion_t lc = ps_.get_info().last_complete;
-  if (m->entries.empty()) return reply(*this, lc);
+  if (m->entries.empty()) {
+    if (m->rep_tid) return reply(*this, lc);
+    // trim_without_write(). With little room it waits for a write, which asks for that.
+    if (m->pg_trim_to > ps_.get_pg_log().get_tail() && m->pg_trim_to <= lc && osd_.logs_may_grow())
+      trim_log(m->pg_trim_to, m->pg_committed_to);
+    return;
+  }
   // Sent again, as with a repop: its answer comes with its commit, or it is done.
   const eversion_t v = m->entries.back().version;
   if (v <= ps_.get_info().last_update) {

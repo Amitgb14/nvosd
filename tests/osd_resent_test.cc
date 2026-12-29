@@ -1,9 +1,12 @@
 // Which entries of a PG log stay for writes that clients may send again (resent.h).
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <deque>
 #include <list>
+#include <optional>
 #include <random>
+#include <string>
 
 #include "osd/resent.h"
 
@@ -13,10 +16,14 @@ namespace nvosd::osd {
 namespace {
 
 struct Conn {
-  bool open = true;
+  explicit Conn(uint64_t n = 1) : no(n) {}
+  uint64_t no;
+  bool open = true, sent = true;
   bool closed() const { return !open; }
+  bool all_sent() const { return sent; }
+  uint64_t number() const { return no; }
 };
-using R = Resent<Conn>;
+using R = Resent<Conn, std::string>;
 
 struct Entry {
   eversion_t version;
@@ -29,14 +36,49 @@ const eversion_t kNone = eversion_t::max();
 struct ResentUnit : ::testing::Test {
   R r;
   R::Time now{1h};
-  std::shared_ptr<Conn> a = std::make_shared<Conn>(), b = std::make_shared<Conn>();
+  // Of clients 1, 2 and so on.
+  std::map<int, std::shared_ptr<Conn>> conns;
+  uint32_t epoch = 10;  // of this interval, and of the clients' maps
   std::list<Entry> log;
-  void add(version_t v, osd_reqid_t q) { log.push_back({at(v), q}); }
-  void begin() { r.begin(log, now, 120s); }
-  void comes(int client, ceph_tid_t tid, bool there = false, bool all = true) {
-    r.looked_up(req(client, tid), there, now, [=] { return all; });
+  std::shared_ptr<Conn> conn(int client) {
+    auto& c = conns[client];
+    if (!c) c = std::make_shared<Conn>();
+    return c;
   }
-  void later(R::Duration d, bool paused = false) { now += d, r.tick(now, paused); }
+  void cut(int client) {
+    conn(client)->open = false;
+    conns[client] = std::make_shared<Conn>(conns[client]->no + 1);
+  }
+  void add(version_t v, osd_reqid_t q) { log.push_back({at(v), q}); }
+  void begin() { r.begin(log, ++epoch, now, 120s); }
+  std::optional<eversion_t> entry(osd_reqid_t q) {
+    for (auto& e : log)
+      if (e.reqid == q) return e.version;
+    return {};
+  }
+  // It is looked up, and not answered yet.
+  void comes(int client, ceph_tid_t tid, bool all = true) { comes_with(epoch, client, tid, all); }
+  // (Copies of this interval are attempt 1, unless they say more; older ones 0.)
+  void comes_with(uint32_t e, int client, ceph_tid_t tid, bool all = true, int attempt = 1) {
+    const auto v = entry(req(client, tid));
+    r.looked_up(req(client, tid), v ? *v : log.empty() ? eversion_t() : log.back().version, "o", e, e == epoch ? attempt : 0, conn(client), now,
+                [=] { return all; });
+  }
+  void answer(int client, ceph_tid_t tid, int attempt = 1) {
+    r.answered(req(client, tid), attempt, conn(client), now);
+  }
+  void drop(int client, ceph_tid_t tid, const char* o = "o") {
+    r.dropped(req(client, tid), entry(req(client, tid)).value_or(eversion_t()), o, conn(client), now);
+  }
+  std::set<std::string> kept;  // objects with which clients are to wait
+  std::set<int> refused;
+  void later(R::Duration d, bool paused = false) {
+    now += d;
+    r.tick(now, paused, [&](auto&, const std::string& o, ceph_tid_t) { return kept.count(o) > 0; },
+           [&](const std::shared_ptr<Conn>& c) {
+             return std::any_of(refused.begin(), refused.end(), [&](int i) { return conns[i] == c; });
+           });
+  }
 };
 
 TEST_F(ResentUnit, NobodyIsWaitedFor) {
@@ -52,21 +94,24 @@ TEST_F(ResentUnit, UntilTheLastOfAClientComes) {
   add(1, req(1, 10)), add(2, req(2, 5)), add(3, req(1, 12)), add(4, req(2, 4));
   begin();
   EXPECT_EQ(r.hold_from(), at(1));
-  comes(1, 3), comes(1, 11);
+  comes(1, 3), answer(1, 3);
+  comes(1, 11), answer(1, 11);
   EXPECT_EQ(r.hold_from(), at(1));
   comes(3, 1000);  // who is that?
   comes(1, 13);
+  later(2s);  // (until the answers to those two have arrived)
   EXPECT_EQ(r.hold_from(), at(2));
   comes(2, 6);
   EXPECT_EQ(r.hold_from(), kNone);
 }
-// Found: the answer to it can be lost as well.
-TEST_F(ResentUnit, TheSecondAnswerIsLost) {
+// The time for the second answer begins when it is sent, not when the write is looked up.
+TEST_F(ResentUnit, TheAnswerTakesLong) {
   add(1, req(1, 10));
   begin();
-  comes(1, 10, true);
+  comes(1, 10), comes(1, 11);
+  later(5s);  // a replica is slow
   EXPECT_EQ(r.hold_from(), at(1));
-  comes(1, 11);
+  answer(1, 10);
   later(1s);
   EXPECT_EQ(r.hold_from(), at(1));
   later(1s);
@@ -74,11 +119,55 @@ TEST_F(ResentUnit, TheSecondAnswerIsLost) {
   begin();  // the next interval, with the entry still there
   EXPECT_EQ(r.hold_from(), at(1));
 }
+TEST_F(ResentUnit, TheAnswerIsLost) {
+  add(1, req(1, 10));
+  begin();
+  comes(1, 10), answer(1, 10);
+  later(1s);
+  cut(1);
+  later(60s);  // until it is back
+  EXPECT_EQ(r.hold_from(), at(1));
+  comes(1, 9), answer(1, 9);
+  later(3s);
+  EXPECT_EQ(r.hold_from(), at(1));
+  comes(1, 10), answer(1, 10);
+  later(2s);
+  EXPECT_FALSE(r.holds());
+}
+// It is back before we looked at the old connection, of which something still comes.
+TEST_F(ResentUnit, TheAnswerIsLostAndTheClientIsBackAtOnce) {
+  add(1, req(1, 10)), add(2, req(1, 20));
+  begin();
+  comes(1, 10), comes(1, 20), answer(1, 10), answer(1, 20);
+  const auto old = conn(1);
+  cut(1);
+  old->open = true;  // we have not noticed
+  comes(1, 10), answer(1, 10);
+  r.looked_up(req(1, 20), at(2), "o", epoch, 1, old, now, [] { return true; });
+  r.answered(req(1, 20), 1, old, now);
+  later(3s);
+  EXPECT_EQ(r.hold_from(), at(1));
+  comes(1, 20), answer(1, 20);
+  later(2s);
+  EXPECT_FALSE(r.holds());
+}
+// It does not read: the answer is still in our queue.
+TEST_F(ResentUnit, TheAnswerIsStillHere) {
+  add(1, req(1, 10));
+  begin();
+  conn(1)->sent = false;
+  comes(1, 10), answer(1, 10);
+  later(60s);
+  EXPECT_TRUE(r.holds());
+  conn(1)->sent = true;
+  later(1s);
+  EXPECT_FALSE(r.holds());
+}
 TEST_F(ResentUnit, OfWhichNothingComes) {
   add(1, req(1, 10)), add(2, req(2, 10));
   begin();
   later(119s);
-  comes(2, 1);  // it is still sending
+  comes(2, 1), answer(2, 1);  // it is still sending
   EXPECT_EQ(r.hold_from(), at(1));
   later(1s);
   EXPECT_EQ(r.hold_from(), at(2));
@@ -87,12 +176,38 @@ TEST_F(ResentUnit, OfWhichNothingComes) {
   later(1s);
   EXPECT_FALSE(r.holds());
 }
+// The primary stays, and copies that were sent with the map before still run.
+TEST_F(ResentUnit, CopiesFromBefore) {
+  add(1, req(1, 50));
+  begin();
+  comes_with(epoch - 1, 1, 51);  // applied now
+  add(2, req(1, 51));
+  later(3s);
+  EXPECT_EQ(r.hold_from(), at(1));
+  comes(1, 50), answer(1, 50);
+  later(3s);
+  EXPECT_EQ(r.hold_from(), at(1));  // 51 is to come again
+  comes(1, 51);
+  answer(1, 51, 0);  // to the old copy: the client ignores it
+  later(3s);
+  EXPECT_TRUE(r.holds());
+  answer(1, 51);
+  later(2s);
+  EXPECT_FALSE(r.holds());
+  // Of a client that had nothing in the log.
+  comes_with(epoch - 1, 2, 7);
+  add(3, req(2, 7));
+  EXPECT_LE(r.hold_from(), at(3));
+  EXPECT_GE(r.hold_from(), at(2));
+  comes(2, 8);
+  EXPECT_FALSE(r.holds());
+}
 // While writes are paused (a flag, a full pool) it holds back some, and later ones that
 // are no usual writes pass them.
 TEST_F(ResentUnit, WritesArePaused) {
   add(1, req(1, 10));
   begin();
-  comes(1, 20, false, false);
+  comes(1, 20, false);
   EXPECT_TRUE(r.holds());
   for (int i = 0; i < 10; ++i) later(60s, true);
   EXPECT_TRUE(r.holds());
@@ -106,53 +221,118 @@ TEST_F(ResentUnit, DroppedAndPassed) {
   add(1, req(1, 10)), add(2, req(2, 1));
   begin();
   comes(2, 2);
-  r.dropped(req(1, 10), at(1), a, now);
+  drop(1, 10);
+  kept.insert("o");
   comes(1, 11);
   EXPECT_EQ(r.hold_from(), at(1));
-  later(1000s);  // told to wait, and connected: it comes however late
+  for (int i = 0; i < 10; ++i) later(100s);  // told to wait: it comes however late
   EXPECT_EQ(r.hold_from(), at(1));
   begin();  // over an interval change, too
   comes(2, 2);
   comes(1, 12);
   EXPECT_EQ(r.hold_from(), at(1));
-  comes(1, 10, true);
-  later(30s);
+  comes(1, 10), answer(1, 10);
+  later(2s);
   EXPECT_FALSE(r.holds());
+}
+// It may go on, and the write does not come: the client gave it up.
+TEST_F(ResentUnit, DroppedAndGivenUp) {
+  add(1, req(1, 10));
+  begin();
+  drop(1, 10);
+  kept.insert("o");
+  comes(1, 11);
+  later(1000s);
+  kept.clear();
+  later(119s);
+  comes(1, 12);  // (its other writes do not make that longer)
+  EXPECT_TRUE(r.holds());
+  later(1s);
+  EXPECT_FALSE(r.holds());
+}
+TEST_F(ResentUnit, Blocklisted) {
+  add(1, req(1, 10)), add(2, req(2, 10));
+  begin();
+  drop(1, 10), drop(2, 10);
+  kept.insert("o");
+  refused.insert(1);
+  later(1s);
+  EXPECT_EQ(r.hold_from(), at(2));
 }
 TEST_F(ResentUnit, DroppedAndItsConnectionIsCut) {
   add(1, req(1, 10));
   begin();
-  r.dropped(req(1, 10), at(1), a, now);
+  drop(1, 10);
   comes(1, 11);
-  a->open = false;
+  cut(1);
   later(1s);  // from now on it is waited for as after a change
-  comes(1, 9);
+  comes(1, 9), answer(1, 9);
   later(119s);
   EXPECT_TRUE(r.holds());
   later(1s);
   EXPECT_FALSE(r.holds());
 }
-// Applied in this interval, sent again on a new connection, and dropped.
-TEST_F(ResentUnit, DroppedOneOfThisInterval) {
+// Two are dropped, and the connection is cut: it is not done with the first.
+TEST_F(ResentUnit, TwoDroppedAndTheConnectionIsCut) {
   begin();
-  r.dropped(req(1, 10), at(7), a, now);
-  EXPECT_EQ(r.hold_from(), at(7));
-  r.dropped(req(1, 9), at(4), a, now);
-  EXPECT_EQ(r.hold_from(), at(4));
-  comes(1, 9, true), comes(1, 10, true);
-  later(30s);
+  add(1, req(1, 10)), add(2, req(1, 20));  // of this interval
+  drop(1, 10), drop(1, 20);
+  cut(1);
+  later(1s);
+  comes(1, 10), answer(1, 10);
+  later(3s);
+  EXPECT_EQ(r.hold_from(), at(1));
+  comes(1, 20), answer(1, 20);
+  later(2s);
   EXPECT_FALSE(r.holds());
-  // Its entry is not in the log of the next one.
-  r.dropped(req(1, 9), at(4), a, now);
+}
+// One without an entry, while a copy from before the change waits to run.
+TEST_F(ResentUnit, DroppedWhileACopyRuns) {
+  add(1, req(2, 1));
   begin();
+  comes(2, 2);
+  drop(1, 10);  // nothing to keep
   EXPECT_FALSE(r.holds());
+  comes_with(epoch - 1, 1, 10);
+  drop(1, 10);
+  comes(1, 11);
+  later(3s);
+  EXPECT_TRUE(r.holds());
+}
+// Told to wait while it runs, and let go on, the client sends it once more: it ignores the answer
+// to the copy before.
+TEST_F(ResentUnit, TheAnswerToAnOlderCopy) {
+  add(1, req(1, 10));
+  begin();
+  comes(1, 10);
+  comes_with(epoch, 1, 10, true, 2);
+  comes(1, 11);
+  answer(1, 10);
+  later(5s);
+  EXPECT_TRUE(r.holds());
+  answer(1, 10, 2);
+  later(2s);
+  EXPECT_FALSE(r.holds());
+}
+// The client is to wait with an object to which a write of its runs. At the next change it
+// does not send that one with the others.
+TEST_F(ResentUnit, ToldToKeepOneThatRuns) {
+  for (bool told : {false, true}) {
+    log.clear();
+    r.clear();
+    add(1, req(1, 10));
+    begin();
+    comes(1, 10);
+    if (told) r.told_to_keep(conn(1), [](const std::string& o) { return o == "o"; });
+    begin();
+    comes(1, 11);
+    EXPECT_EQ(r.holds(), told);
+  }
 }
 // The same primary, and a client whose answers arrived long ago.
 TEST_F(ResentUnit, IdleAtTheChange) {
-  add(1, req(1, 10)), add(2, req(2, 10)), add(3, req(3, 10)), add(4, req(4, 10));
-  r.answered(req(1, 10), a, now);
-  r.answered(req(2, 10), a, now);
-  r.answered(req(3, 10), b, now);
+  for (int i = 1; i <= 4; ++i) add(i, req(i, 10));
+  for (int i = 1; i <= 3; ++i) answer(i, 10);
   now += 29s;
   begin();
   EXPECT_EQ(r.hold_from(), at(1));
@@ -160,136 +340,287 @@ TEST_F(ResentUnit, IdleAtTheChange) {
   r.unanswered(req(2, 11));  // one is under way
   begin();
   EXPECT_EQ(r.hold_from(), at(2));
-  comes(2, 10);
+  comes(2, 11);
   EXPECT_EQ(r.hold_from(), at(4));  // of which we know nothing
-  b->open = false;  // perhaps the answer was still on the way
+  conn(1)->sent = false;  // it does not read
+  cut(3);                 // perhaps the answer was still on the way
   begin();
-  comes(2, 10);
+  EXPECT_EQ(r.hold_from(), at(1));
+  conn(1)->sent = true;
+  begin();
+  comes(2, 11);
   EXPECT_EQ(r.hold_from(), at(3));
   r.clear();  // another primary was there
   begin();
   EXPECT_EQ(r.hold_from(), at(1));
 }
-TEST_F(ResentUnit, GivenUpUntilTheNextInterval) {
-  add(1, req(1, 10));
-  begin();
-  r.give_up();
-  EXPECT_FALSE(r.holds());
-  r.dropped(req(1, 10), at(1), a, now);
-  EXPECT_FALSE(r.holds());
-  begin();
-  EXPECT_TRUE(r.holds());
-}
-// Too many are held: those of clients that have sent all again go first.
-TEST_F(ResentUnit, AnsweredOnesGoFirst) {
-  add(1, req(1, 10)), add(2, req(2, 10)), add(3, req(3, 10));
-  begin();
-  comes(1, 10, true);
-  comes(3, 10, true);
-  r.dropped(req(3, 10), at(3), a, now);
-  EXPECT_EQ(r.waits_for(), std::pair(size_t(3), size_t(1)));
-  r.let_answered_go();
-  EXPECT_EQ(r.hold_from(), at(2));
-  comes(2, 11);
-  EXPECT_EQ(r.hold_from(), at(3));  // told to wait again
-}
-TEST_F(ResentUnit, EntriesBefore) {
+TEST_F(ResentUnit, EntriesToTrim) {
   for (int i = 1; i <= 5; ++i) add(i, req(1, i));
-  EXPECT_EQ(entries_before(log, kNone, 3), 3u);
-  EXPECT_EQ(entries_before(log, at(1), 3), 0u);
-  EXPECT_EQ(entries_before(log, at(3), 3), 2u);
-  EXPECT_EQ(entries_before(log, at(5), 3), 3u);
-  EXPECT_EQ(entries_before(log, at(9), 9), 5u);
-  EXPECT_EQ(entries_before(std::list<Entry>(), at(9), 9), 0u);
+  EXPECT_EQ(entries_to_trim(log, kNone, 3, 0), 3u);
+  EXPECT_EQ(entries_to_trim(log, at(1), 3, 0), 0u);
+  EXPECT_EQ(entries_to_trim(log, at(3), 3, 0), 2u);
+  EXPECT_EQ(entries_to_trim(log, at(5), 3, 0), 3u);
+  EXPECT_EQ(entries_to_trim(log, at(9), 9, 0), 5u);
+  EXPECT_EQ(entries_to_trim(std::list<Entry>(), at(9), 9, 0), 0u);
+  // Too many: only as many as that.
+  EXPECT_EQ(entries_to_trim(log, at(1), 3, 1), 1u);
+  EXPECT_EQ(entries_to_trim(log, at(3), 3, 1), 2u);
+  EXPECT_EQ(entries_to_trim(log, at(1), 3, 9), 3u);
+}
+TEST(HeldCount, UntilItIsTrimmed) {
+  HeldCount h;
+  h.begin(10, 10);
+  h.count(35, 10);
+  EXPECT_EQ(h.held(), 25u);
+  h.begin(35, 10);  // the next interval: still ours
+  EXPECT_EQ(h.held(), 25u);
+  h.count(12, 10);
+  EXPECT_EQ(h.held(), 2u);
+  h.count(5, 10);
+  EXPECT_EQ(h.held(), 0u);
+  h.end();
+  h.count(100, 10);
+  EXPECT_EQ(h.held(), 0u);
+}
+// The usual length falls when the OSD gets more PGs.
+TEST(HeldCount, NotWhatTheLogHadBefore) {
+  HeldCount h;
+  h.begin(5000, 5000);
+  h.begin(5000, 3333);
+  EXPECT_EQ(h.held(), 0u);
+  h.count(5100, 3333);
+  EXPECT_EQ(h.held(), 100u);
+  h.count(4000, 3333);  // trimmed
+  EXPECT_EQ(h.held(), 0u);
+  h.count(4100, 3333);
+  EXPECT_EQ(h.held(), 100u);
+  HeldCount other;  // held by the primary before
+  other.begin(40000, 5000);
+  EXPECT_EQ(other.held(), 30000u);
 }
 
-// Clients that write, wait with some, lose answers and connections; the log keeps four
-// entries. Whatever comes, no write is applied twice.
-TEST(ResentModel, NothingTwice) {
-  for (unsigned seed = 0; seed < 300; ++seed) {
-    std::mt19937 rng(seed);
-    auto chance = [&](int percent) { return int(rng() % 100) < percent; };
-    struct Client {
-      std::shared_ptr<Conn> conn = std::make_shared<Conn>();
-      ceph_tid_t last = 0;
-      std::set<ceph_tid_t> unanswered;   // it sends these again
-      std::deque<ceph_tid_t> to_send;    // in order
-      std::set<ceph_tid_t> waits;        // told to keep them
-    };
-    std::vector<Client> clients(3);
-    std::list<Entry> log;
-    std::map<std::pair<int, ceph_tid_t>, int> applied;
-    R r;
-    R::Time now{1h};
-    version_t v = 0;
-    auto interval = [&] {
-      if (chance(30)) r.clear();
-      r.begin(log, now, 120s);
-      for (auto& c : clients) {
-        c.to_send.assign(c.unanswered.begin(), c.unanswered.end());
-        c.waits.clear();
+// ---- a model
+
+// Clients that write to a PG, and an OSD that applies what it does not find in its log.
+// What is sent takes time: copies from before a change are still in the pipe when the OSD
+// is in the next interval, answers are on their way when the connection is cut or the map
+// comes. Objects are recovered, and clients told to keep writes to them. The log holds few
+// entries, and with a limit it lets the oldest go, whoever's they are.
+//
+// No write is applied twice, unless its entry went for the limit, or it is the case that
+// is not solved: applied and answered in one interval, trimmed, and only then is the
+// answer lost.
+struct Model {
+  using Time = R::Time;
+  static constexpr size_t kUsual = 4;
+  static constexpr int kObjects = 3;
+  struct Op {
+    ceph_tid_t tid;
+    uint32_t epoch;
+    int attempt;
+  };
+  struct Answer {
+    Time due;  // committed; then sent
+    Op op;
+    bool sent = false;
+  };
+  struct Client {
+    std::shared_ptr<Conn> conn = std::make_shared<Conn>();
+    uint32_t epoch = 1;
+    std::optional<Time> map_comes;
+    ceph_tid_t last = 0;
+    std::map<ceph_tid_t, int> unanswered;  // by attempts
+    std::set<int> waits_with;              // objects, as the client knows
+    std::deque<Op> pipe;
+    std::deque<Answer> answers;
+  };
+  struct Logged : Entry {
+    int who;
+    // Known from before the change, or by a copy from before it, or dropped: then it is
+    // not the case that is not solved.
+    bool comes_again = false;
+  };
+
+  Model(unsigned seed, uint64_t limit) : rng(seed), limit(limit), clients(3) { r.begin(log, since, now, 120s); }
+  bool chance(int percent) { return int(rng() % 100) < percent; }
+  auto ms(int most) { return std::chrono::milliseconds(rng() % most); }
+  static int object(ceph_tid_t tid) { return tid % kObjects; }
+  std::list<Logged>::iterator find(int who, ceph_tid_t tid) {
+    return std::find_if(log.begin(), log.end(), [&](auto& e) { return e.who == who && e.reqid.tid == tid; });
+  }
+
+  void send(Client& c, ceph_tid_t tid) {
+    int& n = c.unanswered[tid];
+    if (c.waits_with.count(object(tid))) return;  // kept
+    c.pipe.push_back({tid, c.epoch, ++n});
+  }
+  void send_all(Client& c) {
+    for (auto& [tid, n] : std::map<ceph_tid_t, int>(c.unanswered)) send(c, tid);
+  }
+
+  void interval() {
+    ++epoch;
+    since = epoch;
+    if (chance(30)) {  // another primary was there meanwhile
+      r.clear();
+      primary_since = epoch;
+      // Then it tells its clients that they may go on, as they do with the other one.
+      while (!waits.empty()) {
+        const auto [i, o] = *waits.begin();
+        recovered(i, o);
       }
-    };
-    for (int step = 0; step < 1500; ++step) {
-      const int who = rng() % clients.size();
-      Client& c = clients[who];
-      if (chance(2)) {
-        interval();
-      } else if (chance(2)) {
-        // A new connection.
-        c.conn->open = false;
-        c.conn = std::make_shared<Conn>();
-        interval();  // (without one, what is applied and not answered is known as long as before)
-      } else if (chance(5)) {
-        for (auto t : c.waits) c.to_send.push_front(t);
-        std::sort(c.to_send.begin(), c.to_send.end());
-        c.waits.clear();
-      } else {
-        if (c.to_send.empty()) {
-          if (c.unanswered.size() > 12) continue;
-          c.unanswered.insert(++c.last);
-          c.to_send.push_back(c.last);
-        }
-        const ceph_tid_t tid = c.to_send.front();
-        c.to_send.pop_front();
-        const osd_reqid_t q = req(who, tid);
-        const auto in_log = std::find_if(log.begin(), log.end(), [&](auto& e) { return e.reqid == q; });
-        if (chance(10)) {
-          c.waits.insert(tid);
-          if (in_log != log.end()) r.dropped(q, in_log->version, c.conn, now);
+    }
+    for (size_t i = 0; i < clients.size(); ++i) {
+      Client& c = clients[i];
+      // What was not committed runs again, from the start; or it is dropped.
+      std::deque<Op> again;
+      std::erase_if(c.answers, [&](const Answer& a) {
+        if (!a.sent) again.push_back(a.op);
+        return !a.sent;
+      });
+      c.pipe.insert(c.pipe.begin(), again.begin(), again.end());
+      if (!c.map_comes) c.map_comes = now + ms(8000);
+    }
+    for (auto& e : log) e.comes_again = true;
+    r.begin(log, since, now, 120s);
+  }
+  void cut(Client& c) {
+    c.conn->open = false;
+    c.conn = std::make_shared<Conn>(c.conn->no + 1);
+    c.pipe.clear();
+    c.answers.clear();
+    c.waits_with.clear();
+    const int who = &c - clients.data();
+    std::erase_if(waits, [&](auto& w) { return w.first == who; });
+    send_all(c);
+  }
+  void recovered(int who, int o) {
+    waits.erase({who, o});
+    Client& c = clients[who];
+    c.waits_with.erase(o);
+    for (auto& [tid, n] : std::map<ceph_tid_t, int>(c.unanswered))
+      if (object(tid) == o) send(c, tid);
+  }
+
+  void trim() {
+    const uint64_t n = log.size();
+    if (n <= kUsual) return;
+    const uint64_t over = n > kUsual + limit ? n - kUsual - limit : 0;
+    const uint64_t held = entries_to_trim(log, r.hold_from(), n - kUsual, 0);
+    const uint64_t go = entries_to_trim(log, r.hold_from(), n - kUsual, over);
+    for (uint64_t i = 0; i < go; ++i) {
+      const auto& e = log.front();
+      const bool forced = i >= held;
+      const bool needed = e.comes_again && clients[e.who].unanswered.count(e.reqid.tid);
+      ASSERT_TRUE(forced || !needed) << e.reqid << " is trimmed, and may come again";
+      if (needed || clients[e.who].unanswered.count(e.reqid.tid)) excused.insert({e.who, e.reqid.tid});
+      log.pop_front();
+    }
+    if (go > held) ASSERT_GE(log.size(), kUsual + limit) << "more was trimmed than the limit asks for";
+  }
+
+  void run_one(int who) {
+    Client& c = clients[who];
+    if (c.pipe.empty()) return;
+    const Op op = c.pipe.front();
+    c.pipe.pop_front();
+    const osd_reqid_t q = req(who, op.tid);
+    const auto e = find(who, op.tid);
+    const std::string o = std::to_string(object(op.tid));
+    const bool told = waits.count({who, object(op.tid)});
+    if (!told && op.epoch < primary_since) return;
+    if (told || chance(4)) {
+      if (!told) {
+        waits.insert({who, object(op.tid)});
+        c.waits_with.insert(object(op.tid));
+        r.told_to_keep(c.conn, [&](const std::string& x) { return x == o; });
+      }
+      if (e != log.end()) e->comes_again = true;
+      r.dropped(q, e != log.end() ? e->version : eversion_t(), o, c.conn, now);
+      return;
+    }
+    r.looked_up(q, e != log.end() ? e->version : log.empty() ? eversion_t() : log.back().version, o, op.epoch, op.attempt,
+                c.conn, now, [] { return true; });
+    if (e == log.end()) {
+      const int times = ++applied[{who, op.tid}];
+      ASSERT_TRUE(times == 1 || excused.count({who, op.tid})) << q << " is applied again";
+      log.push_back({{at(++version), q}, who, op.epoch < since});
+      trim();
+    } else if (op.epoch < since) {
+      e->comes_again = true;
+    }
+    c.answers.push_back({now + (chance(80) ? ms(50) : ms(6000)), op});
+  }
+
+  void step() {
+    now += ms(300);
+    const int who = rng() % clients.size();
+    Client& c = clients[who];
+    if (chance(1)) interval();
+    if (::testing::Test::HasFatalFailure()) return;
+    if (chance(2)) cut(c);
+    if (chance(5) && !waits.empty()) {
+      auto w = waits.begin();
+      std::advance(w, rng() % waits.size());
+      const auto [i, o] = *w;
+      recovered(i, o);
+    }
+    for (auto& k : clients) {
+      if (k.map_comes && now >= *k.map_comes) {
+        k.map_comes.reset();
+        k.epoch = epoch;
+        send_all(k);
+      }
+      // Commits, in order; what is sent arrives within a second.
+      while (!k.answers.empty() && k.answers.front().due <= now) {
+        Answer& a = k.answers.front();
+        const int i = &k - clients.data();
+        if (!a.sent) {
+          a.sent = true;
+          a.due = now + ms(1000);
+          r.answered(req(i, a.op.tid), a.op.attempt, k.conn, now);
           continue;
         }
-        r.looked_up(q, in_log != log.end(), now, [] { return true; });
-        if (in_log == log.end()) {
-          const int times = ++applied[{who, tid}];
-          ASSERT_EQ(times, 1) << "seed " << seed << " step " << step << " client " << who << " tid " << tid;
-          log.push_back({at(++v), q});
-          const uint64_t n = log.size() > 4 ? entries_before(log, r.hold_from(), log.size() - 4) : 0;
-          for (uint64_t i = 0; i < n; ++i) {
-            // (An answer that is lost, and only later is there a change: it is known as
-            // long as the log is, and is not looked at here.)
-            const auto& e = log.front();
-            if (clients[e.reqid.name.num()].unanswered.count(e.reqid.tid)) {
-              clients[e.reqid.name.num()].unanswered.erase(e.reqid.tid);
-              auto& s = clients[e.reqid.name.num()].to_send;
-              ASSERT_EQ(std::count(s.begin(), s.end(), e.reqid.tid), 0)
-                  << "seed " << seed << " step " << step << ": " << e.reqid << " is trimmed, and comes again";
-              ASSERT_EQ(clients[e.reqid.name.num()].waits.count(e.reqid.tid), 0u)
-                  << "seed " << seed << " step " << step << ": " << e.reqid << " is trimmed, and its client keeps it";
-            }
-            log.pop_front();
-          }
-        }
-        if (chance(60)) {
-          c.unanswered.erase(tid);
-          r.answered(q, c.conn, now);
-        }
+        const auto u = k.unanswered.find(a.op.tid);
+        if (u != k.unanswered.end() && u->second == a.op.attempt) k.unanswered.erase(u);
+        k.answers.pop_front();
       }
-      now += std::chrono::milliseconds(rng() % 400);
-      r.tick(now, false);
+    }
+    if (c.unanswered.size() < 12 && chance(60)) send(c, ++c.last);
+    for (int i = 0; i < 2 && !::testing::Test::HasFatalFailure(); ++i) run_one(rng() % clients.size());
+    r.tick(now, false,
+           [&](const std::shared_ptr<Conn>& conn, const std::string& o, ceph_tid_t) {
+             for (size_t i = 0; i < clients.size(); ++i)
+               if (clients[i].conn == conn) return waits.count({int(i), std::stoi(o)}) > 0;
+             return false;
+           },
+           [](auto&) { return false; });
+  }
+
+  std::mt19937 rng;
+  const uint64_t limit;
+  std::vector<Client> clients;
+  std::list<Logged> log;
+  std::map<std::pair<int, ceph_tid_t>, int> applied;
+  std::set<std::pair<int, ceph_tid_t>> excused;
+  std::set<std::pair<int, int>> waits;  // which client was told to wait with which object
+  R r;
+  Time now{1h};
+  version_t version = 0;
+  uint32_t epoch = 1, since = 1, primary_since = 1;
+};
+
+void run_model(uint64_t limit) {
+  for (unsigned seed = 0; seed < 1000; ++seed) {
+    Model m(seed, limit);
+    for (int step = 0; step < 1500; ++step) {
+      m.step();
+      ASSERT_FALSE(::testing::Test::HasFatalFailure()) << "seed " << seed << " step " << step;
     }
   }
 }
+TEST(ResentModel, NothingTwice) { run_model(1 << 20); }
+TEST(ResentModel, NothingTwiceUpToTheLimit) { run_model(8); }
 
 }  // namespace
 }  // namespace nvosd::osd

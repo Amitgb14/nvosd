@@ -123,6 +123,8 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   // It is limited by the server's ClientLimits (clients that connected to us).
   bool limited() const { return limited_; }
   bool closed() const { return closed_.load(std::memory_order_relaxed); }
+  // The socket has taken all that was queued (limited connections). Any thread.
+  bool all_sent() const { return !unsent_.load(std::memory_order_relaxed); }
   // From now on what is sent is on the socket when send() returns, as far as the
   // socket takes it, and not once the ready tasks have run: for other OSDs, which
   // then work while we go on (a write's copies, before our own commit). From another
@@ -256,6 +258,7 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   ClientBudget::Waiter share_wait_;
   std::unique_ptr<rt::Event> room_;         // reading waits for this: too much queued
   size_t counted_ = 0;                      // of outq_, in srv_.queued_
+  std::atomic<bool> unsent_{false};         // outq_ was not empty then
   struct QueuedNotify {
     uint64_t end, bytes;  // end: by stream_.sent()
   };

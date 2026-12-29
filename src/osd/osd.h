@@ -216,8 +216,19 @@ class Osd {
   bool logs_may_grow() const;
   // How long a client is waited for that may send writes again; 0: not at all.
   rt::Clock::duration resent_wait() const { return cfg_.resent_entries ? cfg_.resent_wait : rt::Clock::duration(0); }
-  // The entries that a PG holds for that change by `by`; false: all together are too many.
-  bool holds_entries(int64_t by) { return (sh_.held_entries += by) <= cfg_.resent_entries; }
+  // The entries that a PG holds for that change by `by`.
+  void holds_entries(int64_t by) { sh_.held_entries += by; }
+  // All together, with that of the next write, are so many too many.
+  uint64_t too_many_held() const {
+    const uint64_t n = sh_.held_entries + 1;
+    return n > cfg_.resent_entries ? n - cfg_.resent_entries : 0;
+  }
+  // A client still has to keep a write of its that was dropped: it was told to, or we had no room.
+  bool still_kept(spg_t pgid, const std::shared_ptr<net::Msgr2Conn>& c, const hobject_t& head, ceph_tid_t tid) const {
+    const auto d = dropped_.find(pgid);
+    return backoffs_.blocks(c.get(), pgid, head) || (d != dropped_.end() && d->second.marked(head, c, tid));
+  }
+  bool refuses(const net::Msgr2Conn& c) const { return c.fence && map_ && c.fence->listed(*map_); }
   // By its map of epoch e a client holds back writes to the PG.
   bool pauses_writes(spg_t pgid, epoch_t e) const;
   size_t pg_count() const { return pgs_.size(); }

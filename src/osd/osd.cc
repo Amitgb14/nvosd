@@ -1909,15 +1909,19 @@ bool Osd::tell_to_wait(std::shared_ptr<net::Msgr2Conn> c, spg_t pgid, hobject_t 
     return from == c.get() && b.contains(o.get_spg(), o.get_hobj().get_head());
   };
   accepted_.told_to_keep(c->fence.get(), [&](const MOSDOp& o) { return keeps(c.get(), o); });
+  PG* pg = find_pg(pgid);
+  if (pg) pg->told_to_keep(c, [&](const hobject_t& o) { return b.contains(pgid, o); });
+  auto note = [&](const MOSDOp& o) {
+    if (pg) pg->write_dropped(o, c);
+  };
   if (auto it = held_.find(pgid); it != held_.end())
     hand_back(it->second,
               [&](const HeldOp& o) {
-                if (!keeps(o.conn.get(), *o.op)) return false;
-                if (PG* pg = find_pg(pgid)) pg->write_dropped(*o.op, o.conn);
-                return true;
+                return keeps(o.conn.get(), *o.op) && (note(*o.op), true);
               },
               [&](const HeldOp& o) { refuse_op(*o.conn, *o.op, -EBLOCKLISTED, "blocklisted"); });
-  drop_held(keeps);  // those that wait for a map: none is fenced yet
+  // Those that wait for a map: none is fenced yet.
+  drop_held([&](const net::Msgr2Conn* from, const MOSDOp& o) { return keeps(from, o) && (note(o), true); });
   return true;
 }
 
@@ -2439,6 +2443,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     OPTRACE(op, "no pg at execute");
     co_return;
   }
+  bool is_write = false;  // by the ops, not the message's flags
   bool answered = false;  // the connection was open when the answer went to it
   auto reply = [&](int r, eversion_t v, version_t uv) {
     ++stats_.ops;
@@ -2449,6 +2454,12 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     m->set_reply_versions(v, uv);
     answered = answered || !c->closed();
     c->send(std::move(m), net::answered(*op));
+    if (is_write)
+      if (PG* now = find_pg(spg)) now->write_answered(*op, c, true);
+  };
+  // It is dropped here, and its client sends it again.
+  auto note_dropped = [&] {
+    if (PG* now = find_pg(spg)) now->write_dropped(*op, c);
   };
   if (!op_in_pg(*map_, *op)) {
     ++stats_.misdirected;
@@ -2457,7 +2468,6 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     co_return;
   }
   // May the client do this? Before anything it could learn from or change.
-  bool is_write = false;  // by the ops, not the message's flags
   if (int r = check_op_caps(c->osd_caps.get(), *map_, *op, c->peer_addr(),
                             [this](const std::string& cls, const std::string& method, bool* allowed) {
                               return method_flags(cls, method, allowed);
@@ -2490,7 +2500,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     ++stats_.failsafe_drops;
     say_full();
     drop_write(spg, oid, c, *op);
-    pg->write_dropped(*op, c);
+    note_dropped();
     OPTRACE(op, "dropped: store failsafe full");
     co_return;
   }
@@ -2550,7 +2560,6 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
       co_return;
     }
     reply(d.rc, d.v, d.uv);
-    if (PG* now = find_pg(spg)) now->write_answered(*op, c, true);
     // Its watches, if it was cancelled before they took effect.
     if (const auto on = store_->lookup(oid); d.rc == 0 && !accepted->stopped() && on && !is_whiteout(on))
       watches_->apply_logged(*op, oid, cct_->_conf->osd_client_watch_timeout, c, answered);
@@ -2563,7 +2572,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   const epoch_t interval = pg->ps().get_info().history.same_interval_since;
   auto& held = held_[spg];  // only until the first wait: the PG may go
   const auto logged = find_logged(pg);
-  if (is_write) pg->write_looked_up(*op, logged.has_value());
+  if (is_write) pg->write_looked_up(*op, c, logged ? &logged->v : nullptr);
   if (auto d = logged) {
     held.begin(began.r);
     co_await answer_logged(pg, *d);
@@ -2658,6 +2667,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // has sent the other, which would then run though the client heard that it failed.
   if (accepted->sent_again) {
     unlock_obj(oid, l);
+    note_dropped();
     OPTRACE(op, "dropped: the client was told to keep it while it waited");
     co_return;
   }
@@ -2668,6 +2678,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     unlock_obj(oid, l);
     if (resent) {
       ++stats_.failsafe_drops;
+      note_dropped();
       OPTRACE(op, "dropped: after one without room");
     } else {
       reply(-ENOSPC, eversion_t(), 0);
@@ -2744,6 +2755,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // answer that it failed, as above, and no mark: all behind it are kept, too.
   if (accepted->sent_again && (r < 0 || got != Room::kYes)) {
     unlock_obj(oid, l);
+    note_dropped();
     OPTRACE(op, "dropped: failed (" << r << "), and the client was told to keep it");
     co_return;
   }
@@ -2761,6 +2773,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
       ++stats_.failsafe_drops;
       OPTRACE(op, "dropped: no room");
       drop_write(spg, oid, c, *op);
+      note_dropped();
       unlock_obj(oid, l);
       co_return;
     }
@@ -2828,8 +2841,8 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   if (l) unlock_obj(oid, l);
   if (!fanout) reply(r, v, uv);
   else ++stats_.ops;
-  if (w.writes && r >= 0)
-    if (PG* now = find_pg(spg)) now->write_answered(*op, c, !fanout);
+  if (fanout)
+    if (PG* now = find_pg(spg)) now->write_answered(*op, c, false);
   if (r >= 0 && w.ctx) {  // watch effects, after the reply (as Ceph orders them)
     if (w.info.existed && !w.ctx->exists) watches_->object_removed(oid);
     // Fenced off while its write committed: its watches are gone already.
@@ -2894,9 +2907,10 @@ uint64_t Osd::leave_free(bool quick) {
          pg_commits_.wanted();
 }
 
-// (The first as in PG::log_to_trim(); the second is what replicas say, and are asked for.)
+// (The first as in PG::log_to_trim(); the last is what replicas say, and are asked for. A PG log
+// that waits a little may wait only for shares to run out, as in report_loop().)
 bool Osd::logs_may_grow() const {
-  return store_->fullness() <= 0.8 && !pg_commits_.short_of_room() &&
+  return store_->fullness() <= 0.8 && !pg_commits_.short_of_room(kLogMayWait) &&
          room_share(*store_, nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio), pgs_.size()) >=
              kPeerWrite;
 }
@@ -2971,7 +2985,6 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
   for (;;) {
     *need = co_await store_->need(txn);  // (again after each wait: the tree changes)
     if (!(pg = find())) co_return done(Room::kYes);
-    pg->let_go_if_short();
     need->set_log(pg->log_to_trim());
     const Go go = need->frees() ? Go::kYes
                                 : pg->peers_have_room(oid, need->size(), dropped, &place, rt::Clock::now() - came);
