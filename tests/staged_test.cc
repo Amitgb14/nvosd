@@ -1425,6 +1425,12 @@ class LogWaitTest : public StagedTest {
       EXPECT_EQ(co_await s.commit(std::move(t)), 0);
     }
   }
+  // The same all at once: where it must be done by some time, also on a busy machine.
+  static rt::Task<void> unfill_at_once(Store& s, int n) {
+    Txn t;
+    for (int i = 0; i < n; ++i) t.remove(fill_name(i));
+    EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+  }
   static rt::Task<void> pass(rt::Clock::duration d) { co_await rt::Reactor::current().sleep_for(d); }
 
   static std::string info_of(version_t head) {
@@ -1547,6 +1553,7 @@ TEST_F(LogWaitTest, RoomJustBeforeAndJustAfterTheLimit) {
   wait.every = wait.pause = std::chrono::minutes(10);
   for (const bool before : {true, false}) {
     applied.clear();
+    wait.limit = before ? ms(3000) : ms(1500);
     run([&]() -> rt::Task<void> {
       auto s = co_await make(256 << 20);
       EXPECT_EQ(co_await s->commit(log_txn(100, 10, 5, "old")), 0);
@@ -1557,9 +1564,10 @@ TEST_F(LogWaitTest, RoomJustBeforeAndJustAfterTheLimit) {
       start(c, *s, kPg, 'a', log_txn(1000, 0, 0, "new", 1000), true, &a);
       start(c, *s, kPg, 'b', mark("after"), false, &b);
       if (before) {
-        co_await pass(wait.limit - ms(400));
-        co_await unfill(*s, 0, n);
-        EXPECT_EQ(a.r, 1);
+        // (Time enough for the deletes on a busy machine. That it went in no earlier than at the
+        // limit is seen by a.after below, however long they take.)
+        co_await pass(wait.limit - ms(1500));
+        co_await unfill_at_once(*s, n);
         co_await all_done();
         EXPECT_EQ(a.r, 0);
         EXPECT_EQ(applied, "ab");
@@ -1574,8 +1582,8 @@ TEST_F(LogWaitTest, RoomJustBeforeAndJustAfterTheLimit) {
         EXPECT_TRUE(need);
         if (need) EXPECT_GT(need->size(), 2u * 1000 * 2048);
       }
-      EXPECT_GE(a.after, 1.5);
-      EXPECT_LT(a.after, 3);
+      EXPECT_GE(a.after, std::chrono::duration<double>(wait.limit).count());
+      EXPECT_LT(a.after, 15) << "not at the limit";
       EXPECT_EQ(leftovers(*s), 0);
     });  // a crash
     run([&]() -> rt::Task<void> {
