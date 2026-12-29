@@ -34,36 +34,32 @@ bool is_pgmeta_obj(const hobject_t& o) { return o.pool >= 0 && o.oid.name.empty(
 // ------------------------------------------------------------ requests
 
 void PG::request_scrub(bool deep, bool repair) {
-  scrub_queued_ = true;
-  scrub_deep_queued_ = scrub_deep_queued_ || deep || repair;
-  scrub_repair_queued_ = scrub_repair_queued_ || repair;
+  if (!scrub_asked_) scrub_asked_ = osd_.next_scrub_request();  // (asked again: it keeps its place)
+  scrub_deep_asked_ = scrub_deep_asked_ || deep || repair;
+  scrub_repair_asked_ = scrub_repair_asked_ || repair;
 }
 
 bool PG::may_scrub_now(bool deep) const {
   return may_scrub(ps_.get_osdmap()->get_flags(), ps_.get_pgpool().info.get_flags(), deep);
 }
 
-bool PG::maybe_start_scrub(utime_t now) {
-  if (scrub_active_ || !ps_.is_primary() || !ps_.is_active() || !ps_.is_clean()) return false;
+std::optional<ScrubTurn> PG::scrub_turn(utime_t now) const {
+  if (scrub_active_ || !ps_.is_primary() || !ps_.is_active() || !ps_.is_clean()) return std::nullopt;
+  if (scrub_asked_)  // (then the flags do not matter)
+    return ScrubTurn{.deep = scrub_deep_asked_, .repair = scrub_repair_asked_, .asked = scrub_asked_};
   const auto& h = ps_.get_info().history;
-  auto* cct = osd_.cct();
-  bool deep = false, repair = false;
-  const bool asked = scrub_queued_;  // (then the flags do not matter)
-  if (asked) {
-    deep = scrub_deep_queued_;
-    repair = scrub_repair_queued_;
-  } else {
-    const auto kind = scrub_to_start(
-        ps_.get_osdmap()->get_flags(), ps_.get_pgpool().info.get_flags(),
-        double(now - h.last_deep_scrub_stamp) > cct->_conf->osd_deep_scrub_interval,
-        double(now - h.last_scrub_stamp) > cct->_conf->osd_scrub_min_interval);
-    if (!kind) return false;
-    deep = *kind;
-  }
-  scrub_queued_ = scrub_deep_queued_ = scrub_repair_queued_ = false;
+  const auto& conf = osd_.cct()->_conf;
+  return periodic_turn(ps_.get_osdmap()->get_flags(), ps_.get_pgpool().info.get_flags(),
+                       {h.last_deep_scrub_stamp, conf->osd_deep_scrub_interval},
+                       {h.last_scrub_stamp, conf->osd_scrub_min_interval}, scrub_tried_, now);
+}
+
+void PG::start_scrub(const ScrubTurn& t, utime_t now) {
+  scrub_asked_ = 0;
+  scrub_deep_asked_ = scrub_repair_asked_ = false;
+  scrub_tried_ = now;
   scrub_active_ = true;
-  rt::spawn(scrub_loop(deep, repair, asked));
-  return true;
+  rt::spawn(scrub_loop(t.deep, t.repair, t.asked != 0));
 }
 
 bool PG::scrub_blocks(const hobject_t& oid) const {
@@ -190,7 +186,8 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair, bool asked) {
     scrub_counts_.reset();
     end_scrub_range();
     ps_.state_clear(PG_STATE_SCRUBBING | PG_STATE_DEEP_SCRUB | PG_STATE_REPAIR);
-    if (!done) publish_stats_to_osd();
+    if (done) scrub_tried_ = utime_t();
+    else publish_stats_to_osd();
   };
 
   const pg_pool_t& pool = ps_.get_pgpool().info;

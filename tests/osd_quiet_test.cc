@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <random>
 
 #include "global/global_init.h"
 #include "messages/MOSDOp.h"
@@ -32,6 +33,7 @@ struct OsdTest {
     o.dispatch_op(std::move(c), std::move(m));
   }
   static net::Msgr2Server& server(Osd& o) { return *o.server_; }
+  static bool scrub(Osd& o, utime_t now) { return o.start_next_scrub(now); }
   static void trim(Osd& o) { rt::spawn(o.snap_trim_loop()); }
 };
 
@@ -301,21 +303,21 @@ TEST_F(QuietTest, PeriodicScrubs) {
       };
       const utime_t later = ceph_clock_now() + utime_t(100 * 86400, 0);  // (all are due then)
       set(true, true);
-      EXPECT_FALSE(the_pg()->maybe_start_scrub(later));
+      EXPECT_FALSE(OsdTest::scrub(*osd, later));
       EXPECT_TRUE(co_await scrub_ends());
       set(false, true);
       const utime_t deep = deep_scrubbed();
       utime_t before = scrubbed();
-      EXPECT_TRUE(the_pg()->maybe_start_scrub(later));  // the shallow one that is due, too
+      EXPECT_TRUE(OsdTest::scrub(*osd, later));  // the shallow one that is due, too
       EXPECT_TRUE(co_await scrub_ends());
       EXPECT_GT(scrubbed(), before);
       EXPECT_EQ(deep_scrubbed(), deep);
       set(true, false);
-      EXPECT_TRUE(the_pg()->maybe_start_scrub(later));  // noscrub is not for deep ones
+      EXPECT_TRUE(OsdTest::scrub(*osd, later));  // noscrub is not for deep ones
       EXPECT_TRUE(co_await scrub_ends());
       EXPECT_GT(deep_scrubbed(), deep);
       set(false, false);
-      EXPECT_TRUE(the_pg()->maybe_start_scrub(later));
+      EXPECT_TRUE(OsdTest::scrub(*osd, later));
       EXPECT_TRUE(co_await scrub_ends());
     }
   });
@@ -329,25 +331,271 @@ TEST_F(QuietTest, ScrubGivenUp) {
     const uint32_t both = CEPH_OSDMAP_NOSCRUB | CEPH_OSDMAP_NODEEP_SCRUB;
     const utime_t later = ceph_clock_now() + utime_t(100 * 86400, 0);
     utime_t before = scrubbed();
-    EXPECT_TRUE(the_pg()->maybe_start_scrub(later));
+    EXPECT_TRUE(OsdTest::scrub(*osd, later));
     flags(CEPH_OSDMAP_NODEEP_SCRUB);
     EXPECT_TRUE(co_await scrub_ends());
     EXPECT_EQ(scrubbed(), before);
     EXPECT_EQ(state().find("scrubbing"), std::string::npos) << state();
     co_await write(1);  // no chunk is left blocked
     flags(0);
-    EXPECT_TRUE(the_pg()->maybe_start_scrub(later));
+    EXPECT_TRUE(OsdTest::scrub(*osd, later));
     flags(CEPH_OSDMAP_NOSCRUB);  // (it is a deep one)
     EXPECT_TRUE(co_await scrub_ends());
     EXPECT_GT(scrubbed(), before);
     before = scrubbed();
     flags(both);
     the_pg()->request_scrub(false, false);
-    EXPECT_TRUE(the_pg()->maybe_start_scrub(ceph_clock_now()));
+    EXPECT_TRUE(OsdTest::scrub(*osd, ceph_clock_now()));
     flags(both);
     EXPECT_TRUE(co_await scrub_ends());
     EXPECT_GT(scrubbed(), before);
   });
+}
+
+// ---- which PG is scrubbed next
+
+// Six more PGs on osd.0 alone, clean; none is due by itself.
+class ScrubTurnsTest : public QuietTest {
+ protected:
+  static constexpr int kPgs = 6;
+  void with_pgs(std::function<rt::Task<void>()> f) {
+    run(1, [&, f]() -> rt::Task<void> {
+      const int64_t old = pg.pool(), pool = old + 1;
+      change([&](OSDMap::Incremental& i) {
+        pg_pool_t p = *map->get_pg_pool(old);
+        i.new_pools[old] = p;  // (its PG keeps out of this)
+        i.new_pools[old].flags |= pg_pool_t::FLAG_NOSCRUB | pg_pool_t::FLAG_NODEEP_SCRUB;
+        p.set_pg_num(kPgs);
+        p.set_pgp_num(kPgs);
+        i.new_pool_max = pool;
+        i.new_pools[pool] = p;
+        i.new_pool_names[pool] = "turns";
+      });
+      for (int i = 0; i < kPgs; ++i) {
+        pg = spg_t(pg_t(i, pool));
+        co_await create();
+        EXPECT_TRUE(co_await until([&] { return the_pg()->ps().is_clean(); })) << state();
+      }
+      hold(true);
+      co_await f();
+      hold(false);
+    });
+  }
+  // A write to each PG that does not end: a scrub that begins waits for it, and can be seen.
+  // (With all in memory it would be over at once.)
+  void hold(bool on) {
+    for (int i = 0; i < kPgs; ++i) {
+      const hobject_t o(object_t("held"), "", CEPH_NOSNAP, i, pg.pool(), "");
+      if (on) at(i)->write_started(o);
+      else at(i)->write_finished(o);
+    }
+  }
+  PG* at(int i) { return osd->find_pg(spg_t(pg_t(i, pg.pool()))); }
+  // Its last scrubs were so many days ago.
+  void ago(int i, double shallow, double deep = 0) {
+    const utime_t now = ceph_clock_now();
+    at(i)->ps().update_stats([&](pg_history_t& h, pg_stat_t&) {
+      h.last_scrub_stamp = now;
+      h.last_scrub_stamp -= shallow * 86400;
+      h.last_deep_scrub_stamp = now;
+      h.last_deep_scrub_stamp -= deep * 86400;
+      return false;
+    });
+  }
+  // Starts the next one: "PG", with "d" for a deep one and "r" for a repair, or "" if none began.
+  std::string begin() {
+    if (!OsdTest::scrub(*osd, ceph_clock_now())) return "";
+    std::string s;
+    for (int i = 0; i < kPgs; ++i) {
+      if (!at(i)->scrubbing()) continue;
+      const uint64_t st = at(i)->ps().get_state();
+      s += std::to_string(i) + (st & PG_STATE_REPAIR ? "r" : st & PG_STATE_DEEP_SCRUB ? "d" : "");
+    }
+    return s;
+  }
+  rt::Task<bool> ends() {
+    hold(false);
+    const bool all = co_await until([&] {
+      for (int i = 0; i < kPgs; ++i)
+        if (at(i)->scrubbing()) return false;
+      return true;
+    });
+    hold(true);
+    co_return all;
+  }
+  // The next n, each to its end.
+  rt::Task<std::string> next(int n) {
+    std::string all;
+    for (int i = 0; i < n; ++i) {
+      all += (i ? " " : "") + begin();
+      EXPECT_TRUE(co_await ends());
+    }
+    co_return all;
+  }
+};
+
+TEST_F(ScrubTurnsTest, NoneIsDue) {
+  with_pgs([&]() -> rt::Task<void> {
+    EXPECT_EQ(begin(), "");
+    co_return;
+  });
+}
+
+// All are due, as after a long noscrub. What is asked for does not wait for them.
+TEST_F(ScrubTurnsTest, RequestsComeFirst) {
+  with_pgs([&]() -> rt::Task<void> {
+    for (int i = 0; i < kPgs; ++i) ago(i, 30 - i);
+    at(5)->request_scrub(false, false);
+    at(3)->request_scrub(true, false);
+    at(4)->request_scrub(true, true);
+    at(2)->request_scrub(true, true);
+    EXPECT_EQ(co_await next(7), "4r 2r 5 3d 0 1 ");
+  });
+}
+
+// Asked for again: it keeps its place, and the most that was asked for is done, once.
+TEST_F(ScrubTurnsTest, AskedAgain) {
+  with_pgs([&]() -> rt::Task<void> {
+    at(5)->request_scrub(false, false);
+    at(1)->request_scrub(false, false);
+    at(5)->request_scrub(true, false);
+    at(5)->request_scrub(false, false);
+    EXPECT_EQ(co_await next(3), "5d 1 ");
+    at(1)->request_scrub(false, false);
+    at(2)->request_scrub(false, false);
+    at(2)->request_scrub(true, true);
+    EXPECT_EQ(co_await next(3), "2r 1 ");
+    // While one of the same PG runs: another one after it.
+    at(4)->request_scrub(false, false);
+    EXPECT_EQ(begin(), "4");
+    at(4)->request_scrub(false, false);
+    EXPECT_EQ(begin(), "");
+    EXPECT_TRUE(co_await ends());
+    EXPECT_EQ(co_await next(2), "4 ");
+  });
+}
+
+// A request whose PG is not clean waits, and holds nobody up; then it is the next.
+TEST_F(ScrubTurnsTest, ARequestThatCannotStart) {
+  with_pgs([&]() -> rt::Task<void> {
+    for (int i = 1; i < 4; ++i) ago(i, 30 - i);
+    at(0)->request_scrub(true, true);
+    at(5)->request_scrub(false, false);
+    at(0)->ps().state_clear(PG_STATE_CLEAN);
+    EXPECT_EQ(co_await next(2), "5 1");
+    at(0)->ps().state_set(PG_STATE_CLEAN);
+    EXPECT_EQ(co_await next(3), "0r 2 3");
+  });
+}
+
+TEST_F(ScrubTurnsTest, LongestDueFirst) {
+  with_pgs([&]() -> rt::Task<void> {
+    // (A day for a shallow one, a week for a deep one.)
+    ago(0, 2);
+    ago(1, 5);
+    ago(2, 0, 10);   // deep, due for 3 days
+    ago(3, 0.5, 6);  // not due
+    ago(4, 3, 8);    // deep for one day, shallow for two: one deep scrub is for both
+    ago(5, 5.5);
+    EXPECT_EQ(co_await next(6), "5 1 2d 4d 0 ");
+  });
+}
+
+// What a flag holds back gives no PG an earlier turn.
+TEST_F(ScrubTurnsTest, LongestDueUnderAFlag) {
+  with_pgs([&]() -> rt::Task<void> {
+    ago(0, 2, 100);
+    ago(1, 3);
+    ago(2, 50, 8);
+    flags(CEPH_OSDMAP_NODEEP_SCRUB);
+    EXPECT_EQ(co_await next(4), "2 1 0 ");
+    ago(2, 50, 8);
+    flags(CEPH_OSDMAP_NOSCRUB);
+    EXPECT_EQ(co_await next(3), "0d 2d ");
+  });
+}
+
+// More are due than there is time for: here all of them always are.
+TEST_F(ScrubTurnsTest, AllGetTheirTurn) {
+  with_pgs([&]() -> rt::Task<void> {
+    const std::string was = std::to_string(g_ctx->_conf.get_val<double>("osd_scrub_min_interval"));
+    g_ctx->_conf.set_val_or_die("osd_scrub_min_interval", "0");
+    g_ctx->_conf.apply_changes(nullptr);
+    for (int i = 0; i < kPgs; ++i) ago(i, 1 + 0.1 * i);
+    EXPECT_EQ(co_await next(13), "5 4 3 2 1 0 5 4 3 2 1 0 5");
+    g_ctx->_conf.set_val_or_die("osd_scrub_min_interval", was);
+    g_ctx->_conf.apply_changes(nullptr);
+  });
+}
+
+// One that is given up is still due since long ago, and yet it had its turn.
+TEST_F(ScrubTurnsTest, GivenUpIsNotNextAgain) {
+  with_pgs([&]() -> rt::Task<void> {
+    pg = spg_t(pg_t(0, pg.pool()));
+    names.clear();
+    for (int i = 0; i < 130; ++i) co_await write(i);  // (a chunk is 64, and the flag is looked at before each)
+    ago(0, 100);
+    ago(1, 3);
+    ago(2, 2);
+    EXPECT_EQ(begin(), "0");
+    flags(CEPH_OSDMAP_NOSCRUB);
+    EXPECT_TRUE(co_await ends());
+    EXPECT_EQ(begin(), "");
+    flags(0);
+    EXPECT_EQ(co_await next(4), "1 2 0 ");
+  });
+}
+
+// The rule alone, with times of its own.
+TEST(ScrubTurn, Periodic) {
+  const utime_t now(1'000'000, 0);
+  auto turn = [&](double deep_age, double age, double tried_age = 900'000) {
+    auto at = [&](double a) { return utime_t(uint32_t(1'000'000 - a), 0); };
+    return periodic_turn(0, 0, {at(deep_age), 700}, {at(age), 100}, at(tried_age), now);
+  };
+  EXPECT_FALSE(turn(700, 100));  // at the interval: not yet
+  EXPECT_EQ(turn(700, 101)->late, 1);
+  EXPECT_FALSE(turn(700, 101)->deep);
+  EXPECT_EQ(turn(702, 101)->late, 2);
+  EXPECT_TRUE(turn(702, 101)->deep);
+  EXPECT_EQ(turn(710, 300, 5)->late, 5);
+  EXPECT_EQ(turn(710, 300, -5)->late, 0);    // the clock was set back since
+  EXPECT_EQ(turn(0, -50)->late, 0);          // a stamp in the future: due, and behind the others
+  EXPECT_EQ(turn(900, -50)->late, 200);
+}
+
+// Any PG that is due begins before each of the others began twice, also if scrubs are given up.
+TEST(ScrubTurn, NobodyWaitsForever) {
+  std::mt19937 rng(150);
+  for (int round = 0; round < 200; ++round) {
+    struct P { utime_t deep, shallow, tried; int passed = 0; };
+    const int n = 1 + rng() % 40;
+    const double interval = rng() % 60, deep_interval = interval * (1 + rng() % 7);
+    std::vector<P> pgs(n);
+    utime_t now(1'000'000, 0);
+    for (auto& p : pgs) p.deep = p.shallow = utime_t(1'000'000 - rng() % 1000, 0);
+    for (int step = 0; step < 500; ++step, now += 1.0) {
+      std::optional<ScrubTurn> best;
+      int who = -1;
+      std::vector<int> due;
+      for (int i = 0; i < n; ++i) {
+        auto& p = pgs[i];
+        const auto t = periodic_turn(0, 0, {p.deep, deep_interval}, {p.shallow, interval}, p.tried, now);
+        if (!t) continue;
+        due.push_back(i);
+        if (!best || t->before(*best)) best = t, who = i;
+      }
+      if (!best) continue;
+      for (int i : due) ASSERT_LE(pgs[i].passed += i != who, n) << "PG " << i << " of " << n << ", round " << round;
+      auto& p = pgs[who];
+      p.passed = 0;
+      p.tried = now;
+      if (rng() % 4 == 0) continue;  // given up
+      p.tried = utime_t();
+      p.shallow = now;
+      if (best->deep) p.deep = now;
+    }
+  }
 }
 
 // ---- snapshots

@@ -998,19 +998,26 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
   co_return damaged == 0;  // (the snapshots are marked purged with no wait after this)
 }
 
-// Scrubs: one at a time on this OSD; queued requests first, then PGs whose
-// scrub is due.
+// Scrubs: one at a time on this core, and at most one begins each second.
 rt::Task<void> Osd::scrub_sched_loop() {
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(1));
-    if (!up_ || stopping_) continue;
-    bool busy = false;
-    for (auto& [id, pg] : pgs_) busy = busy || pg->scrubbing();
-    if (busy) continue;
-    utime_t now = ceph_clock_now();
-    for (auto& [id, pg] : pgs_)
-      if (pg->maybe_start_scrub(now)) break;
+    if (up_ && !stopping_) start_next_scrub(ceph_clock_now());
   }
+}
+
+bool Osd::start_next_scrub(utime_t now) {
+  PG* next = nullptr;
+  ScrubTurn first;
+  for (auto& [id, pg] : pgs_) {
+    if (pg->scrubbing()) return false;
+    if (const auto t = pg->scrub_turn(now); t && (!next || t->before(first))) {
+      next = pg.get();
+      first = *t;
+    }
+  }
+  if (next) next->start_scrub(first, now);
+  return next != nullptr;
 }
 
 rt::Task<void> Osd::watch_sweep_loop() {

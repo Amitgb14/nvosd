@@ -40,6 +40,7 @@
 #include "osd/pull.h"
 #include "osd/read_repair.h"
 #include "osd/replies.h"
+#include "osd/scrub_turn.h"
 #include "osd/unfound.h"
 #include "rt/sync.h"
 #include "rt/task.h"
@@ -229,9 +230,10 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // Queue a scrub (ceph pg scrub/deep-scrub/repair); it starts when the
   // PG is active+clean.
   void request_scrub(bool deep, bool repair);
-  // Start a queued or due scrub (osd_scrub_min_interval,
-  // osd_deep_scrub_interval); true if one started.
-  bool maybe_start_scrub(utime_t now);
+  // The scrub that could start now: one that was asked for, or one that is due
+  // (osd_scrub_min_interval, osd_deep_scrub_interval). The OSD chooses among its PGs.
+  std::optional<ScrubTurn> scrub_turn(utime_t now) const;
+  void start_scrub(const ScrubTurn& t, utime_t now);
   bool scrubbing() const { return scrub_active_; }
   // Recovery or backfill waits, as the cluster's flags hold it back.
   bool held_back() const { return gate_.waited_at(); }
@@ -486,7 +488,9 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   bool scrub_active_ = false;
   // Those it has passed, with what writes changed since; only while it counts.
   std::optional<ObjectCount> scrub_counts_;
-  bool scrub_queued_ = false, scrub_deep_queued_ = false, scrub_repair_queued_ = false;
+  uint64_t scrub_asked_ = 0;                        // the request's number; 0: none waits
+  bool scrub_deep_asked_ = false, scrub_repair_asked_ = false;
+  utime_t scrub_tried_;                             // when one began that did not end; else zero
   hobject_t scrub_begin_, scrub_end_;               // the chunk writes wait for
   std::shared_ptr<rt::Event> scrub_range_done_;     // set: the chunk is done
   bool scrub_draining_ = false;                     // still waiting for the chunk's writes
