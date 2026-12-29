@@ -293,6 +293,37 @@ rt::Task<int> MapStore::put_full(epoch_t e, ceph::bufferlist bytes) {
   co_return r;
 }
 
+rt::Task<int> MapStore::get(bool full, epoch_t e, ceph::bufferlist* out) {
+  using ceph::decode;
+  const auto it = of(full).find(e);
+  if (it == of(full).end() || it->second.form == kOld) co_return -ENOENT;
+  if (it->second.form != kInline) co_return co_await read(full, e, out);
+  const Entry en = it->second;  // (it may be trimmed meanwhile)
+  ceph::bufferlist v;
+  bool there = false;
+  co_await store_.read_index([&] {
+    v.clear();
+    const auto on = store_.lookup(kDir);
+    there = on && store_.omap_get(*on, key(full, e), &v);
+  });
+  if (!there) co_return -ENOENT;
+  out->clear();
+  try {
+    auto p = v.cbegin();
+    uint8_t form;
+    uint32_t len, crc;
+    DECODE_START(1, p);
+    decode(form, p);
+    decode(len, p);
+    decode(crc, p);
+    decode(*out, p);
+    DECODE_FINISH(p);
+  } catch (const ceph::buffer::error&) {
+    co_return -EIO;
+  }
+  co_return out->length() == en.len && out->crc32c(-1) == en.crc ? 0 : -EIO;
+}
+
 rt::Task<int> MapStore::read(bool full, epoch_t e, ceph::bufferlist* out) {
   using ceph::decode;
   const Entry en = of(full).at(e);

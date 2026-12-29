@@ -14,6 +14,10 @@
 #             without a break, each up to a random moment (later changes would
 #             hide what the backfill got wrong); then a deep scrub compares all
 #             copies
+#   limit     what the PGs hold for clients that may send writes again, as by default:
+#             an OSD that missed more than the usual log, but no more than that, recovers
+#             from the log; then one PG gets more writes than the OSD may hold, and is
+#             backfilled
 #   crash     SIGKILL of an OSD during writes; then SIGKILL of a recovery
 #             source while another OSD recovers from it
 #   outage    SIGKILL of all OSDs at once during writes: they come up again
@@ -52,12 +56,15 @@
 #             and the default of 2 would leave it up in the map for ever. The
 #             cluster's own setting is put back, also after a failure.
 # The OSDs run with a 20-entry PG log during the check (so backfill is
-# reachable) and are restarted with their usual settings at the end.
+# reachable; in `backfill` and `readerr` they also hold no more of it for clients
+# that may send writes again) and are restarted with their usual settings at the end.
 # M4_CUT=N: the OSDs cut the connections between them, at both ends, one in N
 # times that they read or write one (nvosd-osd --inject-socket-failures), in
 # whatever part runs: during peering, writes, recovery, backfill and scrub. 100
 # is a cut every second or so. Default 0: never.
-#   scripts/m4-check.sh [recovery|backfill|crash|outage|scrub|readerr|read|absent|resend|thrash|all]   (default all)
+# M4_LONG=1: names of objects and xattrs as long as Ceph allows, and omap keys of
+# 2.5 KB, alike but for their ends (#182).
+#   scripts/m4-check.sh [recovery|backfill|limit|crash|outage|scrub|readerr|read|absent|resend|thrash|all]   (default all)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
@@ -67,6 +74,7 @@ SMALL=(--osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim
 M4_CUT=${M4_CUT:-0} cuts=0
 [[ $M4_CUT =~ ^[0-9]+$ ]] || { echo "M4_CUT must be a number"; exit 1; }
 ((10#$M4_CUT == 0)) || SMALL+=(--inject-socket-failures "$M4_CUT")
+USUAL=("${SMALL[@]}")
 count_cuts() {  # of osd.$1 since its start (which empties the log)
   local n
   n=$(grep -c "^cut the connection" "build/osd$1.log" 2>/dev/null || true)
@@ -98,6 +106,15 @@ start() {
   local id=$1
   shift
   scripts/test-cluster.sh nvosd-start "$id" "${BASE[@]}" "$@" >/dev/null || fail "osd.$id start"
+}
+# Nothing held for clients that are gone (--resent-log-entries), or usual: while a PG holds
+# entries for them, an OSD that comes back recovers from the log, and needs no backfill.
+hold() {
+  local o
+  SMALL=("${USUAL[@]}")
+  [[ $1 == usual ]] || SMALL+=(--resent-log-entries 0)
+  for o in "${OSDS[@]}"; do stop "$o"; start_small "$o"; done
+  wait_clean || fail "not clean after a restart of all"
 }
 start_small() { local id=$1; shift; start "$id" "${SMALL[@]}" "$@"; }
 wait_clean() {
@@ -326,9 +343,9 @@ c osd pool set $POOL min_size 1 >/dev/null
 for o in "${OSDS[@]}"; do stop "$o"; start_small "$o"; done
 wait_clean || fail "cluster not clean at start"
 podman exec nvosd-mon rm -f /tmp/m4.json
-D seed 300 >/dev/null || fail seed
+D seed 300 ${M4_LONG:+long} >/dev/null || fail seed
 D verify >/dev/null || fail "seed verify"
-ok "seeded 300 objects"
+ok "seeded 300 objects${M4_LONG:+ with long names and keys}"
 
 k=0
 if [[ $WHAT == all || $WHAT == recovery ]]; then
@@ -339,11 +356,39 @@ if [[ $WHAT == all || $WHAT == recovery ]]; then
   done
 fi
 if [[ $WHAT == all || $WHAT == backfill ]]; then
+  hold nothing
   for v in "${OSDS[@]}"; do
     k=$((k + 1))
     round "$v" 800 - "r$k" backfill
     ok "backfill of osd.$v"
   done
+  hold usual
+fi
+if [[ $WHAT == all || $WHAT == limit ]]; then
+  pg="$(pool_id).0"
+  read -r prim r1 r2 < <(c pg map "$pg" | sed 's/.*acting \[\([0-9]*\),\([0-9]*\),\([0-9]*\)\].*/\1 \2 \3/')
+  stop "$r1"
+  old=$(backfills "$prim" "$r2")
+  D mutate 600 >/dev/null || fail "writes while osd.$r1 down"
+  start_small "$r1"
+  wait_clean || fail "osd.$r1 did not recover"
+  [[ $(backfills "${OSDS[@]}") == "$old" ]] || fail "a backfill ran, though the log was held"
+  ok "osd.$r1 recovers from a log that is held"
+  stop "$r1"
+  read -r -a names < <(podman exec nvosd-mon python3 -I -c '
+import json; print(*sorted(json.load(open("/tmp/m4.json"))["objs"]))' | tr ' ' '\n' | in_pg | tr '\n' ' ') || true
+  [[ ${#names[@]} -gt 0 ]] || fail "no objects in $pg"
+  # (Held are 40000 at most, or by the room in the stores less.)
+  D flood 45000 "${names[@]}" || fail "many writes while osd.$r1 down"
+  grep -E "^pg $pg: trims log entries .*(the OSD holds too many|store( here)? is short of room)" "build/osd$prim.log" | sed 's/^/     /' | grep . || fail "osd.$prim did not reach its limit"
+  start_small "$r1"
+  wait_clean || fail "osd.$r1 did not recover"
+  grep -h "^pg $pg: backfill done" "build/osd$prim.log" | sed 's/^/     /' | grep . || fail "no backfill of $pg ran"
+  scrub_pool || fail "deep scrub after the backfill of $pg"
+  read -r e i < <(scrub_errors)
+  [[ $e == 0 && $i == 0 ]] || fail "copies differ after the backfill of $pg: $e errors, $i PGs"
+  for v in "${OSDS[@]}"; do verify_alone "$v"; done
+  ok "backfill of a PG with more writes than an OSD holds"
 fi
 if [[ $WHAT == all || $WHAT == crash ]]; then
   # SIGKILL during writes: the writes go on with the other two.
@@ -474,6 +519,7 @@ if [[ $WHAT == all || $WHAT == scrub ]]; then
   ok "repair"
 fi
 if [[ $WHAT == all || $WHAT == readerr ]]; then
+  hold nothing
   pg="$(pool_id).0"
   read -r prim r1 r2 < <(c pg map "$pg" | sed 's/.*acting \[\([0-9]*\),\([0-9]*\),\([0-9]*\)\].*/\1 \2 \3/')
   # Rot the data of every head of the PG that has some on osd.$1 (stopped).
@@ -555,6 +601,7 @@ if [[ $WHAT == all || $WHAT == readerr ]]; then
   scrub_pool repair || fail "repair did not finish"
   for v in "$r1" "$prim"; do verify_alone "$v"; done
   ok "no copy counts as recovered while none can be read"
+  hold usual
 fi
 
 if [[ $WHAT == all || $WHAT == read ]]; then

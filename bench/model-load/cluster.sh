@@ -3,7 +3,6 @@
 # and a small BlueStore one (class "meta") for the metadata of S3, the same for all; then runs FILE (bash, with the
 # functions below), and takes all of it away again. No root. From run.sh; needs what prepare.sh makes.
 #   SIZE  GiB of the store (9), CORES of nvosd-osd (4), WORK (build/model-load), MIN_FREE GiB that must stay free (20)
-#   SHIM=0 CLASSES=0: without cls_shim.cc, and with the object classes of our own build only
 set -uo pipefail
 H=$(cd "$(dirname "$0")" && pwd) n=${PREFIX:-nvload}; . $H/env.sh; B=$WORK
 LABEL=$1 STORE=${1%-no-poll} FILE=$(readlink -f "$2") SIZE=${SIZE:-9} CORES=${CORES:-4} RGWPORT=${RGWPORT:-23180}; OSDARGS=; [[ $1 != *-no-poll ]] || OSDARGS=--no-poll
@@ -12,7 +11,6 @@ g=$(df --output=avail -BG $R/build | tail -1 | tr -dc 0-9); ((g >= ${MIN_FREE:-2
 lock_work; mkdir -p $B/lane/build/nvosd/tools && cd -P $B/lane || exit 1
 rm -rf scripts; cp -r $R/scripts scripts; [[ -e build/nvosd/tools/osd ]] || ln -s $R/build/nvosd/tools/osd build/nvosd/tools/osd
 sed -i "s/nvosd-mon/$n-mon/g; s/nvosd-mgr/$n-mgr/g; s/nvosd-osd\\\$/$n-osd\\\$/g; s/\\^nvosd-(/^$n-(/g; s/== nvosd-osd\\*/== $n-osd*/; s/nvosd=1/$n=1/g" scripts/*
-[[ ${SHIM:-1} == 0 ]] || { printf '#!/bin/bash\nLD_PRELOAD=%s exec %s "$@"\n' $B/cls_shim.so $R/build/nvosd/tools/osd/nvosd-osd >$B/osd-shim.sh; chmod +x $B/osd-shim.sh; export NVOSD_OSD=$B/osd-shim.sh; }
 export MON_PORT=${MON_PORT:-23140}; tc=T D=$PWD/build/cluster
 export NVOSD_CLUSTER=$D IMAGE=$IMG   # not the ones of the caller
 T() { ( close_fds; exec scripts/test-cluster.sh "$@" ); }
@@ -51,7 +49,6 @@ mkdir -p $D/ceph-run; crush() { c osd crush rm-device-class $1; c osd crush set-
 meta=$($tc bluestore-create 3 | tail -1); $tc bluestore-start $meta nosync >/dev/null || exit 1; crush $meta meta >/dev/null 2>&1
 if [[ $STORE == nvosd ]]; then
   id=$($tc create-osd); build/nvosd/tools/osd/nvosd-osd --osd-data $D/osd/$id --mkfs --size $SIZE --cores $CORES >/dev/null || exit 1
-  [[ ${CLASSES:-1} == 0 ]] || printf '[osd.%s]\nosd_class_dir = %s\n' $id $B/classes >>$D/etc/ceph.conf
   $tc nvosd-start $id $OSDARGS >/dev/null || exit 1; c osd crush add osd.$id 0.01 host=$(hostname -s) root=default >/dev/null 2>&1
 else id=$($tc bluestore-create $SIZE | tail -1); $tc bluestore-start $id nosync >/dev/null || exit 1; fi
 crush $id data >/dev/null 2>&1

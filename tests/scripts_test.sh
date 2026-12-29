@@ -765,6 +765,26 @@ t_flags_check_no_answer_is_no_change() {
   answer=$(pg 4.0 t2); ! changed last_scrub_stamp "$old" || no "an answer without the pool's PGs counts as a change"
 }
 
+# Is something copied with nobackfill set? COUNTS: what the stores have, look by look ("-": no answer).
+t_flags_check_only_more_is_copying() {
+  eval "$(sed -n '/^no_more() {/,/^}/p' "$R/scripts/flags-check.sh")"
+  declare -F no_more >/dev/null || { no "no no_more() in flags-check.sh"; return; }
+  local HOLD=5
+  stored() { local a; read -r a <"$ST/looks"; sed -i 1d "$ST/looks"; [[ $a != - ]] || return 1; echo "$a"; }
+  sleep() { :; }
+  looks() { tr ' ' '\n' <<<"$2" >"$ST/looks"; rc=0; no_more || rc=1; [[ $rc == "$1" ]] || no "$2: $rc, want $1"; }
+  looks 0 "5 5 5 5 5 5"
+  looks 0 "0 0 0 0 0 0"
+  looks 0 "61666 61651 61642 61642 61642 61642"  # as recorded: blocks that wait for a checkpoint are given back
+  looks 0 "5 5 5 5 5 4"
+  looks 1 "5 5 5 5 5 6"
+  looks 1 "5 6 6 6 6 6"
+  looks 1 "61666 61651 61655 61642 61642 61642"  # copied while others are given back: less in the end
+  looks 1 "- 5 5 5 5 5"
+  looks 1 "5 5 - 5 5 5"
+  looks 1 "5 5 5 5 5 -"
+}
+
 # Functions of stray-check.sh, in this shell (each case has one of its own).
 stray_functions() {
   local f
@@ -815,8 +835,8 @@ t_stray_again_quick_client_ends() {
 # ---- bench/model-load ----
 ml_setup() {
   W=$R/build/model-load C=$R/bench/model-load
-  mkdir -p "$R/bench" "$W"/{fuse,classes} "$ST/3B"; cp -r "$MODEL_LOAD" "$C"
-  touch "$W/cls_shim.so" "$W/classes/libcls_rbd.so"; cp "$top/bin/fuse" "$W/fuse/ceph-fuse"; cp "$top/bin/fuse" "$W/fuse/rbd-fuse"
+  mkdir -p "$R/bench" "$W/fuse" "$ST/3B"; cp -r "$MODEL_LOAD" "$C"
+  cp "$top/bin/fuse" "$W/fuse/ceph-fuse"; cp "$top/bin/fuse" "$W/fuse/rbd-fuse"
   cp "$top/bin/load-python" "$ST/py"; head -c 5000 /dev/zero >"$ST/3B/a.safetensors"; echo "${1:-true}" >"$ST/file"
 }
 ml() {  # in a process group of its own, as in a terminal, and with a lock that the caller holds
@@ -984,9 +1004,9 @@ t_model_load_image() {  # IMG is for all of Ceph
   ! grep "podman run" "$ST/calls" | grep -v example/ceph:x | grep . >&2 || no "runs another image"
 }
 t_model_load_prepare_not_ours() {
-  ml_setup; rm "$W/fuse/ceph-fuse" "$W/classes/libcls_rbd.so"; echo mine >"$W/classes/notes"; mkdir -p "$R/build/ceph"; touch "$R/build/ceph/CMakeCache.txt"
+  ml_setup; rm "$W/fuse/ceph-fuse"; echo mine >"$W/fuse/notes"; mkdir -p "$R/build/ceph"; touch "$R/build/ceph/CMakeCache.txt"
   ml "$C/prepare.sh"; expect 2 "a directory that is not from prepare.sh"
-  [[ -s $W/classes/notes && -e $W/fuse/rbd-fuse ]] || no "deleted it"
+  [[ -s $W/fuse/notes && -e $W/fuse/rbd-fuse ]] || no "deleted it"
 }
 
 # ---- bench/key-length ----

@@ -43,6 +43,18 @@ TEST(Dropped, ALaterWriteDoesNotPass) {
   EXPECT_TRUE(d.may_run("o", a, 6, 14));
 }
 
+TEST(Dropped, Marked) {
+  Dropped d;
+  const auto a = std::make_shared<Conn>(), b = std::make_shared<Conn>();
+  EXPECT_FALSE(d.marked("o", a, 5));
+  d.drop("o", a, 5, 10, 0, false);
+  EXPECT_TRUE(d.marked("o", a, 5));
+  EXPECT_FALSE(d.marked("o", a, 6));
+  EXPECT_FALSE(d.marked("o", b, 5));
+  EXPECT_FALSE(d.marked("p", a, 5));
+  EXPECT_TRUE(d.may_run("o", a, 5, 12));  // it is back
+  EXPECT_FALSE(d.marked("o", a, 5));
+}
 TEST(Dropped, AgainAndAgain) {
   Dropped d;
   const auto a = std::make_shared<Conn>();

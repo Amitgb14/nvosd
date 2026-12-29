@@ -57,6 +57,9 @@ inline rt::Task<int> note_short(store::Store& s, spg_t pg, store::Need need) {
   encode(need.held, b);
   encode(need.counts, b);
   encode(need.largest, b);
+  encode(need.longest, b);  // (from here on: since #182)
+  encode(need.longs, b);
+  encode(need.long_bytes, b);
   store::Txn t;
   t.omap_setkeys(short_note_oid(), {{stringify(pg), std::move(b)}});
   co_return co_await s.commit(std::move(t));
@@ -89,6 +92,11 @@ inline rt::Task<std::optional<store::Need>> noted_short(store::Store& s, std::st
           decode(n.counts, p);
           decode(n.largest, p);
         }
+        if (!p.end()) {
+          decode(n.longest, p);
+          decode(n.longs, p);
+          decode(n.long_bytes, p);
+        }
       } catch (const ceph::buffer::error&) {
         continue;  // (not one we know: does not keep the OSD down)
       }
@@ -102,6 +110,9 @@ inline rt::Task<std::optional<store::Need>> noted_short(store::Store& s, std::st
       all->held += n.held;
       all->counts += n.counts;
       all->largest = std::max(all->largest, n.largest);
+      all->longest = std::max(all->longest, n.longest);
+      all->longs += n.longs;
+      all->long_bytes += n.long_bytes;
     }
   });
   co_return all;
