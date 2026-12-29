@@ -2190,6 +2190,13 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       encode(bits, body);
     }
     encode(h.bits_crc, body);
+    if (h.root.known && opts.index_numbers) {  // (Builds from before these skip what is behind the last they know.)
+      encode(opts.index_number < 0 ? h.root.above : uint64_t(opts.index_number), body);
+      encode(h.root.wide, body);
+      encode(opts.index_number < 0 ? h.root.longest : uint64_t(opts.index_number), body);
+      encode(h.root.long_keys, body);
+      encode(h.root.keys_known, body);
+    }
     const uint64_t total = rt::align_up(8 + body.length());
     if (total + bits_pages(nblocks) * kBlock > sb.ckpt_size) co_return -ENOSPC;
     rt::AlignedBuf b(total);
@@ -2270,6 +2277,14 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         decode(h.colls[cid], p);
       }
       decode(h.bits_crc, p);
+      if (!p.end()) {
+        decode(h.root.above, p);
+        decode(h.root.wide, p);
+        decode(h.root.longest, p);
+        decode(h.root.long_keys, p);
+        decode(h.root.keys_known, p);
+        h.root.known = true;
+      }
       h.valid = true;
     } catch (const ceph::buffer::error&) {
     }
@@ -2969,9 +2984,11 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // (`wide` in Index::blocks_for()): those above the counts of shared blocks as well.
   uint64_t own(const Need& n = {}) const {
     if (!opts.keep_own) return 0;
-    // (The 7 that count_blocks_ has on top are in the 64.)
-    return (64 + own_counts) * own_wide(n);
+    return (one_object(n) + own_counts) * own_wide(n);
   }
+  // Without counts, by case 9: 64, or more with long keys in the tree. (With the 7 that
+  // count_blocks_ has on top.)
+  uint64_t one_object(const Need& n = {}) const { return std::max<uint64_t>(64, index.blocks_for(5, 512, n.longest) + 7); }
   uint64_t own_wide(const Need& n = {}) const {
     return 1 + std::max(index.largest(), n.largest / kBlock + 1) / 512;
   }
@@ -2983,7 +3000,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     const uint64_t free = nblocks - used_blocks;
     const uint64_t others = slack() / 2 + reserve() / 2 + index.blocks_needed() + inline_blocks;
     const uint64_t room = (free - std::min(free, others)) / own_wide();
-    own_counts = std::max(own_counts, std::min(nblocks / 420 + 4, room - std::min<uint64_t>(room, 64)));
+    own_counts = std::max(own_counts, std::min(nblocks / 420 + 4, room - std::min(room, one_object())));
   }
   static bool large(const Need& n) { return n.blocks || n.bytes > kSmallGrowth; }
   // `spare`: blocks that must be left on top.
@@ -3015,6 +3032,9 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     n.large += queued.large;
     n.held += queued.held;
     n.counts += queued.counts;
+    n.longest = std::max(n.longest, queued.longest);
+    n.longs += queued.longs;
+    n.long_bytes += queued.long_bytes;
     return have_room(n, more);
   }
   // What the commits that have not changed the index yet need.
@@ -3033,6 +3053,9 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       q.large += n.large - n_.large;
       q.held += n.held - n_.held;
       q.counts += n.counts - n_.counts;
+      q.longs += n.longs - n_.longs;
+      q.long_bytes += n.long_bytes - n_.long_bytes;
+      q.longest = q.keys || q.long_bytes ? std::max(q.longest, n.longest) : 0;  // (until none is queued)
       n_ = n;
     }
 
@@ -3080,6 +3103,11 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       if (omap(op) && op.kv.size() >= kWalk) n += index.leaves_of(index.find(op.oid).get(), op.kv);
     return n;
   }
+  static void put_key(Need* n, uint64_t size) {
+    n->longest = std::max(n->longest, size);
+    n->longs += Index::past_short(size) > 0;
+    n->long_bytes += Index::past_short(size);
+  }
   Need need_of(const Txn& txn, bool exact) const {
     Need n;
     const ghobject_t* last = nullptr;
@@ -3092,6 +3120,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         const bool again = last && *last == op.oid;
         OnodeRef on = exact ? index.find(op.oid) : nullptr;
         if (!again) {
+          put_key(&n, object_key_size(op.oid));
           written = on ? on->extent_bytes : 0;
           parted = on && on->segmented;
           held = exact ? index.unheld(op.oid, on.get()) : 0;
@@ -3135,6 +3164,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
           n.large += p;
         }
         if (op.kind == Txn::kOmapClear || op.kind == Txn::kOmapRmRange) n.keys += 2;
+        if (op.kind == Txn::kRename || op.kind == Txn::kClone || op.kind == Txn::kCloneRange) put_key(&n, object_key_size(op.oid2));
         if (op.kind == Txn::kRename) ++n.keys, ++n.large;  // the old name, and the new one
         last = &op.oid;
       }
@@ -3162,6 +3192,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       n.bytes += op.name.size() + (op.kind == Txn::kWrite ? kExtent * blocks_for(op.data.length()) : op.data.length());
       for (auto& [k, v] : op.kv) {
         n.bytes += k.size() + v.length();
+        put_key(&n, Index::kOmapKey + k.size());
         n.large += Index::large_pair(k.size(), v.length());
         n.largest = std::max<uint64_t>(n.largest, k.size() + v.length());
       }
@@ -3178,7 +3209,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // omap and extents. Reads the index.
   Need need_of_clones(const Txn& txn) const {
     Need n;
-    uint64_t keys = 0, bytes = 0, large = 0, counts = 0;  // that the transaction itself put before
+    uint64_t keys = 0, bytes = 0, large = 0, counts = 0, longs = 0, long_bytes = 0;  // that the transaction itself put before
     for (auto& op : txn.ops_) {
       if (op.kind == Txn::kClone || op.kind == Txn::kCloneRange) {
         const OnodeRef to = index.find(op.oid2);
@@ -3198,6 +3229,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
             index.omap_scan(*on, "", false, [&](std::string_view k, std::string_view v) {
               n.bytes += kPair + k.size() + v.size();
               ++n.pairs;
+              put_key(&n, Index::kOmapKey + k.size());
               n.large += Index::large_pair(k.size(), v.size());
               n.largest = std::max<uint64_t>(n.largest, k.size() + v.size());
               return true;
@@ -3208,6 +3240,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         n.bytes += bytes;
         n.large += large;
         n.counts += counts;
+        n.longs += longs;
+        n.long_bytes += long_bytes;  // (`longest` is in need_of())
       }
       if (op.kind == Txn::kWrite) counts += Index::kApart * (blocks_for(op.data.length()) + 1);  // (in pieces, all over the store)
       ++large;
@@ -3215,6 +3249,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       bytes += op.kind == Txn::kWrite ? 0 : op.data.length();
       for (auto& [k, v] : op.kv) {
         bytes += k.size() + v.length();
+        longs += Index::past_short(Index::kOmapKey + k.size()) > 0;
+        long_bytes += Index::past_short(Index::kOmapKey + k.size());
         large += Index::large_pair(k.size(), v.length());
       }
     }
@@ -3234,6 +3270,9 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     n->held += more.held;
     n->counts += more.counts;
     n->largest = std::max(n->largest, more.largest);
+    n->longest = std::max(n->longest, more.longest);
+    n->longs += more.longs;
+    n->long_bytes += more.long_bytes;
   }
   bool unsettled() const {
     return queued.keys || queued.blocks || index.dirty() || index.frozen() || !pending_free.empty() || !limbo.empty();
@@ -3896,7 +3935,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         problem("allocation " + std::to_string(e.alloc) + ": data does not match its crc32c");
       }
     };
-    // The tree's pages first: a damaged one would stop the rest.
+    // The tree's pages first: a damaged one would stop the rest. (Wrong numbers in the header do not.)
+    std::optional<Index::Numbers> counted;
     co_await index.check_pages(
         [&](const PageRef& p) {
           for (auto& [b, n] : p.runs) {
@@ -3904,8 +3944,9 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
             else see(b, n, "index page " + std::to_string(p.id));
           }
         },
-        problem);
-    if (r.errors == copy_errors) {
+        problem, &r.lone_pages, &counted);
+    const bool sound = r.errors == copy_errors + (counted ? counted->wrong : 0);
+    if (sound) {
       ghobject_t at;
       for (bool more = true; more;) {
         std::vector<std::pair<ghobject_t, OnodeRef>> batch;
@@ -4009,9 +4050,19 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       for (size_t i = 0; i < seen.size(); ++i) lost += uint64_t(std::popcount(bitmap[i] & ~seen[i]));
       if (lost && next_turn == turn.value()) problem(std::to_string(lost) + " blocks in use belong to nothing");
     }
+    // (Of a damaged tree nothing is written: the older header may name one that is whole.)
+    const bool numbers = repair && sound && counted && (counted->wrong || !index.root().keys_known);
+    if (numbers) {
+      auto l = lock_index();
+      index.set_numbers(*counted);
+    }
     rd.reset();
     ckpt_lock.unlock();
     bump();
+    if (numbers) {  // into the header
+      co_await checkpoint();
+      if (!failed) r.repaired += counted->wrong;
+    }
     if (repair && !keep_strays && !orphans.empty()) {
       // A few at a time: a full store has no room to change much of its index.
       for (size_t i = 0, n; i < orphans.size(); i += n) {
@@ -4965,6 +5016,7 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
     m.colls_tracked = ck.colls_tracked;
     m.meta_blocks = ck.root.blocks;
     m.index.set_blocks(m.nblocks);
+    m.index.set_most_levels(m.opts.index_levels);
     m.index.load(ck.root, ck.next_nid, ck.objects);
     if (rc = co_await m.index.check_root(); rc < 0) {
       *err = "corrupt index: cannot read its root page";
@@ -5349,9 +5401,13 @@ rt::Task<int> Store::admit(Need n) {
   }
 }
 double Store::fullness() const { return impl_->fullness(); }
+uint64_t Need::long_refs() const {
+  if (longest <= Index::kLongKey) return 0;
+  return Index::long_above(keys + large + bytes / (kBlock / 2), longs, Index::past_short(longest), long_bytes);
+}
 bool Store::could_fit(const Need& n) const {
   const Impl& m = *impl_;
-  return n.blocks + 2 * (n.keys + (n.counts + 4) / 5 + n.log_keys) + (n.bytes + n.log_bytes) / (kBlock / 2) + m.reserve() + m.spare() + m.own(n) < m.nblocks * 9 / 10;
+  return n.blocks + n.long_refs() + 2 * (n.keys + (n.counts + 4) / 5 + n.log_keys) + (n.bytes + n.log_bytes) / (kBlock / 2) + m.reserve() + m.spare() + m.own(n) < m.nblocks * 9 / 10;
 }
 std::shared_ptr<void> Store::announce(Need n) {
   if (n.blocks >= impl_->nblocks) return nullptr;
@@ -5403,6 +5459,13 @@ StoreStats Store::stats() const {
   s.kept_over = m.index.kept_over();
   s.data_bytes_used = (m.used_blocks - m.meta_blocks) * kBlock;
   s.index_bytes = m.meta_blocks * kBlock;
+  s.index_above = m.index.root().above;
+  s.index_wide = m.index.root().wide;
+  s.index_longest = m.index.root().longest;
+  s.index_known = m.index.root().known;
+  s.index_long_keys = m.index.root().long_keys;
+  s.index_keys_known = m.index.root().keys_known;
+  s.index_levels = m.index.root().levels;
   s.index_memory = m.changes_bytes() + m.index.cache_bytes();
   s.index_changes = m.changes_bytes();
   s.index_misses = m.index.page_misses();

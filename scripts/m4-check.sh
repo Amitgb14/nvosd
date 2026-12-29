@@ -62,6 +62,8 @@
 # times that they read or write one (nvosd-osd --inject-socket-failures), in
 # whatever part runs: during peering, writes, recovery, backfill and scrub. 100
 # is a cut every second or so. Default 0: never.
+# M4_LONG=1: names of objects and xattrs as long as Ceph allows, and omap keys of
+# 2.5 KB, alike but for their ends (#182).
 #   scripts/m4-check.sh [recovery|backfill|limit|crash|outage|scrub|readerr|read|absent|resend|thrash|all]   (default all)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -341,9 +343,9 @@ c osd pool set $POOL min_size 1 >/dev/null
 for o in "${OSDS[@]}"; do stop "$o"; start_small "$o"; done
 wait_clean || fail "cluster not clean at start"
 podman exec nvosd-mon rm -f /tmp/m4.json
-D seed 300 >/dev/null || fail seed
+D seed 300 ${M4_LONG:+long} >/dev/null || fail seed
 D verify >/dev/null || fail "seed verify"
-ok "seeded 300 objects"
+ok "seeded 300 objects${M4_LONG:+ with long names and keys}"
 
 k=0
 if [[ $WHAT == all || $WHAT == recovery ]]; then
