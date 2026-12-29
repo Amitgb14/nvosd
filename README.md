@@ -45,7 +45,7 @@ Builds since #146 count snapshots' clones, and the bytes that a clone does not s
 in the statistics of a pool, as `ceph-osd` does; older ones left them out. So after an
 upgrade a pool with snapshots shows more objects and bytes, once its PGs were scrubbed (once a
 day by default), and **can reach its quota (`max_objects`, `max_bytes`) earlier than before**:
-its writes are then refused. Before the upgrade compare `ceph osd pool get-quota POOL`
+then no more is written to it (clients wait). Before the upgrade compare `ceph osd pool get-quota POOL`
 with what its snapshots take (`rados listsnaps`), and raise the quota if it is close.
 
 ### Cores
