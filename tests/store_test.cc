@@ -6458,6 +6458,402 @@ struct NewObjects {
   }
 };
 
+// Filled to the brim by many at once, with deletes in between, a third deleted,
+// and filled again; dropped without a close each time. No checkpoint takes more
+// than was kept for its pages, what was acked is there, and a store at the brim
+// does not checkpoint for every commit.
+TEST_F(StoreTest, FilledToTheBrimByManyAtOnce) {
+  opts.log_size = 16 << 20;
+  opts.ckpt_slice_us = 0;
+  std::set<int> there;
+  int next = 0;
+  auto name = NewObjects::oid;
+  run([&]() -> rt::Task<void> { EXPECT_EQ(co_await Store::mkfs(path, 128 << 20, opts), 0); });
+  for (int round = 0; round < 3; ++round)
+    run([&]() -> rt::Task<void> {
+      std::mt19937 rng(round);
+      auto s = co_await open();
+      if (!s) co_return;
+      EXPECT_EQ(s->stats().objects, there.size());
+      for (int i : there) {
+        const std::string data = co_await read_all(*s, name(i));
+        if (data != std::string(4096, char('a' + i % 26))) ADD_FAILURE() << "object " << i;
+      }
+      co_await fsck_clean(*s);
+      bool full = false;
+      double fullest = 0;
+      rt::WaitGroup wg;
+      wg.add(16);
+      for (int c = 0; c < 16; ++c)
+        rt::spawn_fn([&]() -> rt::Task<void> {
+          while (!full) {
+            const bool del = rng() % 5 == 0 && !there.empty();
+            Txn t;
+            int i = next;
+            if (del) {
+              auto it = there.lower_bound(int(rng() % next));
+              i = it == there.end() ? *there.begin() : *it;
+              there.erase(i);
+              t.remove(name(i));
+            } else {
+              t = NewObjects::txn(next++);
+            }
+            const int rc = co_await s->commit(std::move(t));
+            fullest = std::max(fullest, s->fullness());
+            EXPECT_EQ(s->stats().ckpt_over, 0u);
+            if (rc == 0 && !del) there.insert(i);
+            if (rc == 0) continue;
+            EXPECT_EQ(rc, -ENOSPC);
+            EXPECT_FALSE(del) << "a delete was refused";
+            full = true;
+          }
+          wg.done();
+        });
+      co_await wg.wait();
+      EXPECT_GT(fullest, 0.95);
+      const auto before = s->stats();
+      int n = 0;
+      for (auto it = there.begin(); it != there.end();) {
+        if (n++ % 3) {
+          ++it;
+          continue;
+        }
+        Txn t;
+        t.remove(name(*it));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        it = there.erase(it);
+        if (::testing::Test::HasFailure()) co_return;
+      }
+      const auto st = s->stats();
+      std::cout << "round " << round << ": " << n << " objects at the brim (" << fullest << "), " << before.checkpoints
+                << " checkpoints; " << st.checkpoints - before.checkpoints << " for the deletes" << std::endl;
+      EXPECT_LT(st.checkpoints - before.checkpoints, uint64_t(n / 30));
+      EXPECT_EQ(st.ckpt_over, 0u);
+      // Dropped without a close.
+    });
+}
+
+// close() while commits wait for the log that a checkpoint gives back: all of
+// them go in, and are there afterwards.
+TEST_F(StoreTest, CloseWhileCommitsWaitForACheckpoint) {
+  opts.log_size = 8 << 20;
+  bool hold = false;
+  opts.hold_ckpt = [&] { return hold; };
+  opts.idle_ckpt_ms = 0;
+  std::vector<int> rc(900, 1);
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 256 << 20, opts), 0);
+    auto s = co_await open();
+    NewObjects w{*s};
+    co_await w.write(3000);
+    hold = true;
+    rt::spawn_fn([&]() -> rt::Task<void> { co_await s->checkpoint(); });
+    const auto before = s->stats();
+    for (int i = 0; i < int(rc.size()); ++i)
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        Txn t;
+        t.omap_setkeys(obj("c" + std::to_string(i)), {{"k", bl(std::string(12 << 10, char('a' + i % 26)))}});
+        rc[i] = co_await s->commit(std::move(t));
+      });
+    while (s->stats().log_waits == before.log_waits && rc.back() == 1)
+      co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(rc.back(), 1);  // they wait
+    hold = false;
+    co_await s->close();
+    EXPECT_EQ(std::count(rc.begin(), rc.end(), 0), int(rc.size()));
+    s.reset();
+    s = co_await open();
+    for (int i = 0; i < int(rc.size()); ++i)
+      EXPECT_EQ(omap(*s, obj("c" + std::to_string(i)))["k"], std::string(12 << 10, char('a' + i % 26))) << i;
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// A write fails while commits wait for a checkpoint, for the log or for free space: each
+// ends with EIO, close() returns, and what was acked is there.
+TEST_F(StoreTest, FailedWriteWhileCommitsWait) {
+  struct NoWrites {
+    rlimit old;
+    sighandler_t sig = signal(SIGXFSZ, SIG_IGN);
+    NoWrites() {
+      getrlimit(RLIMIT_FSIZE, &old);
+      rlimit none{0, old.rlim_max};
+      setrlimit(RLIMIT_FSIZE, &none);
+    }
+    ~NoWrites() {
+      setrlimit(RLIMIT_FSIZE, &old);
+      signal(SIGXFSZ, sig);
+    }
+  };
+  opts.idle_ckpt_ms = 0;
+  bool hold = false;
+  opts.hold_ckpt = [&] { return hold; };
+  for (const bool log : {false, true}) {
+    SCOPED_TRACE(log ? "log" : "free space");
+    opts.log_size = log ? 8 << 20 : 32 << 20;
+    std::vector<int> rc(log ? 900 : 60, 1);
+    const size_t each = log ? 12 << 10 : 1 << 20;
+    auto name = [](int i) { return obj("c" + std::to_string(i)); };
+    run([&]() -> rt::Task<void> {
+      EXPECT_EQ(co_await Store::mkfs(path, log ? 256 << 20 : 128 << 20, opts), 0);
+      auto s = co_await open();
+      NewObjects w{*s};
+      co_await w.write(3000);
+      for (const bool there : {true, false}) {  // room that only the checkpoint gives back
+        Txn t;
+        if (there) t.write(obj("gone"), 0, bl(std::string(log ? 4096 : 45 << 20, 'g')));
+        else t.remove(obj("gone"));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+      hold = true;
+      rt::spawn_fn([&]() -> rt::Task<void> { co_await s->checkpoint(); });
+      const auto before = s->stats();
+      auto waits = [&] {
+        const auto st = s->stats();
+        return log ? st.log_waits - before.log_waits : st.room_waits - before.room_waits;
+      };
+      rt::WaitGroup wg;
+      wg.add(int(rc.size()));
+      for (int i = 0; i < int(rc.size()); ++i)
+        rt::spawn_fn([&, i]() -> rt::Task<void> {
+          Txn t;
+          if (log) t.omap_setkeys(name(i), {{"k", bl(std::string(each, char('a' + i % 26)))}});
+          else t.write(name(i), 0, bl(std::string(each, char('a' + i % 26))));
+          rc[i] = co_await s->commit(std::move(t));
+          wg.done();
+        });
+      while (!waits() && rc.back() == 1) co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+      EXPECT_EQ(rc.back(), 1);  // they wait
+      {
+        NoWrites none;
+        hold = false;
+        co_await wg.wait();
+      }
+      EXPECT_EQ(rc.back(), -EIO);
+      for (int r : rc) EXPECT_TRUE(r == 0 || r == -EIO) << r;
+      co_await s->close();
+    });
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      for (int i = 0; i < int(rc.size()); ++i) {
+        if (rc[i]) continue;
+        const std::string want(each, char('a' + i % 26));
+        if (log) EXPECT_EQ(omap(*s, name(i))["k"], want) << i;
+        else EXPECT_EQ(co_await read_all(*s, name(i)), want) << i;
+      }
+      co_await fsck_clean(*s);
+      co_await s->close();
+    });
+  }
+}
+
+// The power goes at each write of a checkpoint that commits wait for: each piece
+// of inline data, of the pages, of the bitmap, and the header, once lost and once
+// torn in a sector; and at some of the commits' writes meanwhile. All after it is
+// lost. What was acked is there, nothing in part, and nothing else has changed.
+TEST_F(StoreTest, CutAtEachWriteOfACheckpointThatCommitsWaitFor) {
+  opts.idle_ckpt_ms = 0;
+  opts.ckpt_at = 0.95;
+  opts.inline_max = 4096;
+  opts.ckpt_piece = 64 << 10;
+  constexpr int kOld = 30;
+  constexpr size_t kOldSize = 256 << 10;
+  auto pattern = [](int i, size_t n) { return std::string(n, char('a' + i % 26)); };
+  auto old_name = [](int i) { return obj("old" + std::to_string(i)); };
+  auto new_name = [](int i) { return obj("c" + std::to_string(i)); };
+  for (const bool log : {false, true}) {
+    SCOPED_TRACE(log ? "log" : "free space");
+    opts.cut_write = {};
+    opts.ckpt_write_mbps = 0;
+    opts.log_size = log ? 4 << 20 : 8 << 20;
+    const int commits = log ? 120 : 40;
+    const size_t data = log ? 3000 : 256 << 10, omap_len = log ? 30 << 10 : 500;
+    const std::string before = path + ".before";
+    run([&]() -> rt::Task<void> {
+      EXPECT_EQ(co_await Store::mkfs(path, 24 << 20, opts), 0);
+      auto s = co_await open();
+      for (int i = 0; i < kOld; ++i) {
+        Txn t;
+        t.write(old_name(i), 0, bl(pattern(i, kOldSize)));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+      co_await s->checkpoint();
+      std::filesystem::copy_file(path, before, std::filesystem::copy_options::overwrite_existing);
+      co_await s->close();
+    });
+    opts.ckpt_write_mbps = 200;
+    using Write = StoreOptions::Write;
+    std::map<Write, std::array<int, 3>> cuts;  // lost, torn; and with a commit waiting
+    // (Which write is the 5th of all differs from run to run, but not what the first
+    // of a kind is.)
+    const Write kinds[] = {Write::kInline, Write::kPages, Write::kBits, Write::kHead, Write::kCommit};
+    for (int k = 0; k < 10; ++k) {
+      const Write kind = kinds[k / 2];
+      const bool torn = k % 2;
+      bool ended = false;  // the checkpoint was, before the cut
+      for (int at = 0; !ended && !HasFailure(); at += kind == Write::kCommit ? 9 : 1) {
+        SCOPED_TRACE((torn ? "torn: " : "lost: ") + std::to_string(int(kind)) + "." + std::to_string(at));
+        std::filesystem::copy_file(before, path, std::filesystem::copy_options::overwrite_existing);
+        std::vector<int> state(commits, 0);  // 1: sent, 2: acked
+        bool armed = false, cut = false;
+        int writes = 0;
+        Store* store = nullptr;
+        opts.cut_write = [&](Write what, uint64_t len) -> uint64_t {
+          if (cut) return 0;
+          if (!armed || what != kind || writes++ < at) return len;
+          cut = true;
+          ++cuts[kind][torn];
+          cuts[kind][2] += store->stats().waiting > 0;
+          return torn ? std::max<uint64_t>(len / 2 / 512, 1) * 512 : 0;
+        };
+        run([&]() -> rt::Task<void> {
+          auto s = co_await open();
+          store = s.get();
+          rt::WaitGroup wg;
+          wg.add(300);
+          for (int i = 0; i < 300; ++i)  // for the checkpoint to save, some with data in the log
+            rt::spawn_fn([&, i]() -> rt::Task<void> {
+              Txn t;
+              t.setattr(NewObjects::oid(i), "a", bl(std::string(1000, 'x')));
+              if (i % 50 == 0) t.write(NewObjects::oid(i), 0, bl(pattern(i, 3000)));
+              EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+              wg.done();
+            });
+          co_await wg.wait();
+          armed = true;
+          wg.add(1 + 8);
+          rt::spawn_fn([&]() -> rt::Task<void> {
+            co_await s->checkpoint();
+            ended = !cut;
+            wg.done();
+          });
+          int next = 0;
+          for (int w = 0; w < 8; ++w)
+            rt::spawn_fn([&]() -> rt::Task<void> {
+              while (next < commits && !cut && !ended) {
+                const int i = next++;
+                Txn t;
+                if (i < kOld) t.remove(old_name(i));
+                t.write(new_name(i), 0, bl(pattern(i, data)));
+                t.omap_setkeys(new_name(i), {{"k", bl(pattern(i, omap_len))}});
+                state[i] = 1;
+                const int rc = co_await s->commit(std::move(t));
+                if (cut) break;
+                EXPECT_EQ(rc, 0);
+                state[i] = 2;
+              }
+              wg.done();
+            });
+          while (!cut && !ended) co_await rt::Reactor::current().sleep_for(std::chrono::microseconds(100));
+          co_await wg.wait();
+          cut = true;  // dropped without a close
+          co_await s->close();
+        });
+        opts.cut_write = {};
+        run([&]() -> rt::Task<void> {
+          auto s = co_await open();
+          if (!s) co_return;
+          for (int i = 0; i < std::max(commits, kOld); ++i) {
+            const std::string got = co_await read_all(*s, i < commits ? new_name(i) : old_name(i));
+            const bool in = i < commits && got == pattern(i, data);
+            if (i < commits) {
+              if (state[i] == 2) EXPECT_TRUE(in) << "commit " << i << " was acked";
+              if (state[i] == 0) EXPECT_FALSE(in) << "commit " << i << " was never sent";
+              if (in) EXPECT_EQ(omap(*s, new_name(i))["k"], pattern(i, omap_len)) << i;
+              else EXPECT_FALSE(s->lookup(new_name(i))) << "commit " << i << " is there in part";
+            }
+            if (i >= kOld) continue;
+            if (in) EXPECT_FALSE(s->lookup(old_name(i))) << i;
+            else EXPECT_EQ(co_await read_all(*s, old_name(i)), pattern(i, kOldSize)) << "old object " << i;
+          }
+          for (int i = 0; i < 300; i += 50) EXPECT_EQ(co_await read_all(*s, NewObjects::oid(i)), pattern(i, 3000)) << i;
+          co_await fsck_clean(*s);
+          Txn t;
+          t.setattr(obj("more"), "a", bl("m"));
+          EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+          co_await s->close();
+        });
+      }
+    }
+    std::filesystem::remove(before);
+    int held = 0;
+    for (auto& [kind, n] : cuts) {
+      std::cout << "kind " << int(kind) << ": " << n[0] << " lost, " << n[1] << " torn, " << n[2] << " with a commit waiting" << std::endl;
+      EXPECT_GT(n[0], 0);
+      EXPECT_GT(n[1], 0);
+      if (kind != Write::kCommit) held += n[2];
+    }
+    EXPECT_EQ(cuts.size(), 5u);
+    EXPECT_GT(cuts[Write::kHead][2] + cuts[Write::kBits][2], 0);
+    EXPECT_GT(held, 5);
+  }
+}
+
+// What admit() let in is never refused by commit(), with one checkpoint right
+// after the other: a commit waiting meets another state of the store than the
+// one it was let in with. Sizes at random, until the store is full.
+TEST_F(StoreTest, AdmittedIsNotRefusedDuringCheckpoints) {
+  opts.idle_ckpt_ms = 0;
+  opts.log_size = 16 << 20;
+  for (int seed = 0; seed < 6; ++seed) {
+    SCOPED_TRACE(seed);
+    run([&]() -> rt::Task<void> {
+      EXPECT_EQ(co_await Store::mkfs(path, 96 << 20, opts), 0);
+      auto s = co_await open();
+      std::mt19937 rng(seed);
+      bool full = false;
+      int next = 0, refused = 0;
+      const int writers = 8;
+      rt::WaitGroup wg, ck;
+      wg.add(writers);
+      ck.add();
+      rt::spawn_fn([&]() -> rt::Task<void> {
+        while (!full) co_await s->checkpoint();
+        ck.done();
+      });
+      for (int w = 0; w < writers; ++w)
+        rt::spawn_fn([&]() -> rt::Task<void> {
+          while (!full) {
+            const int i = next++;
+            Txn t;
+            const auto o = obj("o" + std::to_string(i));
+            switch (rng() % (seed % 2 ? 4 : 8)) {
+              case 0: t.write(o, 0, bl(std::string(1 + rng() % (3 << 20), 'd'))); break;
+              case 1: t.omap_setkeys(o, {{"k", bl(std::string(1 + rng() % (700 << 10), 'v'))}}); break;
+              default: {
+                std::map<std::string, ceph::bufferlist> kv;
+                for (int k = rng() % 200; k >= 0; --k) kv["k" + std::to_string(k)] = bl(std::string(rng() % 300, 's'));
+                t.omap_setkeys(o, kv);
+              }
+            }
+            const store::Need n = co_await s->need(t);
+            if (co_await s->admit(n) != 0) {
+              full = true;
+              break;
+            }
+            t.need = n;
+            const int rc = co_await s->commit(std::move(t));
+            if (rc != 0) {
+              ADD_FAILURE() << "commit " << i << " was let in and refused: " << rc << ", full " << s->fullness();
+              ++refused;
+              full = true;
+            }
+          }
+          wg.done();
+        });
+      co_await wg.wait();
+      co_await ck.wait();
+      const auto st = s->stats();
+      std::cout << "seed " << seed << ": " << next << " commits, " << st.checkpoints << " checkpoints, room waits "
+                << st.room_waits << ", log " << st.log_waits << ", full " << st.fullness << std::endl;
+      EXPECT_EQ(st.ckpt_over, 0u);
+      co_await fsck_clean(*s);
+      co_await s->close();
+    });
+  }
+}
+
 // What commits, and admit(), wait for is counted: how many, how long, and how many
 // wait now. One that is refused at once has not waited.
 TEST_F(StoreTest, WaitsForFreeSpaceAreCounted) {
