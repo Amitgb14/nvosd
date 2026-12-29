@@ -2,13 +2,20 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <functional>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <random>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "osd/peer_room.h"
+#include "osd/room_line.h"
 #include "osd/push.h"
 #include "store/ceph_txn.h"
 #include "rt/reactor.h"
@@ -842,15 +849,18 @@ TEST_P(PromiseTest, OwnClientsLeaveTheRoom) {
 
 // Clients that write the same keys again and again on a rather full store, and other
 // primaries whose small writes get new shares all the time. Nothing grows: what the
-// next checkpoint frees is enough. Hardly a write is refused while the OSD has room
-// for usual ones. (Not none: those that wait have no order, and one that never gets
-// its turn in 4 s is. Nor is a push beside them, which replaces an old copy. At most 1 in 400 here; 1 in 5 to 15 without a new admit().)
-class OwnRoomTest : public ::testing::TestWithParam<PromiseCase> {};
-INSTANTIATE_TEST_SUITE_P(Room, OwnRoomTest, ::testing::Values(PromiseCase{50, 0.73}, PromiseCase{8, 0.93}, PromiseCase{50, 0.73, true, true},
-                                                              PromiseCase{8, 0.93, true, true}),
+// next checkpoint frees is enough. No write is refused while the OSD has room for usual
+// ones, nor a push beside them, which replaces an old copy: all wait in one line.
+struct OwnRoomCase : PromiseCase {
+  int clients = 16;
+};
+class OwnRoomTest : public ::testing::TestWithParam<OwnRoomCase> {};
+INSTANTIATE_TEST_SUITE_P(Room, OwnRoomTest,
+                         ::testing::Values(OwnRoomCase{{50, 0.73}}, OwnRoomCase{{8, 0.93}}, OwnRoomCase{{50, 0.73, true, true}},
+                                           OwnRoomCase{{8, 0.93, true, true}}, OwnRoomCase{{50, 0.73}, 32}, OwnRoomCase{{8, 0.93}, 32}),
                          [](auto& i) {
                            return std::to_string(i.param.pgs) + "from" + std::to_string(int(i.param.from * 100)) +
-                                  (i.param.pushes ? "pushes" : "");
+                                  (i.param.pushes ? "pushes" : "") + "by" + std::to_string(i.param.clients);
                          });
 TEST_P(OwnRoomTest, ACheckpointThatIsDueIsWaitedFor) {
   const auto c = GetParam();
@@ -888,13 +898,14 @@ TEST_P(OwnRoomTest, ACheckpointThatIsDueIsWaitedFor) {
     auto leave = [&] { return nvosd::osd::leave_free(*s, 0.97, c.pgs, promises.sum(rt::Clock::now())); };
     const auto end = rt::Clock::now() + std::chrono::seconds(6);
     rt::WaitGroup all;
-    constexpr int kClients = 16;
+    const int kClients = c.clients;
+    nvosd::osd::RoomLine line;
     all.add(kClients + 1 + c.pushes);
     if (c.pushes)
       rt::spawn_fn([&]() -> rt::Task<void> {
         while (rt::Clock::now() < end) {
           ceph::os::Transaction last = push("f0", *s);
-          const int rc = co_await nvosd::osd::room_for_push(*s, last, leave, [] { return true; });
+          const int rc = co_await nvosd::osd::room_for_push(*s, last, leave, [] { return true; }, nvosd::osd::kPromised, &line);
           if (rc == 0) {
             store::Txn t;
             EXPECT_EQ(store::from_ceph(last, &t, nullptr), 0);
@@ -922,9 +933,10 @@ TEST_P(OwnRoomTest, ACheckpointThatIsDueIsWaitedFor) {
           store::Txn t = keys(n % 40);
           const auto began = rt::Clock::now();
           std::optional<rt::Clock::time_point> until;
+          nvosd::osd::RoomLine::Place place(line);
           for (int rc = -EAGAIN; rc == -EAGAIN;) {
             t.need = co_await s->need(t);
-            rc = co_await nvosd::osd::own_room(*s, *t.need, leave, rt::Clock::now(), &until,
+            rc = co_await nvosd::osd::own_room(place, *s, *t.need, leave, rt::Clock::now(), &until,
                                                [&](auto d) { return r.sleep_for(d); });
             if (rc == 0) {
               EXPECT_EQ(co_await s->commit(std::move(t)), 0);
@@ -950,8 +962,297 @@ TEST_P(OwnRoomTest, ACheckpointThatIsDueIsWaitedFor) {
   r.run();
   std::remove(path.c_str());
   EXPECT_GT(done, 100);
-  EXPECT_LE(early * 50, done);
-  if (c.pushes) EXPECT_GT(stored, 2 * no_push);
+  EXPECT_EQ(early, 0);
+  if (c.pushes) {
+    EXPECT_GT(stored, 0);
+    EXPECT_EQ(no_push, 0);
+  }
+}
+
+// ---- the line of those that wait for room in their own store
+
+// A store that is a number of free blocks, and a clock that runs with the sleeps.
+struct LineTest : ::testing::Test {
+  struct Store {
+    uint64_t free = 0;
+    int admits = 0;
+    bool slow = false;  // a try takes a while, and at its end there may be room
+    std::function<void()> made = [] {};
+    uint64_t staged_left() const { return 0; }
+    bool has_room(const nvosd::store::Need& n) const { return n.blocks <= free; }
+    nvosd::rt::Task<int> admit(nvosd::store::Need n) {
+      ++admits;
+      if (slow) co_await nvosd::rt::Reactor::current().sleep_for(std::chrono::milliseconds(5));
+      made();
+      co_return has_room(n) ? 0 : -ENOSPC;
+    }
+  } s;
+  nvosd::rt::Reactor r;
+  nvosd::osd::RoomLine line;
+  Room::Time now = t0;
+  std::vector<std::string> in, refused;
+  int running = 0;
+  std::map<std::string, bool> drop;  // it gives up
+  std::map<std::string, Room::Time> looked;  // those that run: the time of their last look
+
+  void write(std::string name, uint64_t blocks, bool removes = false, bool front = false) {
+    ++running;
+    nvosd::rt::spawn_fn([this, name, blocks, removes, front]() -> nvosd::rt::Task<void> {
+      nvosd::store::Need n;
+      n.blocks = blocks;
+      n.removes = n.drops = removes;
+      std::optional<Room::Time> until;
+      nvosd::osd::RoomLine::Place place(line);
+      int rc = -EAGAIN;
+      while (rc == -EAGAIN && !drop[name]) {
+        const auto at = now;
+        looked.try_emplace(name);
+        rc = co_await nvosd::osd::own_room(place, s, n, [] { return uint64_t(0); }, now, &until,
+                                           [this](auto) { return r.sleep_for(std::chrono::milliseconds(1)); },
+                                           nvosd::osd::kPromised, {}, front);
+        looked[name] = at;
+        // Store::need() reads the index before the next look: others run meanwhile.
+        if (rc == -EAGAIN) co_await r.sleep_for(std::chrono::milliseconds(2));
+      }
+      if (rc == 0) {
+        s.free -= blocks;
+        in.push_back(name);
+      } else if (rc == -ENOSPC) {
+        refused.push_back(name);
+      }
+      looked.erase(name);
+      --running;
+    });
+  }
+  // So long, in steps of 50 ms: the next begins when all that are here now have looked in this one.
+  nvosd::rt::Task<void> pass(std::chrono::milliseconds d) {
+    for (; d.count() > 0; d -= std::chrono::milliseconds(50)) {
+      now += std::chrono::milliseconds(50);
+      std::vector<std::string> here;
+      for (auto& [name, at] : looked) here.push_back(name);
+      auto all_looked = [&] {
+        return std::all_of(here.begin(), here.end(), [&](auto& n) {
+          const auto i = looked.find(n);
+          return i == looked.end() || i->second >= now;
+        });
+      };
+      const auto give_up = nvosd::rt::Clock::now() + std::chrono::seconds(5);
+      while (!all_looked() && nvosd::rt::Clock::now() < give_up) co_await r.sleep_for(std::chrono::milliseconds(1));
+      EXPECT_TRUE(all_looked()) << "somebody sleeps on";
+      if (!all_looked()) std::abort();
+      co_await r.sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+  void run(std::function<nvosd::rt::Task<void>()> f) {
+    nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
+      co_await f();
+      while (running) co_await pass(std::chrono::milliseconds(50));
+      EXPECT_EQ(line.waiting(), 0u);
+    });
+    r.run();
+  }
+  using Names = std::vector<std::string>;
+};
+
+// As they came, whatever their size, if there is room for one after the other. No one
+// is refused while the line moves, though the last waits for much longer than 4 s.
+TEST_F(LineTest, InTheOrderTheyCame) {
+  run([&]() -> nvosd::rt::Task<void> {
+    Names all;
+    for (int i = 0; i < 8; ++i) {
+      write(all.emplace_back(std::to_string(i)), 10);
+      co_await pass(std::chrono::milliseconds(50));
+    }
+    for (int i = 0; i < 8; ++i) {
+      co_await pass(std::chrono::milliseconds(3000));
+      s.free += 10;
+      if (i == 0) write(all.emplace_back("late"), 10);  // it sees that room, but is not first
+    }
+    s.free += 10;
+    co_await pass(std::chrono::milliseconds(200));
+    EXPECT_EQ(in, all);
+    EXPECT_EQ(refused, Names());
+  });
+}
+
+// Small ones go past a large one while there is room for them, also during its tries. But then
+// they take no more than it needs: though they come all the time, and there is never more
+// free than the large one takes, it gets in.
+TEST_F(LineTest, SmallOnesGoPastButNotForEver) {
+  run([&]() -> nvosd::rt::Task<void> {
+    s.free = 5;
+    write("large", 10);
+    co_await pass(std::chrono::milliseconds(100));
+    write("small", 1);
+    write("same", 10);
+    co_await pass(std::chrono::milliseconds(100));
+    EXPECT_EQ(in, Names{"small"});
+    s.slow = true;
+    s.made = [&] { s.free = 10; };  // so much at the end of each try
+    bool stop = false;
+    int passed = 0;
+    for (int i = 0; i < 20; ++i) {
+      ++running;
+      nvosd::rt::spawn_fn([&, i]() -> nvosd::rt::Task<void> {
+        for (int k = 0; !stop; ++k) {
+          write("s" + std::to_string(i) + "." + std::to_string(k), 1);
+          co_await r.sleep_for(std::chrono::milliseconds(1));
+        }
+        --running;
+      });
+    }
+    for (int i = 0; i < 100 && !std::count(in.begin(), in.end(), "large"); ++i) co_await pass(std::chrono::milliseconds(50));
+    stop = true;
+    passed = int(in.size()) - 1;
+    EXPECT_EQ(std::count(in.begin(), in.end(), "large"), 1) << passed << " went past";
+    EXPECT_GE(passed, 3) << "this tests nothing";
+    s.made = [] {};
+    s.free = 1000000;
+    co_await pass(std::chrono::milliseconds(300));
+    EXPECT_EQ(refused, Names());
+  });
+}
+
+// Full for good: all are refused 4 s after they came, not one 4 s after the other.
+TEST_F(LineTest, AllAreRefusedInTime) {
+  run([&]() -> nvosd::rt::Task<void> {
+    for (int i = 0; i < 40; ++i) write(std::to_string(i), 10);
+    co_await pass(std::chrono::milliseconds(3900));
+    EXPECT_EQ(refused, Names());
+    write("late", 10);
+    co_await pass(std::chrono::milliseconds(400));
+    EXPECT_EQ(refused.size(), 40u);
+    co_await pass(std::chrono::milliseconds(3000));
+    EXPECT_EQ(refused.size(), 40u) << "that one has its own 4 s";
+    co_await pass(std::chrono::milliseconds(1000));
+    EXPECT_EQ(refused.size(), 41u);
+    EXPECT_EQ(in, Names());
+  });
+}
+
+// One that gives up, in the middle, at the front, and in its try: the others go on. A delete
+// waits for nobody. The next piece of a large object comes before all others.
+TEST_F(LineTest, WhoLeavesAndWhoPasses) {
+  run([&]() -> nvosd::rt::Task<void> {
+    s.slow = true;
+    for (auto n : {"a", "b", "c", "d"}) {
+      write(n, 10);
+      co_await pass(std::chrono::milliseconds(50));
+    }
+    write("delete", 0, true);
+    co_await pass(std::chrono::milliseconds(50));
+    EXPECT_EQ(in, Names{"delete"});
+    drop["b"] = drop["a"] = true;
+    co_await pass(std::chrono::milliseconds(200));
+    EXPECT_EQ(line.waiting(), 2u);
+    write("piece", 10, false, true);
+    co_await pass(std::chrono::milliseconds(50));
+    s.free = 10;
+    co_await pass(std::chrono::milliseconds(200));
+    EXPECT_EQ(in, (Names{"delete", "piece"}));
+    s.free = 20;
+    co_await pass(std::chrono::milliseconds(300));
+    EXPECT_EQ(in, (Names{"delete", "piece", "c", "d"}));
+    EXPECT_EQ(refused, Names());
+  });
+}
+
+// Small writes beside large ones on a store near its end, with the line and without: the line
+// must not hold up the small ones for much longer.
+TEST(LineBench, SmallBesideLarge) {
+  namespace store = nvosd::store;
+  namespace rt = nvosd::rt;
+  struct Got {
+    double p50, p99, most;
+    int n, large, refused, large_refused;
+  };
+  auto measure = [](bool in_line) {
+    const std::string path = "/var/tmp/nvosd-room-line-" + std::to_string(getpid());
+    std::vector<double> ms;
+    Got g{};
+    auto main = [&]() -> rt::Task<void> {
+      store::StoreOptions opts;
+      opts.log_size = 128 * kMiB;
+      std::string err;
+      EXPECT_EQ(co_await store::Store::mkfs(path, 1024 * kMiB, opts), 0);
+      auto s = co_await store::Store::open(path, opts, &err);
+      auto& r = rt::Reactor::current();
+      auto data = [](const std::string& n, uint64_t bytes) {
+        ceph::bufferlist b;
+        b.append(std::string(bytes, 'd'));
+        store::Txn t;
+        t.write(hobject_t(object_t(n), "", CEPH_NOSNAP, std::hash<std::string>()(n), 1, ""), 0, b);
+        return t;
+      };
+      // Up to where a few more large writes have room, but not one from each client. Each replaces
+      // one there is, so a checkpoint makes the room for the next ones.
+      constexpr int kPgs = 8;
+      nvosd::osd::Promises<int> promises;
+      auto leave = [&] { return nvosd::osd::leave_free(*s, 0.97, kPgs, promises.sum(rt::Clock::now())); };
+      int n = 0;
+      for (;; ++n) {
+        store::Txn t = data("l" + std::to_string(n), 4 * kMiB);
+        if (co_await s->admit(nvosd::osd::beside(co_await s->need(t), leave() + 24 * kMiB)) != 0) break;
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+      for (int i = 0; i < 1000; ++i) EXPECT_EQ(co_await s->commit(data("s" + std::to_string(i), 4096)), 0);
+      nvosd::osd::RoomLine line;
+      const auto end = rt::Clock::now() + std::chrono::seconds(4);
+      auto one = [&](store::Txn t) -> rt::Task<int> {
+        std::optional<rt::Clock::time_point> until;
+        nvosd::osd::RoomLine::Place place(line);
+        auto sleep = [&](auto d) { return r.sleep_for(d); };
+        for (int rc = -EAGAIN;;) {
+          t.need = co_await s->need(t);
+          if (in_line) rc = co_await nvosd::osd::own_room(place, *s, *t.need, leave, rt::Clock::now(), &until, sleep);
+          else rc = co_await nvosd::osd::own_room(*s, *t.need, leave, rt::Clock::now(), &until, sleep);
+          if (rc == -EAGAIN) continue;
+          if (rc == 0) rc = co_await s->commit(std::move(t));
+          co_return rc;
+        }
+      };
+      rt::WaitGroup all;
+      constexpr int kSmall = 16, kLarge = 6;
+      all.add(kSmall + kLarge);
+      for (int k = 0; k < kSmall; ++k)
+        rt::spawn_fn([&, k]() -> rt::Task<void> {
+          for (int i = k; rt::Clock::now() < end; i += kSmall) {
+            const auto began = rt::Clock::now();
+            if (co_await one(data("s" + std::to_string(i % 1000), 4096)) != 0) ++g.refused;
+            ms.push_back(std::chrono::duration<double, std::milli>(rt::Clock::now() - began).count());
+            co_await r.sleep_for(std::chrono::milliseconds(1));
+          }
+          all.done();
+        });
+      for (int k = 0; k < kLarge; ++k)
+        rt::spawn_fn([&, k]() -> rt::Task<void> {
+          for (int i = k; rt::Clock::now() < end; i += kLarge) {
+            if (co_await one(data("l" + std::to_string(i % n), 4 * kMiB)) == 0) ++g.large;
+            else ++g.large_refused;
+          }
+          all.done();
+        });
+      co_await all.wait();
+      co_await s->close();
+    };
+    rt::Reactor r;
+    rt::spawn_fn(main);
+    r.run();
+    std::remove(path.c_str());
+    std::sort(ms.begin(), ms.end());
+    g.n = int(ms.size());
+    if (g.n) g.p50 = ms[ms.size() / 2], g.p99 = ms[ms.size() * 99 / 100], g.most = ms.back();
+    std::cout << (in_line ? "in line:  " : "no line:  ") << g.n << " small writes, p50 " << g.p50 << " p99 " << g.p99 << " most "
+              << g.most << " ms, " << g.refused << " refused; " << g.large << " large, " << g.large_refused << " refused" << std::endl;
+    return g;
+  };
+  const Got before = measure(false), after = measure(true);
+  EXPECT_GT(before.n, 100);
+  EXPECT_GT(before.large, 20);
+  EXPECT_GE(after.large * 2, before.large);
+  EXPECT_LE(after.p99, 2 * before.p99 + 50);
+  EXPECT_EQ(after.refused, 0);
+  EXPECT_LE(after.large_refused, before.large_refused);
 }
 
 // The first try finds no room, not even beside the promises. A checkpoint is due by

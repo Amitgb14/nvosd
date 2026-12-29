@@ -788,10 +788,12 @@ and the other replicas have the write by then. Hence:
   asks again every 50 ms for up to 4 s, by when the shares have run out, and each
   time the store makes what room a checkpoint can. On a store that is full it is
   refused after those 4 s. (Longer beside PG logs that are written or wait for room: "PG
-  logs of any size".) Those that wait have no order among them: new small ones
-  can pass a larger one, and one that gets no turn in 4 s is dropped with the full
-  flag though usual writes have room (seen with 32 clients that write 500 keys at a
-  time, within 5% of the end: 0 to 15 of 2000; #119). A write that also stood in its PG's
+  logs of any size".) Clients' writes and pushes wait in one
+  line for each core (`RoomLine`), in the order they came. Only the first makes the
+  store try. A smaller one goes past it if there is room for that now; during the first
+  one's tries all of those together take no more than it needs itself, so it gets in.
+  The 4 s begin again when a first one gets its room: while the line moves nobody is
+  refused. A write that also stood in its PG's
   line for the replicas keeps its place there meanwhile, and the PG's others wait
   behind it.
 - **Accepted all the same**: deletes, peering and the PG log. A delete is what

@@ -2945,17 +2945,20 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
   *need = store::need_at_most(t);
   need->set_log(pg->log_to_trim());
   std::optional<rt::Clock::time_point> until;
+  RoomLine::Place in_line(room_line_);
   auto own = [&] {
     LogsBeside logs{store_->staged_left() + pg_commits_.wanted()};
     if (const auto since = pg_commits_.waits_since()) logs.until = *since + kLogMayWait;
     if (!dropped) logs.give_up = came + kLogsWritten;
-    return own_room(*store_, *need, [this] { return leave_free(); }, rt::Clock::now(), &until,
+    return own_room(in_line, *store_, *need, [this] { return leave_free(); }, rt::Clock::now(), &until,
                     [&](std::chrono::milliseconds d) { return reactor_.sleep_for(d); }, kPromised, logs);
   };
   // Nearly always: plenty.
-  if (store_->has_room(beside(*need, leave_free(true))) &&
-      (need->frees() || pg->peers_have_room(oid, need->size(), dropped, &place) == Go::kYes))
+  if ((need->frees() || room_line_.lets_pass(need->size())) && store_->has_room(beside(*need, leave_free(true))) &&
+      (need->frees() || pg->peers_have_room(oid, need->size(), dropped, &place) == Go::kYes)) {
+    if (!need->frees()) room_line_.passes(need->size());
     co_return Room::kYes;
+  }
   // (In another interval the line is a new one.)
   auto done = [&](Room r) {
     if (PG* p = find()) p->leave_line(place);
@@ -2970,6 +2973,7 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
     need->set_log(pg->log_to_trim());
     const Go go = need->frees() ? Go::kYes
                                 : pg->peers_have_room(oid, need->size(), dropped, &place, rt::Clock::now() - came);
+    if (go == Go::kBehindLog || go == Go::kWait) in_line.leave();  // for another OSD: it holds up nobody here
     if (go == Go::kBehindLog) {
       co_await reactor_.sleep_for(std::chrono::milliseconds(50));
       if (stopping_) co_return Room::kYes;  // execute() drops it

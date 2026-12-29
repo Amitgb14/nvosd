@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "osd/peer_room.h"
+#include "osd/room_line.h"
 #include "os/Transaction.h"
 #include "osd/osd_types.h"
 #include "rt/task.h"
@@ -74,11 +75,11 @@ bool place_pushes(const std::vector<const PushOp*>& pushes, const coll_t& c, sha
 // store busy would have it refused again and again. live() is asked at each try. 0:
 // queue t at once. -ENOSPC; -ERESTART (not live); or an error of the store. leave:
 // the bytes that stay free beside it, for the writes of the PGs' primaries
-// (Osd::leave_free()).
+// (Osd::leave_free()). line: where it waits, with all others of the store.
 using Leave = std::function<uint64_t()>;
-bool room_now(const store::Store& store, ceph::os::Transaction& t, uint64_t leave);  // with no wait: false if in doubt
+bool room_now(const store::Store& store, ceph::os::Transaction& t, uint64_t leave, const RoomLine* line = nullptr);  // with no wait: false if in doubt
 rt::Task<int> room_for_push(store::Store& store, ceph::os::Transaction& t, Leave leave, std::function<bool()> live,
-                            std::chrono::milliseconds wait = kPromised);
+                            std::chrono::milliseconds wait = kPromised, RoomLine* line = nullptr, bool front = false);
 
 // The bytes the pushes add to what the store has of these objects.
 int64_t bytes_added(const store::Store& store, const std::vector<PushOp>& pushes);
@@ -91,7 +92,7 @@ int64_t bytes_added(const store::Store& store, const std::vector<PushOp>& pushes
 // would fit one by one leave each other no space.
 rt::Task<int> store_pieces(store::Store& store, std::vector<ceph::os::Transaction> before,
                            std::vector<hobject_t> temps, Leave leave, std::function<bool()> live,
-                           std::chrono::milliseconds wait = kPromised);
+                           std::chrono::milliseconds wait = kPromised, RoomLine* line = nullptr);
 
 // That turn. For those that wait behind one that was refused for want of room its wait
 // counts as theirs: they are refused with it, not one by one.
