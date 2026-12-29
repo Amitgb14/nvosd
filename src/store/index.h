@@ -212,7 +212,7 @@ class Index : public PageFetcher {
   }
   uint64_t cache_bytes() const { return pages_.bytes() + onodes_.bytes(); }
   uint64_t page_misses() const { return pages_.misses(); }
-  uint64_t blocking_reads() const { return blocking_reads_; }  // the core stood still for them
+  uint64_t blocking_reads() const { return blocking_reads_; }  // the thread that asked stood still
   // The most blocks the pages of the checkpoints to come can take, for the
   // changes there are and `keys` more, of `bytes` in all. (keys: those that go
   // into the same leaf count as one. See LeafWalk.)

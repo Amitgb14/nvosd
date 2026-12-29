@@ -255,7 +255,6 @@ PagePtr Index::checked(const PageRef& r, const char* blocks) {
 }
 
 PagePtr Index::read_page_now(const PageRef& r, int* rc) const {
-  ++blocking_reads_;
   rt::AlignedBuf b(uint64_t(r.blocks()) * kPageBlock, rt::AlignedBuf::Uninit{});
   for (uint32_t tries = 0;; ++tries) {
     PagePtr p;
@@ -287,6 +286,7 @@ PagePtr Index::fetch(const PageRef& r, const Page* parent, uint32_t i) const {
     throw m;
   }
   int rc = 0;
+  ++blocking_reads_;
   PagePtr p = read_page_now(r, &rc);
   if (!p) fatal("page " + std::to_string(r.id) + (rc < 0 ? ": read error " + std::to_string(rc) : ": bad checksum"));
   pages_.put(p);

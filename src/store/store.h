@@ -403,7 +403,9 @@ struct StoreStats {
   uint64_t index_memory = 0;   // what it takes in memory: changes and caches
   uint64_t index_changes = 0;  // the changes alone
   uint64_t index_misses = 0;   // pages that were not in memory
-  uint64_t index_blocking = 0;  // ... and read while the core stood still
+  // ... and read while the thread that asked stood still: the store's core, or a reader
+  // on another that did not get all it needed in 16 tries (Store::with_index()).
+  uint64_t index_blocking = 0;
   uint64_t small_chunks = 0, large_chunks = 0, free_chunks = 0;  // 4 MiB allocation areas
   uint64_t alloc_full_scans = 0;  // searches of all free space that found no run long enough
   uint64_t read_buf_allocs = 0;   // large read buffers allocated (not reused)

@@ -7136,16 +7136,27 @@ TEST_F(StoreTest, BlockingReadsOfTheIndexAreCounted) {
     co_await s->close();
   });
   run([&]() -> rt::Task<void> {
+    opts.shared_index = true;
     auto s = co_await open();
     const uint64_t before = s->stats().index_blocking;
     for (int i = 0; i < 1500; i += 100) co_await s->read_index([&] { EXPECT_TRUE(s->lookup(NewObjects::oid(i))); });
     EXPECT_EQ(s->stats().index_blocking, before);
     EXPECT_GT(s->stats().index_misses, 0u);
+    bool read = false;
+    std::thread other([&] {  // reads its pages itself; the core goes on
+      for (int i = 0; i < 200; ++i)  // (they lie anywhere in the tree: most of it stays unread)
+        s->with_index([&] { EXPECT_TRUE(s->lookup(NewObjects::oid(i))); });
+      read = true;
+    });
+    other.join();
+    EXPECT_TRUE(read);
+    EXPECT_EQ(s->stats().index_blocking, before);
     for (int i = 1500; i < 3000; ++i) EXPECT_TRUE(s->lookup(NewObjects::oid(i)));
     EXPECT_GT(s->stats().index_blocking, before);
     co_await s->close();
   });
 }
+
 // A delete that admit() holds back behind other commits, with nothing that a
 // checkpoint could free: it waits, once, however often it looks.
 TEST_F(StoreTest, ADeleteThatWaitsInAdmitIsCountedOnce) {
