@@ -815,8 +815,8 @@ t_stray_again_quick_client_ends() {
 # ---- bench/model-load ----
 ml_setup() {
   W=$R/build/model-load C=$R/bench/model-load
-  mkdir -p "$R/bench" "$W"/{fuse,classes} "$ST/3B"; cp -r "$MODEL_LOAD" "$C"
-  touch "$W/cls_shim.so" "$W/classes/libcls_rbd.so"; cp "$top/bin/fuse" "$W/fuse/ceph-fuse"; cp "$top/bin/fuse" "$W/fuse/rbd-fuse"
+  mkdir -p "$R/bench" "$W/fuse" "$ST/3B"; cp -r "$MODEL_LOAD" "$C"
+  cp "$top/bin/fuse" "$W/fuse/ceph-fuse"; cp "$top/bin/fuse" "$W/fuse/rbd-fuse"
   cp "$top/bin/load-python" "$ST/py"; head -c 5000 /dev/zero >"$ST/3B/a.safetensors"; echo "${1:-true}" >"$ST/file"
 }
 ml() {  # in a process group of its own, as in a terminal, and with a lock that the caller holds
@@ -984,9 +984,9 @@ t_model_load_image() {  # IMG is for all of Ceph
   ! grep "podman run" "$ST/calls" | grep -v example/ceph:x | grep . >&2 || no "runs another image"
 }
 t_model_load_prepare_not_ours() {
-  ml_setup; rm "$W/fuse/ceph-fuse" "$W/classes/libcls_rbd.so"; echo mine >"$W/classes/notes"; mkdir -p "$R/build/ceph"; touch "$R/build/ceph/CMakeCache.txt"
+  ml_setup; rm "$W/fuse/ceph-fuse"; echo mine >"$W/fuse/notes"; mkdir -p "$R/build/ceph"; touch "$R/build/ceph/CMakeCache.txt"
   ml "$C/prepare.sh"; expect 2 "a directory that is not from prepare.sh"
-  [[ -s $W/classes/notes && -e $W/fuse/rbd-fuse ]] || no "deleted it"
+  [[ -s $W/fuse/notes && -e $W/fuse/rbd-fuse ]] || no "deleted it"
 }
 
 # ---- bench/key-length ----

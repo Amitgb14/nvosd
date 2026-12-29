@@ -19,7 +19,7 @@ lock_work run.lock   # for the whole run: between two clusters, too
 command -v $PY >/dev/null || no "no Python $PY"
 for m in "$1" ${LOCAL:-}; do compgen -G "$m/*.safetensors" >/dev/null || no "no safetensors in $m"; done
 podman image exists $FIO_IMG || no "no image $FIO_IMG with fio and its rbd engine: run prepare.sh, or set FIO_IMG"
-for f in cls_shim.so classes fuse/ceph-fuse fuse/rbd-fuse; do [[ -e $WORK/$f ]] || no "no $WORK/$f: run prepare.sh"; done
+for f in fuse/ceph-fuse fuse/rbd-fuse; do [[ -e $WORK/$f ]] || no "no $WORK/$f: run prepare.sh"; done
 b=$(stat -Lc %s "$1"/*.safetensors | paste -sd+ | bc)   # 6.2 GB went into 9 GiB
 ((SIZE << 30 >= b * 3 / 2)) || no "the model has $((b >> 20)) MiB: too large for a store of $SIZE GiB; set SIZE=$(((b * 3 / 2 >> 30) + 1)) (that much disk, and MIN_FREE, must be free)"
 mkdir -p $WORK/results; O=$(mktemp -d $WORK/results/$(date +%Y%m%d-%H%M%S)-XXX) all=0 || exit 1; echo "raw output: $O"
