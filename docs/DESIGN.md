@@ -1027,6 +1027,9 @@ fit.
     `pg_num` cannot be set back: the manager merges only PGs that are clean. The objects are still
     in the store, under the PG they came from. An OSD that starts later knows such a PG by the split
     bits of its collection, which are those of the smaller `pg_num`.
+  - A PG of a pool that grew still has its children's objects. If it moves to another OSD, that one
+    gets only what is the PG's by the new `pg_num`; so the old copy is not removed ("our copy
+    stays" in the log) until the pool is deleted.
   - **Shrinking is refused.** The monitors announce each merge (`pg_num_pending`), and both PGs take
     no writes until their OSDs are ready. Each nvosd OSD that has one of the two answers "not ready",
     at most a second later, and the monitors drop the attempt. The manager tries again, so ops on

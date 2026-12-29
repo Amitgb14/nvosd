@@ -4,16 +4,19 @@
 #   autoscaler  a pool whose autoscaler is on is warned of; nopgchange ends that, and stops changes
 #   shrink      the OSDs refuse to merge: all objects can be read and written; warned until it is ended
 #   grow        warned, in the cluster log once, also after a restart; the pool cannot be used after it
+#   move        a PG of such a pool goes to another OSD: the old copy stays, as it has objects of new PGs
+#   delete      such pools can be deleted: no OSD stops, and nothing of them is left
 #   scripts/pg-num-check.sh
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
-A=pgnum-a-$$ B=pgnum-b-$$
+A=pgnum-a-$$ B=pgnum-b-$$ M=pgnum-m-$$
 c() { timeout 60 podman exec nvosd-mon ceph "$@"; }
 fail() { echo "FAIL $*"; exit 1; }
 ok() { echo "ok   $*"; }
 read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
 [[ ${#OSDS[@]} == 3 ]] || fail "need exactly 3 nvosd OSDs (found: ${OSDS[*]:-none})"
-clean_up() { for p in $A $B; do c osd pool set $p nodelete false; c osd pool rm $p $p --yes-i-really-really-mean-it; done; } >/dev/null 2>&1
+clean_up() { for p in $A $B $M; do c osd pool rm $p $p --yes-i-really-really-mean-it; done; } >/dev/null 2>&1
 trap clean_up EXIT
 until_() {  # until_ SECONDS WHAT COMMAND...
   local end=$((SECONDS + $1)) what=$2
@@ -25,7 +28,7 @@ warned() { local d; d=$(c health detail 2>/dev/null) && [[ $d == *NVOSD_PG_NUM* 
 silent() { local d; d=$(c health detail 2>/dev/null) && [[ $d == HEALTH_* ]] && ! grep -qE "^ +osd\.[0-9]+ .*'$1'" <<<"$d"; }
 told() { c log last 2000 debug cluster 2>/dev/null | grep -cE "osd\.[0-9]+ .*$1" || true; }
 set_() { c osd pool set "$@" >/dev/null 2>&1; }
-make() { c osd pool create $1 8 8 replicated nv --size=3 --autoscale-mode=off >/dev/null 2>&1 && c osd pool application enable $1 test >/dev/null 2>&1; }
+make() { c osd pool create $1 8 8 replicated nv --size=${2:-3} --autoscale-mode=off >/dev/null 2>&1 && c osd pool application enable $1 test >/dev/null 2>&1; }
 all() {  # all put|get POOL: each of 64 objects, one after the other per worker; prints how many worked
   timeout 100 podman exec -i nvosd-mon bash -c 'echo data >/tmp/d; seq 64 | xargs -P16 -I{} sh -c "timeout '"${3:-15}"' rados -p '$2' '$1' o{} \$([ '$1' = put ] && echo /tmp/d || echo /dev/null) 2>/dev/null && echo y" | grep -c y' || true
 }
@@ -33,8 +36,8 @@ pending() { c osd pool ls detail -f json 2>/dev/null | python3 -I -c '
 import json, sys
 print(next(p["pg_num_pending"] for p in json.load(sys.stdin) if p["pool_name"] == sys.argv[1]))' "$1"; }
 
-make $A && make $B || fail "pools"
-[[ $(all put $A) == 64 && $(all put $B) == 64 ]] || fail "64 objects written to each pool"
+make $A && make $B && make $M 2 || fail "pools"
+[[ $(all put $A) == 64 && $(all put $B) == 64 && $(all put $M) == 64 ]] || fail "64 objects written to each pool"
 until_ 40 "no warning before" silent $A
 
 set_ $A pg_autoscale_mode on
@@ -69,4 +72,25 @@ o=${OSDS[0]}
 scripts/test-cluster.sh nvosd-stop "$o" >/dev/null; scripts/test-cluster.sh nvosd-start "$o" >/dev/null || fail "osd.$o did not start"
 until_ 60 "its own log after a restart" grep -q "pool '$B' grew to pg_num 16" "build/osd$o.log"
 ok "grow: warned, also after a restart ($n of 64 objects can still be read)"
+
+running() { local o; for o in "${OSDS[@]}"; do kill -0 "$(cat "build/osd$o.pid")" 2>/dev/null || return 1; done; }
+set_ $M pg_num 16 || fail "pg_num 16 of $M"
+until_ 60 "the warning of $M" warned "pool '$M' grew to pg_num 16"
+read -r pg _ from <<<"$(c pg ls-by-pool $M -f json 2>/dev/null | python3 -I -c '
+import json, sys
+print(*[(p["pgid"], *p["acting"]) for p in json.load(sys.stdin)["pg_stats"] if len(p["acting"]) == 2][0])')"
+to=$(python3 -I -c 'import json, sys; m = json.loads(sys.argv[1]); print(next(o for o in sys.argv[2:] if int(o) not in m["acting"]))' "$(c pg map "$pg" -f json 2>/dev/null)" "${OSDS[@]}")
+c osd set-require-min-compat-client luminous >/dev/null 2>&1
+c osd pg-upmap-items "$pg" "$from" "$to" >/dev/null 2>&1 || fail "move: pg-upmap-items $pg $from $to"
+until_ 60 "the old copy stays" grep -q "pg $pg: our copy stays" "build/osd$from.log"
+running || fail "move: an OSD stopped"
+ok "move: PG $pg from osd.$from to osd.$to, the old copy stays"
+
+for p in $B $M; do c osd pool rm $p $p --yes-i-really-really-mean-it >/dev/null 2>&1 || fail "delete $p"; done
+collections() { local o n=0; for o in "${OSDS[@]}"; do n=$((n + $(grep -c "our copy is removed" "build/osd$o.log" || true))); done; echo $n; }
+until_ 60 "24 copies of $B and 17 of $M are removed" eval '(($(collections) >= 41))'
+running || fail "delete: an OSD stopped"
+until_ 40 "no warning after that" silent "pgnum-.*"
+[[ $(all get $A) == 64 ]] || fail "delete: objects of the other pool"
+ok "delete: no OSD stopped, and nothing is left"
 echo PASS
