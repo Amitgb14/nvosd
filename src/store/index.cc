@@ -281,12 +281,19 @@ void Index::count_big(Onode& on) {
 //       With the A that are written again: 2 * A, and `long_above()` for the n.
 //    d. A reference of more than half a page can part one page in three: what is before it, it
 //       with one more, and what is after it. So two come at the next level, but there they are
-//       next to each other, and are two again: three pages for each, and 2 * n in long_above().
+//       next to each other, and are two again: three pages for each. The one more, and what
+//       is after it, may be large and old: that is with all_above, or `larger`. Of the new
+//       references each is once in a level at most: `levels` times their blocks, or, if the
+//       changes are dense, as many as there are at each level by c (long_above()).
 //    e. A reference to a new leaf is one byte longer at most than what its neighbours have in
-//       common, so than either of them. One of the two came with the layer: `longest` is that
-//       of the layer. And each key parts two leaves on either side: 2 * `long_bytes` in all.
+//       common, so than either of them. It counts for the one after it if that came with the
+//       layer: each new key once, with `long_bytes` in all. Else for the one before it: then
+//       the one after it was in the tree, and is as long: so that is once more for each, but
+//       no longer than Root::longest (or than those of the merge before). If the keys in the
+//       tree are not known, it is `long_bytes` once more (second()).
 //    f. Or both were in the tree (or will be, once the layers are in it), in the leaf that is
-//       parted now. They were in one page, so the reference has half a page at most (`old`).
+//       parted now. They were in one page, so the reference has half a page at most (`old`),
+//       and there are no more such leaves than long keys in the tree (Root::long_keys).
 //       Root::longest says if there are so long ones. If that is not known, it is taken for
 //       half a page: by b that is nothing for changes that are scattered.
 //    g. A page above may be larger than a block. Those of the paths to the changes count with
@@ -345,7 +352,11 @@ uint64_t Index::blocks_for(const Change& c, const Change* before) const {
   const uint64_t pages = longest > kHalfPage ? 3 : 2;
   const uint64_t past_old = std::min(past_short(longest), kHalfPage);
   const uint64_t parted = std::min(2 * c.leaves + std::min(c.shared, c.leaves + c.apart), root_.again + (before ? 2 * before->grown() : 0));
-  const uint64_t old = long_above(parted, past_old, parted * past_old);
+  // (Of keys up to kLongKey any number may be in the tree. Of longer ones there are so many.)
+  const uint64_t leaves = root_.again + (before ? 2 * before->grown() : 0), usual = std::min(past_old, kLongKey - kShortKey);
+  const uint64_t olds = !root_.keys_known ? parted : std::min(parted, root_.long_keys + (before ? before->longs : 0));
+  uint64_t old = long_above(parted, parted, usual, parted * usual, leaves);
+  if (past_old > usual) old += long_above(parted, olds, past_old, olds * past_old, leaves);
   // (A page above can be larger: a large page in many runs has a long reference.)
   const uint64_t all_above = root_.above + (before ? before->leaves_out() / 32 + 4 + before->refs : 0) + 4, wide = 1 + root_.largest / 512;
   const uint64_t more_levels = before && before->longest > kLongKey ? uint64_t(std::bit_width(before->leaves_out())) : 0;
@@ -353,7 +364,9 @@ uint64_t Index::blocks_for(const Change& c, const Change* before) const {
   const uint64_t counted = (c.counts + 4) / 5;
   const uint64_t most_wide = std::max<uint64_t>(root_.largest, before && before->longest > kLongKey ? 3 * std::max(root_.longest, before->longest) / kPageBlock + 2 : 1);
   const uint64_t larger = std::min(root_.wide + (before ? before->refs : 0), levels * (c.leaves + counted) * (most_wide - 1));
-  const uint64_t above = std::min(pages * (levels * c.leaves + larger), pages * all_above + old) * wide;
+  // (With one level more: the tree can get a new root.)
+  const uint64_t large = c.longest > kHalfPage ? (levels + 1) * (c.long_bytes + second(c).second) / kPageBlock : 0;
+  const uint64_t above = std::min(pages * (levels * c.leaves + larger) + large, pages * all_above + old) * wide;
   const uint64_t counts = std::min(2 * counted + pages * std::min(levels * counted, all_above) * wide, count_blocks_ * wide);
   const uint64_t some = 2 * c.leaves + std::min(c.shared, c.leaves + c.apart) + above;
   const uint64_t all = root_.again + (before ? 2 * before->grown() : 0) + c.apart;
@@ -361,23 +374,31 @@ uint64_t Index::blocks_for(const Change& c, const Change* before) const {
   return std::min(some, all + old) + fresh + (fresh + c.apart) / 32 + c.refs + counts + 16;
 }
 // The blocks that so many new references take in all levels above the leaves, on top of a 32nd
-// of a page for each, by case 5 c: their keys have `past` bytes more than kShortKey at most, and
-// all of them together `most`. Never less for more of any of them: what a commit needs is
+// of a page for each, by case 5 c. `longs` of them are longer than kShortKey, by `past` bytes at
+// most, and by `most` all together; the tree has so many leaves already. Never less for more of any of them: what a commit needs is
 // reckoned with somewhat more than what comes (Store::need()).
-uint64_t Index::long_above(uint64_t refs, uint64_t past, uint64_t most) {
-  if (refs == 0 || past == 0 || most == 0) return 0;
-  const bool large = past + kShortKey > kHalfPage;
-  if (large) refs *= 2;  // (d)
+uint64_t Index::long_above(uint64_t refs, uint64_t longs, uint64_t past, uint64_t most, uint64_t leaves) {
+  if (refs == 0 || longs == 0 || past == 0 || most == 0) return 0;
+  const uint64_t parts = past + kShortKey > kHalfPage ? 2 : 1;  // pages more that one can make
   uint64_t blocks = 0;
-  for (uint64_t n = refs;;) {
-    const uint64_t b = std::min(n * past, most * (large ? 2 : 1));
-    // (The lowest level without that 32nd; 2 * kShortKey bytes each are a little more than it.)
-    const uint64_t pages = std::min(n, (n == refs ? n / 4096 + 1 : 2 * kShortKey * n / kHalfPage) + b / kHalfPage + 1);
-    blocks += pages + (large ? b / Page::kTarget : 0);
+  for (uint64_t n = refs;; leaves /= 2) {  // (leaves: at each level, how many are there below it)
+    const uint64_t l = std::min(n, longs), b = std::min(l * past, most);
+    // They fill pages by half at least, or are in one each, with one of what is after them.
+    // And all have two children (a).
+    const uint64_t pages = std::min({parts * n, std::min(parts * b / kHalfPage, 2 * l) + 1, (n + leaves) / 2 + 1});
+    const uint64_t others = 2 * kShortKey * n / kHalfPage;  // (at the lowest level that 32nd)
+    blocks += pages + (n == refs ? n / 4096 : others) + (parts > 1 ? b / Page::kTarget : 0);
     if (n == 1) break;
-    n = std::min((n + 1) / 2, std::max<uint64_t>(pages, 1));
+    n = std::min((n + 1) / 2, pages + others);
   }
   return blocks;
+}
+// What of new keys can be in a reference a second time, by case 5 e: how many, and their bytes.
+std::pair<uint64_t, uint64_t> Index::second(const Change& c) const {
+  if (!root_.page && !frozen_) return {0, 0};
+  uint64_t old = past_short(std::max(root_.longest, frozen_ ? frozen_->longest : 0));
+  if (!root_.keys_known) old = UINT32_MAX;
+  return {old ? c.longs : 0, std::min(c.long_bytes, c.longs * std::min(old, past_short(c.longest)))};
 }
 uint64_t Index::blocks_for(uint64_t keys, uint64_t bytes, uint64_t longest) const {
   Change c;
@@ -388,7 +409,7 @@ uint64_t Index::blocks_for(uint64_t keys, uint64_t bytes, uint64_t longest) cons
 }
 // Of a layer, with `more` to come. again: as Root::again. The tree has `split` more
 // leaves than when the layer's changes looked theirs up.
-Index::Change Index::change_of(const Layer& l, uint64_t again, uint64_t split, const Need& more) {
+Index::Change Index::change_of(const Layer& l, uint64_t again, uint64_t split, const Need& more) const {
   constexpr uint64_t kMostInLeaf = kPageBlock / 4;  // entries: with a key of 2 bytes, and no value
   Change c;
   // (The keys of `more` that go into one leaf now may find it parted.)
@@ -402,7 +423,9 @@ Index::Change Index::change_of(const Layer& l, uint64_t again, uint64_t split, c
   c.long_bytes = l.long_bytes + more.long_bytes;
   c.apart = l.big + more.large +
             std::min(l.big_pairs, l.runs + more.pairs + kMostInLeaf * std::min(c.leaves, again));
-  c.refs = long_above(c.fresh() + c.apart, past_short(c.longest), 2 * c.long_bytes);
+  c.longs = l.longs + more.longs;
+  const auto [again_longs, again_bytes] = second(c);
+  c.refs = long_above(c.fresh() + c.apart, c.longs + again_longs, past_short(c.longest), c.long_bytes + again_bytes, again);
   return c;
 }
 uint64_t Index::blocks_needed(const Need& more) const {

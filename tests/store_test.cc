@@ -9586,6 +9586,7 @@ TEST_F(StoreTest, TheNeedHasTheLongKeys) {
     EXPECT_EQ(far.long_refs(), 0u);
     const uint64_t size = far.size();
     far.longest = 2509;
+    far.longs = 2000;
     far.long_bytes = 2000 * 2477;
     EXPECT_GT(far.long_refs(), 2000u);
     EXPECT_EQ(far.size(), size + 4096 * far.long_refs());

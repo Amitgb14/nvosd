@@ -3095,6 +3095,7 @@ TEST_F(LogWaitTest, TheNoteKeepsTheWholeNeed) {
     need.counts = 7;
     need.largest = 8000;
     need.longest = 5009;
+    need.longs = 30;
     need.long_bytes = 90000;
     EXPECT_EQ(co_await osd::note_short(*s, kPg, need), 0);
     auto got = co_await osd::noted_short(*s);
@@ -3109,6 +3110,7 @@ TEST_F(LogWaitTest, TheNoteKeepsTheWholeNeed) {
     EXPECT_EQ(got->counts, 7u);
     EXPECT_EQ(got->largest, 8000u);
     EXPECT_EQ(got->longest, 5009u);
+    EXPECT_EQ(got->longs, 30u);
     EXPECT_EQ(got->long_bytes, 90000u);
 
     const auto log = osd::stored_log(*s, other);
@@ -3133,6 +3135,7 @@ TEST_F(LogWaitTest, TheNoteKeepsTheWholeNeed) {
     EXPECT_EQ(got->pairs, 4000u) << "of the newer one only";
     EXPECT_EQ(got->large, 50000u);
     EXPECT_EQ(got->longest, 5009u);
+    EXPECT_EQ(got->longs, 30u);
     EXPECT_EQ(got->long_bytes, 90000u);
     co_await s->close();
   });

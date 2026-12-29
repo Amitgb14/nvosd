@@ -266,7 +266,7 @@ class Index : public PageFetcher {
   // The same with no changes but those: as after a checkpoint.
   uint64_t blocks_for(uint64_t keys, uint64_t bytes, uint64_t longest = 0) const;  // of a few small entries; with keys so long
   // Of so many new references above the leaves, see blocks_for(), case 5 c.
-  static uint64_t long_above(uint64_t refs, uint64_t past, uint64_t most);
+  static uint64_t long_above(uint64_t refs, uint64_t longs, uint64_t past, uint64_t most, uint64_t leaves = 0);
   // What counts for the live layer once the object (null: a new one) changes there, too:
   // 0 if it has already.
   uint64_t unheld(const ghobject_t& o, const Onode* on) const;
@@ -329,9 +329,9 @@ class Index : public PageFetcher {
     uint64_t ref_span = 0;                 // count_span() of refs
     uint64_t ref_bytes = 0;                // of `bytes`, what the counts of shared blocks are
     uint64_t largest = 0;                  // bytes of the largest pair or object put into it
-    // The length of the longest key put into it, and what all of them have past kShortKey.
-    // (Also those that are gone from it again.)
-    uint64_t longest = 0, long_bytes = 0;
+    // The length of the longest key put into it, how many are longer than kShortKey, and what
+    // all of them have past that. (Also those that are gone from it again.)
+    uint64_t longest = 0, longs = 0, long_bytes = 0;
     uint64_t hole_bytes = 0;               // of `bytes`, what ranges of omap keys to remove take
     // What goes into the tree, about.
     uint64_t tree_bytes() const;
@@ -344,7 +344,7 @@ class Index : public PageFetcher {
     uint64_t blocks = 0;  // of omap pairs that have pages of their own
     uint64_t apart = 0;   // pages of small entries that large ones may part
     uint64_t counts = 0;  // where the entries are that count who shares blocks: count_span()
-    uint64_t longest = 0, long_bytes = 0;  // of the keys that go in, as in Layer
+    uint64_t longest = 0, longs = 0, long_bytes = 0;  // of the keys that go in, as in Layer
     uint64_t refs = 0;    // blocks that long keys take above the leaves, for those that are new
     uint64_t fresh() const { return blocks + (bytes + kHalfPage - 1) / kHalfPage; }
     uint64_t grown() const { return fresh() + apart + (fresh() + apart) / 32 + refs; }
@@ -356,11 +356,13 @@ class Index : public PageFetcher {
   rt::Task<void> measure();
   void count_key(uint64_t size) {  // one more in live_
     live_.longest = std::max(live_.longest, size);
+    live_.longs += past_short(size) > 0;
     live_.long_bytes += past_short(size);
   }
   // Pages that the counts of shared blocks take at most, all of them, with those above.
   uint64_t count_blocks_ = UINT64_MAX / 4;
-  static Change change_of(const Layer& l, uint64_t again, uint64_t split, const Need& more);
+  Change change_of(const Layer& l, uint64_t again, uint64_t split, const Need& more) const;
+  std::pair<uint64_t, uint64_t> second(const Change& c) const;
   uint64_t blocks_for(const Change& c, const Change* before) const;
   void count_big(Onode& on);
   uint64_t span_of(std::map<uint64_t, RefEntry>::iterator it) const;

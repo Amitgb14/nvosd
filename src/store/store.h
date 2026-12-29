@@ -190,9 +190,9 @@ struct Need {
   uint64_t counts = 0;
   // Bytes of the largest omap pair in it, or attributes.
   uint64_t largest = 0;
-  // The longest key that it puts into the index, and what all of them have past
-  // Index::kShortKey bytes: the index's pages above the leaves are larger for them.
-  uint64_t longest = 0, long_bytes = 0;
+  // The longest key that it puts into the index, how many are longer than Index::kShortKey,
+  // and what all of them have past that: the index's pages above the leaves are larger for them.
+  uint64_t longest = 0, longs = 0, long_bytes = 0;
   // It removes objects, and does nothing else: what the store keeps for that is for it.
   bool only_removes = false;
   // In bytes, as the store counts it: a leaf is written as two, half full.

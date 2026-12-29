@@ -58,6 +58,7 @@ inline rt::Task<int> note_short(store::Store& s, spg_t pg, store::Need need) {
   encode(need.counts, b);
   encode(need.largest, b);
   encode(need.longest, b);  // (from here on: since #182)
+  encode(need.longs, b);
   encode(need.long_bytes, b);
   store::Txn t;
   t.omap_setkeys(short_note_oid(), {{stringify(pg), std::move(b)}});
@@ -93,6 +94,7 @@ inline rt::Task<std::optional<store::Need>> noted_short(store::Store& s, std::st
         }
         if (!p.end()) {
           decode(n.longest, p);
+          decode(n.longs, p);
           decode(n.long_bytes, p);
         }
       } catch (const ceph::buffer::error&) {
@@ -109,6 +111,7 @@ inline rt::Task<std::optional<store::Need>> noted_short(store::Store& s, std::st
       all->counts += n.counts;
       all->largest = std::max(all->largest, n.largest);
       all->longest = std::max(all->longest, n.longest);
+      all->longs += n.longs;
       all->long_bytes += n.long_bytes;
     }
   });

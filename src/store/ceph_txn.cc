@@ -1,4 +1,5 @@
 #include "store/ceph_txn.h"
+#include "store/index.h"
 
 namespace nvosd::store {
 
@@ -199,6 +200,7 @@ Need need_at_most(ceph::os::Transaction& t) {
   const uint64_t all = t.get_num_bytes(), rest = all - std::min(all, data);
   n.large = n.keys + rest / 4000;
   n.largest = n.longest = n.long_bytes = rest;  // (it may all be one key)
+  n.longs = rest / Index::kShortKey + 1;
   if (omap) n.keys += rest / 8;  // each key has two lengths in it, at least
   n.bytes = rest + data / 1024;  // (with the checksums)
   if (attrs || n.puts_omap) n.puts = std::max<uint64_t>(1, rest);

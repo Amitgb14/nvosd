@@ -3033,6 +3033,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     n.held += queued.held;
     n.counts += queued.counts;
     n.longest = std::max(n.longest, queued.longest);
+    n.longs += queued.longs;
     n.long_bytes += queued.long_bytes;
     return have_room(n, more);
   }
@@ -3052,6 +3053,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       q.large += n.large - n_.large;
       q.held += n.held - n_.held;
       q.counts += n.counts - n_.counts;
+      q.longs += n.longs - n_.longs;
       q.long_bytes += n.long_bytes - n_.long_bytes;
       q.longest = q.keys || q.long_bytes ? std::max(q.longest, n.longest) : 0;  // (until none is queued)
       n_ = n;
@@ -3103,6 +3105,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   }
   static void put_key(Need* n, uint64_t size) {
     n->longest = std::max(n->longest, size);
+    n->longs += Index::past_short(size) > 0;
     n->long_bytes += Index::past_short(size);
   }
   Need need_of(const Txn& txn, bool exact) const {
@@ -3206,7 +3209,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // omap and extents. Reads the index.
   Need need_of_clones(const Txn& txn) const {
     Need n;
-    uint64_t keys = 0, bytes = 0, large = 0, counts = 0, long_bytes = 0;  // that the transaction itself put before
+    uint64_t keys = 0, bytes = 0, large = 0, counts = 0, longs = 0, long_bytes = 0;  // that the transaction itself put before
     for (auto& op : txn.ops_) {
       if (op.kind == Txn::kClone || op.kind == Txn::kCloneRange) {
         const OnodeRef to = index.find(op.oid2);
@@ -3237,6 +3240,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         n.bytes += bytes;
         n.large += large;
         n.counts += counts;
+        n.longs += longs;
         n.long_bytes += long_bytes;  // (`longest` is in need_of())
       }
       if (op.kind == Txn::kWrite) counts += Index::kApart * (blocks_for(op.data.length()) + 1);  // (in pieces, all over the store)
@@ -3245,6 +3249,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       bytes += op.kind == Txn::kWrite ? 0 : op.data.length();
       for (auto& [k, v] : op.kv) {
         bytes += k.size() + v.length();
+        longs += Index::past_short(Index::kOmapKey + k.size()) > 0;
         long_bytes += Index::past_short(Index::kOmapKey + k.size());
         large += Index::large_pair(k.size(), v.length());
       }
@@ -3266,6 +3271,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     n->counts += more.counts;
     n->largest = std::max(n->largest, more.largest);
     n->longest = std::max(n->longest, more.longest);
+    n->longs += more.longs;
     n->long_bytes += more.long_bytes;
   }
   bool unsettled() const {
@@ -5385,7 +5391,7 @@ rt::Task<int> Store::admit(Need n) {
 double Store::fullness() const { return impl_->fullness(); }
 uint64_t Need::long_refs() const {
   if (longest <= Index::kLongKey) return 0;
-  return Index::long_above(keys + large + bytes / (kBlock / 2), Index::past_short(longest), 2 * long_bytes);
+  return Index::long_above(keys + large + bytes / (kBlock / 2), longs, Index::past_short(longest), long_bytes);
 }
 bool Store::could_fit(const Need& n) const {
   const Impl& m = *impl_;

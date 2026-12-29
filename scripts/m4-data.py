@@ -66,7 +66,7 @@ def content(o):
 # The names. Long ones: an object's as long as Ceph allows, an xattr's too, and omap keys
 # of more than half a page of the store's index, alike in twos.
 def obj_name(i):
-    return "obj-" + "n" * 2038 + "%06d" % i if st.get("long") else "obj-%06d" % i
+    return "obj-" + "n" * 2037 + "%07d" % i if st.get("long") else "obj-%06d" % i
 
 
 def xattr_name(i):
