@@ -1282,7 +1282,10 @@ primary, they are found in the log and held anew. The store's format does not ch
   When the limit falls, 200 entries at most go with each write, or each second. What was let go is
   not taken again before the store is less than 70% full and the limit is twice what it was then, also not after
   another change: else a fill that goes up and down around the limit would write and trim the same entries
-  over and over. The limit is worked out once a second. A replica says in its replies whether
+  over and over. In numbers that is well below 70%, as the room is counted up to where usual writes begin to wait (93 to 97%
+  full): let go at 75%, a PG holds again below some 53 to 57%, and what clients that only might come had, let go at 70%,
+  below some 43 to 47%. In between it has its usual log, and so the gap above. Only the running OSD knows this:
+  after a restart the limits begin anew. The limit is worked out once a second. A replica says in its replies whether
   it is 70 or 75% full; an older build does not, and counts by its share of room, or not at all if it does not tell that.
 - **Who goes first:** clients that only might come, before those that send their writes again now. As a log is trimmed from its
   oldest entry on, that is a choice between PGs, not within one. A PG counts as one with a client that sends for the first
