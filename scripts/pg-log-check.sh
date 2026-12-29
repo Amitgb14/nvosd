@@ -574,7 +574,8 @@ fi
 if [[ $WHAT == all || $WHAT == strays ]]; then
   # Few others in the PG: backfill goes by ranges of 64 of the primary's objects,
   # and all of these are to be in one.
-  fresh --osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1
+  # (And none is held for clients that are gone, or there is no backfill.)
+  fresh --osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1 --resent-log-entries 0
   py make strays 9000 || fail "writes"
   stop "$X"
   py drop strays 9000 || fail "deletes"

@@ -51,7 +51,8 @@
 #             and the default of 2 would leave it up in the map for ever. The
 #             cluster's own setting is put back, also after a failure.
 # The OSDs run with a 20-entry PG log during the check (so backfill is
-# reachable) and are restarted with their usual settings at the end.
+# reachable; in `backfill` and `readerr` they also hold no more of it for clients
+# that may send writes again) and are restarted with their usual settings at the end.
 # M4_CUT=N: the OSDs cut the connections between them, at both ends, one in N
 # times that they read or write one (nvosd-osd --inject-socket-failures), in
 # whatever part runs: during peering, writes, recovery, backfill and scrub. 100
@@ -66,6 +67,7 @@ SMALL=(--osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim
 M4_CUT=${M4_CUT:-0} cuts=0
 [[ $M4_CUT =~ ^[0-9]+$ ]] || { echo "M4_CUT must be a number"; exit 1; }
 ((10#$M4_CUT == 0)) || SMALL+=(--inject-socket-failures "$M4_CUT")
+USUAL=("${SMALL[@]}")
 count_cuts() {  # of osd.$1 since its start (which empties the log)
   local n
   n=$(grep -c "^cut the connection" "build/osd$1.log" 2>/dev/null || true)
@@ -97,6 +99,15 @@ start() {
   local id=$1
   shift
   scripts/test-cluster.sh nvosd-start "$id" "${BASE[@]}" "$@" >/dev/null || fail "osd.$id start"
+}
+# Nothing held for clients that are gone (--resent-log-entries), or usual: while a PG holds
+# entries for them, an OSD that comes back recovers from the log, and needs no backfill.
+hold() {
+  local o
+  SMALL=("${USUAL[@]}")
+  [[ $1 == usual ]] || SMALL+=(--resent-log-entries 0)
+  for o in "${OSDS[@]}"; do stop "$o"; start_small "$o"; done
+  wait_clean || fail "not clean after a restart of all"
 }
 start_small() { local id=$1; shift; start "$id" "${SMALL[@]}" "$@"; }
 wait_clean() {
@@ -325,11 +336,13 @@ if [[ $WHAT == all || $WHAT == recovery ]]; then
   done
 fi
 if [[ $WHAT == all || $WHAT == backfill ]]; then
+  hold nothing
   for v in "${OSDS[@]}"; do
     k=$((k + 1))
     round "$v" 800 - "r$k" backfill
     ok "backfill of osd.$v"
   done
+  hold usual
 fi
 if [[ $WHAT == all || $WHAT == crash ]]; then
   # SIGKILL during writes: the writes go on with the other two.
@@ -458,6 +471,7 @@ if [[ $WHAT == all || $WHAT == scrub ]]; then
   ok "repair"
 fi
 if [[ $WHAT == all || $WHAT == readerr ]]; then
+  hold nothing
   pg="$(pool_id).0"
   read -r prim r1 r2 < <(c pg map "$pg" | sed 's/.*acting \[\([0-9]*\),\([0-9]*\),\([0-9]*\)\].*/\1 \2 \3/')
   # Rot the data of every head of the PG that has some on osd.$1 (stopped).
@@ -539,6 +553,7 @@ if [[ $WHAT == all || $WHAT == readerr ]]; then
   scrub_pool repair || fail "repair did not finish"
   for v in "$r1" "$prim"; do verify_alone "$v"; done
   ok "no copy counts as recovered while none can be read"
+  hold usual
 fi
 
 if [[ $WHAT == all || $WHAT == read ]]; then
