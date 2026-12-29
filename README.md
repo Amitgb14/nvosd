@@ -109,6 +109,13 @@ may behave differently:
   GB through S3, and less than half of it through `ceph-fuse` and `rbd-fuse`. The loads took
   as long, or up to 3 % longer. Small single requests get slower with it (see Cores).
 
+### Names for a KV cache
+
+Use short object names and omap keys, a hash of 32 to 64 characters for example: once the index no longer
+fits in its memory, small reads with keys of 512 bytes ran at about half the speed of those with 16, and while it fits, single first reads
+after a restart were 15 to 37 % slower. If omap keys have to be long, let them begin
+alike and differ at the end, which cost little (up to 8 %); for values of 1 MiB the length made no difference in speed (`bench/results/key-length.md`).
+
 ### Client fan-out (M5)
 
 Our client (`src/client`) can ask for a write's replicas to ack it
