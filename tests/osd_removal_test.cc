@@ -697,6 +697,7 @@ TEST_F(ResentTest, DroppedWithoutTheFlagForWrites) {
 // The write waits for its object when the connection is cut. It comes again over the next one and
 // is dropped: it is in no log yet. Then the first copy runs.
 TEST_F(ResentTest, DroppedWhileTheFirstCopyWaits) {
+  for (int flag : {CEPH_OSD_FLAG_WRITE, CEPH_OSD_FLAG_READ})  // (class calls are sent as reads)
   run([&]() -> rt::Task<void> {
     co_await begin();
     co_await new_interval();
@@ -708,7 +709,7 @@ TEST_F(ResentTest, DroppedWhileTheFirstCopyWaits) {
     c->close();
     c = client();
     EXPECT_TRUE(OsdTest::told_to_wait_with(*osd, c, pg, object()));
-    OsdTest::op(*osd, c, append(100, "o", 7, 0, CEPH_OSD_FLAG_WRITE, 1));
+    OsdTest::op(*osd, c, append(100, "o", 7, 0, flag, 1));
     OsdTest::free_object(*osd, object());
     EXPECT_TRUE(co_await until([&] { return size() == 1; }));
     co_await appends(c, 101, 101, "p");
@@ -921,6 +922,82 @@ TEST_F(ResentTest, AReplicaWritesAPgLog) {
   });
 }
 
+// The client has the map of the change before the OSD, and sends its write again: it ignores the
+// answer that is on its way. The copy waits here for that map while others write.
+TEST_F(ResentTest, ACopyWaitsForTheMapOfTheChange) {
+  run([&]() -> rt::Task<void> {
+    co_await begin();
+    auto c = client(), d = client();
+    co_await appends(c, 100, 100);
+    const epoch_t before = now();
+    change({0}, 0, [&](OSDMap::Incremental& i) { resize(i); });
+    OsdTest::op(*osd, c, append(100, "o", 7, now(), CEPH_OSD_FLAG_WRITE, 1));
+    EXPECT_EQ(OsdTest::wait_for_map(*osd), 1u);
+    co_await appends(d, 1, 3 * kLog, "o", 8, before);
+    OsdTest::apply(*osd, map);
+    co_await wait_active();
+    EXPECT_TRUE(co_await until([&] { return osd->stats().dup_ops > 0; }));
+    EXPECT_EQ(size(), 3u * kLog + 1);
+    // Once it is answered, and the other has written with the new map, nothing is held.
+    co_await appends(d, 3 * kLog + 1, 3 * kLog + 1, "p", 8);
+    co_await r.sleep_for(2100ms);
+    osd->find_pg(pg)->check_resent();
+    EXPECT_EQ(OsdTest::held_for(*osd, pg), 0u);
+  });
+}
+// It is two changes ahead, and has sent the write again for each. The answer to the first of these
+// copies, which it ignores, does not end the wait for the second.
+TEST_F(ResentTest, CopiesWaitForTheMapsOfTwoChanges) {
+  PgResent::arrives = 0s;
+  run([&]() -> rt::Task<void> {
+    co_await begin();
+    auto c = client(), d = client();
+    co_await appends(c, 100, 100);
+    change({0}, 0, [&](OSDMap::Incremental& i) { resize(i); });
+    const auto first = map;
+    OsdTest::op(*osd, c, append(100, "o", 7, now(), CEPH_OSD_FLAG_WRITE, 1));
+    change({0}, 0, [&](OSDMap::Incremental& i) { resize(i); });
+    OsdTest::op(*osd, c, append(100, "o", 7, now(), CEPH_OSD_FLAG_WRITE, 2));
+    EXPECT_EQ(OsdTest::wait_for_map(*osd), 2u);
+    OsdTest::apply(*osd, first);
+    co_await wait_active();
+    EXPECT_TRUE(co_await until([&] { return osd->stats().dup_ops == 1; }));
+    osd->find_pg(pg)->check_resent();
+    EXPECT_EQ(OsdTest::held_for(*osd, pg), 1u);
+    co_await appends(d, 1, 3 * kLog, "o", 8, first->get_epoch());
+    OsdTest::apply(*osd, map);
+    co_await wait_active();
+    EXPECT_TRUE(co_await until([&] { return osd->stats().dup_ops == 2; }));
+    EXPECT_EQ(size(), 3u * kLog + 1);
+  });
+}
+// No change at all: the client is told to wait while its write runs, and may go on before the
+// answer comes. So it sends it again, and ignores that answer. If the answer comes first it counts.
+TEST_F(ResentTest, LetGoOnBeforeTheAnswer) {
+  for (bool answer_first : {false, true}) {
+    run([&]() -> rt::Task<void> {
+      co_await begin();
+      auto c = client(), d = client();
+      OsdTest::op(*osd, c, append(100));
+      EXPECT_TRUE(co_await logged(7, 100));
+      EXPECT_TRUE(OsdTest::told_to_wait_with(*osd, c, pg, object()));
+      const uint64_t n = osd->stats().ops;
+      if (!answer_first) OsdTest::forget(*osd, c.get());
+      EXPECT_TRUE(co_await until([&] { return osd->stats().ops > n; }));
+      if (answer_first) OsdTest::forget(*osd, c.get());
+      EXPECT_EQ(OsdTest::held_for(*osd, pg), answer_first ? 0u : 1u);
+      co_await appends(d, 1, 3 * kLog, "o", 8);
+      if (answer_first) co_return;
+      OsdTest::op(*osd, c, append(100, "o", 7, 0, CEPH_OSD_FLAG_WRITE, 1));
+      EXPECT_TRUE(co_await until([&] { return osd->stats().ops > n + 1 + 3 * kLog; }));
+      EXPECT_EQ(size(), 3u * kLog + 1);
+      co_await r.sleep_for(2100ms);
+      osd->find_pg(pg)->check_resent();
+      EXPECT_EQ(OsdTest::held_for(*osd, pg), 0u);
+    });
+    if (HasFailure()) break;
+  }
+}
 // One test for each place in the OSD that tells the rule of something: without it the rule does
 // not hold, and resent.h's own tests do not see that.
 
@@ -1128,6 +1205,55 @@ TEST_F(ResentTest, ThePoolIsDeleted) {
     EXPECT_EQ(OsdTest::held_entries(*osd), 0u);
   });
 }
+// The replicas answer the client (net/fanout.h): that is an answer, too.
+TEST_F(ResentTest, AnsweredByTheReplicas) {
+  PgResent::arrives = 0s;
+  run([&]() -> rt::Task<void> {
+    co_await begin();
+    auto c = client();
+    co_await appends(c, 100, 100, "p");
+    co_await new_interval();
+    co_await new_interval();  // one copy again: the PG is clean
+    EXPECT_TRUE(co_await until([&] { return clean(); })) << state();
+    const uint64_t n = osd->stats().fanout_replies;
+    OsdTest::op(*osd, c, append(99, "o", 7, 0, int(CEPH_OSD_FLAG_WRITE | net::kOpFanout)));
+    EXPECT_TRUE(co_await until([&] { return osd->stats().fanout_replies > n && size() == 1; }));
+    co_await appends(c, 100, 100, "p");
+    osd->find_pg(pg)->check_resent();
+    EXPECT_EQ(OsdTest::held_for(*osd, pg), 0u);
+  });
+}
+// Whether an op writes is what its ops say, not the message's flags.
+TEST_F(ResentTest, WhatWrites) {
+  run([&]() -> rt::Task<void> {
+    co_await begin();
+    auto call = [&](const char* cls, const char* method) {
+      auto m = client_op();
+      m->ops.resize(1);
+      auto& o = m->ops[0];
+      o.op.op = CEPH_OSD_OP_CALL;
+      o.op.cls.class_len = strlen(cls);
+      o.op.cls.method_len = strlen(method);
+      o.indata.append(cls, strlen(cls));
+      o.indata.append(method, strlen(method));
+      return m;
+    };
+    EXPECT_TRUE(osd->writes(*call("lock", "lock")));
+    EXPECT_FALSE(osd->writes(*call("lock", "get_info")));
+    EXPECT_TRUE(osd->writes(*call("no_such", "method")));  // (as we cannot tell)
+    auto cut = call("lock", "lock");
+    cut->ops[0].indata.clear();
+    EXPECT_FALSE(osd->writes(*cut));  // it is refused
+    EXPECT_FALSE(osd->writes(*client_op()));
+    auto read = client_op();
+    read->ops.resize(1);
+    read->ops[0].op.op = CEPH_OSD_OP_READ;
+    EXPECT_FALSE(osd->writes(*read));
+    read->ops.resize(2);
+    read->ops[1].op.op = CEPH_OSD_OP_SETXATTR;
+    EXPECT_TRUE(osd->writes(*read));
+  });
+}
 // Another PG's log that waits a little for room does not shorten all logs; one that waits long does.
 TEST_F(ResentTest, APgLogWaitsForRoom) {
   run([&]() -> rt::Task<void> {
@@ -1190,8 +1316,8 @@ TEST_F(ResentTest, AnswersThatAreNotRead) {
 
 // Clients as in the model of osd_resent_test, but with an OSD: so a place that does not tell the
 // rule of something is seen. They append to a few objects, and in the end each byte is there once.
-// There are changes with the same primary, of which clients learn later; connections that are cut
-// at a change; writes that wait for their object or for a map; and clients that are told to wait.
+// There are changes with the same primary, of which clients learn later, or before the OSD;
+// connections that are cut at a change; writes that wait for their object or for a map; and clients that are told to wait.
 TEST_F(ResentTest, EachWriteOnceMatchModel) {
   PgResent::arrives = 0s;  // (what is sent is read before a connection is cut)
   struct Op {
@@ -1208,7 +1334,9 @@ TEST_F(ResentTest, EachWriteOnceMatchModel) {
     std::map<int, Op> open;
     std::set<std::string> kept, told;  // told: it has not read that yet
   };
-  for (unsigned seed = 0; seed < 40 && !HasFailure(); ++seed) {
+  const char* first = getenv("MODEL_FIRST");  // (for more of them: that seed, and 39 more)
+  const unsigned from = first ? atoi(first) : 0, seeds = from + 40;
+  for (unsigned seed = from; seed < seeds && !HasFailure(); ++seed) {
     std::mt19937 rng(seed);
     auto one_in = [&](int n) { return rng() % n == 0; };
     run([&]() -> rt::Task<void> {
@@ -1247,20 +1375,9 @@ TEST_F(ResentTest, EachWriteOnceMatchModel) {
         }
         if (hears) c.kept.merge(std::exchange(c.told, {}));
       };
-      // One of its writes has its entry since the last change, and no answer yet. Told to wait now,
-      // and let go on before the answer comes, the client ignores that, and there is no change that
-      // would hold the entry: DESIGN.md has this under "Not solved".
-      auto runs = [&](Client& c) {
-        const auto& p = osd->find_pg(pg)->ps();
-        const auto& log = p.get_pg_log().get_log().log;
-        return std::any_of(log.begin(), log.end(), [&](const pg_log_entry_t& e) {
-          return e.version.epoch >= p.get_info().history.same_interval_since && e.reqid.name.num() == c.who &&
-                 c.open.contains(e.reqid.tid);
-        });
-      };
       const char* names[] = {"o", "p", "q"};
       auto tells = [&](Client& c, const std::string& name) {
-        if (c.kept.contains(name) || runs(c) || !OsdTest::told_to_wait_with(*osd, c.conn, pg, object(name.c_str()))) return;
+        if (c.kept.contains(name) || !OsdTest::told_to_wait_with(*osd, c.conn, pg, object(name.c_str()))) return;
         for (auto o : names)  // (with many it is the whole PG)
           if (OsdTest::is_to_wait(*osd, c.conn.get(), pg, object(o))) c.told.insert(o);
       };
@@ -1287,8 +1404,14 @@ TEST_F(ResentTest, EachWriteOnceMatchModel) {
           case 0: {
             if (one_in(2)) break;
             if (osd->epoch() < now()) OsdTest::apply(*osd, map);  // (each map, or it drops the clients)
-            change_and_apply({0}, 0, [&](OSDMap::Incremental& i) { resize(i); });
+            change({0}, 0, [&](OSDMap::Incremental& i) { resize(i); });
             interval = now();
+            if (one_in(2)) {  // clients have the map before the OSD
+              for (auto& x : clients)
+                if (one_in(2)) learns(x);
+              break;
+            }
+            OsdTest::apply(*osd, map);
             for (auto& x : clients) {
               if (!one_in(3)) continue;
               read(x);  // (what arrived; later answers are lost)

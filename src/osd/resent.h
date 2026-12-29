@@ -19,7 +19,9 @@
 //
 // Owed are those up to that tid which came, but were dropped, or whose answer is not sent, or
 // was sent just now. When the connection is gone, all begins again for the client. A copy
-// that was sent with an older map says only that a newer copy is to come.
+// that was sent with an older map says only that a newer copy is to come. And of several copies
+// of a write the one that was sent last counts, as its client ignores the answers to the others:
+// they may come in between, as each waits for the map that it was sent with.
 #pragma once
 
 #include <algorithm>
@@ -81,11 +83,12 @@ class Resent {
         const Open& was = were.at(c);
         o.conn = was.conn;
         o.number = was.number;
-        o.owed[e.reqid.tid] = {k->second->object, Write::kDropped, now};
+        o.owed[e.reqid.tid] = {k->second->object, Write::kDropped, now, k->second->attempt};
       }
     }
     // One that was idle: the last answer of this OSD, the primary before, has arrived. (If a write
-    // of its was under way, that runs again now, with its older map, and opens it.)
+    // of its was under way, that runs again now, with its older map, and opens it. Only ops that
+    // waited longer run before, and osd_client_message_cap keeps these below what a log holds.)
     for (auto it = open_.begin(); it != open_.end();) {
       const bool idle = it->second.owed.empty() && was_idle(it->first, now);
       it = idle ? open_.erase(it) : std::next(it);
@@ -118,7 +121,7 @@ class Resent {
     }
     if (it == open_.end() || !over(it->second, conn, now)) return;
     Open& o = it->second;
-    if (r.tid <= o.last) o.owed[r.tid] = {object, Write::kRuns, now, attempt};
+    if (r.tid <= o.last) owes(o, r.tid, {object, Write::kRuns, now, attempt});
     if (r.tid >= o.last && !o.came && sent_all()) o.came = true;
     o.last = std::max(o.last, r.tid);
     o.until = std::max(o.until, now + wait_);
@@ -128,8 +131,8 @@ class Resent {
   // A write is dropped, not looked up: its client sends it again, perhaps after later ones
   // for other objects. at: its entry in the log; the log's head, if it has none, but a copy of
   // it runs and may get one; or nothing.
-  void dropped(const osd_reqid_t& r, std::optional<eversion_t> at, const Object& object, const ConnRef& conn,
-               Time now) {
+  void dropped(const osd_reqid_t& r, std::optional<eversion_t> at, const Object& object, int attempt,
+               const ConnRef& conn, Time now) {
     if (!of_client(r) || conn->closed()) return;
     auto it = open_.find(client(r));
     // (Without either: one with an older map may have been here, and be under way.)
@@ -138,7 +141,7 @@ class Resent {
     Open& o = it->second;
     if (!over(o, conn, now)) return;
     o.last = std::max(o.last, r.tid);
-    o.owed[r.tid] = {object, Write::kDropped, now};
+    owes(o, r.tid, {object, Write::kDropped, now, attempt});
   }
 
   // The answer to a client's write is sent, by us alone. Or by the replicas: over connections
@@ -199,7 +202,7 @@ class Resent {
     Object object;
     enum State { kDropped, kRuns, kAnswered } state = kDropped;
     Time since{};
-    int attempt = 0;  // of the copy that came last
+    int attempt = 0;  // of the copy that was sent last
   };
   struct Open {
     ceph_tid_t last = 0;
@@ -248,6 +251,11 @@ class Resent {
     }
     o.until = std::max(o.until, now + wait_);
     return it;
+  }
+  // Unless a later copy of it is known.
+  static void owes(Open& o, ceph_tid_t tid, Write w) {
+    const auto [it, added] = o.owed.try_emplace(tid, w);
+    if (!added && it->second.attempt <= w.attempt) it->second = std::move(w);
   }
   // It sends all again, as after an interval change.
   void anew(Open& o, Time now) {

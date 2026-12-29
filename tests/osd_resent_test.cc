@@ -67,8 +67,8 @@ struct ResentUnit : ::testing::Test {
   void answer(int client, ceph_tid_t tid, int attempt = 1) {
     r.answered(req(client, tid), attempt, conn(client), now);
   }
-  void drop(int client, ceph_tid_t tid, const char* o = "o") {
-    r.dropped(req(client, tid), entry(req(client, tid)), o, conn(client), now);
+  void drop(int client, ceph_tid_t tid, const char* o = "o", int attempt = 1) {
+    r.dropped(req(client, tid), entry(req(client, tid)), o, attempt, conn(client), now);
   }
   std::set<std::string> kept;  // objects with which clients are to wait
   std::set<int> refused;
@@ -103,6 +103,25 @@ TEST_F(ResentUnit, UntilTheLastOfAClientComes) {
   EXPECT_EQ(r.hold_from(), at(2));
   comes(2, 6);
   EXPECT_EQ(r.hold_from(), kNone);
+}
+// Several copies on the way: only the one that was sent last counts, whatever comes when.
+TEST_F(ResentUnit, AnOlderCopyComesAfterANewerOne) {
+  for (bool change : {false, true}) {
+    log.clear();
+    add(1, req(1, 10));
+    begin();
+    drop(1, 10, "o", 3);  // (it waits for a map)
+    if (change) begin();
+    comes_with(epoch, 1, 10, true, 2), answer(1, 10, 2);
+    later(3s);
+    EXPECT_EQ(r.hold_from(), at(1));
+    drop(1, 10, "o", 1);
+    comes_with(epoch, 1, 10, true, 3);
+    drop(1, 10, "o", 2);  // (nor does an older one that is dropped now)
+    answer(1, 10, 3);
+    later(3s);
+    EXPECT_FALSE(r.holds());
+  }
 }
 // The time for the second answer begins when it is sent, not when the write is looked up.
 TEST_F(ResentUnit, TheAnswerTakesLong) {
@@ -539,7 +558,7 @@ struct Model {
         c.waits_with.insert(object(op.tid));
       }
       if (e != log.end()) e->comes_again = true;
-      r.dropped(q, e != log.end() ? std::optional(e->version) : std::nullopt, o, c.conn, now);
+      r.dropped(q, e != log.end() ? std::optional(e->version) : std::nullopt, o, op.attempt, c.conn, now);
       return;
     }
     r.looked_up(q, e != log.end() ? e->version : log.empty() ? eversion_t() : log.back().version, o, op.epoch, op.attempt,

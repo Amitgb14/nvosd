@@ -2493,6 +2493,9 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
       want_map(op->get_map_epoch());  // the client goes on once we have it
       return;
     }
+    // One that it sends again for a change that we do not know of: its entry is to be there then.
+    if (op->get_retry_attempt() > 0)
+      if (PG* p = find_pg(op->get_spg())) p->write_dropped(*op, c);
     wait_for_map(op->get_map_epoch(), [this, c, op, accepted] { dispatch_op(c, op, accepted); }, op, c);
     return;
   }
@@ -2578,12 +2581,14 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     m->set_reply_versions(v, uv);
     answered = answered || !c->closed();
     c->send(std::move(m), net::answered(*op));
-    if (is_write)
-      if (PG* now = find_pg(spg)) now->write_answered(*op, c, true);
-  };
-  // It is dropped here, and its client sends it again.
-  auto note_dropped = [&] {
-    if (PG* now = find_pg(spg)) now->write_dropped(*op, c);
+    PG* now = is_write ? find_pg(spg) : nullptr;
+    if (!now) return;
+    // Told to keep it while it ran, and let go on before this answer: the client has sent it again,
+    // and ignores the answer. (Else the answer comes before the word that it may go on.)
+    if (accepted->sent_again && r >= 0 && !backoffs_.blocks(c.get(), spg, op->get_hobj().get_head()))
+      now->write_dropped(*op, c);
+    else
+      now->write_answered(*op, c, true);
   };
   if (!op_in_pg(*map_, *op)) {
     ++stats_.misdirected;
@@ -2624,7 +2629,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     ++stats_.failsafe_drops;
     say_full();
     drop_write(spg, oid, c, *op);
-    note_dropped();
+    if (PG* now = find_pg(spg)) now->write_dropped(*op, c);  // (it can be in the log)
     OPTRACE(op, "dropped: store failsafe full");
     co_return;
   }
@@ -2791,7 +2796,6 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // has sent the other, which would then run though the client heard that it failed.
   if (accepted->sent_again) {
     unlock_obj(oid, l);
-    note_dropped();
     OPTRACE(op, "dropped: the client was told to keep it while it waited");
     co_return;
   }
@@ -2802,7 +2806,6 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     unlock_obj(oid, l);
     if (resent) {
       ++stats_.failsafe_drops;
-      note_dropped();
       OPTRACE(op, "dropped: after one without room");
     } else {
       reply(-ENOSPC, eversion_t(), 0);
@@ -2879,7 +2882,6 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   // answer that it failed, as above, and no mark: all behind it are kept, too.
   if (accepted->sent_again && (r < 0 || got != Room::kYes)) {
     unlock_obj(oid, l);
-    note_dropped();
     OPTRACE(op, "dropped: failed (" << r << "), and the client was told to keep it");
     co_return;
   }
@@ -2897,7 +2899,6 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
       ++stats_.failsafe_drops;
       OPTRACE(op, "dropped: no room");
       drop_write(spg, oid, c, *op);
-      note_dropped();
       unlock_obj(oid, l);
       co_return;
     }

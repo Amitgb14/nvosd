@@ -815,7 +815,7 @@ void PG::write_dropped(const MOSDOp& op, const std::shared_ptr<net::Msgr2Conn>& 
   } else {
     at = v;
   }
-  resent_.dropped(op.get_reqid(), at, op.get_hobj().get_head(), c, rt::Clock::now());
+  resent_.dropped(op.get_reqid(), at, op.get_hobj().get_head(), op.get_retry_attempt(), c, rt::Clock::now());
 }
 void PG::write_answered(const MOSDOp& op, const std::shared_ptr<net::Msgr2Conn>& c, bool by_us) {
   resent_.answered(op.get_reqid(), op.get_retry_attempt(), c, rt::Clock::now(), by_us);
