@@ -860,9 +860,12 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   uint64_t staged_left = 0;
   std::multiset<uint64_t> staged_peaks;
   uint64_t checkpoints = 0, replayed = 0;
+  uint64_t need_over = 0, needs = 0, need_reads = 0;
   uint64_t log_waits = 0, log_wait_us = 0;  // commits that waited for log space
   int paced = 0;                            // commits waiting now
   uint64_t memory_waits = 0;                // ... for the memory of changes not saved yet
+  uint64_t room_waits = 0, room_wait_us = 0;  // commits, and admit(), that waited for free space
+  uint64_t room_waiting = 0;                  // ... and wait now
   uint64_t last_ckpt_bytes = 0, last_ckpt_us = 0;
   std::vector<std::pair<uint64_t, uint32_t>> new_pages;  // allocated by the checkpoint running
   // Blocks taken for pages to come, and not used yet.
@@ -941,8 +944,32 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     progress.advance(UINT64_MAX);
   }
 
-  rt::Task<int> pwrite_all(const char* buf, size_t len, uint64_t off) {
+  using Write = StoreOptions::Write;
+  // For tests: the first n bytes of a write, and then what was there before.
+  rt::Task<int> cut_short(const char* buf, size_t len, uint64_t off, size_t n) {
+    if (n == 0) co_return 0;
+    rt::AlignedBuf b(len, rt::AlignedBuf::Uninit{});
+    if (co_await r.pread(fd, b.data(), len, base + off) != long(len)) co_return -EIO;
+    std::memcpy(b.data(), buf, n);
+    co_return co_await r.pwrite(fd, b.data(), len, base + off) == long(len) ? 0 : -EIO;
+  }
+  rt::Task<uint64_t> let_through(Write what, size_t len) {
+    uint64_t n = opts.cut_write(what, len);
+    while (n == StoreOptions::kInFlight) {
+      co_await r.sleep_for(std::chrono::microseconds(100));
+      n = opts.cut_write(what, 0);
+    }
+    co_return n;
+  }
+  rt::Task<void> held_by_test() {
+    while (opts.hold_ckpt && !failed && opts.hold_ckpt()) co_await r.sleep_for(std::chrono::microseconds(100));
+  }
+  rt::Task<int> pwrite_all(const char* buf, size_t len, uint64_t off, Write what) {
     if (!*alive) co_return -EBADF;  // (the file may be another's by now)
+    if (opts.cut_write) {
+      const uint64_t n = co_await let_through(what, len);
+      if (n < len) co_return co_await cut_short(buf, len, off, n);
+    }
     long res = co_await r.pwrite(fd, buf, len, base + off);
     co_return res == long(len) ? 0 : (res < 0 ? int(res) : -EIO);
   }
@@ -950,6 +977,15 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     if (!*alive) co_return -EBADF;
     size_t len = 0;
     for (auto& i : v) len += i.iov_len;
+    if (opts.cut_write) {
+      const uint64_t n = co_await let_through(Write::kCommit, len);
+      if (n < len) {
+        rt::AlignedBuf b(len, rt::AlignedBuf::Uninit{});
+        size_t at = 0;
+        for (auto& i : v) std::memcpy(b.data() + std::exchange(at, at + i.iov_len), i.iov_base, i.iov_len);
+        co_return co_await cut_short(b.data(), len, off, n);
+      }
+    }
     long res = co_await r.pwritev(fd, v.data(), int(v.size()), base + off);
     co_return res == long(len) ? 0 : (res < 0 ? int(res) : -EIO);
   }
@@ -1399,14 +1435,14 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
           len += todo[j++].buf.size();
         int rc;
         if (j == i + 1) {
-          rc = co_await paced_write(todo[i].buf.data(), len, todo[i].off);
+          rc = co_await paced_write(todo[i].buf.data(), len, todo[i].off, Write::kPages);
         } else {
           rt::AlignedBuf b(len, rt::AlignedBuf::Uninit{});
           for (uint64_t at = 0; size_t k : std::views::iota(i, j)) {
             std::memcpy(b.data() + at, todo[k].buf.data(), todo[k].buf.size());
             at += todo[k].buf.size();
           }
-          rc = co_await paced_write(b.data(), len, todo[i].off);
+          rc = co_await paced_write(b.data(), len, todo[i].off, Write::kPages);
         }
         if (rc < 0) co_return rc;
         i = j;
@@ -1419,9 +1455,10 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   }
   // A checkpoint's write: at opts.ckpt_write_mbps, or faster the fuller the
   // log (up to 4x).
-  rt::Task<int> paced_write(const char* buf, size_t n, uint64_t off) {
+  rt::Task<int> paced_write(const char* buf, size_t n, uint64_t off, Write what) {
+    if (opts.hold_ckpt) co_await held_by_test();
     auto t0 = rt::Clock::now();
-    int rc = co_await pwrite_all(buf, n, off);
+    int rc = co_await pwrite_all(buf, n, off, what);
     ckpt_bytes += n;
     if (rc == 0 && opts.ckpt_write_mbps) {
       double mbps = opts.ckpt_write_mbps * (1 + 3 * ckpt_urgency());
@@ -1483,7 +1520,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         }
         bits_crc[slot][first + i] = crc(p, kBlock);
       }
-      if (int rc = co_await paced_write(b.data(), b.size(), bits_off(slot) + uint64_t(first) * kBlock); rc < 0)
+      if (int rc = co_await paced_write(b.data(), b.size(), bits_off(slot) + uint64_t(first) * kBlock, Write::kBits); rc < 0)
         co_return rc;
     }
     co_return 0;
@@ -1627,7 +1664,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       tail_v = b.tail;
       any = true;
     }
-    if (any) bump();
+    if (any) keep_own(), bump();
   }
 
   // The first extent that ends after off.
@@ -2161,7 +2198,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     std::memcpy(b.data(), &len, 4);
     std::memcpy(b.data() + 4, &c, 4);
     ckpt_bytes += total;
-    co_return co_await pwrite_all(b.data(), total, sb.ckpt_off[slot]);
+    co_return co_await pwrite_all(b.data(), total, sb.ckpt_off[slot], Write::kHead);
   }
   // Collections are in the header: how many bytes there is room for.
   bool colls_fit(uint64_t more) const {
@@ -2312,7 +2349,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
             if (rc < 0) break;
             char* p = b.data() + uint64_t(run.first) * kBlock;
             if (runs->size() > 1) checksum_part(x, run.first, run.n, p, good, run.sums);
-            rc = co_await s->pwrite_all(p, uint64_t(run.n) * kBlock, run.to);
+            if (s->opts.hold_ckpt) co_await s->held_by_test();
+            rc = co_await s->pwrite_all(p, uint64_t(run.n) * kBlock, run.to, Write::kInline);
           }
           if (rc < 0) *e = rc;
           g->done();
@@ -2922,11 +2960,40 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   uint64_t reserve() const {
     return std::max(std::clamp<uint64_t>(nblocks / 64, 64, 4096), 2 * index.blocks_for(8, kSmallGrowth));
   }
+  // What only transactions that remove objects, and do nothing else, may take: one of them
+  // always goes in (Index::blocks_for(), case 9). All others leave it free, besides
+  // what they left before: so what one kind may take that another may not is as it was.
+  // It grows with the largest page, all of it, as the pages above the leaves do
+  // (`wide` in Index::blocks_for()): those above the counts of shared blocks as well.
+  uint64_t own(const Need& n = {}) const {
+    if (!opts.keep_own) return 0;
+    // (The 7 that count_blocks_ has on top are in the 64.)
+    return (64 + own_counts) * own_wide(n);
+  }
+  uint64_t own_wide(const Need& n = {}) const {
+    return 1 + std::max(index.largest(), n.largest / kBlock + 1) / 512;
+  }
+  // Of own(), for the counts of shared blocks: nblocks / 420, and less only on a store that
+  // an older build has filled further than we would. What is there beyond the room that
+  // deletes need is taken then, more with each checkpoint, until it is all.
+  uint64_t own_counts = 0;
+  void keep_own() {
+    const uint64_t free = nblocks - used_blocks;
+    const uint64_t others = slack() / 2 + reserve() / 2 + index.blocks_needed() + inline_blocks;
+    const uint64_t room = (free - std::min(free, others)) / own_wide();
+    own_counts = std::max(own_counts, std::min(nblocks / 420 + 4, room - std::min<uint64_t>(room, 64)));
+  }
   static bool large(const Need& n) { return n.blocks || n.bytes > kSmallGrowth; }
   // `spare`: blocks that must be left on top.
+  // (With what an entry has besides: an object's is some 200 bytes.)
+  uint64_t needed(Need n) const {
+    n.bytes += 256 * n.keys;
+    return index.blocks_needed(n);
+  }
   bool have_room(const Need& n, uint64_t spare = 0) const {
     const uint64_t free = nblocks - used_blocks;
-    uint64_t keep = index.blocks_needed(n.keys, n.bytes + 256 * n.keys) + inline_blocks;
+    uint64_t keep = needed(n) + inline_blocks;
+    if (!n.only_removes) keep += own(n);
     if (!n.removes || n.blocks || n.puts > kSmallPuts) keep += reserve() / (large(n) ? 2 : 4);
     return n.blocks + keep + spare <= free;
   }
@@ -2942,6 +3009,10 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     n.blocks += queued.blocks;
     n.keys += queued.keys + n.log_keys;
     n.bytes += queued.bytes + n.log_bytes;
+    n.pairs += queued.pairs;
+    n.large += queued.large;
+    n.held += queued.held;
+    n.counts += queued.counts;
     return have_room(n, more);
   }
   // What the commits that have not changed the index yet need.
@@ -2956,6 +3027,10 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       q.blocks += n.blocks - n_.blocks;
       q.keys += n.keys - n_.keys;
       q.bytes += n.bytes - n_.bytes;
+      q.pairs += n.pairs - n_.pairs;
+      q.large += n.large - n_.large;
+      q.held += n.held - n_.held;
+      q.counts += n.counts - n_.counts;
       n_ = n;
     }
 
@@ -2967,9 +3042,100 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // keys that go into one leaf rewrite it once.
   static constexpr size_t kWalk = 8;
   // exact: with that; reads the index.
+  // Entries that change as an object goes, besides its own: the leaves at the ends of
+  // its omap and of its extents. (And counts for blocks that others share: shares_of().)
+  static constexpr uint64_t kMostGone = 4;
+  uint64_t gone_of(const Onode& on) const {
+    return (on.has_omap ? 2 : 0) + (on.segmented ? 2 : 0);
+  }
+  // Parts that the extents of an object make.
+  static uint64_t parts_of(const Onode& on) {
+    return on.extents.empty() ? 0 : std::min<uint64_t>(on.extents.size(), (on.size >> Index::kSegmentShift) + 1);
+  }
+  // Where the counts are of who shares its blocks, from lo to hi (Index::count_span()).
+  uint64_t shares_of(const Onode& on, bool all = false, uint64_t lo = 0, uint64_t hi = UINT64_MAX) const {
+    std::vector<uint64_t> groups;
+    for (auto it = first_extent(on, lo); it != on.extents.end() && it->first < hi; ++it) {
+      auto& e = it->second;
+      if (e.alloc < sb.data_off || in_log(e.alloc) || !(all || e.shared)) continue;
+      each_group(e.alloc / kBlock, e.alloc_blocks, [&](uint64_t g, uint32_t, uint32_t) {
+        if (groups.empty() || groups.back() != g) groups.push_back(g);
+      });
+    }
+    return Index::count_span(std::move(groups));
+  }
+  // An extent cut within a block makes two pieces that share it: a count more.
+  uint64_t cut_at(const Onode& on, uint64_t at) const {
+    const auto it = first_extent(on, at);
+    if (it == on.extents.end() || it->first >= at) return 0;
+    return (it->second.skip + (at - it->first)) % kBlock ? Index::kApart : 0;
+  }
+  // The leaves that the keys of large omap changes go into now.
+  template <typename Ops, typename Omap>
+  uint64_t walks_of(const Ops& ops, Omap omap) const {
+    uint64_t n = 0;
+    for (auto& op : ops)
+      if (omap(op) && op.kv.size() >= kWalk) n += index.leaves_of(index.find(op.oid).get(), op.kv);
+    return n;
+  }
   Need need_of(const Txn& txn, bool exact) const {
     Need n;
+    const ghobject_t* last = nullptr;
+    // Of the last object: its extents' bytes with what is written, whether they are in
+    // parts, and the writes before that.
+    uint64_t written = 0, before = 0, held = 0;
+    bool parted = false;
     for (auto& op : txn.ops_) {
+      if (!Txn::is_coll_op(op.kind)) {
+        const bool again = last && *last == op.oid;
+        OnodeRef on = exact ? index.find(op.oid) : nullptr;
+        if (!again) {
+          written = on ? on->extent_bytes : 0;
+          parted = on && on->segmented;
+          held = exact ? index.unheld(op.oid, on.get()) : 0;
+          n.held += held;
+        }
+        // A write can change three parts of the extents more than it is long, if the
+        // object has parts: where it begins and ends, and where an extent that it cuts
+        // begins. The object gets its parts all at once.
+        uint64_t parts = 0;
+        if (op.kind == Txn::kWrite) {
+          const uint64_t len = op.data.length();
+          written += kExtent * blocks_for(len);
+          if (!exact || parted || written > Index::kInlineExtents) {
+            parts = (len >> Index::kSegmentShift) + 3;
+            if (on && !std::exchange(parted, true)) parts += parts_of(*on);
+            if (again) parts += 3 * std::exchange(before, 0);
+          } else {
+            before = again ? before + 1 : 1;
+          }
+        }
+        n.keys += parts;
+        if (op.kind == Txn::kRemove) {
+          n.held -= std::exchange(held, 0);  // (it is not written again)
+          n.keys += !exact ? 4 : on ? gone_of(*on) : 0;
+          if (on) n.counts += shares_of(*on);
+        } else {
+          n.large += 1 + parts;
+        }
+        // What goes in a range changes the leaves at its ends: of the omap, and of the
+        // extents. And blocks that others share are counted anew.
+        if (op.kind == Txn::kWrite && on) {
+          const uint64_t end = op.off + op.data.length();
+          n.counts += shares_of(*on, false, op.off, end) + cut_at(*on, op.off) + cut_at(*on, end);
+        }
+        // (What the ops before have written, or cut, is not in the index yet.)
+        if ((op.kind == Txn::kWrite || op.kind == Txn::kTruncate) && again) n.counts += 2 * Index::kApart;
+        if (op.kind == Txn::kTruncate && on && op.off < on->size) {
+          const uint64_t p = on->segmented ? parts_of(*on) : 0;
+          n.keys += p;
+          n.counts += cut_at(*on, op.off) + shares_of(*on, false, op.off);
+          n.large += p;
+        }
+        if (op.kind == Txn::kOmapClear || op.kind == Txn::kOmapRmRange) n.keys += 2;
+        if (op.kind == Txn::kRename) ++n.keys, ++n.large;  // the old name, and the new one
+        last = &op.oid;
+      }
       n.removes |= op.kind == Txn::kRemove || op.kind == Txn::kOmapRm || op.kind == Txn::kOmapRmRange;
       n.drops |= op.kind == Txn::kRemove;
       n.creates |= op.kind == Txn::kTouch || op.kind == Txn::kClone || op.kind == Txn::kCloneRange ||
@@ -2987,41 +3153,68 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       if (exact && op.kv.size() >= kWalk) {
         n.keys += 1 + index.leaves_of(index.find(op.oid).get(), op.kv);
         n.bytes += kPair * op.kv.size();
+        n.pairs += op.kv.size();
       } else {
         n.keys += 1 + op.kv.size();
       }
-      n.bytes += op.name.size() + (op.kind == Txn::kWrite ? 4 * blocks_for(op.data.length()) : op.data.length());
-      for (auto& [k, v] : op.kv) n.bytes += k.size() + v.length();
+      n.bytes += op.name.size() + (op.kind == Txn::kWrite ? kExtent * blocks_for(op.data.length()) : op.data.length());
+      for (auto& [k, v] : op.kv) {
+        n.bytes += k.size() + v.length();
+        n.large += Index::large_pair(k.size(), v.length());
+        n.largest = std::max<uint64_t>(n.largest, k.size() + v.length());
+      }
+      if (op.kind != Txn::kWrite) n.largest = std::max<uint64_t>(n.largest, op.data.length());
     }
+    n.only_removes = txn.only_removes();
     return n;
   }
   static constexpr uint64_t kPair = 48;  // an omap entry, besides its key and value
+  // An extent, with its checksum: on a store without long runs of free blocks a write
+  // goes in pieces, down to one block each.
+  static constexpr uint64_t kExtent = 30;
   // What the clones of a transaction copy: each has entries of its own for the
   // omap and extents. Reads the index.
   Need need_of_clones(const Txn& txn) const {
     Need n;
-    uint64_t keys = 0, bytes = 0;  // that the transaction itself put before
+    uint64_t keys = 0, bytes = 0, large = 0, counts = 0;  // that the transaction itself put before
     for (auto& op : txn.ops_) {
       if (op.kind == Txn::kClone || op.kind == Txn::kCloneRange) {
+        const OnodeRef to = index.find(op.oid2);
+        n.held += index.unheld(op.oid2, to.get());
+        if (to) n.keys += gone_of(*to), n.counts += shares_of(*to);
         if (OnodeRef on = index.find(op.oid)) {
           n.bytes += on->extent_bytes + 64 * on->extents.size();
-          n.keys += on->extents.size() / 16;
+          // (Of both: the first one's extents are marked as shared, too.)
+          n.keys += 1 + 2 * parts_of(*on);
+          n.large += 2 * (1 + parts_of(*on));
+          n.counts += 4 * Index::kApart + shares_of(*on, true);
           if (op.kind == Txn::kClone) {
             n.bytes += on->omap_header.length();
             for (auto& [k, v] : on->xattrs) n.bytes += k.size() + v.length();
+            n.largest = std::max(n.largest, on->memory);
             n.keys += 2;  // (one after the other, where the new object's go)
             index.omap_scan(*on, "", false, [&](std::string_view k, std::string_view v) {
               n.bytes += kPair + k.size() + v.size();
+              ++n.pairs;
+              n.large += Index::large_pair(k.size(), v.size());
+              n.largest = std::max<uint64_t>(n.largest, k.size() + v.size());
               return true;
             });
           }
         }
         n.keys += keys;
         n.bytes += bytes;
+        n.large += large;
+        n.counts += counts;
       }
+      if (op.kind == Txn::kWrite) counts += Index::kApart * (blocks_for(op.data.length()) + 1);  // (in pieces, all over the store)
+      ++large;
       keys += op.kv.size();
       bytes += op.kind == Txn::kWrite ? 0 : op.data.length();
-      for (auto& [k, v] : op.kv) bytes += k.size() + v.length();
+      for (auto& [k, v] : op.kv) {
+        bytes += k.size() + v.length();
+        large += Index::large_pair(k.size(), v.length());
+      }
     }
     return n;
   }
@@ -3034,18 +3227,49 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     n->keys += more.keys;
     n->bytes += more.bytes;
     n->puts += more.bytes;
+    n->pairs += more.pairs;
+    n->large += more.large;
+    n->held += more.held;
+    n->counts += more.counts;
+    n->largest = std::max(n->largest, more.largest);
   }
   bool unsettled() const {
     return queued.keys || queued.blocks || index.dirty() || index.frozen() || !pending_free.empty() || !limbo.empty();
   }
+  // A transaction that waits for free space, counted once however often it looks.
+  // (One that is refused at once has not waited.)
+  class RoomWait {
+   public:
+    explicit RoomWait(Impl* s) : s_(s) {}
+    RoomWait(const RoomWait&) = delete;
+    void begin() {
+      if (t0_ != rt::Clock::time_point{}) return;
+      t0_ = rt::Clock::now();
+      ++s_->room_waits;
+      ++s_->room_waiting;
+    }
+    uint64_t last = 0;  // checkpoints until then: see wait_for_room()
+    ~RoomWait() {
+      if (t0_ == rt::Clock::time_point{}) return;
+      --s_->room_waiting;
+      s_->room_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(rt::Clock::now() - t0_).count());
+    }
+
+   private:
+    Impl* s_;
+    rt::Clock::time_point t0_{};
+  };
   // Waits until ok() says there is room. What a checkpoint frees may be all it
-  // takes: two, as the first may have begun before the blocks were freed.
+  // takes: two, as the first may have begun before the blocks were freed. (Two in all, also
+  // for one that comes back with the same `wait`, as it needs something else by now.)
   template <typename Ok>
-  rt::Task<int> wait_for_room(Ok ok, bool refuse_closing = false) {
-    for (const uint64_t last = checkpoints + 2; !ok();) {
+  rt::Task<int> wait_for_room(Ok ok, RoomWait* wait, bool refuse_closing = false) {
+    if (!wait->last) wait->last = checkpoints + 2;
+    for (const uint64_t last = wait->last; !ok();) {
       const bool frees = !pending_free.empty() || index.frozen() || index.dirty();
       if (limbo.empty() && !(frees && checkpoints < last)) co_return -ENOSPC;
       if (frees && checkpoints < last) start_checkpoint();
+      wait->begin();
       co_await progress.wait_for(progress.value() + 1);
       if (failed) co_return -EIO;
       if (closing && refuse_closing) co_return -ESHUTDOWN;
@@ -3057,7 +3281,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     if (!nblocks) return 0;
     const uint64_t freed = pending_free_blocks + limbo_blocks + index.obsolete_blocks();
     const uint64_t taken = used_blocks - std::min(used_blocks, freed) + inline_blocks +
-                           index.bytes_to_tree() / kBlock + reserve() + spare();
+                           index.bytes_to_tree() / kBlock + reserve() + spare() + own();
     return std::min(1.0, double(taken) / double(nblocks));
   }
   // Releases the next commit in line, whichever way this one ends.
@@ -3225,11 +3449,13 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     q.set(need);
     // What the ops read of the index, in memory. Not waiting for our turn
     // first, so that commits waiting for the disk do so together.
+    uint64_t looked = 0;  // the tree it looked at
     auto look_all = [&] {
       for (auto& op : txn.ops_) look(op);
       if (coll_ops) check_colls(txn);
       need = need_of(txn, true);
       if (captures && clones(txn)) add(&need, need_of_clones(txn));
+      looked = index.root().next_page;
     };
     if (!read_ready(look_all)) co_await index.read(look_all);
     while (!my.mine()) co_await my.wait();
@@ -3239,8 +3465,19 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     if (failed) co_return -EIO;
 
     q.set(need);
-    if (!have_room(need))
-      if (int rc = co_await wait_for_room([&] { return have_room(need); }); rc < 0) co_return rc;
+    // After a wait the tree may be another: keys that all went into one leaf may be in
+    // thousands now. Then it is reckoned again, here and below.
+    auto other_tree = [&] { return looked != index.root().next_page; };
+    if (!have_room(need)) {
+      RoomWait wait(this);
+      do {
+        if (int rc = co_await wait_for_room([&] { return other_tree() || have_room(need); }, &wait); rc < 0) co_return rc;
+        while (other_tree())
+          if (!read_ready(look_all)) co_await index.read(look_all);
+        if (failed) co_return -EIO;
+        q.set(need);
+      } while (!have_room(need));
+    }
     if (coll_ops) {
       if (int rc = check_colls(txn); rc < 0) co_return rc;
       uint64_t more = 0;
@@ -3311,6 +3548,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     std::vector<rt::AlignedBuf> inline_data;  // after the payload, in order
     uint64_t inline_bytes = 0;
     ceph::bufferlist ops;
+    // (Its blocks are taken from here on, and what it needs besides is what counts.)
+    const uint64_t walks = walks_of(txn.ops_, [](auto& op) { return op.kind == Txn::kOmapSet || op.kind == Txn::kOmapRm; });
     std::vector<RecOp> recops;
     recops.reserve(txn.ops_.size());
     auto rec = [&](uint8_t kind, const ghobject_t& o) -> RecOp& {
@@ -3439,6 +3678,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     // and no checkpoint moving the last inline data. Commits wait for them in
     // order: callers (PG logs) rely on it. (allocate() set the blocks' bits,
     // so they stay reserved meanwhile.)
+    Need after = need;
     auto have_space = [&] {
       uint64_t lap_end = (head_v / sb.log_size + 1) * sb.log_size;
       const uint64_t most = (open_group ? open_group->room : 0) + group_room(rec_len);
@@ -3450,31 +3690,58 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       if (changes_bytes() > layer_max()) return false;
       return !index.frozen() || double(index.live_bytes()) <= live_allowed();
     };
+    // What depends on the tree and the layers, anew: the leaves that omap pairs go into, and
+    // what the layer has not of the objects.
     auto look_recs = [&] {
       for (auto& op : recops) look(op);
+      Need n = need;
+      n.blocks = inline_bytes / kBlock;
+      n.keys += walks_of(recops, [](auto& op) { return op.kind == rOmapSet || op.kind == rOmapRm; }) - walks;
+      n.held = 0;
+      std::set<ghobject_t> seen;
+      for (auto& op : recops)
+        for (auto* o : {&op.oid, &op.oid2})
+          if (op.kind != rCollSet && op.kind != rCollRm && (o == &op.oid || op.kind == rCloneOf || op.kind == rCloneRangeOf || op.kind == rRename) &&
+              seen.insert(*o).second)
+            n.held += index.unheld(*o, index.find(*o).get());
+      after = n;
+      looked = index.root().next_page;
     };
     if (hold || !have_space() || !have_memory()) {
       auto w0 = rt::Clock::now();
-      if (!have_space()) ++log_waits;
-      else if (!have_memory()) ++memory_waits;
-      for (bool looked = false;;) {
+      auto waited = [&] {
+        log_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(rt::Clock::now() - w0).count());
+      };
+      if (hold || !have_space()) ++log_waits;
+      else ++memory_waits;
+      RoomWait wait(this);
+      for (bool ready = false;;) {
         if (failed) {
+          waited();
           undo();
           co_return -EIO;
         }
         if (!hold && have_space() && have_memory()) {
-          if (looked || read_ready(look_recs)) break;
-          co_await index.read(look_recs);
-          looked = true;
+          if (ready && !other_tree()) break;
+          if (!read_ready(look_recs)) co_await index.read(look_recs);
+          ready = true;
+          if (failed || other_tree() || have_room(after)) continue;
+          if (int rc = co_await wait_for_room([&] { return other_tree() || have_room(after); }, &wait); rc < 0) {
+            waited();
+            undo();
+            co_return rc;
+          }
+          ready = false;
           continue;
         }
-        looked = false;
+        ready = false;
         if (!hold && (!have_space() || changes_bytes() > layer_max())) start_checkpoint();
         ++paced;
         co_await progress.wait_for(progress.value() + 1);
         --paced;
       }
-      log_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(rt::Clock::now() - w0).count());
+      waited();
+      need = after;
     }
 
     // No wait from here until it is applied. A commit with inline data has a
@@ -3497,8 +3764,10 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     auto pt2 = std::chrono::steady_clock::now();
     // Apply to the index now: later transactions build on this one.
     {
+      const uint64_t most = needed(need);
       auto l = lock_index();
       for (auto& op : recops) apply(op, lsn);
+      if (const uint64_t now = index.blocks_needed(); now > most) need_over = std::max(need_over, now - most);
     }
     // Objects that now point at data this commit writes, or (clones,
     // renames) that an earlier commit may still be writing.
@@ -4592,7 +4861,7 @@ static rt::Task<int> mkfs_region(int fd, uint64_t base, const Superblock& sb, St
   if (rc == 0) {
     // Invalidate slot B (an old checkpoint of a previous store).
     rt::AlignedBuf zero(kBlock);
-    rc = co_await impl->pwrite_all(zero.data(), kBlock, sb.ckpt_off[1]);
+    rc = co_await impl->pwrite_all(zero.data(), kBlock, sb.ckpt_off[1], StoreOptions::Write::kHead);
   }
   impl->fd = -1;  // the caller's
   co_return rc;
@@ -4691,6 +4960,7 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
     m.colls = std::move(ck.colls);
     m.colls_tracked = ck.colls_tracked;
     m.meta_blocks = ck.root.blocks;
+    m.index.set_blocks(m.nblocks);
     m.index.load(ck.root, ck.next_nid, ck.objects);
     if (rc = co_await m.index.check_root(); rc < 0) {
       *err = "corrupt index: cannot read its root page";
@@ -4748,7 +5018,7 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
     // that one would mount the store as it was.
     rt::AlignedBuf zero(kBlock);
     std::memset(zero.data(), 0, kBlock);
-    int rc = co_await m.pwrite_all(zero.data(), kBlock, m.sb.ckpt_off[1 - m.ckpt_slot]);
+    int rc = co_await m.pwrite_all(zero.data(), kBlock, m.sb.ckpt_off[1 - m.ckpt_slot], StoreOptions::Write::kHead);
     if (rc == 0 && opts.durability == Durability::kFlush) rc = co_await m.device_flush();
     if (rc < 0) m.fail_store(std::string("the older checkpoint: ") + std::strerror(-rc));
   }
@@ -4760,6 +5030,7 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
     std::cerr << "nvosd store: " << path << ": " << what
               << "; the store was opened from a good copy, and fsck with repair writes this one again" << std::endl;
   });
+  m.keep_own();
   co_return store;
 }
 
@@ -4992,6 +5263,15 @@ void Store::StagedLeft::set(uint64_t bytes, uint64_t peak) {
   if (std::exchange(bytes_, bytes) && !bytes) s_.log_wrote();
 }
 
+bool Txn::only_removes() const {
+  return !ops_.empty() && std::all_of(ops_.begin(), ops_.end(), [](auto& op) { return op.kind == kRemove || op.kind == kRmColl; });
+}
+size_t Txn::removals() const {
+  return size_t(std::count_if(ops_.begin(), ops_.end(), [](auto& op) { return op.kind == kRemove; }));
+}
+void Txn::keep_half() {
+  ops_.erase(ops_.begin() + long((ops_.size() + 1) / 2), ops_.end());
+}
 uint64_t Txn::record_bound() const {
   static_assert(kRecordBase >= sizeof(RecHdr) + sizeof(uint32_t) + kBlock + kInlinePerRecord);
   uint64_t n = kRecordBase;
@@ -5010,6 +5290,16 @@ void Store::log_wrote() { impl_->log_wrote(); }
 bool Store::log_settles() const { return (impl_->log_changes || impl_->log_taken) && !impl_->failed; }
 bool Store::has_room(const Need& n) const { return impl_->may_enter(n); }
 bool Store::commit_has_room(const Need& n) const { return impl_->have_room(n); }
+size_t Store::removals_that_fit(size_t n) const {
+  for (; n > 1; n /= 2) {
+    Need most;  // (need_of(): each its own entry, gone_of(), and where shared blocks are counted)
+    most.keys = n * (1 + Impl::kMostGone);
+    most.counts = UINT32_MAX;
+    most.removes = most.drops = most.only_removes = true;
+    if (impl_->may_enter(most)) break;
+  }
+  return n;
+}
 rt::Task<Need> Store::need(const Txn& txn) {
   Impl& m = *impl_;
   Need n;
@@ -5017,7 +5307,15 @@ rt::Task<Need> Store::need(const Txn& txn) {
     n = m.need_of(txn, true);
     if ((n.clones = Impl::clones(txn))) Impl::add(&n, m.need_of_clones(txn));
   };
-  if (!m.read_ready(look)) co_await m.index.read(look);
+  ++m.needs;
+  if (m.read_ready(look)) co_return n;
+  if (m.closing) {  // nobody reads the pages any more: what is known without them
+    n = m.need_of(txn, false);
+    n.clones = Impl::clones(txn);
+    co_return n;
+  }
+  ++m.need_reads;
+  co_await m.index.read(look);
   co_return n;
 }
 rt::Task<int> Store::admit(Need n) {
@@ -5026,20 +5324,23 @@ rt::Task<int> Store::admit(Need n) {
   if (m->failed) co_return -EIO;
   if (m->may_enter(n)) co_return 0;
   Impl::Running running(m.get());
+  Impl::RoomWait wait(m.get());
   for (;;) {
-    const int rc = co_await m->wait_for_room([&] { return m->may_enter(n); }, true);
+    const int rc = co_await m->wait_for_room([&] { return m->may_enter(n); }, &wait, true);
     // What frees space is not refused for the commits before it: it waits, until
     // there are none and no checkpoint has anything left to free.
     if (rc != -ENOSPC || !n.frees() || !m->unsettled()) co_return rc;
+    wait.begin();
     co_await m->r.sleep_for(std::chrono::milliseconds(5));
     if (m->failed) co_return -EIO;
     if (m->closing) co_return -ESHUTDOWN;
+    wait.last = 0;  // two more checkpoints, for what others have changed since
   }
 }
 double Store::fullness() const { return impl_->fullness(); }
 bool Store::could_fit(const Need& n) const {
   const Impl& m = *impl_;
-  return n.blocks + 2 * (n.keys + n.log_keys) + (n.bytes + n.log_bytes) / (kBlock / 2) + m.reserve() + m.spare() < m.nblocks * 9 / 10;
+  return n.blocks + 2 * (n.keys + (n.counts + 4) / 5 + n.log_keys) + (n.bytes + n.log_bytes) / (kBlock / 2) + m.reserve() + m.spare() + m.own(n) < m.nblocks * 9 / 10;
 }
 std::shared_ptr<void> Store::announce(Need n) {
   if (n.blocks >= impl_->nblocks) return nullptr;
@@ -5085,6 +5386,10 @@ StoreStats Store::stats() const {
   s.data_bytes_total = m.sb.data_size;
   s.fullness = m.fullness();
   s.ckpt_over = m.index.merge_over();
+  s.need_over = m.need_over;
+  s.needs = m.needs;
+  s.need_reads = m.need_reads;
+  s.kept_over = m.index.kept_over();
   s.data_bytes_used = (m.used_blocks - m.meta_blocks) * kBlock;
   s.index_bytes = m.meta_blocks * kBlock;
   s.index_memory = m.changes_bytes() + m.index.cache_bytes();
@@ -5115,6 +5420,10 @@ StoreStats Store::stats() const {
   s.log_waits = m.log_waits;
   s.log_wait_us = m.log_wait_us;
   s.memory_waits = m.memory_waits;
+  s.index_blocking = m.index.blocking_reads();
+  s.waiting = uint64_t(m.paced) + m.room_waiting;
+  s.room_waits = m.room_waits;
+  s.room_wait_us = m.room_wait_us;
   return s;
 }
 

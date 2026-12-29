@@ -1,8 +1,11 @@
 #include "osd/mon_session.h"
 
+#include <boost/asio/post.hpp>
+
 #include "auth/RotatingKeyRing.h"
 #include "common/Cond.h"
 #include "common/errno.h"
+#include "messages/MLogAck.h"
 #include "messages/MOSDMarkMeDown.h"
 #include "messages/MOSDPGCreate2.h"
 #include "msg/async/AsyncMessenger.h"
@@ -46,7 +49,6 @@ int MonSession::start(double timeout, std::string* err) {
   msgr_->set_default_policy(Messenger::Policy::lossy_client(0));
   monc_.set_messenger(msgr_.get());
   msgr_->add_dispatcher_tail(&mgrc_);
-  msgr_->add_dispatcher_tail(this);
   msgr_->start();
   started_ = true;
   monc_.set_want_keys(CEPH_ENTITY_TYPE_MON | CEPH_ENTITY_TYPE_OSD | CEPH_ENTITY_TYPE_MGR);
@@ -54,6 +56,8 @@ int MonSession::start(double timeout, std::string* err) {
     *err = "monclient init: " + cpp_strerror(r);
     return r;
   }
+  // Before MonClient, which keeps the answers to log messages for itself. (Nothing is connected yet.)
+  msgr_->add_dispatcher_head(this, Dispatcher::PRIORITY_HIGH);
   if (int r = monc_.authenticate(timeout); r < 0) {
     *err = "authentication with the monitors failed: " + cpp_strerror(r);
     return r;
@@ -62,9 +66,10 @@ int MonSession::start(double timeout, std::string* err) {
     *err = "no rotating service keys from the monitors: " + cpp_strerror(r);
     return r;
   }
+  fsid_ = monc_.get_fsid();
   mgrc_.set_pgstats_cb([this]() -> MPGStats* {
     std::lock_guard l(stats_lock_);
-    auto* m = new MPGStats(monc_.get_fsid(), stats_ ? stats_->epoch : 0);
+    auto* m = new MPGStats(fsid_, stats_ ? stats_->epoch : 0);
     if (stats_) {
       m->osd_stat = stats_->osd_stat;
       m->pg_stat = stats_->pg_stat;
@@ -78,7 +83,7 @@ int MonSession::start(double timeout, std::string* err) {
 }
 
 void MonSession::shutdown() {
-  if (!started_) return;
+  if (!started_) return poolctx_.stop();
   started_ = false;
   mgrc_.shutdown();
   monc_.shutdown();
@@ -118,6 +123,8 @@ void MonSession::subscribe_pg_creates(epoch_t from) {
   if (monc_.sub_want("osd_pg_creates", from, 0)) monc_.renew_subs();
 }
 
+void MonSession::run(std::function<void()> fn) { boost::asio::post(poolctx_.get_io_context(), std::move(fn)); }
+
 void MonSession::send(Message* m) { monc_.send_mon_message(m); }
 
 bool MonSession::mark_down_now(epoch_t e, std::chrono::milliseconds timeout) {
@@ -135,11 +142,16 @@ void MonSession::set_stats(ceph::ref_t<MPGStats> snapshot) {
 const KeyStore* MonSession::service_keys() const { return monc_.rotating_secrets.get(); }
 
 void MonSession::ms_handle_connect(Connection* c) {
-  if (c->get_peer_type() == CEPH_ENTITY_TYPE_MON && on_session) reactor_.post([this] { on_session(); });
+  if (c->get_peer_type() != CEPH_ENTITY_TYPE_MON) return;
+  if (on_connect) on_connect();
+  if (on_session) reactor_.post([this] { on_session(); });
 }
 
 bool MonSession::ms_dispatch(Message* m) {
   switch (m->get_type()) {
+    case MSG_LOGACK:
+      if (on_log_ack) on_log_ack(static_cast<MLogAck*>(m)->last);
+      return false;  // (MonClient lets go of it)
     case CEPH_MSG_OSD_MAP:
     case MSG_OSD_PG_CREATE2:
     case MSG_OSD_SCRUB2:

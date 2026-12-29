@@ -96,6 +96,17 @@ struct StoreOptions {
   // For tests: this read of the disk while the store is opened (0: the first)
   // returns bad data, once. -1: none.
   int64_t bad_read_at_open = -1;
+  // For tests: called before each write of the store, but for repairs, with what
+  // it is and its size: so many bytes of it get to the disk. Fewer, as at a power
+  // cut: the store is not told. kInFlight: it stays under way while others go on;
+  // asked again and again with a size of 0, until the answer is another.
+  static constexpr uint64_t kInFlight = UINT64_MAX;
+  enum class Write { kCommit, kInline, kPages, kBits, kHead };  // (all but the first: a checkpoint's)
+  std::function<uint64_t(Write, uint64_t)> cut_write = {};
+  // For tests: asked before each write of a checkpoint but the header, which
+  // waits as long as this is true. So a test does not depend on the disk's speed.
+  bool keep_own = true;  // for tests: false fills it as builds before #167 do, which kept nothing for removals
+  std::function<bool()> hold_ckpt = {};
   // Let other threads read the index while holding Store::share_index():
   // the store's thread then takes it exclusively whenever it changes the
   // index (applying a commit, moving inline data at a checkpoint). Off:
@@ -142,7 +153,9 @@ struct Onode {
   bool segmented = false;  // its extents have tree entries of their own
   uint64_t extent_bytes = 0;            // the extents' size in the tree, about
   uint64_t memory = 0;                  // about what it takes in memory
+  uint64_t extent_memory = 0;           // of that, for the extents
   std::set<uint64_t> dirty_segments;    // extents changed since the last checkpoint
+  uint32_t big = 0;  // of its entries in the layer it is in, those that may take more than a block
 };
 using OnodeRef = std::shared_ptr<const Onode>;
 
@@ -165,8 +178,20 @@ struct Need {
   bool frees() const {
     return removes && blocks == 0 && !puts_omap && puts == 0 && bytes <= (16 << 10) && (drops || !creates);
   }
+  // Omap pairs it sets, if there are many: then `keys` has only the leaves they go into.
+  uint64_t pairs = 0;
+  // Entries that may take more than a page: such pairs, and objects.
+  uint64_t large = 0;
+  // Bytes of the objects it changes that the index has already, and will write again.
+  uint64_t held = 0;
+  // Where the entries of the index are that count who shares blocks (Index::count_span()).
+  uint64_t counts = 0;
+  // Bytes of the largest omap pair in it, or attributes.
+  uint64_t largest = 0;
+  // It removes objects, and does nothing else: what the store keeps for that is for it.
+  bool only_removes = false;
   // In bytes, as the store counts it: a leaf is written as two, half full.
-  uint64_t size() const { return (blocks + 2 * keys) * 4096 + 2 * bytes; }
+  uint64_t size() const { return (blocks + 2 * (keys + (counts + 4) / 5)) * 4096 + 2 * bytes; }
   // The PG log's part, which goes with it: an entry and the PG's info, and
   // `trimmed` entries that go away (each may leave a short one, its reqid).
   uint64_t log_keys = 0, log_bytes = 0;
@@ -318,6 +343,9 @@ class Txn {
   // the data region, but a write takes a log entry for each of its blocks when
   // no two free ones are next to each other. A clone takes little: its entry
   // names the source.
+  bool only_removes() const;  // objects, or collections
+  size_t removals() const;           // objects
+  void keep_half();                  // of one that only removes objects: the first half, or one
   uint64_t record_bound() const;
   // Its parts: a record with no ops; an op on o, less the attr names, values
   // and omap pairs it has (kPairBytes more for each pair); a write to o.
@@ -394,6 +422,9 @@ struct StoreStats {
   uint64_t index_memory = 0;   // what it takes in memory: changes and caches
   uint64_t index_changes = 0;  // the changes alone
   uint64_t index_misses = 0;   // pages that were not in memory
+  // ... and read while the thread that asked stood still: the store's core, or a reader
+  // on another that did not get all it needed in 16 tries (Store::with_index()).
+  uint64_t index_blocking = 0;
   uint64_t small_chunks = 0, large_chunks = 0, free_chunks = 0;  // 4 MiB allocation areas
   uint64_t alloc_full_scans = 0;  // searches of all free space that found no run long enough
   uint64_t read_buf_allocs = 0;   // large read buffers allocated (not reused)
@@ -412,11 +443,19 @@ struct StoreStats {
   uint64_t flushes = 0;
   uint64_t split_writes = 0;  // writes put in pieces: no free run was long enough
   uint64_t split_moves = 0;   // and inline writes, when a checkpoint moved them
-  uint64_t log_waits = 0, log_wait_us = 0;  // commits that waited for a checkpoint, and how long
+  // Commits that waited for log space, or for a checkpoint to move the last inline data
+  // out of the log; and how long, with those that waited for memory.
+  uint64_t log_waits = 0, log_wait_us = 0;
   uint64_t memory_waits = 0;                // ... as the changes took too much memory
+  uint64_t waiting = 0;  // that wait for any of this now (of commits one: the others are behind it)
+  uint64_t room_waits = 0, room_wait_us = 0;  // transactions that waited for free space, and how long
 
   double fullness = 0;                      // Store::fullness()
-  uint64_t ckpt_over = 0;  // blocks a checkpoint took past what was kept for it: a bug
+  // Blocks, at most, and more than 0 is a bug: that a checkpoint took past what was kept
+  // for it; that a commit needed past its Need; and that the next checkpoint needs past
+  // what was kept for it while the one before ran.
+  uint64_t needs = 0, need_reads = 0;  // calls of Store::need(), and those that read the index from the disk
+  uint64_t ckpt_over = 0, need_over = 0, kept_over = 0;
 
   // As Store::used_ratio().
   double used_ratio() const {
@@ -469,6 +508,10 @@ class Store {
   // The same as commit() goes by, without what the others keep to spare. For the
   // OSD's own, which may use the last of the room.
   bool commit_has_room(const Need& n) const;
+  // How many of n objects one transaction can remove now, whichever they are: one at least,
+  // which goes in if it waits. By the most that commit() can reckon for so many, so nothing is
+  // looked up: with plenty of room that is all of them.
+  size_t removals_that_fit(size_t n) const;
   // Would there be, if the store were nearly empty?
   bool could_fit(const Need& n) const;
   // Bytes that commit() takes when has_room() says no.
