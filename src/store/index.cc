@@ -19,8 +19,8 @@ namespace {
 // bytes that has any (by where they start), so that a small write to a large
 // object rewrites one of them; unless all are this small: then they are in
 // the object's entry.
-constexpr unsigned kSegmentShift = 18;  // 256 KiB
-constexpr uint64_t kInlineExtents = 512;
+constexpr unsigned kSegmentShift = Index::kSegmentShift;
+constexpr uint64_t kInlineExtents = Index::kInlineExtents;
 
 // What things take in memory, about: map nodes, small heap blocks.
 constexpr uint64_t kExtentMemory = 112;
@@ -37,6 +37,14 @@ uint64_t encoded_size(const Extent& e) { return 18 + 4 * uint64_t(csum_range(e).
 uint64_t memory_of(const Extent& e) {
   // (Pieces of one allocation share its csums: each counts its own part.)
   return kExtentMemory + (e.csums ? 64 + 4 * uint64_t(csum_range(e).n) : 0);
+}
+// Of an extent, and of an object's: what they take in memory only. (At least: no
+// extent of a segment takes 8 bytes more than encoded_size().)
+uint64_t extra_of(const Extent& e) { return memory_of(e) - encoded_size(e) - 8; }
+uint64_t extents_extra(const Onode& on) { return on.extent_memory - on.extent_bytes - 8 * on.extents.size(); }
+
+bool big_pair(const std::string& k, const std::optional<std::string>& v) {
+  return v && Index::large_pair(k.size(), v->size());
 }
 
 // The index cannot be read: nothing true can be said about any object, and an
@@ -115,14 +123,15 @@ void Index::OnodeCache::set_limit(uint64_t bytes) {
 }
 std::shared_ptr<Onode> Index::OnodeCache::get(const ghobject_t& o) {
   auto l = lock();
-  auto it = onodes_.find(o);
-  if (it == onodes_.end()) return nullptr;
+  auto& m = map_of(o);
+  auto it = m.find(o);
+  if (it == m.end()) return nullptr;
   lru_.splice(lru_.end(), lru_, it->second.lru);
   return it->second.on;
 }
 void Index::OnodeCache::put(const ghobject_t& o, std::shared_ptr<Onode> on) {
   auto l = lock();
-  auto [it, fresh] = onodes_.try_emplace(o);
+  auto [it, fresh] = map_of(o).try_emplace(o);
   if (fresh) {
     lru_.push_back(&it->first);
     it->second.lru = std::prev(lru_.end());
@@ -137,15 +146,19 @@ void Index::OnodeCache::put(const ghobject_t& o, std::shared_ptr<Onode> on) {
 }
 void Index::OnodeCache::erase(const ghobject_t& o) {
   auto l = lock();
-  if (auto it = onodes_.find(o); it != onodes_.end()) drop(it);
+  auto& m = map_of(o);
+  if (auto it = m.find(o); it != m.end()) drop(m, it);
 }
-void Index::OnodeCache::drop(Map::iterator it) {
+void Index::OnodeCache::drop(Map& m, Map::iterator it) {
   bytes_ -= it->second.bytes;
   lru_.erase(it->second.lru);
-  onodes_.erase(it);
+  m.erase(it);
 }
 void Index::OnodeCache::trim() {
-  while (bytes_ > limit_ && lru_.size() > 1) drop(onodes_.find(*lru_.front()));  // the newest stays
+  while (bytes_ > limit_ && lru_.size() > 1) {  // the newest stays
+    auto& m = map_of(*lru_.front());
+    drop(m, m.find(*lru_.front()));
+  }
 }
 uint64_t Index::OnodeCache::bytes() const {
   auto l = lock();
@@ -176,35 +189,178 @@ void Index::changed() {
 }
 uint64_t Index::base_memory(const ghobject_t& o, const Onode& on) {
   uint64_t n = kObjectMemory + 2 * (o.hobj.oid.name.size() + o.hobj.nspace.size()) + on.omap_header.length();
-  for (auto& [off, e] : on.extents) n += memory_of(e);
+  n += on.extent_memory;
   for (auto& [k, v] : on.xattrs) n += kAttrMemory + k.size() + v.length();
   return n;
 }
 void Index::grow(Onode& on, int64_t bytes) {
   on.memory += bytes;
   live_.bytes += bytes;
+  count_big(on);
   changed();
 }
-
-uint64_t Index::blocks_for(uint64_t keys, uint64_t bytes) const {
-  if (keys == 0) return 0;
-  // Each changed entry can rewrite a leaf as two, and the pages above it; new
-  // entries fill pages half at least. At most every page of the tree is
-  // written again, as two. A leaf that is rewritten takes one block: those
-  // that take more hold one large entry, and a merge keeps them (merge_leaf).
-  // A page above can be larger: a large page in many runs has a long reference.
-  static_assert(Page::kTarget == kPageBlock);
-  const uint64_t above = std::min(3 * keys, root_.blocks / 16 + 4) * (1 + root_.largest / 512);
-  return std::min(2 * keys + 2 * above, 2 * root_.blocks) + bytes / (kPageBlock / 2) + 16;
+void Index::count_pairs(const OmapChanges& ch, OmapIt b, OmapIt e, bool in) {
+  bool last = b != ch.kv.begin() && big_pair(std::prev(b)->first, std::prev(b)->second);
+  uint64_t big = 0, blocks = 0, bytes = 0, runs = 0;
+  for (; b != e; ++b) {
+    const bool now = big_pair(b->first, b->second);
+    if (now) {
+      const uint64_t n = kPairBytes + b->first.size() + b->second->size();
+      if (in) live_.largest = std::max(live_.largest, n);
+      ++big;
+      bytes += n;
+      blocks += (Page::kHeader + n + kPageBlock - 1) / kPageBlock;
+      runs += !last;
+    }
+    last = now;
+  }
+  runs += e != ch.kv.end() && !last && big_pair(e->first, e->second);
+  auto count = [in](uint64_t* to, uint64_t n) { *to += in ? n : -n; };
+  count(&live_.big_pairs, big);
+  count(&live_.big_blocks, blocks);
+  count(&live_.big_bytes, bytes);
+  count(&live_.runs, runs);
 }
-uint64_t Index::blocks_needed(uint64_t more_keys, uint64_t more_bytes) const {
-  // (The merge under way may part leaves that the live layer changes too.)
-  return blocks_for(live_.leaves_changed(frozen_ ? leaves_out(*frozen_) : 0) + more_keys, live_.tree_bytes() + more_bytes) +
-         (frozen_ ? blocks_for(frozen_->leaves_changed(), frozen_->tree_bytes()) : 0);
+// How many of the object's entries that change may take more than a block: its own,
+// and as many of its segments as its extents could fill.
+void Index::count_big(Onode& on) {
+  const uint64_t extents = on.extent_bytes + 8 * on.extents.size();
+  const uint64_t own = on.memory - on.extent_memory + (on.segmented ? 0 : extents);
+  const uint32_t n = (own > kBigEntry) + uint32_t(std::min<uint64_t>(on.dirty_segments.size(), extents / (Index::kBigEntry - kSegmentMemory)));
+  live_.largest = std::max(live_.largest, own);
+  live_.big += n;
+  live_.big -= std::min<uint64_t>(live_.big, std::exchange(on.big, n));
+}
+
+// ---------------------------------------- the room for a checkpoint's pages
+//
+// blocks_for() says how many blocks a merge writes at most, for the changes of one
+// layer. Why that is enough, case by case. (A block is 4096 bytes, a page of small
+// entries one block with 4072 for them. An entry of more has a page of its own.)
+//
+// 1. Small pages next to each other. The merge fills a page before it begins the next,
+//    so two neighbours have more than one page's bytes together: b bytes in a row make
+//    at most b / 2036 + 1 pages. That is `bytes / kHalfPage` for what is new.
+// 2. A leaf that changes was one page. One entry that comes to it makes two of it at
+//    most (besides its own bytes): `2 * leaves`. Each further entry that comes to the
+//    same leaf can part it once more: `shared`. But not more pages come of it than of
+//    its bytes, 2 + 1, and one for each large entry between them: `leaves + apart`.
+// 3. Large entries. An omap pair takes the blocks of its page: `blocks`, exactly. Of
+//    objects and their extents we know the sum of the bytes only: they count with
+//    their bytes, for 4073 or more are two halves, and for two blocks no more than 8168.
+//    The small ones between two large ones are a page of their own, if only one byte:
+//    `apart`. There are not more of those than large ones, and for pairs not more than
+//    runs of them in the layer, and small ones that the tree has in the leaves that
+//    change (kMostInLeaf in each). So a PG's log, large ones in a row, costs nothing more.
+//    A large one that the tree has stays where it is: its page is kept (merge_leaf).
+// 4. All of the tree. Its leaves can not be written more than once, with the bytes
+//    they have: 2 * its blocks by case 1, however many entries change, and what is new
+//    by 1 and 3. So the lower one of both counts. In an empty tree that is nothing: all
+//    is in what is new. (Root::again: leaves that a merge has parted have no more bytes
+//    than before, so it is less than 2 * the blocks.)
+// 5. Pages above the leaves. Each leaf that changes has at most three, and there are
+//    Root::above in all; each is written as two at most. For the new leaves: a reference
+//    has a key as short as parts two leaves, and is taken for 64 bytes at most: 32 in
+//    half a page. After a mount `above` is a guess, with 128 bytes.
+//    NOT covered (#182): omap keys that begin alike for hundreds of bytes, but not with the
+//    rest of their page. The references to such leaves are as long, a page above holds few
+//    of them, and with keys of more than half a page only one: then no level is much
+//    smaller than the one below, and there is no bound at all. What the store keeps besides
+//    does not make up for it: 8000 such keys can fail a store that is far from full.
+// 6. A merge under way, and a layer that waits for the next: both must have their room,
+//    so it is the sum, always. The first frees what it replaces only at its end, and that
+//    is not counted on. The second meets a tree that has grown by what the first put in
+//    (`before`): in case 4 that can be written again, in halves as well; there are more
+//    pages above; and its changes may be in leaves that the first one parted (`split`).
+// 7. Transactions that are not in the index yet: Need says what they add, with the same
+//    rules, so it is not less than what they make of the sums above once they are in.
+//    That holds for the tree it was reckoned over: a commit that had to wait reckons again,
+//    if a checkpoint has made another one meanwhile. (One leaf may be thousands then.)
+//    What an object has already counts from its first change in a layer on, all of it
+//    (Need::held). Stats: need_over, kept_over and ckpt_over say if 7, 6 or 1 to 5 fail.
+// 8. The counts of who shares blocks, one entry for kRefGroup of them: as leaves
+//    (count_span()), each written as two, with those above. All of them together are never
+//    more than count_blocks_, wherever in the store the shared blocks are: that is what they
+//    have if every block is shared, and no two neighbours by the same number.
+// 9. A transaction that only removes objects goes in as long as the store works at all: for
+//    those alone the store keeps Store::Impl::own() free. That holds, because:
+//    - One object always fits into it, whatever it is. Its own leaf and those at the ends of
+//      its omap and of its extents are 5: 2 * 5 + 2 * 3 * 5 + 16 = 56 blocks, 1 for the
+//      bytes reckoned with them, and all counts. (What lies between the ends goes unread and
+//      unwritten.) So none has to go in steps. A batch may not fit: the store says how many
+//      do, by the most that commit() can reckon (Store::removals_that_fit()).
+//    - All others leave it free. So it is there, once what is in the layers is on the disk.
+//    - And it is there again after the removal's checkpoint, which gives back what it replaced.
+//      The tree has no more pages then than before: a leaf that only loses entries is one
+//      page again, and so are two that are written as one.
+//    - But for the counts. An extent that goes takes 22 bytes with it, and may part a run of
+//      equal counts in three, which are 6 more: the tree has less bytes, but a full leaf of
+//      counts becomes two. If the shared blocks are all over the store, that can be so for
+//      each of these leaves, though for each only once: its halves have room then. They are
+//      half of count_blocks_ at most as long as they are full. So what is there after any
+//      number of removals is less by that half, and own() has it on top: 3/2 count_blocks_.
+//    - A page of 2 MiB or more in the tree can make those above larger (`wide`). That goes for
+//      all of these sums, and for own() as a whole.
+//    A client's delete comes with a log entry, so it is not one of these. Its room is
+//    Store::Impl::slack(), which admit() keeps from all that remove nothing: twice what 40
+//    entries take, on top of own().
+uint64_t Index::blocks_for(const Change& c, const Change* before) const {
+  if (c.leaves == 0 && c.counts == 0) return 0;
+  static_assert(Page::kTarget == kPageBlock);
+  const uint64_t fresh = c.fresh();
+  // (A page above can be larger: a large page in many runs has a long reference.)
+  const uint64_t all_above = root_.above + (before ? before->leaves_out() / 32 + 4 : 0) + 4, wide = 1 + root_.largest / 512;
+  const uint64_t above = std::min(3 * c.leaves, all_above) * wide;
+  const uint64_t counted = (c.counts + 4) / 5;
+  const uint64_t counts = std::min(2 * counted + 2 * std::min(3 * counted, all_above) * wide, count_blocks_ * wide);
+  const uint64_t some = 2 * c.leaves + std::min(c.shared, c.leaves + c.apart) + 2 * above;
+  const uint64_t all = root_.again + (before ? 2 * before->grown() : 0) + c.apart;
+  return std::min(some, all) + fresh + (fresh + c.apart) / 32 + counts + 16;
+}
+uint64_t Index::blocks_for(uint64_t keys, uint64_t bytes) const {
+  Change c;
+  c.leaves = keys;
+  c.bytes = bytes;
+  return blocks_for(c, nullptr);
+}
+// Of a layer, with `more` to come. again: as Root::again. The tree has `split` more
+// leaves than when the layer's changes looked theirs up.
+Index::Change Index::change_of(const Layer& l, uint64_t again, uint64_t split, const Need& more) {
+  constexpr uint64_t kMostInLeaf = kPageBlock / 4;  // entries: with a key of 2 bytes, and no value
+  Change c;
+  // (The keys of `more` that go into one leaf now may find it parted.)
+  c.leaves = l.keys - l.walked + more.keys + std::min(l.walked + more.pairs, l.leaves.size() + l.moved + split);
+  c.shared = l.keys + more.keys + more.pairs - c.leaves;
+  const uint64_t bytes = l.tree_bytes();
+  c.bytes = bytes - std::min(bytes, l.big_bytes + l.ref_bytes) + more.bytes + more.held;
+  c.counts = l.ref_span + more.counts;
+  c.blocks = l.big_blocks;
+  c.apart = l.big + more.large +
+            std::min(l.big_pairs, l.runs + more.pairs + kMostInLeaf * std::min(c.leaves, again));
+  return c;
+}
+uint64_t Index::blocks_needed(const Need& more) const {
+  if (!frozen_) return blocks_for(change_of(live_, root_.again, 0, more), nullptr);
+  const Change& f = frozen_change_;
+  return merge_most_ + blocks_for(change_of(live_, root_.again + 2 * f.grown(), f.leaves_out(), more), &f);
+}
+uint64_t Index::largest() const {
+  const uint64_t coming = std::max(live_.largest, frozen_ ? frozen_->largest : 0);
+  return std::max<uint64_t>(root_.largest, coming / kPageBlock + 1);
+}
+uint64_t Index::blocks_needed() const { return blocks_needed(Need{}); }
+uint64_t Index::unheld(const ghobject_t& o, const Onode* on) const {
+  if (live_.objects.contains(o)) return 0;
+  if (!on) return base_memory(o, {});
+  return on->memory - std::min(on->memory, extents_extra(*on));
 }
 // Less what an omap entry takes in memory only: in a page it has some 20 bytes
-// besides its key and value.
-uint64_t Index::Layer::tree_bytes() const { return bytes - std::min(bytes, pairs * (kOmapMemory - 40)); }
+// besides its key and value. And an object is in the layer with all its extents, in
+// memory: with 1024 of a block each that is ten times what they are in the tree.
+// (Only the segments that changed go there, but many small writes change them all.)
+uint64_t Index::Layer::tree_bytes() const {
+  return bytes - std::min(bytes, pairs * (kOmapMemory - kPairBytes) + extents_extra);
+}
 
 uint64_t Index::LeafWalk::leaf(std::string_view k) {
   const std::string key = omap_key(nid_, k);
@@ -273,6 +429,7 @@ PagePtr Index::fetch(const PageRef& r, const Page* parent, uint32_t i) const {
     throw m;
   }
   int rc = 0;
+  ++blocking_reads_;
   PagePtr p = read_page_now(r, &rc);
   if (!p) fatal("page " + std::to_string(r.id) + (rc < 0 ? ": read error " + std::to_string(rc) : ": bad checksum"));
   pages_.put(p);
@@ -315,6 +472,8 @@ rt::Task<void> Index::load_all(std::vector<PageRef> pages) {
 
 void Index::load(const Root& root, uint64_t next_nid, uint64_t objects) {
   root_ = root;
+  root_.above = std::min(root.blocks, root.blocks / 16 + 1);
+  root_.again = 2 * root.blocks;
   next_nid_ = next_nid;
   live_.first_nid = next_nid;
   objects_ = objects;
@@ -416,7 +575,10 @@ std::shared_ptr<Onode> Index::decode_onode(const ghobject_t& o, std::string_view
       if (!get_extents(q, qe, get_be64(c.key().data() + 9) << kSegmentShift, &on->extents, &share)) bad();
     }
   }
-  for (auto& [off, e] : on->extents) on->extent_bytes += encoded_size(e);
+  for (auto& [off, e] : on->extents) {
+    on->extent_bytes += encoded_size(e);
+    on->extent_memory += memory_of(e);
+  }
   on->memory = base_memory(o, *on);
   return on;
 }
@@ -615,6 +777,7 @@ Onode* Index::mutate(const ghobject_t& o, bool create) {
     }
     if (on) on->dirty_segments.clear();  // what the last checkpoint wrote
   }
+  if (on) on->big = 0;  // (of another layer)
   if (!on) {
     if (!create) return nullptr;
     on = std::make_shared<Onode>();
@@ -628,6 +791,8 @@ Onode* Index::mutate(const ghobject_t& o, bool create) {
     ++live_.keys;
   }
   live_.bytes += on->memory;
+  live_.extents_extra += extents_extra(*on);
+  count_big(*on);
   it->second.on = std::move(on);
   last_ = it;
   changed();
@@ -646,6 +811,11 @@ void Index::remove(const ghobject_t& o) {
     live_.extents.erase(on->nid);
   }
   live_.bytes -= std::min(live_.bytes, on->memory);
+  live_.extents_extra -= std::min(live_.extents_extra, extents_extra(*on));
+  live_.big -= std::min<uint64_t>(live_.big, on->big);
+  // Its segments that changed go with the range, unread: they cost nothing by themselves.
+  live_.keys -= std::min<uint64_t>(live_.keys, on->dirty_segments.size());
+  live_.bytes -= std::min<uint64_t>(live_.bytes, kSegmentMemory * on->dirty_segments.size());
   auto it = std::exchange(last_, live_.objects.end());
   if (it->second.fresh) live_.objects.erase(it);
   else it->second.on = nullptr;
@@ -674,6 +844,7 @@ void Index::dirty_segment(Onode& on, uint64_t off) {
       live_.extents[on.nid] = &on;
       live_.bytes += kSegmentMemory;
       ++live_.keys;
+      count_big(on);
     }
     return;
   }
@@ -685,16 +856,21 @@ void Index::dirty_segment(Onode& on, uint64_t off) {
 void Index::put_extent(Onode& on, uint64_t off, Extent e) {
   const uint64_t mem = memory_of(e);
   on.extent_bytes += encoded_size(e);
+  on.extent_memory += mem;
+  live_.extents_extra += extra_of(e);
   on.extents.insert_or_assign(off, std::move(e));
+  grow(on, int64_t(mem));  // (first: count_big() needs `memory` in step with `extent_memory`)
   dirty_segment(on, off);
-  grow(on, int64_t(mem));
 }
 std::map<uint64_t, Extent>::iterator Index::erase_extent(Onode& on, std::map<uint64_t, Extent>::iterator it) {
   const uint64_t mem = memory_of(it->second);
   on.extent_bytes -= encoded_size(it->second);
-  dirty_segment(on, it->first);
+  on.extent_memory -= mem;
+  live_.extents_extra -= std::min(live_.extents_extra, extra_of(it->second));
+  const uint64_t off = it->first;
   it = on.extents.erase(it);
   grow(on, -int64_t(mem));
+  dirty_segment(on, off);
   return it;
 }
 void Index::extent_changed(Onode& on, uint64_t off) { dirty_segment(on, off); }
@@ -740,8 +916,11 @@ Index::OmapChanges& Index::omap_changes(Onode& on) {
 void Index::omap_set(Onode& on, const std::string& key, std::string value, LeafWalk* leaves) {
   auto& ch = omap_changes(on);
   on.has_omap = true;
-  auto [it, added] = ch.kv.try_emplace(key);
+  auto it = ch.kv.lower_bound(key);
+  const bool added = it == ch.kv.end() || it->first != key;
+  count_pairs(ch, it, added ? it : std::next(it), false);
   if (added) {
+    it = ch.kv.emplace_hint(it, key, std::nullopt);
     live_.bytes += kOmapMemory + key.size();
     ++live_.pairs;
     ++live_.keys;
@@ -754,22 +933,33 @@ void Index::omap_set(Onode& on, const std::string& key, std::string value, LeafW
   }
   live_.bytes += value.size();
   it->second = std::move(value);
+  count_pairs(ch, it, std::next(it), true);
   changed();
 }
 void Index::omap_rm(Onode& on, const std::string& key, LeafWalk* leaves) {
   if (!on.has_omap) return;
   auto& ch = omap_changes(on);
   auto it = ch.kv.find(key);
-  if (it != ch.kv.end() && it->second) live_.bytes -= std::min<uint64_t>(live_.bytes, it->second->size());
+  if (it != ch.kv.end() && it->second) {
+    live_.bytes -= std::min<uint64_t>(live_.bytes, it->second->size());
+    count_pairs(ch, it, std::next(it), false);
+    it->second.reset();
+    count_pairs(ch, it, std::next(it), true);
+  }
   if (ch.cleared || ch.hole(key)) {
     if (it == ch.kv.end()) return;
     live_.bytes -= std::min<uint64_t>(live_.bytes, kOmapMemory + key.size());
     --live_.pairs;
-    ch.kv.erase(it);
+    count_pairs(ch, it, std::next(it), false);
+    it = ch.kv.erase(it);
+    count_pairs(ch, it, it, true);
     return;
   }
   if (it == ch.kv.end()) {
-    ch.kv.emplace(key, std::nullopt);
+    const auto next = ch.kv.lower_bound(key);
+    count_pairs(ch, next, next, false);
+    it = ch.kv.emplace_hint(next, key, std::nullopt);
+    count_pairs(ch, it, std::next(it), true);
     live_.bytes += kOmapMemory + key.size();
     ++live_.pairs;
     ++live_.keys;
@@ -778,8 +968,6 @@ void Index::omap_rm(Onode& on, const std::string& key, LeafWalk* leaves) {
       live_.leaves.insert(leaves->leaf(key));
     }
     changed();
-  } else {
-    it->second.reset();
   }
 }
 void Index::omap_rm_range(Onode& on, const std::string& first, const std::string& last) {
@@ -789,7 +977,9 @@ void Index::omap_rm_range(Onode& on, const std::string& first, const std::string
   auto b = ch.kv.lower_bound(first), e = ch.kv.lower_bound(last);
   for (auto it = b; it != e; ++it, --live_.pairs)
     live_.bytes -= std::min<uint64_t>(live_.bytes, kOmapMemory + it->first.size() + (it->second ? it->second->size() : 0));
+  count_pairs(ch, b, e, false);
   ch.kv.erase(b, e);
+  count_pairs(ch, e, e, true);
   if (ch.cleared) return;
   // One hole with those it meets.
   std::string lo = first, hi = last;
@@ -810,6 +1000,7 @@ void Index::omap_clear(Onode& on) {
   auto& ch = omap_changes(on);
   for (auto& [k, v] : ch.kv)
     live_.bytes -= std::min<uint64_t>(live_.bytes, kOmapMemory + k.size() + (v ? v->size() : 0));
+  count_pairs(ch, ch.kv.begin(), ch.kv.end(), false);
   live_.pairs -= ch.kv.size();
   ch.kv.clear();
   ch.holes.clear();
@@ -841,6 +1032,14 @@ Index::Refs Index::refs(uint64_t group) const {
   }
   return out;
 }
+// What a group adds to the live layer's count_span().
+uint64_t Index::span_of(std::map<uint64_t, RefEntry>::iterator it) const {
+  const bool first = it == live_.refs.begin(), last = std::next(it) == live_.refs.end();
+  const uint64_t to = last ? 0 : std::min(kApart, std::next(it)->first - it->first);
+  if (first) return last ? kApart : to;
+  const uint64_t from = std::min(kApart, it->first - std::prev(it)->first);
+  return from + to - (last ? 0 : std::min(kApart, std::next(it)->first - std::prev(it)->first));
+}
 void Index::set_refs(uint64_t group, const Refs& n) {
   std::string v;
   uint32_t last = kRefGroup;
@@ -858,14 +1057,18 @@ void Index::set_refs(uint64_t group, const Refs& n) {
     if (v.empty() && !below) return;
     it = live_.refs.emplace(group, RefEntry{{}, !below}).first;
     live_.bytes += kRefMemory;
-    ++live_.keys;
+    live_.ref_bytes += kRefMemory;
+    live_.ref_span += span_of(it);
   }
   live_.bytes -= std::min<uint64_t>(live_.bytes, it->second.v.size());
   live_.bytes += v.size();
+  live_.ref_bytes += v.size() - it->second.v.size();
   it->second.v = std::move(v);
   if (it->second.v.empty() && it->second.fresh) {
+    live_.ref_span -= span_of(it);
     live_.refs.erase(it);
     live_.bytes -= std::min(live_.bytes, kRefMemory);
+    live_.ref_bytes -= kRefMemory;
   }
   changed();
 }
@@ -881,7 +1084,8 @@ void Index::freeze() {
   live_ = Layer();
   live_.first_nid = next_nid_;
   merge_done_ = merge_blocks_ = 0;
-  merge_most_ = blocks_for(frozen_->leaves_changed(), frozen_->tree_bytes());
+  frozen_change_ = change_of(*frozen_, root_.again, 0, {});
+  merge_most_ = blocks_for(frozen_change_, nullptr);
   last_ = live_.objects.end();
   merged_ = root_;
   obsolete_.clear();
@@ -1056,7 +1260,7 @@ class Merger {
       PagePtr p = co_await ix_.load(root);
       if (p->size() != 1) break;
       PageRef c = p->child(0);
-      drop(root);
+      drop(root, level);
       root = std::move(c);
       --level;
     }
@@ -1198,14 +1402,16 @@ class Merger {
       return r;
     }
     ix_.merged_.blocks += r.blocks();
+    if (level > 0) ix_.merged_.above += r.blocks();
     ix_.merge_blocks_ += r.blocks();
     ix_.merged_.largest = std::max(ix_.merged_.largest, r.blocks());
     io_.write_page(r, bytes);
     if (cache) ix_.pages_.put(Page::parse(std::move(bytes), r.id));
     return r;
   }
-  void drop(const PageRef& r) {
+  void drop(const PageRef& r, uint8_t level) {
     ix_.merged_.blocks -= r.blocks();
+    if (level > 0) ix_.merged_.above -= std::min<uint64_t>(ix_.merged_.above, r.blocks());
     ix_.obsolete_blocks_ += r.blocks();
     ix_.obsolete_.push_back(r);
   }
@@ -1363,7 +1569,7 @@ class Merger {
       kids.end(&out);
       for (auto& c : out) add_child(*b, c);
     }
-    drop(r);
+    drop(r, p->level());
     if (!ok_) co_return -ENOSPC;
     // (Not `co_return due() ? co_await pause() : 0`: gcc 14 pauses either way.)
     if (io_.due()) co_return co_await io_.pause();
@@ -1420,13 +1626,13 @@ class Merger {
         if (level == 1) {
           PageRef c = p->child(i);
           if (!c) fatal("a bad page reference");
-          drop(c);
+          drop(c, 0);
         } else if (int rc = co_await drop_tree(p->child(i), level - 1); rc < 0) {
           co_return rc;
         }
       }
     }
-    drop(r);
+    drop(r, level);
     if (io_.due()) co_return co_await io_.pause();
     co_return 0;
   }
@@ -1448,12 +1654,15 @@ rt::Task<int> Index::merge() {
 }
 
 std::vector<PageRef> Index::switch_to_merged() {
-  live_.moved += leaves_out(*frozen_);
+  const uint64_t before = blocks_needed() + obsolete_blocks_;
+  if (live_.walked) live_.moved += frozen_change_.leaves_out();  // (else it has looked up none)
   if (merge_blocks_ > merge_most_) merge_over_ = std::max(merge_over_, merge_blocks_ - merge_most_);
+  merged_.again = std::min(2 * merged_.blocks, root_.again + 2 * frozen_change_.grown());
   root_ = merged_;
   for (auto& r : obsolete_) pages_.erase(r.id);
   obsolete_blocks_ = 0;
   retired_ = std::move(frozen_);
+  if (const uint64_t now = blocks_needed() + merge_blocks_; now > before) kept_over_ = std::max(kept_over_, now - before);
   changed();
   return std::exchange(obsolete_, {});
 }

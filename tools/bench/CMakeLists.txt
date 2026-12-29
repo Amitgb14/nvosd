@@ -6,3 +6,8 @@ set_target_properties(nvosd-op-cost PROPERTIES ENABLE_EXPORTS ON)  # for class p
 if(NVOSD_TCMALLOC AND TCMALLOC_LIB)  # as nvosd-osd (tools/osd)
   target_link_libraries(nvosd-op-cost PRIVATE ${TCMALLOC_LIB})
 endif()
+add_executable(nvosd-ckpt-stall ckpt_stall.cc)
+target_link_libraries(nvosd-ckpt-stall PRIVATE nvosd_store)
+if(NVOSD_TCMALLOC AND TCMALLOC_LIB)  # as nvosd-osd (tools/osd)
+  target_link_libraries(nvosd-ckpt-stall PRIVATE ${TCMALLOC_LIB})
+endif()
