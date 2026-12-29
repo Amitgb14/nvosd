@@ -197,6 +197,8 @@ Need need_at_most(ceph::os::Transaction& t) {
     }
   }
   const uint64_t all = t.get_num_bytes(), rest = all - std::min(all, data);
+  n.large = n.keys + rest / 4000;
+  n.largest = rest;
   if (omap) n.keys += rest / 8;  // each key has two lengths in it, at least
   n.bytes = rest + data / 1024;  // (with the checksums)
   if (attrs || n.puts_omap) n.puts = std::max<uint64_t>(1, rest);

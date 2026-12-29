@@ -610,9 +610,13 @@ TEST_F(StagedTest, ALargeLogStopsNobody) {
         Txn t;
         t.write(obj("more" + std::to_string(size)), 0, bl(std::string(size, 'm')));
         std::optional<rt::Clock::time_point> until;
-        const int r = co_await osd::own_room(*s, co_await s->need(t), leave, rt::Clock::now(), &until,
-                                             [](auto d) { return rt::Reactor::current().sleep_for(d); });
-        EXPECT_EQ(r, 0) << size << " bytes, " << pgs << " PGs, " << s->fullness();
+        // (-EAGAIN: it waited, as for a checkpoint under way, and is to look again. All who
+        // call it do. For want of room it would be -ENOSPC in the end, after kPromised.)
+        int r = -EAGAIN, looks = 0;
+        for (; r == -EAGAIN && looks < 200; ++looks)
+          r = co_await osd::own_room(*s, co_await s->need(t), leave, rt::Clock::now(), &until,
+                                     [](auto d) { return rt::Reactor::current().sleep_for(d); });
+        EXPECT_EQ(r, 0) << size << " bytes, " << pgs << " PGs, " << s->fullness() << ", looked " << looks << " times";
       }
     }
     co_await s->close();
@@ -3037,6 +3041,55 @@ TEST_F(LogWaitTest, TheNoteHoldsUntilThereIsRoom) {
     EXPECT_FALSE(co_await osd::noted_short(*s));
     EXPECT_EQ(leftovers(*s), 0);
     co_await sound(*s);
+    co_await s->close();
+  });
+}
+
+// All of the need comes back, also the large pairs; and a note of a build that did not
+// write those (before #167) still counts, with what it has.
+TEST_F(LogWaitTest, TheNoteKeepsTheWholeNeed) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    for (auto& pg : {kPg, other}) EXPECT_EQ(co_await s->commit(info_txn(pg, 10)), 0);
+    store::Need need;
+    need.blocks = 1;
+    need.keys = 20;
+    need.bytes = 300;
+    need.pairs = 4000;
+    need.large = 50000;
+    need.held = 600000;
+    EXPECT_EQ(co_await osd::note_short(*s, kPg, need), 0);
+    auto got = co_await osd::noted_short(*s);
+    EXPECT_TRUE(got);
+    if (!got) co_return;
+    EXPECT_EQ(got->blocks, 1u);
+    EXPECT_EQ(got->keys, 20u);
+    EXPECT_EQ(got->bytes, 300u);
+    EXPECT_EQ(got->pairs, 4000u);
+    EXPECT_EQ(got->large, 50000u);
+    EXPECT_EQ(got->held, 600000u);
+
+    const auto log = osd::stored_log(*s, other);
+    EXPECT_TRUE(log);
+    if (!log) co_return;
+    ceph::bufferlist old;
+    encode(log->first, old);
+    encode(log->second, old);
+    encode(need.blocks, old);
+    encode(need.keys, old);
+    encode(need.bytes, old);
+    Txn t;
+    t.omap_setkeys(osd::short_note_oid(), {{stringify(other), std::move(old)}});
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    std::string pgs;
+    got = co_await osd::noted_short(*s, &pgs);
+    EXPECT_TRUE(got);
+    if (!got) co_return;
+    EXPECT_EQ(pgs, stringify(kPg) + ", " + stringify(other));
+    EXPECT_EQ(got->keys, 40u);
+    EXPECT_EQ(got->bytes, 600u);
+    EXPECT_EQ(got->pairs, 4000u) << "of the newer one only";
+    EXPECT_EQ(got->large, 50000u);
     co_await s->close();
   });
 }
