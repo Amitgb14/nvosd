@@ -33,6 +33,7 @@
 #include "net/msgr2.h"
 #include "osd/backoff.h"
 #include "osd/boot_state.h"
+#include "osd/cluster_log.h"
 #include "osd/OSDMap.h"
 #include "osd/boot_retry.h"
 #include "osd/dropped.h"
@@ -49,6 +50,7 @@
 #include "osd/pg.h"
 #include "osd/pg_commits.h"
 #include "osd/push.h"
+#include "osd/room_line.h"
 #include "rt/reactor.h"
 #include "rt/sync.h"
 #include "store/memory_target.h"
@@ -107,7 +109,19 @@ struct OsdShared {
   static HealthWatch::Env watch_alone(CephContext* cct, int whoami);
   // Before the monitor session goes.
   void end_mon();
-  void clog(clog_type prio, const std::string& text);  // any thread
+  static constexpr auto kLastWords = std::chrono::seconds(2);  // how long it waits for the monitors
+  // For threads that are not cores: sent at once, with all that waits, also if core 0 hangs.
+  // A core uses cluster_log.
+  void clog(clog_type prio, const std::string& text);
+  // What waits in cluster_log, sent by the session's thread. Any thread, and it does not wait.
+  // Each second, and when a session or an answer comes.
+  void post_clog();
+  // The same here and now. all: see ClusterLog::take().
+  void send_clog(bool all);
+  // Lets what comes from the session into cluster_log. Nothing is sent before mon_ready():
+  // MonSession::fsid() is not known until then, and the monitors drop what has another one.
+  void use_mon(std::unique_ptr<MonSession> m);
+  void mon_ready();
 
   // The core that owns a PG (the same on every OSD with as many cores).
   unsigned shard_of(spg_t pgid) const { return shard_of(pgid.pgid); }
@@ -158,7 +172,11 @@ struct OsdShared {
   std::mutex clients_lock;
   std::unordered_map<uint64_t, std::weak_ptr<net::Msgr2Conn>> clients;
   std::atomic<uint64_t> reads_repaired{0};  // objects written again for a client's read
-  std::atomic<uint64_t> clog_seq{0};  // of our entries in the cluster log
+  ClusterLog cluster_log;                   // thread-safe
+  std::mutex clog_send_lock;                // from take() until it is sent: they go in their order
+  std::atomic<bool> clog_ready{false};      // see mon_ready()
+  std::atomic<bool> clog_posted{false};     // post_clog()'s is not done yet
+  ClogSink clog_sink{cluster_log, false}, clog_results{cluster_log, true};
   // A core dropped a write for want of room: the clients wait for the full flag
   // to come and go, so the monitors must hear of it, also if there is room again
   // by the next report.
@@ -221,6 +239,7 @@ class Osd {
   // Heartbeat peers for owner (a PG): kept by core 0.
   void set_hb_peers(uint64_t owner, std::set<int> peers);
   store::Store& store() { return *store_; }
+  RoomLine& room_line() { return room_line_; }
   PiecesTurn& pieces_turn() { return pieces_turn_; }  // for store_pieces()
   // The room this core's store has for one PG's writes, for a repop's reply.
   // *behind_log: a PG log is written or waits, so it may be more soon.
@@ -290,8 +309,11 @@ class Osd {
   // those of a chunk that is scrubbed.
   void pg_readable(spg_t pgid);
   void object_readable(spg_t pgid, const hobject_t& oid);
+  // result: of a longer work, as the sum of a scrub: never left out for the messages before it.
+  ClogSink& clog_sink(bool result = false) { return result ? sh_.clog_results : sh_.clog_sink; }
   uint64_t next_scrub_request() { return ++scrubs_asked_; }
-  void warn_operator(const std::string& text);  // our log and the cluster log, as an error
+  // To the operator who asked for it.
+  void say_not_scrubbed(spg_t pgid, bool repair, const char* why);
   void chunk_scrubbed(spg_t pgid, const hobject_t& begin, const hobject_t& end);
   // Ask the monitors to raise our up_thru to want (MOSDAlive).
   void send_alive(epoch_t want);
@@ -335,6 +357,10 @@ class Osd {
   void send_full_state(double used, bool room, nvosd::FullReport* report);
   // Whether this core's store has room for usual writes. If not, the OSD is full.
   bool has_usual_room() const;
+  // Says once, and again when it has become much worse, that the PGs take a large part of the store.
+  void say_room_lost();
+  double room_end_said_ = 1;
+  bool shares_said_ = false;  // that a PG log waits for more than the store holds
   Promises<spg_t> promises_;
   void say_full();  // the clients wait for the map to show it: OsdShared::was_full
   rt::Task<void> memory_loop();
@@ -437,6 +463,7 @@ class Osd {
   MonSession* mon_ = nullptr;  // sh_.mon
   std::unique_ptr<net::Msgr2Server> server_;
   std::unique_ptr<store::Store> store_;
+  RoomLine room_line_;  // what waits for room in this core's store
   PiecesTurn pieces_turn_;
   std::unique_ptr<Peers> peers_;
   OSDMapRef map_;
@@ -487,7 +514,6 @@ class Osd {
   rt::Task<void> scrub_sched_loop();
   void handle_scrub_request(spg_t pgid, epoch_t e, bool deep, bool repair);
   bool start_next_scrub(utime_t now);  // false: none waits, or one runs
-  bool scrubs_by_itself_ = true;       // (a test starts them)
   uint64_t scrubs_asked_ = 0;          // so far, for PGs of this core
   uint32_t requests_in_a_row_ = 0;     // that began since the last periodic one
   rt::Task<bool> trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim);

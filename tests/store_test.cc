@@ -8037,7 +8037,7 @@ TEST_P(BrimTest, RemovalsAlwaysGoIn) {
       int steps = 0;
       while (!have.empty() && !HasFailure()) {
         const std::vector<hobject_t> some(have.end() - std::min<long>(batch, long(have.size())), have.end());
-        const size_t k = s->removals_that_fit(some);
+        const size_t k = s->removals_that_fit(some.size());
         EXPECT_GE(k, 1u);
         std::rotate(have.end() - long(some.size()), have.end() - long(some.size()) + long(k), have.end());
         Txn t;
@@ -8237,6 +8237,157 @@ TEST_P(WaitedTest, IsReckonedOverTheTreeThatIsThere) {
     Txn d;
     d.remove(obj("fill0"));
     EXPECT_EQ(co_await s->commit(std::move(d)), 0);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// The same with one piece in every 5 MiB of the store, so that each has its own leaves of
+// counts; and with an omap pair of 2.5 MiB somewhere, which makes the pages above them larger.
+// The store is filled by others' logged writes, and by deletes that come with a log entry.
+class ScatteredWideTest : public StoreTest, public ::testing::WithParamInterface<std::tuple<int, bool>> {};
+INSTANTIATE_TEST_SUITE_P(StoreAndPage, ScatteredWideTest, ::testing::Combine(::testing::Values(300, 1100), ::testing::Bool()));
+TEST_P(ScatteredWideTest, EachRemovalGoesIn) {
+  const auto [mib, large] = GetParam();
+  opts.idle_ckpt_ms = 0;
+  opts.log_size = 32 << 20;
+  run([&, mib = mib, large = large]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, uint64_t(mib) << 20, opts), 0);
+    auto s = co_await open();
+    if (large) {
+      Txn t;
+      t.omap_setkeys(obj("large"), {{"k", bl(std::string(5 << 19, 'l'))}});
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    int pieces = 0;
+    for (; pieces < (mib - 100) / 5; ++pieces) {
+      Txn t;
+      t.write(obj("image"), uint64_t(pieces) * 8192, bl(std::string(4096, 'i')));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      for (int k = 0; k < 80; ++k) {  // small ones, as the piece: they are next to it
+        Txn o;
+        o.write(obj("other" + std::to_string(k % 16)), uint64_t(pieces * 5 + k / 16) << 16, bl(std::string(64 << 10, 'o')));
+        EXPECT_EQ(co_await s->commit(std::move(o)), 0);
+      }
+    }
+    for (const char* to : {"snap1", "snap2"}) {
+      Txn t;
+      t.clone(obj("image"), obj(to));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    int n = 0;
+    for (const size_t kib : {1024, 64, 4})
+      for (int rc = 0; rc == 0; ++n) {
+        Txn t;
+        t.write(obj("fill" + std::to_string(n)), 0, bl(std::string(kib << 10, 'f')));
+        rc = co_await s->commit(std::move(t));
+      }
+    // (Each puts a new object's name into the tree, and frees nothing.)
+    for (int rc = 0, i = 0; rc == 0 && i < 20000; ++i) {
+      Txn t;
+      t.remove(obj("none" + std::to_string(i)));
+      t.omap_setkeys(obj("log" + std::to_string(i)), {{"entry", bl(std::string(3000, 'l'))}});
+      rc = co_await s->commit(std::move(t));
+      EXPECT_TRUE(rc == 0 || rc == -ENOSPC) << rc;
+    }
+    for (const char* o : {"image", "snap1", "snap2"}) {
+      Txn t;
+      t.remove(obj(o));
+      const store::Need need = co_await s->need(t);
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0) << o << " of " << pieces << " pieces, counts " << need.counts;
+      no_shortage(*s);
+      co_await s->checkpoint();
+      no_shortage(*s);
+    }
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// A step of a PG's removal, after a restart: objects in many pieces, which others share. None
+// of their pages is in memory, and the core stands still for none.
+TEST_F(StoreTest, ARemovalStepReadsWithoutBlocking) {
+  opts.idle_ckpt_ms = 0;
+  opts.log_size = 16 << 20;
+  constexpr int kObjects = 30, kPieces = 512;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 300 << 20, opts), 0);
+    auto s = co_await open();
+    for (int p = 0; p < kPieces; ++p) {
+      Txn t;
+      for (int i = 0; i < kObjects; ++i) t.write(NewObjects::oid(i), uint64_t(p * 7 % kPieces) * 8192, bl(std::string(4096, 'p')));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    for (int i = 0; i < kObjects; ++i) {
+      Txn t;
+      t.clone(NewObjects::oid(i), NewObjects::oid(1000 + i));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    co_await s->close();
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    hobject_t next;
+    const auto objs = s->list_range(hobject_t(), hobject_t::get_max(), kObjects, &next);
+    EXPECT_EQ(objs.size(), size_t(kObjects));
+    const auto before = s->stats();
+    const size_t n = s->removals_that_fit(objs.size());
+    EXPECT_EQ(n, objs.size()) << "there is plenty of room";
+    Txn t;
+    for (size_t i = 0; i < n; ++i) t.remove(objs[i]);
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    EXPECT_EQ(s->stats().index_blocking, before.index_blocking);
+    EXPECT_GT(s->stats().index_misses, before.index_misses) << "all was in memory: this tests nothing";
+    co_await s->close();
+  });
+}
+
+// A delete that admit() can not let in, with no idle checkpoint to end its wait: others
+// change the index until it has had its two. It makes one more itself, and is refused.
+TEST_F(StoreTest, AdmitOfADeleteEndsWithoutTheIdleCheckpoint) {
+  opts.idle_ckpt_ms = 0;
+  opts.log_size = 16 << 20;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 120 << 20, opts), 0);
+    auto s = co_await open();
+    constexpr int kSmall = 20000;
+    for (int i = 0; i < kSmall;) {
+      Txn t;
+      for (const int end = i + 500; i < end; ++i) t.touch(obj("small" + std::to_string(i)));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    int n = 0;
+    for (const size_t kib : {256, 4})
+      for (int rc = 0; rc == 0; ++n) {
+        Txn t;
+        t.write(NewObjects::oid(n), 0, bl(std::string(kib << 10, 'f')));
+        rc = co_await s->admit(co_await s->need(t));
+        if (rc == 0) rc = co_await s->commit(std::move(t));
+      }
+    Txn d;
+    d.remove(NewObjects::oid(0));
+    store::Need need = co_await s->need(d);
+    need.set_log(1);
+    need.log_bytes = 100 << 20;  // more than there will be
+    Txn change;  // else nothing is left to wait for
+    change.remove(obj("small" + std::to_string(kSmall - 1)));
+    EXPECT_EQ(co_await s->commit(std::move(change)), 0);
+    const uint64_t first = s->stats().checkpoints;
+    int rc = 1;
+    rt::spawn_fn([&]() -> rt::Task<void> { rc = co_await s->admit(need); });
+    int last = 0;  // removals since the second
+    for (int i = 0; i < kSmall && last < 50; ++i) {
+      Txn t;
+      t.remove(obj("small" + std::to_string(i)));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      last += s->stats().checkpoints >= first + 2;
+    }
+    EXPECT_EQ(rc, 1) << "it does not wait any more: this tests nothing";
+    EXPECT_GE(s->stats().checkpoints, first + 2);
+    for (int k = 0; k < 300 && rc == 1; ++k) co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(10));
+    EXPECT_EQ(rc, -ENOSPC) << "it still waits";
+    if (rc == 1) co_await s->checkpoint();
+    while (rc == 1) co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(10));
     co_await fsck_clean(*s);
     co_await s->close();
   });

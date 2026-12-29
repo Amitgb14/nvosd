@@ -78,7 +78,8 @@ OsdStats& OsdStats::operator+=(const OsdStats& o) {
 }
 
 OsdShared::OsdShared(CephContext* cct, OsdConfig c, unsigned n)
-    : cct(cct), cfg(std::move(c)), nshards(n), client_budget(n), shards(n, nullptr), reports(n), helper(cfg.cpus) {
+    : cct(cct), cfg(std::move(c)), nshards(n), client_budget(n), shards(n, nullptr), reports(n),
+      cluster_log(cct->_conf->name, cfg.whoami, cfg.public_addrs), helper(cfg.cpus) {
   perf_osd = build_osd_logger(cct);
   perf_rs = build_recoverystate_perf(cct);
   // Ceph's class plugins: osd_class_dir, else the Ceph build tree we
@@ -99,19 +100,36 @@ OsdShared::~OsdShared() {
   delete perf_rs;
 }
 
-int OsdShared::start_mon(rt::Reactor& core0, std::string* err) {
-  mon = std::make_unique<MonSession>(cct, cfg.whoami, cfg.public_addrs, core0,
-                                     [this](ceph::ref_t<Message> m) {
-                                       shards[0]->handle_mon_message(std::move(m));
-                                     });
-  mon->on_session = [this] {
-    if (!shards.empty() && shards[0]) shards[0]->on_mon_session();
+void OsdShared::use_mon(std::unique_ptr<MonSession> m) {
+  mon = std::move(m);
+  mon->on_connect = [this] {
+    cluster_log.new_session();
+    post_clog();
   };
-  if (int r = mon->start(30, err); r < 0) return r;
+  mon->on_log_ack = [this](uint64_t seq) {
+    cluster_log.acked(seq);
+    post_clog();
+  };
+}
+
+void OsdShared::mon_ready() {
   {
     std::lock_guard l(mon_lock);
     mon_up = mon.get();
   }
+  clog_ready = true;
+  post_clog();
+}
+
+int OsdShared::start_mon(rt::Reactor& core0, std::string* err) {
+  use_mon(std::make_unique<MonSession>(cct, cfg.whoami, cfg.public_addrs, core0, [this](ceph::ref_t<Message> m) {
+    shards[0]->handle_mon_message(std::move(m));
+  }));
+  mon->on_session = [this] {
+    if (!shards.empty() && shards[0]) shards[0]->on_mon_session();
+  };
+  if (int r = mon->start(30, err); r < 0) return r;
+  mon_ready();
 
   // As classic OSDs: to crush_location, unless osd_crush_update_on_start
   // is off (an OSD placed in a root of its own stays there).
@@ -131,6 +149,14 @@ void OsdShared::end_mon() {
     std::lock_guard l(mon_lock);
     mon_up = nullptr;
   }
+  // What the cores said while they stopped, and what was left out. The messenger drops what it has
+  // not written yet, so it goes only once the monitors have it, or do not answer. (Twice, if there
+  // was no room for the count.)
+  const auto until = std::chrono::steady_clock::now() + kLastWords;
+  bool had;
+  do send_clog(true);
+  while ((had = cluster_log.wait_acked(until)) && cluster_log.waits());
+  if (!had) std::cerr << "no answer from the monitors to the last messages for the cluster log; they may have them\n";
   mon->shutdown();
 }
 
@@ -170,18 +196,26 @@ void OsdShared::watch(std::vector<const rt::IoSign*> cores) {
 }
 
 void OsdShared::clog(clog_type prio, const std::string& text) {
+  cluster_log.add(prio, text, true, rt::Clock::now());
   std::lock_guard l(mon_lock);
-  if (!mon_up) return;
-  LogEntry e;
-  e.name = cct->_conf->name;
-  e.rank = entity_name_t::OSD(cfg.whoami);
-  e.addrs = cfg.public_addrs;
-  e.stamp = ceph_clock_now();
-  e.seq = ++clog_seq;
-  e.prio = prio;
-  e.msg = text;
-  e.channel = CLOG_CHANNEL_CLUSTER;
-  mon_up->send(new MLog(mon_up->fsid(), std::deque<LogEntry>{std::move(e)}));
+  if (mon_up) send_clog(true);
+}
+
+void OsdShared::post_clog() {
+  if (!clog_ready || !cluster_log.waits() || clog_posted.exchange(true)) return;
+  mon->run([this] {
+    clog_posted = false;
+    send_clog(false);
+  });
+}
+
+void OsdShared::send_clog(bool all) {
+  std::lock_guard l(clog_send_lock);
+  for (;;) {
+    auto entries = cluster_log.take(rt::Clock::now(), all);
+    if (entries.empty()) return;
+    mon->send(new MLog(mon->fsid(), std::move(entries)));
+  }
 }
 
 Osd::Osd(OsdShared& sh, unsigned shard, rt::Reactor& reactor)
@@ -408,7 +442,7 @@ void Osd::report_mixed(pg_t pgid, int peer) {
     << " (not nvosd), which is not supported: it waits, with its data untouched, until its "
     << "pool's CRUSH rule takes OSDs of one kind only (the kind that has the data)";
   std::cerr << s.str() << std::endl;
-  sh_.clog(CLOG_ERROR, s.str());
+  sh_.cluster_log.add(CLOG_ERROR, s.str(), false, now);
 }
 
 void Osd::send_to_mon(Message* m) { mon_->send(m); }
@@ -1011,14 +1045,18 @@ void Osd::handle_scrub_request(spg_t pgid, epoch_t e, bool deep, bool repair) {
     wait_for_map(e, [this, pgid, e, deep, repair] { handle_scrub_request(pgid, e, deep, repair); });
     return;
   }
-  if (PG* pg = find_pg(pgid)) pg->request_scrub(deep, repair);
+  if (PG* pg = find_pg(pgid)) return pg->request_scrub(deep, repair);
+  if (!map_->pg_exists(pgid.pgid)) return;  // (nothing to ask again)
+  say_not_scrubbed(pgid, repair,
+                   map_->get_pg_acting_primary(pgid.pgid) == cfg_.whoami ? "the PG is not on this OSD yet"
+                                                                         : "another OSD is its primary");
 }
 
 // Scrubs: one at a time on this core, and at most one begins each second.
 rt::Task<void> Osd::scrub_sched_loop() {
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(1));
-    if (up_ && !stopping_ && scrubs_by_itself_) start_next_scrub(ceph_clock_now());
+    if (up_ && !stopping_) start_next_scrub(ceph_clock_now());
   }
 }
 
@@ -1042,9 +1080,9 @@ bool Osd::start_next_scrub(utime_t now) {
   return next.pg != nullptr;
 }
 
-void Osd::warn_operator(const std::string& text) {
-  std::cerr << text + "\n";
-  sh_.clog(CLOG_ERROR, text);
+void Osd::say_not_scrubbed(spg_t pgid, bool repair, const char* why) {
+  OstreamTemp(CLOG_ERROR, &clog_sink()) << "pg " << pgid << ": the " << (repair ? "repair" : "scrub")
+                                            << " that was asked for is not done: " << why << "; ask for it again";
 }
 
 rt::Task<void> Osd::watch_sweep_loop() {
@@ -1080,6 +1118,7 @@ rt::Task<void> Osd::report_loop() {
     }
     r.store = store_->stats();
     r.pgs = pgs_.size();
+    say_room_lost();  // (PGs came)
     // (Not at once for a log that waits: it may wait only for shares to run out, and
     // the full flag stops the clients of all OSDs.)
     r.room = has_usual_room() && !pg_commits_.short_of_room(kLogMayWait);
@@ -1098,6 +1137,7 @@ rt::Task<void> Osd::stats_loop() {
   nvosd::FullReport full_report;
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(1));
+    if (mon_ && !stopping_) sh_.post_clog();
     if (!up_ || stopping_) continue;
     ++seq;
     auto m = ceph::make_message<MPGStats>(mon_->fsid(), map_->get_epoch());
@@ -1406,6 +1446,7 @@ void Osd::load_pgs() {
     std::cout << "loaded " << pgs_.size() << " PGs"
               << (sh_.nshards > 1 ? " on core " + std::to_string(shard_) : std::string())
               << std::endl;
+  say_room_lost();
   // A loaded PG of a deleted pool deletes itself (PeeringState): leave
   // its pool to it; what it leaves, the next start sweeps.
   for (auto& [pgid, pg] : pgs_) deleted_pools.erase(pgid.pool());
@@ -1624,11 +1665,20 @@ LogWait Osd::log_wait(spg_t pgid, std::optional<store::Need>* need) {
   };
   // Not leave_free(): that has one write from every PG in it, and clients fill a store up to
   // there. Only what primaries may send by a share they were told: in 4 s that is over.
-  // And one write for each that heard one longer ago, up to a fifth of the store as leave_free():
-  // if the log does not fit beside those, it is refused, they are told, and it goes in after that.
-  w.leave = [this] { return promises_.may_come(rt::Clock::now(), store_->data_size() / 5); };
+  // And one write for each that heard one longer ago, however many: if the log does not fit
+  // beside those, it is refused, they are told, and it goes in after that.
+  w.leave = [this] { return promises_.may_come(rt::Clock::now()); };
   w.first = [this] {
+    const auto now = rt::Clock::now();
+    const uint64_t shares = promises_.may_come(now), size = store_->data_size();
     for (auto& [id, pg] : pgs_) pg->tell_room();
+    // All, also what nobody could be told of: no log waits for that for ever.
+    promises_.told_full(now);
+    if (shares > size && !std::exchange(shares_said_, true))
+      std::cerr << "osd." + std::to_string(cfg_.whoami) + ": the primaries of our PGs may still send " +
+                       std::to_string(shares >> 20) + " MiB by what they were told, more than the store of " +
+                       std::to_string(size >> 20) + " MiB: a PG log waits some seconds until they have heard that it is full. " +
+                       "Fewer PGs or a larger store help\n" << std::flush;
   };
   w.say = [pgid](const std::string& what) { std::cerr << "pg " + stringify(pgid) + ": " + what + "\n" << std::flush; };
   return w;
@@ -2957,6 +3007,19 @@ uint64_t Osd::leave_free(bool quick) {
          pg_commits_.wanted();
 }
 
+void Osd::say_room_lost() {
+  const double failsafe = nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio);
+  const double end = osd::room_end(failsafe, store_->data_size(), store_->slack(), pgs_.size());
+  if (!osd::room_lost(end, failsafe) || (end > room_end_said_ - 0.1 && !(end <= 0 && room_end_said_ > 0))) return;
+  room_end_said_ = end;
+  std::ostringstream o;
+  o << "osd." << cfg_.whoami << (sh_.nshards > 1 ? "/" + std::to_string(shard_) : std::string()) << ": " << pgs_.size()
+    << " PGs are many for a store of " << (store_->data_size() >> 20) << " MiB: it is full at " << int(end * 100)
+    << "%, the rest is kept for one write from each of them. "
+    << (end <= 0 ? "It takes no data. " : "") << "Fewer PGs or a larger store help\n";
+  std::cerr << o.str() << std::flush;
+}
+
 bool Osd::has_usual_room() const {
   return osd::has_usual_room(*store_, nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio), pgs_.size());
 }
@@ -3001,17 +3064,20 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
   *need = store::need_at_most(t);
   need->set_log(pg->log_to_trim());
   std::optional<rt::Clock::time_point> until;
+  RoomLine::Place in_line(room_line_);
   auto own = [&] {
     LogsBeside logs{store_->staged_left() + pg_commits_.wanted()};
     if (const auto since = pg_commits_.waits_since()) logs.until = *since + kLogMayWait;
     if (!dropped) logs.give_up = came + kLogsWritten;
-    return own_room(*store_, *need, [this] { return leave_free(); }, rt::Clock::now(), &until,
+    return own_room(in_line, *store_, *need, [this] { return leave_free(); }, rt::Clock::now(), &until,
                     [&](std::chrono::milliseconds d) { return reactor_.sleep_for(d); }, kPromised, logs);
   };
   // Nearly always: plenty.
-  if (store_->has_room(beside(*need, leave_free(true))) &&
-      (need->frees() || pg->peers_have_room(oid, need->size(), dropped, &place) == Go::kYes))
-    co_return Room::kYes;
+  auto room = [&] {
+    return store_->has_room(beside(*need, leave_free(true))) &&
+           (need->frees() || pg->peers_have_room(oid, need->size(), dropped, &place) == Go::kYes);
+  };
+  if (need->frees() ? room() : room_line_.passes(need->size(), room)) co_return Room::kYes;
   // (In another interval the line is a new one.)
   auto done = [&](Room r) {
     if (PG* p = find()) p->leave_line(place);
@@ -3026,6 +3092,7 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
     need->set_log(pg->log_to_trim());
     const Go go = need->frees() ? Go::kYes
                                 : pg->peers_have_room(oid, need->size(), dropped, &place, rt::Clock::now() - came);
+    if (go == Go::kBehindLog || go == Go::kWait) in_line.step_aside();  // for another OSD: it holds up nobody here
     if (go == Go::kBehindLog) {
       co_await reactor_.sleep_for(std::chrono::milliseconds(50));
       if (stopping_) co_return Room::kYes;  // execute() drops it

@@ -43,18 +43,13 @@ void PG::request_scrub(bool deep, bool repair) {
 
 void PG::drop_scrub_request(bool repair, const char* why) {
   forget_scrub_request();
-  say_not_scrubbed(repair, why);
-}
-
-void PG::say_not_scrubbed(bool repair, const char* why) const {
-  osd_.warn_operator("pg " + stringify(pgid_) + ": the " + (repair ? "repair" : "scrub") +
-                     " that was asked for is not done: " + why + "; ask for it again");
+  osd_.say_not_scrubbed(pgid_, repair, why);
 }
 
 void PG::scrub_stopped(const ScrubTurn& t) {
   if (!ps_.get_osdmap()->have_pg_pool(pgid_.pool())) return forget_scrub_request();
   if (scrub_moved_ || !ps_.is_primary())
-    return say_not_scrubbed(t.repair, "another OSD became its primary");  // (one that came since stays)
+    return osd_.say_not_scrubbed(pgid_, t.repair, "another OSD became its primary");  // (one that came since stays)
   if (++scrub_tries_ >= kScrubTries)
     return drop_scrub_request(t.repair, "the PG changed each time it ran");
   // Behind the others of its kind: they get their turn, however often this happens.
@@ -392,7 +387,7 @@ rt::Task<void> PG::scrub_loop(ScrubTurn turn) {
             << ": " << objects << " objects, " << errors << " errors"
             << (repair ? repair_result(fixed, later) : "") << std::endl;
   if (errors)
-    get_clog_error() << pgid_ << (deep ? " deep-scrub " : " scrub ") << errors << " errors"
+    OstreamTemp(CLOG_ERROR, &osd_.clog_sink(true)) << pgid_ << (deep ? " deep-scrub " : " scrub ") << errors << " errors"
                      << (repair ? repair_result(fixed, later) : "");
 }
 
@@ -430,7 +425,7 @@ rt::Task<int> PG::repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t ba
       if (p.soid == o) mine.push_back(p);
     if (version && !mine.empty() && !is_absent(mine.back())) {
       replace_data(mine.back(), coll_t(pgid_), ghobject_t(o, ghobject_t::NO_GEN, pgid_.shard), t);
-      const int r = co_await room_for_push(osd->store(), t, [osd] { return osd->leave_free(); }, live);
+      const int r = co_await room_for_push(osd->store(), t, [osd] { return osd->leave_free(); }, live, kPromised, &osd->room_line());
       if (r == -ENOSPC) co_return r;
       if (r < 0 || !live()) co_return -EAGAIN;
     } else {

@@ -597,7 +597,7 @@ TEST_F(StagedTest, ALargeLogStopsNobody) {
   run([&]() -> rt::Task<void> {
     auto s = co_await make(256 << 20);
     EXPECT_EQ(co_await store::commit_staged(*s, log_txn(7000, 3000, 5000, "log"), staged()), 0);
-    for (int i = 0; i < 14; ++i) {
+    for (int i = 0; i < 15; ++i) {
       Txn t;
       t.write(obj("data" + std::to_string(i)), 0, bl(std::string(4 << 20, 'd')));
       EXPECT_EQ(co_await s->commit(std::move(t)), 0);
@@ -609,9 +609,13 @@ TEST_F(StagedTest, ALargeLogStopsNobody) {
         Txn t;
         t.write(obj("more" + std::to_string(size)), 0, bl(std::string(size, 'm')));
         std::optional<rt::Clock::time_point> until;
-        const int r = co_await osd::own_room(*s, co_await s->need(t), leave, rt::Clock::now(), &until,
-                                             [](auto d) { return rt::Reactor::current().sleep_for(d); });
-        EXPECT_EQ(r, 0) << size << " bytes, " << pgs << " PGs, " << s->fullness();
+        // (-EAGAIN: it waited, as for a checkpoint under way, and is to look again. All who
+        // call it do. For want of room it would be -ENOSPC in the end, after kPromised.)
+        int r = -EAGAIN, looks = 0;
+        for (; r == -EAGAIN && looks < 200; ++looks)
+          r = co_await osd::own_room(*s, co_await s->need(t), leave, rt::Clock::now(), &until,
+                                     [](auto d) { return rt::Reactor::current().sleep_for(d); });
+        EXPECT_EQ(r, 0) << size << " bytes, " << pgs << " PGs, " << s->fullness() << ", looked " << looks << " times";
       }
     }
     co_await s->close();
@@ -2349,7 +2353,7 @@ TEST_F(LogWaitTest, IdlePrimariesWritesGoInBesideALog) {
     for (int pg = 0; pg < kPgs; ++pg) promises.told(pg, 1 << 20, now());
     skew = std::chrono::minutes(5);
     bool told = false;
-    wait.leave = [&] { return promises.may_come(now(), s->data_size() / 5); };
+    wait.leave = [&] { return promises.may_come(now()); };
     wait.first = [&] {
       told = true;
       for (int pg = 0; pg < kPgs; ++pg) promises.told_full(pg, now());
@@ -2387,6 +2391,90 @@ TEST_F(LogWaitTest, IdlePrimariesWritesGoInBesideALog) {
   EXPECT_EQ(lost, 0);
   EXPECT_GT(at_once, 0);
   EXPECT_GT(later, 0) << "this tests nothing";
+  wait.leave = {};
+  wait.first = {};
+}
+
+// Many primaries that heard a share long ago on 1 GiB, and then nothing for 5 minutes: 100 may still
+// send 450 MiB, 300 more than the store has. A PG log goes in all the same, at once or once
+// they have heard "full" and some seconds are over. All that send their write as the log is in, or waits, find the room for it.
+struct IdleCase {
+  int pgs, left, entries;  // MiB free
+  bool send;
+};
+void PrintTo(const IdleCase& c, std::ostream* o) { *o << c.pgs << " PGs, " << c.left << " MiB free, " << c.entries << " entries"; }
+class IdleLogTest : public LogWaitTest, public ::testing::WithParamInterface<IdleCase> {};
+INSTANTIATE_TEST_SUITE_P(Idle, IdleLogTest,
+                         ::testing::Values(IdleCase{100, 200, 1000, false}, IdleCase{100, 440, 1000, true}, IdleCase{100, 500, 1000, true},
+                                           IdleCase{100, 700, 1000, true}, IdleCase{100, 500, 10000, true}, IdleCase{100, 700, 10000, true},
+                                           IdleCase{100, 440, 10000, true}, IdleCase{100, 420, 10000, true},
+                                           IdleCase{300, 600, 1000, false}, IdleCase{300, 600, 10000, false}),
+                         [](auto& i) {
+                           return std::to_string(i.param.pgs) + "PGs" + std::to_string(i.param.left) + "MiB" +
+                                  std::to_string(i.param.entries) + (i.param.send ? "send" : "");
+                         });
+TEST_P(IdleLogTest, GoesIn) {
+  const auto c = GetParam();
+  wait.every = std::chrono::minutes(10);
+  wait.limit = std::chrono::minutes(2);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(1 << 30);
+    co_await fill(*s, uint64_t(c.left) << 20);
+    osd::Promises<int> promises;
+    rt::Clock::duration skew{};
+    auto now = [&] { return rt::Clock::now() + skew; };
+    for (int pg = 0; pg < c.pgs; ++pg) promises.told(pg, 1 << 20, now());
+    skew = std::chrono::minutes(5);
+    EXPECT_EQ(promises.may_come(now()), c.pgs * osd::kPeerWrite) << "silence does not end them";
+    bool told = false;
+    wait.leave = [&] { return promises.may_come(now()); };
+    wait.first = [&] {
+      told = true;
+      promises.told_full(now());
+    };
+    osd::PgCommits commits;
+    Result a;
+    start(commits, *s, kPg, 'a', log_txn(c.entries, 0, 0, "1", 1000), true, &a);
+    co_await until([&] { return a.r != 1 || commits.refused(kPg); });
+    const bool waited = a.r == 1;
+    EXPECT_EQ(waited, told);
+    int lost = 0;
+    if (c.send) {
+      for (int n = 0; n < c.pgs; ++n) {
+        ++running;
+        rt::spawn_fn([&, n]() -> rt::Task<void> {
+          Txn t;
+          t.write(fill_name(100000 + n), 0, bl(std::string(4 << 20, 'w')));
+          if (co_await s->commit(std::move(t)) != 0) ++lost;
+          --running;
+        });
+      }
+      co_await until([&] { return running == int(a.r == 1); });
+    }
+    EXPECT_EQ(lost, 0);
+    if (waited) {
+      for (int i = 0; i < 50; ++i) co_await pass(ms(1));
+      EXPECT_EQ(a.r, 1) << "it did not wait for them";
+      skew += std::chrono::seconds(5);
+      EXPECT_EQ(promises.may_come(now()), 0u);
+      for (int i = 0; i < 1000 && a.r == 1; ++i) co_await pass(ms(1));
+      if (a.r == 1) {  // their writes took the room: deletes make it
+        EXPECT_TRUE(c.send);
+        for (int n = 0; n < c.pgs; ++n) {
+          Txn t;
+          t.remove(fill_name(100000 + n));
+          EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        }
+        for (int i = 0; i < 10000 && a.r == 1; ++i) co_await pass(ms(1));
+      }
+    }
+    EXPECT_EQ(a.r, 0);
+    std::cerr << c.pgs << " PGs, " << c.left << " MiB free, " << c.entries << " entries: " << (waited ? "waited" : "at once") << ", lost " << lost << "\n";
+    stopping = true;
+    co_await all_done();
+    stopping = false;
+    co_await s->close();
+  });
   wait.leave = {};
   wait.first = {};
 }

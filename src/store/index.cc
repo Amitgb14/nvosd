@@ -288,7 +288,7 @@ void Index::count_big(Onode& on) {
 //      its omap and of its extents are 5: 2 * 5 + 2 * 3 * 5 + 16 = 56 blocks, 1 for the
 //      bytes reckoned with them, and all counts. (What lies between the ends goes unread and
 //      unwritten.) So none has to go in steps. A batch may not fit: the store says how many
-//      do, by what commit() reckons (Store::removals_that_fit()).
+//      do, by the most that commit() can reckon (Store::removals_that_fit()).
 //    - All others leave it free. So it is there, once what is in the layers is on the disk.
 //    - And it is there again after the removal's checkpoint, which gives back what it replaced.
 //      The tree has no more pages then than before: a leaf that only loses entries is one
@@ -299,6 +299,8 @@ void Index::count_big(Onode& on) {
 //      each of these leaves, though for each only once: its halves have room then. They are
 //      half of count_blocks_ at most as long as they are full. So what is there after any
 //      number of removals is less by that half, and own() has it on top: 3/2 count_blocks_.
+//    - A page of 2 MiB or more in the tree can make those above larger (`wide`). That goes for
+//      all of these sums, and for own() as a whole.
 //    A client's delete comes with a log entry, so it is not one of these. Its room is
 //    Store::Impl::slack(), which admit() keeps from all that remove nothing: twice what 40
 //    entries take, on top of own().

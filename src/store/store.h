@@ -508,9 +508,10 @@ class Store {
   // The same as commit() goes by, without what the others keep to spare. For the
   // OSD's own, which may use the last of the room.
   bool commit_has_room(const Need& n) const;
-  // How many of these objects, from the first, one transaction can remove now, by what its
-  // commit reckons: one at least, which goes in if it waits. Reads what it needs of the index.
-  size_t removals_that_fit(const std::vector<hobject_t>& objects) const;
+  // How many of n objects one transaction can remove now, whichever they are: one at least,
+  // which goes in if it waits. By the most that commit() can reckon for so many, so nothing is
+  // looked up: with plenty of room that is all of them.
+  size_t removals_that_fit(size_t n) const;
   // Would there be, if the store were nearly empty?
   bool could_fit(const Need& n) const;
   // Bytes that commit() takes when has_room() says no.
