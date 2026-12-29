@@ -1587,7 +1587,7 @@ TEST_P(FullMapBesideALog, IsPutOff) {
     EXPECT_TRUE(co_await reaches(10));
     // A map whose CRC we cannot make turns the check off: then theirs are asked for.
     auto more = [&](int k) -> rt::Task<void> {
-      while (k--) {
+      for (; k > 0; --k) {
         if (theirs) {
           OSDMap::Incremental i(mon.newest() + 1);
           i.fsid = mon.now->get_fsid();
