@@ -170,12 +170,19 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // Before submit_write: may a write that needs so many bytes (Need::size()) go
   // to the replicas, or is one's store full? (Not for deletes: they free space.)
   // *place: of the write among those that wait, 0 at first. It leaves the line
-  // with leave_line(), in the same interval, whatever became of it.
-  PeerRoom<pg_shard_t>::Go peers_have_room(const hobject_t& oid, uint64_t size, bool dropped, uint64_t* place);
+  // with leave_line(), in the same interval, whatever became of it. waited: see PeerRoom::check();
+  // one that waits for a PG log has no place, so the PG's others pass it.
+  PeerRoom<pg_shard_t>::Go peers_have_room(const hobject_t& oid, uint64_t size, bool dropped, uint64_t* place,
+                                           PeerRoom<pg_shard_t>::Time::duration waited = {});
   void leave_line(uint64_t place);
   // The replica that said it has the least room for this PG, and how much.
   std::optional<std::pair<pg_shard_t, uint64_t>> least_room() const { return peer_room_.least(); }
+  void tell_room();  // the primary, if that is another OSD
+  void set_room(MOSDRepOpReply& r);  // what there is here for this PG's writes
   rt::Task<void> wait_for_peers();  // for an ack, a while, or until the writes are cancelled
+  void wake_writes() {
+    if (auto e = std::move(repop_acked_)) e->set();
+  }
   // How many log entries the next write trims.
   uint64_t log_to_trim() const;
   // resent.h, for a client's write: it was looked up in the log, and was there or not; it is
@@ -521,9 +528,6 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void let_go(const char* why);
   std::shared_ptr<rt::Event> repop_acked_;  // or a place in the line is free
   void ask_for_room(pg_shard_t peer);
-  void wake_writes() {
-    if (auto e = std::move(repop_acked_)) e->set();
-  }
   std::string last_state_;
 };
 

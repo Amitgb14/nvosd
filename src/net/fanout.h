@@ -31,4 +31,7 @@
 namespace nvosd::net {
 constexpr uint32_t kOpFanout = 0x80000000u;  // MOSDOp and MOSDOpReply flags
 constexpr uint8_t kRepAckClient = 0x80;      // MOSDRepOp acks_wanted, MOSDRepOpReply ack_type
+// MOSDRepOpReply ack_type, no part of the fan-out: a PG log is written there or waits, so the
+// room that the reply tells may be more soon (osd/peer_room.h). Older builds do not look at it.
+constexpr uint8_t kRepBehindLog = 0x40;
 }  // namespace nvosd::net
