@@ -71,7 +71,7 @@ clones() {  # of t1 to t30 (the PGs' stats do not count clones)
 }
 some() { (($("$1") > 0)); }
 none() { local n; n=$("$1") && ((n == 0)); }
-changed() { [[ $(stamps "$1") != "$2" ]]; }
+changed() { local n; n=$(stamps "$1") && [[ $n && $n != "$2" ]]; }  # (no answer is no change)
 is_down() { c osd dump | grep -qE "^osd\.$1 +down"; }
 # (Not the counts of other pools: with an OSD out, those with three copies have misplaced objects.)
 is_clean() { [[ $(pgs "all(x['state'].startswith('active+clean') for x in every) and not any(x['stat_sum']['num_objects_misplaced'] or x['stat_sum']['num_objects_degraded'] for x in p)") == True ]]; }
@@ -188,19 +188,19 @@ degraded_pgs() {
 # Each core begins one scrub a second, the first PG in order that is due: with a shorter time than
 # a core has PGs, the later ones never get their turn.
 DUE=20
-scrub() {  # STEP STAMP HOW-TO-SET HOW-TO-UNSET
+scrub() {  # STEP STAMP HOW-TO-ASK HOW-TO-SET HOW-TO-UNSET
   local a b
-  $3 >/dev/null 2>&1
+  $4 >/dev/null 2>&1
   sleep "$HOLD"
   a=$(stamps "$2")
   sleep $((2 * DUE + HOLD))
   b=$(stamps "$2")
   [[ $a == "$b" ]] || fail "$1: PGs were scrubbed"
-  c pg deep-scrub "$POOL.0" >/dev/null 2>&1
+  c pg "$3" "$POOL.0" >/dev/null 2>&1
   until_true $((DUE + 2 * HOLD)) changed "$2" "$a" || fail "$1: one that is asked for does not run"
   sleep "$HOLD"
   a=$(stamps "$2")
-  $4 >/dev/null 2>&1
+  $5 >/dev/null 2>&1
   until_true $((DUE + 2 * HOLD)) changed "$2" "$a" || fail "$1: none after it was unset"
   ok "$1: held, one that is asked for runs, goes on"
 }
@@ -231,9 +231,9 @@ for s in "${STEPS[@]}"; do
     nobackfill) backfill nobackfill ;;
     norebalance) backfill norebalance; degraded_pgs ;;
     norecover-backfill) backfill norecover ;;
-    noscrub) again --osd-scrub-min-interval $DUE; wait_clean "$s"; scrub "$s" last_scrub_stamp "set_flag noscrub" "unset_flag noscrub" ;;
-    noscrub-pool) again --osd-scrub-min-interval $DUE; wait_clean "$s"; scrub "$s" last_scrub_stamp "c osd pool set flags noscrub 1" "c osd pool set flags noscrub 0" ;;
-    nodeep-scrub) again --osd-scrub-min-interval 1000000 --osd-deep-scrub-interval $DUE; wait_clean "$s"; scrub "$s" last_deep_scrub_stamp "set_flag nodeep-scrub" "unset_flag nodeep-scrub" ;;
+    noscrub) again --osd-scrub-min-interval $DUE; wait_clean "$s"; scrub "$s" last_scrub_stamp scrub "set_flag noscrub" "unset_flag noscrub" ;;
+    noscrub-pool) again --osd-scrub-min-interval $DUE; wait_clean "$s"; scrub "$s" last_scrub_stamp scrub "c osd pool set flags noscrub 1" "c osd pool set flags noscrub 0" ;;
+    nodeep-scrub) again --osd-scrub-min-interval 1000000 --osd-deep-scrub-interval $DUE; wait_clean "$s"; scrub "$s" last_deep_scrub_stamp deep-scrub "set_flag nodeep-scrub" "unset_flag nodeep-scrub" ;;
     nosnaptrim) again; wait_clean "$s"; trim ;;
   esac
 done
