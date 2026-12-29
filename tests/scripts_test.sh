@@ -983,6 +983,12 @@ t_model_load_stopped_in_an_import() {  # in the turn and in extra.sh; a signal t
   rm -f "$ST/importing"; EXTRA=0 LIMIT=3 STORES=nvosd TURNS=1 ml "$C/run.sh" "$ST/3B"; ml_clean "the time limit"
   [[ -e $ST/importing ]] || no "the time limit did not come in the import"
 }
+t_model_load_stopped_twice() {  # timeout signals the script, and then its group: the second comes just as the cleanup begins
+  ml_setup; sed -i -E 's/^way (s3|cephfs) .*//' "$C/turn.sh"; touch "$ST/import_hangs"
+  sed -i 's/^cleanup() { /&for ((k = 0; k < 100000; k++)); do :; done; /' "$C/cluster.sh"; grep -q '^cleanup() { for' "$C/cluster.sh" || no "the test does not fit cluster.sh"
+  ml "$C/cluster.sh" nvosd "$C/turn.sh" & soon test -e "$ST/importing"; kill -TERM "$(<"$ST/ml.pid")"; /usr/bin/sleep 0.05
+  ml_signalled TERM "" "$ST/importing" 10; ml_clean "TERM twice"
+}
 t_model_load_another_gateway() {  # answers at our port: nothing may be written to it, or deleted there
   ml_setup; touch "$ST/port_taken"; sed -i -E '/^way cephfs |^if way rbd /d' "$C/turn.sh"
   ml "$C/cluster.sh" nvosd "$C/turn.sh"; says "port 23180 is in use"; says "FAILED: nvosd 3B s3"
