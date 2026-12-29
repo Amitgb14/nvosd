@@ -94,6 +94,13 @@ std::string object_key(const ghobject_t& o) {
   return k;
 }
 
+size_t object_key_size(const ghobject_t& o) {
+  const hobject_t& h = o.hobj;
+  auto of = [](const std::string& s) { return s.size() + size_t(std::count(s.begin(), s.end(), '\0')) + 2; };
+  const std::string& eff = h.get_effective_key();
+  return 16 + of(h.nspace) + of(eff) + 1 + (h.oid.name != eff ? of(h.oid.name) : 0) + 16;
+}
+
 bool parse_object_key(std::string_view k, ghobject_t* o) {
   const char *p = k.data(), *end = p + k.size();
   if (end - p < 16 || *p != kObjectSpace) return false;

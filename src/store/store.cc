@@ -2967,9 +2967,11 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // (`wide` in Index::blocks_for()): those above the counts of shared blocks as well.
   uint64_t own(const Need& n = {}) const {
     if (!opts.keep_own) return 0;
-    // (The 7 that count_blocks_ has on top are in the 64.)
-    return (64 + own_counts) * own_wide(n);
+    return (one_object(n) + own_counts) * own_wide(n);
   }
+  // Without counts, by case 9: 64, or more with long keys in the tree. (With the 7 that
+  // count_blocks_ has on top.)
+  uint64_t one_object(const Need& n = {}) const { return std::max<uint64_t>(64, index.blocks_for(5, 512, n.longest) + 7); }
   uint64_t own_wide(const Need& n = {}) const {
     return 1 + std::max(index.largest(), n.largest / kBlock + 1) / 512;
   }
@@ -2981,7 +2983,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     const uint64_t free = nblocks - used_blocks;
     const uint64_t others = slack() / 2 + reserve() / 2 + index.blocks_needed() + inline_blocks;
     const uint64_t room = (free - std::min(free, others)) / own_wide();
-    own_counts = std::max(own_counts, std::min(nblocks / 420 + 4, room - std::min<uint64_t>(room, 64)));
+    own_counts = std::max(own_counts, std::min(nblocks / 420 + 4, room - std::min(room, one_object())));
   }
   static bool large(const Need& n) { return n.blocks || n.bytes > kSmallGrowth; }
   // `spare`: blocks that must be left on top.
@@ -3013,6 +3015,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     n.large += queued.large;
     n.held += queued.held;
     n.counts += queued.counts;
+    n.longest = std::max(n.longest, queued.longest);
+    n.long_bytes += queued.long_bytes;
     return have_room(n, more);
   }
   // What the commits that have not changed the index yet need.
@@ -3031,6 +3035,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       q.large += n.large - n_.large;
       q.held += n.held - n_.held;
       q.counts += n.counts - n_.counts;
+      q.long_bytes += n.long_bytes - n_.long_bytes;
+      q.longest = q.keys || q.long_bytes ? std::max(q.longest, n.longest) : 0;  // (until none is queued)
       n_ = n;
     }
 
@@ -3078,6 +3084,10 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       if (omap(op) && op.kv.size() >= kWalk) n += index.leaves_of(index.find(op.oid).get(), op.kv);
     return n;
   }
+  static void put_key(Need* n, uint64_t size) {
+    n->longest = std::max(n->longest, size);
+    n->long_bytes += Index::past_short(size);
+  }
   Need need_of(const Txn& txn, bool exact) const {
     Need n;
     const ghobject_t* last = nullptr;
@@ -3090,6 +3100,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         const bool again = last && *last == op.oid;
         OnodeRef on = exact ? index.find(op.oid) : nullptr;
         if (!again) {
+          put_key(&n, object_key_size(op.oid));
           written = on ? on->extent_bytes : 0;
           parted = on && on->segmented;
           held = exact ? index.unheld(op.oid, on.get()) : 0;
@@ -3133,6 +3144,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
           n.large += p;
         }
         if (op.kind == Txn::kOmapClear || op.kind == Txn::kOmapRmRange) n.keys += 2;
+        if (op.kind == Txn::kRename || op.kind == Txn::kClone || op.kind == Txn::kCloneRange) put_key(&n, object_key_size(op.oid2));
         if (op.kind == Txn::kRename) ++n.keys, ++n.large;  // the old name, and the new one
         last = &op.oid;
       }
@@ -3160,6 +3172,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       n.bytes += op.name.size() + (op.kind == Txn::kWrite ? kExtent * blocks_for(op.data.length()) : op.data.length());
       for (auto& [k, v] : op.kv) {
         n.bytes += k.size() + v.length();
+        put_key(&n, Index::kOmapKey + k.size());
         n.large += Index::large_pair(k.size(), v.length());
         n.largest = std::max<uint64_t>(n.largest, k.size() + v.length());
       }
@@ -3196,6 +3209,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
             index.omap_scan(*on, "", false, [&](std::string_view k, std::string_view v) {
               n.bytes += kPair + k.size() + v.size();
               ++n.pairs;
+              put_key(&n, Index::kOmapKey + k.size());
               n.large += Index::large_pair(k.size(), v.size());
               n.largest = std::max<uint64_t>(n.largest, k.size() + v.size());
               return true;
@@ -3232,6 +3246,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     n->held += more.held;
     n->counts += more.counts;
     n->largest = std::max(n->largest, more.largest);
+    n->longest = std::max(n->longest, more.longest);
+    n->long_bytes += more.long_bytes;
   }
   bool unsettled() const {
     return queued.keys || queued.blocks || index.dirty() || index.frozen() || !pending_free.empty() || !limbo.empty();

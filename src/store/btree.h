@@ -41,6 +41,7 @@ uint64_t get_be64(const char* p);
 inline constexpr char kOmapSpace = 'M', kObjectSpace = 'O', kRefSpace = 'S', kExtentSpace = 'X';
 // In ghobject_t's order: a < b exactly when object_key(a) < object_key(b).
 std::string object_key(const ghobject_t& o);
+size_t object_key_size(const ghobject_t& o);  // of object_key(), without making it
 bool parse_object_key(std::string_view k, ghobject_t* o);
 std::string omap_key(uint64_t nid, std::string_view key);  // also: the first key of nid's omap
 std::string ref_key(uint64_t group);
