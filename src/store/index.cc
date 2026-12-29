@@ -271,8 +271,8 @@ void Index::count_big(Onode& on) {
 //    - A reference to a new leaf is one byte longer at most than what its neighbours have in
 //      common, so than either of them. One of the two came with the layer: `longest` is that
 //      of the layer. And each key parts two leaves on either side: 2 * `long_bytes` in all.
-//    - Or both were in the tree (or will be, once the layers are in it), in the leaf that is parted now. They were in one page, so
-//      the reference has half a page at most: `old`.
+//    - Or both were in the tree (or will be, once the layers are in it), in the leaf that is
+//      parted now. They were in one page, so the reference has half a page at most: `old`.
 //    - A page above that is larger than a block counts with all it has: Root::wide. And one with
 //      long references can become three, not two: a small rest, a long one, a small rest.
 //    - The levels are three, or as many as the tree has.
@@ -390,8 +390,9 @@ uint64_t Index::unheld(const ghobject_t& o, const Onode* on) const {
 // besides its key and value. And an object is in the layer with all its extents, in
 // memory: with 1024 of a block each that is ten times what they are in the tree.
 // (Only the segments that changed go there, but many small writes change them all.)
+// Of a range that goes, nothing is written: its ends can be keys of any length.
 uint64_t Index::Layer::tree_bytes() const {
-  return bytes - std::min(bytes, pairs * (kOmapMemory - kPairBytes) + extents_extra);
+  return bytes - std::min(bytes, pairs * (kOmapMemory - kPairBytes) + extents_extra + hole_bytes);
 }
 
 uint64_t Index::LeafWalk::leaf(std::string_view k) {
@@ -1027,6 +1028,7 @@ void Index::omap_rm_range(Onode& on, const std::string& first, const std::string
     h = ch.holes.erase(h);
   }
   live_.bytes += kOmapMemory + lo.size() + hi.size();
+  live_.hole_bytes += kOmapMemory + lo.size() + hi.size();
   live_.keys += 2;  // the leaves at its ends
   ch.holes.emplace(std::move(lo), std::move(hi));
   changed();

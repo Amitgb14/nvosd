@@ -316,6 +316,7 @@ class Index : public PageFetcher {
     // The length of the longest key put into it, and what all of them have past kShortKey.
     // (Also those that are gone from it again.)
     uint64_t longest = 0, long_bytes = 0;
+    uint64_t hole_bytes = 0;               // of `bytes`, what ranges of omap keys to remove take
     // What goes into the tree, about.
     uint64_t tree_bytes() const;
   };

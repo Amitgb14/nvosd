@@ -7952,7 +7952,8 @@ TEST_F(StoreTest, AClosedStoreSaysWhatATransactionNeeds) {
 // None is refused, and no checkpoint is short of room.
 struct BrimCase {
   const char* name;
-  int kind;  // 0: small data, 1: attributes only, 2: omap, 3: clones of scattered blocks, 4: long names, 5: a large pair
+  int kind;  // 0: small data, 1: attributes only, 2: omap, 3: clones of scattered blocks, 4: long names, 5: a large pair,
+             // 6: omap with keys of 2500 bytes that begin alike in twos, 7: such names
   uint64_t mib;
 };
 void PrintTo(const BrimCase& c, std::ostream* o) { *o << c.name; }
@@ -7963,6 +7964,10 @@ class BrimTest : public StoreTest, public ::testing::WithParamInterface<BrimCase
   int n = 0;
   hobject_t name() {
     const int kind = GetParam().kind;
+    if (kind == 7) {
+      const int i = n * 7919 % 1000003;  // (its hash says where it is: the same for both of two)
+      return obj_h(std::string(1900, char('a' + i / 2 % 23)) + std::to_string(i), uint32_t(i / 2) * 2654435761u);
+    }
     return obj((kind == 4 ? std::string(1500, char('a' + n % 23)) : "") + "o" + std::to_string(n * 7919 % 1000003));
   }
   // One of the kind. Several transactions, for a clone of scattered blocks.
@@ -7971,11 +7976,16 @@ class BrimTest : public StoreTest, public ::testing::WithParamInterface<BrimCase
     const hobject_t o = name();
     ++n;
     Txn t;
-    if (kind == 0 || kind == 4) t.write(o, 0, bl(std::string(kib << 10, 'd')));
+    if (kind == 0 || kind == 4 || kind == 7) t.write(o, 0, bl(std::string(kib << 10, 'd')));
     if (kind == 1) t.setattr(o, "_", bl(std::string(std::min<size_t>(kib << 10, 60000) / 8, 'a')));
     if (kind == 2) {
       std::map<std::string, ceph::bufferlist> kv;
       for (size_t i = 0; i < kib; ++i) kv["k" + std::to_string(i * 7919 % 10007)] = bl(std::string(800, 'v'));
+      t.omap_setkeys(o, std::move(kv));
+    }
+    if (kind == 6) {
+      std::map<std::string, ceph::bufferlist> kv;
+      for (size_t i = 0; i < std::max<size_t>(kib / 4, 2); ++i) kv[key_of("k", int(i / 2)) + std::string(2500, char('a' + i / 2 % 26)) + char('0' + i % 2)] = bl(std::string(1600, 'v'));
       t.omap_setkeys(o, std::move(kv));
     }
     if (kind == 5) t.omap_setkeys(o, {{"k", bl(std::string(kib << 11, 'v'))}});
@@ -8012,7 +8022,8 @@ class BrimTest : public StoreTest, public ::testing::WithParamInterface<BrimCase
 INSTANTIATE_TEST_SUITE_P(Kinds, BrimTest,
                          ::testing::Values(BrimCase{"data", 0, 64}, BrimCase{"dataLarger", 0, 300}, BrimCase{"attrs", 1, 64},
                                            BrimCase{"omap", 2, 64}, BrimCase{"clones", 3, 64}, BrimCase{"clonesLarger", 3, 300},
-                                           BrimCase{"names", 4, 64}, BrimCase{"pairs", 5, 100}),
+                                           BrimCase{"names", 4, 64}, BrimCase{"pairs", 5, 100},
+                                           BrimCase{"longKeys", 6, 100}, BrimCase{"longNames", 7, 64}),
                          [](auto& i) { return std::string(i.param.name); });
 TEST_P(BrimTest, RemovalsAlwaysGoIn) {
   opts.idle_ckpt_ms = 0;
@@ -8553,6 +8564,174 @@ TEST_P(LongKeysTest, TheIndexStaysWithinWhatIsKept) {
     co_await s->checkpoint();
     no_shortage(*s);
     EXPECT_LT(s->stats().index_bytes, 64u << 10);
+    co_await s->close();
+  });
+}
+
+// The same against a model: keys of lengths around each limit, alike in families of up to
+// five, that come, change and go in any order, with objects that have the longest names that
+// Ceph allows. Some stores crash, and all are opened again with what they have.
+class LongKeysModelTest : public StoreTest, public ::testing::WithParamInterface<int> {};
+INSTANTIATE_TEST_SUITE_P(Seeds, LongKeysModelTest, ::testing::Range(0, 12));
+TEST_P(LongKeysModelTest, LongKeysMatchModel) {
+  opts.log_size = 64 << 20;
+  opts.idle_ckpt_ms = 0;
+  opts.ckpt_at = 0.95;
+  opts.index_memory = 256 << 20;
+  std::mt19937 rng(GetParam());
+  // (With the 9 bytes that the index adds: 32, 33, a quarter, half and a whole page.)
+  const std::vector<size_t> lengths{23, 24, 25, 100, 1009, 1010, 2027, 2028, 4040, 4063, 4064, 9000};
+  const size_t one = GetParam() % 3 ? lengths[rng() % lengths.size()] : 0;  // else of all lengths
+  std::map<std::string, std::map<std::string, std::string>> model;
+  auto oid = [&](const std::string& n) {
+    if (n[0] != 'L') return ghobject_t(obj(n));
+    hobject_t o(object_t(std::string(2047, 'n') + n.back()), std::string(2048, 'l'), CEPH_NOSNAP, 77, 1, std::string(256, 's'));
+    return ghobject_t(o);
+  };
+  auto key = [&]() {
+    const int family = int(rng() % 300);
+    const size_t len = one ? one : lengths[size_t(family) % lengths.size()];
+    std::string k = key_of("k", family);
+    k.resize(len - 1, char('a' + family % 26));
+    return k + char('0' + rng() % 5);
+  };
+  run([&]() -> rt::Task<void> { EXPECT_EQ(co_await Store::mkfs(path, 512 << 20, opts), 0); });
+  for (int round = 0; round < 4 && !HasFailure(); ++round)
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      if (!s) co_return;
+      auto check = [&] {
+        no_shortage(*s);
+        EXPECT_EQ(s->stats().objects, model.size());
+        for (auto& [name, m] : model) EXPECT_TRUE(omap(*s, oid(name)) == m) << name;
+      };
+      check();
+      for (int i = 0; i < 250 && !HasFailure(); ++i) {
+        const std::string name = (rng() % 4 ? "o" : "L") + std::to_string(rng() % 6);
+        auto& m = model[name];
+        Txn t;
+        t.touch(oid(name));
+        switch (rng() % 10) {
+          case 0: {
+            const std::string to = (rng() % 4 ? "o" : "L") + std::to_string(rng() % 6);
+            if (to == name) break;
+            const auto copy = m;
+            t.clone(oid(name), oid(to));
+            model[to] = copy;
+            break;
+          }
+          case 1: {
+            std::string a = key(), b = key();
+            if (b < a) std::swap(a, b);
+            t.omap_rmkeyrange(oid(name), a, b);
+            m.erase(m.lower_bound(a), m.lower_bound(b));
+            break;
+          }
+          case 2:
+            if (rng() % 4 == 0) {
+              t.remove(oid(name));
+              model.erase(name);
+              break;
+            }
+            [[fallthrough]];
+          case 3: {
+            std::set<std::string> gone;
+            for (int n = 1 + int(rng() % 20); n; --n) gone.insert(key());
+            t.omap_rmkeys(oid(name), {gone.begin(), gone.end()});
+            for (auto& k : gone) m.erase(k);
+            break;
+          }
+          default: {
+            std::map<std::string, ceph::bufferlist> kv;
+            for (int n = 1 + int(rng() % (rng() % 4 ? 5 : 60)); n; --n) {
+              const std::string k = key(), v(rng() % 3 ? rng() % 100 : rng() % 5000, char('a' + rng() % 26));
+              kv[k] = bl(v);
+              m[k] = v;
+            }
+            t.omap_setkeys(oid(name), std::move(kv));
+          }
+        }
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        if (rng() % 25 == 0) {
+          co_await s->checkpoint();
+          no_shortage(*s);
+        }
+      }
+      co_await s->checkpoint();
+      check();
+      co_await fsck_clean(*s);
+      if (rng() % 2) co_await s->close();  // else a crash
+    });
+}
+
+// A tree of long keys, and then small changes at many places: each parts a leaf, and the new
+// reference is as long as what the keys in the tree have in common, not those that come. Also
+// after a mount.
+class LongKeysPartedTest : public StoreTest, public ::testing::WithParamInterface<std::tuple<size_t, bool>> {};
+INSTANTIATE_TEST_SUITE_P(KeyAndMount, LongKeysPartedTest, ::testing::Combine(::testing::Values(100, 1009, 1900, 2509), ::testing::Bool()));
+TEST_P(LongKeysPartedTest, SmallChangesFit) {
+  const auto [len, mount] = GetParam();
+  opts.log_size = 64 << 20;
+  opts.idle_ckpt_ms = 0;
+  opts.ckpt_at = 0.95;
+  opts.index_memory = 1 << 30;
+  run([&, len = len, mount = mount]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 400 << 20, opts), 0);
+    auto s = co_await open();
+    constexpr int kPairs = 6000;
+    auto key = [&](int i) { return key_of("k", i / 4) + std::string(len - 9, char('a' + i / 4 % 26)) + key_of("", i % 4).substr(4); };
+    for (int i = 0; i < kPairs; i += 100) {
+      Txn t;
+      std::map<std::string, ceph::bufferlist> kv;
+      for (int k = i; k < i + 100; ++k) kv[key(k)] = bl(std::string(100, 'v'));
+      t.omap_setkeys(obj("o"), std::move(kv));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    co_await s->checkpoint();
+    if (mount) {
+      co_await s->close();
+      s = co_await open();
+    }
+    for (int turn = 0; turn < 3; ++turn) {
+      for (int i = turn; i < kPairs; i += 4) {  // one of each four becomes larger
+        Txn t;
+        t.omap_setkeys(obj("o"), {{key(i), bl(std::string(1500, char('A' + turn)))}});
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+      co_await s->checkpoint();
+      no_shortage(*s);
+    }
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// What a transaction needs has its longest key in it, and what is long of all of them.
+TEST_F(StoreTest, TheNeedHasTheLongKeys) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    Txn usual;
+    usual.omap_setkeys(obj("o"), {{std::string(23, 'k'), bl("v")}});  // 32 with the 9 of the index
+    const uint64_t name = store::object_key_size(ghobject_t(obj("o")));
+    EXPECT_EQ(name, store::object_key(ghobject_t(obj("o"))).size());
+    store::Need n = co_await s->need(usual);
+    EXPECT_EQ(n.longest, std::max<uint64_t>(32, name));
+    const uint64_t rest = name - std::min<uint64_t>(name, 32);
+    EXPECT_EQ(n.long_bytes, rest);
+    Txn t;
+    t.omap_setkeys(obj("o"), {{std::string(24, 'k'), bl("v")}, {std::string(5000, 'k'), bl("v")}});
+    n = co_await s->need(t);
+    EXPECT_EQ(n.longest, 5009u);
+    EXPECT_EQ(n.long_bytes, rest + 1 + 5009 - 32);
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    Txn c;
+    c.clone(obj("o"), obj("c"));  // the pairs go into the index again
+    EXPECT_GE((co_await s->need(c)).longest, 5009u);
+    // Names as long as Ceph allows, with bytes that take two in the index.
+    for (const hobject_t& h : {hobject_t(object_t(std::string(2048, 'n')), "", CEPH_NOSNAP, 1, 1, std::string(256, 's')),
+                               hobject_t(object_t(std::string(2048, '\0')), std::string(2048, 'l'), snapid_t(4), 1, 1, ""), hobject_t()})
+      EXPECT_EQ(store::object_key_size(ghobject_t(h)), store::object_key(ghobject_t(h)).size());
     co_await s->close();
   });
 }
