@@ -154,6 +154,7 @@ struct Onode {
   uint64_t memory = 0;                  // about what it takes in memory
   uint64_t extent_memory = 0;           // of that, for the extents
   std::set<uint64_t> dirty_segments;    // extents changed since the last checkpoint
+  uint32_t big = 0;  // of its entries in the layer it is in, those that may take more than a block
 };
 using OnodeRef = std::shared_ptr<const Onode>;
 

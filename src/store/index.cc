@@ -43,6 +43,12 @@ uint64_t memory_of(const Extent& e) {
 uint64_t extra_of(const Extent& e) { return memory_of(e) - encoded_size(e) - 8; }
 uint64_t extents_extra(const Onode& on) { return on.extent_memory - on.extent_bytes - 8 * on.extents.size(); }
 
+// An entry of more has a page of its own, of two blocks at least.
+constexpr uint64_t kBigEntry = Page::kTarget - Page::kHeader;
+uint64_t big_pair(const std::string& k, const std::optional<std::string>& v) {
+  return v && k.size() + v->size() + 40 > kBigEntry;
+}
+
 // The index cannot be read: nothing true can be said about any object, and an
 // object taken for missing would be made anew. As BlueStore does when RocksDB
 // fails.
@@ -192,24 +198,50 @@ uint64_t Index::base_memory(const ghobject_t& o, const Onode& on) {
 void Index::grow(Onode& on, int64_t bytes) {
   on.memory += bytes;
   live_.bytes += bytes;
+  count_big(on);
   changed();
 }
+// How many of the object's entries that change may take more than a block: its own,
+// and as many of its segments as its extents could fill.
+void Index::count_big(Onode& on) {
+  const uint64_t extents = on.extent_bytes + 8 * on.extents.size();
+  const uint64_t own = on.memory - on.extent_memory + (on.segmented ? 0 : extents);
+  const uint32_t n = (own > kBigEntry) + uint32_t(std::min<uint64_t>(on.dirty_segments.size(), extents / (kBigEntry - kSegmentMemory)));
+  live_.big += n;
+  live_.big -= std::min<uint64_t>(live_.big, std::exchange(on.big, n));
+}
 
-uint64_t Index::blocks_for(uint64_t keys, uint64_t bytes) const {
+uint64_t Index::blocks_for(uint64_t keys, uint64_t bytes, uint64_t big, uint64_t grown) const {
   if (keys == 0) return 0;
-  // Each changed entry can rewrite a leaf as two, and the pages above it; new
-  // entries fill pages half at least. At most every page of the tree is
-  // written again, as two. A leaf that is rewritten takes one block: those
-  // that take more hold one large entry, and a merge keeps them (merge_leaf).
+  // Each changed entry can rewrite a leaf as two, and the pages above it. At
+  // most every page of the tree is written again, as two. A leaf that is
+  // rewritten takes one block: those that take more hold one large entry, and a
+  // merge keeps them (merge_leaf).
   // A page above can be larger: a large page in many runs has a long reference.
   static_assert(Page::kTarget == kPageBlock);
-  const uint64_t above = std::min(3 * keys, root_.blocks / 16 + 4) * (1 + root_.largest / 512);
-  return std::min(2 * keys + 2 * above, 2 * root_.blocks) + bytes / (kPageBlock / 2) + 16;
+  const uint64_t fresh = fresh_blocks(bytes, big);
+  const uint64_t above = std::min(3 * keys, (root_.blocks + grown) / 16 + 4) * (1 + root_.largest / 512);
+  // (What the tree has does not limit what is new: at first it has nothing. The
+  // pages above the new leaves: a reference with its key is some 60 bytes.)
+  return std::min(2 * keys + 2 * above, 2 * root_.blocks + grown + fresh / 32) + fresh + 16;
 }
+// The leaves that new entries fill. Two pages that follow each other hold more than
+// one page together, so all are filled to a half on average. But one of 4100 bytes
+// takes two blocks, and small ones before it a page to themselves: three, and not
+// the two that its bytes make. (From 8 KiB on its bytes make enough.)
+uint64_t Index::fresh_blocks(uint64_t bytes, uint64_t big) { return bytes / (kPageBlock / 2) + big; }
 uint64_t Index::blocks_needed(uint64_t more_keys, uint64_t more_bytes) const {
   // (The merge under way may part leaves that the live layer changes too.)
-  return blocks_for(live_.leaves_changed(frozen_ ? leaves_out(*frozen_) : 0) + more_keys, live_.tree_bytes() + more_bytes) +
-         (frozen_ ? blocks_for(frozen_->leaves_changed(), frozen_->tree_bytes()) : 0);
+  const uint64_t keys = live_.leaves_changed(frozen_ ? leaves_out(*frozen_) : 0) + more_keys;
+  const uint64_t bytes = live_.tree_bytes() + more_bytes;
+  const uint64_t big = live_.big + std::min(more_keys, more_bytes / kBigEntry);
+  if (!frozen_) return blocks_for(keys, bytes, big);
+  const uint64_t now = blocks_for(keys, bytes, big) + blocks_for(frozen_->leaves_changed(), frozen_->tree_bytes(), frozen_->big);
+  // Once the merge under way is done, the tree has grown by what is new, and the
+  // next one may write that again too. In a tree that was small before, that is more
+  // than what is kept for the two now.
+  const uint64_t grown = fresh_blocks(frozen_->tree_bytes(), frozen_->big);
+  return std::max(now, grown + blocks_for(keys, bytes, big, grown));
 }
 // Less what an omap entry takes in memory only: in a page it has some 20 bytes
 // besides its key and value. And an object is in the layer with all its extents, in
@@ -632,6 +664,7 @@ Onode* Index::mutate(const ghobject_t& o, bool create) {
     }
     if (on) on->dirty_segments.clear();  // what the last checkpoint wrote
   }
+  if (on) on->big = 0;  // (of another layer)
   if (!on) {
     if (!create) return nullptr;
     on = std::make_shared<Onode>();
@@ -646,6 +679,7 @@ Onode* Index::mutate(const ghobject_t& o, bool create) {
   }
   live_.bytes += on->memory;
   live_.extents_extra += extents_extra(*on);
+  count_big(*on);
   it->second.on = std::move(on);
   last_ = it;
   changed();
@@ -665,6 +699,7 @@ void Index::remove(const ghobject_t& o) {
   }
   live_.bytes -= std::min(live_.bytes, on->memory);
   live_.extents_extra -= std::min(live_.extents_extra, extents_extra(*on));
+  live_.big -= std::min<uint64_t>(live_.big, on->big);
   auto it = std::exchange(last_, live_.objects.end());
   if (it->second.fresh) live_.objects.erase(it);
   else it->second.on = nullptr;
@@ -693,6 +728,7 @@ void Index::dirty_segment(Onode& on, uint64_t off) {
       live_.extents[on.nid] = &on;
       live_.bytes += kSegmentMemory;
       ++live_.keys;
+      count_big(on);
     }
     return;
   }
@@ -774,16 +810,21 @@ void Index::omap_set(Onode& on, const std::string& key, std::string value, LeafW
     }
   } else if (it->second) {
     live_.bytes -= std::min<uint64_t>(live_.bytes, it->second->size());
+    live_.big -= big_pair(key, it->second);
   }
   live_.bytes += value.size();
   it->second = std::move(value);
+  live_.big += big_pair(key, it->second);
   changed();
 }
 void Index::omap_rm(Onode& on, const std::string& key, LeafWalk* leaves) {
   if (!on.has_omap) return;
   auto& ch = omap_changes(on);
   auto it = ch.kv.find(key);
-  if (it != ch.kv.end() && it->second) live_.bytes -= std::min<uint64_t>(live_.bytes, it->second->size());
+  if (it != ch.kv.end() && it->second) {
+    live_.bytes -= std::min<uint64_t>(live_.bytes, it->second->size());
+    live_.big -= big_pair(key, it->second);
+  }
   if (ch.cleared || ch.hole(key)) {
     if (it == ch.kv.end()) return;
     live_.bytes -= std::min<uint64_t>(live_.bytes, kOmapMemory + key.size());
@@ -810,8 +851,10 @@ void Index::omap_rm_range(Onode& on, const std::string& first, const std::string
   if (first >= last || !on.has_omap) return;
   auto& ch = omap_changes(on);
   auto b = ch.kv.lower_bound(first), e = ch.kv.lower_bound(last);
-  for (auto it = b; it != e; ++it, --live_.pairs)
+  for (auto it = b; it != e; ++it, --live_.pairs) {
     live_.bytes -= std::min<uint64_t>(live_.bytes, kOmapMemory + it->first.size() + (it->second ? it->second->size() : 0));
+    live_.big -= big_pair(it->first, it->second);
+  }
   ch.kv.erase(b, e);
   if (ch.cleared) return;
   // One hole with those it meets.
@@ -831,8 +874,10 @@ void Index::omap_rm_range(Onode& on, const std::string& first, const std::string
 void Index::omap_clear(Onode& on) {
   if (!on.has_omap) return;
   auto& ch = omap_changes(on);
-  for (auto& [k, v] : ch.kv)
+  for (auto& [k, v] : ch.kv) {
     live_.bytes -= std::min<uint64_t>(live_.bytes, kOmapMemory + k.size() + (v ? v->size() : 0));
+    live_.big -= big_pair(k, v);
+  }
   live_.pairs -= ch.kv.size();
   ch.kv.clear();
   ch.holes.clear();
@@ -904,7 +949,7 @@ void Index::freeze() {
   live_ = Layer();
   live_.first_nid = next_nid_;
   merge_done_ = merge_blocks_ = 0;
-  merge_most_ = blocks_for(frozen_->leaves_changed(), frozen_->tree_bytes());
+  merge_most_ = blocks_for(frozen_->leaves_changed(), frozen_->tree_bytes(), frozen_->big);
   last_ = live_.objects.end();
   merged_ = root_;
   obsolete_.clear();

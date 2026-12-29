@@ -7239,3 +7239,306 @@ TEST_F(StoreTest, WaitsForInlineDataToMoveAreCounted) {
   });
 }
 
+// The first checkpoint of a store, with extents whose checksums take a little more
+// than a page: each such entry takes two blocks, and the small one after it a page
+// of its own. What the tree had, nothing, does not limit what is kept.
+TEST_F(StoreTest, FirstCheckpointOfLargeExtents) {
+  opts.log_size = 64 << 20;
+  opts.idle_ckpt_ms = 0;
+  opts.ckpt_at = 0.95;
+  opts.index_memory = 1 << 30;
+  for (const bool overwritten : {true, false})
+    for (const int clones : {0, 1000}) {
+      SCOPED_TRACE(std::string(overwritten ? "overwritten" : "as written") + ", clones: " + std::to_string(clones));
+      run([&]() -> rt::Task<void> {
+        EXPECT_EQ(co_await Store::mkfs(path, 512 << 20, opts), 0);
+        auto s = co_await open();
+        const uint64_t first = s->stats().checkpoints;
+        for (int i = 0; i < (clones ? 1 : 80); ++i) {
+          Txn t;
+          t.write(NewObjects::oid(i), 0, bl(std::string(4 << 20, 'a')));
+          for (int k = 0; k < 5 && overwritten; ++k) t.write(NewObjects::oid(i), 4096 + k * 12288, bl(std::string(4096, 'b')));
+          t.write(NewObjects::oid(i), 4 << 20, bl(std::string(4096, 'c')));
+          EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        }
+        for (int i = 1; i <= clones; ++i) {
+          Txn t;
+          t.clone(NewObjects::oid(0), NewObjects::oid(i));
+          EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        }
+        EXPECT_EQ(s->stats().checkpoints, first);  // all in one
+        co_await s->checkpoint();
+        std::cout << "index " << s->stats().index_bytes / 4096 << " blocks, over " << s->stats().ckpt_over << std::endl;
+        EXPECT_EQ(s->stats().ckpt_over, 0u);
+        co_await fsck_clean(*s);
+        co_await s->close();
+      });
+    }
+}
+
+// The same, with clones until the store refuses: the checkpoint has the room.
+TEST_F(StoreTest, ClonesOfLargeExtentsToTheBrim) {
+  opts.log_size = 64 << 20;
+  opts.idle_ckpt_ms = 0;
+  opts.ckpt_at = 0.95;
+  opts.index_memory = 1 << 30;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 104 << 20, opts), 0);  // 40 MiB for data
+    auto s = co_await open();
+    Txn t;
+    t.write(NewObjects::oid(0), 0, bl(std::string(4 << 20, 'a')));
+    for (int k = 0; k < 5; ++k) t.write(NewObjects::oid(0), 4096 + k * 12288, bl(std::string(4096, 'b')));
+    t.write(NewObjects::oid(0), 4 << 20, bl(std::string(4096, 'c')));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    const std::string want = co_await read_all(*s, NewObjects::oid(0));
+    const uint64_t first = s->stats().checkpoints;
+    int n = 1;
+    store::Need clone;
+    {
+      Txn c;
+      c.clone(NewObjects::oid(0), NewObjects::oid(n));
+      clone = co_await s->need(c);
+    }
+    // (Until a commit would wait, so that no checkpoint runs before; admit() keeps
+    // some more, which many small ones take, below.)
+    for (; s->has_room(clone); ++n) {
+      Txn c;
+      c.clone(NewObjects::oid(0), NewObjects::oid(n));
+      EXPECT_EQ(co_await s->commit(std::move(c)), 0);
+    }
+    EXPECT_EQ(s->stats().checkpoints, first);
+    int rc = 0;
+    for (; rc == 0; ++n) {
+      Txn c;
+      c.clone(NewObjects::oid(0), NewObjects::oid(n));
+      rc = co_await s->commit(std::move(c));
+    }
+    EXPECT_EQ(rc, -ENOSPC);  // and not -EIO: the store goes on
+    std::cout << n << " clones, full " << s->stats().fullness << ", over " << s->stats().ckpt_over << std::endl;
+    EXPECT_EQ(s->stats().ckpt_over, 0u);
+    Txn d;
+    d.remove(NewObjects::oid(1));
+    EXPECT_EQ(co_await s->commit(std::move(d)), 0);
+    co_await s->checkpoint();
+    EXPECT_EQ(s->stats().ckpt_over, 0u);
+    EXPECT_EQ(co_await read_all(*s, NewObjects::oid(2)), want);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// The tree is empty as a checkpoint begins, and has thousands of leaves at its end.
+// Each of them is changed meanwhile, by next to nothing, and the store filled until
+// it refuses: the next checkpoint writes them all again, and has the room for it.
+TEST_F(StoreTest, ATreeThatGrowsMeanwhileHasRoomForTheNextCheckpoint) {
+  opts.log_size = 64 << 20;
+  opts.idle_ckpt_ms = 0;
+  opts.ckpt_at = 0.95;
+  opts.index_memory = 1 << 30;
+  Store* store = nullptr;
+  bool hold = false;
+  opts.hold_ckpt = [&] { return hold && store->stats().waiting == 0; };
+  constexpr int kPairs = 6000;
+  for (const size_t size : {2040, 1000, 100}) {
+    SCOPED_TRACE(size);
+    run([&]() -> rt::Task<void> {
+      EXPECT_EQ(co_await Store::mkfs(path, 160 << 20, opts), 0);
+      auto s = co_await open();
+      store = s.get();
+      auto put = [&](const char* tail, size_t len) -> rt::Task<void> {
+        for (int i = 0; i < kPairs; i += 100) {
+          std::map<std::string, ceph::bufferlist> kv;
+          for (int k = i; k < i + 100; ++k) {
+            char key[24];
+            std::snprintf(key, sizeof key, "k%06d%s", k, tail);
+            kv[key] = bl(std::string(len, 'v'));
+          }
+          Txn t;
+          t.omap_setkeys(obj("o"), std::move(kv));
+          EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        }
+      };
+      co_await put("", size);
+      const uint64_t before = s->stats().checkpoints;
+      hold = true;
+      rt::WaitGroup ck;
+      ck.add();
+      rt::spawn_fn([&]() -> rt::Task<void> { co_await s->checkpoint(); ck.done(); });
+      co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(20));
+      co_await put("+", 1);
+      EXPECT_EQ(s->stats().checkpoints, before);
+      int n = 0, rc = 0;
+      for (const size_t kib : {1024, 64, 4})
+        for (rc = 0; rc == 0; ++n) {
+          Txn t;
+          t.write(obj("fill" + std::to_string(n)), 0, bl(std::string(kib << 10, 'f')));
+          rc = co_await s->commit(std::move(t));
+        }
+      hold = false;
+      co_await ck.wait();
+      EXPECT_EQ(rc, -ENOSPC);  // and not -EIO: no checkpoint lacked room
+      co_await s->checkpoint();
+      std::cout << size << ": " << n << " fills, index " << s->stats().index_bytes / 4096 << " blocks" << std::endl;
+      Txn t;
+      t.remove(obj("fill0"));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      EXPECT_EQ(s->stats().ckpt_over, 0u);
+      EXPECT_EQ(omap(*s, obj("o")).size(), size_t(2 * kPairs));
+      co_await fsck_clean(*s);
+      co_await s->close();
+    });
+  }
+}
+
+// Random changes of all kinds against a model, with what a checkpoint may take
+// looked at after each: extents with many checksums, and with few, clones, inline
+// writes, attributes and omap entries of up to three pages. Half of the stores begin
+// with a long first checkpoint, when the tree has nothing; some crash.
+TEST_F(StoreTest, AllKindsMatchModelAndFitWhatIsKept) {
+  struct M {
+    std::string data;
+    std::map<std::string, std::string> omap, attrs;
+  };
+  opts.log_size = 64 << 20;
+  opts.idle_ckpt_ms = 0;
+  opts.ckpt_at = 0.95;
+  opts.index_memory = 256 << 20;
+  uint64_t checked = 0;
+  for (int seed = 0; seed < 10; ++seed) {
+    SCOPED_TRACE(seed);
+    std::mt19937 rng(seed);
+    std::map<std::string, M> model;
+    opts.inline_max = seed % 3 == 0 ? 4096 : 0;
+    const int objects = 5 + int(rng() % 60);
+    auto text = [&](size_t n) { return std::string(n, char('a' + rng() % 26)); };
+    auto odd = [&](size_t most) {  // small, about a page, or anything
+      const size_t n = rng() % 3 == 0 ? rng() % 60 : rng() % 2 ? 3900 + rng() % 400 : rng() % most;
+      return std::min(n, most);
+    };
+    run([&]() -> rt::Task<void> { EXPECT_EQ(co_await Store::mkfs(path, 512 << 20, opts), 0); });
+    for (int round = 0; round < 3; ++round)
+      run([&]() -> rt::Task<void> {
+        auto s = co_await open();
+        if (!s) co_return;
+        auto check = [&](bool all) -> rt::Task<void> {
+          EXPECT_EQ(s->stats().ckpt_over, 0u);
+          EXPECT_EQ(s->stats().objects, model.size());
+          for (auto& [name, m] : model) {
+            if (!all && rng() % 8) continue;
+            EXPECT_TRUE(co_await read_all(*s, obj(name)) == m.data) << name;
+            EXPECT_TRUE(omap(*s, obj(name)) == m.omap) << name;
+            std::map<std::string, std::string> attrs;
+            if (auto on = s->lookup(obj(name)))
+              for (auto& [k, v] : on->xattrs) attrs[k] = str(v);
+            EXPECT_TRUE(attrs == m.attrs) << name;
+          }
+        };
+        co_await check(true);
+        uint64_t used = 0;
+        if (round == 0 && seed % 4 == 0)  // many segments with a checksum for each block, of one large write
+          for (int i = 0; i < 100 + int(rng() % 200); ++i) {
+            const std::string name = "o" + std::to_string(i % 2 ? rng() % 1000 + 100 : i) + "s";
+            Txn t;
+            if (i == 0) t.write(obj(name), 0, bl(model[name].data = text(4 << 20)));
+            else {
+              t.clone(obj("o0s"), obj(name));
+              model[name] = model["o0s"];
+            }
+            const std::string d = text(4096);
+            t.write(obj(name), 4 << 20, bl(d));
+            model[name].data.replace(4 << 20, std::string::npos, d);
+            EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+          }
+        for (int i = 0; i < 300 && !HasFailure(); ++i) {
+          const std::string name = "o" + std::to_string(rng() % objects);
+          auto& m = model[name];
+          Txn t;
+          t.touch(obj(name));
+          auto write = [&](uint64_t off, uint64_t len) {
+            const std::string d = text(len);
+            t.write(obj(name), off, bl(d));
+            if (m.data.size() < off + len) m.data.resize(off + len, '\0');
+            m.data.replace(off, len, d);
+            used += len;
+          };
+          switch (rng() % 12) {
+            case 0:
+              if (used < (120 << 20)) {
+                write(0, (1 + rng() % 4) << 20);
+                break;
+              }
+              [[fallthrough]];
+            case 1:
+            case 2: for (int k = 1 + rng() % 6; k; --k) write((rng() % 1100) * 4096, 4096); break;
+            case 3: write(rng() % (1 << 20), 1 + rng() % 9000); break;
+            case 4: for (int k = rng() % 40; k; --k) write(rng() % 300000, 1 + rng() % 40); break;
+            case 5: {
+              const uint64_t size = rng() % (4200 << 10);
+              t.truncate(obj(name), size);
+              m.data.resize(size, '\0');
+              break;
+            }
+            case 6:
+            case 7: {
+              const std::string to = "o" + std::to_string(rng() % objects) + "c";
+              const M copy = m;
+              t.clone(obj(name), obj(to));
+              model[to] = copy;
+              break;
+            }
+            case 8: {
+              const std::string k = "a" + std::to_string(rng() % 6), v = text(odd(9000));
+              t.setattr(obj(name), k, bl(v));
+              m.attrs[k] = v;
+              break;
+            }
+            case 9: {
+              std::map<std::string, ceph::bufferlist> kv;
+              for (int n = 1 + rng() % 30; n; --n) {
+                const std::string k = "k" + std::to_string(rng() % 200), v = text(odd(12000));
+                kv[k] = bl(v);
+                m.omap[k] = v;
+              }
+              t.omap_setkeys(obj(name), std::move(kv));
+              break;
+            }
+            case 10: {
+              std::string a = "k" + std::to_string(rng() % 200), b = "k" + std::to_string(rng() % 200);
+              if (b < a) std::swap(a, b);
+              if (rng() % 2) {
+                t.omap_rmkeyrange(obj(name), a, b);
+                m.omap.erase(m.omap.lower_bound(a), m.omap.lower_bound(b));
+              } else {
+                t.omap_rmkeys(obj(name), {a});
+                m.omap.erase(a);
+              }
+              break;
+            }
+            case 11:
+              if (rng() % 2) {
+                t.remove(obj(name));
+                model.erase(name);
+              } else {
+                t.omap_clear(obj(name));
+                m.omap.clear();
+              }
+              break;
+          }
+          EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+          // (Seeds that are even: the first one has a few hundred changes.)
+          if (seed % 2 ? rng() % 20 == 0 : round > 0 && rng() % 60 == 0) {
+            co_await s->checkpoint();
+            co_await check(false);
+            ++checked;
+          }
+        }
+        co_await s->checkpoint();
+        co_await check(true);
+        ++checked;
+        co_await fsck_clean(*s);
+        if (rng() % 2) co_await s->close();  // else a crash
+      });
+    if (HasFailure()) break;
+  }
+  std::cout << checked << " checkpoints looked at" << std::endl;
+}
