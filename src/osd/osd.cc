@@ -10,6 +10,8 @@
 #include "include/Context.h"
 #include "include/rados/rados_types.h"
 #include "include/stringify.h"
+#include "messages/MCommand.h"
+#include "messages/MCommandReply.h"
 #include "messages/MMonGetOSDMap.h"
 #include "messages/MOSDAlive.h"
 #include "messages/MOSDFull.h"
@@ -29,6 +31,7 @@
 #include "messages/MOSDPing.h"
 #include "messages/MWatchNotify.h"
 #include "osd/cls_lock.h"
+#include "osd/commands.h"
 #include "osd/crush_update.h"
 #include "osd/full_state.h"
 #include "osd/objclass.h"
@@ -2088,6 +2091,8 @@ int Osd::target_core(Message& m) const {
     case MSG_OSD_PG_BACKFILL_REMOVE:
     case MSG_OSD_REP_SCRUB:
     case MSG_OSD_REP_SCRUBMAP:
+    case MSG_OSD_PG_UPDATE_LOG_MISSING:
+    case MSG_OSD_PG_UPDATE_LOG_MISSING_REPLY:
       return sh_.shard_of(static_cast<MOSDFastDispatchOp&>(m).get_spg());
     case CEPH_MSG_OSD_BACKOFF:
       return sh_.shard_of(static_cast<MOSDBackoff&>(m).get_spg());
@@ -2163,6 +2168,9 @@ void Osd::handle_local(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m
     case CEPH_MSG_OSD_OP:
       dispatch_op(std::move(c), ceph::ref_cast<MOSDOp>(m));
       return;
+    case MSG_COMMAND:
+      handle_command(std::move(c), ceph::ref_cast<MCommand>(m));
+      return;
     case CEPH_MSG_OSD_BACKOFF:
       handle_backoff_ack(c, static_cast<MOSDBackoff&>(*m));
       return;
@@ -2199,6 +2207,8 @@ void Osd::handle_local(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m
     case MSG_OSD_PG_BACKFILL_REMOVE:
     case MSG_OSD_REP_SCRUB:
     case MSG_OSD_REP_SCRUBMAP:
+    case MSG_OSD_PG_UPDATE_LOG_MISSING:
+    case MSG_OSD_PG_UPDATE_LOG_MISSING_REPLY:
       if (from_peer_osd(*c, *m)) handle_recovery_msg(std::move(m));
       return;
     case MSG_OSD_PG_REMOVE:
@@ -2268,7 +2278,52 @@ void Osd::handle_recovery_msg(ceph::ref_t<Message> m) {
     case MSG_OSD_REP_SCRUBMAP:
       pg->handle_rep_scrub_map(ceph::ref_cast<MOSDRepScrubMap>(m));
       break;
+    case MSG_OSD_PG_UPDATE_LOG_MISSING:
+      pg->handle_update_log_missing(ceph::ref_cast<MOSDPGUpdateLogMissing>(m));
+      break;
+    case MSG_OSD_PG_UPDATE_LOG_MISSING_REPLY:
+      pg->handle_update_log_missing_reply(ceph::ref_cast<MOSDPGUpdateLogMissingReply>(m));
+      break;
   }
+}
+
+// As ceph-osd: OSD::handle_command() and asok_command().
+void Osd::handle_command(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MCommand> m) {
+  if (stopping_) return;
+  auto answer = [c, tid = m->get_tid()](int r, const std::string& text, const ceph::bufferlist& data = {}) {
+    auto a = ceph::make_message<MCommandReply>(r, text);
+    a->set_tid(tid);
+    a->set_data(data);
+    c->send(std::move(a));
+  };
+  if (!parse_caps(c->peer_caps())->allow_all()) return answer(-EACCES, "");
+  const Command cmd = parse_command(m->cmd);
+  if (cmd.r < 0) return answer(cmd.r, cmd.text);
+  if (cmd.name == "get_command_descriptions") return answer(0, "", command_descriptions());
+  if (cmd.pgid.empty()) return answer(-EINVAL, "no pgid specified");
+  pg_t pgid;
+  if (!pgid.parse(cmd.pgid.c_str())) return answer(-EINVAL, "couldn't parse pgid '" + cmd.pgid + "'");
+  spg_t spg;
+  if (!map_ || !map_->have_pg_pool(pgid.pool()) || !map_->get_primary_shard(pgid, &spg))
+    return answer(-ENOENT, "i don't have pgid " + stringify(pgid));
+  std::cout << "command from " + stringify(c->peer_entity()) + ": pg " + stringify(pgid) + " " + cmd.name + " " +
+                   cmd.mode + "\n"
+            << std::flush;
+  Osd* o = &core(sh_.shard_of(spg));
+  o->post([o, spg, mode = cmd.mode, answer] { rt::spawn(o->run_pg_command(spg, mode, answer)); });
+}
+
+rt::Task<void> Osd::run_pg_command(spg_t pgid, std::string mode, AnswerFn answer) {
+  PG* pg = stopping_ ? nullptr : find_pg(pgid);
+  if (!pg) {
+    answer(-ENOENT, "i don't have pgid " + stringify(pgid.pgid));
+    co_return;
+  }
+  CommandAnswer a{-EAGAIN, "not primary for pgid " + stringify(pgid.pgid)};
+  if (pg->ps().is_primary()) a = co_await pg->mark_unfound_lost(std::move(mode));
+  // The client sends it again at once, and again, until its map is the new one.
+  if (a.first == -EAGAIN) co_await reactor_.sleep_for(std::chrono::milliseconds(200));
+  answer(a.first, a.second);
 }
 
 void Osd::handle_peering_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
