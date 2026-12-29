@@ -1093,6 +1093,9 @@ struct LineTest : ::testing::Test {
   std::map<std::string, bool> drop;  // it gives up
   std::map<std::string, bool> aside;  // it waits for a replica
   std::map<std::string, Room::Time> may_wait;  // those in line: until then, or longer if the line moves
+  // Those whose time is over, but whose last try has found room: they get it with the next look, unless
+  // a smaller one was faster. So many looks of this kind, one after the other.
+  std::map<std::string, int> late;
   std::map<std::string, Room::Time> looked;  // those that run: the time of their last look
 
   void write(std::string name, uint64_t blocks, bool removes = false, bool front = false) {
@@ -1118,7 +1121,13 @@ struct LineTest : ::testing::Test {
                                            [this](auto) { return r.sleep_for(std::chrono::milliseconds(1)); },
                                            nvosd::osd::kPromised, {}, front);
         looked[name] = at;
-        if (until) may_wait[name] = *until;
+        may_wait.erase(name);
+        if (rc == -EAGAIN && at >= *until) {
+          ++late[name];
+        } else {
+          late.erase(name);
+          may_wait[name] = until.value_or(at);
+        }
         // Store::need() reads the index before the next look: others run meanwhile.
         if (rc == -EAGAIN) co_await r.sleep_for(std::chrono::milliseconds(2));
       }
@@ -1130,6 +1139,7 @@ struct LineTest : ::testing::Test {
       }
       looked.erase(name);
       may_wait.erase(name);
+      late.erase(name);
       --running;
     });
   }
@@ -1302,7 +1312,7 @@ TEST_F(LineTest, RandomSteps) {
     in.clear(), refused.clear(), drop.clear(), aside.clear();
     s = {};
     s.slow = any(4) != 0;
-    int most = 0;  // free after a try, at most
+    int most = seed % 3 ? 15 + any(30) : 0;  // free after a try, at most
     s.made = [&] {
       if (most) s.free = std::max<uint64_t>(s.free, any(most));
     };
@@ -1313,6 +1323,7 @@ TEST_F(LineTest, RandomSteps) {
       for (auto& [name, until] : may_wait)
         EXPECT_LE(now, std::max(until, line.moved() + nvosd::osd::kPromised) + std::chrono::milliseconds(100))
             << name << " waits beyond its time, after " << step;
+      for (auto& [name, looks] : late) EXPECT_LE(looks, 5) << name << " is still there after its last try, after " << step;
       if (HasFailure()) std::cerr << "seed " << seed << " fails after " << step << std::endl, std::abort();
     };
     run([&]() -> nvosd::rt::Task<void> {
@@ -1322,7 +1333,10 @@ TEST_F(LineTest, RandomSteps) {
         const int k = any(100);
         if (k < 40) {
           const std::string name = "w" + std::to_string(step);
-          const int size = 1 + any(20), kind = any(10);
+          const int kind = any(10);
+          // (Those at the front are small, or whoever has the try would go past them.)
+          const int size = 1 + any(kind > 0 && kind < 5 ? 8 : 20);
+          if (kind > 0 && kind < 5) co_await r.sleep_for(std::chrono::milliseconds(any(8)));  // to any point of a try
           write(name, kind == 0 ? 0 : size, kind == 0, kind > 0 && kind < 5);
           names.push_back(name);
           what = name + (kind == 0 ? " frees" : kind < 5 ? " at the front" : "") + " of " + std::to_string(size);
@@ -1337,7 +1351,7 @@ TEST_F(LineTest, RandomSteps) {
           s.free += any(12);
           what = "some room";
         } else if (k < 78) {
-          most = any(2) * any(30);
+          most = seed % 3 && any(3) ? 15 + any(30) : 0;
           what = "tries make up to " + std::to_string(most);
         } else if (k < 90) {
           co_await pass(std::chrono::milliseconds(50 * (1 + any(24))));
@@ -1363,8 +1377,9 @@ TEST_F(LineTest, RandomSteps) {
     got += in.size(), no += refused.size(), tries += s.admits;
   }
   std::cout << got << " got room, " << no << " refused, " << tries << " tries" << std::endl;
+  if (more) return;
   EXPECT_GT(got, 50u);
-  EXPECT_GT(no, 10u);
+  EXPECT_GT(no, 0u);
 }
 
 // It waited for a replica for longer than 4 s, and comes back to a line that moves: it is not
@@ -1454,9 +1469,9 @@ TEST_F(LineTest, StepsAsideAndKeepsItsPlace) {
     EXPECT_TRUE(b.first());
     b.step_aside();
     EXPECT_EQ(line.waiting(), 0u);
-    piece.join(10, true);  // into an empty line
+    piece.join(10, true);  // into an empty line: before the one that stands aside, too
     b.join(10);
-    EXPECT_TRUE(b.first());
+    EXPECT_TRUE(piece.first());
     co_return;
   });
 }

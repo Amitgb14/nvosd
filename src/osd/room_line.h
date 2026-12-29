@@ -38,14 +38,13 @@ class RoomLine {
     ~Place() { leave(); }
     Place(const Place&) = delete;
     Place& operator=(const Place&) = delete;
-    // front: before all others, for the next piece of what has its first pieces in the store.
+    // front: before all others, those that stand aside too, for the next piece of what has its first pieces in the store.
     // After step_aside(): where it stood.
     void join(uint64_t size, bool front = false) {
       size_ = size;  // (the tree changes, and with it what a write needs)
       if (joined_) return;
       auto& l = line_.line_;
-      if (!number_) number_ = front && !l.empty() ? std::min(l.front()->number_, line_.first_) - 1 : ++line_.last_;
-      if (number_ < line_.first_) line_.first_ = number_;
+      if (!number_) number_ = front ? --line_.first_ : ++line_.last_;
       l.insert(std::find_if(l.begin(), l.end(), [&](Place* p) { return p->number_ > number_; }), this);
       joined_ = true;
       if (first()) line_.trying_ = nullptr;  // (whoever had the tries sees that it is not the first)
