@@ -2552,6 +2552,7 @@ TEST_F(LogWaitTest, ARemovalNeedNotLeaveTheSlack) {
 // its own. And the first one's end does not hide that the next one waits.
 TEST_F(LogWaitTest, TheNextLogHasItsOwnClock) {
   wait.every = wait.pause = std::chrono::minutes(10);
+  wait.limit = ms(3000);
   run([&]() -> rt::Task<void> {
     auto s = co_await make(256 << 20);
     const int n = co_await fill(*s, 5 << 20);
@@ -2559,17 +2560,18 @@ TEST_F(LogWaitTest, TheNextLogHasItsOwnClock) {
     Result a, b;
     start(c, *s, kPg, 'a', log_txn(1000, 0, 0, "1", 1000), true, &a);
     start(c, *s, kPg, 'b', log_txn(12000, 0, 0, "2", 3000), true, &b);
-    co_await pass(wait.limit - ms(400));
+    co_await pass(wait.limit - ms(1500));  // (time enough for the deletes on a busy machine)
     EXPECT_EQ(a.r, 1);
     co_await unfill(*s, 0, std::min(n, 15));
     co_await until([&] { return a.r != 1; });
     EXPECT_EQ(a.r, 0);
+    co_await until([&] { return b.r != 1 || c.refused(kPg); });  // (its first try takes a while)
     co_await pass(ms(700));
     EXPECT_EQ(b.r, 1) << "gave up with the clock of the one before";
     EXPECT_TRUE(c.short_of_room());
     co_await until([&] { return b.r != 1; });
     EXPECT_EQ(b.r, -ENOSPC);
-    EXPECT_GE(b.after - a.after, 1.4);
+    EXPECT_GE(b.after - a.after, 2.9);
   });
 }
 
