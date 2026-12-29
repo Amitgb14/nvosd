@@ -91,6 +91,7 @@ PG::PG(Osd& osd, spg_t pgid, OSDMapRef map)
 
 PG::~PG() {
   *alive_ = false;
+  osd_.holds_entries(-int64_t(held_entries_));
   cancel_recovery();
   for (auto& [oid, ev] : recovering_) ev->set_if_on_reactor();
   if (scrub_range_done_) scrub_range_done_->set_if_on_reactor();  // (the held ops go with their list)
@@ -509,11 +510,18 @@ void PG::on_change(ObjectStore::Transaction&) {
   late_asked_.clear();
   reverts_.clear();
   late_.clear();
+  if (!ps_.is_primary()) resent_.clear();
+  count_held();
   osd_.pg_interval_change(pgid_);
 }
 
 void PG::on_activate_complete() {
   epoch_t e = get_osdmap_epoch();
+  if (osd_.resent_wait() > rt::Clock::duration(0)) {
+    resent_.begin(ps_.get_pg_log().get_log().log, rt::Clock::now(), osd_.resent_wait());
+    let_go_if_short();
+    count_held();
+  }
   if (ps_.needs_recovery()) {
     queue_event(std::make_shared<PGPeeringEvent>(e, e, PeeringState::DoRecovery()));
   } else if (ps_.needs_backfill()) {
@@ -769,7 +777,60 @@ uint64_t PG::log_to_trim() const {
                                 conf->osd_pg_log_trim_min, conf->osd_pg_log_trim_max);
   // Each takes some room before it frees any: on a store nearly full a write
   // must not find none because a long log is trimmed at once.
-  return num > 200 && osd_.store().fullness() > 0.8 ? 200 : num;
+  const uint64_t most = num > 200 && osd_.store().fullness() > 0.8 ? 200 : num;
+  if (!most || !resent_.holds()) return most;
+  const uint64_t n = entries_before(ps_.get_pg_log().get_log().log, resent_.hold_from(), most);
+  return n < std::min<uint64_t>(most, conf->osd_pg_log_trim_min) ? 0 : n;
+}
+
+void PG::write_looked_up(const MOSDOp& op, bool there) {
+  if (!resent_.holds()) return;
+  resent_.looked_up(op.get_reqid(), there, rt::Clock::now(),
+                    [&] { return !osd_.pauses_writes(pgid_, op.get_map_epoch()); });
+  count_held();
+}
+void PG::write_dropped(const MOSDOp& op, const std::shared_ptr<net::Msgr2Conn>& c) {
+  if (deleted_ || !ps_.is_primary() || osd_.resent_wait() == rt::Clock::duration(0)) return;
+  eversion_t v;
+  version_t uv = 0;
+  int rc = 0;
+  std::vector<pg_log_op_return_item_t> rets;
+  const auto& log = ps_.get_pg_log().get_log();
+  // (One that only the dups know: it is not in the log for us to keep.)
+  if (log.get_request(op.get_reqid(), &v, &uv, &rc, &rets) && v > log.tail)
+    resent_.dropped(op.get_reqid(), v, c, rt::Clock::now());
+}
+void PG::write_answered(const MOSDOp& op, const std::shared_ptr<net::Msgr2Conn>& c, bool by_us) {
+  if (by_us) resent_.answered(op.get_reqid(), c, rt::Clock::now());
+  else resent_.unanswered(op.get_reqid());
+}
+void PG::check_resent() {
+  if (!resent_.holds()) return;
+  resent_.tick(rt::Clock::now(), osd_.pauses_writes(pgid_, get_osdmap_epoch()));
+  let_go_if_short();
+  count_held();
+}
+void PG::let_go_if_short() {
+  if (!resent_.holds()) return;
+  const auto peer = peer_room_.least();
+  if (!osd_.logs_may_grow()) let_go("the store here is short of room");
+  else if (peer && peer->second < kPeerWrite) let_go("a replica's store is short of room");
+}
+void PG::count_held() {
+  const uint64_t n = ps_.get_pg_log().get_log().log.size(), usual = get_target_pg_log_entries();
+  const uint64_t held = resent_.holds() && n > usual ? n - usual : 0;
+  if (held == held_entries_) return;
+  const int64_t by = int64_t(held) - int64_t(held_entries_);
+  held_entries_ = held;
+  if (!osd_.holds_entries(by) && by > 0) let_go("the OSD holds too many");
+}
+void PG::let_go(const char* why) {
+  if (held_entries_)
+    std::cerr << "pg " << pgid_ << ": trims its log again, though clients may still send writes in it again, which "
+              << "could then be applied twice: " << why << " (" << held_entries_ << " more entries than usual)"
+              << std::endl;
+  resent_.give_up();
+  osd_.holds_entries(-int64_t(std::exchange(held_entries_, 0)));
 }
 
 // PeeringState::calc_trim_to_aggressive's result (the OSD map has the
@@ -781,6 +842,7 @@ eversion_t PG::calc_trim_to() {
   const auto& log = pglog.get_log().log;
   eversion_t limit = std::min({pglog.get_head(), pglog.get_can_rollback_to(),
                                ps_.get_pg_committed_to()});
+  if (resent_.holds()) count_held();
   const uint64_t num = log_to_trim();
   if (limit == eversion_t() || num == 0) return trim_to_;
   auto it = log.begin();
@@ -863,6 +925,7 @@ void PG::cancel_repops() {
   for (auto& [tid, r] : repops_) {
     r->result = kCancelled;
     r->done.set();
+    resent_.unanswered(r->reqid);
   }
   repops_.clear();
   peer_room_.clear();

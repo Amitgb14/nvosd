@@ -72,6 +72,8 @@ struct OsdTest {
   static uint64_t leave_free(Osd& o) { return o.leave_free(); }
   static uint64_t promised(Osd& o) { return o.promises_.may_come(rt::Clock::now()); }
   static bool says_full(Osd& o) { return o.pg_commits_.short_of_room(kPromised + 3s); }
+  static void load_pgs(Osd& o) { o.load_pgs(); }
+  static uint64_t held_entries(Osd& o) { return o.sh_.held_entries; }
   static net::Msgr2Server& server(Osd& o) { return *o.server_; }
   static void message(Osd& o, std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
     o.handle_message(std::move(c), std::move(m));
@@ -359,6 +361,231 @@ TEST_F(RemovalTest, TheReplicasHaveAWriteBeforeWeCommitIt) {
     change_and_apply({0}, 0);
     EXPECT_TRUE(co_await until([&] { return ended; }));
     theirs.reset();
+  });
+}
+
+// ---- a write that is sent again after an interval change (resent.h, #131)
+
+class ResentTest : public RemovalTest {
+ protected:
+  static constexpr int kLog = 10;  // entries that the PG's log keeps
+  ResentTest() {
+    for (auto o : {"osd_min_pg_log_entries", "osd_max_pg_log_entries"}) set(o, std::to_string(kLog));
+    // (Its dups reach back 3000 versions, less than a log of the usual length: no help.)
+    set("osd_pg_log_dups_tracked", std::to_string(kLog));
+    set("osd_pg_log_trim_min", "1");
+  }
+  ~ResentTest() override {
+    for (auto& [o, v] : were) g_ctx->_conf.set_val_or_die(o, v);
+  }
+  void set(const std::string& o, const std::string& v) {
+    std::string was;
+    g_ctx->_conf.get_val(o, &was);
+    were.emplace(o, was);
+    g_ctx->_conf.set_val_or_die(o, v);
+  }
+  // An append of one byte, as a client sends it with the map of now.
+  ceph::ref_t<MOSDOp> append(int tid, const char* name = "o", int who = 7) {
+    auto m = ceph::make_message<MOSDOp>(0, tid, hobject_t(object_t(name), "", CEPH_NOSNAP, 0, pg.pool(), ""), pg,
+                                        now(), CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_ONDISK, 0);
+    m->add_simple_op(CEPH_OSD_OP_APPEND, 0, 1);
+    m->ops.back().indata.append('x');
+    m->encode_payload(CEPH_FEATURES_ALL);
+    auto got = ceph::make_message<MOSDOp>();  // as it comes
+    got->set_header(m->get_header());
+    got->set_payload(m->get_payload());
+    got->set_data(m->get_data());
+    got->decode_payload();
+    got->set_src(entity_name_t::CLIENT(who));
+    return got;
+  }
+  uint64_t size(const char* name = "o") {
+    const auto on = osd->store().lookup(hobject_t(object_t(name), "", CEPH_NOSNAP, 0, pg.pool(), ""));
+    return on ? on->size : 0;
+  }
+  size_t log_length() { return osd->find_pg(pg)->ps().get_pg_log().get_log().log.size(); }
+  rt::Task<void> wait_active() {
+    EXPECT_TRUE(co_await until([&] { return osd->find_pg(pg) && osd->find_pg(pg)->ps().is_active(); })) << state();
+    co_await r.sleep_for(20ms);
+  }
+  rt::Task<void> begin() {
+    change_and_apply({0}, 0);
+    create();
+    co_await wait_active();
+  }
+  // The same OSD stays the primary.
+  rt::Task<void> new_interval() {
+    const epoch_t was = osd->find_pg(pg)->ps().get_info().history.same_interval_since;
+    change_and_apply({0}, 0, [&](OSDMap::Incremental& i) {
+      pg_pool_t p = *map->get_pg_pool(pg.pool());
+      p.size = 3 - p.size;  // 1 or 2
+      p.last_change = i.epoch;
+      i.new_pools[pg.pool()] = p;
+    });
+    co_await wait_active();
+    EXPECT_GT(osd->find_pg(pg)->ps().get_info().history.same_interval_since, was);
+  }
+  // Appends of one client, one after the other.
+  rt::Task<void> appends(std::shared_ptr<net::Msgr2Conn> c, int first, int last, const char* name = "o",
+                         int who = 7) {
+    for (int tid = first; tid <= last; ++tid) {
+      const uint64_t n = osd->stats().ops;
+      OsdTest::op(*osd, c, append(tid, name, who));
+      const bool done = co_await until([&] { return osd->stats().ops > n; });
+      EXPECT_TRUE(done) << tid;
+      if (!done) co_return;
+    }
+  }
+  std::map<std::string, std::string> were;
+};
+
+// A write is applied, and its client does not hear of it. After the change it sends
+// all again, in order: first more older ones than the log holds, then that one.
+TEST_F(ResentTest, AfterMoreWritesThanTheLogHolds) {
+  run([&]() -> rt::Task<void> {
+    co_await begin();
+    auto c = client();
+    co_await appends(c, 100, 100);
+    EXPECT_EQ(size(), 1u);
+    co_await new_interval();
+    co_await appends(c, 1, 3 * kLog);
+    co_await appends(c, 100, 100);
+    EXPECT_EQ(size(), 3u * kLog + 1);
+  });
+}
+
+// Two changes: the second when half of them are done.
+TEST_F(ResentTest, OverTwoChanges) {
+  run([&]() -> rt::Task<void> {
+    co_await begin();
+    auto c = client();
+    co_await appends(c, 100, 100);
+    co_await new_interval();
+    co_await appends(c, 1, 2 * kLog);
+    co_await new_interval();
+    co_await appends(c, 1, 4 * kLog);
+    co_await appends(c, 100, 100);
+    EXPECT_EQ(size(), 4u * kLog + 1);
+  });
+}
+// The OSD starts again in between, when half of them are done: what it holds is on its disk.
+TEST_F(ResentTest, OverARestart) {
+  run(
+      [&]() -> rt::Task<void> {
+        co_await begin();
+        auto c = client();
+        co_await appends(c, 100, 100);
+        co_await new_interval();
+        co_await appends(c, 1, 2 * kLog);
+      },
+      {},
+      [&]() -> rt::Task<void> {
+        OsdTest::load_pgs(*osd);
+        change_and_apply({0}, 0);
+        co_await wait_active();
+        auto c = client();
+        co_await appends(c, 1, 4 * kLog);
+        co_await appends(c, 100, 100);
+        EXPECT_EQ(size(), 4u * kLog + 1);
+      });
+}
+// The writes before it are another client's. And once ours has sent a newer one than all
+// that it had in the log, the log gets its usual length.
+TEST_F(ResentTest, OtherClientsWrites) {
+  run([&]() -> rt::Task<void> {
+    co_await begin();
+    auto c = client(), d = client();
+    co_await appends(c, 100, 100);
+    co_await new_interval();
+    co_await appends(d, 1, 3 * kLog, "o", 8);
+    EXPECT_GE(log_length(), 3u * kLog);
+    co_await appends(c, 99, 99);  // older: not all yet
+    co_await appends(d, 100, 100, "o", 8);
+    EXPECT_GE(log_length(), 3u * kLog);
+    co_await appends(c, 101, 101);
+    co_await appends(d, 101, 101, "o", 8);
+    EXPECT_LE(log_length(), kLog + 1u);
+    EXPECT_EQ(OsdTest::held_entries(*osd), 0u);
+    EXPECT_EQ(size(), 3u * kLog + 5);
+  });
+}
+// The options: no more entries than that, and none; no time.
+TEST_F(ResentTest, Limits) {
+  for (auto [entries, wait] : {std::pair<uint64_t, rt::Clock::duration>{5, 2min}, {0, 2min}, {300000, 0s}}) {
+    configure = [&](OsdConfig& cfg) { cfg.resent_entries = entries, cfg.resent_wait = wait; };
+    run([&]() -> rt::Task<void> {
+      co_await begin();
+      auto c = client(), d = client();
+      co_await appends(c, 100, 100);
+      co_await new_interval();
+      for (int i = 1; i <= 3 * kLog; ++i) {
+        co_await appends(d, i, i, "o", 8);
+        EXPECT_LE(log_length(), kLog + entries + 1);
+        EXPECT_LE(OsdTest::held_entries(*osd), entries);
+      }
+      EXPECT_LE(log_length(), kLog + 1u);
+      EXPECT_EQ(OsdTest::held_entries(*osd), 0u);
+    });
+  }
+}
+// It waits for a client of which nothing comes as long as it is told to.
+TEST_F(ResentTest, AClientThatDoesNotCome) {
+  configure = [&](OsdConfig& cfg) { cfg.resent_wait = 1s; };
+  run([&]() -> rt::Task<void> {
+    co_await begin();
+    auto c = client(), d = client();
+    co_await appends(c, 100, 100);
+    co_await new_interval();
+    co_await appends(d, 1, 3 * kLog, "o", 8);
+    EXPECT_GE(log_length(), 3u * kLog);
+    osd->find_pg(pg)->check_resent();
+    EXPECT_GE(OsdTest::held_entries(*osd), 2u * kLog);
+    co_await r.sleep_for(1100ms);
+    osd->find_pg(pg)->check_resent();  // (report_loop() does that, once the OSD is up)
+    EXPECT_EQ(OsdTest::held_entries(*osd), 0u);
+    co_await appends(d, 100, 100, "o", 8);
+    EXPECT_LE(log_length(), kLog + 1u);
+  });
+}
+// A log is no longer than usual where room is short: here, or on a replica.
+TEST_F(ResentTest, NoRoomHere) {
+  store_size = 24 << 20;
+  run([&]() -> rt::Task<void> {
+    co_await begin();
+    EXPECT_FALSE(osd->logs_may_grow());
+    auto c = client(), d = client();
+    co_await appends(c, 100, 100);
+    co_await new_interval();
+    co_await appends(d, 1, 3 * kLog, "o", 8);
+    EXPECT_LE(log_length(), kLog + 1u);
+  });
+}
+TEST_F(ResentTest, NoRoomOnAReplica) {
+  run([&]() -> rt::Task<void> {
+    co_await begin();
+    auto c = client(), d = client();
+    co_await appends(c, 100, 100);
+    co_await new_interval();
+    auto says = [&](uint64_t room) {
+      auto m = ceph::make_message<MOSDRepOpReply>();
+      m->from = pg_shard_t(1);
+      m->pgid = pg;
+      m->map_epoch = now();
+      m->result = room_to_result(room);
+      m->ack_type = CEPH_OSD_FLAG_ONDISK;
+      m->encode_payload(CEPH_FEATURES_ALL);
+      m->decode_payload();
+      osd->find_pg(pg)->handle_repop_reply(m);
+    };
+    says(1 << 30);
+    co_await appends(d, 1, 2 * kLog, "o", 8);
+    osd->find_pg(pg)->check_resent();
+    EXPECT_GE(log_length(), 2u * kLog);
+    says(1 << 20);
+    osd->find_pg(pg)->check_resent();
+    EXPECT_EQ(OsdTest::held_entries(*osd), 0u);
+    co_await appends(d, 100, 100, "o", 8);
+    EXPECT_LE(log_length(), kLog + 1u);
   });
 }
 

@@ -30,6 +30,8 @@
 #include "messages/MOSDRepScrub.h"
 #include "messages/MOSDRepScrubMap.h"
 #include "messages/MOSDRepOpReply.h"
+#include "messages/MOSDOp.h"
+#include "net/msgr2.h"
 #include "osd/backfill.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/peer_room.h"
@@ -39,6 +41,7 @@
 #include "osd/pull.h"
 #include "osd/read_repair.h"
 #include "osd/replies.h"
+#include "osd/resent.h"
 #include "osd/unfound.h"
 #include "rt/sync.h"
 #include "rt/task.h"
@@ -175,6 +178,15 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   rt::Task<void> wait_for_peers();  // for an ack, a while, or until the writes are cancelled
   // How many log entries the next write trims.
   uint64_t log_to_trim() const;
+  // resent.h, for a client's write: it was looked up in the log, and was there or not; it is
+  // dropped without that; its answer was sent, by_us: not by the replicas (net/fanout.h).
+  void write_looked_up(const MOSDOp& op, bool there);
+  void write_dropped(const MOSDOp& op, const std::shared_ptr<net::Msgr2Conn>& c);
+  void write_answered(const MOSDOp& op, const std::shared_ptr<net::Msgr2Conn>& c, bool by_us);
+  // Every second.
+  void check_resent();
+  // The log is not to be longer than usual where room is short.
+  void let_go_if_short();
   // As a backfill target: what the primary has more than we.
   uint64_t backfill_to_come() const;
   // A cluster connection to osd was reset: our repops to it may be lost.
@@ -502,6 +514,10 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   eversion_t trim_to_;  // as PeeringState's pg_trim_to: never moves back
   std::set<eversion_t> replica_inflight_;  // repops being committed here
   PeerRoom<pg_shard_t> peer_room_;
+  Resent<net::Msgr2Conn> resent_;
+  uint64_t held_entries_ = 0;  // of our log, beyond the usual length
+  void count_held();
+  void let_go(const char* why);
   std::shared_ptr<rt::Event> repop_acked_;  // or a place in the line is free
   void ask_for_room(pg_shard_t peer);
   void wake_writes() {

@@ -78,6 +78,11 @@ struct OsdConfig {
   std::function<void()> on_stop_short = {};  // for tests: instead of the abort
   bool boot_without_room = false;  // in spite of a note (short_note.h)
   uint32_t cut_one_in = 0;        // Msgr2Server::set_cut_one_in (tests)
+  // resent.h: how long a PG waits after an interval change for a client that sends
+  // nothing, and the log entries that the PGs of the OSD may hold for them beyond what
+  // the logs hold anyway. 0, either: none.
+  rt::Clock::duration resent_wait = std::chrono::minutes(2);
+  uint64_t resent_entries = 40000;  // 750 bytes of memory each, on the replicas too
 };
 
 struct OsdStats {
@@ -134,6 +139,7 @@ struct OsdShared {
   PerfCounters* perf_osd = nullptr;      // thread-safe (atomic counters)
   PerfCounters* perf_rs = nullptr;
   std::atomic<int> total_pgs{0};
+  std::atomic<uint64_t> held_entries{0};  // OsdConfig::resent_entries is the limit
   store::MemoryTarget memory;
 
   // Every second each core reports here what core 0 sends for the OSD:
@@ -206,6 +212,14 @@ class Osd {
   bool is_up() const { return up_; }
   epoch_t epoch() const { return map_ ? map_->get_epoch() : 0; }
   const OsdStats& stats() const { return stats_; }
+  // Whether the PG logs may be longer than usual: not when this store is short of room.
+  bool logs_may_grow() const;
+  // How long a client is waited for that may send writes again; 0: not at all.
+  rt::Clock::duration resent_wait() const { return cfg_.resent_entries ? cfg_.resent_wait : rt::Clock::duration(0); }
+  // The entries that a PG holds for that change by `by`; false: all together are too many.
+  bool holds_entries(int64_t by) { return (sh_.held_entries += by) <= cfg_.resent_entries; }
+  // By its map of epoch e a client holds back writes to the PG.
+  bool pauses_writes(spg_t pgid, epoch_t e) const;
   size_t pg_count() const { return pgs_.size(); }
 
   // ---- services for PGs (on the reactor)
