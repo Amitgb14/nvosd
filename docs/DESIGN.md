@@ -490,7 +490,8 @@ from the hot path.
 
 - **Tree**: one per shard, in the data region next to the data. Pages are
   4 KiB (more when one entry is larger), written once to fresh blocks, each
-  named in its parent with its crc32c. A checkpoint leaves a page with one large
+  named in its parent with its crc32c. A page above the leaves names two at least,
+  and is larger for it when their keys are long (#182). A checkpoint leaves a page with one large
   entry as it is when only entries next to it change. Entries: an object (size, xattrs,
   small extent maps), a segment of a large extent map, one omap key, the
   counts of a group of blocks that clones share. A rename does not move the omap
