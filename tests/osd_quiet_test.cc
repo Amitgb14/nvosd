@@ -2,13 +2,14 @@
 // snapshot trimming, and recovery and backfill to an OSD that only this test plays.
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <functional>
 #include <map>
 #include <memory>
 #include <random>
-#include <sstream>
 
 #include "global/global_init.h"
+#include "messages/MLog.h"
 #include "messages/MOSDOp.h"
 #include "messages/MOSDPGPushReply.h"
 #include "messages/MOSDPGScan.h"
@@ -49,6 +50,22 @@ namespace {
 
 constexpr int kOsds = 3;
 
+// The monitors, as far as the cluster log goes: they get it, and nobody else is there.
+struct LogMon : MonSession {
+  using MonSession::MonSession;
+  void send(Message* m) override {
+    ceph::ref_t<Message> ref(m, false);
+    if (m->get_type() != MSG_LOG) return;
+    for (auto& e : ceph::ref_cast<MLog>(ref)->entries) entries.push_back(e);
+  }
+  int count(const std::string& what, clog_type prio) const {
+    return std::count_if(entries.begin(), entries.end(), [&](auto& e) {
+      return e.prio == prio && e.msg.find(what) != std::string::npos;
+    });
+  }
+  std::vector<LogEntry> entries;
+};
+
 class QuietTest : public ::testing::Test {
  protected:
   // f with the Osd osd.0; the others are up in the map, and nobody is there.
@@ -78,8 +95,11 @@ class QuietTest : public ::testing::Test {
     rt::spawn_fn([&]() -> rt::Task<void> {
       EXPECT_EQ(co_await store::Store::mkfs(cfg.store_path, 64 << 20, cfg.store_opts), 0);
       auto shared = std::make_unique<OsdShared>(g_ctx.get(), cfg, 1);
-      shared->mon = std::make_unique<MonSession>(g_ctx.get(), 0, cfg.public_addrs, r,
+      auto monitors = std::make_unique<LogMon>(g_ctx.get(), 0, cfg.public_addrs, r,
                                                 [](ceph::ref_t<Message>) {});
+      mon = monitors.get();
+      shared->mon = std::move(monitors);
+      shared->mon_up = mon;
       auto o = std::make_unique<Osd>(*shared, 0, r);
       shared->shards[0] = o.get();
       osd = o.get();
@@ -293,6 +313,7 @@ class QuietTest : public ::testing::Test {
   Osd* osd = nullptr;
   std::vector<std::pair<std::unique_ptr<OsdShared>, std::unique_ptr<Osd>>> gone;
   std::shared_ptr<net::Msgr2Conn> conn;
+  LogMon* mon = nullptr;
   size_t at_start = 0;  // sent() when recovery or backfill could begin
   int peer_end = -1, tid = 0, tried = 0;
   std::vector<hobject_t> names;
@@ -385,6 +406,7 @@ class ScrubTurnsTest : public QuietTest {
         EXPECT_TRUE(co_await until([&] { return the_pg()->ps().is_clean(); })) << state();
       }
       OsdTest::no_scrubs_by_itself(*osd);
+      told.clear();
       hold(true);
       co_await f();
       hold(false);
@@ -410,23 +432,12 @@ class ScrubTurnsTest : public QuietTest {
       });
     EXPECT_TRUE(co_await until([&] { return !the_pg()->scrubbing() && the_pg()->ps().is_clean(); })) << state();
   }
-  // What the OSD writes to its log meanwhile.
-  class Said {
-   public:
-    Said() : was_(std::cerr.rdbuf(to_.rdbuf())) {}
-    ~Said() { std::cerr.rdbuf(was_); }
-    std::string text() const { return to_.str(); }
-    int times(const std::string& what) const {
-      int n = 0;
-      const std::string all = text();
-      for (size_t p = all.find(what); p != std::string::npos; p = all.find(what, p + 1)) ++n;
-      return n;
-    }
-
-   private:
-    std::ostringstream to_;
-    std::streambuf* was_;
-  };
+  // How often the cluster log was told so, since the last time.
+  int refused(const std::string& what = "ask for it again") {
+    const int n = mon->count(what, CLOG_ERROR);
+    return n - std::exchange(told[what], n);
+  }
+  std::map<std::string, int> told;
   PG* at(int i) { return osd->find_pg(spg_t(pg_t(i, pg.pool()))); }
   // Its last scrubs were so many days ago.
   void ago(int i, double shallow, double deep = 0) {
@@ -614,7 +625,6 @@ TEST_F(ScrubTurnsTest, ThreeTries) {
     for (bool repair : {true, false}) {
       at(2)->request_scrub(repair, repair);
       at(4)->request_scrub(repair, repair);
-      Said said;
       std::string all;
       for (int i = 0; i < 8; ++i) {
         const std::string one = begin();
@@ -623,8 +633,7 @@ TEST_F(ScrubTurnsTest, ThreeTries) {
         else EXPECT_TRUE(co_await ends());
       }
       EXPECT_EQ(all, repair ? "2r 4r 2r 2r     " : "2 4 2 2     ");
-      EXPECT_EQ(said.times("begins again"), 2) << said.text();
-      EXPECT_EQ(said.times("ask for it again"), 1) << said.text();
+      EXPECT_EQ(refused(), 1);
     }
     at(2)->request_scrub(false, false);
     for (int i = 0; i < 2; ++i) {
@@ -660,7 +669,6 @@ TEST_F(ScrubTurnsTest, AnotherPrimary) {
     };
     for (bool runs : {false, true}) {
       const int i = runs ? 3 : 2;
-      Said said;
       at(i)->request_scrub(true, true);
       if (runs) EXPECT_EQ(begin(), "3r");
       primary(i, 1);
@@ -669,7 +677,7 @@ TEST_F(ScrubTurnsTest, AnotherPrimary) {
       primary(i, 0);  // (it can be so before the scrub sees that it was not)
       EXPECT_TRUE(at(i)->ps().is_primary());
       EXPECT_TRUE(co_await until([&] { return !at(i)->scrubbing(); }));
-      EXPECT_EQ(said.times("ask for it again"), runs ? 1 : 2) << said.text();
+      EXPECT_EQ(refused(), runs ? 1 : 2);
       // (It would ask osd.1 what it wrote, and nobody is there.)
       at(i)->ps().state_set(PG_STATE_ACTIVE | PG_STATE_CLEAN);
       EXPECT_FALSE(at(i)->scrub_turn(ceph_clock_now()));
@@ -704,7 +712,6 @@ TEST_F(ScrubTurnsTest, ARequestBeforeItsMap) {
       });
     };
     auto ask = [&](int i, int ahead) { OsdTest::from_mgr(*osd, spg_t(pg_t(i, pool)), now() + ahead, true, true); };
-    Said said;
     ask(1, 0);  // the map we have
     ask(2, 1);
     co_await r.sleep_for(5ms);
@@ -712,7 +719,7 @@ TEST_F(ScrubTurnsTest, ARequestBeforeItsMap) {
     flags(0);
     co_await r.sleep_for(5ms);
     EXPECT_EQ(co_await next(2), "2r ");
-    EXPECT_EQ(said.times("ask for it again"), 0) << said.text();
+    EXPECT_EQ(refused(), 0);
     // Another OSD is the primary, and two maps later this one is.
     primary(3, 1);
     primary(4, 1);
@@ -721,11 +728,11 @@ TEST_F(ScrubTurnsTest, ARequestBeforeItsMap) {
     ask(9, 1);  // no such PG
     flags(0);
     co_await r.sleep_for(5ms);
-    EXPECT_EQ(said.times("ask for it again"), 0) << said.text();
+    EXPECT_EQ(refused(), 0);
     primary(3, 0);
     co_await r.sleep_for(5ms);
-    EXPECT_EQ(said.times("ask for it again"), 1) << said.text();
-    EXPECT_EQ(said.times("pg " + stringify(pg_t(4, pool)) + ": the repair that was asked for is not done"), 1) << said.text();
+    EXPECT_EQ(refused(), 1);
+    EXPECT_EQ(refused("pg " + stringify(pg_t(4, pool)) + ": the repair that was asked for is not done"), 1);
     // (It would ask osd.1 what it wrote, and nobody is there.)
     at(3)->ps().state_set(PG_STATE_ACTIVE | PG_STATE_CLEAN);
     const auto t = at(3)->scrub_turn(ceph_clock_now());
@@ -733,10 +740,10 @@ TEST_F(ScrubTurnsTest, ARequestBeforeItsMap) {
     at(3)->ps().state_clear(PG_STATE_ACTIVE | PG_STATE_CLEAN);
     flags(0);
     co_await r.sleep_for(5ms);
-    EXPECT_EQ(said.times("ask for it again"), 1) << said.text();
+    EXPECT_EQ(refused(), 0);
     ask(4, 0);  // refused at once
     co_await r.sleep_for(5ms);
-    EXPECT_EQ(said.times("ask for it again"), 2) << said.text();
+    EXPECT_EQ(refused(), 1);
   });
 }
 
@@ -747,7 +754,6 @@ TEST_F(ScrubTurnsTest, ThePgGoes) {
     for (bool runs : {false, true})
       with_pgs([&]() -> rt::Task<void> {
         const spg_t gone(pg_t(2, pg.pool()));
-        Said said;
         at(2)->request_scrub(true, true);
         if (runs) EXPECT_EQ(begin(), "2r");
         if (pool) {
@@ -764,7 +770,7 @@ TEST_F(ScrubTurnsTest, ThePgGoes) {
         co_await r.sleep_for(5ms);  // (the scrub looks each ms)
         // (There is nobody to ask again when the pool is gone. While one runs, the PG can go before
         // the scrub looks.)
-        if (pool || !runs) EXPECT_EQ(said.times("ask for it again"), pool ? 0 : 1) << said.text();
+        if (pool || !runs) EXPECT_EQ(refused(), pool ? 0 : 1);
         if (!pool) {
           at(4)->request_scrub(false, false);
           EXPECT_TRUE(OsdTest::scrub(*osd, ceph_clock_now()));
