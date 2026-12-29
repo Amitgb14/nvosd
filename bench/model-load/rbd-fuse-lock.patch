@@ -1,0 +1,28 @@
+--- a/src/rbd_fuse/rbd-fuse.cc
++++ b/src/rbd_fuse/rbd-fuse.cc
+@@ -276,12 +276,11 @@
+ 		return 0;
+ 	}
+ 
+-	if (!in_opendir) {
+-		readdir_lock.lock();
++	readdir_lock.lock();
++	if (!in_opendir)
+ 		enumerate_images(&rbd_image_data);
+-		readdir_lock.unlock();
+-	}
+ 	fd = open_rbd_image(path + 1);
++	readdir_lock.unlock();
+ 	if (fd < 0)
+ 		return -ENOENT;
+ 
+@@ -313,8 +312,8 @@
+ 
+ 	readdir_lock.lock();
+ 	enumerate_images(&rbd_image_data);
+-	readdir_lock.unlock();
+ 	fd = open_rbd_image(path + 1);
++	readdir_lock.unlock();
+ 	if (fd < 0)
+ 		return -ENOENT;
+ 
