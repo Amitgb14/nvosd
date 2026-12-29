@@ -98,7 +98,9 @@ struct StoreOptions {
   int64_t bad_read_at_open = -1;
   // For tests: called before each write of the store, but for repairs, with what
   // it is and its size: so many bytes of it get to the disk. Fewer, as at a power
-  // cut: the store is not told.
+  // cut: the store is not told. kInFlight: it stays under way while others go on;
+  // asked again and again with a size of 0, until the answer is another.
+  static constexpr uint64_t kInFlight = UINT64_MAX;
   enum class Write { kCommit, kInline, kPages, kBits, kHead };  // (all but the first: a checkpoint's)
   std::function<uint64_t(Write, uint64_t)> cut_write = {};
   // For tests: asked before each write of a checkpoint's pages and bitmap, which

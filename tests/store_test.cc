@@ -6829,12 +6829,15 @@ TEST_F(StoreTest, FailedWriteWhileCommitsWait) {
 // The power goes at each write of a checkpoint that commits wait for: each piece
 // of inline data, of the pages, of the bitmap, and the header, once lost and once
 // torn in a sector; and at some of the commits' writes meanwhile. All after it is
-// lost. What was acked is there, nothing in part, and nothing else has changed.
+// lost. And once that write is late: those that the store sends while it is under
+// way get to the disk, and it does not. What was acked is there, nothing in part,
+// and nothing else has changed.
 TEST_F(StoreTest, CutAtEachWriteOfACheckpointThatCommitsWaitFor) {
   opts.idle_ckpt_ms = 0;
   opts.ckpt_at = 0.95;
   opts.inline_max = 4096;
   opts.ckpt_piece = 64 << 10;
+  enum { kLost, kTorn, kLate, kWaiting, kPassed };
   constexpr int kOld = 30;
   constexpr size_t kOldSize = 256 << 10;
   auto pattern = [](int i, size_t n) { return std::string(n, char('a' + i % 26)); };
@@ -6862,28 +6865,36 @@ TEST_F(StoreTest, CutAtEachWriteOfACheckpointThatCommitsWaitFor) {
     });
     opts.ckpt_write_mbps = 200;
     using Write = StoreOptions::Write;
-    std::map<Write, std::array<int, 3>> cuts;  // lost, torn; and with a commit waiting
+    std::map<Write, std::array<int, 5>> cuts;  // lost, torn, late; with a commit waiting; writes that passed a late one
     // (Which write is the 5th of all differs from run to run, but not what the first
     // of a kind is.)
     const Write kinds[] = {Write::kInline, Write::kPages, Write::kBits, Write::kHead, Write::kCommit};
-    for (int k = 0; k < 10; ++k) {
-      const Write kind = kinds[k / 2];
-      const bool torn = k % 2;
+    for (int k = 0; k < 15; ++k) {
+      const Write kind = kinds[k / 3];
+      const int how = k % 3;
       bool ended = false;  // the checkpoint was, before the cut
       for (int at = 0; !ended && !HasFailure(); at += kind == Write::kCommit ? 9 : 1) {
-        SCOPED_TRACE((torn ? "torn: " : "lost: ") + std::to_string(int(kind)) + "." + std::to_string(at));
+        SCOPED_TRACE((how == kTorn ? "torn: " : how == kLost ? "lost: " : "late: ") + std::to_string(int(kind)) + "." + std::to_string(at));
         std::filesystem::copy_file(before, path, std::filesystem::copy_options::overwrite_existing);
         std::vector<int> state(commits, 0);  // 1: sent, 2: acked
-        bool armed = false, cut = false;
-        int writes = 0;
+        bool armed = false, cut = false, late = false;
+        int writes = 0, passed = 0;
+        std::chrono::steady_clock::time_point since;
         Store* store = nullptr;
         opts.cut_write = [&](Write what, uint64_t len) -> uint64_t {
+          if (len == 0 && !cut) return StoreOptions::kInFlight;  // the late one
           if (cut) return 0;
-          if (!armed || what != kind || writes++ < at) return len;
+          passed += late;
+          if (late || !armed || ended || what != kind || writes++ < at) return len;
+          ++cuts[kind][how];
+          cuts[kind][kWaiting] += store->stats().waiting > 0;
+          if (how == kLate) {
+            late = true;
+            since = std::chrono::steady_clock::now();
+            return StoreOptions::kInFlight;
+          }
           cut = true;
-          ++cuts[kind][torn];
-          cuts[kind][2] += store->stats().waiting > 0;
-          return torn ? std::max<uint64_t>(len / 2 / 512, 1) * 512 : 0;
+          return how == kTorn ? std::max<uint64_t>(len / 2 / 512, 1) * 512 : 0;
         };
         run([&]() -> rt::Task<void> {
           auto s = co_await open();
@@ -6923,7 +6934,11 @@ TEST_F(StoreTest, CutAtEachWriteOfACheckpointThatCommitsWaitFor) {
               }
               wg.done();
             });
-          while (!cut && !ended) co_await rt::Reactor::current().sleep_for(std::chrono::microseconds(100));
+          while (!cut && (!ended || late)) {  // (the late one must not stay so for good)
+            co_await rt::Reactor::current().sleep_for(std::chrono::microseconds(100));
+            if (late && (passed >= 12 || std::chrono::steady_clock::now() - since > std::chrono::milliseconds(3))) cut = true;
+          }
+          cuts[kind][kPassed] += passed;
           co_await wg.wait();
           cut = true;  // dropped without a close
           co_await s->close();
@@ -6957,13 +6972,17 @@ TEST_F(StoreTest, CutAtEachWriteOfACheckpointThatCommitsWaitFor) {
     std::filesystem::remove(before);
     int held = 0;
     for (auto& [kind, n] : cuts) {
-      std::cout << "kind " << int(kind) << ": " << n[0] << " lost, " << n[1] << " torn, " << n[2] << " with a commit waiting" << std::endl;
-      EXPECT_GT(n[0], 0);
-      EXPECT_GT(n[1], 0);
-      if (kind != Write::kCommit) held += n[2];
+      std::cout << "kind " << int(kind) << ": " << n[kLost] << " lost, " << n[kTorn] << " torn, " << n[kLate] << " late and passed by "
+                << n[kPassed] << ", " << n[kWaiting] << " with a commit waiting" << std::endl;
+      EXPECT_GT(n[kLost], 0);
+      EXPECT_GT(n[kTorn], 0);
+      EXPECT_GT(n[kLate], 0);
+      if (kind != Write::kCommit) held += n[kWaiting];
     }
     EXPECT_EQ(cuts.size(), 5u);
-    EXPECT_GT(cuts[Write::kHead][2] + cuts[Write::kBits][2], 0);
+    EXPECT_GT(cuts[Write::kHead][kWaiting] + cuts[Write::kBits][kWaiting], 0);
+    EXPECT_GT(cuts[Write::kCommit][kPassed], 0);
+    EXPECT_GT(cuts[Write::kPages][kPassed], 0);
     EXPECT_GT(held, 5);
   }
 }

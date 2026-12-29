@@ -950,10 +950,23 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     std::memcpy(b.data(), buf, n);
     co_return co_await r.pwrite(fd, b.data(), len, base + off) == long(len) ? 0 : -EIO;
   }
+  rt::Task<uint64_t> let_through(Write what, size_t len) {
+    uint64_t n = opts.cut_write(what, len);
+    while (n == StoreOptions::kInFlight) {
+      co_await r.sleep_for(std::chrono::microseconds(100));
+      n = opts.cut_write(what, 0);
+    }
+    co_return n;
+  }
+  rt::Task<void> held_by_test() {
+    while (opts.hold_ckpt && !failed && opts.hold_ckpt()) co_await r.sleep_for(std::chrono::microseconds(100));
+  }
   rt::Task<int> pwrite_all(const char* buf, size_t len, uint64_t off, Write what) {
     if (!*alive) co_return -EBADF;  // (the file may be another's by now)
-    if (opts.cut_write)
-      if (const size_t n = opts.cut_write(what, len); n < len) co_return co_await cut_short(buf, len, off, n);
+    if (opts.cut_write) {
+      const uint64_t n = co_await let_through(what, len);
+      if (n < len) co_return co_await cut_short(buf, len, off, n);
+    }
     long res = co_await r.pwrite(fd, buf, len, base + off);
     co_return res == long(len) ? 0 : (res < 0 ? int(res) : -EIO);
   }
@@ -961,13 +974,15 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     if (!*alive) co_return -EBADF;
     size_t len = 0;
     for (auto& i : v) len += i.iov_len;
-    if (opts.cut_write)
-      if (const size_t n = opts.cut_write(Write::kCommit, len); n < len) {
+    if (opts.cut_write) {
+      const uint64_t n = co_await let_through(Write::kCommit, len);
+      if (n < len) {
         rt::AlignedBuf b(len, rt::AlignedBuf::Uninit{});
         size_t at = 0;
         for (auto& i : v) std::memcpy(b.data() + std::exchange(at, at + i.iov_len), i.iov_base, i.iov_len);
         co_return co_await cut_short(b.data(), len, off, n);
       }
+    }
     long res = co_await r.pwritev(fd, v.data(), int(v.size()), base + off);
     co_return res == long(len) ? 0 : (res < 0 ? int(res) : -EIO);
   }
