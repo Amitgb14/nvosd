@@ -9079,7 +9079,7 @@ TEST_P(FamiliesTest, OneChangeWritesAFewBlocks) {
   const int n = std::min(100000, int((60 << 20) / (c.len + 20)));
   auto key = [&](int i) {
     std::string k = key_of("d", i / c.alike);
-    k.resize(size_t(c.len) - 13, char('a' + i / c.alike % 26));
+    k.resize(size_t(c.len) - 4, char('a' + i / c.alike % 26));
     return k + key_of("", i % c.alike).substr(2);
   };
   std::mt19937 rng(17);
