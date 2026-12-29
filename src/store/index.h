@@ -212,6 +212,7 @@ class Index : public PageFetcher {
   }
   uint64_t cache_bytes() const { return pages_.bytes() + onodes_.bytes(); }
   uint64_t page_misses() const { return pages_.misses(); }
+  uint64_t blocking_reads() const { return blocking_reads_; }  // the core stood still for them
   // The most blocks the pages of the checkpoints to come can take, for the
   // changes there are and `keys` more, of `bytes` in all. (keys: those that go
   // into the same leaf count as one. See LeafWalk.)
@@ -306,6 +307,7 @@ class Index : public PageFetcher {
     std::list<const ghobject_t*> lru_;  // of them all
   };
 
+  mutable std::atomic<uint64_t> blocking_reads_ = 0;
   uint64_t merge_done_ = 0;  // changes merge() has gone through
   uint64_t merge_blocks_ = 0, merge_most_ = 0, merge_over_ = 0;  // written, said at freeze()
   static PagePtr checked(const PageRef& r, const char* blocks);

@@ -861,6 +861,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   uint64_t log_waits = 0, log_wait_us = 0;  // commits that waited for log space
   int paced = 0;                            // commits waiting now
   uint64_t memory_waits = 0;                // ... for the memory of changes not saved yet
+  uint64_t room_waits = 0, room_wait_us = 0;  // commits, and admit(), that waited for free space
+  uint64_t room_waiting = 0;                  // ... and wait now
   uint64_t last_ckpt_bytes = 0, last_ckpt_us = 0;
   std::vector<std::pair<uint64_t, uint32_t>> new_pages;  // allocated by the checkpoint running
   // Blocks taken for pages to come, and not used yet.
@@ -3040,10 +3042,26 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // takes: two, as the first may have begun before the blocks were freed.
   template <typename Ok>
   rt::Task<int> wait_for_room(Ok ok, bool refuse_closing = false) {
+    struct Timed {  // (one refused at once has not waited)
+      Impl* s;
+      rt::Clock::time_point t0{};
+      void begin() {
+        if (t0 != rt::Clock::time_point{}) return;
+        t0 = rt::Clock::now();
+        ++s->room_waits;
+        ++s->room_waiting;
+      }
+      ~Timed() {
+        if (t0 == rt::Clock::time_point{}) return;
+        --s->room_waiting;
+        s->room_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(rt::Clock::now() - t0).count());
+      }
+    } timed{this};
     for (const uint64_t last = checkpoints + 2; !ok();) {
       const bool frees = !pending_free.empty() || index.frozen() || index.dirty();
       if (limbo.empty() && !(frees && checkpoints < last)) co_return -ENOSPC;
       if (frees && checkpoints < last) start_checkpoint();
+      timed.begin();
       co_await progress.wait_for(progress.value() + 1);
       if (failed) co_return -EIO;
       if (closing && refuse_closing) co_return -ESHUTDOWN;
@@ -5098,6 +5116,10 @@ StoreStats Store::stats() const {
   s.log_waits = m.log_waits;
   s.log_wait_us = m.log_wait_us;
   s.memory_waits = m.memory_waits;
+  s.index_blocking = m.index.blocking_reads();
+  s.waiting = uint64_t(m.paced) + m.room_waiting;
+  s.room_waits = m.room_waits;
+  s.room_wait_us = m.room_wait_us;
   return s;
 }
 

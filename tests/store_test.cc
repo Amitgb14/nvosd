@@ -6406,3 +6406,131 @@ TEST_F(StoreTest, OmapRmRangeInvertedThenClone) {
     co_await s->close();
   });
 }
+
+// New objects as an OSD writes them, by some writers at once, and how long the
+// longest commit took (#116).
+struct NewObjects {
+  Store& s;
+  int next = 0;
+  int rc = 0;               // of the first refused
+  uint64_t longest_us = 0;
+  bool log = false;         // with an entry in the PG log, and an old one trimmed
+  static hobject_t oid(int i) {
+    return hobject_t(object_t("new" + std::to_string(i)), "", CEPH_NOSNAP, uint32_t(i) * 2654435761u, 1, "");
+  }
+  static Txn txn(int i) {
+    Txn t;
+    const hobject_t o = oid(i);
+    ceph::bufferlist data, attr;
+    data.append(std::string(4096, char('a' + i % 26)));
+    attr.append(std::string(280, 'x'));
+    t.write(o, 0, data);
+    t.setattr(o, "_", attr);
+    return t;
+  }
+  rt::Task<void> write(int until, int writers = 16) {
+    rt::WaitGroup wg;
+    wg.add(writers);
+    for (int w = 0; w < writers; ++w)
+      rt::spawn_fn([&]() -> rt::Task<void> {
+        while (next < until && !rc) {
+          const int i = next++;
+          Txn t = txn(i);
+          if (log) {
+            const auto meta = ghobject_t::make_pgmeta(1, 0, shard_id_t::NO_SHARD);
+            char key[32], old[32];
+            std::snprintf(key, sizeof key, "%012d", i);
+            std::snprintf(old, sizeof old, "%012d", i - 100);
+            ceph::bufferlist entry;
+            entry.append(std::string(180, 'l'));
+            t.omap_setkeys(meta, {{key, entry}});
+            t.omap_rmkeys(meta, {old});
+          }
+          const auto t0 = std::chrono::steady_clock::now();
+          const int r = co_await s.commit(std::move(t));
+          if (r < 0) rc = r;
+          longest_us = std::max<uint64_t>(longest_us, std::chrono::duration_cast<std::chrono::microseconds>(
+                                                          std::chrono::steady_clock::now() - t0).count());
+        }
+        wg.done();
+      });
+    co_await wg.wait();
+  }
+};
+
+// What commits, and admit(), wait for is counted: how many, how long, and how many
+// wait now. One that is refused at once has not waited.
+TEST_F(StoreTest, WaitsForFreeSpaceAreCounted) {
+  opts.log_size = 64 << 20;
+  opts.idle_ckpt_ms = 0;
+  opts.ckpt_at = 0.95;
+  bool hold = false;
+  opts.hold_ckpt = [&] { return hold; };
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 128 << 20, opts), 0);
+    auto s = co_await open();
+    auto write = [&](const std::string& name, uint64_t mib) -> rt::Task<int> {
+      Txn t;
+      t.write(obj(name), 0, bl(std::string(mib << 20, 'w')));
+      co_return co_await s->commit(std::move(t));
+    };
+    EXPECT_EQ(co_await write("a", 30), 0);
+    co_await s->checkpoint();
+    EXPECT_EQ(co_await write("much", 200), -ENOSPC);  // more than the store has
+    EXPECT_EQ(s->stats().room_waits, 0u);
+    Txn t;
+    t.remove(obj("a"));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);  // free after the next checkpoint
+    hold = true;
+    int first = 1, second = 1, third = 1;
+    store::Need need;
+    need.blocks = (45 << 20) / 4096;
+    need.keys = 1;
+    rt::WaitGroup wg;
+    wg.add(3);
+    rt::spawn_fn([&]() -> rt::Task<void> { first = co_await write("b", 45); wg.done(); });
+    rt::spawn_fn([&]() -> rt::Task<void> { second = co_await write("c", 1); wg.done(); });  // behind it
+    rt::spawn_fn([&]() -> rt::Task<void> { third = co_await s->admit(need); wg.done(); });
+    co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(30));
+    auto st = s->stats();
+    EXPECT_EQ(st.waiting, 2u);  // the first commit, and admit()
+    EXPECT_EQ(st.room_waits, 2u);
+    EXPECT_EQ(st.room_wait_us, 0u);  // counted at its end
+    hold = false;
+    co_await wg.wait();
+    st = s->stats();
+    EXPECT_EQ(first, 0);
+    EXPECT_EQ(second, 0);
+    EXPECT_TRUE(third == 0 || third == -ENOSPC) << third;
+    EXPECT_EQ(st.waiting, 0u);
+    EXPECT_EQ(st.room_waits, 2u);
+    EXPECT_GE(st.room_wait_us, 2 * 29000u);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// Pages of the index that are read while the core stands still are counted, and
+// those that it reads without are not.
+TEST_F(StoreTest, BlockingReadsOfTheIndexAreCounted) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 128 << 20, opts), 0);
+    auto s = co_await open();
+    for (int i = 0; i < 3000; ++i) {
+      Txn t;
+      t.setattr(NewObjects::oid(i), "a", bl(std::string(500, 'a')));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    co_await s->close();
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    const uint64_t before = s->stats().index_blocking;
+    for (int i = 0; i < 1500; i += 100) co_await s->read_index([&] { EXPECT_TRUE(s->lookup(NewObjects::oid(i))); });
+    EXPECT_EQ(s->stats().index_blocking, before);
+    EXPECT_GT(s->stats().index_misses, 0u);
+    for (int i = 1500; i < 3000; ++i) EXPECT_TRUE(s->lookup(NewObjects::oid(i)));
+    EXPECT_GT(s->stats().index_blocking, before);
+    co_await s->close();
+  });
+}

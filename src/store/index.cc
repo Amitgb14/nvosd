@@ -247,6 +247,7 @@ PagePtr Index::checked(const PageRef& r, const char* blocks) {
 }
 
 PagePtr Index::read_page_now(const PageRef& r, int* rc) const {
+  ++blocking_reads_;
   rt::AlignedBuf b(uint64_t(r.blocks()) * kPageBlock, rt::AlignedBuf::Uninit{});
   for (uint32_t tries = 0;; ++tries) {
     PagePtr p;

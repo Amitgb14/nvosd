@@ -400,6 +400,7 @@ struct StoreStats {
   uint64_t index_memory = 0;   // what it takes in memory: changes and caches
   uint64_t index_changes = 0;  // the changes alone
   uint64_t index_misses = 0;   // pages that were not in memory
+  uint64_t index_blocking = 0;  // ... and read while the core stood still
   uint64_t small_chunks = 0, large_chunks = 0, free_chunks = 0;  // 4 MiB allocation areas
   uint64_t alloc_full_scans = 0;  // searches of all free space that found no run long enough
   uint64_t read_buf_allocs = 0;   // large read buffers allocated (not reused)
@@ -420,6 +421,8 @@ struct StoreStats {
   uint64_t split_moves = 0;   // and inline writes, when a checkpoint moved them
   uint64_t log_waits = 0, log_wait_us = 0;  // commits that waited for a checkpoint, and how long
   uint64_t memory_waits = 0;                // ... as the changes took too much memory
+  uint64_t waiting = 0;  // that wait for any of this now (of commits one: the others are behind it)
+  uint64_t room_waits = 0, room_wait_us = 0;  // transactions that waited for free space, and how long
 
   double fullness = 0;                      // Store::fullness()
   uint64_t ckpt_over = 0;  // blocks a checkpoint took past what was kept for it: a bug

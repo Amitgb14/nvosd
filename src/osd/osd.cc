@@ -45,6 +45,7 @@
 #include "osd/push.h"
 #include "osd/reply_size.h"
 #include "osd/short_note.h"
+#include "osd/store_waits.h"
 #include "store/ceph_txn.h"
 #include "store/staged.h"
 
@@ -1116,9 +1117,14 @@ void Osd::send_full_state(double used, bool room, nvosd::FullReport* report) {
 rt::Task<void> Osd::pg_summary_loop() {
   std::string last;
   uint64_t lat_ticks = 0;
+  StoreWaits waits;
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(3));
     recovery_turns_.end_old();
+    if (store_)
+      if (auto w = waits.report(store_->stats(), std::chrono::steady_clock::now()); !w.empty())
+        std::cerr << "osd." << cfg_.whoami << (sh_.nshards > 1 ? "/" + std::to_string(shard_) : std::string()) << ": "
+                  << w << std::endl;
     std::map<std::string, int> states;
     int replicas = 0;
     for (auto& [id, pg] : pgs_) {
@@ -1217,7 +1223,8 @@ rt::Task<void> Osd::pg_summary_loop() {
         std::cerr << "  store: " << st.checkpoints << " checkpoints, last " << st.last_ckpt_bytes / 1024
                   << " KiB in " << st.last_ckpt_us / 1000 << " ms; log " << st.log_used / 1048576
                   << " of " << st.log_size / 1048576 << " MiB; " << st.log_waits
-                  << " commits waited for log space, " << st.log_wait_us / 1000 << " ms in all\n";
+                  << " commits waited for log space, " << st.log_wait_us / 1000 << " ms in all; "
+                  << st.room_waits << " for free space, " << st.room_wait_us / 1000 << " ms\n";
         std::cerr << "  cache: " << st.cache_hits << " hits, " << st.cache_misses << " misses, "
                   << st.cache_bytes / 1048576 << " MiB held\n";
         std::cerr << "  index: " << st.index_bytes / 1048576 << " MiB on disk, "
