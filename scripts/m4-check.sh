@@ -215,6 +215,19 @@ print(sum(1 for p in d if p["last_deep_scrub_stamp"][:19] < sys.argv[1] or "scru
   done
   return 1
 }
+# An operator hears of it: the cluster log has the object and the sum, health the PG.
+told_of_damage() {  # PG ERRORS OSD OBJECT
+  local log
+  for _ in $(seq 30); do
+    log=$(c log last 1000 error cluster)
+    grep -qF "$1 deep-scrub $2 errors" <<<"$log" && grep -F "$1 shard osd.$3 " <<<"$log" | grep -qF ":$4:" &&
+      c health detail | grep -qE "pg $1 is .*inconsistent" && return 0
+    sleep 1
+  done
+  grep -F "$1 " <<<"$log" | tail -n 5
+  c health detail | grep -F "$1" | head -n 5
+  return 1
+}
 scrub_errors() {
   c pg ls-by-pool $POOL -f json | python3 -I -c '
 import json,sys
@@ -450,6 +463,8 @@ if [[ $WHAT == all || $WHAT == scrub ]]; then
   read -r e i < <(scrub_errors)
   [[ $e == 5 && $i == 1 ]] || fail "deep scrub found $e errors in $i PGs (want 5 in 1)"
   ok "deep scrub found the 5 damaged copies on osd.$rep"
+  told_of_damage "$pg" 5 "$rep" "${victims[4]}" || fail "the damage is not in the cluster log, or not in health"
+  ok "the cluster log and health detail tell of it"
   scrub_pool repair || fail "repair did not finish"
   scrub_pool || fail "deep scrub after repair did not finish"
   read -r e i < <(scrub_errors)

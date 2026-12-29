@@ -76,7 +76,8 @@ OsdStats& OsdStats::operator+=(const OsdStats& o) {
 }
 
 OsdShared::OsdShared(CephContext* cct, OsdConfig c, unsigned n)
-    : cct(cct), cfg(std::move(c)), nshards(n), client_budget(n), shards(n, nullptr), reports(n), helper(cfg.cpus) {
+    : cct(cct), cfg(std::move(c)), nshards(n), client_budget(n), shards(n, nullptr), reports(n),
+      cluster_log(cct->_conf->name, cfg.whoami, cfg.public_addrs), helper(cfg.cpus) {
   perf_osd = build_osd_logger(cct);
   perf_rs = build_recoverystate_perf(cct);
   // Ceph's class plugins: osd_class_dir, else the Ceph build tree we
@@ -105,6 +106,7 @@ int OsdShared::start_mon(rt::Reactor& core0, std::string* err) {
   mon->on_session = [this] {
     if (!shards.empty() && shards[0]) shards[0]->on_mon_session();
   };
+  mon->on_log_ack = [this](uint64_t seq) { cluster_log.acked(seq); };
   if (int r = mon->start(30, err); r < 0) return r;
   {
     std::lock_guard l(mon_lock);
@@ -127,6 +129,7 @@ int OsdShared::start_mon(rt::Reactor& core0, std::string* err) {
 void OsdShared::end_mon() {
   {
     std::lock_guard l(mon_lock);
+    if (mon_up) send_clog(*mon_up);  // (what the cores said while they stopped)
     mon_up = nullptr;
   }
   mon->shutdown();
@@ -168,18 +171,17 @@ void OsdShared::watch(std::vector<const rt::IoSign*> cores) {
 }
 
 void OsdShared::clog(clog_type prio, const std::string& text) {
+  cluster_log.add(prio, text, true, rt::Clock::now());
   std::lock_guard l(mon_lock);
-  if (!mon_up) return;
-  LogEntry e;
-  e.name = cct->_conf->name;
-  e.rank = entity_name_t::OSD(cfg.whoami);
-  e.addrs = cfg.public_addrs;
-  e.stamp = ceph_clock_now();
-  e.seq = ++clog_seq;
-  e.prio = prio;
-  e.msg = text;
-  e.channel = CLOG_CHANNEL_CLUSTER;
-  mon_up->send(new MLog(mon_up->fsid(), std::deque<LogEntry>{std::move(e)}));
+  if (mon_up) send_clog(*mon_up);
+}
+
+void OsdShared::send_clog(MonSession& to) {
+  for (;;) {
+    auto entries = cluster_log.take(rt::Clock::now());
+    if (entries.empty()) return;
+    to.send(new MLog(to.fsid(), std::move(entries)));
+  }
 }
 
 Osd::Osd(OsdShared& sh, unsigned shard, rt::Reactor& reactor)
@@ -406,7 +408,7 @@ void Osd::report_mixed(pg_t pgid, int peer) {
     << " (not nvosd), which is not supported: it waits, with its data untouched, until its "
     << "pool's CRUSH rule takes OSDs of one kind only (the kind that has the data)";
   std::cerr << s.str() << std::endl;
-  sh_.clog(CLOG_ERROR, s.str());
+  sh_.cluster_log.add(CLOG_ERROR, s.str(), false, now);
 }
 
 void Osd::send_to_mon(Message* m) { mon_->send(m); }
@@ -427,6 +429,7 @@ void Osd::set_hb_peers(uint64_t owner, std::set<int> peers) {
 // As ceph-osd's ms_handle_connect(). (MonClient does it for subscriptions, and
 // boot_loop(), ask_full() and catch_up() ask again by themselves.)
 void Osd::on_mon_session() {
+  sh_.cluster_log.new_session();
   if (stopping_ || !mon_ || !map_) return;
   pg_temp_dirty_ = true;
   send_pg_temp();
@@ -1064,6 +1067,7 @@ rt::Task<void> Osd::stats_loop() {
   nvosd::FullReport full_report;
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(1));
+    if (mon_ && !stopping_) sh_.send_clog(*mon_);
     if (!up_ || stopping_) continue;
     ++seq;
     auto m = ceph::make_message<MPGStats>(mon_->fsid(), map_->get_epoch());

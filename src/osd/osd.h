@@ -33,6 +33,7 @@
 #include "net/msgr2.h"
 #include "osd/backoff.h"
 #include "osd/boot_state.h"
+#include "osd/cluster_log.h"
 #include "osd/OSDMap.h"
 #include "osd/boot_retry.h"
 #include "osd/dropped.h"
@@ -106,7 +107,11 @@ struct OsdShared {
   static HealthWatch::Env watch_alone(CephContext* cct, int whoami);
   // Before the monitor session goes.
   void end_mon();
-  void clog(clog_type prio, const std::string& text);  // any thread
+  // For threads that are not cores: sent at once, with all that waits, also if core 0 hangs.
+  // A core uses cluster_log.
+  void clog(clog_type prio, const std::string& text);
+  // What waits in cluster_log. Core 0, every second, with its own session.
+  void send_clog(MonSession& to);
 
   // The core that owns a PG (the same on every OSD with as many cores).
   unsigned shard_of(spg_t pgid) const { return shard_of(pgid.pgid); }
@@ -157,7 +162,8 @@ struct OsdShared {
   std::mutex clients_lock;
   std::unordered_map<uint64_t, std::weak_ptr<net::Msgr2Conn>> clients;
   std::atomic<uint64_t> reads_repaired{0};  // objects written again for a client's read
-  std::atomic<uint64_t> clog_seq{0};  // of our entries in the cluster log
+  ClusterLog cluster_log;                   // thread-safe
+  ClogSink clog_sink{cluster_log, false}, clog_results{cluster_log, true};
   // A core dropped a write for want of room: the clients wait for the full flag
   // to come and go, so the monitors must hear of it, also if there is room again
   // by the next report.
@@ -289,6 +295,8 @@ class Osd {
   // those of a chunk that is scrubbed.
   void pg_readable(spg_t pgid);
   void object_readable(spg_t pgid, const hobject_t& oid);
+  // result: of a longer work, as the sum of a scrub: never left out for the messages before it.
+  ClogSink& clog_sink(bool result = false) { return result ? sh_.clog_results : sh_.clog_sink; }
   void chunk_scrubbed(spg_t pgid, const hobject_t& begin, const hobject_t& end);
   // Ask the monitors to raise our up_thru to want (MOSDAlive).
   void send_alive(epoch_t want);

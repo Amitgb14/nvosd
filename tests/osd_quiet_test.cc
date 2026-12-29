@@ -2,11 +2,13 @@
 // snapshot trimming, and recovery and backfill to an OSD that only this test plays.
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <functional>
 #include <map>
 #include <memory>
 
 #include "global/global_init.h"
+#include "messages/MLog.h"
 #include "messages/MOSDOp.h"
 #include "messages/MOSDPGPushReply.h"
 #include "messages/MOSDPGScan.h"
@@ -32,12 +34,29 @@ struct OsdTest {
     o.dispatch_op(std::move(c), std::move(m));
   }
   static net::Msgr2Server& server(Osd& o) { return *o.server_; }
+  static void new_session(Osd& o) { o.on_mon_session(); }
   static void trim(Osd& o) { rt::spawn(o.snap_trim_loop()); }
 };
 
 namespace {
 
 constexpr int kOsds = 3;
+
+// The monitors, as far as the cluster log goes: they get it, and nobody else is there.
+struct LogMon : MonSession {
+  using MonSession::MonSession;
+  void send(Message* m) override {
+    ceph::ref_t<Message> ref(m, false);
+    if (m->get_type() != MSG_LOG) return;
+    for (auto& e : ceph::ref_cast<MLog>(ref)->entries) entries.push_back(e);
+  }
+  int count(const std::string& what, clog_type prio) const {
+    return std::count_if(entries.begin(), entries.end(), [&](auto& e) {
+      return e.prio == prio && e.msg.find(what) != std::string::npos;
+    });
+  }
+  std::vector<LogEntry> entries;
+};
 
 class QuietTest : public ::testing::Test {
  protected:
@@ -68,8 +87,10 @@ class QuietTest : public ::testing::Test {
     rt::spawn_fn([&]() -> rt::Task<void> {
       EXPECT_EQ(co_await store::Store::mkfs(cfg.store_path, 64 << 20, cfg.store_opts), 0);
       auto shared = std::make_unique<OsdShared>(g_ctx.get(), cfg, 1);
-      shared->mon = std::make_unique<MonSession>(g_ctx.get(), 0, cfg.public_addrs, r,
+      auto monitors = std::make_unique<LogMon>(g_ctx.get(), 0, cfg.public_addrs, r,
                                                 [](ceph::ref_t<Message>) {});
+      mon = monitors.get();
+      shared->mon = std::move(monitors);
       auto o = std::make_unique<Osd>(*shared, 0, r);
       shared->shards[0] = o.get();
       osd = o.get();
@@ -283,6 +304,7 @@ class QuietTest : public ::testing::Test {
   Osd* osd = nullptr;
   std::vector<std::pair<std::unique_ptr<OsdShared>, std::unique_ptr<Osd>>> gone;
   std::shared_ptr<net::Msgr2Conn> conn;
+  LogMon* mon = nullptr;
   size_t at_start = 0;  // sent() when recovery or backfill could begin
   int peer_end = -1, tid = 0, tried = 0;
   std::vector<hobject_t> names;
@@ -347,6 +369,37 @@ TEST_F(QuietTest, ScrubGivenUp) {
     flags(both);
     EXPECT_TRUE(co_await scrub_ends());
     EXPECT_GT(scrubbed(), before);
+  });
+}
+
+// ---- the cluster log
+
+// A deep scrub finds an object that cannot be read: the monitors hear of the object and of the sum.
+TEST_F(QuietTest, DamageIsInTheClusterLog) {
+  run(1, [&]() -> rt::Task<void> {
+    for (int i = 0; i < 3; ++i) co_await write(i);
+    osd->store().inject_data_error(name(1), store::Store::ReadFault::kError);
+    the_pg()->request_scrub(true, false);
+    const std::string id = stringify(pg);
+    EXPECT_TRUE(co_await until([&] { return mon->count("deep-scrub 1 errors", CLOG_ERROR) > 0; }, 10s));
+    EXPECT_EQ(mon->count(id + " shard osd.0 " + stringify(name(1)), CLOG_ERROR), 1);
+    EXPECT_EQ(mon->count(id + " deep-scrub 1 errors", CLOG_ERROR), 1);
+    EXPECT_EQ(mon->count(stringify(name(0)), CLOG_ERROR), 0);
+  });
+}
+
+// What each PG says goes there with its priority; what was not acked goes again in a new session.
+TEST_F(QuietTest, ThePgsMessages) {
+  run(1, [&]() -> rt::Task<void> {
+    the_pg()->get_clog_error() << "an error " << 1;
+    the_pg()->get_clog_info() << "an info";
+    the_pg()->get_clog_debug() << "a small one";
+    EXPECT_EQ(mon->count("an error 1", CLOG_ERROR), 0);  // the core does not send it itself
+    EXPECT_TRUE(co_await until([&] { return mon->count("an error 1", CLOG_ERROR) == 1; }));
+    EXPECT_EQ(mon->count("an info", CLOG_INFO), 1);
+    EXPECT_EQ(mon->count("a small one", CLOG_DEBUG), 1);
+    OsdTest::new_session(*osd);
+    EXPECT_TRUE(co_await until([&] { return mon->count("an error 1", CLOG_ERROR) == 2; }));
   });
 }
 

@@ -66,6 +66,10 @@ class MonSession : public Dispatcher {
   // lost. Set before start().
   std::function<void()> on_session;
 
+  // On a thread of the messenger: the monitors have our messages for the cluster log up to this
+  // one. Set before start().
+  std::function<void(uint64_t seq)> on_log_ack;
+
   // PG and OSD stats for the mgr: the reactor publishes a snapshot, the
   // MgrClient (on Ceph's threads) reports the latest one.
   void set_stats(ceph::ref_t<MPGStats> snapshot);

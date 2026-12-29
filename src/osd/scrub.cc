@@ -364,7 +364,7 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair, bool asked) {
             << ": " << objects << " objects, " << errors << " errors"
             << (repair ? repair_result(fixed, later) : "") << std::endl;
   if (errors)
-    get_clog_error() << pgid_ << (deep ? " deep-scrub " : " scrub ") << errors << " errors"
+    OstreamTemp(CLOG_ERROR, &osd_.clog_sink(true)) << pgid_ << (deep ? " deep-scrub " : " scrub ") << errors << " errors"
                      << (repair ? repair_result(fixed, later) : "");
 }
 

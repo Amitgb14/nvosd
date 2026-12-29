@@ -3,6 +3,7 @@
 #include "auth/RotatingKeyRing.h"
 #include "common/Cond.h"
 #include "common/errno.h"
+#include "messages/MLogAck.h"
 #include "messages/MOSDMarkMeDown.h"
 #include "messages/MOSDPGCreate2.h"
 #include "msg/async/AsyncMessenger.h"
@@ -46,7 +47,6 @@ int MonSession::start(double timeout, std::string* err) {
   msgr_->set_default_policy(Messenger::Policy::lossy_client(0));
   monc_.set_messenger(msgr_.get());
   msgr_->add_dispatcher_tail(&mgrc_);
-  msgr_->add_dispatcher_tail(this);
   msgr_->start();
   started_ = true;
   monc_.set_want_keys(CEPH_ENTITY_TYPE_MON | CEPH_ENTITY_TYPE_OSD | CEPH_ENTITY_TYPE_MGR);
@@ -54,6 +54,8 @@ int MonSession::start(double timeout, std::string* err) {
     *err = "monclient init: " + cpp_strerror(r);
     return r;
   }
+  // Before MonClient, which keeps the answers to log messages for itself. (Nothing is connected yet.)
+  msgr_->add_dispatcher_head(this, Dispatcher::PRIORITY_HIGH);
   if (int r = monc_.authenticate(timeout); r < 0) {
     *err = "authentication with the monitors failed: " + cpp_strerror(r);
     return r;
@@ -140,6 +142,9 @@ void MonSession::ms_handle_connect(Connection* c) {
 
 bool MonSession::ms_dispatch(Message* m) {
   switch (m->get_type()) {
+    case MSG_LOGACK:
+      if (on_log_ack) on_log_ack(static_cast<MLogAck*>(m)->last);
+      return false;  // (MonClient lets go of it)
     case CEPH_MSG_OSD_MAP:
     case MSG_OSD_PG_CREATE2:
     case MSG_OSD_SCRUB2:

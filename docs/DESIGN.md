@@ -941,6 +941,14 @@ fit.
   - `nosnaptrim`: clones stay, and the snapshot is not marked purged.
   - Only the two for scrub exist for a pool. Not shown, with or without the flag: the PG
     states `snaptrim` and `snaptrim_wait`.
+- **The cluster log** (`osd/cluster_log.h`): what a PG says of damaged, unreadable and unfound
+  objects, and what the OSD says of itself, goes to the monitors as in `ceph-osd` (`ceph -w`,
+  `ceph log last`), and warnings and errors also to the OSD's own log. A core only queues its
+  message; core 0 sends them once a second. They are kept until the monitors have them, also
+  while there is no session, 1000 at most.
+  - At most 100 at once and then ten a second, for warnings and errors, and as many of the
+    others. The sum of a scrub is sent all the same. What is left out is counted, and the
+    count is in the cluster log.
 - Ack only after **all** replicas in the acting set are durable (Ceph's
   rule). No quorum acks: they break the PG log guarantees.
 - Later (M5), without changing the on-disk format:
