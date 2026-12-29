@@ -861,21 +861,25 @@ TEST_P(PromiseTest, OwnClientsLeaveTheRoom) {
       primaries[p].told(0, room_to_result(share), now);
     }
     bool stop = false;
-    int own = 0;
+    int own = 0, committing = 0;
     rt::WaitGroup clients, sent;
     auto leave = [&] { return nvosd::osd::leave_free(*s, 0.97, c.pgs, promises.sum(now)); };
     const int kClients = c.pushes ? 0 : 32, kPushes = c.pushes ? 8 : 0;
     clients.add(kClients + kPushes);
+    std::vector<int> looks(kClients + kPushes);  // of each, for room
     for (int k = 0; k < kPushes; ++k)
       rt::spawn_fn([&, k]() -> rt::Task<void> {
         for (int n = 0; !stop;) {
           // As PG::apply_pushes() does.
           ceph::os::Transaction last = push("p" + std::to_string(k) + "." + std::to_string(n), *s);
           const int rc = co_await nvosd::osd::room_for_push(*s, last, leave, [] { return true; }, std::chrono::milliseconds(0));
+          ++looks[k];
           if (rc == 0) {
             store::Txn t;
             EXPECT_EQ(store::from_ceph(last, &t, nullptr), 0);
+            ++committing;
             EXPECT_EQ(co_await s->commit(std::move(t)), 0) << "a push";
+            --committing;
             ++own;
             ++n;
           } else {
@@ -886,18 +890,21 @@ TEST_P(PromiseTest, OwnClientsLeaveTheRoom) {
         clients.done();
       });
     for (int k = 0; k < kClients; ++k)
-      rt::spawn_fn([&]() -> rt::Task<void> {
+      rt::spawn_fn([&, k]() -> rt::Task<void> {
         std::optional<Room::Time> until;
         while (!stop) {
           store::Txn t = write(4 * kMiB);
           const store::Need need = co_await s->need(t);
           const int rc = co_await nvosd::osd::own_room(*s, need, leave, now, &until,
                                                        [&](auto) { return r.sleep_for(std::chrono::milliseconds(1)); });
+          ++looks[k];
           if (rc == -EAGAIN) continue;
           until.reset();
           if (rc == 0) {
             t.need = need;
+            ++committing;
             EXPECT_EQ(co_await s->commit(std::move(t)), 0) << "one of its own";
+            --committing;
             ++own;
           } else {
             EXPECT_EQ(rc, -ENOSPC);
@@ -906,11 +913,22 @@ TEST_P(PromiseTest, OwnClientsLeaveTheRoom) {
         }
         clients.done();
       });
-    // Until no more go in.
+    // Until no more go in: each has looked again, twice (the first may have begun before), and none
+    // is on its way. (Not by the time alone: on a busy disk the first ones can take longer than any
+    // wait here.) The minute is without any that goes in.
     auto settled = [&]() -> rt::Task<void> {
-      for (int last = -1; last != own;) {
-        last = own;
+      auto end = rt::Clock::now() + std::chrono::seconds(60);
+      for (bool more = true; more;) {
+        const int went = own;
+        const auto looked = looks;
         co_await r.sleep_for(std::chrono::milliseconds(200));
+        more = own != went || committing;
+        for (size_t k = 0; k < looks.size(); ++k) more |= looks[k] - looked[k] < 2;
+        if (own != went) end = rt::Clock::now() + std::chrono::seconds(60);
+        if (more && rt::Clock::now() > end) {
+          ADD_FAILURE() << "they neither go in nor stop";
+          co_return;
+        }
       }
     };
     co_await settled();

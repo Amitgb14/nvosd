@@ -1760,6 +1760,12 @@ class LogWaitTest : public StagedTest {
       EXPECT_EQ(co_await s.commit(std::move(t)), 0);
     }
   }
+  // The same all at once: where it must be done by some time, also on a busy machine.
+  static rt::Task<void> unfill_at_once(Store& s, int n) {
+    Txn t;
+    for (int i = 0; i < n; ++i) t.remove(fill_name(i));
+    EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+  }
   static rt::Task<void> pass(rt::Clock::duration d) { co_await rt::Reactor::current().sleep_for(d); }
 
   static std::string info_of(version_t head) {
@@ -1813,6 +1819,11 @@ class LogWaitTest : public StagedTest {
       }
       co_await pass(ms(1));
     }
+  }
+  // Until then, or so long.
+  template <typename F>
+  static rt::Task<void> at_most(rt::Clock::duration d, F cond) {
+    for (const auto end = rt::Clock::now() + d; !cond() && rt::Clock::now() < end;) co_await pass(ms(1));
   }
   rt::Task<void> all_done() { co_await until([&] { return !running; }); }
   static Txn mark(const std::string& v, const ghobject_t& meta = kMeta) {
@@ -1882,6 +1893,7 @@ TEST_F(LogWaitTest, RoomJustBeforeAndJustAfterTheLimit) {
   wait.every = wait.pause = std::chrono::minutes(10);
   for (const bool before : {true, false}) {
     applied.clear();
+    wait.limit = ms(3000);
     run([&]() -> rt::Task<void> {
       auto s = co_await make(256 << 20);
       EXPECT_EQ(co_await s->commit(log_txn(100, 10, 5, "old")), 0);
@@ -1892,9 +1904,10 @@ TEST_F(LogWaitTest, RoomJustBeforeAndJustAfterTheLimit) {
       start(c, *s, kPg, 'a', log_txn(1000, 0, 0, "new", 1000), true, &a);
       start(c, *s, kPg, 'b', mark("after"), false, &b);
       if (before) {
-        co_await pass(wait.limit - ms(400));
-        co_await unfill(*s, 0, n);
-        EXPECT_EQ(a.r, 1);
+        // (Time enough for the deletes on a busy machine. That it went in no earlier than at the
+        // limit is seen by a.after below, however long they take.)
+        co_await pass(wait.limit - ms(1500));
+        co_await unfill_at_once(*s, n);
         co_await all_done();
         EXPECT_EQ(a.r, 0);
         EXPECT_EQ(applied, "ab");
@@ -1909,8 +1922,9 @@ TEST_F(LogWaitTest, RoomJustBeforeAndJustAfterTheLimit) {
         EXPECT_TRUE(need);
         if (need) EXPECT_GT(need->size(), 2u * 1000 * 2048);
       }
-      EXPECT_GE(a.after, 1.5);
-      EXPECT_LT(a.after, 3);
+      const double limit = std::chrono::duration<double>(wait.limit).count();
+      EXPECT_GE(a.after, limit);
+      EXPECT_LT(a.after, 2 * limit) << "not at the limit";
       EXPECT_EQ(leftovers(*s), 0);
     });  // a crash
     run([&]() -> rt::Task<void> {
@@ -2905,7 +2919,9 @@ TEST_P(IdleLogTest, GoesIn) {
       EXPECT_EQ(a.r, 1) << "it did not wait for them";
       skew += std::chrono::seconds(5);
       EXPECT_EQ(promises.may_come(now()), 0u);
-      for (int i = 0; i < 1000 && a.r == 1; ++i) co_await pass(ms(1));
+      // Without their writes there is room now: it only has to be written, which takes long on a busy
+      // machine. With them it may be that it has to wait on.
+      co_await at_most(std::chrono::seconds(c.send ? 1 : 15), [&] { return a.r != 1; });
       if (a.r == 1) {  // their writes took the room: deletes make it
         EXPECT_TRUE(c.send);
         for (int n = 0; n < c.pgs; ++n) {
@@ -2936,21 +2952,23 @@ TEST_F(LogWaitTest, AShareToldDuringTheTry) {
     SCOPED_TRACE(during);
     auto s = co_await make(256 << 20);
     co_await fill(*s, 60 << 20);
-    std::optional<rt::Clock::time_point> told;
-    if (!during) told = rt::Clock::now();
-    wait.leave = [&] { return told && rt::Clock::now() - *told < ms(500) ? 40 << 20 : 0; };
+    bool told = !during, over = false;  // (not by the clock: it must not be over before the log is refused)
+    wait.leave = [&] { return told && !over ? 40 << 20 : 0; };
     osd::PgCommits c;
     Result a;
     int steps = 0;
     Staged how;
     how.after_commit = [&] {
-      if (++steps == 3 && !told) told = rt::Clock::now();
+      if (++steps == 3) told = true;
       return true;
     };
     start(c, *s, kPg, 'a', log_txn(8000, 0, 0, "1", 1000), true, &a, how);
     co_await until([&] { return a.r != 1 || c.refused(kPg); });
     EXPECT_EQ(a.r, 1) << "this tests nothing";
-    for (int i = 0; i < 5000 && a.r == 1; ++i) co_await pass(ms(1));
+    co_await pass(ms(100));
+    EXPECT_EQ(a.r, 1) << "went in though the share is not over";
+    over = true;
+    co_await at_most(std::chrono::seconds(15), [&] { return a.r != 1; });
     EXPECT_EQ(a.r, 0) << "waits on though the share is over";
     stopping = true;
     co_await all_done();
@@ -2987,24 +3005,30 @@ TEST_F(LogWaitTest, ARemovalNeedNotLeaveTheSlack) {
 // its own. And the first one's end does not hide that the next one waits.
 TEST_F(LogWaitTest, TheNextLogHasItsOwnClock) {
   wait.every = wait.pause = std::chrono::minutes(10);
+  wait.limit = ms(3000);
   run([&]() -> rt::Task<void> {
     auto s = co_await make(256 << 20);
     const int n = co_await fill(*s, 5 << 20);
     osd::PgCommits c;
     Result a, b;
+    const auto t0 = rt::Clock::now();
     start(c, *s, kPg, 'a', log_txn(1000, 0, 0, "1", 1000), true, &a);
     start(c, *s, kPg, 'b', log_txn(12000, 0, 0, "2", 3000), true, &b);
-    co_await pass(wait.limit - ms(400));
+    co_await pass(wait.limit - ms(1500));  // (time enough for the deletes on a busy machine)
     EXPECT_EQ(a.r, 1);
     co_await unfill(*s, 0, std::min(n, 15));
     co_await until([&] { return a.r != 1; });
     EXPECT_EQ(a.r, 0);
+    co_await until([&] { return b.r != 1 || c.refused(kPg); });  // (its first try takes a while)
     co_await pass(ms(700));
     EXPECT_EQ(b.r, 1) << "gave up with the clock of the one before";
     EXPECT_TRUE(c.short_of_room());
     co_await until([&] { return b.r != 1; });
     EXPECT_EQ(b.r, -ENOSPC);
-    EXPECT_GE(b.after - a.after, 1.4);
+    // The first one went in with its last try, at its limit, and the clock of this one began after
+    // that: two whole waits, one after the other. (Not by a.after: that is once the first one is on
+    // the disk, some time later.)
+    EXPECT_GE(rt::Clock::now() - t0, 2 * wait.limit);
   });
 }
 

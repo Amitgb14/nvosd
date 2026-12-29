@@ -9,6 +9,9 @@
 //                                                Exits with 1 if errors are left.
 //                                                (Objects in no collection are named,
 //                                                but are no error: an OSD's maps are)
+//   nvosd-store PATH stats                       a line for each shard: objects, and
+//                                                the bytes of its data and its index
+//                                                (it opens the store: see below)
 //   nvosd-store PATH restore [SAVE]              for a device that a mount refuses for
 //                                                doubt. Only if nothing else has used
 //                                                it since! Writes the first block again
@@ -47,6 +50,8 @@
 //                                                without room. A newer nvosd-osd
 //                                                starts on the result too, and changes it
 //                                                again with the first map it gets
+// All but restore open the store, and that writes to it: its log is replayed, and a
+// store of an older format is converted for good, so that an older build refuses it.
 // SNAP: a clone id (default: the head). A store formatted for several OSD
 // cores has one store per core: list shows them all, the others change the
 // core's store that holds the object.
@@ -73,11 +78,13 @@ int usage() {
   std::cerr << "usage: nvosd-store PATH list [POOL]\n"
                "       nvosd-store PATH restore [SAVE]\n"
                "       nvosd-store PATH fsck [deep] [repair]\n"
+               "       nvosd-store PATH stats\n"
                "       nvosd-store PATH maps-to-old-form\n"
                "       nvosd-store PATH corrupt|rot|rm POOL NAME [SNAP]\n"
                "       nvosd-store PATH where POOL NAME [SNAP|head [OFFSET]]\n"
                "       nvosd-store PATH setversion POOL NAME VERSION\n"
-               "       nvosd-store PATH setattr|setomap POOL NAME KEY VAL\n";
+               "       nvosd-store PATH setattr|setomap POOL NAME KEY VAL\n"
+               "All but restore open the store: that replays its log, and converts an older format for good.\n";
   return 2;
 }
 
@@ -105,6 +112,7 @@ int main(int argc, char** argv) {
       else if (a[i] == "repair") repair = true;
       else return usage();
     }
+  if (cmd == "stats" && a.size() != 2) return usage();
   if (cmd == "restore") {
     if (a.size() > 3 || (a.size() == 3 && a[2].empty())) return usage();
     std::vector<std::string> done;
@@ -152,6 +160,15 @@ int main(int argc, char** argv) {
           if (o.oid.name.empty()) std::cout << " pg " << o.pool << "." << std::hex << o.get_hash() << std::dec;
           std::cout << "\n";
         }
+      }
+      co_await close_all();
+      co_return;
+    }
+    if (cmd == "stats") {
+      for (size_t i = 0; i < stores.size(); ++i) {
+        const auto st = stores[i]->stats();
+        std::cout << "shard " << i << ": objects " << st.objects << " data " << st.data_bytes_used << " of "
+                  << st.data_bytes_total << " index " << st.index_bytes << "\n";
       }
       co_await close_all();
       co_return;
