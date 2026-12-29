@@ -969,7 +969,9 @@ struct OwnRoomCase : PromiseCase {
   int clients = 16;
 };
 class OwnRoomTest : public ::testing::TestWithParam<OwnRoomCase> {};
-// (72%: with 50 PGs this store ends, for usual writes, at some 72.8%.)
+// (72%: with 50 PGs this store ends, for usual writes, at some 72.8%. It starts with room for two
+// of them at least, however much the store keeps for itself: with less, a push of 4 MiB does not
+// always fit beside what the clients' writes take until the next checkpoint.)
 INSTANTIATE_TEST_SUITE_P(Room, OwnRoomTest,
                          ::testing::Values(OwnRoomCase{{50, 0.72}}, OwnRoomCase{{8, 0.93}}, OwnRoomCase{{50, 0.72, true, true}},
                                            OwnRoomCase{{8, 0.93, true, true}}, OwnRoomCase{{50, 0.72}, 32}, OwnRoomCase{{8, 0.93}, 32}),
@@ -1007,7 +1009,15 @@ TEST_P(OwnRoomTest, ACheckpointThatIsDueIsWaitedFor) {
       return t;
     };
     for (int o = 0; o < 40; ++o) EXPECT_EQ(co_await s->commit(keys(o)), 0);
-    for (int n = 0; s->fullness() < c.from; ++n) EXPECT_EQ(co_await s->commit(data("f" + std::to_string(n), 4 * kMiB)), 0);
+    auto left = [&] {
+      return (nvosd::osd::room_end(0.97, s->data_size(), s->slack(), c.pgs) - s->fullness()) * double(s->data_size());
+    };
+    const double two = 2 * double(nvosd::osd::kPeerWrite);
+    for (int n = 0; s->fullness() < c.from && left() > two + 4.5 * kMiB; ++n)
+      EXPECT_EQ(co_await s->commit(data("f" + std::to_string(n), 4 * kMiB)), 0);
+    for (int n = 0; s->fullness() < c.from && left() > two + 0.5 * kMiB; ++n)
+      EXPECT_EQ(co_await s->commit(data("g" + std::to_string(n), 256 << 10)), 0);
+    EXPECT_GE(left(), two);
 
     nvosd::osd::Promises<int> promises;
     auto leave = [&] { return nvosd::osd::leave_free(*s, 0.97, c.pgs, promises.sum(rt::Clock::now())); };
