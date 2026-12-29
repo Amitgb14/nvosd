@@ -67,11 +67,11 @@ class QuietTest : public ::testing::Test {
     bool done = false;
     rt::spawn_fn([&]() -> rt::Task<void> {
       EXPECT_EQ(co_await store::Store::mkfs(cfg.store_path, 64 << 20, cfg.store_opts), 0);
-      OsdShared shared(g_ctx.get(), cfg, 1);
-      shared.mon = std::make_unique<MonSession>(g_ctx.get(), 0, cfg.public_addrs, r,
+      auto shared = std::make_unique<OsdShared>(g_ctx.get(), cfg, 1);
+      shared->mon = std::make_unique<MonSession>(g_ctx.get(), 0, cfg.public_addrs, r,
                                                 [](ceph::ref_t<Message>) {});
-      auto o = std::make_unique<Osd>(shared, 0, r);
-      shared.shards[0] = o.get();
+      auto o = std::make_unique<Osd>(*shared, 0, r);
+      shared->shards[0] = o.get();
       osd = o.get();
       std::string err;
       const int m = co_await osd->mount(&err);
@@ -86,7 +86,9 @@ class QuietTest : public ::testing::Test {
         co_await osd->stop();
         co_await r.sleep_for(50ms);
       }
-      o.reset();
+      // Its timers are still there (a connect that failed tries again): as in nvosd-osd, it goes
+      // once the reactor has stopped.
+      gone.emplace_back(std::move(shared), std::move(o));
       done = true;
       r.stop();
     });
@@ -279,6 +281,7 @@ class QuietTest : public ::testing::Test {
   std::shared_ptr<OSDMap> map;
   spg_t pg;
   Osd* osd = nullptr;
+  std::vector<std::pair<std::unique_ptr<OsdShared>, std::unique_ptr<Osd>>> gone;
   std::shared_ptr<net::Msgr2Conn> conn;
   size_t at_start = 0;  // sent() when recovery or backfill could begin
   int peer_end = -1, tid = 0, tried = 0;
