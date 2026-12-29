@@ -5616,7 +5616,7 @@ TEST_F(StoreTest, ReusedHolesMatchModel) {
       }
       if (round % 3 == 2) co_await s->close();
     });
-  EXPECT_GT(fullest, 0.95);
+  EXPECT_GT(fullest, 0.94);  // (2.5 % of so small a store is for removals only)
   EXPECT_GT(refused, 10u);
   EXPECT_GT(done, 4000u);
 }
@@ -8197,20 +8197,37 @@ TEST_P(WaitedTest, IsReckonedOverTheTreeThatIsThere) {
     ck.add();
     rt::spawn_fn([&]() -> rt::Task<void> { co_await s->checkpoint(); ck.done(); });
     co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(20));
+    std::map<std::string, ceph::bufferlist> kv;
+    for (int k = 0; k < c.pairs; ++k) kv[key_of("k", k, "+")] = bl(std::string(c.log ? 600 : 1, 'v'));
+    Txn t;
+    t.omap_setkeys(obj("o"), std::move(kv));
     int n = 0;
-    for (const size_t kib : {1024, 64, 4})  // until such a one would wait
+    if (c.log) {
+      // Room for it by the tree of now, and not much more; and none in the log.
+      store::Need need = co_await s->need(t);
+      need.blocks += (4 << 20) / 4096;
+      for (; s->commit_has_room(need); ++n) {
+        Txn d;
+        d.write(obj("fill" + std::to_string(n)), 0, bl(std::string(1 << 20, 'f')));
+        EXPECT_EQ(co_await s->commit(std::move(d)), 0);
+      }
+      while (s->stats().log_used + (1 << 20) < s->stats().log_size) {
+        Txn l;
+        l.omap_setkeys(obj("same"), {{"k", bl(std::string(100000, 'l'))}});
+        EXPECT_EQ(co_await s->commit(std::move(l)), 0);
+      }
+      EXPECT_EQ(s->stats().log_waits, 0u);
+    }
+    for (const size_t kib : c.log ? std::vector<size_t>{} : std::vector<size_t>{1024, 64, 4})  // until such a one would wait
       for (;; ++n) {
         Txn t;
         t.write(obj("fill" + std::to_string(n)), 0, bl(std::string(kib << 10, 'f')));
         if (!s->commit_has_room(co_await s->need(t))) break;
         EXPECT_EQ(co_await s->commit(std::move(t)), 0);
       }
-    std::map<std::string, ceph::bufferlist> kv;
-    for (int k = 0; k < c.pairs; ++k) kv[key_of("k", k, "+")] = bl(std::string(c.log ? 600 : 1, 'v'));
-    Txn t;
-    t.omap_setkeys(obj("o"), std::move(kv));
     const int rc = co_await s->commit(std::move(t));
     EXPECT_TRUE(rc == 0 || rc == -ENOSPC) << rc;
+    if (c.log) EXPECT_EQ(s->stats().log_waits, 1u) << "it did not wait for the log";
     hold = false;
     co_await ck.wait();
     co_await s->checkpoint();
@@ -8231,6 +8248,11 @@ TEST_F(StoreTest, RenamesNeedNoMoreThanTheySay) {
   run([&]() -> rt::Task<void> {
     EXPECT_EQ(co_await Store::mkfs(path, 200 << 20, opts), 0);
     auto s = co_await open();
+    for (int i = 0; i < 20000;) {  // a tree with a leaf for each name
+      Txn t;
+      for (const int end = i + 500; i < end; ++i) t.setattr(obj("there" + std::to_string(i)), "_", bl(std::string(1500, 'a')));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
     for (const int n : {1, 10, 1000}) {
       Txn t, m;
       for (int i = 0; i < n; ++i) {

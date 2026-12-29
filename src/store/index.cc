@@ -299,7 +299,9 @@ void Index::count_big(Onode& on) {
 //      each of these leaves, though for each only once: its halves have room then. They are
 //      half of count_blocks_ at most as long as they are full. So what is there after any
 //      number of removals is less by that half, and own() has it on top: 3/2 count_blocks_.
-//    A client's delete comes with a log entry, so it is not one of these: own_logged().
+//    A client's delete comes with a log entry, so it is not one of these. Its room is
+//    Store::Impl::slack(), which admit() keeps from all that remove nothing: twice what 40
+//    entries take, on top of own().
 uint64_t Index::blocks_for(const Change& c, const Change* before) const {
   if (c.leaves == 0 && c.counts == 0) return 0;
   static_assert(Page::kTarget == kPageBlock);
@@ -855,17 +857,18 @@ void Index::put_extent(Onode& on, uint64_t off, Extent e) {
   on.extent_memory += mem;
   live_.extents_extra += extra_of(e);
   on.extents.insert_or_assign(off, std::move(e));
+  grow(on, int64_t(mem));  // (first: count_big() needs `memory` in step with `extent_memory`)
   dirty_segment(on, off);
-  grow(on, int64_t(mem));
 }
 std::map<uint64_t, Extent>::iterator Index::erase_extent(Onode& on, std::map<uint64_t, Extent>::iterator it) {
   const uint64_t mem = memory_of(it->second);
   on.extent_bytes -= encoded_size(it->second);
   on.extent_memory -= mem;
   live_.extents_extra -= std::min(live_.extents_extra, extra_of(it->second));
-  dirty_segment(on, it->first);
+  const uint64_t off = it->first;
   it = on.extents.erase(it);
   grow(on, -int64_t(mem));
+  dirty_segment(on, off);
   return it;
 }
 void Index::extent_changed(Onode& on, uint64_t off) { dirty_segment(on, off); }

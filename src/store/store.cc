@@ -2969,12 +2969,6 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     // (The 7 that count_blocks_ has on top are in the 64.)
     return 64 * (1 + std::max(index.largest(), n.largest / kBlock + 1) / 512) + own_counts;
   }
-  // And what all that do not remove anything leave free on top: a client's delete with its
-  // log entry and the PG's info, 16 entries in as many leaves and 12 KiB, as own() has it.
-  uint64_t own_logged(const Need& n) const {
-    if (!opts.keep_own) return 0;
-    return 2 * 16 + 2 * 3 * 16 * (1 + std::max(index.largest(), n.largest / kBlock + 1) / 512) + 22;
-  }
   // Of own(), for the counts of shared blocks: nblocks / 420, and less only on a store that
   // an older build has filled further than we would. What is there beyond the room that
   // deletes need is taken then, more with each checkpoint, until it is all.
@@ -2995,7 +2989,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     const uint64_t free = nblocks - used_blocks;
     uint64_t keep = needed(n) + inline_blocks;
     if (!n.only_removes) keep += own(n);
-    if (!n.removes || n.blocks || n.puts > kSmallPuts) keep += std::max(reserve() / (large(n) ? 2 : 4), own_logged(n));
+    if (!n.removes || n.blocks || n.puts > kSmallPuts) keep += reserve() / (large(n) ? 2 : 4);
     return n.blocks + keep + spare <= free;
   }
   // For new transactions (Store::admit()): more is kept, so that no commit let
@@ -3248,6 +3242,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       ++s_->room_waits;
       ++s_->room_waiting;
     }
+    uint64_t last = 0;  // checkpoints until then: see wait_for_room()
     ~RoomWait() {
       if (t0_ == rt::Clock::time_point{}) return;
       --s_->room_waiting;
@@ -3259,10 +3254,12 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     rt::Clock::time_point t0_{};
   };
   // Waits until ok() says there is room. What a checkpoint frees may be all it
-  // takes: two, as the first may have begun before the blocks were freed.
+  // takes: two, as the first may have begun before the blocks were freed. (Two in all, also
+  // for one that comes back with the same `wait`, as it needs something else by now.)
   template <typename Ok>
   rt::Task<int> wait_for_room(Ok ok, RoomWait* wait, bool refuse_closing = false) {
-    for (const uint64_t last = checkpoints + 2; !ok();) {
+    if (!wait->last) wait->last = checkpoints + 2;
+    for (const uint64_t last = wait->last; !ok();) {
       const bool frees = !pending_free.empty() || index.frozen() || index.dirty();
       if (limbo.empty() && !(frees && checkpoints < last)) co_return -ENOSPC;
       if (frees && checkpoints < last) start_checkpoint();
@@ -3711,6 +3708,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       };
       if (hold || !have_space()) ++log_waits;
       else ++memory_waits;
+      RoomWait wait(this);
       for (bool ready = false;;) {
         if (failed) {
           waited();
@@ -3722,7 +3720,6 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
           if (!read_ready(look_recs)) co_await index.read(look_recs);
           ready = true;
           if (failed || other_tree() || have_room(after)) continue;
-          RoomWait wait(this);
           if (int rc = co_await wait_for_room([&] { return other_tree() || have_room(after); }, &wait); rc < 0) {
             waited();
             undo();

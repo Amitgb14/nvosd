@@ -597,7 +597,7 @@ TEST_F(StagedTest, ALargeLogStopsNobody) {
   run([&]() -> rt::Task<void> {
     auto s = co_await make(256 << 20);
     EXPECT_EQ(co_await store::commit_staged(*s, log_txn(7000, 3000, 5000, "log"), staged()), 0);
-    for (int i = 0; i < 15; ++i) {
+    for (int i = 0; i < 14; ++i) {
       Txn t;
       t.write(obj("data" + std::to_string(i)), 0, bl(std::string(4 << 20, 'd')));
       EXPECT_EQ(co_await s->commit(std::move(t)), 0);
