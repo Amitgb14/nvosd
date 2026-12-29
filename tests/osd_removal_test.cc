@@ -115,9 +115,7 @@ class RemovalTest : public ::testing::Test {
         co_await before(*s);
         co_await s->close();
       }
-      // A try to connect to a peer sleeps for up to 1 s (Peers::connect()), and then looks at its
-      // OSD: that must still be there, unless the reactor ends before, as at a process's end.
-      co_await serve(cfg, f, then ? 1200ms : 150ms);
+      co_await serve(cfg, f);
       if (then) co_await serve(cfg, then);
       done = true;
       r.stop();
@@ -125,15 +123,13 @@ class RemovalTest : public ::testing::Test {
     r.run();
     EXPECT_TRUE(done);
   }
-  // It is there for `stays` after its stop.
-  rt::Task<void> serve(OsdConfig cfg, std::function<rt::Task<void>()> f,
-                       std::chrono::milliseconds stays = 150ms) {
+  rt::Task<void> serve(OsdConfig cfg, std::function<rt::Task<void>()> f) {
     if (configure) configure(cfg);
-    OsdShared shared(g_ctx.get(), cfg, 1);
-    shared.mon = std::make_unique<MonSession>(g_ctx.get(), 0, cfg.public_addrs, r,
-                                              [](ceph::ref_t<Message>) {});
-    auto o = std::make_unique<Osd>(shared, 0, r);
-    shared.shards[0] = o.get();
+    auto shared = std::make_unique<OsdShared>(g_ctx.get(), cfg, 1);
+    shared->mon = std::make_unique<MonSession>(g_ctx.get(), 0, cfg.public_addrs, r,
+                                               [](ceph::ref_t<Message>) {});
+    auto o = std::make_unique<Osd>(*shared, 0, r);
+    shared->shards[0] = o.get();
     osd = o.get();
     std::string err;
     const int m = co_await osd->mount(&err);
@@ -143,9 +139,11 @@ class RemovalTest : public ::testing::Test {
       OsdTest::apply(*osd, map);
       co_await f();
       co_await osd->stop();
-      co_await r.sleep_for(stays);  // (what waits for room looks every 50 ms)
+      co_await r.sleep_for(150ms);  // (what waits for room looks every 50 ms)
     }
-    o.reset();
+    // Its timers are still there (a try to connect to a peer sleeps for up to 1 s, and then
+    // looks at its OSD): as in nvosd-osd, it goes once the reactor has stopped.
+    gone.emplace_back(std::move(shared), std::move(o));
   }
   static entity_addrvec_t address(int o) {  // nobody listens there
     entity_addr_t a;
@@ -272,6 +270,7 @@ class RemovalTest : public ::testing::Test {
   std::function<void(OsdConfig&)> configure;
   TempFile file;
   rt::Reactor r;
+  std::vector<std::pair<std::unique_ptr<OsdShared>, std::unique_ptr<Osd>>> gone;
   std::shared_ptr<OSDMap> map;
   spg_t pg;
   Osd* osd = nullptr;
