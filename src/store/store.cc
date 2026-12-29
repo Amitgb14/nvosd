@@ -2191,9 +2191,9 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     }
     encode(h.bits_crc, body);
     if (h.root.known && opts.index_numbers) {  // (Builds from before these skip what is behind the last they know.)
-      encode(h.root.above, body);
+      encode(opts.index_number < 0 ? h.root.above : uint64_t(opts.index_number), body);
       encode(h.root.wide, body);
-      encode(h.root.longest, body);
+      encode(opts.index_number < 0 ? h.root.longest : uint64_t(opts.index_number), body);
       encode(h.root.long_keys, body);
       encode(h.root.keys_known, body);
     }
@@ -3935,7 +3935,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         problem("allocation " + std::to_string(e.alloc) + ": data does not match its crc32c");
       }
     };
-    // The tree's pages first: a damaged one would stop the rest.
+    // The tree's pages first: a damaged one would stop the rest. (Wrong numbers in the header do not.)
+    std::optional<Index::Numbers> counted;
     co_await index.check_pages(
         [&](const PageRef& p) {
           for (auto& [b, n] : p.runs) {
@@ -3943,8 +3944,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
             else see(b, n, "index page " + std::to_string(p.id));
           }
         },
-        problem, &r.lone_pages);
-    if (r.errors == copy_errors) {
+        problem, &r.lone_pages, &counted);
+    if (r.errors == copy_errors + (counted ? counted->wrong : 0)) {
       ghobject_t at;
       for (bool more = true; more;) {
         std::vector<std::pair<ghobject_t, OnodeRef>> batch;
@@ -4048,9 +4049,18 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       for (size_t i = 0; i < seen.size(); ++i) lost += uint64_t(std::popcount(bitmap[i] & ~seen[i]));
       if (lost && next_turn == turn.value()) problem(std::to_string(lost) + " blocks in use belong to nothing");
     }
+    const bool numbers = repair && counted && (counted->wrong || !index.root().keys_known);
+    if (numbers) {
+      auto l = lock_index();
+      index.set_numbers(*counted);
+    }
     rd.reset();
     ckpt_lock.unlock();
     bump();
+    if (numbers) {  // into the header
+      co_await checkpoint();
+      if (!failed) r.repaired += counted->wrong;
+    }
     if (repair && !keep_strays && !orphans.empty()) {
       // A few at a time: a full store has no room to change much of its index.
       for (size_t i = 0, n; i < orphans.size(); i += n) {
@@ -5004,7 +5014,7 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
     m.colls_tracked = ck.colls_tracked;
     m.meta_blocks = ck.root.blocks;
     m.index.set_blocks(m.nblocks);
-  m.index.set_most_levels(m.opts.index_levels);
+    m.index.set_most_levels(m.opts.index_levels);
     m.index.load(ck.root, ck.next_nid, ck.objects);
     if (rc = co_await m.index.check_root(); rc < 0) {
       *err = "corrupt index: cannot read its root page";

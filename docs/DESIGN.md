@@ -523,7 +523,10 @@ from the hot path.
   of them is beyond a block each, the longest key and how many are long: the room for a
   checkpoint is reckoned with them. Older builds of format 8 skip them, and write none.
   After one of those the pages above the leaves are read at the mount, before the log is
-  replayed; the longest key counts as half a page then, until the tree has been empty once.
+  replayed; the longest key counts as half a page then, until the tree has been empty once, or fsck with repair
+  has counted all. Do not go back to a build from before #182 while the store has keys of more
+  than about 1000 bytes (long object names, omap keys): it reads them, but loses them at its
+  first checkpoint, whatever is changed.
   The OSD finds its PGs from the collections, without listing
   objects.
 - **Blocks in use**: a piece of an extent uses the blocks its data is in, and

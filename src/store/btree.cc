@@ -258,6 +258,15 @@ std::pair<std::string_view, std::string_view> Page::entry(uint32_t i) const {
   return {std::string_view(q, kl), std::string_view(q + kl, vl)};
 }
 
+uint64_t Page::whole_size() const {
+  uint64_t n = 0;
+  for (uint32_t i = 0; i < n_; ++i) {
+    const uint64_t k = key_size(i), v = value(i).size();
+    n += 4 + varint_size(k) + varint_size(v) + k + v;
+  }
+  return n;
+}
+
 std::string Page::key(uint32_t i) const {
   std::string k(prefix_);
   k.append(entry(i).first);

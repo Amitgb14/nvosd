@@ -92,13 +92,20 @@ class Index : public PageFetcher {
     uint64_t longest = 0, long_keys = 0;
     bool keys_known = false;
     void forget_all() {  // an empty tree
-      above = wide = longest = long_keys = 0;
+      above = wide = longest = long_keys = levels = 0;
       known = keys_known = true;
     }
     // Not in the header: how many blocks all its pages would take at most, written again,
     // and the levels above the leaves.
     uint64_t again = 0, levels = 0;
   };
+
+  // What Root has of the tree besides, as counted in all of its pages (check_pages(): only if
+  // all could be read), and how many of these are wrong in Root.
+  struct Numbers {
+    uint64_t above = 0, wide = 0, longest = 0, long_keys = 0, wrong = 0;
+  };
+  void set_numbers(const Numbers& n);  // while no checkpoint runs
 
   explicit Index(Io& io) : io_(io) {}
   void set_shared(bool shared);
@@ -282,7 +289,7 @@ class Index : public PageFetcher {
 
   // Every page of the tree: its blocks to `mark`; what is wrong to `problem`.
   rt::Task<void> check_pages(std::function<void(const PageRef&)> mark,
-                             std::function<void(std::string)> problem, uint64_t* lone = nullptr);
+                             std::function<void(std::string)> problem, uint64_t* lone = nullptr, std::optional<Numbers>* counted = nullptr);
 
  private:
   friend class Merger;

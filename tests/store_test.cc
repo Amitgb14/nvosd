@@ -9056,6 +9056,142 @@ TEST_P(LongKeysDeepTest, AFewChangesFit) {
   });
 }
 
+// Families of keys that are alike and fill less than a page each, but not two of them together
+// (#200): one pair changed, and all leaves under its parent were read and written again, since
+// each was joined with what was left over from the one before. Now it is a few blocks; and a
+// store that is full of them, and of data, takes changes as long as it lets them in.
+struct FamilyCase {
+  int len, alike;
+  size_t value;
+};
+void PrintTo(const FamilyCase& c, std::ostream* o) { *o << c.len << "x" << c.alike << "v" << c.value; }
+class FamiliesTest : public StoreTest, public ::testing::WithParamInterface<FamilyCase> {};
+INSTANTIATE_TEST_SUITE_P(Keys, FamiliesTest,
+                         ::testing::Values(FamilyCase{140, 30, 1}, FamilyCase{1362, 8, 1}, FamilyCase{1900, 3, 1}, FamilyCase{60, 30, 1},
+                                           FamilyCase{200, 20, 1}, FamilyCase{450, 5, 1}, FamilyCase{3000, 4, 1}, FamilyCase{140, 7, 1},
+                                           FamilyCase{700, 3, 200}, FamilyCase{140, 1000, 1}));
+TEST_P(FamiliesTest, OneChangeWritesAFewBlocks) {
+  const FamilyCase c = GetParam();
+  opts.idle_ckpt_ms = 0;
+  opts.log_size = 64 << 20;
+  opts.index_memory = 256 << 20;
+  const int n = std::min(100000, int((60 << 20) / (c.len + 20)));
+  auto key = [&](int i) {
+    std::string k = key_of("d", i / c.alike);
+    k.resize(size_t(c.len) - 13, char('a' + i / c.alike % 26));
+    return k + key_of("", i % c.alike).substr(2);
+  };
+  std::mt19937 rng(17);
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 400 << 20, opts), 0);
+    auto s = co_await open();
+    for (int i = 0; i < n; i += 500) {
+      Txn t;
+      std::map<std::string, ceph::bufferlist> kv;
+      for (int k = i; k < std::min(n, i + 500); ++k) kv[key(k)] = bl(std::string(c.value, 'v'));
+      t.omap_setkeys(obj("o"), std::move(kv));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    co_await s->checkpoint();
+    // One is changed, one comes, one goes: at the start of a family, in it, at its end.
+    uint64_t most = 0;
+    for (int i = 0; i < 60; ++i) {
+      const int at = int(rng() % uint32_t(n / c.alike)) * c.alike + (i % 4 == 0 ? 0 : i % 4 == 1 ? c.alike - 1 : int(rng() % uint32_t(c.alike)));
+      Txn t;
+      if (i % 3 == 0) t.omap_setkeys(obj("o"), {{key(at), bl("w")}});
+      if (i % 3 == 1) t.omap_setkeys(obj("o"), {{key(at) + "+", bl("w")}});
+      if (i % 3 == 2) t.omap_rmkeys(obj("o"), {key(at)});
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      co_await s->checkpoint();
+      no_shortage(*s);
+      most = std::max(most, s->stats().last_ckpt_bytes / 4096);
+    }
+    // (With the header, the bitmap's block, the leaf of the object, and those above both.)
+    EXPECT_LE(most, 24u + 6 * uint64_t(c.len) / 1000);
+    std::cout << "index " << s->stats().index_bytes / 4096 << " blocks, at most " << most << " written for one" << std::endl;
+    low_tree(*s);
+    co_await fsck_clean(*s, false);
+    for (const size_t kib : {1024, 64, 4})
+      for (int rc = 0, f = 0; rc == 0; ++f) {
+        Txn t;
+        t.write(obj("fill" + std::to_string(kib) + "." + std::to_string(f)), 0, bl(std::string(kib << 10, 'f')));
+        rc = co_await s->commit(std::move(t));
+      }
+    co_await s->checkpoint();
+    // Full: many before a checkpoint, far from each other.
+    int taken = 0;
+    for (int turn = 0; turn < 3; ++turn) {
+      for (int i = 0; i < 200; ++i) {
+        Txn t;
+        t.omap_setkeys(obj("o"), {{key(int(rng() % uint32_t(n))), bl("z")}});
+        const int rc = co_await s->commit(std::move(t));
+        EXPECT_TRUE(rc == 0 || rc == -ENOSPC) << rc;
+        taken += rc == 0;
+      }
+      co_await s->checkpoint();
+      no_shortage(*s);
+    }
+    EXPECT_GT(taken, 20);
+    co_await fsck_clean(*s, false);
+    co_await s->close();
+    s = co_await open();
+    EXPECT_TRUE(s);
+    if (!s) co_return;
+    no_shortage(*s);
+    co_await s->close();
+  });
+}
+
+// Numbers in the header that are wrong: the store opens, and fsck with repair counts them anew.
+TEST_F(StoreTest, WrongNumbersOfTheIndexAreRepaired) {
+  opts.idle_ckpt_ms = 0;
+  for (const int64_t number : {int64_t(0), int64_t(1000000000), INT64_MAX}) {
+    SCOPED_TRACE(number);
+    opts.index_number = number;
+    store::StoreStats right;
+    run([&]() -> rt::Task<void> {
+      EXPECT_EQ(co_await Store::mkfs(path, 200 << 20, opts), 0);
+      auto s = co_await open();
+      for (int i = 0; i < 40; ++i) {
+        Txn t;
+        t.omap_setkeys(obj("o"), {{key_of("k", i / 2) + std::string(2500, 'x') + std::to_string(i % 2), bl(std::string(1600, 'v'))}});
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+      co_await s->checkpoint();
+      right = s->stats();
+      co_await s->close();
+    });
+    opts.index_number = -1;
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      EXPECT_TRUE(s);
+      if (!s) co_return;
+      EXPECT_EQ(s->stats().index_above, uint64_t(number));
+      auto r = co_await s->fsck(true);
+      EXPECT_GE(r.errors, 1u);
+      r = co_await s->fsck(true, true, true);
+      EXPECT_GE(r.repaired, 1u);
+      EXPECT_EQ(s->stats().index_above, right.index_above);
+      EXPECT_EQ(s->stats().index_longest, right.index_longest);
+      EXPECT_EQ(s->failure(), "");
+      co_await fsck_clean(*s);
+    });  // no close: it is in the header
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      EXPECT_EQ(s->stats().index_above, right.index_above);
+      EXPECT_EQ(s->stats().index_longest, right.index_longest);
+      EXPECT_TRUE(s->stats().index_keys_known);
+      Txn t;
+      t.remove(obj("o"));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      co_await s->checkpoint();
+      EXPECT_EQ(s->stats().index_levels, 0u);
+      no_shortage(*s);
+      co_await s->close();
+    });
+  }
+}
+
 // Orders that could make a tree of long keys grow at one place, a checkpoint after each step
 // (#182: with descending keys each step added a level, until the level's byte wrapped and all
 // was lost). The levels stay within what two children in each page make, no page is left

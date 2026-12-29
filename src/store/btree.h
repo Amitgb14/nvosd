@@ -84,6 +84,7 @@ class Page {
   std::string key(uint32_t i) const;
   size_t key_size(uint32_t i) const { return prefix_.size() + entry(i).first.size(); }
   std::string_view value(uint32_t i) const { return entry(i).second; }
+  uint64_t whole_size() const;  // entry_size() of all
   PageRef child(uint32_t i) const;
   // The first entry whose key is not less than k (size() if none).
   uint32_t lower_bound(std::string_view k) const;
