@@ -1177,7 +1177,8 @@ TEST_P(QuietPeerTest, IntervalChange) {
     on({0});
     EXPECT_FALSE(the_pg()->held_back());  // at once, not with the next map in which it is active
     says_what_it_has(true);  // (all but nothing: it is not asked for)
-    EXPECT_TRUE(co_await until([&] { return state().find("Active/") != std::string::npos; })) << state();
+    // (Once it is clean osd.1 is told to remove its copy. That is no push, and must be sent by then.)
+    EXPECT_TRUE(co_await until([&] { return state().find("Active/Clean") != std::string::npos; })) << state();
     const size_t before = sent();
     flags(0);
     co_await r.sleep_for(20ms);
