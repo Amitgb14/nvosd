@@ -3190,11 +3190,23 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         n.keys += 1 + op.kv.size();
       }
       n.bytes += op.name.size() + (op.kind == Txn::kWrite ? kExtent * blocks_for(op.data.length()) : op.data.length());
-      for (auto& [k, v] : op.kv) {
-        n.bytes += k.size() + v.length();
-        put_key(&n, Index::kOmapKey + k.size());
-        n.large += Index::large_pair(k.size(), v.length());
-        n.largest = std::max<uint64_t>(n.largest, k.size() + v.length());
+      if (!op.kv.empty()) {
+        uint64_t bytes = 0, large = 0, largest = 0, longest = 0, longs = 0, past = 0;  // (here, not in n: kept in registers)
+        for (auto& [k, v] : op.kv) {
+          const uint64_t size = k.size() + v.length(), key = Index::kOmapKey + k.size(), more = Index::past_short(key);
+          bytes += size;
+          largest = std::max(largest, size);
+          large += Index::large_pair(k.size(), v.length());
+          longest = std::max(longest, key);
+          longs += more > 0;
+          past += more;
+        }
+        n.bytes += bytes;
+        n.large += large;
+        n.largest = std::max(n.largest, largest);
+        n.longest = std::max(n.longest, longest);
+        n.longs += longs;
+        n.long_bytes += past;
       }
       if (op.kind != Txn::kWrite) n.largest = std::max<uint64_t>(n.largest, op.data.length());
     }
