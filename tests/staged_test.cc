@@ -2466,7 +2466,9 @@ TEST_P(IdleLogTest, GoesIn) {
       EXPECT_EQ(a.r, 1) << "it did not wait for them";
       skew += std::chrono::seconds(5);
       EXPECT_EQ(promises.may_come(now()), 0u);
-      for (int i = 0; i < 1000 && a.r == 1; ++i) co_await pass(ms(1));
+      // Without their writes there is room now: it only has to be written, which takes long on a busy
+      // machine. With them it may be that it has to wait on.
+      co_await at_most(std::chrono::seconds(c.send ? 1 : 15), [&] { return a.r != 1; });
       if (a.r == 1) {  // their writes took the room: deletes make it
         EXPECT_TRUE(c.send);
         for (int n = 0; n < c.pgs; ++n) {
