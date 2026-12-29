@@ -39,6 +39,15 @@ scripts/m0-check.sh                       # compare with osdmaptool and `ceph os
 | Cores | one reactor thread per core, PGs split between cores, one store region per core | `tests/store_test`, `m4-check.sh` on multi-core OSDs |
 | M5 | client fan-out: replicas ack our client directly (no RDMA: not on this host) | `nvosd-bench` |
 
+### Upgrades: pool quotas
+
+Builds since #146 count snapshots' clones, and the bytes that a clone does not share,
+in the statistics of a pool, as `ceph-osd` does; older ones left them out. So after an
+upgrade a pool with snapshots shows more objects and bytes, once its PGs were scrubbed (once a
+day by default), and **can reach its quota (`max_objects`, `max_bytes`) earlier than before**:
+its writes are then refused. Before the upgrade compare `ceph osd pool get-quota POOL`
+with what its snapshots take (`rados listsnaps`), and raise the quota if it is close.
+
 ### Cores
 
 An OSD runs one reactor thread per core. The store is formatted for a
