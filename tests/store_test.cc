@@ -98,6 +98,7 @@ class StoreTest : public ::testing::Test {
   rt::Task<void> fsck_clean(Store& s, bool deep = true) {
     auto r = co_await s.fsck(deep);
     EXPECT_EQ(r.errors, r.orphans);  // (most tests make no collections)
+    EXPECT_EQ(r.lone_pages, 0u);
     for (auto& w : r.problems)
       if (w.find("in no collection") == std::string::npos) ADD_FAILURE() << w;
   }
@@ -8869,6 +8870,272 @@ TEST_P(LongKeysDeepTest, AFewChangesFit) {
   });
 }
 
+// Orders that could make a tree of long keys grow at one place, a checkpoint after each step
+// (#182: with descending keys each step added a level, until the level's byte wrapped and all
+// was lost). The levels stay within what two children in each page make, no page is left
+// with one, and every checkpoint has its room.
+struct OrderCase {
+  const char* order;
+  int kind;  // 0: 9000 bytes, alike but for the end, 1: 2500, alike in twos, 2: 1500, alike, 3: names at Ceph's limits
+             // 4: of any length, alike in families, 5: usual
+};
+void PrintTo(const OrderCase& c, std::ostream* o) { *o << c.order << c.kind; }
+class LongKeysOrderTest : public StoreTest, public ::testing::WithParamInterface<OrderCase> {};
+std::vector<OrderCase> order_cases() {
+  std::vector<OrderCase> all;
+  for (const char* o : {"down", "up", "random", "inward", "outward", "saw", "ranges", "queueUp", "queueDown", "zigzag"})
+    for (int k = 0; k < 6; ++k) all.push_back({o, k});
+  return all;
+}
+INSTANTIATE_TEST_SUITE_P(Orders, LongKeysOrderTest, ::testing::ValuesIn(order_cases()),
+                         [](auto& i) { return i.param.order + std::to_string(i.param.kind); });
+TEST_P(LongKeysOrderTest, TheTreeStaysLow) {
+  const OrderCase c = GetParam();
+  const std::string order = c.order;
+  opts.log_size = 64 << 20;
+  opts.idle_ckpt_ms = 0;
+  opts.index_memory = 256 << 20;
+  std::mt19937 rng(11);
+  // (More than 255 for the first one, which wrapped.)
+  const int n = order == "down" && (c.kind == 0 || c.kind == 3) ? 600 : 240;
+  auto key = [&](int i) -> std::string {
+    char at[16];
+    std::snprintf(at, sizeof at, "%06d", i);
+    switch (c.kind) {
+      case 0: return std::string(9000, 'a') + at;
+      case 1: return key_of("k", i / 2) + std::string(2500, 'x') + at;
+      case 2: return std::string(1500, 'a') + at;
+      case 4: return key_of("k", i / 5) + std::string(size_t(i / 5 * 7919 % 6000), 'x') + at;
+      default: return std::string("rbd_data.") + at;
+    }
+  };
+  auto name = [&](int i) {
+    char at[16];
+    std::snprintf(at, sizeof at, "%06d", i);
+    return ghobject_t(hobject_t(object_t(std::string(2042, 'n') + at), std::string(2048, 'l'), CEPH_NOSNAP, 77, 1, std::string(256, 's')));
+  };
+  std::vector<int> in(n);
+  for (int i = 0; i < n; ++i) in[i] = i;
+  if (order == "down" || order == "queueDown" || order == "saw") std::reverse(in.begin(), in.end());
+  if (order == "random") std::shuffle(in.begin(), in.end(), rng);
+  if (order == "inward" || order == "outward")
+    for (int i = 0; i < n; ++i) in[order == "inward" ? i : n - 1 - i] = i % 2 ? n - 1 - i / 2 : i / 2;
+  if (order == "zigzag")  // all between two that are there already, now from one side, now from the other
+    for (int i = 0; i < n; ++i) in[i] = i < 40 ? (i < 20 ? i : n - 1 - (i - 20)) : i % 2 ? 20 + (i - 40) / 2 : n - 21 - (i - 40) / 2;
+  std::set<int> have;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 600 << 20, opts), 0);
+    auto s = co_await open();
+    auto change = [&](const std::vector<int>& put, const std::vector<int>& gone, bool range = false) -> rt::Task<void> {
+      Txn t;
+      if (c.kind == 3) {
+        for (int i : put) t.touch(name(i));
+        for (int i : gone) t.remove(name(i));
+      } else {
+        std::map<std::string, ceph::bufferlist> kv;
+        for (int i : put) kv[key(i)] = bl(std::string(size_t(i % 3 ? 2 : 1200), 'v'));
+        if (!kv.empty()) t.omap_setkeys(obj("o"), std::move(kv));
+        std::vector<std::string> ks;
+        for (int i : gone) ks.push_back(key(i));
+        if (range && !gone.empty()) t.omap_rmkeyrange(obj("o"), key(gone.front()), key(gone.back() + 1));
+        else if (!ks.empty()) t.omap_rmkeys(obj("o"), std::move(ks));
+      }
+      for (int i : put) have.insert(i);
+      for (int i : gone) have.erase(i);
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      co_await s->checkpoint();
+      const auto st = s->stats();
+      EXPECT_LE(st.index_levels, uint64_t(std::bit_width(st.index_bytes / 4096 - st.index_above))) << have.size();
+    };
+    uint64_t most_levels = 0, most = 0;
+    for (int i = 0; i < n && !HasFailure(); ++i) {
+      std::vector<int> gone;
+      if (order.starts_with("queue") && i >= 40) gone = {in[i - 40]};
+      co_await change({in[i]}, gone);
+      if (order == "saw" && i % 5 == 4) {  // of each five the middle three go again
+        co_await change({}, {in[i - 1], in[i - 2]});
+        co_await change({}, {in[i - 3]});
+      }
+      if (order == "ranges" && i % 12 == 11) {
+        std::vector<int> r;
+        const int from = i - 11 + int(rng() % 4), to = from + 4 + int(rng() % 5);
+        for (int k = from; k < to; ++k) r.push_back(k);
+        co_await change({}, r, true);
+      }
+      most_levels = std::max(most_levels, s->stats().index_levels);
+      most = std::max(most, s->stats().index_bytes / 4096);
+      if (i % 60 == 59) co_await fsck_clean(*s, false);
+    }
+    // And all goes again: from the other end, half of it at random, then in one.
+    std::vector<int> left(have.begin(), have.end());
+    std::shuffle(left.begin(), left.end(), rng);
+    for (size_t i = 0; i < left.size() / 2 && !HasFailure(); i += 3) co_await change({}, {left.begin() + long(i), left.begin() + long(std::min(i + 3, left.size() / 2))});
+    no_shortage(*s);
+    co_await fsck_clean(*s);
+    std::cout << c.order << c.kind << ": levels " << most_levels << ", index " << most << " blocks" << std::endl;
+    co_await s->close();
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    if (c.kind == 3) {
+      for (int i = 0; i < n; ++i) EXPECT_EQ(s->lookup(name(i)) != nullptr, have.contains(i)) << i;
+    } else {
+      const auto m = omap(*s, obj("o"));
+      EXPECT_EQ(m.size(), have.size());
+      for (int i : have) EXPECT_TRUE(m.contains(key(i))) << i;
+    }
+    co_await s->close();
+  });
+}
+
+// A store of long keys, full to the brim, closed, opened: small changes go in as long as they are
+// taken, and none that was taken makes a checkpoint lack room. Also if its header is of an older
+// build, and what is above the leaves is counted at the mount.
+class LongKeysFullTest : public StoreTest, public ::testing::WithParamInterface<std::tuple<int, size_t, bool>> {};
+INSTANTIATE_TEST_SUITE_P(StoreKeyHeader, LongKeysFullTest,
+                         ::testing::Combine(::testing::Values(128, 256), ::testing::Values(1500, 9000, 60000), ::testing::Bool()));
+TEST_P(LongKeysFullTest, SmallChangesAfterAMount) {
+  const auto [mib, len, numbers] = GetParam();
+  opts.idle_ckpt_ms = 0;
+  opts.log_size = 16 << 20;
+  opts.ckpt_at = 0.95;
+  opts.index_numbers = numbers;
+  run([&, mib = mib, len = len]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, uint64_t(mib) << 20, opts), 0);
+    auto s = co_await open();
+    auto key = [&](int i) { return key_of("k", i / 2) + std::string(len, 'x') + std::to_string(i % 2); };
+    const int objects = int(std::min<size_t>(800, (24 << 20) / len / 2));
+    for (int o = 0; o < objects; ++o) {
+      Txn t;
+      t.omap_setkeys(obj("p" + std::to_string(o)), {{key(2 * o), bl(std::string(1600, 'v'))}, {key(2 * o + 1), bl(std::string(1600, 'v'))}});
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    for (const size_t kib : {1024, 64, 4})
+      for (int rc = 0, n = 0; rc == 0; ++n) {
+        Txn t;
+        t.write(obj("fill" + std::to_string(kib) + "." + std::to_string(n)), 0, bl(std::string(kib << 10, 'f')));
+        rc = co_await s->commit(std::move(t));
+      }
+    co_await s->checkpoint();
+    const auto was = s->stats();
+    co_await s->close();
+    for (int turn = 0; turn < 2; ++turn) {
+      s = co_await open();
+      if (!s) co_return;
+      EXPECT_TRUE(s->stats().index_known);
+      EXPECT_EQ(s->stats().index_keys_known, opts.index_numbers);
+      EXPECT_EQ(s->stats().index_above, was.index_above) << turn;
+      EXPECT_EQ(s->stats().index_wide, was.index_wide) << turn;
+      int taken = 0;
+      for (int o = 0; o < objects; ++o) {
+        Txn t;
+        t.omap_setkeys(obj("p" + std::to_string(o)), {{"small" + std::to_string(turn), bl("v")}});
+        if (co_await s->commit(std::move(t)) != 0) break;
+        ++taken;
+      }
+      co_await s->checkpoint();
+      no_shortage(*s);
+      if (turn == 0) std::cout << taken << " of " << objects << " taken" << std::endl;
+      Txn t;  // and it can be made empty
+      t.remove(obj("p" + std::to_string(turn)));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      co_await s->checkpoint();
+      no_shortage(*s);
+      if (HasFailure() || turn == 1) break;
+      co_await s->close();
+      break;
+    }
+    if (HasFailure()) co_return;
+    s = co_await open();
+    for (int o = 1; o < objects && !HasFailure(); o += 7) {
+      Txn t;
+      t.remove(obj("p" + std::to_string(o)));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0) << o;
+      if (o % 5 == 0) co_await s->checkpoint();
+    }
+    co_await s->checkpoint();
+    no_shortage(*s);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// One long key among usual ones makes the store keep more room only while it is there.
+TEST_F(StoreTest, ALongKeyThatIsGoneCostsNothing) {
+  opts.log_size = 64 << 20;
+  opts.idle_ckpt_ms = 0;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 400 << 20, opts), 0);
+    auto s = co_await open();
+    for (int i = 0; i < 20000; i += 1000) {
+      Txn t;
+      std::map<std::string, ceph::bufferlist> kv;
+      for (int k = i; k < i + 1000; ++k) kv[key_of("k", k)] = bl(std::string(100, 'v'));
+      t.omap_setkeys(obj("o"), std::move(kv));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    co_await s->checkpoint();
+    EXPECT_LE(s->stats().index_longest, 256u);
+    for (const char* how : {"object", "key", "range", "clear"}) {
+      SCOPED_TRACE(how);
+      const std::string longer(3000, 'l'), h = how;
+      Txn t;
+      t.omap_setkeys(obj("client"), {{longer, bl("v")}, {"other", bl("v")}});
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      co_await s->checkpoint();
+      EXPECT_EQ(s->stats().index_longest, 3009u);
+      EXPECT_GE(s->stats().index_long_keys, 1u);
+      t = Txn();
+      if (h == "object") t.remove(obj("client"));
+      if (h == "key") t.omap_rmkeys(obj("client"), {longer});
+      if (h == "range") t.omap_rmkeyrange(obj("client"), "l", "m");
+      if (h == "clear") t.omap_clear(obj("client"));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      co_await s->checkpoint();
+      EXPECT_EQ(s->stats().index_long_keys, 0u);
+      EXPECT_LE(s->stats().index_longest, 256u);
+      co_await fsck_clean(*s);
+    }
+    co_await s->close();
+  });
+}
+
+// Attributes with names as long as Ceph takes (256), and values: they are in the object's
+// entry, not in a key.
+TEST_F(StoreTest, LongestAttributeNames) {
+  opts.idle_ckpt_ms = 0;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 200 << 20, opts), 0);
+    auto s = co_await open();
+    auto oid = [](int i) { return ghobject_t(hobject_t(object_t(std::string(2047, 'n') + char('a' + i)), std::string(2048, 'l'), CEPH_NOSNAP, 77, 1, std::string(256, 's'))); };
+    auto name = [](int i) { return "_" + std::string(252, 'a') + std::to_string(100 + i); };
+    for (int o = 0; o < 20; ++o) {
+      Txn t;
+      for (int i = 0; i < 40; ++i) t.setattr(oid(o), name(i), bl(std::string(size_t(i * 50), 'v')));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      co_await s->checkpoint();
+    }
+    no_shortage(*s);
+    co_await fsck_clean(*s);
+    co_await s->close();
+    s = co_await open();
+    for (int o = 0; o < 20; ++o) {
+      const auto on = s->lookup(oid(o));
+      EXPECT_TRUE(on);
+      if (!on) continue;
+      EXPECT_EQ(on->xattrs.size(), 40u);
+      for (auto& [k, v] : on->xattrs) EXPECT_EQ(k.size(), 256u);
+      Txn t;
+      t.remove(oid(o));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    co_await s->checkpoint();
+    no_shortage(*s);
+    EXPECT_EQ(s->stats().index_bytes, 0u);
+    co_await s->close();
+  });
+}
+
 // The header has what the tree is like above the leaves, and its longest key: the same after
 // a mount, also after a crash, when the log has more. fsck_clean() compares them with the tree.
 TEST_F(StoreTest, TheHeaderHasTheNumbersOfTheIndex) {
@@ -8935,30 +9202,50 @@ TEST_F(StoreTest, TheHeaderHasTheNumbersOfTheIndex) {
 TEST_F(StoreTest, NumbersThatAnOlderBuildDidNotWrite) {
   opts.idle_ckpt_ms = 0;
   ASSERT_EQ(system(("xz -dc " NVOSD_TEST_DATA "/store-v8-tree.img.xz > " + path).c_str()), 0);
+  uint64_t lone = 400;
   for (int turn = 0; turn < 3; ++turn)
     run([&]() -> rt::Task<void> {
       auto s = co_await open();
       if (!s) co_return;
-      EXPECT_FALSE(s->stats().index_known) << turn;
+      // (What is above the leaves was counted at the first mount, and is in the header then.)
+      EXPECT_TRUE(s->stats().index_known) << turn;
+      EXPECT_FALSE(s->stats().index_keys_known) << turn;
+      EXPECT_GT(s->stats().index_above, 10u);
+      EXPECT_GE(s->stats().index_longest, 2509u);
       EXPECT_EQ(omap(*s, obj("o")).size(), 60u);
       Txn t;
       t.omap_setkeys(obj("new"), {{"k" + std::to_string(turn), bl("v")}});
       EXPECT_EQ(co_await s->commit(std::move(t)), 0);
       co_await s->checkpoint();
-      EXPECT_FALSE(s->stats().index_known) << turn;
+      EXPECT_FALSE(s->stats().index_keys_known) << turn;
       no_shortage(*s);
-      co_await fsck_clean(*s);
+      // It has pages with one child, which such builds made. Those that are written again are gone.
+      const auto r = co_await s->fsck(true);
+      EXPECT_EQ(r.errors, r.orphans);
+      EXPECT_LT(r.lone_pages, lone);
+      lone = r.lone_pages;
       co_await s->close();
     });
   run([&]() -> rt::Task<void> {
     auto s = co_await open();
     if (!s) co_return;
+    // All is there, and can be changed one by one, from the first on: that joins all of them.
+    for (int i = 0; i < 60; ++i) {
+      Txn t;
+      t.omap_setkeys(obj("o"), {{key_of("k", i / 2) + std::string(2501, char('a' + i / 2 % 26)) + char('0' + i % 2), bl("less")}});
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      if (i % 5 == 0) co_await s->checkpoint();
+    }
+    co_await s->checkpoint();
+    EXPECT_EQ(omap(*s, obj("o")).size(), 60u);
+    no_shortage(*s);
+    co_await fsck_clean(*s);
     Txn t;
     t.remove(obj("o"));
     t.remove(obj("new"));
     EXPECT_EQ(co_await s->commit(std::move(t)), 0);
     co_await s->checkpoint();
-    EXPECT_TRUE(s->stats().index_known);
+    EXPECT_TRUE(s->stats().index_keys_known);
     t = Txn();
     t.omap_setkeys(obj("o"), {{std::string(3000, 'k'), bl("v")}});
     EXPECT_EQ(co_await s->commit(std::move(t)), 0);
@@ -8967,7 +9254,7 @@ TEST_F(StoreTest, NumbersThatAnOlderBuildDidNotWrite) {
   run([&]() -> rt::Task<void> {
     auto s = co_await open();
     if (!s) co_return;
-    EXPECT_TRUE(s->stats().index_known);
+    EXPECT_TRUE(s->stats().index_keys_known);
     EXPECT_EQ(s->stats().index_longest, 3009u);
     co_await fsck_clean(*s);
     co_await s->close();
@@ -9007,6 +9294,29 @@ TEST_F(StoreTest, TheNeedHasTheLongKeys) {
     co_await s->checkpoint();
     EXPECT_EQ(co_await s->commit(std::move(gone)), 0);
     EXPECT_EQ((co_await s->need(again)).held, held);
+    // Keys that a transaction sets and clones go in twice.
+    Txn both;
+    std::map<std::string, ceph::bufferlist> kv;
+    for (int i = 0; i < 200; ++i) kv[key_of("k", i / 2) + std::string(2500, 'x') + std::to_string(i % 2)] = bl(std::string(1600, 'v'));
+    both.omap_setkeys(obj("both"), std::move(kv));
+    const uint64_t once = (co_await s->need(both)).long_bytes;
+    both.clone(obj("both"), obj("copy"));
+    EXPECT_GE((co_await s->need(both)).long_bytes, 2 * once - 100);
+    EXPECT_EQ(co_await s->commit(std::move(both)), 0);
+    co_await s->checkpoint();
+    no_shortage(*s);
+    // What could never go in is not said to fit, by any of those that are asked.
+    store::Need far;
+    far.keys = far.large = 2000;
+    far.bytes = 2000 * 2600;
+    EXPECT_TRUE(s->could_fit(far));
+    EXPECT_EQ(far.long_refs(), 0u);
+    const uint64_t size = far.size();
+    far.longest = 2509;
+    far.long_bytes = 2000 * 2477;
+    EXPECT_GT(far.long_refs(), 2000u);
+    EXPECT_EQ(far.size(), size + 4096 * far.long_refs());
+    if (!s->has_room(far)) EXPECT_FALSE(s->could_fit(far));
     // Names as long as Ceph allows, with bytes that take two in the index.
     for (const hobject_t& h : {hobject_t(object_t(std::string(2048, 'n')), "", CEPH_NOSNAP, 1, 1, std::string(256, 's')),
                                hobject_t(object_t(std::string(2048, '\0')), std::string(2048, 'l'), snapid_t(4), 1, 1, ""), hobject_t()})

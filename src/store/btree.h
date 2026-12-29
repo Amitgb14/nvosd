@@ -82,6 +82,7 @@ class Page {
   uint32_t size() const { return n_; }
   uint64_t memory() const { return bytes_.capacity() + sizeof(Page) + 96; }
   std::string key(uint32_t i) const;
+  size_t key_size(uint32_t i) const { return prefix_.size() + entry(i).first.size(); }
   std::string_view value(uint32_t i) const { return entry(i).second; }
   PageRef child(uint32_t i) const;
   // The first entry whose key is not less than k (size() if none).

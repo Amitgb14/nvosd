@@ -1,6 +1,7 @@
 #include "store/index.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -263,24 +264,38 @@ void Index::count_big(Onode& on) {
 //    has a key as short as parts two leaves, and is taken for 64 bytes at most: 32 in
 //    half a page. After a mount `above` is a guess, with 128 bytes.
 //    Keys that begin alike for hundreds of bytes, but not with the rest of their page, make
-//    longer ones (#182). What they have past kShortKey comes on top:
-//    - A page has two children at least (Merger::Builder::least()), and is larger than a
-//      block if it must. So n references make at most n / 2 pages, or as many as their bytes
-//      fill by case 1, and those are the references of the next level: long_above(). It all
-//      adds up to twice the lowest level for long keys, and to little more than that for short.
-//    - A reference to a new leaf is one byte longer at most than what its neighbours have in
-//      common, so than either of them. One of the two came with the layer: `longest` is that
-//      of the layer. And each key parts two leaves on either side: 2 * `long_bytes` in all.
-//    - Or both were in the tree (or will be, once the layers are in it), in the leaf that is
-//      parted now. They were in one page, so the reference has half a page at most: `old`.
-//    - A page above may be larger than a block. Written again, those of the paths to the changes
-//      count with what they have beyond it: as much as the largest page each, and all of them
-//      no more than all in the tree (Root::wide). It has three references at most then, so
-//      three times the longest key is the most for one that the merge before makes. And one
-//      with long references can become three, not two: a small rest, a long one, a small rest.
-//    - The levels are three, or as many as the tree has.
-//    The header has Root::longest and Root::wide. NOT covered: a tree with long keys that a
-//    build from before that has written, in leaves that small changes part (Root::known).
+//    longer ones (#182). With those it holds because of this:
+//    a. A page above the leaves has two children at least (Merger::Builder::least()). So there
+//       are fewer than leaves, and at most log2(leaves) levels, whatever the keys. A page of
+//       more than a block has three at most: it is as large as its longest three references.
+//    b. References of half a page at most, n of them put into a page of one block: that makes
+//       n + 1 pages at most. For each page but the last ends where the next reference does not
+//       fit, so it is more than half full, and it and the next are more than one page's bytes:
+//       n + 2 pages would have more than 1 + n / 2 blocks. So of n new references at one level
+//       come n at the next, no more, and a leaf that is parted writes two pages at each level:
+//       `2 * levels * leaves`, as for short keys. (Also if a page that is left with one child
+//       goes to the one beside it: that is one reference more there, and its own page is gone.)
+//    c. If the changes are dense, all pages above (A) are written, and those new ones. At the
+//       lowest level these are n at most, and as many as their bytes fill by case 1. At each
+//       further level they are half of the children by a, so in all levels 2 * n + A at most.
+//       With the A that are written again: 2 * A, and `long_above()` for the n.
+//    d. A reference of more than half a page can part one page in three: what is before it, it
+//       with one more, and what is after it. So two come at the next level, but there they are
+//       next to each other, and are two again: three pages for each, and 2 * n in long_above().
+//    e. A reference to a new leaf is one byte longer at most than what its neighbours have in
+//       common, so than either of them. One of the two came with the layer: `longest` is that
+//       of the layer. And each key parts two leaves on either side: 2 * `long_bytes` in all.
+//    f. Or both were in the tree (or will be, once the layers are in it), in the leaf that is
+//       parted now. They were in one page, so the reference has half a page at most (`old`).
+//       Root::longest says if there are so long ones. If that is not known, it is taken for
+//       half a page: by b that is nothing for changes that are scattered.
+//    g. A page above may be larger than a block. Those of the paths to the changes count with
+//       what they have beyond it: as much as the largest page each, or as the longest three
+//       references that the merge before puts there, and all of them no more than all in the
+//       tree has (Root::wide).
+//    h. The levels are three, or as many as the tree has, and what the merge before can add.
+//    Root::above and Root::wide are what the tree has, by the header, or counted at the mount
+//    (Index::measure()).
 // 6. A merge under way, and a layer that waits for the next: both must have their room,
 //    so it is the sum, always. The first frees what it replaces only at its end, and that
 //    is not counted on. The second meets a tree that has grown by what the first put in
@@ -322,33 +337,42 @@ uint64_t Index::blocks_for(const Change& c, const Change* before) const {
   if (c.leaves == 0 && c.counts == 0) return 0;
   static_assert(Page::kTarget == kPageBlock);
   const uint64_t fresh = c.fresh();
-  const uint64_t past_old = std::min(past_short(std::max({root_.longest, live_.longest, frozen_ ? frozen_->longest : 0, c.longest})), kHalfPage);
+  const uint64_t longest = std::max({root_.longest, live_.longest, frozen_ ? frozen_->longest : 0, c.longest});
+  // (d. A reference has some 30 bytes besides its key.)
+  const uint64_t pages = longest > kHalfPage ? 3 : 2;
+  const uint64_t past_old = std::min(past_short(longest), kHalfPage);
   const uint64_t parted = std::min(2 * c.leaves + std::min(c.shared, c.leaves + c.apart), root_.again + (before ? 2 * before->grown() : 0));
   const uint64_t old = long_above(parted, past_old, parted * past_old);
   // (A page above can be larger: a large page in many runs has a long reference.)
   const uint64_t all_above = root_.above + (before ? before->leaves_out() / 32 + 4 + before->refs : 0) + 4, wide = 1 + root_.largest / 512;
-  const uint64_t levels = std::max<uint64_t>(3, root_.levels), pages = std::max(past_old, past_short(c.longest)) > kHalfPage / 2 ? 3 : 2;
+  const uint64_t more_levels = before && before->longest > kLongKey ? uint64_t(std::bit_width(before->leaves_out())) : 0;
+  const uint64_t levels = std::max<uint64_t>(3, root_.levels + more_levels);
   const uint64_t counted = (c.counts + 4) / 5;
-  const uint64_t most_wide = std::max<uint64_t>(root_.largest, before ? 3 * std::max(root_.longest, before->longest) / kPageBlock + 2 : 0);
-  const uint64_t larger = std::min(root_.wide + (before ? before->refs : 0), levels * (c.leaves + counted) * (most_wide - std::min<uint64_t>(most_wide, 1)));
-  const uint64_t above = std::min(levels * c.leaves + larger, all_above) * wide;
-  const uint64_t counts = std::min(2 * counted + 2 * std::min(levels * counted, all_above) * wide, count_blocks_ * wide);
-  const uint64_t some = 2 * c.leaves + std::min(c.shared, c.leaves + c.apart) + pages * above;
+  const uint64_t most_wide = std::max<uint64_t>(root_.largest, before && before->longest > kLongKey ? 3 * std::max(root_.longest, before->longest) / kPageBlock + 2 : 1);
+  const uint64_t larger = std::min(root_.wide + (before ? before->refs : 0), levels * (c.leaves + counted) * (most_wide - 1));
+  const uint64_t above = std::min(pages * (levels * c.leaves + larger), pages * all_above + old) * wide;
+  const uint64_t counts = std::min(2 * counted + pages * std::min(levels * counted, all_above) * wide, count_blocks_ * wide);
+  const uint64_t some = 2 * c.leaves + std::min(c.shared, c.leaves + c.apart) + above;
   const uint64_t all = root_.again + (before ? 2 * before->grown() : 0) + c.apart;
-  return std::min(some, all) + fresh + (fresh + c.apart) / 32 + c.refs + old + counts + 16;
+  // (All of the leaves once more, and what is above them: `all` has the pages above as well.)
+  return std::min(some, all + old) + fresh + (fresh + c.apart) / 32 + c.refs + counts + 16;
 }
 // The blocks that so many new references take in all levels above the leaves, on top of a 32nd
-// of a page for each: their keys have `past` bytes more than kShortKey at most, and all of them
-// together `most`. Never less for more of any of them: what a commit needs is reckoned with
-// somewhat more than what comes (Store::need()).
+// of a page for each, by case 5 c: their keys have `past` bytes more than kShortKey at most, and
+// all of them together `most`. Never less for more of any of them: what a commit needs is
+// reckoned with somewhat more than what comes (Store::need()).
 uint64_t Index::long_above(uint64_t refs, uint64_t past, uint64_t most) {
   if (refs == 0 || past == 0 || most == 0) return 0;
-  // (The lowest level without that 32nd; 2 * kShortKey bytes each are a little more than it.)
-  uint64_t blocks = std::min(refs * past, most) / kHalfPage + refs / 4096 + 2;
-  for (uint64_t n = refs; n > 1;) {
-    const uint64_t pages = (2 * kShortKey * n + std::min(n * past, most)) / kHalfPage + 1;
-    n = std::min((n + 1) / 2, pages);
-    blocks += (2 * kShortKey * n + std::min(n * past, most)) / kHalfPage + 1;
+  const bool large = past + kShortKey > kHalfPage;
+  if (large) refs *= 2;  // (d)
+  uint64_t blocks = 0;
+  for (uint64_t n = refs;;) {
+    const uint64_t b = std::min(n * past, most * (large ? 2 : 1));
+    // (The lowest level without that 32nd; 2 * kShortKey bytes each are a little more than it.)
+    const uint64_t pages = std::min(n, (n == refs ? n / 4096 + 1 : 2 * kShortKey * n / kHalfPage) + b / kHalfPage + 1);
+    blocks += pages + (large ? b / Page::kTarget : 0);
+    if (n == 1) break;
+    n = std::min((n + 1) / 2, std::max<uint64_t>(pages, 1));
   }
   return blocks;
 }
@@ -513,8 +537,7 @@ rt::Task<void> Index::load_all(std::vector<PageRef> pages) {
 
 void Index::load(const Root& root, uint64_t next_nid, uint64_t objects) {
   root_ = root;
-  if (!root.page) root_.known = true, root_.above = root_.wide = root_.longest = 0;  // (nothing in it)
-  if (!root_.known) root_.above = std::min(root.blocks, root.blocks / 16 + 1);
+  if (!root.page) root_.forget_all();
   root_.again = 2 * root.blocks;
   next_nid_ = next_nid;
   live_.first_nid = next_nid;
@@ -528,7 +551,53 @@ rt::Task<int> Index::check_root() {
   if (!p) co_return rc < 0 ? rc : -EIO;
   root_.levels = p->level();
   pages_.put(std::move(p));
+  if (!root_.known) co_await measure();
   co_return 0;
+}
+// The header does not say what is above the leaves: an older build has written it. Reads those
+// pages, some 50 times fewer than leaves, many at a time. The keys in the leaves stay unknown:
+// for them the longest is taken that two can have in one page.
+rt::Task<void> Index::measure() {
+  uint64_t above = 0, wide = 0, longest = 0;
+  bool all = true;
+  std::vector<PageRef> level{root_.page}, next;
+  for (uint64_t l = root_.levels; l > 0; --l, level = std::exchange(next, {})) {
+    for (size_t at = 0; at < level.size(); at += kMeasured) {
+      const size_t n = std::min(kMeasured, level.size() - at);
+      std::vector<PagePtr> pages(n);
+      rt::WaitGroup wg;
+      wg.add(int(n));
+      auto one = [](Index* ix, PageRef r, PagePtr* to, rt::WaitGroup* wg) -> rt::Task<void> {
+        int rc = 0;
+        *to = co_await ix->read_page(r, &rc);
+        wg->done();
+      };
+      for (size_t i = 0; i < n; ++i) rt::spawn(one(this, level[at + i], &pages[i], &wg));
+      co_await wg.wait();
+      for (size_t i = 0; i < n; ++i) {
+        above += level[at + i].blocks();
+        wide += level[at + i].blocks() - 1;
+        const PagePtr& p = pages[i];
+        // (Not readable: who needs it gets an error, as ever. The store opens.)
+        if (!p || p->level() != l) {
+          all = false;
+          continue;
+        }
+        for (uint32_t k = 0; k < p->size(); ++k) {
+          longest = std::max<uint64_t>(longest, p->key_size(k));
+          if (l > 1) {
+            next.push_back(p->child(k));
+            if (!next.back()) next.pop_back(), all = false;
+          }
+        }
+      }
+    }
+  }
+  root_.known = all;
+  root_.keys_known = false;
+  root_.above = all ? above : std::max(above, root_.blocks / 16 + 1);
+  root_.wide = wide;
+  root_.longest = std::max(longest, kHalfPage);
 }
 
 // ---------------------------------------------------------------- lookups
@@ -1279,13 +1348,14 @@ class Merger {
   rt::Task<int> merge() {
     if (!ch_.peek()) co_return 0;
     std::vector<Child> top;
+    std::optional<Orphan> lone;  // all that is left of the tree
     uint8_t level = 0;
     if (ix_.root_.page) {
       PagePtr root = co_await ix_.load(ix_.root_.page);
       level = root->level();
       Builder b(*this, level);
       b.begin("");
-      if (int r = co_await rewrite(ix_.root_.page, "", nullptr, &b); r < 0) co_return r;
+      if (int r = co_await rewrite(ix_.root_.page, "", nullptr, &b, &lone); r < 0) co_return r;
       b.end(&top);
     } else {
       Builder b(*this, 0);
@@ -1293,7 +1363,13 @@ class Merger {
       if (int r = co_await merge_leaf(nullptr, nullptr, &b); r < 0) co_return r;
       b.end(&top);
     }
+    if (lone) {
+      top.push_back(std::move(lone->page));
+      level = lone->level;
+    }
     while (top.size() > 1) {
+      // (A page has its level in a byte. With two children in each page it never comes to this.)
+      if (level == UINT8_MAX) co_return -EOVERFLOW;
       Builder b(*this, ++level);
       b.begin("");
       for (auto& c : top) add_child(b, c);
@@ -1308,16 +1384,15 @@ class Merger {
       PagePtr p = co_await ix_.load(root);
       if (p->size() != 1) break;
       PageRef c = p->child(0);
-      drop(root, level);
+      drop(root, level, p.get());
       root = std::move(c);
       --level;
     }
     ix_.merged_.page = std::move(root);
     ix_.merged_.levels = level;
-    if (!ix_.merged_.page) {  // empty: whatever there was, all is known again
-      ix_.merged_.above = ix_.merged_.wide = ix_.merged_.longest = 0;
-      ix_.merged_.known = true;
-    }
+    Index::Root& now = ix_.merged_;
+    if (!now.page) now.forget_all();  // whatever there was, all is known again
+    if (now.keys_known && now.long_keys == 0) now.longest = std::min(now.longest, Index::kLongKey);
     co_return 0;
   }
 
@@ -1326,6 +1401,12 @@ class Merger {
     PageRef ref;
   };
   using Entry = Page::Entry;
+  // A page whose parent has no other child any more. The parent is not written: this goes to
+  // the page next to it, or up, until there is one.
+  struct Orphan {
+    Child page;
+    uint8_t level;  // of the page itself
+  };
 
   // Packs entries, added in key order, into pages of one level.
   struct Builder {
@@ -1357,7 +1438,7 @@ class Merger {
       // (one large entry too), wait for the next one: cut() takes the first
       // key of the next page from it.
       if (bytes > 6 * Page::kTarget || size(uint32_t(e.size())) > 2 * Page::kTarget)
-        if (const uint32_t n = fit(); n < e.size()) cut(n);
+        if (const uint32_t n = fit(); n + least() <= e.size()) cut(n);
     }
     // A leaf of the old tree that holds one entry, k, becomes a page of this
     // one as it is.
@@ -1394,10 +1475,19 @@ class Merger {
       while (i < a.size() && i < z.size() && a[i] == z[i]) ++i;
       return i;
     }
-    // A page above the leaves has two children at least, if there are two, and is larger
-    // than a block then if their keys are long. With one in each, a level would have as many
-    // pages as the one below, and there would be no end to the levels (#182).
+    // A page above the leaves has two children at least, and is larger than a block then if
+    // their keys are long. So a tree of n leaves has at most log2(n) levels above them, and
+    // fewer than n pages in all of these, whatever the keys and the order they come in (#182).
+    // Entries that come after a cut are never fewer: cut() leaves so many, or none. If there
+    // is one only in all, see lone().
     uint32_t least() const { return level ? 2 : 1; }
+    bool lone() const { return level > 0 && e.size() == 1 && pages.empty(); }
+    Entry pop() {
+      Entry last = std::move(e.back());
+      bytes -= Page::entry_size(last);
+      e.pop_back();
+      return last;
+    }
     // How many of the first entries fill a page.
     uint32_t fit() const {
       uint64_t b = 0;
@@ -1434,6 +1524,8 @@ class Merger {
             while (h < n && half < bytes / 2) half += Page::entry_size(e[h++]);
             n = std::max(std::min(least(), n), h);
           }
+          // Not one left over: the page before gives one, or if it has only two, takes it.
+          if (e.size() - n < least()) n = n > least() ? n - 1 : uint32_t(e.size());
         }
         cut(n);
       }
@@ -1460,14 +1552,19 @@ class Merger {
     }
     ix_.merged_.blocks += r.blocks();
     if (level > 0) ix_.merged_.above += r.blocks(), ix_.merged_.wide += r.blocks() - 1;
+    for (uint32_t i = 0; i < n; ++i) ix_.merged_.long_keys += e[i].first.size() > Index::kLongKey;
     ix_.merge_blocks_ += r.blocks();
     ix_.merged_.largest = std::max(ix_.merged_.largest, r.blocks());
     io_.write_page(r, bytes);
     if (cache) ix_.pages_.put(Page::parse(std::move(bytes), r.id));
     return r;
   }
-  void drop(const PageRef& r, uint8_t level) {
+  // p: the page, if it was read.
+  void drop(const PageRef& r, uint8_t level, const Page* p) {
     ix_.merged_.blocks -= r.blocks();
+    if (p && ix_.merged_.long_keys)
+      for (uint32_t i = 0; i < p->size(); ++i)
+        if (p->key_size(i) > Index::kLongKey) ix_.merged_.long_keys -= std::min<uint64_t>(ix_.merged_.long_keys, 1);
     if (level > 0) {
       ix_.merged_.above -= std::min<uint64_t>(ix_.merged_.above, r.blocks());
       ix_.merged_.wide -= std::min<uint64_t>(ix_.merged_.wide, r.blocks() - 1);
@@ -1578,8 +1675,10 @@ class Merger {
   // The entries of page r, which holds [lo, hi), with the changes in that
   // range, into b. r is then no part of the new tree.
   // (`up`, up_hi: the page above, where it ends; r is its child `at`.)
-  rt::Task<int> rewrite(PageRef r, std::string lo, const std::string* hi, Builder* b, const Page* up = nullptr,
-                        const std::string* up_hi = nullptr, uint32_t at = 0) {
+  // lost: if set, a page that comes before all in r, some levels below: it goes in as well.
+  // Set at the end: nothing is left of r but that, and it is not in b.
+  rt::Task<int> rewrite(PageRef r, std::string lo, const std::string* hi, Builder* b, std::optional<Orphan>* lost,
+                        const Page* up = nullptr, const std::string* up_hi = nullptr, uint32_t at = 0) {
     if (b->level == 0 && !b->cache) b->cache = ix_.pages_.has(r.id);
     PagePtr p = co_await load(r);
     if (p->level() != b->level) fatal("page " + std::to_string(r.id) + " is of another level");
@@ -1612,9 +1711,11 @@ class Merger {
         if (!touches(clo, chi)) {
           // It stays, unless what is left of the pages before it is little,
           // or fits into it: then they become one.
+          // Always if they have one child only.
           const uint64_t left = kids.e.empty() ? 0 : kids.size(uint32_t(kids.e.size()));
-          if (left == 0 || c.len > 2 * Page::kTarget ||
-              (left >= Page::kTarget / 4 && left + c.len > Page::kTarget)) {
+          if (!*lost && !kids.lone() &&
+              (left == 0 || c.len > 2 * Page::kTarget ||
+               (left >= Page::kTarget / 4 && left + c.len > Page::kTarget))) {
             kids.end(&out);
             out.push_back({std::move(clo), std::move(c)});
             continue;
@@ -1623,17 +1724,84 @@ class Merger {
           if (int rc = co_await drop_tree(std::move(c), p->level() - 1); rc < 0) co_return rc;
           continue;
         }
-        kids.begin(clo);
-        if (int rc = co_await rewrite(std::move(c), std::move(clo), chi, &kids, p.get(), hi, i); rc < 0) co_return rc;
+        kids.begin(*lost ? (*lost)->page.first : clo);
+        if (*lost && (*lost)->level + 1 == kids.level) {
+          add_child(kids, (*lost)->page);
+          lost->reset();
+        }
+        if (int rc = co_await rewrite(std::move(c), std::move(clo), chi, &kids, lost, p.get(), hi, i); rc < 0) co_return rc;
       }
-      kids.end(&out);
+      if (int rc = co_await finish(&kids, &out, lost); rc < 0) co_return rc;
       for (auto& c : out) add_child(*b, c);
     }
-    drop(r, p->level());
+    drop(r, p->level(), p.get());
     if (!ok_) co_return -ENOSPC;
     // (Not `co_return due() ? co_await pause() : 0`: gcc 14 pauses either way.)
     if (io_.due()) co_return co_await io_.pause();
     co_return 0;
+  }
+
+  // The end of a page whose children are kids' pages, after those in *out. If a page is left
+  // alone (*lost, or the only one in kids), it goes to the one before it, or stays in *lost
+  // if there is none.
+  rt::Task<int> finish(Builder* kids, std::vector<Child>* out, std::optional<Orphan>* lost) {
+    if (*lost && !kids->e.empty()) {
+      if ((*lost)->level + 1 == kids->level) {
+        add_child(*kids, (*lost)->page);
+      } else {
+        std::vector<Child> with;
+        if (int rc = co_await append(child_of(kids->pop()), kids->level - 1, std::move(**lost), &with); rc < 0) co_return rc;
+        for (auto& c : with) add_child(*kids, c);
+      }
+      lost->reset();
+    }
+    if (kids->lone()) {
+      *lost = Orphan{child_of(kids->pop()), uint8_t(kids->level - 1)};
+    } else {
+      kids->end(out);
+    }
+    if (*lost && !out->empty()) {
+      Child last = std::move(out->back());
+      out->pop_back();
+      Orphan o = std::move(**lost);
+      lost->reset();
+      if (int rc = co_await append(std::move(last), kids->level, std::move(o), out); rc < 0) co_return rc;
+    }
+    co_return 0;
+  }
+  static Child child_of(Entry e) {
+    Child c;
+    const char* q = e.second.data();
+    if (!c.ref.decode(q, q + e.second.size())) fatal("a bad page reference");
+    c.first = std::move(e.first);
+    return c;
+  }
+  // Page `to` of a level above that of `o`, with o as the last below it: in one or two pages.
+  rt::Task<int> append(Child to, uint8_t level, Orphan o, std::vector<Child>* out) {
+    PagePtr p = ix_.pages_.get(to.ref.id);
+    if (!p) {
+      if (!ok_) co_return -ENOSPC;
+      if (int rc = co_await io_.pause(true); rc < 0) co_return rc;  // it may have been written just now
+      p = co_await ix_.load(to.ref);
+    }
+    Builder all(*this, level);
+    all.begin(to.first);
+    const uint32_t n = p->size();
+    for (uint32_t i = 0; i < n; ++i) {
+      Child c{i ? p->key(i) : to.first, p->child(i)};
+      if (!c.ref) fatal("a bad page reference");
+      if (i + 1 < n || o.level + 1 == level) {
+        add_child(all, c);
+        continue;
+      }
+      std::vector<Child> with;
+      if (int rc = co_await append(std::move(c), level - 1, std::move(o), &with); rc < 0) co_return rc;
+      for (auto& w : with) add_child(all, w);
+    }
+    if (o.level + 1 == level) add_child(all, o.page);
+    drop(to.ref, level, p.get());
+    all.end(out);
+    co_return ok_ ? 0 : -ENOSPC;
   }
 
   // A leaf's entries (null: none) and the changes below hi. A leaf of more than
@@ -1680,22 +1848,37 @@ class Merger {
 
   // The page and all below it are no part of the new tree.
   rt::Task<int> drop_tree(PageRef r, uint8_t level) {
+    PagePtr p;
     if (level > 0) {
-      PagePtr p = co_await ix_.load(r);
+      p = co_await ix_.load(r);
       for (uint32_t i = 0; i < p->size(); ++i) {
         if (level == 1) {
           PageRef c = p->child(i);
           if (!c) fatal("a bad page reference");
-          drop(c, 0);
+          const PagePtr leaf = co_await for_long_keys(c);
+          drop(c, 0, leaf.get());
         } else if (int rc = co_await drop_tree(p->child(i), level - 1); rc < 0) {
           co_return rc;
         }
       }
     }
-    drop(r, level);
+    if (level == 0) p = co_await for_long_keys(r);
+    drop(r, level, p.get());
     if (io_.due()) co_return co_await io_.pause();
     co_return 0;
   }
+  // A leaf that goes unread, with a range: read, but only while the tree has long keys, to see
+  // if they go with it, and not too many. (Else long_keys stays too high: that costs room only.)
+  rt::Task<PagePtr> for_long_keys(PageRef r) {
+    PagePtr p;
+    if (ix_.merged_.keys_known && ix_.merged_.long_keys && looked_for_ < kMostLookedFor) {
+      ++looked_for_;
+      p = co_await ix_.load(std::move(r));
+    }
+    co_return p;
+  }
+  static constexpr uint32_t kMostLookedFor = 1024;
+  uint32_t looked_for_ = 0;
 
   Index& ix_;
   Index::Io& io_;
@@ -1743,8 +1926,8 @@ rt::Task<void> Index::free_retired() {
 }
 
 rt::Task<void> Index::check_pages(std::function<void(const PageRef&)> mark,
-                                  std::function<void(std::string)> problem) {
-  uint64_t blocks = 0, above = 0, wide = 0, longest = 0;
+                                  std::function<void(std::string)> problem, uint64_t* lone) {
+  uint64_t blocks = 0, above = 0, wide = 0, longest = 0, long_keys = 0;
   std::vector<std::pair<PageRef, int>> todo;  // and the level it must be of (-1: any)
   if (root_.page) todo.emplace_back(root_.page, -1);
   std::string last;
@@ -1761,16 +1944,20 @@ rt::Task<void> Index::check_pages(std::function<void(const PageRef&)> mark,
       continue;
     }
     if (level >= 0 && p->level() != level) problem(name + ": wrong level");
+    for (uint32_t i = 0; i < p->size(); ++i) {
+      longest = std::max<uint64_t>(longest, p->key_size(i));
+      long_keys += p->key_size(i) > kLongKey;
+    }
     if (p->level() == 0) {
       for (uint32_t i = 0; i < p->size(); ++i) {
         std::string k = p->key(i);
         if (k <= last) problem(name + ": keys out of order");
-        longest = std::max<uint64_t>(longest, k.size());
         last = std::move(k);
       }
     } else {
       above += r.blocks();
       wide += r.blocks() - 1;
+      if (lone) *lone += p->size() < 2;
       for (uint32_t i = p->size(); i-- > 0;) {
         PageRef c = p->child(i);
         if (c) todo.emplace_back(std::move(c), p->level() - 1);
@@ -1780,10 +1967,14 @@ rt::Task<void> Index::check_pages(std::function<void(const PageRef&)> mark,
   }
   if (blocks != root_.blocks)
     problem("the index has " + std::to_string(blocks) + " blocks, not " + std::to_string(root_.blocks));
-  // (A key that is gone may have been the longest. Keys of counts and extents are not looked at.)
-  if (root_.known && (above != root_.above || wide != root_.wide || longest > std::max(root_.longest, kShortKey)))
-    problem("the index has " + std::to_string(above) + " blocks above the leaves, " + std::to_string(wide) + " of them in larger pages, and a key of " +
-            std::to_string(longest) + " bytes, not " + std::to_string(root_.above) + ", " + std::to_string(root_.wide) + " and " + std::to_string(root_.longest));
+  auto differs = [&](const char* what, uint64_t is, uint64_t said) {
+    problem("the index has " + std::string(what) + ": " + std::to_string(is) + ", and not " + std::to_string(said));
+  };
+  if (root_.known && above != root_.above) differs("blocks above the leaves", above, root_.above);
+  if (root_.known && wide != root_.wide) differs("blocks of larger pages above the leaves", wide, root_.wide);
+  // (These may be less: of keys that are gone.)
+  if (longest > std::max(root_.longest, kLongKey) && (root_.keys_known || longest <= kHalfPage)) differs("a key of bytes", longest, root_.longest);
+  if (root_.keys_known && long_keys > root_.long_keys) differs("long keys", long_keys, root_.long_keys);
 }
 
 }  // namespace nvosd::store

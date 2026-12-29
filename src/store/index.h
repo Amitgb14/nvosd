@@ -81,12 +81,20 @@ class Index : public PageFetcher {
     uint64_t blocks = 0;  // of all its pages
     uint64_t next_page = 1;
     uint32_t largest = 1;  // blocks of the largest page there was
-    // The blocks of its pages above the leaves, what of them is beyond a block for each page,
-    // and the length of the longest key there was. A header has them if they are known: not
-    // for a tree that a build from before them has written, until it is empty once. Then
-    // `above` is a guess, see load(), and the others are what was seen since the mount.
-    uint64_t above = 0, wide = 0, longest = 0;
+    // The blocks of its pages above the leaves, and what of them is beyond a block for each
+    // page. A header of an older build does not have them: then they are counted at the mount,
+    // see measure(). (known: false if not all could be read. Then they are a guess.)
+    uint64_t above = 0, wide = 0;
     bool known = false;
+    // No key in its pages is longer, but of those of up to kLongKey bytes; and how many longer
+    // than that it has at most. keys_known: not of a tree that an older build has written, until
+    // it is empty once. Then `longest` is what is certain: see blocks_for(), case 5 f.
+    uint64_t longest = 0, long_keys = 0;
+    bool keys_known = false;
+    void forget_all() {  // an empty tree
+      above = wide = longest = long_keys = 0;
+      known = keys_known = true;
+    }
     // Not in the header: how many blocks all its pages would take at most, written again,
     // and the levels above the leaves.
     uint64_t again = 0, levels = 0;
@@ -119,6 +127,7 @@ class Index : public PageFetcher {
   static constexpr unsigned kSegmentShift = 18;     // the extents of 256 KiB of an object are one entry,
   static constexpr uint64_t kInlineExtents = 512;   // once they take more than this
   static constexpr uint64_t kOmapKey = 9;           // what a pair's key has in the tree besides
+  static constexpr uint64_t kLongKey = 256;         // Root::long_keys are longer
   static constexpr uint64_t kShortKey = 32;         // of a key above the leaves, blocks_for() has so much in it
   static uint64_t past_short(uint64_t key) { return key - std::min(key, kShortKey); }
   static constexpr uint64_t kPairBytes = 40;        // of an omap pair, besides key and value
@@ -233,7 +242,8 @@ class Index : public PageFetcher {
   uint64_t next_nid() const { return next_nid_; }
   void load(const Root& root, uint64_t next_nid, uint64_t objects);
   const Root& root() const { return root_; }
-  rt::Task<int> check_root();  // is it there? 0 or -errno
+  // At a mount: is the root there? 0 or -errno. And what the header does not say of the tree.
+  rt::Task<int> check_root();
 
   uint64_t live_bytes() const { return live_.bytes; }
   uint64_t frozen_bytes() const { return frozen_ ? frozen_->bytes : 0; }
@@ -254,6 +264,8 @@ class Index : public PageFetcher {
   uint64_t blocks_needed() const;
   // The same with no changes but those: as after a checkpoint.
   uint64_t blocks_for(uint64_t keys, uint64_t bytes, uint64_t longest = 0) const;  // of a few small entries; with keys so long
+  // Of so many new references above the leaves, see blocks_for(), case 5 c.
+  static uint64_t long_above(uint64_t refs, uint64_t past, uint64_t most);
   // What counts for the live layer once the object (null: a new one) changes there, too:
   // 0 if it has already.
   uint64_t unheld(const ghobject_t& o, const Onode* on) const;
@@ -269,7 +281,7 @@ class Index : public PageFetcher {
 
   // Every page of the tree: its blocks to `mark`; what is wrong to `problem`.
   rt::Task<void> check_pages(std::function<void(const PageRef&)> mark,
-                             std::function<void(std::string)> problem);
+                             std::function<void(std::string)> problem, uint64_t* lone = nullptr);
 
  private:
   friend class Merger;
@@ -338,7 +350,8 @@ class Index : public PageFetcher {
     uint64_t leaves_out() const { return 2 * leaves + std::min(shared, leaves + apart) + fresh() + apart + 1; }
   };
   static constexpr uint64_t kHalfPage = kBigEntry / 2;
-  static uint64_t long_above(uint64_t refs, uint64_t past, uint64_t most);
+  static constexpr size_t kMeasured = 128;  // pages at a time
+  rt::Task<void> measure();
   void count_key(uint64_t size) {  // one more in live_
     live_.longest = std::max(live_.longest, size);
     live_.long_bytes += past_short(size);

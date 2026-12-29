@@ -5,8 +5,8 @@
 //   c++ <store_test's flags> make_v8_tree_store.cc <store_test's libraries>
 //   ./a.out store-v8-tree.img && xz -9 *.img
 //
-// Object "o" has 60 omap pairs with keys of 2509 bytes that begin alike in twos, all in the
-// tree: closed after its checkpoint.
+// Object "o" has 60 omap pairs with keys of 2509 bytes that begin alike in twos and
+// values of 1600, all in the tree: closed after its checkpoint.
 #include <cstdio>
 #include <map>
 #include <memory>
@@ -32,7 +32,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 60; ++i) {
       char head[16];
       std::snprintf(head, sizeof head, "k%06d", i / 2);
-      kv[head + std::string(2501, char('a' + i / 2 % 26)) + char('0' + i % 2)].append("v" + std::to_string(i));
+      kv[head + std::string(2501, char('a' + i / 2 % 26)) + char('0' + i % 2)].append(std::string(1600, 'v'));
     }
     store::Txn t;  // (as store_test's obj("o"))
     t.omap_setkeys(hobject_t(object_t("o"), "", CEPH_NOSNAP, std::hash<std::string>{}("o") & 0xffffffff, 1, ""), std::move(kv));
