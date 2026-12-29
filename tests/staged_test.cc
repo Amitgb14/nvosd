@@ -1803,11 +1803,11 @@ class LogWaitTest : public StagedTest {
   }
   // At most 20 s: what never comes is a failure, not a test that hangs.
   template <typename F>
-  static rt::Task<void> until(F cond) {
+  static rt::Task<void> until(F cond, int line = __builtin_LINE()) {
     const auto end = rt::Clock::now() + std::chrono::seconds(20);
     while (!cond()) {
       if (rt::Clock::now() > end) {
-        ADD_FAILURE() << "never came";
+        ADD_FAILURE() << "never came: line " << line;
         fflush(stdout);
         _exit(1);  // (what still runs has pointers to all this)
       }
@@ -2032,8 +2032,11 @@ TEST_F(LogWaitTest, WhatStaysIsLeftFreeToo) {
 // Several that wait, each with old keys: what each adds counts, and once what the largest takes
 // meanwhile. The old keys are there already, they add nothing.
 TEST_F(LogWaitTest, SeveralThatWaitCountTheirOldKeysOnce) {
-  wait.every = wait.pause = ms(1500);
-  wait.limit = std::chrono::minutes(2);
+  wait.every = wait.limit = std::chrono::minutes(2);
+  // By their own clocks they may never be tried at the same time. Less to leave free for the
+  // primaries: all are tried again at once.
+  uint64_t share = 200 << 20;
+  wait.leave = [&] { return share; };
   run([&]() -> rt::Task<void> {
     auto s = co_await make(256 << 20);
     constexpr int kLogs = 4;
@@ -2071,14 +2074,20 @@ TEST_F(LogWaitTest, SeveralThatWaitCountTheirOldKeysOnce) {
       in_tries = std::max(in_tries, s->staged_left());
       all = std::max(all, s->staged_left() + c.wanted());
     };
-    co_await until([&] {
-      look();
-      return in_tries >= 2 * 2 * bytes + bytes + 3 * old;  // two at once
-    });
-    for (const auto end = rt::Clock::now() + ms(3500); rt::Clock::now() < end;) {
-      look();
-      co_await rt::Reactor::current().yield_idle(ms(0));
+    for (int round = 0; round < 10; ++round) {
+      co_await until([&] {
+        look();
+        return s->staged_left() == 0;
+      });
+      co_await pass(2 * wait.pause);
+      share -= 4 << 20;
+      const auto end = rt::Clock::now() + ms(200);
+      while (rt::Clock::now() < end) {
+        look();
+        co_await rt::Reactor::current().yield_idle(ms(0));
+      }
     }
+    EXPECT_GE(in_tries, 2 * 2 * bytes + bytes + 3 * old) << "two at once, or this tests nothing";
     EXPECT_LE(all, kLogs * 2 * bytes + 3 * peak);
     stopping = true;
     co_await all_done();
@@ -2086,6 +2095,7 @@ TEST_F(LogWaitTest, SeveralThatWaitCountTheirOldKeysOnce) {
     stopping = false;
     co_await s->close();
   });
+  wait.leave = {};
 }
 
 // What waiting logs count is given back whichever way each ends, and once.
