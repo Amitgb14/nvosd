@@ -1073,6 +1073,82 @@ TEST_F(ColdLogTest, ItsOwnBytesCountFromTheStart) {
   });
 }
 
+// Several logs read at once, and two writes stand in line that do not fit beside all that the old
+// keys can be: that counts until the last log has read, it is no less than what they then have to
+// write, and neither write is refused.
+TEST_F(ColdLogTest, SeveralReadAtOnce) {
+  run([&]() -> rt::Task<void> {
+    constexpr int kLogs = 3;
+    auto s = co_await make(1 << 30);
+    std::vector<ghobject_t> metas;
+    for (int l = 0; l < kLogs; ++l) {
+      metas.emplace_back(spg_t(pg_t(20 + l, 1)).make_pgmeta_oid());
+      for (int i = 0; i < 6000; i += 200) {
+        Txn t;
+        t.omap_setkeys(metas[l], keys(i, i + 200));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+    }
+    co_await s->close();
+    s.reset();
+    s = co_await open();
+    std::vector<int> res(kLogs, 1);
+    std::vector<std::optional<store::OldKeys>> old(kLogs);
+    int began = 0;
+    for (int l = 0; l < kLogs; ++l)
+      rt::spawn_fn([&, l]() -> rt::Task<void> {
+        Staged how = staged();
+        how.meta = metas[l];
+        how.try_whole = false;
+        how.old_keys = &old[l];
+        how.counts = [&] { ++began; };
+        Txn t;
+        t.omap_setkeys(metas[l], keys(5000, 5600));
+        res[l] = co_await store::commit_staged(*s, std::move(t), how);
+      });
+    const auto reading = [&] { return std::count(old.begin(), old.end(), std::nullopt); };
+    while (reading() == kLogs && (began < kLogs || !s->staged_unknown())) co_await tick();
+    EXPECT_EQ(reading(), kLogs) << "this tests nothing";
+    const uint64_t most = s->staged_unknown();
+    const auto leave = [&] { return osd::leave_free(*s, 0.97, 4, 0); };
+    store::Need need;
+    while (need.blocks += 256, s->has_room(osd::beside(need, leave()))) {}
+    need.blocks += most / 8 / 4096;
+    osd::RoomLine line;
+    std::vector<int> got(2, 1);
+    int looked = 0;
+    for (int w = 0; w < 2; ++w)
+      rt::spawn_fn([&, w]() -> rt::Task<void> {
+        osd::RoomLine::Place place(line);
+        std::optional<rt::Clock::time_point> until;
+        int rc = -EAGAIN;
+        while (rc == -EAGAIN) {
+          rc = co_await osd::own_room(place, *s, need, leave, rt::Clock::now(), &until, [&](auto d) {
+            ++looked;
+            return rt::Reactor::current().sleep_for(d);
+          });
+        }
+        got[w] = rc;
+      });
+    while (reading()) {
+      EXPECT_GT(s->staged_unknown(), 0u) << reading() << " still read";
+      co_await tick();
+    }
+    EXPECT_EQ(s->staged_unknown(), 0u);
+    EXPECT_GT(looked, 0) << "this tests nothing";
+    uint64_t stay = 0;
+    for (auto& o : old) stay += o->stay;
+    EXPECT_GT(stay, kLogs * 5400u * 2000);
+    EXPECT_GE(most, store::kOmapTakes * stay);
+    while (std::count(res.begin(), res.end(), 1) || std::count(got.begin(), got.end(), 1))
+      co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(res, std::vector<int>(kLogs, 0));
+    EXPECT_EQ(got, std::vector<int>(2, 0));
+    EXPECT_EQ(s->staged_left(), 0u);
+    co_await s->close();
+  });
+}
+
 // Until a checkpoint has taken in what a log wrote, the store says so: whether the log went in,
 // was refused or was given up, and also if a checkpoint runs already as it ends. No commit comes
 // after it, so the store has to see to the end by itself.
@@ -1952,7 +2028,7 @@ TEST_F(LogWaitTest, WhatStaysIsLeftFreeToo) {
 // Several that wait, each with old keys: what each adds counts, and once what the largest takes
 // meanwhile. The old keys are there already, they add nothing.
 TEST_F(LogWaitTest, SeveralThatWaitCountTheirOldKeysOnce) {
-  wait.every = wait.pause = std::chrono::minutes(10);
+  wait.every = wait.pause = ms(1500);
   wait.limit = std::chrono::minutes(2);
   run([&]() -> rt::Task<void> {
     auto s = co_await make(256 << 20);
@@ -1983,6 +2059,23 @@ TEST_F(LogWaitTest, SeveralThatWaitCountTheirOldKeysOnce) {
     const uint64_t old = 2000 * 2000;
     EXPECT_GE(c.wanted(), kLogs * 2 * bytes + bytes + 3 * old);
     EXPECT_LT(c.wanted(), kLogs * 2 * bytes + bytes + 3 * old * 11 / 10);
+    // They are tried again, all at the same time: what they take meanwhile still counts once, and
+    // once more for the one that has the turn.
+    const uint64_t peak = bytes + 3 * old * 11 / 10;
+    uint64_t in_tries = 0, all = 0;
+    const auto look = [&] {
+      in_tries = std::max(in_tries, s->staged_left());
+      all = std::max(all, s->staged_left() + c.wanted());
+    };
+    co_await until([&] {
+      look();
+      return in_tries >= 2 * 2 * bytes + bytes + 3 * old;  // two at once
+    });
+    for (const auto end = rt::Clock::now() + ms(3500); rt::Clock::now() < end;) {
+      look();
+      co_await rt::Reactor::current().yield_idle(ms(0));
+    }
+    EXPECT_LE(all, kLogs * 2 * bytes + 2 * peak);
     stopping = true;
     co_await all_done();
     EXPECT_EQ(c.wanted(), 0u);

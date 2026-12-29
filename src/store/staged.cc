@@ -61,8 +61,14 @@ class StagedCommit {
     const uint64_t bytes = txn.record_bound();
     const bool changes_meta = std::any_of(txn.ops_.begin(), txn.ops_.end(), [&](auto& op) { return changes(op, meta); });
     const bool known = how_.old_keys && *how_.old_keys;
+    // Those that others may try at the same time count together as in line below.
+    const auto beside_others = [&](const OldKeys& old) {
+      const uint64_t all = bytes + old.stay, adds = kOmapKeeps * (all - std::min(all, old.all));
+      left_.set(adds, kOmapTakes * all - adds);
+    };
     if (changes_meta && !how_.small) {
-      to_write(bytes + (known ? (*how_.old_keys)->stay : 0));
+      if (known) beside_others(**how_.old_keys);
+      else to_write(bytes);
       if (how_.counts) how_.counts();
     }
     // Only the store knows how large the record is, and it says so before it
@@ -86,10 +92,7 @@ class StagedCommit {
     if (how_.old_keys) *how_.old_keys = old;
     const uint64_t all = bytes + old.stay;
     waited |= s_.staged_turn().locked();  // (the one before it may have ended meanwhile)
-    if (waited) {
-      const uint64_t adds = kOmapKeeps * (all - std::min(all, old.all));
-      left_.set(adds, kOmapTakes * all - adds);
-    }
+    if (waited) beside_others(old);
     co_await s_.staged_turn().lock();
     const Turn turn(s_.staged_turn());
     to_write(all);

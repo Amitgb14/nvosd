@@ -614,8 +614,9 @@ class Store {
   // for their turn: what each adds in the end, and once what the largest takes meanwhile.
   uint64_t staged_left() const;
   // Some of those do not know yet how much of what is there they have to write again: they read
-  // it. Then: what that takes at most, for all of them. Else 0. By the index, its pages and what
-  // is in memory of it: they write no other entries, and no two of them the same.
+  // it. Then: about what that takes at most, for all of them. Else 0. By the index, its pages and
+  // what is in memory of it: they write no other entries, and no two of them the same. (About:
+  // a page has what its keys begin with only once, and the count of a log has it in each.)
   uint64_t staged_unknown() const;
   // A PG log has written, all of it or a part before it was refused or given up. What it wrote
   // counts twice in fullness(), the old pages and the new, until a checkpoint has taken it in:

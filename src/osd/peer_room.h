@@ -229,7 +229,7 @@ rt::Task<int> own_room(Store& s, const Need& need, Leave leave, std::chrono::ste
   const uint64_t free = leave(), log = std::min(free, logs->bytes);
   if (s.has_room(beside(need, free))) co_return 0;
   // A log reads yet how much it has to write. That is no want of room: no checkpoint is started
-  // for it, and the time does not count.
+  // for it, and the time does not count, about. (That is for the first in line, who alone comes here.)
   if (s.staged_unknown() && !need.frees()) {
     if (logs->give_up && now >= *logs->give_up) co_return -ENOSPC;
     constexpr auto kLook = std::chrono::milliseconds(10);
