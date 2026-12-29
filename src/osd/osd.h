@@ -78,6 +78,7 @@ struct OsdConfig {
   std::vector<int> cpus;           // of the cores, if they are pinned
   rt::Clock::duration log_wait = LogWait().limit;  // (another one: for tests)
   std::function<void()> on_stop_short = {};  // for tests: instead of the abort
+  rt::Clock::duration removal_pause = std::chrono::seconds(5);  // before a removal without room goes on
   bool boot_without_room = false;  // in spite of a note (short_note.h)
   uint32_t cut_one_in = 0;        // Msgr2Server::set_cut_one_in (tests)
 };
@@ -497,6 +498,7 @@ class Osd {
   void txn_done(PgTxn& t, int r);
   LogWait log_wait(spg_t pgid, std::optional<store::Need>* need);
   // No room for its log, for too long: stops the OSD.
+  rt::Task<int> remove_from_full(spg_t pgid, store::Txn t);
   rt::Task<void> stop_short(spg_t pgid, std::optional<store::Need> need);
   rt::Task<void> room_loop();  // while a note of that holds (short_note.h)
   bool short_ = false;         // it did when we started
