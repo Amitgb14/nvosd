@@ -177,6 +177,12 @@ struct Need {
   bool frees() const {
     return removes && blocks == 0 && !puts_omap && puts == 0 && bytes <= (16 << 10) && (drops || !creates);
   }
+  // Omap pairs it sets, if there are many: then `keys` has only the leaves they go into.
+  uint64_t pairs = 0;
+  // Entries that may take more than a page: such pairs, and objects.
+  uint64_t large = 0;
+  // Bytes of the objects it changes that the index has already, and will write again.
+  uint64_t held = 0;
   // In bytes, as the store counts it: a leaf is written as two, half full.
   uint64_t size() const { return (blocks + 2 * keys) * 4096 + 2 * bytes; }
   // The PG log's part, which goes with it: an entry and the PG's info, and
@@ -433,7 +439,10 @@ struct StoreStats {
   uint64_t room_waits = 0, room_wait_us = 0;  // transactions that waited for free space, and how long
 
   double fullness = 0;                      // Store::fullness()
-  uint64_t ckpt_over = 0;  // blocks a checkpoint took past what was kept for it: a bug
+  // Blocks, at most, and more than 0 is a bug: that a checkpoint took past what was kept
+  // for it; that a commit needed past its Need; and that the next checkpoint needs past
+  // what was kept for it while the one before ran.
+  uint64_t ckpt_over = 0, need_over = 0, kept_over = 0;
 
   // As Store::used_ratio().
   double used_ratio() const {

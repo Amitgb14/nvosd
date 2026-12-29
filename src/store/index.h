@@ -81,6 +81,9 @@ class Index : public PageFetcher {
     uint64_t blocks = 0;  // of all its pages
     uint64_t next_page = 1;
     uint32_t largest = 1;  // blocks of the largest page there was
+    // Not in the header, see load(): the blocks of its pages above the leaves, and how
+    // many all its pages would take at most, written again.
+    uint64_t above = 0, again = 0;
   };
 
   explicit Index(Io& io) : io_(io) {}
@@ -101,6 +104,10 @@ class Index : public PageFetcher {
   // How many pieces use each block of a group, where more than one does (else
   // 0). Blocks count from the store's first byte.
   static constexpr uint32_t kRefGroup = 128;
+  static constexpr unsigned kSegmentShift = 18;     // the extents of 256 KiB of an object are one entry,
+  static constexpr uint64_t kInlineExtents = 512;   // once they take more than this
+  static constexpr uint64_t kPairBytes = 40;        // of an omap pair, besides key and value
+  static constexpr uint64_t kBigEntry = Page::kTarget - Page::kHeader;  // one of more has a page of its own
   using Refs = std::array<uint32_t, kRefGroup>;
   Refs refs(uint64_t group) const;
   uint64_t objects() const { return objects_; }
@@ -216,11 +223,17 @@ class Index : public PageFetcher {
   // The most blocks the pages of the checkpoints to come can take, for the
   // changes there are and `keys` more, of `bytes` in all. (keys: those that go
   // into the same leaf count as one. See LeafWalk.)
-  uint64_t blocks_needed(uint64_t keys = 0, uint64_t bytes = 0) const;
+  uint64_t blocks_needed(const Need& more) const;
+  uint64_t blocks_needed() const;
   // The same with no changes but those: as after a checkpoint.
-  // (apart: pages between entries of more than a block, Layer::apart(); shared: how many
-  // more entries change than leaves; grown: blocks the tree will have more by then.)
-  uint64_t blocks_for(uint64_t leaves, uint64_t bytes, uint64_t apart = 0, uint64_t shared = 0, uint64_t grown = 0) const;
+  uint64_t blocks_for(uint64_t keys, uint64_t bytes) const;  // of a few small entries
+  // What counts for the live layer once the object (null: a new one) changes there, too:
+  // 0 if it has already.
+  uint64_t unheld(const ghobject_t& o, const Onode* on) const;
+  static bool large_pair(uint64_t key, uint64_t value) { return key + value + kPairBytes > kBigEntry; }
+  // By how many blocks more was needed once a merge was done than before it, with what
+  // it took and freed, at most: 0, or what is kept is wrong.
+  uint64_t kept_over() const { return kept_over_; }
   // By how many blocks a merge was past what blocks_for() said, at most: 0,
   // or a store may one day find no space for a checkpoint.
   uint64_t merge_over() const { return merge_over_; }
@@ -269,30 +282,31 @@ class Index : public PageFetcher {
     std::unordered_set<uint64_t> leaves;
     uint64_t pairs = 0;                    // omap entries in it
     uint64_t extents_extra = 0;            // what its objects' extents take in memory and not in the tree
-    // Entries that may take more than a block, about: of objects and extents, and omap
-    // pairs. `runs`: of those pairs, how many have none before them that is large, too.
-    uint64_t big = 0, big_pairs = 0, runs = 0;
-    // For blocks_for(): how many leaves change, at most, and what goes into them.
-    uint64_t leaves_changed(uint64_t more = 0) const {
-      return keys - walked + std::min<uint64_t>(walked, leaves.size() + moved + more);
-    }
-    // How many pages of small entries the large ones may leave between them. (A PG's
-    // log can be thousands of large ones in a row, with nothing between.) The tree
-    // below has so many blocks.
-    uint64_t apart(uint64_t blocks) const {
-      constexpr uint64_t kMostInLeaf = kPageBlock / 4;  // small ones of the tree, in a leaf that changes
-      return big + std::min(big_pairs, runs + kMostInLeaf * std::min(leaves_changed(), blocks));
-    }
+    // Entries that may take more than a block, about: of objects and extents. And omap
+    // pairs that do, the blocks and bytes of those, and how many of them have none
+    // before them that is large, too.
+    uint64_t big = 0, big_pairs = 0, big_blocks = 0, big_bytes = 0, runs = 0;
+    // What goes into the tree, about.
     uint64_t tree_bytes() const;
   };
-  uint64_t merge_most() const;
-  static uint64_t fresh_blocks(uint64_t bytes, uint64_t apart);
+  // What changes in the tree, for blocks_for(): see there.
+  struct Change {
+    uint64_t leaves = 0;  // that change, at most (an entry that shares none counts as one)
+    uint64_t shared = 0;  // entries besides one for each of those
+    uint64_t bytes = 0;   // of what goes in, but for `blocks`
+    uint64_t blocks = 0;  // of omap pairs that have pages of their own
+    uint64_t apart = 0;   // pages of small entries that large ones may part
+    uint64_t fresh() const { return blocks + (bytes + kHalfPage - 1) / kHalfPage; }
+    uint64_t grown() const { return fresh() + apart + (fresh() + apart) / 32; }
+    uint64_t leaves_out() const { return 2 * leaves + std::min(shared, leaves + apart) + fresh() + apart + 1; }
+  };
+  static constexpr uint64_t kHalfPage = kBigEntry / 2;
+  static Change change_of(const Layer& l, uint64_t again, uint64_t split, const Need& more);
+  uint64_t blocks_for(const Change& c, const Change* before) const;
   void count_big(Onode& on);
   // Counts the pairs from b to e, and the one at e as the next, in the live layer or out of it.
   using OmapIt = std::map<std::string, std::optional<std::string>, std::less<>>::const_iterator;
   void count_pairs(const OmapChanges& ch, OmapIt b, OmapIt e, bool in);
-  // Leaves at most that a merge of l writes.
-  static uint64_t leaves_out(const Layer& l) { return 2 * l.leaves_changed() + l.tree_bytes() / (kPageBlock / 2) + 1; }
   // Decoded objects no layer has, least recently used first out.
   class OnodeCache {
    public:
@@ -329,6 +343,8 @@ class Index : public PageFetcher {
   mutable std::atomic<uint64_t> blocking_reads_ = 0;
   uint64_t merge_done_ = 0;  // changes merge() has gone through
   uint64_t merge_blocks_ = 0, merge_most_ = 0, merge_over_ = 0;  // written, said at freeze()
+  uint64_t kept_over_ = 0;
+  Change frozen_change_;  // of the frozen layer
   static PagePtr checked(const PageRef& r, const char* blocks);
   // Page r from the disk; one that cannot be read, or is not what was written,
   // is read again a few times. Null, and why in *rc (0: a bad checksum).
