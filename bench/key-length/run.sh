@@ -1,0 +1,49 @@
+#!/bin/bash
+# run.sh [NAME]: short against long keys (#183), in object names and in omap keys, on one nvosd-osd with a pool of size 1
+# in a cluster of its own (../model-load/cluster.sh): TURNS (3) turns, each with every case once and in another order.
+# Prints the tables (sum.py); the raw output is in a new directory in $WORK/results. Ctrl-C ends it, and takes the
+# cluster away first. Some 30 minutes; nothing else should run on the machine. First: ninja -C build/nvosd, prepare.sh.
+#   SECS         seconds for each timed stage (1.5)      SMALL, LARGE  entries (20000 200000): the index fits, or not
+#   CLIENTS      librados clients (4), see limit.sh      SIZE          GiB of the store (5); MIN_FREE: cluster.sh
+#   OSD_CPUS, CLIENT_CPUS  where they run ("": anywhere). By default the OSD has the last two cores, with both
+#                threads of each, and the client the others.
+#   CASES        "KIND:KEYLEN:SHAPE:VALUE:ENTRIES ...", instead of all
+#   FILE         limit.sh: whether the client limits the result, instead of the cases, in one turn
+#   LIMIT        seconds for a turn (900)
+set -uo pipefail
+[[ $# -le 1 && ${1:-} != -* ]] || { sed -n 2,14p "$0"; exit 2; }
+H=$(cd "$(dirname "$0")" && pwd); export WORK=${WORK:-$H/../../build/key-length}; . "$H/../model-load/env.sh"
+no() { echo "$*" >&2; exit 2; }
+export PREFIX=${PREFIX:-nvkeys} MON_PORT=${MON_PORT:-23150} SHIM=0 CLASSES=0 CORES=2 SIZE=${SIZE:-5}
+export SECS=${SECS:-1.5} SMALL=${SMALL:-20000} LARGE=${LARGE:-200000} CLIENTS=${CLIENTS:-4} TURNS=${TURNS:-3}
+for v in SMALL LARGE CLIENTS TURNS; do [[ ${!v} =~ ^[1-9][0-9]{0,8}$ ]] || no "$v is a whole number from 1 on: '${!v}'"; done
+[[ $SECS =~ ^[0-9]{1,4}(\.[0-9]+)?$ && $SECS =~ [1-9] ]] || no "SECS is a time above 0: '$SECS'"
+if [[ -z ${OSD_CPUS+x} ]]; then   # the last two cores
+  OSD_CPUS=$(lscpu -p=CPU,CORE | awk -F, '!/^#/ {if (!($2 in f)) {f[$2] = $1; n++} } END {if (n >= 4) print f[n-2] "," f[n-1]}')
+  mine=",$(for x in ${OSD_CPUS//,/ }; do cat /sys/devices/system/cpu/cpu$x/topology/thread_siblings_list; done | python3 -I -c 'import re,sys
+print(*[i for a, b in re.findall(r"(\d+)(?:-(\d+))?", sys.stdin.read()) for i in range(int(a), int(b or a) + 1)], sep=",")'),"
+  CLIENT_CPUS=$(for ((x = 0; x < $(nproc --all); x++)); do [[ $mine == *,$x,* ]] || echo $x; done | paste -sd,)
+fi
+export OSD_CPUS CLIENT_CPUS=${CLIENT_CPUS:-}
+all=(); for e in $SMALL $LARGE; do
+  for l in 16 128 512; do all+=(obj:$l:differ:100:$e); done
+  for k in 16:differ 128:common 128:differ 512:common 512:differ; do all+=(omap:$k:100:$e); done; done
+for v in 4096:2000 1048576:200; do for l in 16 128 512; do all+=(obj:$l:differ:$v); done; done
+read -ra C <<<"${CASES:-${all[*]}}"
+for x in "${C[@]}"; do [[ $x =~ ^(obj|omap):[0-9]+:(common|differ):[0-9]+:[0-9]+$ ]] || no "not a case: '$x'"; done
+FILE=${FILE:-$H/cases.sh}; [[ -f $FILE ]] || no "no $FILE"; [[ $FILE != */limit.sh ]] || TURNS=1
+for f in $WORK/client $WORK/lib/librados.so.2; do [[ -e $f ]] || no "no $f: run prepare.sh"; done
+for f in osd/nvosd-osd store/nvosd-store; do [[ -x $R/build/nvosd/tools/$f ]] || no "no build/nvosd/tools/$f: build it"; done
+lock_work run.lock
+mkdir -p $WORK/results; O=$(mktemp -d $WORK/results/$(date +%Y%m%d-%H%M%S)${1:+-${1//[^A-Za-z0-9_.-]/_}}-XXX) || exit 1; echo "raw output: $O"
+{ git -C $R log --oneline -1; md5sum $R/build/nvosd/tools/osd/nvosd-osd; lscpu | grep "Model name"; echo "SECS=$SECS SMALL=$SMALL LARGE=$LARGE CLIENTS=$CLIENTS OSD_CPUS=$OSD_CPUS CLIENT_CPUS=$CLIENT_CPUS"; } >$O/about 2>&1
+exec 3>&2; child=; stop() { trap '' INT TERM HUP; [[ -z $child ]] || { echo "interrupted; taking the cluster away" >&3; kill -TERM $child; wait $child; }; exit 130; }
+trap stop INT TERM HUP
+bad=0 t0=$SECONDS k=${#C[@]}
+for ((t = 1; t <= TURNS; t++)); do
+  # Forward, backward, then from the middle on; and so on.
+  D=(); for ((i = 0; i < k; i++)); do case $((t % 3)) in 1) j=$i ;; 2) j=$((k - 1 - i)) ;; 0) j=$(((i + k / 2) % k)) ;; esac; D+=(${C[j]}); done
+  TURN=$t CASES="${D[*]}" timeout -k 400 ${LIMIT:-900} bash $H/../model-load/cluster.sh nvosd $FILE >$O/turn-$t 2>&1 & child=$!; wait $child; r=$?; child=; ((r == 0)) || bad=1
+  echo "$(date +%T) turn $t rc $r, $((SECONDS - t0)) s so far, load $(cut -d' ' -f1 /proc/loadavg)"; grep -hE "FAILED|GB free|cannot|another run|refuse" $O/turn-$t | head -5
+done
+python3 -I $H/sum.py $O/turn-* | tee $O/table; exit $bad

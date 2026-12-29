@@ -3499,6 +3499,41 @@ TEST_F(StoreCopiesTest, AnotherFormatOverAStoreIsRefused) {
     }
 }
 
+// nvosd-store PATH stats: a line for each shard, and the store stays as it is.
+TEST_F(StoreCopiesTest, ToolTellsTheSizes) {
+  for (unsigned shards : {1, 2}) {
+    format(64 << 20, shards);
+    auto lines = [&](const std::string& args, int want) {
+      std::vector<std::string> v;
+      FILE* f = popen((NVOSD_STORE_TOOL " " + path + " " + args + " 2>/dev/null").c_str(), "r");
+      char buf[512];
+      while (std::fgets(buf, sizeof(buf), f)) v.push_back(buf);
+      const int st = pclose(f);
+      EXPECT_EQ(WIFEXITED(st) ? WEXITSTATUS(st) : -1, want) << args;
+      return v;
+    };
+    auto sizes = [&] {
+      std::array<unsigned long long, 4> n{};
+      const auto v = lines("stats", 0);
+      EXPECT_EQ(v.size(), shards);
+      if (!v.empty())
+        EXPECT_EQ(std::sscanf(v[0].c_str(), "shard 0: objects %llu data %llu of %llu index %llu", &n[0], &n[1], &n[2], &n[3]), 4) << v[0];
+      return n;
+    };
+    const auto empty = sizes();
+    EXPECT_EQ(empty[0], 0u);
+    EXPECT_EQ(empty[1], 0u);
+    write("data");
+    const auto one = sizes();
+    EXPECT_EQ(one[0], 1u);
+    EXPECT_GE(one[1], 4096u);
+    EXPECT_GE(one[2], one[1]);
+    EXPECT_GE(one[3], 4096u);
+    EXPECT_EQ(one, sizes());
+    lines("stats more", 2);
+  }
+}
+
 // nvosd-store PATH fsck [deep] [repair]
 TEST_F(StoreCopiesTest, ToolRepairsThem) {
   auto tool = [&](const std::string& args) {

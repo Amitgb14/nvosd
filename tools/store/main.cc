@@ -9,6 +9,8 @@
 //                                                Exits with 1 if errors are left.
 //                                                (Objects in no collection are named,
 //                                                but are no error: an OSD's maps are)
+//   nvosd-store PATH stats                       a line for each shard: objects, and
+//                                                the bytes of its data and its index
 //   nvosd-store PATH restore [SAVE]              for a device that a mount refuses for
 //                                                doubt. Only if nothing else has used
 //                                                it since! Writes the first block again
@@ -73,6 +75,7 @@ int usage() {
   std::cerr << "usage: nvosd-store PATH list [POOL]\n"
                "       nvosd-store PATH restore [SAVE]\n"
                "       nvosd-store PATH fsck [deep] [repair]\n"
+               "       nvosd-store PATH stats\n"
                "       nvosd-store PATH maps-to-old-form\n"
                "       nvosd-store PATH corrupt|rot|rm POOL NAME [SNAP]\n"
                "       nvosd-store PATH where POOL NAME [SNAP|head [OFFSET]]\n"
@@ -152,6 +155,15 @@ int main(int argc, char** argv) {
           if (o.oid.name.empty()) std::cout << " pg " << o.pool << "." << std::hex << o.get_hash() << std::dec;
           std::cout << "\n";
         }
+      }
+      co_await close_all();
+      co_return;
+    }
+    if (cmd == "stats" && a.size() == 2) {
+      for (size_t i = 0; i < stores.size(); ++i) {
+        const auto st = stores[i]->stats();
+        std::cout << "shard " << i << ": objects " << st.objects << " data " << st.data_bytes_used << " of "
+                  << st.data_bytes_total << " index " << st.index_bytes << "\n";
       }
       co_await close_all();
       co_return;

@@ -255,3 +255,6 @@ add_test(NAME osd_watch_test COMMAND osd_watch_test)
 add_executable(client_test tests/client_test.cc)
 target_link_libraries(client_test PRIVATE nvosd_client GTest::gtest)
 add_test(NAME client_test COMMAND client_test)
+add_executable(key_length_test tests/key_length_test.cc)  # bench/key-length
+target_link_libraries(key_length_test PRIVATE GTest::gtest_main)
+add_test(NAME key_length_test COMMAND key_length_test)
