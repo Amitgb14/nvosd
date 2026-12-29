@@ -546,6 +546,40 @@ TEST_F(ScrubTurnsTest, GivenUpIsNotNextAgain) {
   });
 }
 
+// The PG's interval changes while one runs that was asked for: it begins anew, in its old place
+// and with all that was asked for, also meanwhile. A periodic one is only still due.
+TEST_F(ScrubTurnsTest, RequestsOutliveTheInterval) {
+  with_pgs([&]() -> rt::Task<void> {
+    auto interval_changes = [&](int i) -> rt::Task<void> {
+      pg = spg_t(pg_t(i, pg.pool()));
+      for (int min_size : {2, 1})  // (a new interval of all these PGs, and no other OSD is asked)
+        change([&](OSDMap::Incremental& i) {
+          auto& p = i.new_pools[pg.pool()] = *map->get_pg_pool(pg.pool());
+          p.min_size = min_size;
+        });
+      EXPECT_TRUE(co_await until([&] { return !the_pg()->scrubbing() && the_pg()->ps().is_clean(); })) << state();
+    };
+    at(2)->request_scrub(true, true);
+    EXPECT_EQ(begin(), "2r");
+    at(1)->request_scrub(true, true);
+    at(3)->request_scrub(false, false);
+    co_await interval_changes(2);
+    EXPECT_EQ(co_await next(2), "2r 1r");
+    EXPECT_EQ(begin(), "3");
+    at(4)->request_scrub(true, false);
+    at(3)->request_scrub(true, false);
+    co_await interval_changes(3);
+    EXPECT_EQ(co_await next(3), "3d 4d ");
+    ago(5, 3);
+    EXPECT_EQ(begin(), "5");
+    flags(CEPH_OSDMAP_NOSCRUB);
+    co_await interval_changes(5);
+    EXPECT_EQ(begin(), "");
+    flags(0);
+    EXPECT_EQ(co_await next(2), "5 ");
+  });
+}
+
 // The rule alone, with times of its own.
 TEST(ScrubTurn, Periodic) {
   const utime_t now(1'000'000, 0);

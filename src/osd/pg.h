@@ -477,7 +477,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   Refusals refusals_;                                 // by our peers, and by us
 
   // ---- scrub (scrub.cc)
-  rt::Task<void> scrub_loop(bool deep, bool repair, bool asked);  // asked: not a periodic one
+  rt::Task<void> scrub_loop(ScrubTurn turn);
   bool may_scrub_now(bool deep) const;  // a periodic one
   void end_scrub_range();  // let the ops go that wait for it
   rt::Task<ScrubMap> build_scrub_map(hobject_t start, hobject_t end, bool deep);

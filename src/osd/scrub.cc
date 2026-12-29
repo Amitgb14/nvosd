@@ -59,7 +59,7 @@ void PG::start_scrub(const ScrubTurn& t, utime_t now) {
   scrub_deep_asked_ = scrub_repair_asked_ = false;
   scrub_tried_ = now;
   scrub_active_ = true;
-  rt::spawn(scrub_loop(t.deep, t.repair, t.asked != 0));
+  rt::spawn(scrub_loop(t));
 }
 
 bool PG::scrub_blocks(const hobject_t& oid) const {
@@ -170,7 +170,8 @@ void PG::handle_rep_scrub(ceph::ref_t<MOSDRepScrub> m) {
 
 // ------------------------------------------------------------ the scrub
 
-rt::Task<void> PG::scrub_loop(bool deep, bool repair, bool asked) {
+rt::Task<void> PG::scrub_loop(ScrubTurn turn) {
+  const auto [deep, repair, asked, late] = turn;
   auto alive = alive_;
   uint64_t gen = rec_gen_;
   auto live = [&] { return *alive && gen == rec_gen_; };
@@ -188,6 +189,11 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair, bool asked) {
     ps_.state_clear(PG_STATE_SCRUBBING | PG_STATE_DEEP_SCRUB | PG_STATE_REPAIR);
     if (done) scrub_tried_ = utime_t();
     else publish_stats_to_osd();
+    if (done || !asked) return;
+    // The interval changed. It was asked for once: it begins anew when the PG is clean, in its old place.
+    scrub_asked_ = asked;
+    scrub_deep_asked_ = scrub_deep_asked_ || deep;
+    scrub_repair_asked_ = scrub_repair_asked_ || repair;
   };
 
   const pg_pool_t& pool = ps_.get_pgpool().info;
