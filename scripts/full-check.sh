@@ -32,7 +32,8 @@ fail() { echo "FAIL $*"; c -s || true; grep -h "commit failed\|abort" build/osd*
 read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd 2>/dev/null | tr '\n' ' ')"
 [[ ${#OSDS[@]} == 3 ]] || { echo "need exactly 3 nvosd OSDs (found: ${OSDS[*]:-none})"; exit 1; }
 RETRY=(--osd-heartbeat-interval 1 --osd-heartbeat-grace 6 --osd-recovery-retry-interval 3 --osd-backfill-retry-interval 3)
-SMALL=(--osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1)
+# (And nothing held for clients that are gone, or an OSD that comes back needs no backfill.)
+SMALL=(--osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1 --resent-log-entries 0)
 alive() {
   local o
   for o in "${OSDS[@]}"; do

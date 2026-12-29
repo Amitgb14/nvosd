@@ -31,7 +31,8 @@ read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
 A=${OSDS[0]}
 alive() { kill -0 "$(cat "build/osd$1.pid" 2>/dev/null)" 2>/dev/null; }
 EXTRA=(unknown)  # options for a step; the first one starts the OSDs anew
-SHORT=(--osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1)
+# (Nothing is held for clients that are gone, or the logs would not be short.)
+SHORT=(--osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1 --resent-log-entries 0)
 start() { scripts/test-cluster.sh nvosd-start "$1" --osd-heartbeat-interval 1 --osd-heartbeat-grace 6 \
     --inject-hung-io "$T/disk" "${EXTRA[@]}" >/dev/null || fail "osd.$1 did not start"; }
 # Each write of each OSD takes 100 ms longer (a backfill sends the next objects when the last are
