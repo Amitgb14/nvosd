@@ -190,6 +190,29 @@ TEST(Replies, SecondRequestWithTheKeyCancelsTheFirst) {
   });
 }
 
+// An OSD goes down, and the PG stays in its interval: only its pulls end.
+TEST(Replies, PullFromAnOsdThatWentDown) {
+  run([](rt::Reactor& r) -> rt::Task<void> {
+    PendingReplies p;
+    Result a, b, c;
+    wait_in_background(p.request(pull("x", 1), 5), a);
+    wait_in_background(p.request(pull("x", 2), 5), b);
+    wait_in_background(p.request({ReplyKind::kPush, 1, obj("x")}, 5), c);
+    p.cancel_pulls([](int) { return false; });
+    co_await settle(r);
+    EXPECT_FALSE(a.done);
+    p.cancel_pulls([](int osd) { return osd == 1; });
+    co_await settle(r);
+    EXPECT_TRUE(a.done);
+    EXPECT_FALSE(a.reply);
+    EXPECT_FALSE(b.done);
+    EXPECT_FALSE(c.done);
+    EXPECT_EQ(p.size(), 2u);
+    p.cancel_all();
+    co_await settle(r);
+  });
+}
+
 TEST(Replies, WithdrawnRequestLeavesNothing) {
   run([](rt::Reactor&) -> rt::Task<void> {
     PendingReplies p;

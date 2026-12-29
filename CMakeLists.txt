@@ -59,7 +59,7 @@ target_link_libraries(nvosd_net PUBLIC nvosd_rt ceph_deps)
 add_library(nvosd_osd STATIC src/osd/mon_session.cc src/osd/osd.cc src/osd/cls_lock.cc
   src/osd/crush_update.cc src/osd/op_caps.cc src/osd/health.cc
   src/osd/peers.cc src/osd/pg.cc src/osd/watch.cc
-  src/osd/recovery.cc src/osd/push.cc
+  src/osd/recovery.cc src/osd/push.cc src/osd/commands.cc
   src/osd/scrub.cc)
 # The OSD's maps: made from what the monitors send, and stored (also for nvosd-store).
 add_library(nvosd_maps STATIC src/osd/map_builder.cc src/osd/map_store.cc)
@@ -180,6 +180,9 @@ add_executable(osd_prior_test tests/osd_prior_test.cc)
 target_include_directories(osd_prior_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(osd_prior_test PRIVATE ceph_osd_reuse GTest::gtest_main)
 add_test(NAME osd_prior_test COMMAND osd_prior_test)
+add_executable(osd_unfound_test tests/osd_unfound_test.cc src/osd/commands.cc)
+target_link_libraries(osd_unfound_test PRIVATE nvosd_rt ceph_osd_reuse GTest::gtest_main)
+add_test(NAME osd_unfound_test COMMAND osd_unfound_test)
 add_executable(osd_backfill_test tests/osd_backfill_test.cc)
 target_link_libraries(osd_backfill_test PRIVATE nvosd_rt ceph_osd_reuse GTest::gtest_main)
 add_test(NAME osd_backfill_test COMMAND osd_backfill_test)

@@ -222,9 +222,15 @@ class Osd {
   store::Store& store() { return *store_; }
   PiecesTurn& pieces_turn() { return pieces_turn_; }  // for store_pieces()
   // The room this core's store has for one PG's writes, for a repop's reply.
-  int32_t room_result(spg_t pgid);
+  // *behind_log: a PG log is written or waits, so it may be more soon.
+  int32_t room_result(spg_t pgid, bool* behind_log = nullptr);
+  // A PG log is written or waits, or has just been: the store may look full because of it.
+  bool log_here() const {
+    return store_->staged_left() > 0 || pg_commits_.short_of_room() || store_->log_settles();
+  }
   // The bytes that everything but those writes leaves free in this core's store: our
-  // own clients' and what recovery and repair bring. quick: or some more.
+  // own clients' and what recovery and repair bring. With what PG logs take that are written
+  // or wait. quick: or some more.
   uint64_t leave_free(bool quick = false);
   // With `more` bytes, and what the backfills that have a reservation will
   // bring, is this core's store past the map's backfillfull ratio?
@@ -337,6 +343,10 @@ class Osd {
   void handle_pg_create(ceph::ref_t<MOSDPGCreate2> m);
   void handle_repop(ceph::ref_t<MOSDRepOp> m);
   void handle_recovery_msg(ceph::ref_t<Message> m);
+  // `ceph pg <id> ...`, `ceph tell <id> ...` (commands.h).
+  void handle_command(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MCommand> m);
+  using AnswerFn = std::function<void(int r, const std::string& text)>;
+  rt::Task<void> run_pg_command(spg_t pgid, std::string mode, AnswerFn answer);
   // PGs shared with other kinds of OSD (mixed_pg.h): true if m, to or from
   // peer, is to be dropped (and says so in the cluster log).
   bool refuse_mixed(int peer, const Message& m);
@@ -413,7 +423,7 @@ class Osd {
   void log_no_room(PG* pg, const hobject_t& oid, uint64_t need, bool here, bool dropped);
   NowAndThen no_room_said_;
   rt::Task<Room> room_for_write(spg_t spg, epoch_t interval, hobject_t oid, ObjectStore::Transaction& t,
-                                bool dropped, store::Need* need);
+                                bool dropped, rt::Clock::time_point came, store::Need* need);
   rt::Task<int> do_ops(PG& pg, MOSDOp& op, std::shared_ptr<net::Msgr2Conn> conn, WriteOut* out);
 
   OsdShared& sh_;

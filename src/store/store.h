@@ -170,6 +170,8 @@ struct Need {
   // The PG log's part, which goes with it: an entry and the PG's info, and
   // `trimmed` entries that go away (each may leave a short one, its reqid).
   uint64_t log_keys = 0, log_bytes = 0;
+  // Blocks of Store::slack() that it may take, for Store::admit() and has_room().
+  uint64_t into_slack = 0;
   void set_log(uint64_t trimmed) {
     log_keys = 4 + std::min(3 * trimmed, 24 + trimmed / 2);  // (next to each other)
     log_bytes = 4096 + 256 * trimmed;
@@ -409,6 +411,7 @@ struct StoreStats {
   uint64_t replayed_records = 0;
   uint64_t flushes = 0;
   uint64_t split_writes = 0;  // writes put in pieces: no free run was long enough
+  uint64_t split_moves = 0;   // and inline writes, when a checkpoint moved them
   uint64_t log_waits = 0, log_wait_us = 0;  // commits that waited for a checkpoint, and how long
   uint64_t memory_waits = 0;                // ... as the changes took too much memory
 
@@ -507,6 +510,9 @@ class Store {
   void inject_mdata_error(const ghobject_t& o);
   bool has_mdata_error(const ghobject_t& o) const;
   void inject_index_error(ReadFault fault, int64_t times);
+  // For tests: the object's pieces have no checksums by block, as those a store
+  // wrote before format 5 (all of an allocation is read to check it).
+  void forget_csums(const ghobject_t& o);
   // [off, off + len) of o into *out without I/O, when every piece of it
   // is in the data cache (holes read as zeros; nothing past the end):
   // true. Else false and nothing done: read() it. With
@@ -591,6 +597,8 @@ class Store {
   // device.
   rt::Task<void> close();
   StoreStats stats() const;
+  // Why the store takes no commits any more (they return -EIO). Empty: it does.
+  const std::string& failure() const;
   // Reads one block of the disk, which no cache has: does it answer?
   rt::Task<bool> probe();
   // The largest Txn::record_bound() that commit() takes for sure; for more it
@@ -601,6 +609,29 @@ class Store {
   double used_ratio() const;
   // For commit_staged(): one at a time in a store.
   rt::Mutex& staged_turn();
+  // The bytes, about, that the commit_staged() calls under way have still to write, 0
+  // without one. Others leave them free. Not in fullness(): it is soon over. Of those in line
+  // for their turn: what each adds in the end, and once what the largest takes meanwhile.
+  uint64_t staged_left() const;
+  // A PG log has written, all of it or a part before it was refused or given up. What it wrote
+  // counts twice in fullness(), the old pages and the new, until a checkpoint has taken it in:
+  // log_settles() until then. That checkpoint starts at once, so this ends soon. (Not on a store
+  // half empty at most: there it refuses nobody.) StagedLeft calls it as it goes to 0.
+  void log_wrote();
+  bool log_settles() const;
+  // One's part of that; given back when this goes.
+  class StagedLeft {
+   public:
+    explicit StagedLeft(Store& s) : s_(s) {}
+    ~StagedLeft() { set(0); }
+    // peak: so much more, which those with one take one after the other.
+    StagedLeft(const StagedLeft&) = delete;
+    void set(uint64_t bytes, uint64_t peak = 0);
+
+   private:
+    Store& s_;
+    uint64_t bytes_ = 0, peak_ = 0;
+  };
   // How full it is for new data, 0..1: also what the index's next pages and the
   // commits that cannot be refused need, and without what checkpoints will free.
   // At 1 nothing but small transactions and deletes goes in. As cheap.

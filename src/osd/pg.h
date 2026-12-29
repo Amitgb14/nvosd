@@ -24,6 +24,8 @@
 #include "messages/MOSDPGRecoveryDelete.h"
 #include "messages/MOSDPGRecoveryDeleteReply.h"
 #include "messages/MOSDPGScan.h"
+#include "messages/MOSDPGUpdateLogMissing.h"
+#include "messages/MOSDPGUpdateLogMissingReply.h"
 #include "messages/MOSDRepOp.h"
 #include "messages/MOSDRepScrub.h"
 #include "messages/MOSDRepScrubMap.h"
@@ -38,6 +40,7 @@
 #include "osd/pull.h"
 #include "osd/read_repair.h"
 #include "osd/replies.h"
+#include "osd/unfound.h"
 #include "rt/sync.h"
 #include "rt/task.h"
 
@@ -165,12 +168,19 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // Before submit_write: may a write that needs so many bytes (Need::size()) go
   // to the replicas, or is one's store full? (Not for deletes: they free space.)
   // *place: of the write among those that wait, 0 at first. It leaves the line
-  // with leave_line(), in the same interval, whatever became of it.
-  PeerRoom<pg_shard_t>::Go peers_have_room(const hobject_t& oid, uint64_t size, bool dropped, uint64_t* place);
+  // with leave_line(), in the same interval, whatever became of it. waited: see PeerRoom::check();
+  // one that waits for a PG log has no place, so the PG's others pass it.
+  PeerRoom<pg_shard_t>::Go peers_have_room(const hobject_t& oid, uint64_t size, bool dropped, uint64_t* place,
+                                           PeerRoom<pg_shard_t>::Time::duration waited = {});
   void leave_line(uint64_t place);
   // The replica that said it has the least room for this PG, and how much.
   std::optional<std::pair<pg_shard_t, uint64_t>> least_room() const { return peer_room_.least(); }
+  void tell_room();  // the primary, if that is another OSD
+  void set_room(MOSDRepOpReply& r);  // what there is here for this PG's writes
   rt::Task<void> wait_for_peers();  // for an ack, a while, or until the writes are cancelled
+  void wake_writes() {
+    if (auto e = std::move(repop_acked_)) e->set();
+  }
   // How many log entries the next write trims.
   uint64_t log_to_trim() const;
   // As a backfill target: what the primary has more than we.
@@ -206,6 +216,14 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void handle_scan(ceph::ref_t<MOSDPGScan> m);
   void handle_backfill(ceph::ref_t<MOSDPGBackfill> m);
   void handle_backfill_remove(ceph::ref_t<MOSDPGBackfillRemove> m);
+
+  // `ceph pg <id> mark_unfound_lost revert|delete`: give up the objects that no OSD
+  // has, as Ceph does. The answer comes once every OSD of the PG has it on disk.
+  // -EAGAIN: the PG changed meanwhile, or another such command runs: ask (again). (One
+  // at a time: else one could answer that all is done while the other waits for it.)
+  rt::Task<CommandAnswer> mark_unfound_lost(std::string mode);
+  void handle_update_log_missing(ceph::ref_t<MOSDPGUpdateLogMissing> m);
+  void handle_update_log_missing_reply(ceph::ref_t<MOSDPGUpdateLogMissingReply> m);
 
   // ---- scrub (scrub.cc)
   // Queue a scrub (ceph pg scrub/deep-scrub/repair); it starts when the
@@ -273,7 +291,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void clear_want_pg_temp() override;
   void publish_stats_to_osd() override;
   void clear_publish_stats() override { pg_stats_.reset(); }
-  void check_recovery_sources(const OSDMapRef&) override {}
+  void check_recovery_sources(const OSDMapRef& map) override;
   void check_blocklisted_watchers() override;
   void clear_primary_state() override { trim_to_ = eversion_t(); }
   void on_pool_change() override {}
@@ -346,8 +364,18 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
     bool reported = false;
     uint64_t size = 0;  // for peer_room_
     FanOut* fo = nullptr;  // the waiting execute()'s, while repops_ has us
+    // Not a write, but log entries that give up unfound objects; without any, the
+    // question whether the others know this message.
+    bool gives_up = false;
+    LogEntries lost;
   };
   ceph::ref_t<MOSDRepOp> make_repop(const Repop& r, pg_shard_t to);
+  ceph::ref_t<MOSDPGUpdateLogMissing> make_give_up(const Repop& r, pg_shard_t to) const;
+  std::shared_ptr<Repop> submit_lost(LogEntries entries);
+  rt::Task<CommandAnswer> give_up_unfound(std::string mode);
+  bool giving_up_ = false;  // it runs
+  // (PeeringState has the log, and shows it; ps_ is ours.)
+  void lost_entries_added() { point_at_missing(const_cast<PGLog&>(ps_.get_pg_log())); }
   // A backfill target gets a write's transaction only for objects backfill
   // has reached (else only its log entry): as Ceph's should_send_op.
   bool should_send_op(pg_shard_t peer, const hobject_t& oid) const;
@@ -364,7 +392,30 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   rt::Task<void> recovery_loop();
   rt::Task<void> backfill_loop();
   rt::Task<int> do_recover_object(const hobject_t& oid);
-  // What recovery can work on: missing here or on a peer, and not unfound.
+  // OSDs that may have an unfound object, though their logs say nothing of it, and
+  // were not asked yet in this interval (unfound.h, not_backfilled()).
+  std::set<pg_shard_t> late_sources(const hobject_t& oid) const;
+  bool can_recover(const hobject_t& oid) const {
+    return !ps_.get_missing_loc().is_unfound(oid) || !late_sources(oid).empty();
+  }
+  LateAsked late_asked_;
+  Reverts reverts_;
+  // Recovery stopped with objects unfound, and now there is an OSD to ask.
+  void recover_if_found();
+  // The log entry that gives oid up, at `need`, is not yet on every OSD of the PG.
+  bool being_given_up(eversion_t need) const;
+  // Those that a command would give up, and the versions they are missing at.
+  std::vector<std::pair<hobject_t, eversion_t>> unfound_objects() const;
+  // Nobody is left to ask for them.
+  bool all_asked(const std::vector<std::pair<hobject_t, eversion_t>>& unfound) const;
+  // If oid is being reverted: tells PeeringState who has the older copy.
+  void find_reverted(const hobject_t& oid);
+  void find_all_reverted();
+  // Says once in an interval which OSDs came back too late, if objects are unfound.
+  void say_late();
+  std::map<pg_shard_t, LateOsd> late_;
+  // What recovery can work on: missing here or on a peer, and not unfound (or an
+  // OSD is left to ask).
   std::vector<hobject_t> recoverable_objects() const;
   // The object as pushes: its clones (when a head and with_clones), then
   // itself; one push with "@absent" if we do not have it.
@@ -433,6 +484,8 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   rt::Task<int> repair_copy(const hobject_t& o, pg_shard_t auth, pg_shard_t bad,
                             std::optional<uint64_t> version = std::nullopt);
   bool scrub_active_ = false;
+  // Those it has passed, with what writes changed since; only while it counts.
+  std::optional<ObjectCount> scrub_counts_;
   bool scrub_queued_ = false, scrub_deep_queued_ = false, scrub_repair_queued_ = false;
   hobject_t scrub_begin_, scrub_end_;               // the chunk writes wait for
   std::shared_ptr<rt::Event> scrub_range_done_;     // set: the chunk is done
@@ -465,9 +518,6 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   PeerRoom<pg_shard_t> peer_room_;
   std::shared_ptr<rt::Event> repop_acked_;  // or a place in the line is free
   void ask_for_room(pg_shard_t peer);
-  void wake_writes() {
-    if (auto e = std::move(repop_acked_)) e->set();
-  }
   std::string last_state_;
 };
 

@@ -407,6 +407,22 @@ bool blocks_good(const Extent& e, uint64_t first, uint64_t n, const char* p) {
   return true;
 }
 
+// The checksums, in *part, of blocks [first, first + n) of e's allocation (at
+// p, as read), which get an allocation of their own. `good`: all of it is as it
+// was written. If not, each block that is not, or cannot be told, gets a
+// checksum its data does not have: it stays bad, and the others can be read.
+void checksum_part(const Extent& e, uint32_t first, uint32_t n, const char* p, bool good, Extent& part) {
+  auto v = std::make_shared<std::vector<uint32_t>>(n);
+  uint32_t c = uint32_t(-1);
+  for (uint32_t k = 0; k < n; ++k, p += kBlock) {
+    c = ceph_crc32c(c, reinterpret_cast<const unsigned char*>(p), kBlock);
+    if (!good && !(e.csums && blocks_good(e, first + k, 1, p))) c = ~c;
+    (*v)[k] = c;
+  }
+  part.crc = c;
+  if (n > 1) part.csums = std::move(v);
+}
+
 // How many pieces use each block, for a walk over all objects: a bit for a
 // block that one does, a number only where more do.
 class BlockCounts {
@@ -726,6 +742,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   uint64_t no_run_of = UINT64_MAX;
   uint64_t short_run = FreeRuns::kMin - 1, short_at = 0;  // longest_short()
   uint64_t split_writes = 0;  // writes put in pieces (fragmented free space)
+  uint64_t split_moves = 0;   // and inline ones that a checkpoint did
 
   // Freed blocks. They can be written again once a checkpoint without them
   // is on disk (until then a crash goes back to an index that has them), and
@@ -840,6 +857,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   std::shared_ptr<bool> alive = std::make_shared<bool>(true);
   bool idle_waiting = false;  // one idle_checkpoint() at most
   rt::Mutex staged_turn;      // store/staged.h
+  uint64_t staged_left = 0;
+  std::multiset<uint64_t> staged_peaks;
   uint64_t checkpoints = 0, replayed = 0;
   uint64_t log_waits = 0, log_wait_us = 0;  // commits that waited for log space
   int paced = 0;                            // commits waiting now
@@ -859,7 +878,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   uint64_t page_write_bytes = 0, ckpt_bytes = 0;
   rt::Clock::time_point slice_start;
   bool failed = false;
-  std::string failure;  // why, if a checkpoint did
+  std::string failure;  // why it failed
 
   // A store of an older format being read: its whole index becomes the first
   // layer of a tree. Its records are replayed onto a state that may already
@@ -913,7 +932,9 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   bool in_log(uint64_t alloc) const { return alloc >= sb.log_off && alloc < sb.log_off + sb.log_size; }
 
   // A write failed: the store stops. Wake every waiter; each sees `failed`.
-  void fail_store() {
+  // `why`: for people; the first one stays.
+  void fail_store(std::string why) {
+    if (!failed) failure = std::move(why);
     failed = true;
     written.advance(UINT64_MAX);
     durable.advance(UINT64_MAX);
@@ -950,7 +971,10 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     if (!data_faults.empty())
       if (auto f = data_faults.find(o); f != data_faults.end()) {
         buf[0] ^= 1;
-        if (f->second.fault == ReadFault::kError) rc = -EIO;
+        if (f->second.fault == ReadFault::kError) {
+          rc = -EIO;
+          std::memset(buf, 0x5a, u.n * kBlock);  // (nothing came from the disk)
+        }
         if (f->second.left > 0 && --f->second.left == 0) data_faults.erase(f);
       }
     if (rc == 0 && check) {
@@ -2073,7 +2097,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         g_commit_prof.flush_ns += (std::chrono::steady_clock::now() - f0).count();
       }
       if (fr < 0) {
-        fail_store();
+        fail_store(std::string("a flush: ") + std::strerror(-fr));
         break;
       }
       ++flushes;
@@ -2215,7 +2239,9 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
 
   // The inline data still in the log moves to the data region: read it back,
   // write it to new blocks, point the index there. So the tree never points
-  // into the log. What is written over meanwhile needs no move. 0 or -errno.
+  // into the log. What is written over meanwhile needs no move. A write that no
+  // run of free blocks holds goes into several, as in commit(): there are
+  // blocks enough (have_room() keeps inline_blocks free). 0 or -errno.
   rt::Task<int> move_inline() {
     std::map<uint64_t, std::pair<ghobject_t, Extent>> todo;  // by log offset
     for (auto& o : inline_objects)      // (all of them in the live layer)
@@ -2224,8 +2250,13 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
           if (in_log(e.alloc)) todo.try_emplace(e.alloc, o, e);
     co_await written.wait_for(next_lsn);  // it is on the disk
     if (failed) co_return -EIO;
-    struct Move {
+    struct Run {
+      uint32_t first = 0, n = 0;  // blocks of the write
       uint64_t to = 0;
+      Extent sums = {};  // of a part: its crc and csums
+    };
+    struct Move {
+      std::vector<Run> runs;         // one: all of it, with the csums it has
       std::vector<uint32_t> pieces;  // that use each block
       bool shared = false;
     };
@@ -2236,14 +2267,24 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       for (int n = 0; n < 64 && it != todo.end() && !err; ++n, ++it) {
         const uint64_t from = it->first;
         const uint32_t nb = it->second.second.alloc_blocks;
-        const uint64_t to = allocate(nb);
-        if (!to) {
-          err = -ENOSPC;
-          break;
+        Move m;
+        if (const uint64_t to = allocate(nb)) m.runs.push_back({0, nb, to});
+        for (uint32_t at = m.runs.empty() ? 0 : nb; at < nb;) {
+          uint64_t got = 0;
+          const uint64_t to = allocate_some(nb - at, &got);
+          if (!to) {  // cannot happen: there is room
+            err = -ENOSPC;
+            break;
+          }
+          m.runs.push_back({at, uint32_t(got), to});
+          at += uint32_t(got);
         }
-        moved[from] = {to, std::vector<uint32_t>(nb, 0), false};
+        if (err) break;
+        if (m.runs.size() > 1) ++split_moves;
+        m.pieces.assign(nb, 0);
+        auto* runs = &(moved[from] = std::move(m)).runs;  // (a map: it stays there)
         wg.add();
-        rt::spawn([](Impl* s, const std::pair<ghobject_t, Extent>* what, uint64_t to, rt::WaitGroup* g,
+        rt::spawn([](Impl* s, const std::pair<ghobject_t, Extent>* what, std::vector<Run>* runs, rt::WaitGroup* g,
                      int* e) -> rt::Task<void> {
           const auto& [o, x] = *what;
           rt::AlignedBuf b(uint64_t(x.alloc_blocks) * kBlock);
@@ -2251,13 +2292,31 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
           // it, so reads go on failing, and a repair can write it again. The
           // store, which needs this checkpoint, goes on.
           int rc = co_await s->read_blocks(o, x, {0, x.alloc_blocks}, b.data(), true);
+          bool good = rc == 0;
+          // An error of the disk, maybe of one sector: what else can be read is
+          // kept. (Zeros for the rest: its checksum says that they are wrong.)
+          if (rc < 0 && rc != -EILSEQ && rc != -EBADF && s->opts.verify_reads && x.alloc_blocks > 1) {
+            for (uint32_t k = 0; k < x.alloc_blocks; ++k) {
+              char* p = b.data() + uint64_t(k) * kBlock;
+              const int one = co_await s->read_blocks(o, x, {k, 1}, p, true);
+              if (one == -EBADF) rc = one;
+              else if (one < 0 && one != -EILSEQ) std::memset(p, 0, kBlock);
+            }
+            // All there after all? Without csums only the whole can tell.
+            good = blocks_good(x, 0, x.alloc_blocks, b.data());
+          }
           // (With no check on reads nobody would see it: then an error of the disk
           // ends the checkpoint.)
           if (rc == -EILSEQ || (rc < 0 && rc != -EBADF && s->opts.verify_reads)) rc = 0;
-          if (rc == 0) rc = co_await s->pwrite_all(b.data(), b.size(), to);
+          for (auto& run : *runs) {
+            if (rc < 0) break;
+            char* p = b.data() + uint64_t(run.first) * kBlock;
+            if (runs->size() > 1) checksum_part(x, run.first, run.n, p, good, run.sums);
+            rc = co_await s->pwrite_all(p, uint64_t(run.n) * kBlock, run.to);
+          }
           if (rc < 0) *e = rc;
           g->done();
-        }(this, &it->second, to, &wg, &err));
+        }(this, &it->second, runs, &wg, &err));
       }
       co_await wg.wait();
     }
@@ -2269,29 +2328,58 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       Onode* on = index.mutate(*o, false);
       bool left = false;
       if (on)
-        for (auto& [off, e] : on->extents) {
-          if (!in_log(e.alloc)) continue;
-          auto m = moved.find(e.alloc);
-          if (m == moved.end()) {  // written since
-            left = true;
+        for (auto x = on->extents.begin(); x != on->extents.end();) {
+          auto& [off, e] = *x;
+          auto m = in_log(e.alloc) ? moved.find(e.alloc) : moved.end();
+          if (m == moved.end()) {
+            left |= in_log(e.alloc);  // written since
+            ++x;
             continue;
           }
-          const auto u = blocks_used(e);
-          for (uint64_t i = u.first; i < u.end(); ++i) ++m->second.pieces[i];
+          auto uses = [&m](const Extent& x, uint64_t first) {
+            const auto u = blocks_used(x);
+            for (uint64_t i = u.first; i < u.end(); ++i) ++m->second.pieces[first + i];
+          };
           m->second.shared |= e.shared;
-          e.alloc = m->second.to;
-          index.extent_changed(*on, off);
+          const auto& runs = m->second.runs;
+          if (runs.size() == 1) {
+            uses(e, 0);
+            e.alloc = runs[0].to;
+            index.extent_changed(*on, off);
+            ++x;
+            continue;
+          }
+          // One piece for each run it has bytes in.
+          const uint64_t at = off;
+          const Extent was = e;
+          index.erase_extent(*on, x);
+          for (auto& run : runs) {
+            const uint64_t lo = std::max<uint64_t>(was.skip, uint64_t(run.first) * kBlock);
+            const uint64_t hi = std::min(uint64_t(was.skip) + was.len, uint64_t(run.first + run.n) * kBlock);
+            if (lo >= hi) continue;
+            Extent part = run.sums;
+            part.alloc = run.to;
+            part.alloc_blocks = run.n;
+            part.skip = uint32_t(lo - uint64_t(run.first) * kBlock);
+            part.len = uint32_t(hi - lo);
+            part.shared = was.shared;
+            // (Its own: without csums `was` used all of the write, the parts do not.)
+            uses(part, run.first);
+            index.put_extent(*on, at + (lo - was.skip), std::move(part));
+          }
+          x = on->extents.lower_bound(at + was.len);
         }
       o = left ? std::next(o) : inline_objects.erase(o);
     }
     for (auto& [from, m] : moved) {
-      if (m.shared) {
-        put_refs(from / kBlock, std::vector<uint32_t>(m.pieces.size(), 0));
-        put_refs(m.to / kBlock, m.pieces);
-      }
-      for (uint32_t i = 0; i < m.pieces.size(); ++i) {
-        if (m.pieces[i]) bits_changes.push_back({block_of(m.to) + i, 1, true});
-        else set_bits(block_of(m.to) + i, 1, false);  // written over meanwhile
+      if (m.shared) put_refs(from / kBlock, std::vector<uint32_t>(m.pieces.size(), 0));
+      for (auto& run : m.runs) {
+        const auto first = m.pieces.begin() + run.first;
+        if (m.shared) put_refs(run.to / kBlock, {first, first + run.n});
+        for (uint32_t i = 0; i < run.n; ++i) {
+          if (first[i]) bits_changes.push_back({block_of(run.to) + i, 1, true});
+          else set_bits(block_of(run.to) + i, 1, false);  // written over meanwhile
+        }
       }
     }
     co_return 0;
@@ -2302,14 +2390,29 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     ckpt_wanted = true;
     rt::spawn(checkpoint());
   }
+  // Store::log_wrote(). It can be called with the index locked, so the checkpoint starts a little
+  // later; and also if one runs, which may have begun before the log was in: it is the next then.
+  void log_wrote() {
+    if (failed || closing) return;
+    if (!std::exchange(log_changes, true))
+      rt::Reactor::current().post([w = weak_from_this()] {
+        auto s = w.lock();
+        if (!s || !*s->alive || s->failed || s->closing || !s->log_changes) return;
+        if (s->fullness() <= 0.5) s->log_changes = false;
+        else if (!s->ckpt_wanted) {
+          s->ckpt_wanted = true;
+          rt::spawn(s->checkpoint());
+        }
+      });
+  }
   rt::Task<void> checkpoint() {
     auto self = shared_from_this();
     co_await ckpt_lock.lock();
     ckpt_wanted = false;
     if (!failed && *alive) {
       if (int rc = co_await checkpoint_locked(); rc < 0 && !failed) {
-        failure = rc == -ENOSPC ? "no space for the index" : std::strerror(-rc);
-        fail_store();  // cannot free log space; commits will fail
+        // It cannot free log space; commits will fail.
+        fail_store(rc == -ENOSPC ? "no space for a checkpoint" : std::string("a checkpoint: ") + std::strerror(-rc));
       }
     }
     ckpt_lock.unlock();
@@ -2339,6 +2442,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       auto l = lock_index();
       index.freeze();
       removed = false;
+      log_taken = std::exchange(log_changes, false);
     }
     h.seq = ckpt_seq + 1;
     h.gen = gen;
@@ -2398,6 +2502,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     for (auto* v : {&b.data, &b.meta})
       for (auto& [block, n] : *v) limbo_blocks += n;
     limbo.push_back(std::move(b));
+    log_taken = false;
     release_frees();
     co_await index.free_retired();
     co_return 0;
@@ -2412,6 +2517,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   bool space_waits() const { return !pending_free.empty() || removed || (index.dirty() && fullness() > 0.5); }
   rt::Clock::time_point last_ckpt{};  // when it was done
   bool removed = false;  // objects or omaps, since the last one began
+  bool log_changes = false, log_taken = false;  // of PG logs: since then; in the one that runs
 
   void maybe_checkpoint() {
     if (ckpt_wanted || ckpt_lock.locked()) return;
@@ -2831,7 +2937,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   }
   uint64_t slack() const { return spare() + reserve() / 2; }
   bool may_enter(Need n) const {
-    const uint64_t more = n.frees() ? 0 : slack();
+    uint64_t more = n.frees() ? 0 : slack();
+    more -= std::min(more, n.into_slack);
     n.blocks += queued.blocks;
     n.keys += queued.keys + n.log_keys;
     n.bytes += queued.bytes + n.log_bytes;
@@ -3091,7 +3198,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       g_commit_prof.group_write_ns += (std::chrono::steady_clock::now() - w0).count();
     }
     if (g->err < 0) {
-      s->fail_store();  // the index already has the change; stop accepting writes
+      // The index already has the change; stop accepting writes.
+      s->fail_store(std::string("a commit's write: ") + std::strerror(-g->err));
       co_return;
     }
     for (uint64_t l = g->first_lsn; l <= g->lsn; ++l) s->complete(l);
@@ -3910,7 +4018,7 @@ Store::~Store() {
   if (!*impl_->alive) return;
   // Not closed: as after a crash. Tasks still running end when they notice.
   impl_->shut();
-  impl_->fail_store();
+  impl_->fail_store("not closed");
 }
 
 namespace {
@@ -4642,10 +4750,10 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
     std::memset(zero.data(), 0, kBlock);
     int rc = co_await m.pwrite_all(zero.data(), kBlock, m.sb.ckpt_off[1 - m.ckpt_slot]);
     if (rc == 0 && opts.durability == Durability::kFlush) rc = co_await m.device_flush();
-    if (rc < 0) m.fail_store();
+    if (rc < 0) m.fail_store(std::string("the older checkpoint: ") + std::strerror(-rc));
   }
   if (m.failed) {
-    *err = "cannot write a checkpoint" + (m.failure.empty() ? std::string() : ": " + m.failure);
+    *err = "cannot write a checkpoint: " + m.failure;
     co_return nullptr;
   }
   co_await m.check_copies(false, [&](std::string what) {
@@ -4870,6 +4978,19 @@ rt::Task<bool> Store::probe() {
 
 uint64_t Store::max_record() const { return impl_->max_record(); }
 rt::Mutex& Store::staged_turn() { return impl_->staged_turn; }
+uint64_t Store::staged_left() const {
+  return impl_->staged_left + (impl_->staged_peaks.empty() ? 0 : *impl_->staged_peaks.rbegin());
+}
+void Store::StagedLeft::set(uint64_t bytes, uint64_t peak) {
+  if (peak != peak_) {
+    auto& peaks = s_.impl_->staged_peaks;
+    if (peak_) peaks.erase(peaks.find(peak_));
+    if (peak) peaks.insert(peak);
+    peak_ = peak;
+  }
+  s_.impl_->staged_left += bytes - bytes_;
+  if (std::exchange(bytes_, bytes) && !bytes) s_.log_wrote();
+}
 
 uint64_t Txn::record_bound() const {
   static_assert(kRecordBase >= sizeof(RecHdr) + sizeof(uint32_t) + kBlock + kInlinePerRecord);
@@ -4885,6 +5006,8 @@ uint64_t Txn::record_bound() const {
   }
   return n;
 }
+void Store::log_wrote() { impl_->log_wrote(); }
+bool Store::log_settles() const { return (impl_->log_changes || impl_->log_taken) && !impl_->failed; }
 bool Store::has_room(const Need& n) const { return impl_->may_enter(n); }
 bool Store::commit_has_room(const Need& n) const { return impl_->have_room(n); }
 rt::Task<Need> Store::need(const Txn& txn) {
@@ -4933,6 +5056,23 @@ std::shared_ptr<void> Store::announce(Need n) {
 uint64_t Store::slack() const { return impl_->slack() * kBlock; }
 uint64_t Store::data_size() const { return impl_->nblocks * kBlock; }
 
+const std::string& Store::failure() const { return impl_->failure; }
+void Store::forget_csums(const ghobject_t& o) {
+  Impl& m = *impl_;
+  auto l = m.lock_index();
+  Onode* on = m.index.mutate(o, false);
+  if (!on) return;
+  std::vector<uint64_t> at;
+  for (auto& [off, e] : on->extents)
+    if (e.csums) at.push_back(off);
+  for (uint64_t off : at) {
+    auto it = on->extents.find(off);
+    Extent e = it->second;
+    m.index.erase_extent(*on, it);
+    e.csums.reset();
+    m.index.put_extent(*on, off, std::move(e));
+  }
+}
 double Store::used_ratio() const {
   const Impl& m = *impl_;
   return m.nblocks ? double(m.used_blocks) / double(m.nblocks) : 0;
@@ -4971,6 +5111,7 @@ StoreStats Store::stats() const {
   s.replayed_records = m.replayed;
   s.flushes = m.flushes;
   s.split_writes = m.split_writes;
+  s.split_moves = m.split_moves;
   s.log_waits = m.log_waits;
   s.log_wait_us = m.log_wait_us;
   s.memory_waits = m.memory_waits;
