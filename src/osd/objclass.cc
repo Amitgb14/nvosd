@@ -268,10 +268,7 @@ int cls_cxx_write_zero(cls_method_context_t h, int ofs, int len) {
 
 int cls_cxx_getxattr(cls_method_context_t h, const char* name, ceph::bufferlist* outbl) {
   OpCtx& c = ctx_of(h);
-  if (!c.exists) return -ENOENT;
-  auto v = c.getattr(nvosd::osd::user_attr(name));
-  if (!v) return -ENODATA;
-  *outbl = std::move(*v);
+  if (int r = c.read_attr(nvosd::osd::user_attr(name), outbl); r < 0) return r;
   return counted(c, outbl->length());
 }
 
@@ -287,9 +284,7 @@ int cls_getxattr(cls_method_context_t h, const char* name, char** outdata, int* 
 
 int cls_cxx_getxattrs(cls_method_context_t h, std::map<std::string, ceph::bufferlist>* attrset) {
   OpCtx& c = ctx_of(h);
-  if (!c.exists) return -ENOENT;
-  *attrset = c.user_attrs();
-  return counted(c, 0);
+  return counted(c, c.read_attrs(attrset));
 }
 
 int cls_cxx_setxattr(cls_method_context_t h, const char* name, ceph::bufferlist* inbl) {

@@ -1,9 +1,9 @@
 // One client message's view of its object, shared by the op loop
 // (Osd::do_ops) and object-class methods (objclass.cc).
 //
-// Like Ceph: metadata (existence, size, xattrs) reflects the message's
-// earlier ops; data and omap reads see the object as it was before the
-// message. Every change goes into one Ceph transaction (what the replicas
+// Like Ceph (replicated pools): existence and size reflect the message's
+// earlier ops; what clients and class methods read of data, omap and xattrs
+// is the object as it was before the message. Every change goes into one Ceph transaction (what the replicas
 // get) and is applied to the local store from it.
 #pragma once
 
@@ -185,6 +185,24 @@ class OpCtx {
   }
 
   // ---- metadata
+  // An xattr as a client's op or a class method reads it: as it was before the message,
+  // whatever that did since, a delete too. The S3 gateway deletes an upload's object and
+  // then checks its version (an xattr) in one message. -ENOENT, -ENODATA.
+  int read_attr(const std::string& n, ceph::bufferlist* out) const {  // store name
+    if (!on || is_whiteout(on)) return -ENOENT;
+    auto it = on->xattrs.find(n);
+    if (it == on->xattrs.end()) return -ENODATA;
+    *out = it->second;
+    return 0;
+  }
+  int read_attrs(std::map<std::string, ceph::bufferlist>* out) const {  // the clients' names
+    out->clear();
+    if (!on || is_whiteout(on)) return -ENOENT;
+    for (auto& [k, v] : on->xattrs)
+      if (k.size() > 1 && k[0] == '_') out->emplace(k.substr(1), v);
+    return 0;
+  }
+  // As they are by now, for nvosd itself.
   std::optional<ceph::bufferlist> getattr(const std::string& n) const {  // store name
     if (auto it = attr_changes_.find(n); it != attr_changes_.end()) return it->second;
     if (attrs_cleared_ || !on) return std::nullopt;

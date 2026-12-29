@@ -266,6 +266,58 @@ TEST_F(ClassesTest, WhatCountsAsAnOp) {
   });
 }
 
+// An xattr reads as it was before the message, as in ceph-osd: after a change, a delete, and
+// a delete and a new object.
+TEST_F(ClassesTest, XattrsAsBeforeTheMessage) {
+  run([&]() -> rt::Task<void> {
+    ceph::bufferlist b;
+    std::map<std::string, ceph::bufferlist> all;
+    auto old = data(3, 'o'), fresh = data(4, 'n');
+    {
+      auto x = msg();
+      EXPECT_EQ(cls_cxx_getxattr(x->h(), "a", &b), -ENOENT);
+      EXPECT_EQ(cls_cxx_getxattrs(x->h(), &all), -ENOENT);
+      EXPECT_EQ(cls_cxx_setxattr(x->h(), "a", &old), 0);
+      EXPECT_EQ(cls_cxx_setxattr(x->h(), "b", &old), 0);
+      EXPECT_EQ(cls_cxx_getxattr(x->h(), "a", &b), -ENOENT);  // the object is new
+      EXPECT_EQ(cls_cxx_getxattrs(x->h(), &all), -ENOENT);
+      co_await commit(*x, eversion_t(1, 1), 1);
+    }
+    auto as_before = [&](Msg& x) {
+      EXPECT_EQ(cls_cxx_getxattr(x.h(), "a", &b), 3);
+      EXPECT_TRUE(b.contents_equal(old));
+      EXPECT_EQ(cls_cxx_getxattr(x.h(), "c", &b), -ENODATA);
+      EXPECT_EQ(cls_cxx_getxattrs(x.h(), &all), 0);
+      EXPECT_EQ(all.size(), 2u);  // (and nothing of nvosd's own)
+      EXPECT_TRUE(all["a"].contents_equal(old) && all["b"].contents_equal(old));
+    };
+    {
+      auto x = msg();
+      EXPECT_EQ(cls_cxx_setxattr(x->h(), "a", &fresh), 0);
+      EXPECT_EQ(cls_cxx_setxattr(x->h(), "c", &fresh), 0);
+      (*x)->rmattr(user_attr("b"));
+      as_before(*x);
+      EXPECT_EQ(cls_cxx_remove(x->h()), 0);
+      as_before(*x);
+      EXPECT_EQ(cls_cxx_create(x->h(), true), 0);
+      EXPECT_EQ(cls_cxx_setxattr(x->h(), "c", &fresh), 0);
+      as_before(*x);
+      co_await commit(*x, eversion_t(1, 2), 2);
+    }
+    {  // The changes were made all the same. And then only a clone stays.
+      auto x = msg();
+      EXPECT_EQ(cls_cxx_getxattr(x->h(), "a", &b), -ENODATA);
+      EXPECT_EQ(cls_cxx_getxattrs(x->h(), &all), 0);
+      EXPECT_TRUE(all.size() == 1 && all["c"].contents_equal(fresh));
+      EXPECT_EQ(cls_cxx_remove(x->h()), 0);
+      co_await commit(*x, eversion_t(1, 3), 3, SnapContext(3, {snapid_t(3)}));
+    }
+    auto x = msg();
+    EXPECT_EQ(cls_cxx_getxattr(x->h(), "c", &b), -ENOENT);
+    EXPECT_EQ(cls_cxx_getxattrs(x->h(), &all), -ENOENT);
+  });
+}
+
 // The PG's version, as in ceph-osd, and never below the object's: keys made of it must grow,
 // also after those that older builds made of the object's.
 TEST_F(ClassesTest, TheVersion) {

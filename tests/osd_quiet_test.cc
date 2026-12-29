@@ -1615,6 +1615,41 @@ TEST_F(QuietTest, ClassCallsInOneMessage) {
   });
 }
 
+// A client's xattr ops read what was before the message, as with ceph-osd. The gateway gives
+// up an upload so: it deletes the object, and then checks its version, in one message.
+TEST_F(QuietTest, XattrsAsBeforeTheMessage) {
+  run(1, [&]() -> rt::Task<void> {
+    auto attr = [](int code, const std::string& name, const std::string& value, uint32_t flags = 0) {
+      OSDOp o;
+      o.op.op = code;
+      o.op.flags = flags;
+      o.op.xattr.name_len = name.size();
+      o.op.xattr.value_len = value.size();
+      o.op.xattr.cmp_op = CEPH_OSD_CMPXATTR_OP_EQ;
+      o.op.xattr.cmp_mode = CEPH_OSD_CMPXATTR_MODE_STRING;
+      o.indata.append(name + value);
+      o.op.payload_len = o.indata.length();
+      return o;
+    };
+    // (A refused one counts as an error of the message, which ask() expects none of.)
+    constexpr uint32_t may = CEPH_OSD_OP_FLAG_FAILOK;
+    const auto write = extent(CEPH_OSD_OP_WRITE, 0, 3, 0, "new");
+    auto size = [&](int i) {
+      const auto on = osd->store().lookup(name(i));
+      return on ? int64_t(on->size) : -1;
+    };
+    co_await ask(0, {attr(CEPH_OSD_OP_SETXATTR, "v", "1"), attr(CEPH_OSD_OP_GETXATTR, "v", "", may)}, true);
+    EXPECT_EQ(size(0), 0);
+    co_await ask(0, {attr(CEPH_OSD_OP_SETXATTR, "v", "2"), attr(CEPH_OSD_OP_CMPXATTR, "v", "1"),
+                     attr(CEPH_OSD_OP_GETXATTR, "v", ""), attr(CEPH_OSD_OP_GETXATTRS, "", ""), write}, true);
+    EXPECT_EQ(size(0), 3);
+    co_await ask(0, {attr(CEPH_OSD_OP_CMPXATTR, "v", "2"), attr(CEPH_OSD_OP_CMPXATTR, "none", "")});
+    co_await ask(0, {extent(CEPH_OSD_OP_DELETE, 0, 0, 0), attr(CEPH_OSD_OP_CMPXATTR, "v", "2"),
+                     attr(CEPH_OSD_OP_GETXATTR, "v", ""), attr(CEPH_OSD_OP_GETXATTRS, "", "")}, true);
+    EXPECT_EQ(size(0), -1);
+  });
+}
+
 }  // namespace
 }  // namespace nvosd::osd
 

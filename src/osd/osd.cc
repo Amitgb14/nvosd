@@ -3183,23 +3183,23 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
         case CEPH_OSD_OP_GETXATTR: {
           std::string name;
           in.copy(o.op.xattr.name_len, name);
-          if (!exists) { r = -ENOENT; break; }
-          auto v = ctx.getattr(user_attr(name));
-          if (!v) { r = -ENODATA; break; }
-          o.outdata = std::move(*v);
+          r = ctx.read_attr(user_attr(name), &o.outdata);
+          if (r < 0) break;
           o.op.xattr.value_len = o.outdata.length();  // the result stays 0, as Ceph
           break;
         }
         case CEPH_OSD_OP_GETXATTRS: {
-          if (!exists) { r = -ENOENT; break; }
-          ceph::encode(ctx.user_attrs(), o.outdata);
+          std::map<std::string, ceph::bufferlist> attrs;
+          r = ctx.read_attrs(&attrs);
+          if (r == 0) ceph::encode(attrs, o.outdata);
           break;
         }
         case CEPH_OSD_OP_CMPXATTR: {
           std::string name;
           in.copy(o.op.xattr.name_len, name);
-          if (!exists) { r = -ENOENT; break; }
-          ceph::bufferlist cur = ctx.getattr(user_attr(name)).value_or(ceph::bufferlist());
+          ceph::bufferlist cur;  // (one that is not there compares as empty)
+          r = ctx.read_attr(user_attr(name), &cur);
+          if (r < 0 && r != -ENODATA) break;
           auto cmp = [&](const auto& a, const auto& b) -> int {
             switch (o.op.xattr.cmp_op) {
               case CEPH_OSD_CMPXATTR_OP_EQ: return a == b;
