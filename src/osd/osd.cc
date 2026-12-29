@@ -2896,9 +2896,9 @@ uint64_t Osd::leave_free(bool quick) {
 
 // (The first as in PG::log_to_trim(); the second is what replicas say, and are asked for.)
 bool Osd::logs_may_grow() const {
-  return store_->fullness() <= 0.8 &&
-         room_share(store_->fullness(), nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio),
-                    store_->data_size(), store_->slack(), pgs_.size()) >= kPeerWrite;
+  return store_->fullness() <= 0.8 && !pg_commits_.short_of_room() &&
+         room_share(*store_, nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio), pgs_.size()) >=
+             kPeerWrite;
 }
 bool Osd::pauses_writes(spg_t pgid, epoch_t e) const {
   const OSDMapRef m = map_ && map_->get_epoch() == e ? map_ : get_map(e);
