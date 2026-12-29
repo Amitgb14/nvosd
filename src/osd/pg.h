@@ -490,6 +490,10 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   std::optional<ObjectCount> scrub_counts_;
   uint64_t scrub_asked_ = 0;                        // the request's number; 0: none waits
   bool scrub_deep_asked_ = false, scrub_repair_asked_ = false;
+  int scrub_tries_ = 0;                             // that ended early since it was asked for
+  bool scrub_moved_ = false;                        // another OSD was the primary since one began
+  void scrub_stopped(const ScrubTurn& t);           // before its end, by a change of the interval
+  void drop_scrub_request(bool repair, const char* why);
   utime_t scrub_tried_;                             // when one began that did not end; else zero
   hobject_t scrub_begin_, scrub_end_;               // the chunk writes wait for
   std::shared_ptr<rt::Event> scrub_range_done_;     // set: the chunk is done

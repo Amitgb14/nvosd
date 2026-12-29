@@ -1007,17 +1007,28 @@ rt::Task<void> Osd::scrub_sched_loop() {
 }
 
 bool Osd::start_next_scrub(utime_t now) {
-  PG* next = nullptr;
-  ScrubTurn first;
+  struct {
+    PG* pg = nullptr;
+    ScrubTurn turn;
+  } request, periodic;
   for (auto& [id, pg] : pgs_) {
     if (pg->scrubbing()) return false;
-    if (const auto t = pg->scrub_turn(now); t && (!next || t->before(first))) {
-      next = pg.get();
-      first = *t;
-    }
+    const auto t = pg->scrub_turn(now);
+    if (!t) continue;
+    auto& first = t->asked ? request : periodic;
+    if (!first.pg || t->before(first.turn)) first = {pg.get(), *t};
   }
-  if (next) next->start_scrub(first, now);
-  return next != nullptr;
+  // Requests that keep coming do not hold up the periodic ones for ever.
+  const bool ask = request.pg && !(periodic.pg && requests_in_a_row_ >= kRequestsInARow);
+  requests_in_a_row_ = ask ? std::min(requests_in_a_row_ + 1, kRequestsInARow) : periodic.pg ? 0 : requests_in_a_row_;
+  const auto& next = ask ? request : periodic;
+  if (next.pg) next.pg->start_scrub(next.turn, now);
+  return next.pg != nullptr;
+}
+
+void Osd::warn_operator(const std::string& text) {
+  std::cerr << text + "\n";
+  sh_.clog(CLOG_ERROR, text);
 }
 
 rt::Task<void> Osd::watch_sweep_loop() {

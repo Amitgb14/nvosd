@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <sstream>
 
 #include "global/global_init.h"
 #include "messages/MOSDOp.h"
@@ -34,6 +35,7 @@ struct OsdTest {
   }
   static net::Msgr2Server& server(Osd& o) { return *o.server_; }
   static bool scrub(Osd& o, utime_t now) { return o.start_next_scrub(now); }
+  static void remove(Osd& o, spg_t pg, int from, epoch_t e) { o.handle_pg_remove(pg, from, e); }
   static void trim(Osd& o) { rt::spawn(o.snap_trim_loop()); }
 };
 
@@ -383,13 +385,41 @@ class ScrubTurnsTest : public QuietTest {
   }
   // A write to each PG that does not end: a scrub that begins waits for it, and can be seen.
   // (With all in memory it would be over at once.)
+  hobject_t held(int i) { return hobject_t(object_t("held"), "", CEPH_NOSNAP, i, pg.pool(), ""); }
   void hold(bool on) {
     for (int i = 0; i < kPgs; ++i) {
-      const hobject_t o(object_t("held"), "", CEPH_NOSNAP, i, pg.pool(), "");
-      if (on) at(i)->write_started(o);
-      else at(i)->write_finished(o);
+      if (!at(i)) continue;
+      if (on) at(i)->write_started(held(i));
+      else at(i)->write_finished(held(i));
     }
   }
+  // The PG gets a new interval, twice, and no other OSD is asked: so do all of these PGs.
+  rt::Task<void> interval_changes(int i) {
+    pg = spg_t(pg_t(i, pg.pool()));
+    for (int min_size : {2, 1})
+      change([&](OSDMap::Incremental& inc) {
+        auto& p = inc.new_pools[pg.pool()] = *map->get_pg_pool(pg.pool());
+        p.min_size = min_size;
+      });
+    EXPECT_TRUE(co_await until([&] { return !the_pg()->scrubbing() && the_pg()->ps().is_clean(); })) << state();
+  }
+  // What the OSD writes to its log meanwhile.
+  class Said {
+   public:
+    Said() : was_(std::cerr.rdbuf(to_.rdbuf())) {}
+    ~Said() { std::cerr.rdbuf(was_); }
+    std::string text() const { return to_.str(); }
+    int times(const std::string& what) const {
+      int n = 0;
+      const std::string all = text();
+      for (size_t p = all.find(what); p != std::string::npos; p = all.find(what, p + 1)) ++n;
+      return n;
+    }
+
+   private:
+    std::ostringstream to_;
+    std::streambuf* was_;
+  };
   PG* at(int i) { return osd->find_pg(spg_t(pg_t(i, pg.pool()))); }
   // Its last scrubs were so many days ago.
   void ago(int i, double shallow, double deep = 0) {
@@ -546,30 +576,21 @@ TEST_F(ScrubTurnsTest, GivenUpIsNotNextAgain) {
   });
 }
 
-// The PG's interval changes while one runs that was asked for: it begins anew, in its old place
-// and with all that was asked for, also meanwhile. A periodic one is only still due.
+// The PG's interval changes while one runs that was asked for: it begins anew with all that was
+// asked for, also meanwhile, and behind the others of its kind. A periodic one is only still due.
 TEST_F(ScrubTurnsTest, RequestsOutliveTheInterval) {
   with_pgs([&]() -> rt::Task<void> {
-    auto interval_changes = [&](int i) -> rt::Task<void> {
-      pg = spg_t(pg_t(i, pg.pool()));
-      for (int min_size : {2, 1})  // (a new interval of all these PGs, and no other OSD is asked)
-        change([&](OSDMap::Incremental& i) {
-          auto& p = i.new_pools[pg.pool()] = *map->get_pg_pool(pg.pool());
-          p.min_size = min_size;
-        });
-      EXPECT_TRUE(co_await until([&] { return !the_pg()->scrubbing() && the_pg()->ps().is_clean(); })) << state();
-    };
     at(2)->request_scrub(true, true);
     EXPECT_EQ(begin(), "2r");
     at(1)->request_scrub(true, true);
     at(3)->request_scrub(false, false);
     co_await interval_changes(2);
-    EXPECT_EQ(co_await next(2), "2r 1r");
+    EXPECT_EQ(co_await next(2), "1r 2r");
     EXPECT_EQ(begin(), "3");
     at(4)->request_scrub(true, false);
     at(3)->request_scrub(true, false);
     co_await interval_changes(3);
-    EXPECT_EQ(co_await next(3), "3d 4d ");
+    EXPECT_EQ(co_await next(3), "4d 3d ");
     ago(5, 3);
     EXPECT_EQ(begin(), "5");
     flags(CEPH_OSDMAP_NOSCRUB);
@@ -577,6 +598,145 @@ TEST_F(ScrubTurnsTest, RequestsOutliveTheInterval) {
     EXPECT_EQ(begin(), "");
     flags(0);
     EXPECT_EQ(co_await next(2), "5 ");
+  });
+}
+
+// It changes each time: it ends after three tries, and says so. Asked again, there are three more.
+TEST_F(ScrubTurnsTest, ThreeTries) {
+  with_pgs([&]() -> rt::Task<void> {
+    for (bool repair : {true, false}) {
+      at(2)->request_scrub(repair, repair);
+      at(4)->request_scrub(repair, repair);
+      Said said;
+      std::string all;
+      for (int i = 0; i < 8; ++i) {
+        const std::string one = begin();
+        all += one + " ";
+        if (one[0] == '2') co_await interval_changes(2);
+        else EXPECT_TRUE(co_await ends());
+      }
+      EXPECT_EQ(all, repair ? "2r 4r 2r 2r     " : "2 4 2 2     ");
+      EXPECT_EQ(said.times("begins again"), 2) << said.text();
+      EXPECT_EQ(said.times("ask for it again"), 1) << said.text();
+    }
+    at(2)->request_scrub(false, false);
+    for (int i = 0; i < 2; ++i) {
+      EXPECT_EQ(begin(), "2");
+      co_await interval_changes(2);
+    }
+    EXPECT_EQ(begin(), "2");
+    at(2)->request_scrub(false, false);  // while the last try runs
+    for (int i = 0; i < 2; ++i) {
+      co_await interval_changes(2);
+      EXPECT_EQ(begin(), "2");
+    }
+    EXPECT_TRUE(co_await ends());  // done, so the next one has all its tries
+    at(2)->request_scrub(false, false);
+    for (int i = 0; i < 3; ++i) {
+      EXPECT_EQ(begin(), "2");
+      co_await interval_changes(2);
+    }
+    EXPECT_EQ(begin(), "");
+  });
+}
+
+// Another OSD is the primary: what was asked for here is dropped, also what runs, and does not
+// run when this one is the primary again. Nor is a request taken that comes to the wrong OSD.
+TEST_F(ScrubTurnsTest, AnotherPrimary) {
+  with_pgs([&]() -> rt::Task<void> {
+    const int64_t pool = pg.pool();
+    auto primary = [&](int i, int o) {
+      change([&](OSDMap::Incremental& inc) {
+        inc.new_pg_upmap[pg_t(i, pool)] = mempool::osdmap::vector<int32_t>({o});
+        inc.new_primary_temp[pg_t(i, pool)] = o;
+      });
+    };
+    for (bool runs : {false, true}) {
+      Said said;
+      at(3)->request_scrub(true, true);
+      if (runs) EXPECT_EQ(begin(), "3r");
+      primary(3, 1);
+      EXPECT_FALSE(at(3)->ps().is_primary());
+      if (!runs) at(3)->request_scrub(true, false);
+      primary(3, 0);  // (it can be so before the scrub sees that it was not)
+      EXPECT_TRUE(at(3)->ps().is_primary());
+      EXPECT_TRUE(co_await until([&] { return !at(3)->scrubbing(); }));
+      EXPECT_EQ(said.times("ask for it again"), runs ? 1 : 2) << said.text();
+      // (It would ask osd.1 what it wrote, and nobody is there.)
+      at(3)->ps().state_set(PG_STATE_ACTIVE | PG_STATE_CLEAN);
+      EXPECT_FALSE(at(3)->scrub_turn(ceph_clock_now()));
+    }
+    EXPECT_EQ(begin(), "");
+    co_return;
+  });
+}
+
+// The pool is deleted, or the PG is on another OSD and its copy here goes: a request that waits
+// or runs goes with it, and holds up no other PG.
+TEST_F(ScrubTurnsTest, ThePgGoes) {
+  for (bool pool : {false, true})
+    for (bool runs : {false, true})
+      with_pgs([&]() -> rt::Task<void> {
+        const spg_t gone(pg_t(2, pg.pool()));
+        at(2)->request_scrub(true, true);
+        if (runs) EXPECT_EQ(begin(), "2r");
+        if (pool) {
+          pg = spg_t(pg_t(0, map->get_pools().begin()->first));  // (what run() ends with)
+          change([&](OSDMap::Incremental& i) { i.old_pools.insert(gone.pool()); });
+        } else {
+          change([&](OSDMap::Incremental& i) {
+            i.new_pg_upmap[gone.pgid] = mempool::osdmap::vector<int32_t>({1});
+            i.new_primary_temp[gone.pgid] = 1;
+          });
+          OsdTest::remove(*osd, gone, 1, now());
+        }
+        EXPECT_TRUE(co_await until([&] { return !osd->find_pg(gone); })) << pool << runs;
+        co_await r.sleep_for(5ms);  // (the scrub looks each ms)
+        if (!pool) {
+          at(4)->request_scrub(false, false);
+          EXPECT_TRUE(OsdTest::scrub(*osd, ceph_clock_now()));
+          EXPECT_TRUE(at(4)->scrubbing());
+          at(4)->write_finished(held(4));
+          EXPECT_TRUE(co_await until([&] { return !at(4)->scrubbing(); }));
+        }
+        EXPECT_FALSE(OsdTest::scrub(*osd, ceph_clock_now()));
+      });
+}
+
+// One PG is asked for each time one has ended: the periodic ones go on, one after each eight.
+TEST_F(ScrubTurnsTest, RequestsWithoutEnd) {
+  with_pgs([&]() -> rt::Task<void> {
+    for (int i = 0; i < kPgs; ++i) ago(i, 30 - i);
+    std::string all;
+    for (int i = 0; i < 28; ++i) {
+      at(3)->request_scrub(false, false);
+      all += begin();
+      EXPECT_TRUE(co_await ends());
+    }
+    EXPECT_EQ(all, "3333333303333333313333333323");
+    // None is due: there is nothing to let through, and a request waits for nobody.
+    for (int i = 0; i < kPgs; ++i) ago(i, 0);
+    all.clear();
+    for (int i = 0; i < 12; ++i) {
+      at(3)->request_scrub(false, false);
+      all += begin();
+      EXPECT_TRUE(co_await ends());
+    }
+    EXPECT_EQ(all, "333333333333");
+    ago(5, 3);
+    at(3)->request_scrub(false, false);
+    EXPECT_EQ(co_await next(3), "5 3 ");
+  });
+}
+
+// A clock that was a year ahead was put right. The scrub puts the stamp right, too.
+TEST_F(ScrubTurnsTest, AStampInTheFuture) {
+  with_pgs([&]() -> rt::Task<void> {
+    ago(1, 5);
+    ago(2, -365);
+    ago(3, 0, -365);
+    ago(4, 3);
+    EXPECT_EQ(co_await next(5), "2 3d 1 4 ");
   });
 }
 
@@ -593,9 +753,13 @@ TEST(ScrubTurn, Periodic) {
   EXPECT_EQ(turn(702, 101)->late, 2);
   EXPECT_TRUE(turn(702, 101)->deep);
   EXPECT_EQ(turn(710, 300, 5)->late, 5);
-  EXPECT_EQ(turn(710, 300, -5)->late, 0);    // the clock was set back since
-  EXPECT_EQ(turn(0, -50)->late, 0);          // a stamp in the future: due, and behind the others
-  EXPECT_EQ(turn(900, -50)->late, 200);
+  // The clock was set back since: that stamp says nothing, and is put right first.
+  EXPECT_EQ(turn(710, 300, -5)->late, 200);
+  EXPECT_EQ(turn(0, -50)->late, 900'000);  // (since the last try)
+  EXPECT_FALSE(turn(0, -50)->deep);
+  EXPECT_EQ(turn(-50, 0)->late, 900'000);
+  EXPECT_TRUE(turn(-50, 0)->deep);
+  EXPECT_EQ(turn(0, -50, 5)->late, 5);  // but it had its turn, and was given up
 }
 
 // Any PG that is due begins before each of the others began twice, also if scrubs are given up.
@@ -607,7 +771,9 @@ TEST(ScrubTurn, NobodyWaitsForever) {
     const double interval = rng() % 60, deep_interval = interval * (1 + rng() % 7);
     std::vector<P> pgs(n);
     utime_t now(1'000'000, 0);
-    for (auto& p : pgs) p.deep = p.shallow = utime_t(1'000'000 - rng() % 1000, 0);
+    // (Some stamps are of a clock that was ahead, by more than this takes.)
+    auto stamp = [&] { return utime_t(rng() % 4 ? 1'000'000 - rng() % 1000 : 1'001'000 + rng() % 1000, 0); };
+    for (auto& p : pgs) p.deep = stamp(), p.shallow = stamp(), p.tried = rng() % 4 ? utime_t() : stamp();
     for (int step = 0; step < 500; ++step, now += 1.0) {
       std::optional<ScrubTurn> best;
       int who = -1;

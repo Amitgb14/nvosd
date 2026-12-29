@@ -1,9 +1,10 @@
 // Which PG of a core is scrubbed next: what somebody asked for, repairs first, then the
-// periodic scrub that is due for longest.
+// periodic scrub that is due for longest; one of these after some requests in a row.
 #pragma once
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 #include "include/utime.h"
@@ -17,9 +18,17 @@ struct ScrubDue {
   double interval;
   bool due(utime_t now) const { return double(now - last) > interval; }
   // For how many seconds. A stamp in the future (a clock was set back) is due, too, as
-  // utime_t wraps around, and a scrub puts it right; but it says nothing about how long.
-  double late(utime_t now) const { return last > now ? 0 : double(now - last) - interval; }
+  // utime_t wraps around. It is the first: one scrub puts it right, and behind others it could
+  // wait until the clock gets there.
+  double late(utime_t now) const {
+    return last > now ? std::numeric_limits<double>::infinity() : double(now - last) - interval;
+  }
 };
+
+// So many requests at most begin one after the other while a periodic one is due.
+inline constexpr uint32_t kRequestsInARow = 8;
+// A request is dropped when it began so often and the PG's interval changed each time.
+inline constexpr int kScrubTries = 3;
 
 struct ScrubTurn {
   bool deep = false, repair = false;
@@ -43,7 +52,8 @@ inline std::optional<ScrubTurn> periodic_turn(uint32_t map, uint64_t pool, Scrub
   double late = 0;
   if (d && may_scrub(map, pool, true)) late = std::max(late, deep.late(now));
   if (s && may_scrub(map, pool, false)) late = std::max(late, shallow.late(now));
-  return ScrubTurn{.deep = *kind, .late = std::min(late, ScrubDue{tried, 0}.late(now))};
+  if (tried <= now) late = std::min(late, double(now - tried));  // (else the clock was set back since)
+  return ScrubTurn{.deep = *kind, .late = late};
 }
 
 }  // namespace nvosd::osd

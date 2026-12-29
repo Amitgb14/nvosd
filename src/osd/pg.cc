@@ -512,6 +512,10 @@ void PG::on_change(ObjectStore::Transaction&) {
   late_asked_.clear();
   reverts_.clear();
   late_.clear();
+  if (!ps_.is_primary()) {
+    scrub_moved_ = true;
+    if (scrub_asked_) drop_scrub_request(scrub_repair_asked_, "another OSD became its primary");
+  }
   osd_.pg_interval_change(pgid_);
 }
 

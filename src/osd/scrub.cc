@@ -34,9 +34,32 @@ bool is_pgmeta_obj(const hobject_t& o) { return o.pool >= 0 && o.oid.name.empty(
 // ------------------------------------------------------------ requests
 
 void PG::request_scrub(bool deep, bool repair) {
+  if (!ps_.is_primary()) return drop_scrub_request(repair, "another OSD is its primary");
+  scrub_tries_ = 0;
   if (!scrub_asked_) scrub_asked_ = osd_.next_scrub_request();  // (asked again: it keeps its place)
   scrub_deep_asked_ = scrub_deep_asked_ || deep || repair;
   scrub_repair_asked_ = scrub_repair_asked_ || repair;
+}
+
+void PG::drop_scrub_request(bool repair, const char* why) {
+  scrub_asked_ = 0;
+  scrub_deep_asked_ = scrub_repair_asked_ = false;
+  osd_.warn_operator("pg " + stringify(pgid_) + ": the " + (repair ? "repair" : "scrub") +
+                     " that was asked for is not done: " + why + "; ask for it again");
+}
+
+void PG::scrub_stopped(const ScrubTurn& t) {
+  if (scrub_moved_ || !ps_.is_primary())
+    return drop_scrub_request(t.repair, "another OSD became its primary");
+  if (++scrub_tries_ >= kScrubTries)
+    return drop_scrub_request(t.repair, "the PG changed each time it ran");
+  // Behind the others of its kind: they get their turn, however often this happens.
+  if (!scrub_asked_) scrub_asked_ = osd_.next_scrub_request();
+  scrub_deep_asked_ = scrub_deep_asked_ || t.deep;
+  scrub_repair_asked_ = scrub_repair_asked_ || t.repair;
+  std::cerr << "pg " + stringify(pgid_) + ": the " + (t.repair ? "repair" : "scrub") +
+                   " that was asked for begins again once the PG is clean, as the PG changed (try " +
+                   std::to_string(scrub_tries_ + 1) + " of " + std::to_string(kScrubTries) + ")\n";
 }
 
 bool PG::may_scrub_now(bool deep) const {
@@ -59,6 +82,7 @@ void PG::start_scrub(const ScrubTurn& t, utime_t now) {
   scrub_deep_asked_ = scrub_repair_asked_ = false;
   scrub_tried_ = now;
   scrub_active_ = true;
+  scrub_moved_ = false;
   rt::spawn(scrub_loop(t));
 }
 
@@ -189,11 +213,9 @@ rt::Task<void> PG::scrub_loop(ScrubTurn turn) {
     ps_.state_clear(PG_STATE_SCRUBBING | PG_STATE_DEEP_SCRUB | PG_STATE_REPAIR);
     if (done) scrub_tried_ = utime_t();
     else publish_stats_to_osd();
-    if (done || !asked) return;
-    // The interval changed. It was asked for once: it begins anew when the PG is clean, in its old place.
-    scrub_asked_ = asked;
-    scrub_deep_asked_ = scrub_deep_asked_ || deep;
-    scrub_repair_asked_ = scrub_repair_asked_ || repair;
+    if (!asked) return;
+    if (done) scrub_tries_ = 0;
+    else scrub_stopped(turn);
   };
 
   const pg_pool_t& pool = ps_.get_pgpool().info;
