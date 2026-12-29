@@ -1982,7 +1982,6 @@ bool Osd::tell_to_wait(std::shared_ptr<net::Msgr2Conn> c, spg_t pgid, hobject_t 
   };
   accepted_.told_to_keep(c->fence.get(), [&](const MOSDOp& o) { return keeps(c.get(), o); });
   PG* pg = find_pg(pgid);
-  if (pg) pg->told_to_keep(c, [&](const hobject_t& o) { return b.contains(pgid, o); });
   auto note = [&](const MOSDOp& o) {
     if (pg) pg->write_dropped(o, c);
   };

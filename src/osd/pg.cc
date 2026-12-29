@@ -91,7 +91,6 @@ PG::PG(Osd& osd, spg_t pgid, OSDMapRef map)
 
 PG::~PG() {
   *alive_ = false;
-  osd_.holds_entries(-int64_t(held_.held()));
   cancel_recovery();
   for (auto& [oid, ev] : recovering_) ev->set_if_on_reactor();
   if (scrub_range_done_) scrub_range_done_->set_if_on_reactor();  // (the held ops go with their list)
@@ -818,9 +817,6 @@ void PG::write_dropped(const MOSDOp& op, const std::shared_ptr<net::Msgr2Conn>& 
 void PG::write_answered(const MOSDOp& op, const std::shared_ptr<net::Msgr2Conn>& c, bool by_us) {
   resent_.answered(op.get_reqid(), op.get_retry_attempt(), c, rt::Clock::now(), by_us);
 }
-void PG::told_to_keep(const std::shared_ptr<net::Msgr2Conn>& c, const std::function<bool(const hobject_t&)>& these) {
-  resent_.told_to_keep(c, these);
-}
 
 void PG::check_resent() {
   if (resent_.holds())
@@ -974,7 +970,6 @@ void PG::cancel_repops() {
   for (auto& [tid, r] : repops_) {
     r->result = kCancelled;
     r->done.set();
-    resent_.unanswered(r->reqid);
   }
   repops_.clear();
   peer_room_.clear();

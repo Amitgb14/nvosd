@@ -62,13 +62,13 @@ class Resent {
     began_ = now;
     std::map<Client, Open> were = std::exchange(open_, {});
     oldest_.clear();
-    // Those that the client was told to keep: it sends them when it may go on, perhaps after
-    // later ones. All others come in their order.
+    // Those that were dropped: the client sends them when it may go on, perhaps after
+    // later ones. (One that ran runs again here, and is dropped then if its client has to keep it.) All others come in their order.
     std::unordered_map<ClientTid, Write*, Hash> kept;
     for (auto& [c, o] : were)
       if (!gone(o))
         for (auto& [tid, w] : o.owed)
-          if (w.state == Write::kDropped || w.told_to_keep) kept.emplace(ClientTid{c, tid}, &w);
+          if (w.state == Write::kDropped) kept.emplace(ClientTid{c, tid}, &w);
     for (auto& e : log) {
       if (!of_client(e.reqid)) continue;
       const Client c = client(e.reqid);
@@ -81,10 +81,11 @@ class Resent {
         const Open& was = were.at(c);
         o.conn = was.conn;
         o.number = was.number;
-        o.owed[e.reqid.tid] = {k->second->object, Write::kDropped, false, now};
+        o.owed[e.reqid.tid] = {k->second->object, Write::kDropped, now};
       }
     }
-    // One that was idle: the last answer of this OSD, the primary before, has arrived.
+    // One that was idle: the last answer of this OSD, the primary before, has arrived. (If a write
+    // of its was under way, that runs again now, with its older map, and opens it.)
     for (auto it = open_.begin(); it != open_.end();) {
       const bool idle = it->second.owed.empty() && was_idle(it->first, now);
       it = idle ? open_.erase(it) : std::next(it);
@@ -117,7 +118,7 @@ class Resent {
     }
     if (it == open_.end() || !over(it->second, conn, now)) return;
     Open& o = it->second;
-    if (r.tid <= o.last) o.owed[r.tid] = {object, Write::kRuns, false, now, attempt};
+    if (r.tid <= o.last) o.owed[r.tid] = {object, Write::kRuns, now, attempt};
     if (r.tid >= o.last && !o.came && sent_all()) o.came = true;
     o.last = std::max(o.last, r.tid);
     o.until = std::max(o.until, now + wait_);
@@ -137,15 +138,7 @@ class Resent {
     Open& o = it->second;
     if (!over(o, conn, now)) return;
     o.last = std::max(o.last, r.tid);
-    o.owed[r.tid] = {object, Write::kDropped, false, now};
-  }
-  // The client was told to keep its writes to the objects for which these() is true. After
-  // the next change it does so also with those that run now.
-  template <typename These>
-  void told_to_keep(const ConnRef& conn, These these) {
-    for (auto& [c, o] : open_)
-      if (o.conn.lock() == conn)
-        for (auto& [tid, w] : o.owed) w.told_to_keep |= these(w.object);
+    o.owed[r.tid] = {object, Write::kDropped, now};
   }
 
   // The answer to a client's write is sent, by us alone. Or by the replicas: over connections
@@ -154,15 +147,13 @@ class Resent {
     if (!of_client(r)) return;
     if (answered_.size() >= prune_at_) prune();
     if (by_us) answered_[client(r)] = {conn, now};
-    else unanswered(r);
+    else answered_.erase(client(r));
     const auto it = open_.find(client(r));
     if (it == open_.end() || it->second.conn.lock() != conn) return;
     if (auto w = it->second.owed.find(r.tid); w != it->second.owed.end() && w->second.state == Write::kRuns &&
                                                     w->second.attempt == attempt)
       w->second.state = Write::kAnswered, w->second.since = now;
   }
-  // It is not sent.
-  void unanswered(const osd_reqid_t& r) { answered_.erase(client(r)); }
 
   // Now and then. paused: clients hold back writes that they have not sent again.
   // keeps(conn, object, tid): the client still has to keep a write that was dropped.
@@ -207,7 +198,6 @@ class Resent {
   struct Write {
     Object object;
     enum State { kDropped, kRuns, kAnswered } state = kDropped;
-    bool told_to_keep = false;
     Time since{};
     int attempt = 0;  // of the copy that came last
   };

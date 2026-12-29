@@ -333,21 +333,6 @@ TEST_F(ResentUnit, TheAnswerToAnOlderCopy) {
   later(2s);
   EXPECT_FALSE(r.holds());
 }
-// The client is to wait with an object to which a write of its runs. At the next change it
-// does not send that one with the others.
-TEST_F(ResentUnit, ToldToKeepOneThatRuns) {
-  for (bool told : {false, true}) {
-    log.clear();
-    r.clear();
-    add(1, req(1, 10));
-    begin();
-    comes(1, 10);
-    if (told) r.told_to_keep(conn(1), [](const std::string& o) { return o == "o"; });
-    begin();
-    comes(1, 11);
-    EXPECT_EQ(r.holds(), told);
-  }
-}
 // The same primary, and a client whose answers arrived long ago.
 TEST_F(ResentUnit, IdleAtTheChange) {
   for (int i = 1; i <= 4; ++i) add(i, req(i, 10));
@@ -356,7 +341,7 @@ TEST_F(ResentUnit, IdleAtTheChange) {
   begin();
   EXPECT_EQ(r.hold_from(), at(1));
   now += 1s;
-  r.unanswered(req(2, 11));  // one is under way
+  r.answered(req(2, 11), 1, conn(2), now, false);  // the replicas have answered one
   begin();
   EXPECT_EQ(r.hold_from(), at(2));
   comes(2, 11);
@@ -552,7 +537,6 @@ struct Model {
       if (!told) {
         waits.insert({who, object(op.tid)});
         c.waits_with.insert(object(op.tid));
-        r.told_to_keep(c.conn, [&](const std::string& x) { return x == o; });
       }
       if (e != log.end()) e->comes_again = true;
       r.dropped(q, e != log.end() ? std::optional(e->version) : std::nullopt, o, c.conn, now);

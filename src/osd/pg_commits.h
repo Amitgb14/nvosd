@@ -326,6 +326,7 @@ class PgCommits {
   std::map<spg_t, std::deque<Waiting>> running_;  // PGs with a large one running: those after it
   std::set<spg_t> logs_;  // PGs with a log running, see log_runs()
   std::map<spg_t, uint64_t> wants_;  // of those: what they will take, but not while one is written
+  friend struct OsdTest;
   std::map<spg_t, rt::Clock::time_point> refused_;  // PGs whose log waits for room: since when
 };
 

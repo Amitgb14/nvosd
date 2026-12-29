@@ -192,8 +192,6 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void write_looked_up(const MOSDOp& op, const std::shared_ptr<net::Msgr2Conn>& c, const eversion_t* at);
   void write_dropped(const MOSDOp& op, const std::shared_ptr<net::Msgr2Conn>& c);
   void write_answered(const MOSDOp& op, const std::shared_ptr<net::Msgr2Conn>& c, bool by_us);
-  // The client was told to keep its writes to the objects for which these() is true.
-  void told_to_keep(const std::shared_ptr<net::Msgr2Conn>& c, const std::function<bool(const hobject_t&)>& these);
   // Every second.
   void check_resent();
   void count_held_now() { count_held(); }  // (tests)
@@ -357,6 +355,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   unsigned get_subsys() const override;
 
  private:
+  friend struct OsdTest;
   // Run evt on this PG later (never inside a PeeringState call).
   void queue_event(PGPeeringEventRef evt, float delay = 0);
 
