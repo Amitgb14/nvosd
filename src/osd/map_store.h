@@ -15,6 +15,7 @@
 
 namespace nvosd::osd {
 
+class Helper;
 using StoredMapRef = std::shared_ptr<const OSDMap>;
 
 // In pool -1:
@@ -55,6 +56,12 @@ class MapStore {
   };
   // Before anything else. Also removes what a crash left of pieces.
   rt::Task<int> load(Loaded* out);
+
+  // Any time after load(): the maps of [from, to) once more, decoded on the helper. If one
+  // is damaged or cannot be read: -EIO, *why says which, and *out has those after it, as
+  // far as the next full map allows. -ENOENT: they are not stored (any more).
+  rt::Task<int> read_old(epoch_t from, epoch_t to, Helper& helper, std::map<epoch_t, StoredMapRef>* out,
+                         std::string* why);
 
   struct Item {
     epoch_t epoch = 0;
@@ -104,10 +111,25 @@ class MapStore {
   rt::Task<int> put_small(const std::vector<const Item*>& items, size_t from, size_t to);
   bool leaves_room(uint64_t len) const;
   rt::Task<int> read(bool full, epoch_t e, ceph::bufferlist* out);
+  rt::Task<int> read_once(epoch_t from, epoch_t to, Helper& helper, std::map<epoch_t, StoredMapRef>* out,
+                          std::string* why);
+  // An entry's value; *map: what is in it of the map. Throws if it cannot be read.
+  static Entry decode_entry(const ceph::bufferlist& v, ceph::bufferlist* map);
+  // The map of e from its bytes: a full map, or an incremental to prev. Null: *why says it.
+  static std::shared_ptr<OSDMap> make(const OSDMap* prev, epoch_t e, bool full, ceph::bufferlist bytes,
+                                      std::string* why);
 
   store::Store& store_;
   Entries fulls_, incs_;
   std::map<std::string, ceph::bufferlist> small_;  // the values, while load() runs
+  // Odd while something is stored: see read_old().
+  struct Storing {
+    explicit Storing(uint64_t& n) : n(n) { ++n; }
+    ~Storing() { ++n; }
+    Storing(const Storing&) = delete;
+    uint64_t& n;
+  };
+  uint64_t storing_ = 0;
   unsigned tried_ = 0;   // the chain at the last try in pieces
   std::string stray_;    // the key of pieces to be removed: they did not all fit
   bool marked_ = false;                            // the older builds' object has the key "format"

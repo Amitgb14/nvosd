@@ -15,6 +15,7 @@
 #include "messages/PaxosServiceMessage.h"
 #include "messages/MMonGetOSDMap.h"
 #include "messages/MOSDAlive.h"
+#include "messages/MOSDBoot.h"
 #include "messages/MOSDOp.h"
 #include "messages/MOSDMap.h"
 #include "messages/MOSDPGTemp.h"
@@ -68,6 +69,33 @@ struct OsdTest {
   static void refetch_timeout(Osd& o, rt::Clock::duration d) { o.refetch_timeout_ = d; }
   static store::Store& store(Osd& o) { return *o.store_; }
   static MapStore& maps(Osd& o) { return *o.map_store_; }
+  static void event(Osd& o, spg_t pg, PGPeeringEventRef e) { o.queue_pg_event(pg, std::move(e)); }
+  static void pgs_loaded(Osd& o) {  // as run()
+    o.pgs_loaded_ = true;
+    o.let_maps_go();
+  }
+  static size_t decoded(Osd& o) { return o.maps_.size(); }
+  static epoch_t oldest_decoded(Osd& o) { return o.maps_.begin()->first; }
+  static size_t wait_for_old(Osd& o) { return o.waits_old_maps_.size(); }
+  static bool old_on_way(Osd& o) { return o.old_maps_on_way_; }
+  static bool reading_old(Osd& o) { return o.old_maps_reading_; }
+  // Was the pool full for clients in that epoch? None: it is not known (any more).
+  static std::optional<bool> was_full(Osd& o, epoch_t e, int64_t pool) {
+    auto it = o.epochs_.find(e);
+    return it == o.epochs_.end() ? std::nullopt : std::optional(it->second.has(pool));
+  }
+  // A client's write of `sent` is dropped: may its next one, sent with the map after that, run?
+  static bool next_may_run(Osd& o, spg_t pg, epoch_t sent) {
+    int there = 0;  // (the connection is only compared)
+    std::shared_ptr<net::Msgr2Conn> c(std::make_shared<int>(), reinterpret_cast<net::Msgr2Conn*>(&there));
+    const hobject_t oid(object_t("o"), "", CEPH_NOSNAP, pg.ps(), pg.pool(), "");
+    auto op = [&](int tid, epoch_t e) { return ceph::make_message<MOSDOp>(0, tid, oid, pg, e, 0, 0); };
+    o.drop_write(pg, oid, c, *op(5, sent));
+    const bool may = o.dropped_.at(pg).may_run(oid, c, 6, sent + 1);
+    o.dropped_.erase(pg);
+    return may;
+  }
+  static void boot(Osd& o) { o.send_boot(); }
   template <class O>
   static void retry(O& o, rt::Clock::duration d, uint64_t held = 0) {
     if constexpr (requires { o.map_retry_; }) o.map_retry_ = d;
@@ -1081,6 +1109,18 @@ TEST(HelperTest, InOrderAndBackOnTheReactor) {
 
 // --------------------------------------------------------------------- Osd
 
+// Without monitors to subscribe with. (An OSD that is up in the map wants to know of new PGs.)
+struct NoMon : MonSession {
+  using MonSession::MonSession;
+  void subscribe_pg_creates(epoch_t) override {}
+  void send(Message* m) override {
+    if (m->get_type() != MSG_OSD_BOOT) return MonSession::send(m);
+    boots.push_back(static_cast<MOSDBoot*>(m)->sb);
+    m->put();
+  }
+  std::vector<OSDSuperblock> boots;
+};
+
 class OsdMapsTest : public MapsTest {
  protected:
   OsdConfig config() {
@@ -1098,7 +1138,7 @@ class OsdMapsTest : public MapsTest {
   rt::Task<int> start(std::string* err) {
     auto cfg = config();
     shared = std::make_unique<OsdShared>(g_ctx.get(), cfg, 1);
-    shared->mon = std::make_unique<MonSession>(g_ctx.get(), 0, cfg.public_addrs, r, [](ceph::ref_t<Message>) {});
+    shared->mon = std::make_unique<NoMon>(g_ctx.get(), 0, cfg.public_addrs, r, [](ceph::ref_t<Message>) {});
     osd = std::make_unique<Osd>(*shared, 0, r);
     shared->shards[0] = osd.get();
     const int m = co_await osd->mount(err);
@@ -1112,6 +1152,7 @@ class OsdMapsTest : public MapsTest {
     gone.emplace_back(std::move(shared), std::move(osd));
   }
   std::vector<std::pair<std::unique_ptr<OsdShared>, std::unique_ptr<Osd>>> gone;
+  std::vector<std::unique_ptr<Osd>> others;  // (more cores of those; they go first)
   rt::Task<bool> until(std::function<bool()> f) {
     const auto end = rt::Clock::now() + 10s;
     while (!f() && rt::Clock::now() < end) co_await r.sleep_for(1ms);
@@ -1957,6 +1998,606 @@ TEST_F(OsdMapsTest, StartsWithADamagedMap) {
     auto s = co_await open();
     co_await check(*s, mon, 100, 1);
     co_await s->close();
+  });
+}
+
+// ------------------------------------------- old maps, no longer in memory
+
+// What is stored, once more: from every kind of start, in every form, as the monitors have them.
+TEST_F(MapsTest, ReadOld) {
+  size = 128 << 20;
+  r.keep_alive(true);  // (while only the helper works)
+  run([&]() -> rt::Task<void> {
+    Mon mon(200);
+    for (int i = 0; i < 229; ++i) mon.step(i == 130 ? 200000 : 0);  // (epoch 132: an object of its own)
+    auto s = co_await open();
+    for (epoch_t e = 1; e <= 40; ++e) {  // from an older build
+      store::Txn t;
+      put_old(t, mon, e);
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    Helper helper;
+    MapStore ms(*s);
+    MapStore::Loaded l;
+    EXPECT_EQ(co_await ms.load(&l), 0);
+    for (epoch_t e = 41; e <= 230; ++e) {
+      EXPECT_EQ(co_await ms.put(mon.items(e, e)), 0);
+      if (ms.full_due()) EXPECT_EQ(co_await ms.put_full(e, mon.fulls[e]), 1);
+    }
+    std::map<epoch_t, StoredMapRef> got;
+    std::string why;
+    auto good = [&](epoch_t from, epoch_t to) -> rt::Task<void> {
+      const int r = co_await ms.read_old(from, to, helper, &got, &why);
+      EXPECT_EQ(r, 0) << from << " " << to << " " << why;
+      EXPECT_EQ(got.size(), to - from);
+      for (auto& [e, m] : got)
+        if (e < from || e >= to || m->get_epoch() != e || Mon::again(*m) != mon.truth(e))
+          ADD_FAILURE() << "epoch " << e << " of " << from << ".." << to << " is another map";
+    };
+    const auto fulls = ms.fulls();
+    const epoch_t f = fulls.back(), first = fulls.front();
+    EXPECT_LE(first, 31u);  // (230 - 200 + 1)
+    EXPECT_GT(f, 150u);
+    co_await good(31, 230);
+    co_await good(31, 32);
+    for (epoch_t e : {f - 1, f, f + 1}) {
+      co_await good(e, e + 1);
+      co_await good(e, 231);
+    }
+    co_await good(39, 43);  // from the one form to the other
+    co_await good(131, 134);
+    // Never stored, and no longer.
+    EXPECT_EQ(co_await ms.read_old(231, 232, helper, &got, &why), -ENOENT);
+    if (first > 1) EXPECT_EQ(co_await ms.read_old(first - 1, 100, helper, &got, &why), -ENOENT);
+    // While they are read and decoded new ones are stored, and the oldest go.
+    for (int i = 0; i < 100; ++i) mon.step();
+    int r = 1;
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      std::map<epoch_t, StoredMapRef> m;
+      std::string w;
+      r = co_await ms.read_old(31, 200, helper, &m, &w);
+      if (r == 0)
+        for (auto& [e, x] : m)
+          if (Mon::again(*x) != mon.truth(e)) ADD_FAILURE() << "epoch " << e << " is another map";
+      if (r == 0) EXPECT_EQ(m.size(), 169u);
+    });
+    for (epoch_t e = 231; e <= 330; ++e) {
+      EXPECT_EQ(co_await ms.put(mon.items(e, e)), 0);
+      if (ms.full_due()) EXPECT_EQ(co_await ms.put_full(e, mon.fulls[e]), 1);
+    }
+    while (r == 1) co_await this->r.sleep_for(1ms);
+    EXPECT_TRUE(r == 0 || r == -ENOENT) << r;
+    EXPECT_EQ(co_await ms.read_old(31, 200, helper, &got, &why), -ENOENT);
+    co_await good(131, 330);
+    co_await s->close();
+    this->r.stop();
+  });
+}
+
+// One is damaged: which, and those after it from the next full map on.
+TEST_F(MapsTest, ReadOldDamaged) {
+  r.keep_alive(true);  // (while only the helper works)
+  run([&]() -> rt::Task<void> {
+    Mon mon;
+    mon.steps(119);
+    auto s = co_await open();
+    Helper helper;
+    MapStore ms(*s);
+    MapStore::Loaded l;
+    EXPECT_EQ(co_await ms.load(&l), 0);
+    EXPECT_EQ(co_await ms.put({{1, true, mon.fulls[1]}}), 0);
+    for (epoch_t e = 2; e <= 120; ++e) {
+      EXPECT_EQ(co_await ms.put(mon.items(e, e)), 0);
+      if (e % 50 == 0) EXPECT_EQ(co_await ms.put_full(e, mon.fulls[e]), 1);
+    }
+    const auto dir = own("nvosd_osdmap_dir");
+    std::string junk = "junk";
+    std::map<epoch_t, StoredMapRef> got;
+    std::string why;
+    // The value of k is v (none: it is gone) while from..to are read: r, and maps from `first` on.
+    auto with = [&](std::string k, std::optional<std::string> v, epoch_t from, epoch_t to, int r,
+                    epoch_t first) -> rt::Task<void> {
+      const auto before = s->omap_all(*s->lookup(dir)).at(k);
+      store::Txn t;
+      ceph::bufferlist b;
+      if (v) b.append(*v);
+      if (v) t.omap_setkeys(dir, {{k, b}});
+      else t.omap_rmkeys(dir, {k});
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      EXPECT_EQ(co_await ms.read_old(from, to, helper, &got, &why), r) << k << " " << from << " " << why;
+      EXPECT_EQ(why.empty(), r == 0) << why;
+      if (r) EXPECT_NE(why.find("epoch " + std::to_string(std::stoul(k.substr(1)))), std::string::npos) << why;
+      EXPECT_EQ(got.empty() ? to : got.begin()->first, first) << k << " " << from;
+      EXPECT_EQ(got.size(), to - first);
+      for (auto& [e, m] : got)
+        if (Mon::again(*m) != mon.truth(e)) ADD_FAILURE() << "epoch " << e << " is another map";
+      store::Txn u;
+      u.omap_setkeys(dir, {{k, before}});
+      EXPECT_EQ(co_await s->commit(std::move(u)), 0);
+    };
+    auto flipped = [&](std::string k) {
+      auto v = s->omap_all(*s->lookup(dir)).at(k).to_str();
+      v[v.size() / 2] ^= 1;
+      return v;
+    };
+    for (std::string v : {flipped("i" + key(20)), std::string("nonsense"), std::string()}) {
+      co_await with("i" + key(20), v, 10, 70, -EIO, 50);
+      co_await with("i" + key(20), v, 20, 70, -EIO, 50);
+      co_await with("i" + key(20), v, 30, 70, -EIO, 50);  // needed, though not asked for
+      co_await with("i" + key(20), v, 10, 40, -EIO, 40);  // nothing after it
+      co_await with("i" + key(20), v, 51, 70, 0, 51);     // not needed
+    }
+    co_await with("i" + key(20), {}, 10, 70, -EIO, 50);
+    co_await with("i" + key(69), "x", 10, 70, -EIO, 70);   // the last
+    co_await with("f" + key(50), "x", 60, 110, 0, 60);     // from the full map before
+    {  // The same, but it is an object of its own.
+      const auto obj = own("nvosd_osdmap.f" + key(50));
+      const auto on = s->lookup(obj);
+      EXPECT_TRUE(on);
+      ceph::bufferlist was, bad;
+      EXPECT_EQ(co_await s->read(obj, 0, 1 << 20, &was), 0);
+      EXPECT_GT(was.length(), junk.size());
+      bad = ceph::bufferlist::static_from_string(junk);
+      for (bool back : {false, true}) {
+        store::Txn t;
+        t.write(obj, 0, back ? was : bad);
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        EXPECT_EQ(co_await ms.read_old(60, 110, helper, &got, &why), 0) << why;
+        EXPECT_EQ(got.size(), 50u);
+        EXPECT_EQ(co_await ms.read_old(50, 51, helper, &got, &why), 0) << why;  // (by its incremental)
+        for (auto& [e, m] : got) EXPECT_EQ(Mon::again(*m), mon.truth(e));
+      }
+    }
+    co_await with("i" + key(50), "x", 40, 70, 0, 40);      // its full map is good
+    co_await with("f" + key(1), "x", 10, 70, -EIO, 50);
+    EXPECT_EQ(co_await ms.read_old(1, 120, helper, &got, &why), 0) << why;  // all is as before
+    co_await s->close();
+    this->r.stop();
+  });
+}
+
+// An OSD with few decoded maps, and PGs that are made here with an old epoch (on a cluster: that
+// in which their primary began to peer). Two OSDs in
+// the map, all PGs on osd.0; the pool's size changes now and then, for new intervals.
+class OldMapsTest : public OsdMapsTest {
+ protected:
+  void SetUp() override {
+    size = 256 << 20;
+    set("osd_crush_chooseleaf_type", "0");
+    set("osd_pool_default_size", "1");
+    set("osd_pool_default_min_size", "1");
+  }
+  void TearDown() override {
+    for (auto& [k, v] : before) g_ctx->_conf.set_val_or_die(k, v);
+  }
+  void set(const std::string& k, const std::string& v) {
+    std::string old;
+    ASSERT_EQ(g_ctx->_conf.get_val(k, &old), 0);
+    before.try_emplace(k, old);
+    g_ctx->_conf.set_val_or_die(k, v);
+  }
+  std::map<std::string, std::string> before;
+
+  static void plain(Mon& mon, int k = 1, std::function<void(OSDMap::Incremental&)> more = {}) {
+    while (k--)
+      mon.step(0, [&](OSDMap::Incremental& i) {
+        i.new_state.clear();
+        i.new_up_client.clear();
+        i.new_up_cluster.clear();
+        i.new_hb_back_up.clear();
+        i.new_hb_front_up.clear();
+        i.new_weight.clear();
+        i.new_up_thru.clear();
+        const int64_t pool = mon.now->get_pools().begin()->first;
+        if (i.epoch == 2) {
+          for (int o = 0; o < 2; ++o) {
+            entity_addr_t a;
+            a.parse(("v2:127.0.0.1:" + std::to_string(1 + o) + "/1").c_str());
+            i.new_up_client[o] = i.new_up_cluster[o] = i.new_hb_back_up[o] = i.new_hb_front_up[o] = entity_addrvec_t(a);
+            i.new_weight[o] = CEPH_OSD_IN;
+            i.new_xinfo[o].features = CEPH_FEATURES_ALL;
+          }
+          for (unsigned p = 0; p < mon.now->get_pg_num(pool); ++p)
+            i.new_pg_upmap[pg_t(p, pool)] = mempool::osdmap::vector<int32_t>{0};
+        }
+        if (i.epoch % 30 == 0) {
+          auto* n = i.get_new_pool(pool, mon.now->get_pg_pool(pool));
+          n->size = n->size == 1 ? 2 : 1;
+        }
+        i.new_up_thru[0] = i.epoch;
+        if (more) more(i);
+      });
+  }
+  spg_t pg(Mon& mon, unsigned n) { return spg_t(pg_t(n, mon.now->get_pools().begin()->first)); }
+  // The OSD has all of mon's maps, and its PGs are loaded.
+  rt::Task<void> start_with(Mon& mon, int decoded) {
+    set("osd_map_cache_size", std::to_string(decoded));
+    std::string err;
+    EXPECT_EQ(co_await start(&err), 0) << err;
+    OsdTest::retry(*osd, 100ms);
+    OsdTest::message(*osd, mon.message(1, 1, 2, std::min(40u, mon.newest())));
+    co_await gets(mon, 41);
+    OsdTest::pgs_loaded(*osd);
+  }
+  rt::Task<void> gets(Mon& mon, epoch_t from) {
+    for (epoch_t e = from; e <= mon.newest(); e += 40) OsdTest::message(*osd, mon.message(0, 0, e, std::min(e + 39, mon.newest())));
+    EXPECT_TRUE(co_await until([&] { return osd->epoch() == mon.newest() && !OsdTest::busy(*osd); })) << osd->epoch();
+  }
+  PGPeeringEventRef creates(spg_t pg, epoch_t e) {
+    pg_history_t h(e, utime_t());
+    h.same_interval_since = h.same_up_since = h.same_primary_since = e;
+    return std::make_shared<PGPeeringEvent>(osd->epoch(), osd->epoch(), NullEvt(), true,
+                                            new PGCreateInfo(pg, e, h, PastIntervals(), false));
+  }
+  std::string look(spg_t pg) {
+    PG* p = osd->find_pg(pg);
+    if (!p) return "none";
+    std::ostringstream o;
+    o << p->ps().get_osdmap_epoch() << " " << p->ps().get_info().history << " " << p->ps().get_past_intervals();
+    return o.str();
+  }
+  rt::Task<void> damage(epoch_t e, ceph::bufferlist* was, bool back = false) {
+    const auto dir = own("nvosd_osdmap_dir");
+    auto& s = OsdTest::store(*osd);
+    ceph::bufferlist b;
+    b.append("nonsense");
+    if (back) b = *was;
+    else *was = s.omap_all(*s.lookup(dir)).at("i" + key(e));
+    store::Txn t;
+    t.omap_setkeys(dir, {{"i" + key(e), b}});
+    EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+  }
+};
+
+// The PG is the same as in an OSD with all maps in memory: from the oldest epoch
+// that is stored, and around the oldest in memory. Before the oldest there is none.
+TEST_F(OldMapsTest, APgOlderThanTheMapsInMemory) {
+  go([&]() -> rt::Task<void> {
+    Mon mon(2, 1, 2);
+    plain(mon, 229);
+    const std::vector<epoch_t> at{30, 31, 32, 100, 220, 221, 222, 230};
+    std::vector<std::string> want;
+    for (int decoded : {200, 10, 1}) {
+      co_await start_with(mon, decoded);
+      EXPECT_EQ(OsdTest::decoded(*osd), size_t(decoded));
+      EXPECT_EQ(OsdTest::oldest_decoded(*osd), 231u - decoded);
+      for (size_t i = 0; i < at.size(); ++i) {
+        OsdTest::event(*osd, pg(mon, i), creates(pg(mon, i), at[i]));
+        co_await r.sleep_for(2ms);
+        EXPECT_TRUE(co_await until([&] { return !OsdTest::wait_for_old(*osd) && !OsdTest::old_on_way(*osd); }));
+        EXPECT_EQ(OsdTest::decoded(*osd), size_t(decoded));  // let go again
+        // (Its history also says when it was active.)
+        if (PG* p = osd->find_pg(pg(mon, i)))
+          EXPECT_TRUE(co_await until([&] { return p->ps().get_info().history.last_epoch_started != 0; }));
+        const auto got = look(pg(mon, i));
+        EXPECT_EQ(got == "none", at[i] < 31) << at[i] << ": " << got;
+        if (decoded == 200) want.push_back(got);
+        else EXPECT_EQ(got, want[i]) << at[i];
+      }
+      if (decoded == 200) EXPECT_NE(want[1], want[4]);  // (else this compares nothing)
+      co_await stop();
+      auto s = co_await open();
+      co_await check(*s, mon, 230, 31);
+      co_await s->close();
+      // The next one starts on an empty store.
+      EXPECT_EQ(co_await store::Store::mkfs(file.path(), size, opts), 0);
+    }
+  });
+}
+
+// Many wait while the helper has much to do, and new maps come: one read for all, and what
+// came for a PG meanwhile is done after it is made, in order. A question is answered at once.
+TEST_F(OldMapsTest, ManyAtOnceAndAHelperThatIsBehind) {
+  go([&]() -> rt::Task<void> {
+    Mon mon(2, 1, 2);
+    plain(mon, 229);
+    co_await start_with(mon, 10);
+    std::atomic<bool> hold{true};
+    shared->helper.post([&] { while (hold) std::this_thread::sleep_for(1ms); });
+    ::testing::internal::CaptureStderr();
+    for (int i = 0; i < 8; ++i) OsdTest::event(*osd, pg(mon, i), creates(pg(mon, i), 40 + 20 * i));
+    // What comes for one that waits does not overtake: this alone would make it at once, and new.
+    OsdTest::event(*osd, pg(mon, 5), creates(pg(mon, 5), 230));
+    EXPECT_TRUE(co_await until([&] { return OsdTest::wait_for_old(*osd) == 8; }));
+    const size_t sent = osd->peers().held(1);
+    pg_history_t h(40, utime_t());
+    OsdTest::event(*osd, pg(mon, 0), std::make_shared<PGPeeringEvent>(
+                                         230, 230,
+                                         MQuery(pg(mon, 0), pg_shard_t(1),
+                                                pg_query_t(pg_query_t::INFO, shard_id_t::NO_SHARD, shard_id_t::NO_SHARD, h, 230), 230)));
+    EXPECT_TRUE(co_await until([&] { return osd->peers().held(1) > sent; }));
+    plain(mon, 60);
+    for (epoch_t e : {231, 271}) OsdTest::message(*osd, mon.message(0, 0, e, std::min(e + 39, mon.newest())));
+    const auto loops = r.loops();
+    co_await r.sleep_for(50ms);
+    EXPECT_GT(r.loops(), loops);
+    EXPECT_EQ(OsdTest::wait_for_old(*osd), 8u);
+    for (int i = 0; i < 8; ++i) EXPECT_EQ(osd->find_pg(pg(mon, i)), nullptr);
+    hold = false;
+    EXPECT_TRUE(co_await until([&] {
+      return osd->epoch() == 290 && !OsdTest::busy(*osd) && !OsdTest::wait_for_old(*osd) && !OsdTest::old_on_way(*osd);
+    }));
+    const std::string said = ::testing::internal::GetCapturedStderr();
+    size_t reads = 0;
+    for (size_t p = 0; (p = said.find("read osdmaps", p)) != std::string::npos; ++p) ++reads;
+    EXPECT_EQ(reads, 1u) << said;
+    EXPECT_EQ(OsdTest::decoded(*osd), 10u);
+    for (int i = 0; i < 8; ++i) {
+      EXPECT_TRUE(osd->find_pg(pg(mon, i))) << i;
+      if (PG* p = osd->find_pg(pg(mon, i))) {
+        EXPECT_EQ(p->ps().get_osdmap_epoch(), 290u);
+        EXPECT_EQ(p->ps().get_info().history.epoch_created, 40u + 20 * i);
+      }
+    }
+    co_await stop();
+  });
+}
+
+// An old map cannot be read: the PGs that need it wait, those that do not are made, and the
+// operator is told, once. When it can be read again, they are made as well.
+TEST_F(OldMapsTest, AnOldMapThatCannotBeRead) {
+  go([&]() -> rt::Task<void> {
+    Mon mon(2, 1, 2);
+    plain(mon, 229);
+    co_await start_with(mon, 10);
+    const auto fulls = OsdTest::maps(*osd).fulls();
+    epoch_t full = 0;
+    for (epoch_t f : fulls)
+      if (f > 60 && f < 200 && !full) full = f;
+    EXPECT_NE(full, 0u);  // (else nothing is good after the damage)
+    ceph::bufferlist was;
+    co_await damage(50, &was);
+    ::testing::internal::CaptureStderr();
+    OsdTest::event(*osd, pg(mon, 0), creates(pg(mon, 0), 45));
+    OsdTest::event(*osd, pg(mon, 1), creates(pg(mon, 1), 50));
+    OsdTest::event(*osd, pg(mon, 2), creates(pg(mon, 2), full));
+    OsdTest::event(*osd, pg(mon, 4), creates(pg(mon, 4), 48));
+    OsdTest::event(*osd, pg(mon, 3), creates(pg(mon, 3), 230));
+    EXPECT_TRUE(co_await until([&] { return osd->find_pg(pg(mon, 2)) && osd->find_pg(pg(mon, 3)); }));
+    co_await r.sleep_for(350ms);  // (some more tries)
+    EXPECT_EQ(OsdTest::wait_for_old(*osd), 3u);
+    EXPECT_EQ(osd->find_pg(pg(mon, 0)), nullptr);
+    EXPECT_EQ(osd->find_pg(pg(mon, 1)), nullptr);
+    EXPECT_TRUE(co_await until([&] { return !OsdTest::old_on_way(*osd); }));
+    EXPECT_EQ(OsdTest::decoded(*osd), 10u);  // not kept until the next try
+    size_t told = 0;
+    for (auto& e : shared->cluster_log.take(rt::Clock::now(), true))
+      if (e.msg.find("cannot read a stored osdmap (epoch 50: ") != std::string::npos) ++told;
+    EXPECT_EQ(told, 1u);
+    // New maps are no problem meanwhile. One of those that wait is another OSD's now: not made.
+    plain(mon, 5, [&](OSDMap::Incremental& i) {
+      if (i.epoch == 233) i.new_pg_upmap[pg(mon, 4).pgid] = mempool::osdmap::vector<int32_t>{1};
+    });
+    co_await gets(mon, 231);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::wait_for_old(*osd) == 2; }));
+    EXPECT_EQ(osd->find_pg(pg(mon, 4)), nullptr);
+    co_await damage(50, &was, true);
+    EXPECT_TRUE(co_await until([&] { return !OsdTest::wait_for_old(*osd) && !OsdTest::old_on_way(*osd); }));
+    ::testing::internal::GetCapturedStderr();
+    for (int i : {0, 1}) {
+      EXPECT_TRUE(osd->find_pg(pg(mon, i))) << i;
+      if (PG* p = osd->find_pg(pg(mon, i))) EXPECT_EQ(p->ps().get_osdmap_epoch(), 235u);
+    }
+    EXPECT_EQ(OsdTest::decoded(*osd), 10u);
+    co_await stop();
+  });
+}
+
+// It never can: once its epoch is older than what we store, nobody waits any more. And a
+// stop while some still do.
+TEST_F(OldMapsTest, AnOldMapThatStaysDamaged) {
+  go([&]() -> rt::Task<void> {
+    Mon mon(2, 1, 2);
+    plain(mon, 229);
+    co_await start_with(mon, 10);
+    ceph::bufferlist was;
+    co_await damage(35, &was);
+    OsdTest::event(*osd, pg(mon, 0), creates(pg(mon, 0), 33));
+    co_await r.sleep_for(150ms);
+    EXPECT_EQ(OsdTest::wait_for_old(*osd), 1u);
+    plain(mon, 10);
+    co_await gets(mon, 231);
+    EXPECT_TRUE(co_await until([&] { return !OsdTest::wait_for_old(*osd) && !OsdTest::old_on_way(*osd); }));
+    EXPECT_EQ(osd->find_pg(pg(mon, 0)), nullptr);
+    EXPECT_EQ(OsdTest::decoded(*osd), 10u);
+    co_await damage(60, &was);
+    OsdTest::event(*osd, pg(mon, 1), creates(pg(mon, 1), 55));
+    co_await r.sleep_for(150ms);
+    EXPECT_EQ(OsdTest::wait_for_old(*osd), 1u);
+    co_await stop();
+    co_await r.sleep_for(150ms);  // (the next try would be now)
+    EXPECT_EQ(gone.back().second->find_pg(pg(mon, 1)), nullptr);
+  });
+}
+
+TEST_F(OldMapsTest, StopWhileTheyAreRead) {
+  go([&]() -> rt::Task<void> {
+    Mon mon(2, 1, 2);
+    plain(mon, 229);
+    co_await start_with(mon, 10);
+    std::atomic<bool> hold{true};
+    shared->helper.post([&] { while (hold) std::this_thread::sleep_for(1ms); });
+    OsdTest::event(*osd, pg(mon, 0), creates(pg(mon, 0), 40));
+    EXPECT_TRUE(co_await until([&] { return OsdTest::reading_old(*osd); }));
+    std::thread let_go([&] {
+      std::this_thread::sleep_for(100ms);
+      hold = false;
+    });
+    co_await osd->stop();
+    EXPECT_FALSE(OsdTest::reading_old(*osd));  // (else it would come back to a store that is closed)
+    let_go.join();
+    EXPECT_EQ(osd->find_pg(pg(mon, 0)), nullptr);
+    co_await stop();
+  });
+}
+
+// PGs of several cores (here on one reactor) that ask while a read runs get theirs from one more.
+TEST_F(OldMapsTest, ThreeCores) {
+  go([&]() -> rt::Task<void> {
+    Mon mon(2, 1, 2);
+    plain(mon, 229);
+    set("osd_map_cache_size", "10");
+    EXPECT_EQ(co_await store::Store::mkfs(file.path(), size, opts, 3), 0);
+    auto cfg = config();
+    shared = std::make_unique<OsdShared>(g_ctx.get(), cfg, 3);
+    shared->mon = std::make_unique<NoMon>(g_ctx.get(), 0, cfg.public_addrs, r, [](ceph::ref_t<Message>) {});
+    osd = std::make_unique<Osd>(*shared, 0, r);
+    shared->shards[0] = osd.get();
+    for (int i : {1, 2}) shared->shards[i] = others.emplace_back(std::make_unique<Osd>(*shared, i, r)).get();
+    std::vector<Osd*> all(shared->shards.begin(), shared->shards.end());
+    std::string err;
+    for (int i : {2, 1, 0}) {
+      EXPECT_EQ(co_await all[i]->mount(&err), 0) << err;
+      all[i]->start();
+    }
+    OsdTest::message(*osd, mon.message(1, 1, 2, 40));
+    co_await gets(mon, 41);
+    for (Osd* o : all) {
+      EXPECT_TRUE(co_await until([&] { return o->epoch() == 230; }));
+      OsdTest::pgs_loaded(*o);
+    }
+    std::atomic<bool> hold{true};
+    shared->helper.post([&] { while (hold) std::this_thread::sleep_for(1ms); });
+    ::testing::internal::CaptureStderr();
+    std::map<unsigned, spg_t> of;  // one PG of each core
+    for (int i = 0; i < 8; ++i) of.try_emplace(shared->shard_of(pg(mon, i)), pg(mon, i));
+    EXPECT_EQ(of.size(), 3u);
+    // The first asks alone, and of the others the second needs the oldest maps.
+    epoch_t e = 140;
+    for (auto& [c, id] : of) {
+      OsdTest::event(*all[c], id, creates(id, e -= 30));
+      co_await r.sleep_for(20ms);
+    }
+    hold = false;
+    for (Osd* o : all) EXPECT_TRUE(co_await until([&] { return !OsdTest::wait_for_old(*o) && !OsdTest::old_on_way(*o); }));
+    const std::string said = ::testing::internal::GetCapturedStderr();
+    EXPECT_NE(said.find("read osdmaps 110..220 again"), std::string::npos) << said;
+    EXPECT_NE(said.find("read osdmaps 50..220 again"), std::string::npos) << said;
+    EXPECT_EQ(said.find("read osdmaps 80.."), std::string::npos) << said;
+    for (auto& [c, id] : of) EXPECT_TRUE(all[c]->find_pg(id)) << c;
+    for (Osd* o : all) EXPECT_EQ(OsdTest::decoded(*o), 10u);
+    for (int i : {1, 2}) co_await all[i]->stop();
+    co_await stop();
+  });
+}
+
+// So many new maps come during the read that those in memory would begin after its last one: the
+// PG goes through each map all the same. (The pool's size changes in 240.)
+TEST_F(OldMapsTest, NewMapsDuringTheRead) {
+  go([&]() -> rt::Task<void> {
+    Mon mon(2, 1, 2);
+    plain(mon, 229);
+    std::string want;
+    for (int decoded : {200, 10}) {
+      if (decoded == 200) {
+        co_await start_with(mon, decoded);
+        plain(mon, 40);
+      } else {
+        set("osd_map_cache_size", "10");
+        std::string err;
+        EXPECT_EQ(co_await start(&err), 0) << err;
+        OsdTest::message(*osd, mon.message(1, 1, 2, 40));
+        for (epoch_t e = 41; e < 230; e += 40) OsdTest::message(*osd, mon.message(0, 0, e, std::min<epoch_t>(e + 39, 230)));
+        EXPECT_TRUE(co_await until([&] { return osd->epoch() == 230 && !OsdTest::busy(*osd); }));
+        OsdTest::pgs_loaded(*osd);
+      }
+      // The helper makes the new maps, then it is held up, and then it has the old ones to decode.
+      std::atomic<bool> hold{true};
+      OsdTest::message(*osd, mon.message(0, 0, 231, 270));
+      shared->helper.post([&] { while (hold) std::this_thread::sleep_for(1ms); });
+      OsdTest::event(*osd, pg(mon, 0), creates(pg(mon, 0), 100));
+      EXPECT_TRUE(co_await until([&] { return osd->epoch() == 270; }));
+      EXPECT_EQ(OsdTest::wait_for_old(*osd), decoded == 200 ? 0u : 1u);
+      hold = false;
+      EXPECT_TRUE(co_await until([&] {
+        PG* p = osd->find_pg(pg(mon, 0));
+        return !OsdTest::busy(*osd) && !OsdTest::wait_for_old(*osd) && !OsdTest::old_on_way(*osd) && p &&
+               p->ps().get_info().history.last_epoch_started == 270;
+      }));
+      EXPECT_EQ(OsdTest::decoded(*osd), size_t(decoded));
+      if (decoded == 200) want = look(pg(mon, 0));
+      else EXPECT_EQ(look(pg(mon, 0)), want);
+      co_await stop();
+      EXPECT_EQ(co_await store::Store::mkfs(file.path(), size, opts), 0);
+    }
+  });
+}
+
+// The option: at least one, at most what is stored; a change takes effect with the next map.
+TEST_F(OldMapsTest, HowManyAreDecoded) {
+  EXPECT_LT(g_ctx->_conf.set_val("osd_map_cache_size", "many"), 0);
+  std::string byDefault;
+  g_ctx->_conf.get_val("osd_map_cache_size", &byDefault);
+  EXPECT_EQ(byDefault, "50");
+  go([&]() -> rt::Task<void> {
+    Mon mon(2, 1, 2);
+    plain(mon, 249);
+    co_await start_with(mon, 50);
+    EXPECT_EQ(OsdTest::decoded(*osd), 50u);
+    // (More than there are: they are not read for that, new ones are kept.)
+    const std::vector<std::pair<std::string, size_t>> all{{"0", 1}, {"-5", 1}, {"1", 1}, {"3", 2}, {"1000000", 3}, {"2", 2}};
+    for (auto& [v, n] : all) {
+      set("osd_map_cache_size", v);
+      plain(mon);
+      co_await gets(mon, mon.newest());
+      EXPECT_EQ(OsdTest::decoded(*osd), n) << v;
+    }
+    set("osd_map_cache_size", "1000000");
+    const epoch_t next = mon.newest() + 1;
+    plain(mon, 260);
+    co_await gets(mon, next);
+    EXPECT_EQ(OsdTest::decoded(*osd), 200u);
+    co_await stop();
+  });
+}
+
+// Whether a pool was full in an epoch is known for all that are stored, in memory or not,
+// also after a start; before the PGs are loaded all maps are there.
+TEST_F(OldMapsTest, FullPoolsOfOldEpochs) {
+  go([&]() -> rt::Task<void> {
+    Mon mon(2, 1, 2);
+    std::map<epoch_t, int> flags;  // 1: the pool's, 2: the cluster's
+    while (mon.newest() < 230)
+      plain(mon, 1, [&](OSDMap::Incremental& i) {
+        const int64_t pool = mon.now->get_pools().begin()->first;
+        const int f = flags[i.epoch] = (i.epoch / 5) % 4;
+        auto* n = i.get_new_pool(pool, mon.now->get_pg_pool(pool));
+        if (f & 1) n->set_flag(pg_pool_t::FLAG_FULL);
+        else n->unset_flag(pg_pool_t::FLAG_FULL);
+        i.new_flags = f & 2 ? CEPH_OSDMAP_FULL : 0;
+      });
+    const int64_t pool = mon.now->get_pools().begin()->first;
+    auto look = [&] {
+      EXPECT_FALSE(OsdTest::was_full(*osd, 30, pool));
+      EXPECT_FALSE(OsdTest::was_full(*osd, 231, pool));
+      for (epoch_t e = 31; e <= 230; ++e) {
+        EXPECT_EQ(OsdTest::was_full(*osd, e, pool), std::optional(flags[e] != 0)) << e;
+        EXPECT_EQ(OsdTest::was_full(*osd, e, pool + 1), std::optional((flags[e] & 2) != 0)) << e;
+        // (Sent while the pool was full: it comes again with the next map.)
+        if (e < 229) EXPECT_EQ(OsdTest::next_may_run(*osd, pg(mon, 0), e), flags[e] != 0) << e;
+      }
+      EXPECT_FALSE(OsdTest::next_may_run(*osd, pg(mon, 0), 20)) << "it is not known: as if not full";
+      // The monitors hear of all that are stored.
+      auto& boots = static_cast<NoMon&>(*shared->mon).boots;
+      boots.clear();
+      OsdTest::boot(*osd);
+      EXPECT_EQ(boots.size(), 1u);
+      for (auto& sb : boots) {
+        EXPECT_EQ(sb.get_oldest_map(), 31u);
+        EXPECT_EQ(sb.get_newest_map(), 230u);
+      }
+    };
+    co_await start_with(mon, 1);
+    look();
+    co_await stop();
+    std::string err;
+    EXPECT_EQ(co_await start(&err), 0) << err;
+    EXPECT_EQ(OsdTest::decoded(*osd), 200u);
+    look();
+    OsdTest::pgs_loaded(*osd);
+    EXPECT_EQ(OsdTest::decoded(*osd), 1u);
+    look();
+    co_await stop();
   });
 }
 

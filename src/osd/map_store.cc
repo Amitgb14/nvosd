@@ -4,6 +4,7 @@
 #include <set>
 
 #include "common/errno.h"
+#include "osd/helper.h"
 
 namespace nvosd::osd {
 
@@ -239,6 +240,7 @@ rt::Task<int> MapStore::put_small(const std::vector<const Item*>& items, size_t 
 }
 
 rt::Task<int> MapStore::put(std::vector<Item> items) {
+  const Storing storing(storing_);
   std::vector<const Item*> small;
   uint64_t bytes = 0;
   auto flush = [&]() -> rt::Task<int> {
@@ -277,6 +279,7 @@ bool MapStore::leaves_room(uint64_t len) const {
 }
 
 rt::Task<int> MapStore::put_full(epoch_t e, ceph::bufferlist bytes) {
+  const Storing storing(storing_);
   const unsigned n = since_full().first;
   // In pieces it costs its size in the log and the index: not with every map.
   // (Not at certain lengths: a message may have more maps than one.)
@@ -294,16 +297,34 @@ rt::Task<int> MapStore::put_full(epoch_t e, ceph::bufferlist bytes) {
 }
 
 rt::Task<int> MapStore::read(bool full, epoch_t e, ceph::bufferlist* out) {
-  using ceph::decode;
   const Entry en = of(full).at(e);
   const std::string k = key(full, e);
   out->clear();
-  if (en.form == kOld) {
-    *out = small_[digits(e)];
-    co_return 0;
-  }
-  if (en.form == kInline) {
-    *out = small_[k];
+  if (en.form == kOld || en.form == kInline) {
+    const bool old = en.form == kOld;
+    const std::string name = old ? digits(e) : k;
+    if (auto it = small_.find(name); it != small_.end()) {
+      *out = it->second;
+    } else {  // (load() is over)
+      ceph::bufferlist v;
+      bool there = false;
+      co_await store_.read_index([&] {
+        v.clear();
+        auto on = store_.lookup(old ? kOldOid : kDir);
+        there = on && store_.omap_get(*on, name, &v);
+      });
+      if (!there) co_return -ENOENT;
+      if (old) {
+        *out = std::move(v);
+      } else {
+        try {
+          decode_entry(v, out);
+        } catch (const ceph::buffer::error&) {
+          co_return -EIO;
+        }
+      }
+    }
+    if (old) co_return 0;  // (it has a CRC of its own)
   } else if (en.form == kData) {
     if (int r = co_await store_.read(data_oid(full, e), 0, en.len, out); r < 0) co_return r;
   } else {
@@ -320,8 +341,122 @@ rt::Task<int> MapStore::read(bool full, epoch_t e, ceph::bufferlist* out) {
   co_return out->length() == en.len && out->crc32c(-1) == en.crc ? 0 : -EIO;
 }
 
-rt::Task<int> MapStore::load(Loaded* out) {
+MapStore::Entry MapStore::decode_entry(const ceph::bufferlist& v, ceph::bufferlist* map) {
   using ceph::decode;
+  Entry en;
+  auto p = v.cbegin();
+  DECODE_START(1, p);
+  uint8_t form;
+  decode(form, p);
+  decode(en.len, p);
+  decode(en.crc, p);
+  if (form < kInline || form > kParts) throw ceph::buffer::malformed_input("unknown form");
+  en.form = Form(form);
+  if (en.form == kInline) decode(*map, p);
+  DECODE_FINISH(p);
+  return en;
+}
+
+std::shared_ptr<OSDMap> MapStore::make(const OSDMap* prev, epoch_t e, bool full, ceph::bufferlist bytes,
+                                       std::string* why) {
+  try {
+    auto m = std::make_shared<OSDMap>();
+    if (full) {
+      m->decode(bytes);
+    } else {
+      OSDMap::Incremental i;
+      auto p = bytes.cbegin();
+      i.decode(p);
+      if (i.epoch != e) throw ceph::buffer::malformed_input("it is of another epoch");
+      m->deepish_copy_from(*prev);
+      if (m->apply_incremental(i) < 0) throw ceph::buffer::malformed_input("it is of another cluster");
+    }
+    if (m->get_epoch() == e) return m;
+    *why = " is of another epoch";
+  } catch (const ceph::buffer::error& x) {
+    *why = std::string(": ") + x.what();
+  }
+  return nullptr;
+}
+
+rt::Task<int> MapStore::read_old(epoch_t from, epoch_t to, Helper& helper, std::map<epoch_t, StoredMapRef>* out,
+                                 std::string* why) {
+  for (int tries = 1;; ++tries) {
+    const uint64_t before = storing_;
+    const int r = co_await read_once(from, to, helper, out, why);
+    // What a commit removes or replaces is gone before our entries say so: that is no damage.
+    if (r != -EIO || (storing_ == before && !(before & 1)) || tries == 10) co_return r;
+    while (storing_ & 1) co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
+rt::Task<int> MapStore::read_once(epoch_t from, epoch_t to, Helper& helper, std::map<epoch_t, StoredMapRef>* out,
+                                  std::string* why) {
+  struct Read {
+    epoch_t e;
+    bool full;
+    int r;
+    ceph::bufferlist bytes;
+  };
+  out->clear();
+  why->clear();
+  if (!incs_.contains(from) && !fulls_.contains(from)) co_return -ENOENT;
+  std::vector<epoch_t> starts;  // the full map before `from`; if that one is damaged, one before it
+  for (auto& [f, en] : fulls_)
+    if (f <= from) starts.push_back(f);
+  int r = -ENOENT;
+  for (auto start = starts.rbegin(); start != starts.rend(); ++start) {
+    std::set<std::pair<epoch_t, bool>> want{{*start, true}};  // the incremental of an epoch first
+    for (bool full : {false, true})
+      for (auto it = of(full).upper_bound(*start); it != of(full).end() && it->first < to; ++it)
+        want.emplace(it->first, full);
+    std::vector<Read> all;
+    for (auto [e, full] : want) {
+      // (New maps are stored meanwhile, and the oldest removed.)
+      if (!of(full).contains(e)) co_return -ENOENT;
+      Read x{e, full, 0, {}};
+      x.r = co_await read(full, e, &x.bytes);
+      if (x.r < 0 && !of(full).contains(e)) co_return -ENOENT;
+      all.push_back(std::move(x));
+    }
+    r = 0;
+    const bool last = std::next(start) == starts.rend();  // none before it to try
+    bool started = false;
+    co_await helper.run([&] {
+      out->clear();
+      why->clear();
+      std::shared_ptr<OSDMap> prev;
+      for (size_t n = 0; n < all.size();) {
+        const epoch_t e = all[n].e;
+        std::shared_ptr<OSDMap> m;
+        std::string bad;
+        for (; n < all.size() && all[n].e == e; ++n) {
+          auto& x = all[n];
+          if (m || (!x.full && (!prev || prev->get_epoch() != e - 1))) continue;
+          std::string w;
+          if (x.r == 0) m = make(prev.get(), e, x.full, std::move(x.bytes), &w);
+          else w = ": " + cpp_strerror(x.r);
+          if (!m) bad += (bad.empty() ? "" : "; ") + std::string(x.full ? "the full map" : "the incremental") + w;
+        }
+        if (m) {
+          started = true;
+          if (e >= from) out->emplace(e, m);
+        } else {
+          // What comes before the damage is of no use without it.
+          out->clear();
+          if (r == 0) *why = "epoch " + std::to_string(e) + ": " + (bad.empty() ? "the map before it is missing" : bad);
+          r = -EIO;
+          if (!started && !last) return;
+        }
+        prev = std::move(m);
+      }
+    });
+    if (started) break;
+  }
+  co_return r;
+}
+
+rt::Task<int> MapStore::load(Loaded* out) {
   fulls_.clear();
   incs_.clear();
   auto old = co_await omap(store_, kOldOid);
@@ -333,17 +468,8 @@ rt::Task<int> MapStore::load(Loaded* out) {
     const epoch_t e = strtoul(k.c_str() + 1, nullptr, 10);
     Entry en;
     try {
-      auto p = v.cbegin();
       ceph::bufferlist b;
-      DECODE_START(1, p);
-      uint8_t form;
-      decode(form, p);
-      decode(en.len, p);
-      decode(en.crc, p);
-      if (form < kInline || form > kParts) throw ceph::buffer::malformed_input("unknown form");
-      en.form = Form(form);
-      if (en.form == kInline) decode(b, p);
-      DECODE_FINISH(p);
+      en = decode_entry(v, &b);
       v = std::move(b);
     } catch (const ceph::buffer::error&) {
       (full ? bad_f : bad_i).insert(e);
@@ -395,23 +521,9 @@ rt::Task<int> MapStore::load(Loaded* out) {
       ceph::bufferlist bl;
       const int r = (full ? bad_f : bad_i).contains(e) ? -EIO : co_await read(full, e, &bl);
       if (r == 0) {
-        try {
-          auto m = std::make_shared<OSDMap>();
-          if (full) {
-            m->decode(bl);
-          } else {
-            OSDMap::Incremental i;
-            auto p = bl.cbegin();
-            i.decode(p);
-            if (i.epoch != e) throw ceph::buffer::malformed_input("it is of another epoch");
-            m->deepish_copy_from(*prev);
-            if (m->apply_incremental(i) < 0) throw ceph::buffer::malformed_input("it is of another cluster");
-          }
-          if (m->get_epoch() == e) co_return m;
-          what += " is of another epoch";
-        } catch (const ceph::buffer::error& x) {
-          what += std::string(": ") + x.what();
-        }
+        std::string w;
+        if (auto m = MapStore::make(prev.get(), e, full, std::move(bl), &w)) co_return m;
+        what += w;
       } else {
         what += ": " + cpp_strerror(r);
       }

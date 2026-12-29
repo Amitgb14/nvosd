@@ -257,6 +257,7 @@ rt::Task<int> Osd::mount(std::string* err) {
       co_return r;
     }
     maps_ = std::move(l.maps);
+    for (auto& [e, m] : maps_) note_epoch(*m);
     if (!maps_.empty()) map_ = maps_.rbegin()->second;
     if (l.damaged) {
       refetch_from_ = *l.damaged;
@@ -282,6 +283,7 @@ rt::Task<int> Osd::mount(std::string* err) {
 
 void Osd::set_maps(const std::map<epoch_t, OSDMapRef>& maps) {
   maps_ = maps;
+  for (auto& [e, m] : maps_) note_epoch(*m);
   map_ = maps_.empty() ? nullptr : maps_.rbegin()->second;
 }
 
@@ -336,6 +338,8 @@ void Osd::run(net::TcpListener* listener) {
   rt::spawn(memory_loop());
   rt::spawn(room_loop());
   load_pgs();
+  pgs_loaded_ = true;
+  let_maps_go();
   if (shard_ == 0) {
     mon_->subscribe_osdmap(map_ ? map_->get_epoch() + 1 : 0);  // a new map is answered with a boot
     rt::spawn(boot_loop());
@@ -382,13 +386,14 @@ rt::Task<void> Osd::mark_down() {
 rt::Task<void> Osd::stop() {
   if (stopping_) co_return;
   stopping_ = true;
-  while (map_helping_) co_await reactor_.sleep_for(std::chrono::milliseconds(1));
+  while (map_helping_ || old_maps_reading_) co_await reactor_.sleep_for(std::chrono::milliseconds(1));
   if (peers_) peers_->shutdown();
   for (auto& [id, pg] : pgs_) {
     pg->ps().shutdown();
     pg->wake_writes();  // those that wait for a replica's room: after() does it no more
   }
   after_removal_.clear();
+  waits_old_maps_.clear();
   if (store_) co_await store_->close();
 }
 
@@ -503,6 +508,106 @@ void Osd::handle_mon_message(ceph::ref_t<Message> m) {
 OSDMapRef Osd::get_map(epoch_t e) const {
   auto it = maps_.find(e);
   return it == maps_.end() ? nullptr : it->second;
+}
+
+void Osd::note_epoch(const OSDMap& m) {
+  FullIn f{m.test_flag(CEPH_OSDMAP_FULL), {}};
+  for (auto& [id, pool] : m.get_pools())
+    if (pool.has_flag(pg_pool_t::FLAG_FULL)) f.pools.push_back(id);
+  epochs_[m.get_epoch()] = std::move(f);
+  while (epochs_.size() > MapStore::kKept) epochs_.erase(epochs_.begin());
+}
+
+void Osd::let_maps_go() {
+  const auto most = int64_t(MapStore::kKept);
+  const size_t keep = !pgs_loaded_ || old_maps_on_way_
+                          ? most
+                          : std::clamp<int64_t>(cct_->_conf.get_val<int64_t>("osd_map_cache_size"), 1, most);
+  std::vector<OSDMapRef> old;
+  while (!maps_.empty() && (maps_.size() > keep || maps_.begin()->first < epochs_.begin()->first))
+    old.push_back(std::move(maps_.extract(maps_.begin()).mapped()));
+  // A large map takes milliseconds to free.
+  if (!old.empty()) sh_.helper.post([old = std::move(old)] {});
+}
+
+bool Osd::needs_old_maps(const PGCreateInfo& ci) const {
+  return !maps_.empty() && ci.epoch < maps_.begin()->first && epochs_.contains(ci.epoch) &&
+         map_->is_up_acting_osd_shard(ci.pgid, cfg_.whoami);  // (else no PG is made)
+}
+
+void Osd::wait_for_old_maps(spg_t pgid, PGPeeringEventRef evt) {
+  waits_old_maps_[pgid].push_back(std::move(evt));
+  if (!old_maps_on_way_ && !old_maps_later_) ask_old_maps();
+}
+
+void Osd::ask_old_maps() {
+  old_maps_on_way_ = true;
+  OldMapsAsked a{this, maps_.begin()->first, maps_.begin()->first};
+  for (auto& [pgid, events] : waits_old_maps_) a.from = std::min(a.from, events.front()->create_info->epoch);
+  core0().post([c0 = &core0(), a] {
+    if (c0->stopping_) return;
+    c0->old_maps_asked_.push_back(a);
+    if (std::exchange(c0->old_maps_reading_, true)) return;
+    rt::spawn(c0->read_old_maps());
+  });
+}
+
+rt::Task<void> Osd::read_old_maps() {
+  while (!old_maps_asked_.empty() && !stopping_) {
+    const auto asked = std::exchange(old_maps_asked_, {});
+    epoch_t from = asked[0].from, to = asked[0].to;
+    for (auto& a : asked) {
+      from = std::min(from, a.from);
+      to = std::max(to, a.to);
+    }
+    Maps maps;
+    std::string why;
+    const int r = co_await map_store_->read_old(from, to, sh_.helper, &maps, &why);
+    if (stopping_) break;
+    if (r == 0)
+      std::cerr << "osd." << cfg_.whoami << ": read osdmaps " << from << ".." << to - 1
+                << " again, for PGs that are made here" << std::endl;
+    if (r == -ENOENT) why = "epoch " + std::to_string(from) + " is no longer stored";
+    for (auto& a : asked)
+      a.by->post([o = a.by, r, maps, why]() mutable { rt::spawn(o->old_maps_here(r, std::move(maps), why)); });
+    sh_.helper.post([maps = std::move(maps)] {});  // (a core may be through with them already)
+  }
+  old_maps_reading_ = false;
+}
+
+// Also after a failure: there may be maps after the damaged one, and an epoch may be too old by now.
+rt::Task<void> Osd::old_maps_here(int r, Maps maps, std::string why) {
+  if (stopping_) co_return;
+  maps_.insert(maps.begin(), maps.end());
+  sh_.helper.post([maps = std::move(maps)] {});  // (some it had)
+  std::vector<spg_t> pgs;
+  for (auto& [pgid, events] : waits_old_maps_) pgs.push_back(pgid);
+  for (auto& pgid : pgs) {
+    if (auto n = waits_old_maps_.extract(pgid))
+      for (auto& evt : n.mapped()) run_pg_event(pgid, std::move(evt));
+    co_await reactor_.yield();  // (each goes through up to 200 maps)
+    if (stopping_) co_return;
+  }
+  old_maps_on_way_ = false;
+  if (waits_old_maps_.empty()) {
+    old_maps_said_ = false;
+  } else if (r == 0) {
+    ask_old_maps();  // for those that came meanwhile
+  } else {
+    // (Not there: once that is as new maps are stored, and it is too old here in a moment.)
+    if (r != -ENOENT && !std::exchange(old_maps_said_, true))
+      OstreamTemp(CLOG_ERROR, &clog_sink())
+          << "cannot read a stored osdmap (" << why << "): " << waits_old_maps_.size()
+          << " PGs that are to be made here wait for it, pg " << waits_old_maps_.begin()->first
+          << " first. A restart of the OSD gets it from the monitors";
+    old_maps_later_ = true;
+    after(std::chrono::duration<float>(map_retry_).count(), [this] {
+      old_maps_later_ = false;
+      old_maps_on_way_ = true;
+      rt::spawn(old_maps_here(0, {}, ""));
+    });
+  }
+  let_maps_go();
 }
 
 // Core 0. The helper makes the maps of a message, which are then persisted (in
@@ -725,18 +830,17 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
   trim_lower_bound_ = st.trim_lower_bound;
   std::map<spg_t, PeeringCtx> ctxs;
   const uint32_t quiet = map_ ? map_->get_flags() & kQuietFlags : 0;
-  std::vector<OSDMapRef> old;
   for (auto& next : maps) {
     const epoch_t prev = map_ ? map_->get_epoch() : 0;
     map_ = next;
     accepted_.on_map(*next, prev);
     maps_[next->get_epoch()] = next;
+    note_epoch(*next);
     for (auto it = dropped_.begin(); it != dropped_.end();) {
       if (full_for_clients(*next, it->first)) it->second.full_in_map(next->get_epoch());
       it->second.remove_closed();
       it = it->second.empty() ? dropped_.erase(it) : std::next(it);
     }
-    while (maps_.size() > MapStore::kKept) old.push_back(std::move(maps_.extract(maps_.begin()).mapped()));
     for (auto& [id, pg] : pgs_) pg->advance_map(next, ctxs[id]);
   }
   // Once for all PGs: why nothing moves, or why it does again.
@@ -764,8 +868,7 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
   }
   for (auto& fn : ready) fn();
   for (auto& pgid : backoffs_.pgs()) release_backoffs_soon(pgid);
-  // A large map takes milliseconds to free.
-  if (!old.empty()) sh_.helper.post([old = std::move(old)] {});
+  let_maps_go();
 }
 
 // Core 0: are we up in this map?
@@ -840,8 +943,8 @@ void Osd::send_boot() {
   sb.cluster_fsid = mon_->fsid();
   sb.osd_fsid = cfg_.osd_fsid;
   sb.whoami = cfg_.whoami;
-  if (!maps_.empty()) {
-    sb.insert_osdmap_epochs(maps_.begin()->first, maps_.rbegin()->first);
+  if (!epochs_.empty()) {
+    sb.insert_osdmap_epochs(epochs_.begin()->first, epochs_.rbegin()->first);
   }
   auto* boot = new MOSDBoot(sb, map_->get_epoch(), up_epoch_, cfg_.public_addrs,
                             cfg_.public_addrs, cfg_.public_addrs, CEPH_FEATURES_ALL);
@@ -1555,7 +1658,15 @@ void Osd::run_pg_event(spg_t pgid, PGPeeringEventRef evt) {
       after_removal_[pgid].push_back(std::move(evt));
       return;
     }
+  } else if (auto w = waits_old_maps_.find(pgid);
+             w != waits_old_maps_.end() && !dynamic_cast<const MQuery*>(evt->evt.get())) {
+    w->second.push_back(std::move(evt));
+    return;
   } else if (evt->create_info) {
+    if (needs_old_maps(*evt->create_info)) {
+      wait_for_old_maps(pgid, std::move(evt));
+      return;
+    }
     pg = create_pg(*evt->create_info);
   }
   if (!pg) {
@@ -1604,8 +1715,8 @@ PG* Osd::create_pg(const PGCreateInfo& ci) {
   pg->init_new(ci, ctx);
   pg->handle_initialize(ctx);
   pg->activate_map(ctx);
-  for (epoch_t e = start->get_epoch() + 1; e <= map_->get_epoch(); ++e)
-    pg->advance_map(get_map(e), ctx);
+  for (auto it = maps_.upper_bound(start->get_epoch()); it != maps_.end(); ++it)  // (the monitors may lack some)
+    pg->advance_map(it->second, ctx);
   pg->activate_map(ctx);
   auto* raw = pg.get();
   pgs_[pgid] = std::move(pg);
@@ -2965,9 +3076,9 @@ void Osd::drop_write(spg_t pgid, const hobject_t& oid, const std::shared_ptr<net
   // (Of a map older than the last MapStore::kKept we cannot tell, and take it for one without
   // the flag. If it had it, and the client gives this write up, its later ones wait for
   // the next flag. The other way they could pass this one.)
-  const OSDMapRef sent = get_map(op.get_map_epoch());
+  const auto sent = epochs_.find(op.get_map_epoch());
   dropped_[pgid].drop(oid, c, op.get_tid(), op.get_map_epoch(), full_for_clients(*map_, pgid) ? epoch() : 0,
-                      sent && full_for_clients(*sent, pgid));
+                      sent != epochs_.end() && sent->second.has(pgid.pool()));
 }
 
 bool Osd::may_run_after_dropped(spg_t pgid, const hobject_t& oid, const std::shared_ptr<net::Msgr2Conn>& c,
