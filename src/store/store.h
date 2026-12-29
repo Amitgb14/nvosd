@@ -663,6 +663,11 @@ class Store {
   // without one. Others leave them free. Not in fullness(): it is soon over. Of those in line
   // for their turn: what each adds in the end, and once what the largest takes meanwhile.
   uint64_t staged_left() const;
+  // Some of those do not know yet how much of what is there they have to write again: they read
+  // it. Then: about what that takes at most, for all of them. Else 0. By the index, its pages and
+  // what is in memory of it: they write no other entries, and no two of them the same. (About:
+  // a page has what its keys begin with only once, and the count of a log has it in each.)
+  uint64_t staged_unknown() const;
   // A PG log has written, all of it or a part before it was refused or given up. What it wrote
   // counts twice in fullness(), the old pages and the new, until a checkpoint has taken it in:
   // log_settles() until then. That checkpoint starts at once, so this ends soon. (Not on a store
@@ -673,14 +678,19 @@ class Store {
   class StagedLeft {
    public:
     explicit StagedLeft(Store& s) : s_(s) {}
-    ~StagedLeft() { set(0); }
+    ~StagedLeft() {
+      unknown(false);
+      set(0);
+    }
     // peak: so much more, which those with one take one after the other.
     StagedLeft(const StagedLeft&) = delete;
     void set(uint64_t bytes, uint64_t peak = 0);
+    void unknown(bool yes);  // see staged_unknown()
 
    private:
     Store& s_;
     uint64_t bytes_ = 0, peak_ = 0;
+    bool unknown_ = false;
   };
   // How full it is for new data, 0..1: also what the index's next pages and the
   // commits that cannot be refused need, and without what checkpoints will free.
