@@ -405,7 +405,8 @@ TEST_F(StoreReadTest, AShortReadIsAnError) {
 
 // Reads at the same time as writes, clones and checkpoints of the same
 // objects, with one object damaged: each read gives one of the states its
-// object had, or an error for the damaged one, never anything else.
+// object had, or an error for the damaged one, never anything else. Some of
+// the reads are not to be kept in the cache.
 TEST_F(StoreReadTest, ReadsDuringWritesGiveAStateThatWas) {
   opts.cache_bytes = 256 << 10;
   opts.log_size = 1 << 20;
@@ -439,14 +440,15 @@ TEST_F(StoreReadTest, ReadsDuringWritesGiveAStateThatWas) {
         std::mt19937 rng(100 + w);
         while (writing) {
           ceph::bufferlist b;
-          EXPECT_EQ(co_await s.read(obj("o" + std::to_string(rng() % 4)), 0, UINT64_MAX, &b), 0);
+          const auto o = obj("o" + std::to_string(rng() % 4));
+          EXPECT_EQ(co_await s.read(o, 0, UINT64_MAX, &b, rng() % 2), 0);
           const std::string got = b.to_str();
           bool ok = got.size() == kSize;
           for (size_t i = 0; ok && i < kSize; ++i) ok = got[i] == got[i / kB * kB] && got[i] >= 'a' && got[i] <= 'z';
           wrong += !ok;
           ++reads;
           b.clear();
-          EXPECT_EQ(co_await s.read(obj("bad"), 0, UINT64_MAX, &b), -EIO);
+          EXPECT_EQ(co_await s.read(obj("bad"), 0, UINT64_MAX, &b, rng() % 2), -EIO);
           EXPECT_EQ(b.length(), 0u);
         }
         wg.done();
@@ -859,9 +861,10 @@ TEST_F(StoreReadTest, ErrorsThatPassMatchModel) {
         const auto& [name, want] = *std::next(model.begin(), rnd(model.size()));
         ceph::bufferlist b;
         const size_t at = rnd(want.size() + 1), len = 1 + rnd(40000);
+        const bool keep = rnd(2);  // in the cache
         // One read of the disk for each piece: with several, the errors are
         // spread over them, and never more than three for one.
-        EXPECT_EQ(co_await s->read(obj(name), at, len, &b), 0) << name;
+        EXPECT_EQ(co_await s->read(obj(name), at, len, &b, keep), 0) << name;
         EXPECT_TRUE(b.to_str() == want.substr(at, len)) << name;
         if (i % 100 == 0) co_await s->checkpoint();
       }

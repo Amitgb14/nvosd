@@ -296,6 +296,32 @@ TEST_F(LimitsTest, ARealClassMethod) {
   });
 }
 
+// A class method's read does not use the data cache: nothing goes in, whatever it says of the data's use, and
+// what is there stays.
+TEST_F(LimitsTest, AClassMethodsReadLeavesTheCache) {
+  run([&]() -> rt::Task<void> {
+    const uint64_t n = 64 << 10;
+    auto w = msg();
+    EXPECT_EQ((*w)->write(0, data(n)), 0);
+    EXPECT_EQ(co_await commit(*w), 0);
+    const hobject_t o = w->m->get_hobj();
+    auto cached = [&] { return st->stats().cache_bytes; };
+    EXPECT_EQ(cached(), 0u);
+    for (uint64_t want : {uint64_t(0), n}) {
+      for (uint32_t f : {uint32_t(0), uint32_t(CEPH_OSD_OP_FLAG_FADVISE_WILLNEED), uint32_t(CEPH_OSD_OP_FLAG_FADVISE_DONTNEED)}) {
+        auto x = msg();
+        ceph::bufferlist out;
+        EXPECT_EQ(cls_cxx_read2(x->ctx.get(), 0, n, &out, f), int(n));
+        EXPECT_TRUE(out.contents_equal(data(n)));
+        EXPECT_EQ(cached(), want) << f;
+      }
+      ceph::bufferlist b;  // and now it is cached
+      EXPECT_EQ(co_await st->read(o, 0, n, &b), 0);
+      EXPECT_EQ(cached(), n);
+    }
+  });
+}
+
 // A snapshot's clone takes little of the log, however much the object has. The
 // SnapSet, which is as long as the client's list of snapshots, does count.
 TEST_F(LimitsTest, ClonesAndSnapSets) {
