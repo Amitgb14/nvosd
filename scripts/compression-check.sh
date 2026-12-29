@@ -68,7 +68,10 @@ for o in "compression_algorithm zstd" "compression_required_ratio 0.5" "compress
   set_ "$k" unset
   until_ 40 "$k unset" silent
 done
-ok "options: each by itself, and gone when unset"
+set_ compression_algorithm none
+for i in $(seq 12); do silent || fail "options: a warning for compression_algorithm none"; sleep 1; done
+set_ compression_algorithm unset
+ok "options: each by itself, and gone when unset; none for algorithm none"
 
 set_ compression_mode passive
 until_ 40 "the warning" warned "compression_mode = passive"

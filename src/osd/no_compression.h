@@ -22,10 +22,11 @@ namespace nvosd::osd {
 inline constexpr const char* kNoCompression = "NVOSD_NO_COMPRESSION";
 
 // The compression options of a pool, "compression_mode = force, ...": empty if there are none, or
-// if its compression_mode is none, which is what it gets here.
+// if its mode or its algorithm is none, which is what it gets here.
 inline std::string pool_compression(const pool_opts_t& opts) {
-  std::string mode, all;
-  if (opts.get(pool_opts_t::COMPRESSION_MODE, &mode) && mode == "none") return {};
+  std::string all;
+  for (auto key : {pool_opts_t::COMPRESSION_MODE, pool_opts_t::COMPRESSION_ALGORITHM})
+    if (std::string v; opts.get(key, &v) && v == "none") return {};
   auto add = [&](const char* name, auto value, pool_opts_t::key_t key) {
     if (opts.get(key, &value)) all += (all.empty() ? "" : ", ") + std::string(name) + " = " + stringify(value);
   };
@@ -38,7 +39,7 @@ inline std::string pool_compression(const pool_opts_t& opts) {
 }
 
 // The OSD's own, from ceph.conf, the command line or `ceph config`: those that are not at
-// their default. (BlueStore's; a cluster can have them for its ceph-osds.)
+// their default; none if the algorithm is empty. (BlueStore's; a cluster can have them for its ceph-osds.)
 inline std::vector<std::pair<std::string, std::string>> own_compression(CephContext* cct) {
   std::vector<std::pair<std::string, std::string>> all;
   for (const char* end : {"mode", "algorithm", "required_ratio", "min_blob_size", "min_blob_size_hdd",
@@ -46,7 +47,9 @@ inline std::vector<std::pair<std::string, std::string>> own_compression(CephCont
     const std::string name = std::string("bluestore_compression_") + end;
     std::string now;
     const auto usual = cct->_conf.get_val_default(name);
-    if (cct->_conf.get_val(name, &now) == 0 && usual && now != *usual) all.emplace_back(name, now);
+    if (cct->_conf.get_val(name, &now) != 0 || !usual || now == *usual) continue;
+    if (now.empty()) return {};  // (the algorithm: no compression)
+    all.emplace_back(name, now);
   }
   return all;
 }

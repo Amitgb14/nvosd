@@ -99,6 +99,9 @@ TEST(PoolCompression, EachOption) {
   EXPECT_EQ(of(set(pool_opts_t::COMPRESSION_MIN_BLOB_SIZE, int64_t(4096))), "compression_min_blob_size = 4096");
   EXPECT_EQ(of(alg, mode("force")), "compression_mode = force, compression_algorithm = zstd");
   EXPECT_EQ(of(alg, mode("none")), "");  // it is off: what it would be does not matter
+  const auto no_alg = set(pool_opts_t::COMPRESSION_ALGORITHM, std::string("none"));
+  EXPECT_EQ(of(no_alg), "");
+  EXPECT_EQ(of(no_alg, mode("force")), "");
   EXPECT_EQ(of(set(pool_opts_t::CSUM_TYPE, int64_t(1)), set(pool_opts_t::SCRUB_MIN_INTERVAL, 5.0)), "");
 }
 
@@ -122,6 +125,8 @@ TEST(OwnCompression, OnlyThoseThatAreSet) {
   const Own own = own_compression(g_ceph_context);
   EXPECT_EQ(own.size(), 3u);
   EXPECT_EQ(own[0], std::make_pair(std::string("bluestore_compression_mode"), std::string("aggressive")));
+  conf.set_val_or_die("bluestore_compression_algorithm", "");  // no compression
+  EXPECT_EQ(own_compression(g_ceph_context), Own());
   for (auto& [n, v] : own) conf.set_val_or_die(n, *conf.get_val_default(n));
   EXPECT_EQ(own_compression(g_ceph_context), Own());
 }
