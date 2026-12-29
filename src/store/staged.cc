@@ -69,13 +69,17 @@ class StagedCommit {
     // each start of the OSD again. Whoever has the turn waits only for the store.
     // (It counts from here on. In line for its turn, not in full: only one is written at a time. But
     // what those before it add must not take what it needs then, so that counts for the largest.)
-    uint64_t all = txn.record_bound();
-    to_write(all);
+    // The old keys that stay are written again. How much that is only the disk knows, and nothing
+    // in memory bounds it: until it is read, for some ms, others leave all of the store.
+    const uint64_t bytes = txn.record_bound();
+    if (how_.stays && *how_.stays) to_write(bytes + **how_.stays);
+    else left_.set(s_.data_size());
     if (how_.counts) how_.counts();
+    const Bytes old = co_await bytes_of(txn.ops_);
+    if (how_.stays) *how_.stays = old.stay;
+    const uint64_t all = bytes + old.stay;
     const bool waited = s_.staged_turn().locked();
     if (waited) {
-      const Bytes old = co_await bytes_of(txn.ops_);
-      all += old.stay;
       const uint64_t adds = kOmapKeeps * (all - std::min(all, old.all));
       left_.set(adds, kOmapTakes * all - adds);
     }
@@ -88,11 +92,10 @@ class StagedCommit {
     }
     // The new meta and the list, in pages half full, take some three times txn.
     const StoreStats st = s_.stats();
-    const uint64_t bytes = txn.record_bound(), more = kOmapTakes * bytes, used = st.data_bytes_used + st.index_bytes;
+    const uint64_t more = kOmapTakes * bytes, used = st.data_bytes_used + st.index_bytes;
     tight_ = used + more + 2 * (st.index_bytes + more) > st.data_bytes_total;
     if (tight_) step_ = std::min(step_, kSmallStep);
     if (!split(txn)) co_return whole;
-    to_write(bytes + (co_await bytes_of(meta_)).stay);
     if (how_.begins) how_.begins();
     // First what may be there from before; and once this is committed, so is
     // all that was called before it: meta is as txn is to find it.

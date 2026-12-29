@@ -158,6 +158,8 @@ class PgCommits {
     logs_.insert(pg);
     for (auto& n : running_.at(pg)) n.expected.reset();
     bool switched = false, dropped = false;
+    std::optional<uint64_t> stays;  // of its old keys, once a try has read them
+    how.stays = &stays;
     std::optional<rt::Clock::time_point> since;  // it waits
     int r;
     for (;;) {
@@ -187,7 +189,7 @@ class PgCommits {
         break;
       }
       first_refusal(pg, bytes, s, w, &since);
-      if (!switched && !dropped) wants_[pg] = store::kOmapTakes * bytes;
+      if (!switched && !dropped) wants_[pg] = store::kOmapTakes * (bytes + stays.value_or(0));  // (a small one goes in one)
       const Then then = co_await wait(s, pg, w, t, !switched);
       if (then == Then::kStop) {
         r = -ESHUTDOWN;
@@ -213,6 +215,7 @@ class PgCommits {
         how.leave = {};  // it makes the room
         wants_.erase(pg);
         how.small = false;
+        stays.reset();  // (another transaction)
         dropped = true;
         if (w.dropped) w.dropped();
         if (w.say) w.say("the PG is removed: its log is not written");

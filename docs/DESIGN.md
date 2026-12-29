@@ -1011,7 +1011,9 @@ keep that rule, and do it in several (`src/store/staged.h`):
   start. Without space it is refused in step 1, and the old log is there.
 - *Others beside it*: from when such a log begins until it ends, or is given up, what
   it still has to write counts as three times its bytes (`Store::staged_left()`), and
-  clients, recovery and repair leave that free. Of the logs in line behind it only what each
+  clients, recovery and repair leave that free. The old entries that stay are written again, so
+  they count, too. How many bytes that is must be read first, which takes some ms: until then
+  all of the store counts. Of the logs in line behind it only what each
   adds in the end counts, and once what the largest takes meanwhile. It is off the shares that
   primaries are told, too. They wait for it, and that wait does not run out: only when there is
   no room besides the log are they refused after 4 s. (One that gets an answer waits 30 s at
@@ -1033,7 +1035,8 @@ keep that rule, and do it in several (`src/store/staged.h`):
   every 50 ms, have no place in the PG's line, and the PG's others pass them. Usual writes wait
   in line, as for any replica that says "full", and the PG's later ones behind them. The answer of an older build does
   not say it: refused at once, as before.
-- *Others beside one that waits* (see "Then the PG waits"): it counts in the same way, or
+- *Others beside one that waits* (see "Then the PG waits"): it counts in the same way, with
+  the old entries that its last try has read, or
   clients and recovery would take what deletes free, bit by bit, and it would never have
   enough. A client's write to the core's own store that would have room but for that log is
   not refused before the log has waited 7 s: until then it may wait only for shares to run

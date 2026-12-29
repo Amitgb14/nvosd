@@ -818,6 +818,56 @@ TEST_F(StagedTest, WhatStaysCountsToo) {
   });
 }
 
+// The same from the moment it counts: before the old keys are read, and in line for its turn.
+TEST_F(StagedTest, WhatStaysCountsBeforeItIsRead) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    auto keys = [](int from, int to) {
+      std::map<std::string, ceph::bufferlist> kv;
+      for (int i = from; i < to; ++i) kv["k" + std::to_string(10000 + i)] = bl(std::string(2000, 'x'));
+      return kv;
+    };
+    for (int i = 0; i < 6000; i += 200) {
+      Txn t;
+      t.omap_setkeys(kMeta, keys(i, i + 200));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    for (bool line : {false, true}) {
+      if (line) co_await s->staged_turn().lock();
+      uint64_t least = UINT64_MAX;
+      bool begun = false;
+      int r = 1;
+      Staged how = staged();
+      how.counts = [&] { least = s->staged_left(); };
+      how.after_commit = [&] {
+        begun = true;
+        return true;
+      };
+      rt::spawn_fn([&]() -> rt::Task<void> {
+        Txn t;
+        t.omap_setkeys(kMeta, keys(5000, 7000));  // 5000 at least stay
+        r = co_await store::commit_staged(*s, std::move(t), how);
+      });
+      for (int i = 0; i < 100 || !line; ++i) {
+        if (begun || r != 1) break;
+        if (least != UINT64_MAX) least = std::min(least, s->staged_left());
+        co_await rt::Reactor::current().yield_idle(std::chrono::milliseconds(0));
+      }
+      EXPECT_GT(least, 3u * 7000 * 2000) << (line ? "in line" : "at once");
+      if (line) {
+        co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(50));
+        EXPECT_GT(s->staged_left(), 3u * 7000 * 2000);
+        EXPECT_LT(s->staged_left(), 3u * 7000 * 2200) << "it has read them by now";
+        s->staged_turn().unlock();
+      }
+      while (r == 1) co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+      EXPECT_EQ(r, 0);
+      EXPECT_EQ(s->staged_left(), 0u);
+    }
+    co_await s->close();
+  });
+}
+
 // Until a checkpoint has taken in what a log wrote, the store says so: whether the log went in,
 // was refused or was given up, and also if a checkpoint runs already as it ends. No commit comes
 // after it, so the store has to see to the end by itself.
@@ -1643,6 +1693,53 @@ TEST_F(LogWaitTest, RecoveryLeavesTheRoomThatDeletesMake) {
     EXPECT_GT(after, 0) << "recovery does not go on";
     std::cerr << beside << " pushes beside the log, " << after << " after\n";
     co_await sound(*s);
+    co_await s->close();
+  });
+}
+
+// A log that waits, with old keys that stay: others leave room for these as well, at each moment
+// from its first refusal until it is in, also while it is tried again.
+TEST_F(LogWaitTest, WhatStaysIsLeftFreeToo) {
+  wait.every = ms(300);
+  wait.limit = std::chrono::seconds(20);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    for (int i = 0; i < 6000; i += 200) {  // 12 MB that no log changes
+      std::map<std::string, ceph::bufferlist> kv;
+      for (int k = i; k < i + 200; ++k) kv["zz" + std::to_string(10000 + k)] = bl(std::string(2000, 'x'));
+      Txn t;
+      t.omap_setkeys(ghobject_t(kPg.make_pgmeta_oid()), std::move(kv));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    const int n = co_await fill(*s, 5 << 20);
+    osd::PgCommits c;
+    Result a;
+    Txn log = log_txn(3000, 0, 0, "new", 1000);
+    const uint64_t takes = store::kOmapTakes * (log.record_bound() + 6000 * 2000);
+    start(c, *s, kPg, 'a', std::move(log), true, &a);
+    co_await until([&] { return a.r != 1 || c.refused(kPg); });
+    EXPECT_EQ(a.r, 1) << "this tests nothing";
+    uint64_t least = UINT64_MAX, least_waiting = UINT64_MAX, most = 0;
+    const auto end = rt::Clock::now() + std::chrono::seconds(1);
+    int tries = 0;
+    bool was = true;
+    while (rt::Clock::now() < end) {
+      least = std::min(least, s->staged_left() + c.wanted());
+      most = std::max(most, s->staged_left() + c.wanted());
+      if (c.wanted()) least_waiting = std::min(least_waiting, c.wanted());
+      tries += was && !c.wanted();
+      was = c.wanted() > 0;
+      co_await rt::Reactor::current().yield_idle(ms(0));
+    }
+    EXPECT_GT(tries, 0) << "this tests nothing";
+    EXPECT_GE(least_waiting, takes) << "while it waits";
+    EXPECT_GE(least, takes) << "while it is tried";
+    EXPECT_LT(most, takes * 5 / 4) << "it knows them from the first try";
+    co_await unfill(*s, 0, n);
+    co_await until([&] { return a.r != 1; });
+    EXPECT_EQ(a.r, 0);
+    EXPECT_EQ(c.wanted(), 0u);
+    EXPECT_EQ(s->staged_left(), 0u);
     co_await s->close();
   });
 }

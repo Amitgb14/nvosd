@@ -16,6 +16,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -40,6 +41,9 @@ struct Staged {
   std::function<void()> begins = {};
   // Called before that, when it begins to count in Store::staged_left(): in line for its turn.
   std::function<void()> counts = {};
+  // If set: here goes how many bytes of meta's keys stay beside what the transaction writes, once
+  // that is read. They go into the second copy, too. Known from a try before: it counts at once.
+  std::optional<uint64_t>* stays = nullptr;
   // For tests: false: in several, also when one would do.
   bool try_whole = true;
   // The switch is done, and there is no space to remove a single object more: true
