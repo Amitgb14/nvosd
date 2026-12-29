@@ -3,6 +3,8 @@
 #include <gtest/gtest.h>
 
 #include "common/ceph_context.h"
+#include "messages/MOSDPGUpdateLogMissing.h"
+#include "messages/MOSDPGUpdateLogMissingReply.h"
 #include "messages/MOSDPGInfo2.h"
 #include "messages/MOSDPGPull.h"
 #include "messages/MOSDPGPush.h"
@@ -83,8 +85,10 @@ class MixedTest : public ::testing::Test {
     auto push = ceph::make_message<MOSDPGPush>();
     auto pull = ceph::make_message<MOSDPGPull>();
     auto rep = ceph::make_message<MOSDRepOp>();
-    push->pgid = pull->pgid = rep->pgid = spg_t(pg);
-    return {push, pull, rep,
+    auto lost = ceph::make_message<MOSDPGUpdateLogMissing>();
+    auto known = ceph::make_message<MOSDPGUpdateLogMissingReply>();
+    push->pgid = pull->pgid = rep->pgid = lost->pgid = known->pgid = spg_t(pg);
+    return {push, pull, rep, lost, known,
             ceph::make_message<MOSDPGInfo2>(spg_t(pg), info(5), 1, 1, std::nullopt, std::nullopt)};
   }
 

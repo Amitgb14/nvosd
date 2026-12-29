@@ -28,9 +28,9 @@ enum class PullResult {
 //   ask(s)     Task<PullResult>: pull from s
 //   drop(s)    s has no copy: sources() must not name it from now on, so that
 //              the object is unfound once nobody is left
-// One that could not read its copy is not dropped: the error may pass (Ceph
-// drops it too, but has mark_unfound_lost as a way out). It is worth asking
-// again, later.
+// One that could not read its copy (kReadError) is not dropped: the error may pass. It is
+// worth asking again, later. (Ceph drops it too. We do for the older copy of an object
+// that is given up: else it would never be unfound again.)
 template <typename Sources, typename Ask, typename Drop>
 rt::Task<PullResult> pull_from_any(pg_shard_t self, Sources sources, Ask ask, Drop drop) {
   std::set<pg_shard_t> asked;  // never one twice, whatever sources() says
