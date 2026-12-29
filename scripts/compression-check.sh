@@ -32,22 +32,22 @@ until_() {  # until_ SECONDS WHAT COMMAND...
   shift 2
   until "$@"; do ((SECONDS < end)) || { c health detail; fail "not in time: $what"; }; sleep 1; done
 }
-detail() { c health detail 2>/dev/null; }
-warned() { detail | grep -q "NVOSD_NO_COMPRESSION" && detail | grep -qE "^ +osd\.[0-9]+ .*$1"; }
-silent() { ! detail | grep -q "NVOSD_NO_COMPRESSION"; }
+# (Into a variable first: grep -q leaves at the first match, and what writes to it then fails.)
+warned() { local d; d=$(c health detail 2>/dev/null) && [[ $d == *NVOSD_NO_COMPRESSION* ]] && grep -qE "^ +osd\.[0-9]+ .*$1" <<<"$d"; }
+silent() { local d; d=$(c health detail 2>/dev/null) && [[ $d == HEALTH_* && $d != *NVOSD_NO_COMPRESSION* ]]; }
 told() { c log last 2000 debug cluster 2>/dev/null | grep -cE "osd\.[0-9]+ .*$1" || true; }  # in the cluster log
 set_() { c osd pool set $POOL "$1" "$2" >/dev/null 2>&1 || fail "the monitor does not take $1 $2"; }
 
 silent || fail "there is a warning before anything is set"
 c osd pool create $POOL 8 8 replicated nv --size=3 --autoscale-mode=off >/dev/null 2>&1 || fail "pool"
 c osd pool application enable $POOL test >/dev/null 2>&1
-data() { yes "the same line again and again" | head -c 1000000; }
+data() { head -c 1000000 /dev/zero | tr '\0' x; }
 stored() { [[ $(data | R put $1 - && R get $1 - | sha256sum) == "$(data | sha256sum)" ]] || fail "$1: written and read"; }
 stored before
 
 set_ compression_mode aggressive
 until_ 40 "the warning" warned "pool '$POOL' has compression_mode = aggressive.*ceph osd pool set $POOL compression_mode none"
-detail | grep -E -A3 "NVOSD_NO_COMPRESSION" | cut -c1-260
+c health detail 2>/dev/null | grep -E -A3 "NVOSD_NO_COMPRESSION" | cut -c1-260
 stored while-set
 until_ 20 "the line in the cluster log" eval '[[ $(told "pool .$POOL. has compression_mode = aggressive") == 1 ]]'
 for i in 1 2 3; do c osd pool set $POOL pg_num_min $i >/dev/null 2>&1; sleep 2; done  # new maps
