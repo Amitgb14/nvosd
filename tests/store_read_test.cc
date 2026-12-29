@@ -818,6 +818,10 @@ TEST_F(StoreReadTest, ErrorsThatPassMatchModel) {
   opts.index_memory = 128 << 10;
   opts.cache_bytes = 256 << 10;
   opts.log_size = 1 << 20;
+  // Checkpoints read as well, beside this loop: errors injected while such a read is tried
+  // again add to those it has met, and with the default (3) a fourth makes the data bad for
+  // good.
+  opts.read_retries = 100;
   auto rnd = [&](size_t n) { return size_t(rng() % n); };
   uint64_t passed = 0;
   for (int round = 0; round < 4; ++round)
@@ -862,8 +866,6 @@ TEST_F(StoreReadTest, ErrorsThatPassMatchModel) {
         ceph::bufferlist b;
         const size_t at = rnd(want.size() + 1), len = 1 + rnd(40000);
         const bool keep = rnd(2);  // in the cache
-        // One read of the disk for each piece: with several, the errors are
-        // spread over them, and never more than three for one.
         EXPECT_EQ(co_await s->read(obj(name), at, len, &b, keep), 0) << name;
         EXPECT_TRUE(b.to_str() == want.substr(at, len)) << name;
         if (i % 100 == 0) co_await s->checkpoint();
