@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # scripts/test-cluster.sh, scripts/m4-check.sh, bench/write-cost.sh and some
-# functions of scripts/stray-check.sh against
+# functions of scripts/flags-check.sh and scripts/stray-check.sh against
 # stubs of podman, of the ceph and rados commands, of nvosd-osd and of
 # nvosd-bench: no cluster, no container, no root.
 #   tests/scripts_test.sh [CASE...]     (default: every case)
@@ -693,6 +693,22 @@ t_write_cost_osd_not_running() {
   cost iops 1; expect 1 "an OSD does not run"; says "osd.2 does not run"
   [[ ! -e $ST/bench ]] || no "it wrote"
   NVOSD_OSD=$ST/builds/mine tc nvosd-start 2; wc_clean "an OSD does not run"
+}
+
+# ---- flags-check.sh: its functions that ask for the PGs' stats ----
+t_flags_check_no_answer_is_no_change() {
+  eval "$(sed -n '/^pgs() {/,/^changed() /p' "$R/scripts/flags-check.sh")"
+  declare -F changed >/dev/null || { no "no changed() in flags-check.sh"; return; }
+  local POOL=3 answer old
+  c() { [[ $answer ]] && echo "$answer"; }
+  pg() { echo "{\"pg_stats\": [{\"pgid\": \"$1\", \"last_scrub_stamp\": \"$2\"}]}"; }
+  answer=$(pg 3.0 t1); old=$(stamps last_scrub_stamp)
+  [[ $old == 3.0=t1 ]] || no "the stamps are '$old'"
+  ! changed last_scrub_stamp "$old" || no "the same stamps count as changed"
+  answer=$(pg 3.0 t2); changed last_scrub_stamp "$old" || no "a new stamp does not count"
+  answer=; ! changed last_scrub_stamp "$old" 2>/dev/null || no "no answer counts as a change"
+  answer='{"pg_st'; ! changed last_scrub_stamp "$old" 2>/dev/null || no "half an answer counts as a change"
+  answer=$(pg 4.0 t2); ! changed last_scrub_stamp "$old" || no "an answer without the pool's PGs counts as a change"
 }
 
 # Functions of stray-check.sh, in this shell (each case has one of its own).

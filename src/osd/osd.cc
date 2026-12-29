@@ -684,6 +684,7 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
   up_epoch_ = st.up_epoch;
   trim_lower_bound_ = st.trim_lower_bound;
   std::map<spg_t, PeeringCtx> ctxs;
+  const uint32_t quiet = map_ ? map_->get_flags() & kQuietFlags : 0;
   std::vector<OSDMapRef> old;
   for (auto& next : maps) {
     const epoch_t prev = map_ ? map_->get_epoch() : 0;
@@ -698,6 +699,10 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
     while (maps_.size() > MapStore::kKept) old.push_back(std::move(maps_.extract(maps_.begin()).mapped()));
     for (auto& [id, pg] : pgs_) pg->advance_map(next, ctxs[id]);
   }
+  // Once for all PGs: why nothing moves, or why it does again.
+  if (const uint32_t f = map_->get_flags() & kQuietFlags; f != quiet && shard_ == 0)
+    std::cerr << "osd." << cfg_.whoami << ": flags in map " << map_->get_epoch() << " that hold work back: "
+              << (f ? OSDMap::get_flag_string(f) : "none") << std::endl;
   peers_->on_map(map_, up_ ? up_epoch_ : 0);
   for (auto& [id, pg] : pgs_) {
     auto& ctx = ctxs[id];
@@ -849,17 +854,19 @@ rt::Task<void> Osd::snap_trim_loop() {
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(2));
     if (!up_ || stopping_ || !map_) continue;
-    const auto& queue = map_->get_removed_snaps_queue();
-    if (queue.empty()) continue;
+    if (map_->get_removed_snaps_queue().empty()) continue;
     std::vector<spg_t> pgids;
     std::erase_if(trim_later_, [](auto& p) { return p.second <= rt::Clock::now(); });
     for (auto& [pgid, pg] : pgs_)
       if (!trim_later_.count(pgid)) pgids.push_back(pgid);
     for (auto pgid : pgids) {
+      if (!may_trim(map_->get_flags())) break;
       PG* pg = find_pg(pgid);
-      if (!pg || !pg->ps().is_primary() || !pg->ps().is_active() || !pg->ps().is_clean() ||
-          pg->scrubbing())
-        continue;
+      if (!pg || !pg->can_trim() || pg->scrubbing()) continue;
+      // The newest queue for each PG: a snapshot that is out of it by then must not be marked
+      // purged again. And nothing of the map over a wait: trim_pg() can take longer than we
+      // keep it (#142).
+      const auto& queue = map_->get_removed_snaps_queue();
       auto q = queue.find(pgid.pool());
       if (q == queue.end()) continue;
       interval_set<snapid_t> to_trim;
@@ -884,6 +891,13 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
   const pg_pool_t* pool = map_->get_pg_pool(pgid.pool());
   if (!pg || !pool) co_return false;
   hobject_t begin = pgid.pgid.get_hobj_start(), end = pg_objects_end(pgid.pgid, pool->get_pg_num());
+  // Until the end, or a later pass begins with a new listing: an object that is missing
+  // cannot be seen here, and says nothing about its clones (#143).
+  const epoch_t interval = pg->ps().get_info().history.same_interval_since;
+  auto go_on = [&] {
+    PG* p = find_pg(pgid);
+    return p && p->ps().get_info().history.same_interval_since == interval && p->can_trim();
+  };
   // Heads with clones.
   std::vector<hobject_t> heads;
   for (hobject_t next = begin; next < end;) {
@@ -898,17 +912,18 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
   }
   size_t damaged = 0;
   for (auto& head : heads) {
+    if (!may_trim(map_->get_flags())) co_return false;  // (the rest once it is unset)
     ObjLock* l = co_await lock_obj(head, true);
     co_await store_->warm(head);
     int r = 0;
     pg = find_pg(pgid);
-    if (pg && pg->scrub_blocks(head)) {  // try again on the next pass
+    if (!go_on() || pg->scrub_blocks(head)) {  // try again on the next pass
       unlock_obj(head, l);
       co_return false;
     }
-    if (pg) pg->write_started(head);
+    pg->write_started(head);
     const store::OnodeRef on = store_->lookup(head);
-    if (pg && on) {
+    if (on) {
       SnapSet ss = load_snapset(on);
       bool whiteout = is_whiteout(on);
       coll_t c(pgid);
@@ -971,15 +986,16 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
     }
     if (PG* p = find_pg(pgid)) p->write_finished(head);
     unlock_obj(head, l);
-    if (r < 0 || !find_pg(pgid)) co_return false;
+    if (r < 0) co_return false;
   }
+  if (!go_on()) co_return false;
   if (damaged) {  // each pass looks at all objects: not again at once
     constexpr auto kLater = std::chrono::minutes(1);
     trim_later_[pgid] = rt::Clock::now() + kLater;
     std::cerr << "pg " << pgid << ": snapshots stay: " << damaged
               << " objects with a damaged version; trying again in a minute" << std::endl;
   }
-  co_return damaged == 0;
+  co_return damaged == 0;  // (the snapshots are marked purged with no wait after this)
 }
 
 // Scrubs: one at a time on this OSD; queued requests first, then PGs whose

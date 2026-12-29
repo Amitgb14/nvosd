@@ -39,22 +39,30 @@ void PG::request_scrub(bool deep, bool repair) {
   scrub_repair_queued_ = scrub_repair_queued_ || repair;
 }
 
+bool PG::may_scrub_now(bool deep) const {
+  return may_scrub(ps_.get_osdmap()->get_flags(), ps_.get_pgpool().info.get_flags(), deep);
+}
+
 bool PG::maybe_start_scrub(utime_t now) {
   if (scrub_active_ || !ps_.is_primary() || !ps_.is_active() || !ps_.is_clean()) return false;
   const auto& h = ps_.get_info().history;
   auto* cct = osd_.cct();
   bool deep = false, repair = false;
-  if (scrub_queued_) {
+  const bool asked = scrub_queued_;  // (then the flags do not matter)
+  if (asked) {
     deep = scrub_deep_queued_;
     repair = scrub_repair_queued_;
-  } else if (double(now - h.last_deep_scrub_stamp) > cct->_conf->osd_deep_scrub_interval) {
-    deep = true;
-  } else if (double(now - h.last_scrub_stamp) <= cct->_conf->osd_scrub_min_interval) {
-    return false;
+  } else {
+    const auto kind = scrub_to_start(
+        ps_.get_osdmap()->get_flags(), ps_.get_pgpool().info.get_flags(),
+        double(now - h.last_deep_scrub_stamp) > cct->_conf->osd_deep_scrub_interval,
+        double(now - h.last_scrub_stamp) > cct->_conf->osd_scrub_min_interval);
+    if (!kind) return false;
+    deep = *kind;
   }
   scrub_queued_ = scrub_deep_queued_ = scrub_repair_queued_ = false;
   scrub_active_ = true;
-  rt::spawn(scrub_loop(deep, repair));
+  rt::spawn(scrub_loop(deep, repair, asked));
   return true;
 }
 
@@ -166,7 +174,7 @@ void PG::handle_rep_scrub(ceph::ref_t<MOSDRepScrub> m) {
 
 // ------------------------------------------------------------ the scrub
 
-rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
+rt::Task<void> PG::scrub_loop(bool deep, bool repair, bool asked) {
   auto alive = alive_;
   uint64_t gen = rec_gen_;
   auto live = [&] { return *alive && gen == rec_gen_; };
@@ -195,6 +203,13 @@ rt::Task<void> PG::scrub_loop(bool deep, bool repair) {
   // count them all, as Ceph's scrub does.
   scrub_counts_ = ps_.get_info().stats.stats_invalid ? std::optional(ObjectCount()) : std::nullopt;
   for (hobject_t start = pg_begin; start < pg_end;) {
+    // Given up, not paused, as in ceph-osd: it is still due, and begins anew later.
+    if (!asked && !may_scrub_now(deep)) {
+      std::cerr << "pg " << pgid_ << (deep ? " deep-scrub" : " scrub") << " given up: "
+                << (deep ? "nodeep-scrub" : "noscrub") << " is set" << std::endl;
+      finish(false);
+      co_return;
+    }
     hobject_t end;
     const auto names = co_await store.list(start, pg_end, kScrubChunk, &end);
     if (!live()) {
