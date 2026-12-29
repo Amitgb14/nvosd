@@ -503,6 +503,10 @@ TEST_F(RemovalTest, AClientsOnlyOpGoesToTheOtherCoreAtOnce) {
       start.set_value();
       EXPECT_TRUE(co_await until([&] { return done.load(); }));
       thread.join();
+      // o1 has asked o0 for a map. That runs here, before what is posted now: o0 must be there.
+      bool asked = false;
+      r.post([&] { asked = true; });
+      EXPECT_TRUE(co_await until([&] { return asked; }));
     }
     EXPECT_EQ(order, "a0b1c2");
   });
