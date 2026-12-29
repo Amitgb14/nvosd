@@ -600,6 +600,12 @@ for p in d["pg_stats"] if isinstance(d, dict) else d:
     n += int(sys.argv[2]) in p["up"] and (int(ps, 16) ^ int(pool)) & 7 == int(sys.argv[1])
 print(n)' "$1" "$X"
 }
+all_active() {  # all $2 PGs of pool $1. (`pg stat` leaves out those that the mgr has not heard of yet.)
+  c pg dump pgs_brief -f json 2>/dev/null | python3 -I -c 'import json,sys
+d = json.load(sys.stdin)
+s = [p["state"] for p in (d["pg_stats"] if isinstance(d, dict) else d) if p["pgid"].startswith(sys.argv[1] + ".")]
+sys.exit(len(s) != int(sys.argv[2]) or not all(x.startswith("active") for x in s))' "$1" "$2"
+}
 # osd.$X, behind by 7000 writes, comes back, and its core has no room for the log. What
 # fills it is in a pool of one copy, in a PG that is on the same core of osd.$X. With "stop"
 # it ends once osd.$X is stopped.
@@ -622,7 +628,7 @@ full_core() {
       # (OsdShared::shard_of(), of 8 cores.)
       if [[ $up == "$X" ]] && ((((0x${pg#*.} ^ fill) & 7) == (pool & 7))); then FILL_KEY=k$i; break; fi
     done
-    for _ in $(seq 60); do c pg stat 2>/dev/null | grep -qE '(creating|peering|unknown)' || break; sleep 1; done
+    within 60 "$1: the fill pool's PGs" all_active "$fill" "$n"
     on=$(core_pgs $((pool & 7)))
     [[ -z $FILL_KEY ]] || ((on > ${CORE_PGS:-11})) || break
     FILL_KEY=
