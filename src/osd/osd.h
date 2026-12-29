@@ -264,6 +264,8 @@ class Osd {
   // Run evt on the PG later (after delay seconds); creates the PG if evt
   // carries create info. Waits for our map to reach the event's epoch.
   void queue_pg_event(spg_t pgid, PGPeeringEventRef evt, float delay = 0);
+  bool has_pool(int64_t pool) const { return map_ && map_->have_pg_pool(pool); }  // in the newest map
+  rt::Clock::duration removal_pause() const { return cfg_.removal_pause; }
   PgCommits pg_commits_;
   // Commit a PG's transaction; runs its on-commit callbacks when durable.
   // refused: called, instead of an abort, when the store does not take t for its

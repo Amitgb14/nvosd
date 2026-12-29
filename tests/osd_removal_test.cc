@@ -708,6 +708,89 @@ TEST_F(RemovalTest, TheOsdStops) {
   });
 }
 
+// ---- a pool whose pg_num grew: nvosd did not split the PG, and it still has its children's objects
+
+class GrownPoolTest : public RemovalTest {
+ protected:
+  // osd.0 has the PG with 200 objects, of which most are its children's since pg_num grew.
+  rt::Task<void> grown() {
+    change_and_apply({0}, 0);
+    create();
+    EXPECT_TRUE(co_await until([&] { return clean(); })) << state();
+    co_await r.sleep_for(20ms);
+    const unsigned was = 1 << pg.pgid.get_split_bits(map->get_pg_num(pg.pool()));
+    store::Txn t;
+    for (int n = 0; n < 200; ++n)
+      t.touch(ghobject_t(hobject_t(object_t("o" + std::to_string(n)), "", CEPH_NOSNAP, pg.ps() + n * 7919 * was, pg.pool(), "")));
+    EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+    change_and_apply({}, 0, [&](OSDMap::Incremental& i) {
+      i.new_pools[pg.pool()] = *map->get_pg_pool(pg.pool());
+      i.new_pools[pg.pool()].set_pg_num(was * 8);
+      i.new_pools[pg.pool()].set_pgp_num(was * 8);
+    });
+    EXPECT_EQ(objects(), 200u);
+  }
+  void delete_pool() {
+    change_and_apply({}, 0, [&](OSDMap::Incremental& i) { i.old_pools.insert(pg.pool()); });
+  }
+  size_t objects() {  // of clients
+    hobject_t next;
+    size_t n = 0;
+    for (auto& o : osd->store().list_range(hobject_t(), hobject_t::get_max(), 100000, &next))
+      n += o.pool == int64_t(pg.pool()) && !o.oid.name.empty();
+    return n;
+  }
+  bool has_collection() { return osd->store().collection_exists(coll_t(pg)); }
+};
+
+TEST_F(GrownPoolTest, IsDeleted) {
+  run([&]() -> rt::Task<void> {
+    co_await grown();
+    delete_pool();
+    EXPECT_TRUE(co_await until([&] { return !osd->find_pg(pg); })) << state();
+    EXPECT_EQ(objects(), 0u);
+    EXPECT_FALSE(has_collection());
+  });
+}
+
+// The PG is another OSD's now, which got only what is still the PG's by the new pg_num. The rest is
+// nowhere else: the copy stays whole, until the pool goes.
+TEST_F(GrownPoolTest, ItsPgMovesAway) {
+  configure = [](OsdConfig& c) { c.removal_pause = 10ms; };
+  run([&]() -> rt::Task<void> {
+    co_await grown();
+    change_and_apply({1}, 1);
+    OsdTest::remove(*osd, pg, 1, now());
+    co_await r.sleep_for(200ms);
+    EXPECT_EQ(objects(), 200u);
+    EXPECT_TRUE(has_collection());
+    EXPECT_TRUE(osd->find_pg(pg));
+    delete_pool();
+    EXPECT_TRUE(co_await until([&] { return !osd->find_pg(pg); })) << state();
+    EXPECT_EQ(objects(), 0u);
+    EXPECT_FALSE(has_collection());
+  }, {}, [&]() -> rt::Task<void> {
+    EXPECT_EQ(objects(), 0u);
+    co_return;
+  });
+}
+
+// Or the PG comes back meanwhile: its removal has not begun.
+TEST_F(GrownPoolTest, ItsPgComesBack) {
+  configure = [](OsdConfig& c) { c.removal_pause = 10ms; };
+  run([&]() -> rt::Task<void> {
+    co_await grown();
+    change_and_apply({1}, 1);
+    OsdTest::remove(*osd, pg, 1, now());
+    co_await r.sleep_for(50ms);
+    EXPECT_NE(state().find("Deleting"), std::string::npos) << state();
+    change_and_apply({0}, 0);
+    co_await r.sleep_for(50ms);
+    EXPECT_EQ(state().find("Delet"), std::string::npos) << state();
+    EXPECT_EQ(objects(), 200u);
+  });
+}
+
 // ---- orders to remove a copy
 
 // A second order while the first is carried out, at each step of that.
