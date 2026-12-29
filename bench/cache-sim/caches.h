@@ -251,6 +251,9 @@ class S3Fifo : public Cache {
 // into the main part only if it was read more often than what would have to
 // go. Main is an LRU in two parts, four fifths for what was hit there.
 // The counts are exact here, up to 15 and halved now and then, not a sketch.
+// The original has entries of one size, and one has to go for one. Here
+// several may have to: what comes must have been read more often than all of
+// them together, which is one of several choices, and hard on large entries.
 class TinyLfu : public Cache {
  public:
   TinyLfu(uint64_t limit, const std::vector<uint32_t>& size, Links* l)

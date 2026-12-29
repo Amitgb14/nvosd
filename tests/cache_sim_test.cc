@@ -45,6 +45,121 @@ TEST(CacheSim, ByHand) {
   EXPECT_EQ(play("best", 8, "ABCDEFGHIJABCDEFGH"), "----------++++++++");
 }
 
+// Each rule of each way, by hand. The room is small, so that a queue of a tenth or a hundredth has one entry or none.
+// Written in parts: what fills the cache, then the reads that show the rule.
+std::string ends(const std::string& way, uint64_t limit, const std::string& before, const std::string& shown) {
+  return play(way, limit, before + shown).substr(before.size());
+}
+
+TEST(CacheSim, RulesOf2Q) {
+  // `in` may have 4 of 8, and 4 are remembered. A came back and is hot, then I to L do: `in` is down to
+  // its 4 (M to P), so hot gives A, not `in` M.
+  EXPECT_EQ(ends("2q", 8, "AIJKLMNOP", "AIJKLMA"), "-----+-");
+  // The hot ones go by last use: with A read again it is I that goes.
+  EXPECT_EQ(ends("2q", 8, "AIJKLMNOP", "AIJKALAI"), "----+-+-");
+  // Four are remembered: A is one of them after four that left, and not after five. Only then a pass takes it.
+  EXPECT_EQ(ends("2q", 8, "AIJKLMNOPQRS", "ABCDEFGHTA"), "---------+");
+  EXPECT_EQ(ends("2q", 8, "AIJKLMNOPQRST", "ABCDEFGHUA"), "----------");
+}
+
+TEST(CacheSim, RulesOfArc) {
+  // A is in t2, B to I went through t1 (7), and B is remembered in b1. Read again it goes to t2: a pass leaves it.
+  EXPECT_EQ(ends("arc", 8, "AABCDEFGHI", "BJKLMNOPQRSB"), "-----------+");
+  // Each of B to E found in b1 gives t1 one more (p = 4). At E t1 has 4 (F to I), so t2 gives A, and F stays.
+  // A is found in b2: p goes down to 3, t1 has 3, and as A comes from b2 it is t1 that gives (G). B stays.
+  EXPECT_EQ(ends("arc", 8, "AABCDEFGHI", "BCDEFABG"), "----+-+-");
+  // From b2 it goes to t2: a pass leaves A.
+  EXPECT_EQ(ends("arc", 8, "AABCDEFGHI", "BCDEFAJKLMNOPQRSA"), "----+-----------+");
+  // t1 and b1 have at most 8 together: B is forgotten once two more came, and goes through t1 again.
+  EXPECT_EQ(ends("arc", 8, "AABCDEFGHIJK", "BLMNOPQRSB"), "----------");
+  // A step is as large as b2 is beside b1: at F b1 has F and b2 has A and B, so p goes from 4 to 6. t1 may
+  // have 6 then (G to L), and at M it is t2 that gives. With steps of 1 G would go.
+  EXPECT_EQ(ends("arc", 8, "AABCDEFGHI", "BCDEJKFLMG"), "---------+");
+  // All four have at most 16: after 16 that were read twice A is remembered in b2 (and goes to t2, where R leaves
+  // it), after 17 it is not (and goes to t1, which gives it for R).
+  std::string twice;
+  for (char k = 'A'; k <= 'P'; ++k) twice += std::string(2, k);
+  EXPECT_EQ(ends("arc", 8, twice, "ARA"), "--+");
+  EXPECT_EQ(ends("arc", 8, twice + "QQ", "ARA"), "---");
+}
+
+TEST(CacheSim, RulesOfS3Fifo) {
+  // Small: 1 of 10, remembered: 9. A left small unread and is remembered: it goes to main, and a pass leaves it.
+  EXPECT_EQ(ends("s3fifo", 10, "ABCDEFGHIJK", "ALMNOPQRSTUVA"), "------------+");
+  // Read once more in small is not enough for main, read twice more is.
+  EXPECT_EQ(ends("s3fifo", 10, "AABCDEFGHIJ", "KA"), "--");
+  EXPECT_EQ(ends("s3fifo", 10, "AAABCDEFGHIJ", "KA"), "-+");
+  // A to J came back and fill main. K comes back: A was read there and has another round, B was not and goes.
+  // It is not remembered then: it is new again, and goes before C to J.
+  const std::string full = "ABCDEFGHIJKABCDEFGHIJ";
+  EXPECT_EQ(ends("s3fifo", 10, full, "AKAB"), "+-+-");
+  EXPECT_EQ(ends("s3fifo", 10, full, "AKBLB"), "+----");
+  // Nine are remembered: A is after nine that left (it and eight more), and not after ten.
+  EXPECT_EQ(ends("s3fifo", 10, "ABCDEFGHIJKLMNOPQRS", "ATUVWXYZBCDEA"), "------------+");
+  EXPECT_EQ(ends("s3fifo", 10, "ABCDEFGHIJKLMNOPQRST", "AUVWXYZBCDEFA"), "-------------");
+}
+
+// One more round in main for each read there, three at most.
+TEST(CacheSim, RoundsOfS3Fifo) {
+  // How many reads of others A outlives in a full main, after so many reads of its own.
+  const std::vector<uint32_t> size(1000, 1);
+  auto outlives = [&size](int own) {
+    for (uint32_t others = 0;; ++others) {
+      PerCore c("s3fifo", 10, 1, size);
+      for (uint32_t k = 0; k < 11; ++k) c.read(k, kNever);
+      for (uint32_t k = 0; k < 10; ++k) c.read(k, kNever);  // main: 0 (A) to 9
+      for (int i = 0; i < own; ++i) c.read(0, kNever);
+      // New ones in pairs, u v u v: both come back, and each takes one place in main.
+      for (uint32_t i = 0; i < others; ++i) c.read(20 + i / 4 * 2 + i % 2, kNever);
+      if (c.read(0, kNever) == 0) return others;
+      if (others > 400) return others;
+    }
+  };
+  EXPECT_EQ(outlives(0), 1u);
+  EXPECT_LT(outlives(0), outlives(1));
+  EXPECT_LT(outlives(1), outlives(2));
+  EXPECT_LT(outlives(2), outlives(3));
+  EXPECT_EQ(outlives(3), outlives(4));
+  EXPECT_EQ(outlives(3), outlives(20));
+}
+
+TEST(CacheSim, RulesOfTinyLfu) {
+  // Read as often as the oldest is not enough to get in (I once, A once); read more often is, and B goes for I,
+  // as A was read since.
+  EXPECT_EQ(ends("tinylfu", 8, "ABCDEFGH", "IAIBI"), "-+--+");
+  // Of those in main, what was hit goes last: I and J take the places of B and C, not of A.
+  EXPECT_EQ(ends("tinylfu", 8, "ABCDEFGHA", "IIJJAIJ"), "----+++");
+  // All counts are halved after 160 reads. B to H were read 4 times each: 2 then, and the third read of I lets it in.
+  const std::string all = "ABCDEFGHABCDEFGHABCDEFGHABCDEFGH";
+  EXPECT_EQ(ends("tinylfu", 8, all + std::string(160 - all.size(), 'A'), "IIII"), "---+");
+  EXPECT_EQ(ends("tinylfu", 8, all + std::string(100 - all.size(), 'A'), "IIIIII"), "-----+");
+  // Counts end at 15: after 20 reads of each of A to H, halved once, they are 7, and the eighth read of I lets it in.
+  std::string often;
+  for (int i = 0; i < 20; ++i) often += "ABCDEFGH";
+  EXPECT_EQ(ends("tinylfu", 8, often, "IIIIIIIII"), "--------+");
+  // What was hit goes after all that was not, also if that came later: I to O (read twice) take the places of B
+  // to H, and P (three times) that of I, not of A.
+  EXPECT_EQ(ends("tinylfu", 8, "ABCDEFGHAIIJJKKLLMMNNOOPPP", "A"), "+");
+  // But only four fifths are for those: with A to E hit, A is back among the others. F, G and H go first, then A.
+  EXPECT_EQ(ends("tinylfu", 8, "ABCDEFGHABCDEIIJJKKLLL", "BA"), "+-");
+}
+
+// The window has 2 of 200: what comes is there for the next read, though all in main was read more often.
+// In it, what was read last goes last.
+TEST(CacheSim, WindowOfTinyLfu) {
+  std::vector<uint32_t> size(12, 1);
+  std::fill(size.begin(), size.begin() + 9, 22);  // main: 9 of 22
+  PerCore c("tinylfu", 200, 1, size);
+  for (int i = 0; i < 5; ++i)
+    for (uint32_t k = 0; k < 9; ++k) EXPECT_EQ(c.read(k, kNever), i > 0);
+  EXPECT_EQ(c.read(9, kNever), 0);
+  EXPECT_EQ(c.read(10, kNever), 0);
+  EXPECT_EQ(c.read(9, kNever), 1);
+  EXPECT_EQ(c.read(11, kNever), 0);  // 10 goes
+  EXPECT_EQ(c.read(9, kNever), 1);
+  EXPECT_EQ(c.read(10, kNever), 0);
+}
+
 TEST(CacheSim, FreedGoes) {
   for (auto& w : ways()) {
     EXPECT_EQ(play(w, 8, "AAaA").substr(2), "-") << w;
