@@ -82,6 +82,13 @@ stays() {  # COUNTER WHAT: it is above 0 and stays as it is
   local a b; a=$("$1"); sleep "$HOLD"; b=$("$1")
   [[ $a == "$b" && $a != 0 ]] || fail "$2: $1 went from $a to $b"
 }
+# Blocks of data in the stores of all OSDs: with no client, one more for each object (of 4 KiB) that a
+# backfill has copied. A PG's misplaced objects do not say that, they are counted down when it is done.
+stored() { c pg dump osds -f json 2>/dev/null | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+print(sum(o["statfs"]["data_stored"] for o in d.get("osd_stats", d) if o["osd"] >= 0) // 4096)'; }
+still() { local a b; a=$(stored) && sleep "$HOLD" && b=$(stored) && [[ $a && $a == "$b" ]]; }
 backfills() { local o; for o in "$@"; do cat "build/osd$o.log"; done | grep -c "backfill done" || true; }
 pids() { local o; for o in "${OSDS[@]}"; do cat "build/osd$o.pid"; done | tr '\n' ' '; }
 write() { R bench 60 write -b 4096 -t 64 --max-objects "$1" --no-cleanup --run-name "$2" >/dev/null || fail "writes"; }
@@ -128,24 +135,26 @@ for_a_moment() {  # FLAG SECONDS
 }
 
 backfill() {  # FLAG
-  local p n t total m
+  local p n t total first copied
   short_logs
+  until_true 10 still || fail "$1: the stores change with nothing to do"  # (old copies go)
   p=$(pids) n=$(backfills "${OSDS[@]}")
   disks slow
   set_flag "$1"
   c osd out "$A" >/dev/null 2>&1
   stays misplaced "$1"
+  total=$(misplaced) first=$(stored)
+  still || fail "$1: objects are copied"
   ok "$1: backfill held"
-  total=$(misplaced)
   for t in 0 1 2 4; do  # let it go on for a moment, a longer one each time, until some is done
     for_a_moment "$1" "$t"
     sleep "$HOLD"
-    m=$(misplaced)
-    ((m == total)) || break
+    copied=$(($(stored) - first))
+    ((copied == 0)) || break
   done
-  ((m > 0 && m < total)) || fail "$1: the flag did not come in the middle of the backfill ($m of $total left)"
-  stays misplaced "$1 in the middle"
-  ok "$1: held in the middle ($m of $total left)"
+  ((copied > 0 && copied < total)) || fail "$1: the flag did not come in the middle of the backfill ($copied of $total copied)"
+  still || fail "$1: objects are copied with the flag set again"
+  ok "$1: held in the middle ($copied of $total copied)"
   disks fast
   unset_flag "$1"
   wait_clean "$1"
