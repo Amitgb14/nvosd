@@ -2228,16 +2228,23 @@ TEST_F(OldMapsTest, KeptWhileARemovalRuns) {
     plain(mon, 119);
     co_await start_with(mon, 10);
     OsdTest::after_removal(*osd, pg(mon, 0), creates(pg(mon, 0), 113));
-    OsdTest::after_removal(*osd, pg(mon, 1), asks(pg(mon, 1), 112));
     plain(mon, 60);
     co_await gets(mon, 121);
-    EXPECT_EQ(OsdTest::oldest_decoded(*osd), 112u);
-    for (int i : {0, 1}) OsdTest::removed(*osd, pg(mon, i));
+    EXPECT_EQ(OsdTest::oldest_decoded(*osd), 113u);
+    OsdTest::removed(*osd, pg(mon, 0));
     co_await r.sleep_for(5ms);
     EXPECT_NE(look(pg(mon, 0)), "none");
     OsdTest::pgs_loaded(*osd);
-    EXPECT_EQ(OsdTest::oldest_decoded(*osd), 112u);  // asked by now
-    co_await event(pg(mon, 1), creates(pg(mon, 1), 112));
+    EXPECT_EQ(OsdTest::oldest_decoded(*osd), 171u);
+    OsdTest::after_removal(*osd, pg(mon, 1), asks(pg(mon, 1), 172));
+    plain(mon, 60);
+    co_await gets(mon, 181);
+    EXPECT_EQ(OsdTest::oldest_decoded(*osd), 172u);
+    OsdTest::removed(*osd, pg(mon, 1));
+    co_await r.sleep_for(5ms);
+    OsdTest::pgs_loaded(*osd);
+    EXPECT_EQ(OsdTest::oldest_decoded(*osd), 172u);  // asked by now
+    co_await event(pg(mon, 1), creates(pg(mon, 1), 172));
     EXPECT_NE(look(pg(mon, 1)), "none");
     OsdTest::pgs_loaded(*osd);
     EXPECT_EQ(OsdTest::decoded(*osd), 10u);
@@ -2245,10 +2252,10 @@ TEST_F(OldMapsTest, KeptWhileARemovalRuns) {
   });
 }
 
-// No space: the store has let all but some 80 epochs go. A PG that may still ask is made, as its maps
-// are in memory; the monitors hear of those that the store has. And one stored map is damaged:
-// nothing here needs it.
-TEST_F(OldMapsTest, FullStoreAndADamagedMap) {
+// No space: the store has let all but some 80 epochs go. PGs that may still ask are made, one from
+// before that and one from after it, as their maps are in memory; the monitors hear of those that the
+// store has.
+TEST_F(OldMapsTest, FullStore) {
   size = 256 << 20;
   go([&]() -> rt::Task<void> {
     Mon mon(2, 1, 2);
@@ -2258,8 +2265,6 @@ TEST_F(OldMapsTest, FullStoreAndADamagedMap) {
     co_await event(pg(mon, 1), asks(pg(mon, 1), 155));
     plain(mon, 70);
     co_await gets(mon, 161);
-    ceph::bufferlist was;
-    co_await damage(200, &was);
     co_await fill(OsdTest::store(*osd), true);
     while (OsdTest::maps(*osd).fulls().front() <= 155 && mon.newest() < 340) {
       mon.step(30000, [&](OSDMap::Incremental& i) {
@@ -2277,7 +2282,7 @@ TEST_F(OldMapsTest, FullStoreAndADamagedMap) {
     EXPECT_GT(stored, 155u);  // (else this tests nothing)
     // (Without room they get no further than that.)
     OsdTest::event(*osd, pg(mon, 0), creates(pg(mon, 0), 155));
-    OsdTest::event(*osd, pg(mon, 1), creates(pg(mon, 1), osd->epoch() - 5));
+    OsdTest::event(*osd, pg(mon, 1), creates(pg(mon, 1), osd->epoch() - 15));
     EXPECT_TRUE(co_await until([&] { return osd->find_pg(pg(mon, 0)) && osd->find_pg(pg(mon, 1)); }));
     auto& boots = static_cast<NoMon&>(*shared->mon).boots;
     boots.clear();
@@ -2287,6 +2292,56 @@ TEST_F(OldMapsTest, FullStoreAndADamagedMap) {
       EXPECT_EQ(sb.get_oldest_map(), stored);
       EXPECT_EQ(sb.get_newest_map(), osd->epoch());
     }
+    co_await stop();
+  });
+}
+
+// A stored map is damaged, and a PG is to be made from before it: that is too old here. It does not
+// keep the PG from being made in a later interval.
+TEST_F(OldMapsTest, ADamagedStoredMap) {
+  go([&]() -> rt::Task<void> {
+    Mon mon(2, 1, 2);
+    plain(mon, 229);
+    co_await start_with(mon, 10);
+    ceph::bufferlist was;
+    co_await damage(50, &was);
+    co_await event(pg(mon, 0), creates(pg(mon, 0), 45));
+    EXPECT_EQ(look(pg(mon, 0)), "none");
+    plain(mon, 12);  // (a new interval in 240)
+    co_await gets(mon, 231);
+    co_await event(pg(mon, 0), creates(pg(mon, 0), 240));
+    EXPECT_NE(look(pg(mon, 0)), "none");
+    co_await stop();
+  });
+}
+
+// So many new maps while a PG is to be made that the epoch it names is no longer among the 200. In
+// 65 another OSD had it: it knows, or is not made.
+TEST_F(OldMapsTest, ManyMapsWhileAPgIsMade) {
+  go([&]() -> rt::Task<void> {
+    Mon mon(2, 1, 2);
+    plain(mon, 269, [&](OSDMap::Incremental& i) {
+      if (i.epoch == 65) i.new_pg_upmap[pg(mon, 0).pgid] = mempool::osdmap::vector<int32_t>{1};
+      if (i.epoch == 66) i.new_pg_upmap[pg(mon, 0).pgid] = mempool::osdmap::vector<int32_t>{0};
+    });
+    set("osd_map_cache_size", "170");
+    std::string err;
+    EXPECT_EQ(co_await start(&err), 0) << err;
+    OsdTest::message(*osd, mon.message(1, 1, 2, 40));
+    for (epoch_t e = 41; e < 230; e += 40) OsdTest::message(*osd, mon.message(0, 0, e, std::min<epoch_t>(e + 39, 230)));
+    EXPECT_TRUE(co_await until([&] { return osd->epoch() == 230 && !OsdTest::busy(*osd); }));
+    OsdTest::stay(*osd, 0s);
+    OsdTest::pgs_loaded(*osd);
+    EXPECT_EQ(OsdTest::oldest_decoded(*osd), 61u);
+    std::atomic<bool> hold{true};
+    OsdTest::message(*osd, mon.message(0, 0, 231, 270));
+    shared->helper.post([&] { while (hold) std::this_thread::sleep_for(1ms); });
+    OsdTest::event(*osd, pg(mon, 0), creates(pg(mon, 0), 60));
+    EXPECT_TRUE(co_await until([&] { return osd->epoch() == 270; }));
+    hold = false;
+    co_await r.sleep_for(300ms);
+    const auto got = look(pg(mon, 0));
+    EXPECT_TRUE(got == "none" || got.find("all_participants={0, 1}") != std::string::npos) << got;
     co_await stop();
   });
 }
