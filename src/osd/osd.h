@@ -381,7 +381,20 @@ class Osd {
   void apply_maps(std::vector<OSDMapRef> maps, UpState st);
   void update_up(const OSDMap& m);
   void after_map_core0();
+  // One of those in memory: see maps_.
   OSDMapRef get_map(epoch_t e) const;
+  void note_epoch(const OSDMap& m);
+  void let_maps_go();  // also each second
+  // A PG made here starts with the map of the epoch that the message names, and goes through all
+  // that follow. A notify or the monitors name their newest, a primary's log the one in which it
+  // began to peer, long ago if another OSD did not answer. But it has asked us about the PG
+  // before, and said since when the interval is: from there on it may ask.
+  void may_ask(const MQuery& q);
+  epoch_t oldest_asked_for();
+  int primary_of(spg_t pgid) const;
+  // If the primary itself hung, its question comes late, and the maps may have gone. It waits for our
+  // answer to its log until a new interval: the operator hears of it, once for each.
+  void say_not_made(spg_t pgid, const PGPeeringEvent& evt);
   void send_boot();
   rt::Task<void> boot_loop();       // core 0: until we are up, and when we no longer are
   rt::Task<void> beacon_loop();
@@ -500,7 +513,28 @@ class Osd {
   PiecesTurn pieces_turn_;
   std::unique_ptr<Peers> peers_;
   OSDMapRef map_;
-  std::map<epoch_t, OSDMapRef> maps_;  // recent maps (also kept in the store)
+  // Decoded, without a gap (but what the monitors lack): the newest osd_map_cache_size; those that
+  // were the newest within maps_stay_ (what was sent to an OSD that hung names old ones); and those that a
+  // PG that is to be made here may ask for. At most all that the store has, as until the PGs are loaded.
+  std::map<epoch_t, OSDMapRef> maps_;
+  // Longer than mon_osd_report_timeout (15 minutes): a primary that hung so long is down by then, and
+  // a new interval has begun.
+  rt::Clock::duration maps_stay_ = std::chrono::minutes(20);
+  struct Asked {
+    epoch_t from;
+    int osd;  // the primary that asked
+  };
+  std::map<spg_t, Asked> may_ask_;  // PGs that are not here, by may_ask()
+  std::map<spg_t, epoch_t> said_not_made_;  // the interval, by say_not_made()
+  // For the last MapStore::kKept: what of a map is needed when it is no longer in memory.
+  struct FullIn {
+    bool all = false;             // the cluster's full flag
+    std::vector<int64_t> pools;   // those with their own
+    rt::Clock::time_point came;
+    bool has(int64_t pool) const { return all || std::find(pools.begin(), pools.end(), pool) != pools.end(); }
+  };
+  std::map<epoch_t, FullIn> epochs_;
+  bool pgs_loaded_ = false;
   std::deque<ceph::ref_t<MOSDMap>> map_queue_;
   bool map_busy_ = false;
   bool map_helping_ = false;      // the helper has a message of ours

@@ -258,6 +258,7 @@ rt::Task<int> Osd::mount(std::string* err) {
       co_return r;
     }
     maps_ = std::move(l.maps);
+    for (auto& [e, m] : maps_) note_epoch(*m);
     if (!maps_.empty()) map_ = maps_.rbegin()->second;
     if (l.damaged) {
       refetch_from_ = *l.damaged;
@@ -283,6 +284,7 @@ rt::Task<int> Osd::mount(std::string* err) {
 
 void Osd::set_maps(const std::map<epoch_t, OSDMapRef>& maps) {
   maps_ = maps;
+  for (auto& [e, m] : maps_) note_epoch(*m);
   map_ = maps_.empty() ? nullptr : maps_.rbegin()->second;
 }
 
@@ -337,6 +339,8 @@ void Osd::run(net::TcpListener* listener) {
   rt::spawn(memory_loop());
   rt::spawn(room_loop());
   load_pgs();
+  pgs_loaded_ = true;
+  let_maps_go();
   if (shard_ == 0) {
     mon_->subscribe_osdmap(map_ ? map_->get_epoch() + 1 : 0);  // a new map is answered with a boot
     rt::spawn(boot_loop());
@@ -390,6 +394,8 @@ rt::Task<void> Osd::stop() {
     pg->wake_writes();  // those that wait for a replica's room: after() does it no more
   }
   after_removal_.clear();
+  may_ask_.clear();
+  said_not_made_.clear();
   if (store_) co_await store_->close();
 }
 
@@ -504,6 +510,84 @@ void Osd::handle_mon_message(ceph::ref_t<Message> m) {
 OSDMapRef Osd::get_map(epoch_t e) const {
   auto it = maps_.find(e);
   return it == maps_.end() ? nullptr : it->second;
+}
+
+void Osd::note_epoch(const OSDMap& m) {
+  FullIn f{m.test_flag(CEPH_OSDMAP_FULL), {}, rt::Clock::now()};
+  for (auto& [id, pool] : m.get_pools())
+    if (pool.has_flag(pg_pool_t::FLAG_FULL)) f.pools.push_back(id);
+  epochs_[m.get_epoch()] = std::move(f);
+  while (epochs_.size() > MapStore::kKept) epochs_.erase(epochs_.begin());
+}
+
+int Osd::primary_of(spg_t pgid) const {
+  int primary = -1;
+  if (map_->have_pg_pool(pgid.pool())) map_->pg_to_acting_osds(pgid.pgid, nullptr, &primary);
+  return primary;
+}
+
+void Osd::may_ask(const MQuery& q) {
+  const spg_t pgid(q.pgid.pgid, q.query.to);
+  if (!map_->is_up_acting_osd_shard(pgid, cfg_.whoami)) return;
+  const epoch_t interval = q.query.history.same_interval_since;
+  const epoch_t from = interval ? std::min(q.query.epoch_sent, interval) : q.query.epoch_sent;
+  // (Gone already: what is still here is not kept for that.)
+  if (from < maps_.begin()->first) may_ask_.erase(pgid);
+  else may_ask_[pgid] = {from, q.from.osd};
+}
+
+epoch_t Osd::oldest_asked_for() {
+  epoch_t e = map_->get_epoch();
+  std::erase_if(may_ask_, [&](auto& a) {
+    auto& [pgid, by] = a;
+    if (find_pg(pgid) || !map_->is_up_acting_osd_shard(pgid, cfg_.whoami) || primary_of(pgid) != by.osd) return true;
+    e = std::min(e, by.from);
+    return false;
+  });
+  for (auto& [pgid, events] : after_removal_)
+    for (auto& evt : events) {
+      if (evt->create_info) e = std::min(e, evt->create_info->epoch);
+      if (auto* q = dynamic_cast<const MQuery*>(evt->evt.get()))
+        e = std::min(e, q->query.history.same_interval_since);
+    }
+  return e;
+}
+
+void Osd::let_maps_go() {
+  const auto most = int64_t(MapStore::kKept);
+  const size_t keep = pgs_loaded_ ? std::clamp<int64_t>(cct_->_conf.get_val<int64_t>("osd_map_cache_size"), 1, most) : most;
+  if (maps_.size() <= keep) return;
+  const epoch_t asked = oldest_asked_for();
+  const auto now = rt::Clock::now();
+  std::vector<OSDMapRef> old;
+  while (maps_.size() > keep) {
+    const epoch_t e = maps_.begin()->first;
+    // Its age counts from when the next one came: until then it was the newest. (Not among the
+    // epochs: older than all that we store.)
+    if (epochs_.contains(e) &&
+        (e >= asked || now - epochs_.at(std::next(maps_.begin())->first).came < maps_stay_))
+      break;
+    old.push_back(std::move(maps_.extract(maps_.begin()).mapped()));
+  }
+  // A large map takes milliseconds to free.
+  if (!old.empty()) sh_.helper.post([old = std::move(old)] {});
+}
+
+void Osd::say_not_made(spg_t pgid, const PGPeeringEvent& evt) {
+  auto* log = dynamic_cast<const MLogRec*>(evt.evt.get());
+  if (!log || !evt.create_info || evt.create_info->epoch >= maps_.begin()->first ||
+      !map_->is_up_acting_osd_shard(pgid, cfg_.whoami) || primary_of(pgid) != log->from.osd)
+    return;
+  std::erase_if(said_not_made_, [&](auto& a) {
+    return find_pg(a.first) || !map_->is_up_acting_osd_shard(a.first, cfg_.whoami);
+  });
+  const epoch_t interval = evt.create_info->history.same_interval_since;
+  if (auto [it, first] = said_not_made_.try_emplace(pgid, interval); !first && std::exchange(it->second, interval) == interval)
+    return;
+  OstreamTemp(CLOG_ERROR, &clog_sink())
+      << "pg " << pgid.pgid << " cannot be made here: osd." << log->from.osd << ", its primary, wants it from epoch "
+      << evt.create_info->epoch << ", and the oldest osdmap here is " << maps_.begin()->first
+      << ". It hangs until it peers anew: ceph pg repeer " << pgid.pgid;
 }
 
 // Core 0. The helper makes the maps of a message, which are then persisted (in
@@ -782,18 +866,17 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
   trim_lower_bound_ = st.trim_lower_bound;
   std::map<spg_t, PeeringCtx> ctxs;
   const uint32_t quiet = map_ ? map_->get_flags() & kQuietFlags : 0;
-  std::vector<OSDMapRef> old;
   for (auto& next : maps) {
     const epoch_t prev = map_ ? map_->get_epoch() : 0;
     map_ = next;
     accepted_.on_map(*next, prev);
     maps_[next->get_epoch()] = next;
+    note_epoch(*next);
     for (auto it = dropped_.begin(); it != dropped_.end();) {
       if (full_for_clients(*next, it->first)) it->second.full_in_map(next->get_epoch());
       it->second.remove_closed();
       it = it->second.empty() ? dropped_.erase(it) : std::next(it);
     }
-    while (maps_.size() > MapStore::kKept) old.push_back(std::move(maps_.extract(maps_.begin()).mapped()));
     for (auto& [id, pg] : pgs_) pg->advance_map(next, ctxs[id]);
   }
   // Once for all PGs: why nothing moves, or why it does again.
@@ -821,8 +904,7 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
   }
   for (auto& fn : ready) fn();
   for (auto& pgid : backoffs_.pgs()) release_backoffs_soon(pgid);
-  // A large map takes milliseconds to free.
-  if (!old.empty()) sh_.helper.post([old = std::move(old)] {});
+  let_maps_go();
 }
 
 // Core 0: are we up in this map?
@@ -898,7 +980,9 @@ void Osd::send_boot() {
   sb.osd_fsid = cfg_.osd_fsid;
   sb.whoami = cfg_.whoami;
   if (!maps_.empty()) {
-    sb.insert_osdmap_epochs(maps_.begin()->first, maps_.rbegin()->first);
+    // The store may have fewer than 200, if it had no room.
+    const auto fulls = map_store_ ? map_store_->fulls() : std::vector<epoch_t>();
+    sb.insert_osdmap_epochs(std::max(epochs_.begin()->first, fulls.empty() ? 0 : fulls.front()), maps_.rbegin()->first);
   }
   auto* boot = new MOSDBoot(sb, map_->get_epoch(), up_epoch_, cfg_.public_addrs,
                             cfg_.public_addrs, cfg_.public_addrs, CEPH_FEATURES_ALL);
@@ -1142,6 +1226,7 @@ rt::Task<void> Osd::report_loop() {
   uint64_t seq = 0;
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(1));
+    if (!stopping_ && map_) let_maps_go();
     if (!up_ || stopping_) continue;
     // Publishing changes PG info outside its fast part: the next write of
     // each PG then persists the whole info. Once per mgr report is enough.
@@ -1597,12 +1682,14 @@ void Osd::run_pg_event(spg_t pgid, PGPeeringEventRef evt) {
     }
   } else if (evt->create_info) {
     pg = create_pg(*evt->create_info);
+    if (!pg) say_not_made(pgid, *evt);
   }
   if (!pg) {
     // A query for a PG we do not have: answer with an empty info, as
     // classic OSDs do, so the querying primary does not wait on us.
     if (auto* q = dynamic_cast<const MQuery*>(evt->evt.get())) {
       if (!map_->have_pg_pool(q->pgid.pool())) return;
+      may_ask(*q);
       pg_info_t empty(spg_t(q->pgid.pgid, q->query.to));
       if (q->query.type == pg_query_t::LOG || q->query.type == pg_query_t::FULLLOG) {
         send_to_osd(q->from.osd, ceph::make_message<MOSDPGLog>(q->query.from, q->query.to,
@@ -1638,14 +1725,25 @@ PG* Osd::create_pg(const PGCreateInfo& ci) {
   const pg_pool_t* pool = map_->get_pg_pool(pgid.pool());
   if (!pool || !start->have_pg_pool(pgid.pool())) return nullptr;
   if (ci.by_mon && !pool->has_flag(pg_pool_t::FLAG_CREATING)) return nullptr;
+  // A change in a map that we lack would be missing in its history. The monitors let a map go once all
+  // PGs were clean after it: whoever wants a PG from before a gap no longer does, or asks again.
+  epoch_t next = start->get_epoch();
+  for (auto it = maps_.find(next); it != maps_.end(); ++it, ++next)
+    if (it->first != next) {
+      std::cerr << "osd." << cfg_.whoami << ": pg " << pgid << " is not made from epoch " << ci.epoch << ": osdmap "
+                << next << " is not here" << std::endl;
+      return nullptr;
+    }
+  if (maps_.size() > 1 && int64_t(epoch() - ci.epoch) >= cct_->_conf.get_val<int64_t>("osd_map_cache_size"))
+    std::cerr << "osd." << cfg_.whoami << ": pg " << pgid << " is made from epoch " << ci.epoch << ", now "
+              << epoch() << std::endl;
 
   auto pg = std::make_unique<PG>(*this, pgid, start);
   PeeringCtx ctx;
   pg->init_new(ci, ctx);
   pg->handle_initialize(ctx);
   pg->activate_map(ctx);
-  for (epoch_t e = start->get_epoch() + 1; e <= map_->get_epoch(); ++e)
-    pg->advance_map(get_map(e), ctx);
+  for (auto it = maps_.upper_bound(start->get_epoch()); it != maps_.end(); ++it) pg->advance_map(it->second, ctx);
   pg->activate_map(ctx);
   auto* raw = pg.get();
   pgs_[pgid] = std::move(pg);
@@ -3056,9 +3154,9 @@ void Osd::drop_write(spg_t pgid, const hobject_t& oid, const std::shared_ptr<net
   // (Of a map older than the last MapStore::kKept we cannot tell, and take it for one without
   // the flag. If it had it, and the client gives this write up, its later ones wait for
   // the next flag. The other way they could pass this one.)
-  const OSDMapRef sent = get_map(op.get_map_epoch());
+  const auto sent = epochs_.find(op.get_map_epoch());
   dropped_[pgid].drop(oid, c, op.get_tid(), op.get_map_epoch(), full_for_clients(*map_, pgid) ? epoch() : 0,
-                      sent && full_for_clients(*sent, pgid));
+                      sent != epochs_.end() && sent->second.has(pgid.pool()));
 }
 
 bool Osd::may_run_after_dropped(spg_t pgid, const hobject_t& oid, const std::shared_ptr<net::Msgr2Conn>& c,
