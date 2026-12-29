@@ -62,6 +62,14 @@ class DroppedWrites {
     return true;
   }
 
+  // The mark of this write is still there: it is to come.
+  bool marked(const Object& o, const std::shared_ptr<Conn>& c, uint64_t tid) const {
+    const auto it = objects_.find(o);
+    return it != objects_.end() && std::any_of(it->second.begin(), it->second.end(), [&](const Mark& m) {
+             return m.tid == tid && m.conn.lock() == c;
+           });
+  }
+
   // Our map has the flag, in this epoch.
   void full_in_map(Epoch e) {
     for (auto& [o, marks] : objects_)

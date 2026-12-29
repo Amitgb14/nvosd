@@ -17,7 +17,8 @@ set -euo pipefail
 [[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 POOL=nvlimits
-SMALL=(--osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1)
+# (And nothing held for clients that are gone, or an OSD that comes back needs no backfill.)
+SMALL=(--osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1 --resent-log-entries 0)
 c() { timeout 120 podman exec nvosd-mon ceph "$@"; }
 fail() { echo "FAIL $*"; exit 1; }
 py() { timeout 600 podman exec nvosd-mon python3 -I /tmp/limits-check.py "$@"; }

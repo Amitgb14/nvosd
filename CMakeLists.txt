@@ -74,7 +74,8 @@ target_link_libraries(nvosd_client PUBLIC nvosd_net ceph_osd_reuse)
 add_library(nvosd_objclass OBJECT src/osd/objclass.cc)
 target_link_libraries(nvosd_objclass PUBLIC nvosd_net nvosd_store ceph_osd_reuse)
 target_link_libraries(nvosd_osd PUBLIC nvosd_objclass)
-target_compile_definitions(nvosd_osd PRIVATE NVOSD_CLASS_DIR="${CEPH_BUILD}/lib")
+include(cmake/classes.cmake)  # NVOSD_CLASS_DIR, NVOSD_CLASSES
+target_compile_definitions(nvosd_osd PRIVATE NVOSD_CLASS_DIR="${NVOSD_CLASS_DIR}")
 target_link_libraries(nvosd_osd PUBLIC nvosd_net nvosd_store ceph_osd_reuse)
 
 # Ceph's OSD-side code we reuse unchanged (not in libceph-common): the
@@ -198,6 +199,9 @@ add_test(NAME osd_prior_test COMMAND osd_prior_test)
 add_executable(osd_unfound_test tests/osd_unfound_test.cc src/osd/commands.cc)
 target_link_libraries(osd_unfound_test PRIVATE nvosd_rt ceph_osd_reuse GTest::gtest_main)
 add_test(NAME osd_unfound_test COMMAND osd_unfound_test)
+add_executable(osd_resent_test tests/osd_resent_test.cc)
+target_link_libraries(osd_resent_test PRIVATE nvosd_rt ceph_osd_reuse GTest::gtest_main)
+add_test(NAME osd_resent_test COMMAND osd_resent_test)
 add_executable(osd_backfill_test tests/osd_backfill_test.cc)
 target_link_libraries(osd_backfill_test PRIVATE nvosd_rt ceph_osd_reuse GTest::gtest_main)
 add_test(NAME osd_backfill_test COMMAND osd_backfill_test)
@@ -223,7 +227,7 @@ add_test(NAME osd_heartbeat_test COMMAND osd_heartbeat_test)
 add_executable(osd_caps_test tests/osd_caps_test.cc)
 target_link_libraries(osd_caps_test PRIVATE nvosd_osd nvosd_objclass GTest::gtest)
 set_target_properties(osd_caps_test PROPERTIES ENABLE_EXPORTS ON)  # for class plugins
-target_compile_definitions(osd_caps_test PRIVATE NVOSD_CLASS_DIR="${CEPH_BUILD}/lib")
+target_compile_definitions(osd_caps_test PRIVATE NVOSD_CLASS_DIR="${NVOSD_CLASS_DIR}")
 add_test(NAME osd_caps_test COMMAND osd_caps_test)
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
   # GCC 14.3.1 crashes in this file when its garbage collector runs at a bad
@@ -242,6 +246,7 @@ add_test(NAME osd_removal_test COMMAND osd_removal_test)
 add_executable(osd_quiet_test tests/osd_quiet_test.cc)
 target_link_libraries(osd_quiet_test PRIVATE nvosd_osd nvosd_objclass GTest::gtest)
 set_target_properties(osd_quiet_test PROPERTIES ENABLE_EXPORTS ON)  # for class plugins
+add_dependencies(osd_quiet_test nvosd_classes)
 add_test(NAME osd_quiet_test COMMAND osd_quiet_test)
 add_executable(osd_maps_test tests/osd_maps_test.cc)
 target_link_libraries(osd_maps_test PRIVATE nvosd_osd nvosd_objclass GTest::gtest)
@@ -250,8 +255,19 @@ add_test(NAME osd_maps_test COMMAND osd_maps_test)
 add_executable(osd_limits_test tests/osd_limits_test.cc)
 target_link_libraries(osd_limits_test PRIVATE nvosd_osd nvosd_objclass GTest::gtest)
 set_target_properties(osd_limits_test PROPERTIES ENABLE_EXPORTS ON)  # for class plugins
-target_compile_definitions(osd_limits_test PRIVATE NVOSD_CLASS_DIR="${CEPH_BUILD}/lib")
+target_compile_definitions(osd_limits_test PRIVATE NVOSD_CLASS_DIR="${NVOSD_CLASS_DIR}")
 add_test(NAME osd_limits_test COMMAND osd_limits_test)
+add_executable(osd_classes_test tests/osd_classes_test.cc)
+target_link_libraries(osd_classes_test PRIVATE nvosd_osd nvosd_objclass GTest::gtest)
+set_target_properties(osd_classes_test PROPERTIES ENABLE_EXPORTS ON)  # for class plugins
+target_compile_definitions(osd_classes_test PRIVATE NVOSD_CLASS_DIR="${NVOSD_CLASS_DIR}" NVOSD_CLASSES="${NVOSD_CLASS_NAMES}")
+add_dependencies(osd_classes_test nvosd_classes)
+add_test(NAME osd_classes_test COMMAND osd_classes_test)
+# Every class finds in nvosd-osd itself what it calls (a test program can have more, or less).
+add_test(NAME osd_class_symbols_test COMMAND ${CMAKE_SOURCE_DIR}/tests/osd_class_symbols_test.sh
+  $<TARGET_FILE:nvosd-osd> ${NVOSD_CLASS_DIR} ${NVOSD_CLASSES})
+# A Ceph without one of their sources is refused at configure.
+add_test(NAME classes_cmake_test COMMAND ${CMAKE_SOURCE_DIR}/tests/classes_cmake_test.sh ${CMAKE_COMMAND} ${CEPH_SRC})
 add_executable(osd_fence_test tests/osd_fence_test.cc)
 target_include_directories(osd_fence_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(osd_fence_test PRIVATE ceph_osd_reuse GTest::gtest)

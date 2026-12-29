@@ -11,6 +11,7 @@
 #include <random>
 #include <set>
 
+#include "client_end.h"
 #include "global/global_init.h"
 #include "messages/PaxosServiceMessage.h"
 #include "messages/MMonGetOSDMap.h"
@@ -66,6 +67,8 @@ struct OsdTest {
       if (Osd::ClientBackoffs::Backoff b; o.backoffs_.ack(c.get(), id, &b)) o.send_unblock(b);
   }
   static void new_session(Osd& o) { o.on_mon_session(); }
+  static uint64_t maps_shared(Osd& o) { return o.stats_.maps_shared; }
+  static void forget_newest(Osd& o) { o.newest_incs_.clear(); }
   static MapBuilder& builder(Osd& o) { return o.builder_; }
   static void refetch_timeout(Osd& o, rt::Clock::duration d) { o.refetch_timeout_ = d; }
   static store::Store& store(Osd& o) { return *o.store_; }
@@ -103,6 +106,7 @@ struct OsdTest {
     o.dropped_.erase(pg);
     return may;
   }
+  static bool paused(Osd& o, spg_t pg, epoch_t e) { return o.pauses_writes(pg, e); }
   static void boot(Osd& o) { o.send_boot(); }
   template <class O>
   static void retry(O& o, rt::Clock::duration d, uint64_t held = 0) {
@@ -1919,6 +1923,177 @@ TEST_F(MonitoredTest, ADroppedOpShowsALostMap) {
   });
 }
 
+// A client's op has an older map: the client gets those it lacks, once.
+class SharedMapsTest : public MonitoredTest {
+ protected:
+  struct Client {
+    std::shared_ptr<net::Msgr2Conn> conn;
+    int fd;
+    ClientEnd end;
+  };
+  Client connect() {
+    auto c = client();
+    return {c, *ends.back(), {}};
+  }
+  // (MOSDMap encodes full maps once more, with the features that the map asks for.)
+  std::string as_sent(epoch_t e) {
+    OSDMap m, n;
+    ceph::bufferlist b = mon.fulls.at(e), c;
+    m.decode(b);
+    m.encode(c, m.get_encoding_features() | CEPH_FEATURE_RESERVED);
+    n.decode(c);
+    return Mon::again(n);
+  }
+  // An op with the map of epoch e. Returns what maps come: "i6 i7", or "f9 i10".
+  rt::Task<std::string> sends(Client& c, epoch_t e, rt::Clock::duration for_ = 50ms) {
+    spg_t pg(pg_t(0, mon.now->get_pools().begin()->first));
+    OsdTest::op(*osd, c.conn, ceph::make_message<MOSDOp>(0, ++tid, hobject_t(object_t("o"), "", CEPH_NOSNAP, 0, pg.pool(), ""),
+                                                        pg, e, 0, 0));
+    co_return co_await gets(c, for_);
+  }
+  rt::Task<std::string> gets(Client& c, rt::Clock::duration for_ = 50ms) {
+    std::string s;
+    std::vector<ceph::ref_t<Message>> all;
+    for (const auto until = rt::Clock::now() + for_; rt::Clock::now() < until; co_await r.sleep_for(1ms))
+      for (auto& m : c.end.read(g_ctx.get(), c.fd)) all.push_back(std::move(m));
+    for (auto& m : all) {
+      if (m->get_type() != CEPH_MSG_OSD_MAP) continue;
+      auto maps = ceph::ref_cast<MOSDMap>(m);
+      EXPECT_EQ(maps->fsid, mon.now->get_fsid());
+      EXPECT_EQ(maps->newest_map, osd->epoch());
+      for (epoch_t e = maps->get_first(); e <= maps->get_last(); ++e) {
+        if (auto i = maps->maps.find(e); i != maps->maps.end()) {
+          s += (s.empty() ? "f" : " f") + std::to_string(e);
+          OSDMap m;
+          m.decode(i->second);
+          EXPECT_TRUE(Mon::again(m) == as_sent(e)) << e;
+        }
+        if (auto i = maps->incremental_maps.find(e); i != maps->incremental_maps.end()) {
+          s += (s.empty() ? "i" : " i") + std::to_string(e);
+          EXPECT_TRUE(str(i->second) == str(mon.incs.at(e))) << e;
+        }
+      }
+    }
+    co_return s;
+  }
+  // The OSD has all maps up to the 12th; f, and then the OSD ends.
+  void with(std::function<rt::Task<void>()> f, epoch_t n = 12) {
+    go([&]() -> rt::Task<void> {
+      if (mon.newest() < n) mon.steps(1);
+      std::string err;
+      EXPECT_EQ(co_await start_with(mon, &err), 0) << err;
+      subscribe();
+      EXPECT_TRUE(co_await reaches(mon.newest()));
+      while (mon.newest() < n) {
+        const epoch_t e = std::min<epoch_t>(n, mon.newest() + 40);
+        sim->step(e - mon.newest());
+        EXPECT_TRUE(co_await reaches(e));
+      }
+      co_await f();
+      co_await r.sleep_for(5ms);
+      co_await end();
+    });
+  }
+  void set(const char* o, const char* v) {
+    std::string was;
+    g_ctx->_conf.get_val(o, &was);
+    were.emplace(o, was);
+    g_ctx->_conf.set_val_or_die(o, v);
+  }
+  ~SharedMapsTest() override {
+    for (auto& [o, v] : were) g_ctx->_conf.set_val_or_die(o, v);
+  }
+  std::map<std::string, std::string> were;
+  Mon mon;
+  int tid = 0;
+};
+TEST_F(SharedMapsTest, OnceForEachConnectionAndEpoch) {
+  with([&]() -> rt::Task<void> {
+    auto c = connect(), d = connect();
+    EXPECT_EQ(co_await sends(c, 12), "");
+    EXPECT_EQ(co_await sends(c, 9), "i10 i11 i12");
+    EXPECT_EQ(co_await sends(c, 9), "");
+    EXPECT_EQ(co_await sends(c, 13), "");  // newer than ours
+    EXPECT_EQ(co_await sends(d, 11), "i12");
+    sim->step(2);
+    EXPECT_TRUE(co_await reaches(14));
+    EXPECT_EQ(co_await gets(c), "i14");  // (its op with the 13th waited for that)
+    EXPECT_EQ(co_await sends(c, 9), "");
+    EXPECT_EQ(co_await sends(d, 13), "i14");
+    auto again = connect();
+    EXPECT_EQ(co_await sends(again, 9), "i10 i11 i12 i13 i14");
+    EXPECT_EQ(OsdTest::maps_shared(*osd), 5u);
+    // Many at once, and one whose connection goes meanwhile.
+    auto e = connect(), f = connect();
+    for (int i = 0; i < 20; ++i) rt::spawn_fn([&]() -> rt::Task<void> { co_await sends(e, 13, 0ms); });
+    rt::spawn_fn([&]() -> rt::Task<void> { co_await sends(f, 9, 0ms); });
+    f.conn->close();
+    co_await r.sleep_for(50ms);
+    EXPECT_LE(OsdTest::maps_shared(*osd), 7u);
+  });
+}
+// What it lacks is only on disk: small ones, large ones, and in pieces.
+TEST_F(SharedMapsTest, FromTheStore) {
+  mon.steps(3);
+  mon.step(100 << 10);
+  mon.step(2 << 20);
+  with([&]() -> rt::Task<void> {
+    // (The first that it got was a full map, the 7th.)
+    OsdTest::forget_newest(*osd);
+    auto c = connect(), d = connect(), e = connect();
+    EXPECT_EQ(co_await sends(c, 7), "i8 i9 i10 i11 i12");
+    EXPECT_EQ(co_await sends(d, 6, 200ms), "f7 i8 i9 i10 i11 i12");
+    // Nothing of the next one: it is told that there are newer ones, and asks the monitors.
+    EXPECT_EQ(co_await sends(e, 3), "i12");
+    sim->mon.step(100 << 10);
+    sim->mon.step(2 << 20);
+    sim->check();
+    EXPECT_TRUE(co_await reaches(14));
+    OsdTest::forget_newest(*osd);
+    auto f = connect();
+    EXPECT_EQ(co_await sends(f, 12, 200ms), "i13 i14");
+  });
+}
+TEST_F(SharedMapsTest, Limits) {
+  with([&]() -> rt::Task<void> {
+    set("osd_map_message_max", "3");
+    auto a = connect(), b = connect(), c = connect(), d = connect(), e = connect();
+    EXPECT_EQ(co_await sends(a, 4), "i5 i6 i7");
+    set("osd_map_message_max", "40");
+    set("osd_map_message_max_bytes", "1");
+    EXPECT_EQ(co_await sends(b, 4), "i5");
+    set("osd_map_message_max_bytes", "10485760");
+    set("osd_map_share_max_epochs", "2");
+    EXPECT_EQ(co_await sends(c, 4), "i11 i12");
+    // The largest, and nothing: then only that there is a newer one.
+    set("osd_map_share_max_epochs", "2147483647");
+    EXPECT_EQ(co_await sends(d, 4), "i5 i6 i7 i8 i9 i10 i11 i12");
+    set("osd_map_share_max_epochs", "0");
+    set("osd_map_message_max", "0");
+    EXPECT_EQ(co_await sends(e, 4), "i12");
+  });
+}
+// The monitors have trimmed what it lacks, or part of it.
+TEST_F(SharedMapsTest, Trimmed) {
+  with([&]() -> rt::Task<void> {
+    sim->first = 10;
+    sim->step();
+    EXPECT_TRUE(co_await reaches(13));
+    auto c = connect(), d = connect();
+    EXPECT_EQ(co_await sends(c, 9), "i10 i11 i12 i13");
+    // It would go on from the full map of the 10th, which we do not have: it asks for it.
+    EXPECT_EQ(co_await sends(d, 4), "i10 i11 i12 i13");
+  });
+}
+// More than a message takes: the newest ones, and the rest is the monitors'.
+TEST_F(SharedMapsTest, FarBehind) {
+  with([&]() -> rt::Task<void> {
+    auto c = connect();
+    const std::string got = co_await sends(c, 4, 200ms);
+    EXPECT_EQ(got.substr(0, 4), "i261");
+    EXPECT_TRUE(got.ends_with(" i300")) << got;
+  }, 300);
+}
 // What the monitors did not get, for the session ended: said again in the next one, without
 // waiting for a map. Not what is no longer wanted.
 TEST_F(MonitoredTest, SaidAgainInANewSession) {
@@ -2256,6 +2431,36 @@ TEST_F(OldMapsTest, StayAWhile) {
     EXPECT_TRUE(co_await until([&] { return OsdTest::decoded(*osd) == 10; }));
     co_await stop();
     co_await r.sleep_for(1100ms);  // (the loop ends)
+  });
+}
+
+// A client's write is looked at with the map that it was sent with: did that one pause writes, by the
+// flag or a full pool (#131)? When it is no longer in memory the answer is yes, so that the PG log is
+// held for that client rather than trimmed.
+TEST_F(OldMapsTest, AMapThatIsGonePausesWrites) {
+  go([&]() -> rt::Task<void> {
+    Mon mon(2, 1, 2);
+    const int64_t pool = mon.now->get_pools().begin()->first;
+    plain(mon, 119, [&](OSDMap::Incremental& i) {
+      i.new_flags = i.epoch == 113 ? CEPH_OSDMAP_PAUSEWR : 0;
+      if (i.epoch == 115 || i.epoch == 116) {
+        auto* p = i.get_new_pool(pool, mon.now->get_pg_pool(pool));
+        if (i.epoch == 115) p->set_flag(pg_pool_t::FLAG_FULL);
+        else p->unset_flag(pg_pool_t::FLAG_FULL);
+      }
+    });
+    EXPECT_EQ(mon.newest(), 120u);
+    for (int decoded : {200, 10, 1}) {
+      co_await start_with(mon, decoded);
+      const epoch_t oldest = OsdTest::oldest_decoded(*osd);
+      EXPECT_EQ(oldest, decoded == 200 ? 1u : 121u - decoded);
+      for (epoch_t e = 100; e <= 120; ++e)
+        EXPECT_EQ(OsdTest::paused(*osd, pg(mon, 0), e), e < oldest || e == 113 || e == 115) << e << ", " << decoded;
+      EXPECT_TRUE(OsdTest::paused(*osd, pg(mon, 0), 0));
+      EXPECT_TRUE(OsdTest::paused(*osd, pg(mon, 0), 121));  // not here yet
+      co_await stop();
+      EXPECT_EQ(co_await store::Store::mkfs(file.path(), size, opts), 0);
+    }
   });
 }
 

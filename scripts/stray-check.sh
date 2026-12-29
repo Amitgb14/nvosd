@@ -352,7 +352,7 @@ if [[ $WHAT == all || $WHAT == killed ]]; then
       for o in "${OSDS[@]}"; do c osd in "$o" 2>/dev/null; done
       wait_clean "killed, long logs"
       each stop
-      FAST+=(--osd-min-pg-log-entries 100 --osd-max-pg-log-entries 100 --osd-pg-log-trim-min 10)
+      FAST+=(--osd-min-pg-log-entries 100 --osd-max-pg-log-entries 100 --osd-pg-log-trim-min 10 --resent-log-entries 0)
       each start
       wait_clean "killed, short logs"
       for s in 1 2 3; do R -p stray$s bench 3 write -b 4096 -t 16 --run-name short >/dev/null 2>&1 || fail "killed: writes"; done

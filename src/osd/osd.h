@@ -43,6 +43,7 @@
 #include "osd/held.h"
 #include "osd/helper.h"
 #include "osd/map_builder.h"
+#include "osd/map_share.h"
 #include "osd/map_store.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/mon_session.h"
@@ -81,12 +82,18 @@ struct OsdConfig {
   rt::Clock::duration removal_pause = std::chrono::seconds(5);  // before a removal without room goes on
   bool boot_without_room = false;  // in spite of a note (short_note.h)
   uint32_t cut_one_in = 0;        // Msgr2Server::set_cut_one_in (tests)
+  // resent.h: how long a PG waits after an interval change for a client that sends
+  // nothing, and the log entries that the PGs of the OSD may hold for them beyond what
+  // the logs hold anyway. 0, either: none.
+  rt::Clock::duration resent_wait = std::chrono::minutes(2);
+  uint64_t resent_entries = 40000;  // 750 bytes of memory each, on the replicas too
 };
 
 struct OsdStats {
   uint64_t ops = 0, writes = 0, reads = 0, errors = 0, not_found = 0, misdirected = 0, waited_for_map = 0;
   uint64_t waited_for_pg = 0, dup_ops = 0, fanout_replies = 0, fanout_acks = 0, pipelined = 0, unpipelined_writes = 0, last_unpipelined_flags = 0, snaps_trimmed = 0, recovery_waits = 0;
   uint64_t forwarded = 0;  // messages posted to another core
+  uint64_t maps_shared = 0;     // messages with maps to clients whose map was older
   uint64_t failsafe_drops = 0;  // writes dropped: this core's store past the failsafe full ratio
   OsdStats& operator+=(const OsdStats& o);
 };
@@ -149,6 +156,7 @@ struct OsdShared {
   PerfCounters* perf_osd = nullptr;      // thread-safe (atomic counters)
   PerfCounters* perf_rs = nullptr;
   std::atomic<int> total_pgs{0};
+  HeldInAll held;                        // OsdConfig::resent_entries is the limit
   store::MemoryTarget memory;
 
   // Every second each core reports here what core 0 sends for the OSD:
@@ -226,6 +234,27 @@ class Osd {
   bool is_up() const { return up_; }
   epoch_t epoch() const { return map_ ? map_->get_epoch() : 0; }
   const OsdStats& stats() const { return stats_; }
+  // Whether the PG logs may be longer than usual: not when this store is short of room.
+  bool logs_may_grow() const;
+  // How long a client is waited for that may send writes again; 0: not at all.
+  rt::Clock::duration resent_wait() const { return cfg_.resent_entries ? cfg_.resent_wait : rt::Clock::duration(0); }
+  // The log entries that all PGs hold for that, and how many they may.
+  HeldInAll& held_in_all() { return sh_.held; }
+  uint64_t resent_entries() const { return cfg_.resent_entries; }
+  // The share of the room here that a PG has (peer_room.h); 0 while a PG log waits for room.
+  uint64_t log_share() const;
+  // A client still has to keep a write of its that was dropped: it was told to, or we had no room.
+  bool still_kept(spg_t pgid, const std::shared_ptr<net::Msgr2Conn>& c, const hobject_t& head, ceph_tid_t tid) const {
+    const auto d = dropped_.find(pgid);
+    return backoffs_.blocks(c.get(), pgid, head) || (d != dropped_.end() && d->second.marked(head, c, tid));
+  }
+  // Another copy of a client's op waits or runs here.
+  bool has_another_copy(const MOSDOp& op) const { return op.get_retry_attempt() && accepted_.has_another(op); }
+  // By its ops: the message's flags do not say it of a class call.
+  bool writes(const MOSDOp& op) const;
+  bool refuses(const net::Msgr2Conn& c) const { return c.fence && map_ && c.fence->listed(*map_); }
+  // By its map of epoch e a client holds back writes to the PG.
+  bool pauses_writes(spg_t pgid, epoch_t e) const;
   size_t pg_count() const { return pgs_.size(); }
 
   // ---- services for PGs (on the reactor)
@@ -339,6 +368,10 @@ class Osd {
   void ask_full(epoch_t e);
   [[noreturn]] void no_map_stored(epoch_t first, epoch_t last, int r);
   void hold_maps(ceph::ref_t<MOSDMap> m);
+  // An op came with an older map (map_share.h); core 0 sends the maps after `since`.
+  void share_maps(const std::shared_ptr<net::Msgr2Conn>& c, epoch_t sent);
+  rt::Task<void> send_maps(std::shared_ptr<net::Msgr2Conn> c, epoch_t since);
+  rt::Task<ceph::ref_t<MOSDMap>> maps_after(epoch_t since);
   rt::Task<int> store_full(ceph::ref_t<MOSDMap> m, epoch_t newest, ceph::bufferlist ours);
   // Core 0: there are maps up to e that we need. They are asked for until they are here.
   void need_maps(epoch_t e);
@@ -448,7 +481,7 @@ class Osd {
   void drop_held(F gone);
 
   // The flags of an object class's method (op_caps.h).
-  int method_flags(const std::string& cls, const std::string& method, bool* allowed);
+  int method_flags(const std::string& cls, const std::string& method, bool* allowed) const;
   rt::Task<void> execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
                          std::shared_ptr<AcceptedOp> accepted, uint64_t seq);
   // What do_ops leaves for submit_write: the object transaction, how it
@@ -469,7 +502,9 @@ class Osd {
   NowAndThen no_room_said_;
   rt::Task<Room> room_for_write(spg_t spg, epoch_t interval, hobject_t oid, ObjectStore::Transaction& t,
                                 bool dropped, rt::Clock::time_point came, store::Need* need);
-  rt::Task<int> do_ops(PG& pg, MOSDOp& op, std::shared_ptr<net::Msgr2Conn> conn, WriteOut* out);
+  // pg: only until the first wait. may_write: by its ops and class methods (check_op_caps()).
+  rt::Task<int> do_ops(PG& pg, MOSDOp& op, std::shared_ptr<net::Msgr2Conn> conn, bool may_write,
+                       WriteOut* out);
 
   OsdShared& sh_;
   const unsigned shard_;
@@ -509,6 +544,9 @@ class Osd {
   bool map_busy_ = false;
   bool map_helping_ = false;      // the helper has a message of ours
   std::unique_ptr<MapStore> map_store_;  // core 0
+  // The newest incrementals: after each map all clients ask for the same ones. Core 0.
+  static constexpr size_t kNewestIncs = 40;  // as osd_map_message_max
+  std::map<epoch_t, ceph::bufferlist> newest_incs_;
   MapBuilder builder_;            // core 0; used on the helper
   epoch_t want_full_ = 0;         // asked for: no incremental is used for it
   uint64_t full_asked_ = 0;

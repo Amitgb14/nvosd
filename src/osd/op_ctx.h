@@ -1,9 +1,9 @@
 // One client message's view of its object, shared by the op loop
 // (Osd::do_ops) and object-class methods (objclass.cc).
 //
-// Like Ceph: metadata (existence, size, xattrs) reflects the message's
-// earlier ops; data and omap reads see the object as it was before the
-// message. Every change goes into one Ceph transaction (what the replicas
+// Like Ceph (replicated pools): existence and size reflect the message's
+// earlier ops; what clients and class methods read of data, omap and xattrs
+// is the object as it was before the message. Every change goes into one Ceph transaction (what the replicas
 // get) and is applied to the local store from it.
 #pragma once
 
@@ -138,6 +138,7 @@ class OpCtx {
   const store::OnodeRef on;  // before the message
   const WriteLimits limits{cct->_conf};
 
+  bool may_write = true;  // by its ops and class methods, whether they do or not
   bool exists = false;
   uint64_t size = 0;
   SnapSet snapset;  // the head's (changes go in at finish_snaps)
@@ -153,7 +154,61 @@ class OpCtx {
   std::vector<NotifyReq> notifies;
   std::vector<NotifyAck> notify_acks;
 
+  // ---- what class methods ask for, as ceph-osd has it
+  // The ops of the message done so far, and with them those that class methods made: every
+  // cls_cxx_* call that did not fail is one. Classes make keys of it (cls_log, the
+  // gateway's bucket index), so two calls that change the object must not see the same number.
+  int subops = 0;
+  // The user version of the PG's last write when the message began. (Others in the PG since
+  // then do not matter: keys are the object's own, whose next write gets a version above it.)
+  uint64_t pg_user_version = 0;
+  uint64_t current_version() const { return std::max(pg_user_version, user_version); }
+  // The object before the message, with what nvosd knows of it: its name, size, versions,
+  // time, and whether it is there. An object that is not has size and versions 0 (one of
+  // which only clones are left keeps its versions). Not in it: watchers, digests, the
+  // last request and the truncate sequence.
+  const object_info_t& object_info() {
+    if (info_) return *info_;
+    object_info_t& oi = info_.emplace(oid);
+    if (!on) return oi;
+    oi.user_version = on->version;
+    oi.version = wi.old_version;
+    if (!wi.damaged) {
+      auto p = on->xattrs.find(kMtimeAttr)->second.cbegin();
+      oi.mtime.decode(p);
+    }
+    if (is_whiteout(on)) {
+      oi.set_flag(object_info_t::FLAG_WHITEOUT);
+    } else {
+      oi.size = on->size;
+      if (on->has_omap) oi.set_flag(object_info_t::FLAG_OMAP);
+    }
+    return oi;
+  }
+
   // ---- metadata
+  // An xattr as a client's op or a class method reads it: as it was before the message,
+  // whatever that did since, a delete too. The S3 gateway deletes an upload's object and
+  // then checks its version (an xattr) in one message. -ENOENT: there was no object;
+  // -ENODATA: no such xattr. Of a deleted object with clones the head is still there, a
+  // whiteout without xattrs: a message that may write finds that, one that only reads finds
+  // no object.
+  bool no_attrs() const { return !on || (is_whiteout(on) && !may_write); }
+  int read_attr(const std::string& n, ceph::bufferlist* out) const {  // store name
+    if (no_attrs()) return -ENOENT;
+    auto it = on->xattrs.find(n);
+    if (it == on->xattrs.end()) return -ENODATA;
+    *out = it->second;
+    return 0;
+  }
+  int read_attrs(std::map<std::string, ceph::bufferlist>* out) const {  // the clients' names
+    out->clear();
+    if (no_attrs()) return -ENOENT;
+    for (auto& [k, v] : on->xattrs)
+      if (k.size() > 1 && k[0] == '_') out->emplace(k.substr(1), v);
+    return 0;
+  }
+  // As they are by now, for nvosd itself.
   std::optional<ceph::bufferlist> getattr(const std::string& n) const {  // store name
     if (auto it = attr_changes_.find(n); it != attr_changes_.end()) return it->second;
     if (attrs_cleared_ || !on) return std::nullopt;
@@ -476,6 +531,7 @@ class OpCtx {
   bool whiteout_ = false;
   bool snapset_dirty_ = false;
   interval_set<uint64_t> modified_;
+  std::optional<object_info_t> info_;
   uint64_t made_ = 0;  // data written that the client did not send
   ObjectStore::Transaction& t_;
   coll_t c_;
@@ -485,24 +541,44 @@ class OpCtx {
   std::map<std::string, std::optional<ceph::bufferlist>> attr_changes_;  // store names
 };
 
-// The object for the built-in lock class. ctx must outlive it, and refused,
-// which gets the error if an attribute is over a limit (nothing is changed then).
+// The object for the built-in lock class, which reads as libcls_lock.so does (read_attr()).
+// ctx must outlive it, and refused, which gets the error if an attribute is over a limit
+// (nothing is changed then).
 inline ClsObject cls_object(OpCtx& ctx, int* refused = nullptr) {
   ClsObject co;
-  co.exists = ctx.exists;
+  co.exists = !ctx.no_attrs();
   co.client = ctx.m.get_source();
   co.client_addr = ctx.conn ? ctx.conn->peer_ident_addr() : entity_addr_t();
-  co.getxattr = [&ctx](const std::string& n) { return ctx.getattr(user_attr(n)); };
+  co.getxattr = [&ctx](const std::string& n) -> std::optional<ceph::bufferlist> {
+    ceph::bufferlist v;
+    if (ctx.read_attr(user_attr(n), &v) < 0) return std::nullopt;
+    return v;
+  };
   co.setxattr = [&ctx, refused](const std::string& n, ceph::bufferlist v) {
     if (int e = ctx.setattr(user_attr(n), std::move(v)); e < 0 && refused) *refused = e;
   };
   co.rmxattr = [&ctx](const std::string& n) { ctx.rmattr(user_attr(n)); };
   co.xattr_names = [&ctx] {
+    std::map<std::string, ceph::bufferlist> attrs;
+    ctx.read_attrs(&attrs);
+    std::vector<std::string> names;
+    for (auto& [k, v] : attrs) names.push_back(k);
+    return names;
+  };
+  co.remove = [&ctx] { if (ctx.exists) ctx.remove(); };
+  return co;
+}
+// The same as the message has made it so far, for cls_lock_own_addr(): the lock whose cookie
+// was just set has to be there.
+inline ClsObject cls_object_now(OpCtx& ctx, int* refused = nullptr) {
+  ClsObject co = cls_object(ctx, refused);
+  co.exists = ctx.exists;
+  co.getxattr = [&ctx](const std::string& n) { return ctx.getattr(user_attr(n)); };
+  co.xattr_names = [&ctx] {
     std::vector<std::string> names;
     for (auto& [k, v] : ctx.user_attrs()) names.push_back(k);
     return names;
   };
-  co.remove = [&ctx] { if (ctx.exists) ctx.remove(); };
   return co;
 }
 
