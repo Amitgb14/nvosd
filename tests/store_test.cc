@@ -6458,6 +6458,184 @@ struct NewObjects {
   }
 };
 
+// Large objects written in small pieces have an extent for each: a small write to
+// one of them does not take the room of all its extents again.
+TEST_F(StoreTest, ASmallWriteDoesNotCountAllTheExtents) {
+  opts.log_size = 64 << 20;
+  opts.idle_ckpt_ms = 0;
+  run([&]() -> rt::Task<void> {
+    constexpr int kObjects = 40, kBlocks = 1024;
+    EXPECT_EQ(co_await Store::mkfs(path, (256 + 64) << 20, opts), 0);
+    auto s = co_await open();
+    for (int b = 0; b < kBlocks; ++b)
+      for (int i = 0; i < kObjects; i += 8) {
+        Txn t;
+        for (int o = i; o < i + 8; ++o) t.write(NewObjects::oid(o), uint64_t(b) * 4096, bl(std::string(4096, 'a')));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+    for (int i = 0; i < 2; ++i) co_await s->checkpoint();  // (what they have freed is free)
+    const double before = s->fullness();
+    for (int o = 0; o < kObjects; ++o) {
+      Txn t;
+      t.write(NewObjects::oid(o), 0, bl(std::string(4096, 'b')));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    const double grown = (s->fullness() - before) * 256 * 256;  // in blocks
+    std::cout << "blocks counted for " << kObjects << " small writes: " << grown << std::endl;
+    EXPECT_LT(grown, 500);  // (their extents, all of them, take some 300 in the tree)
+    co_await s->checkpoint();
+    EXPECT_EQ(s->stats().ckpt_over, 0u);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// The room kept for a checkpoint is enough for extents, too, whatever they take in
+// the tree: objects in pieces of a few bytes, of a block, and at odd places, with
+// clones, until the store refuses, and overwritten there. No checkpoint takes more
+// than was kept, and what was acked is there after a replay.
+TEST_F(StoreTest, ManyExtentsToTheBrimFitWhatIsKept) {
+  opts.log_size = 16 << 20;
+  opts.idle_ckpt_ms = 0;
+  for (const int kind : {0, 1, 2}) {
+    SCOPED_TRACE(kind == 0 ? "blocks" : kind == 1 ? "a few bytes each" : "odd places, and clones");
+    constexpr int kObjects = 13;
+    constexpr uint64_t kSize = 4 << 20;
+    std::vector<std::string> want(kObjects);
+    std::map<std::string, std::string> clones;
+    uint64_t refused = 0;
+    std::mt19937 rng(kind);
+    run([&]() -> rt::Task<void> {
+      EXPECT_EQ(co_await Store::mkfs(path, (kind == 2 ? 96 : 66) << 20, opts), 0);
+      auto s = co_await open();
+      uint64_t most = 0, checkpoints = 0;
+      for (int i = 0; i < 40000 && refused < 200; ++i) {
+        const int o = int(rng() % kObjects);
+        const uint64_t len = kind == 0 ? 4096 : kind == 1 ? 1 + rng() % 40 : 1 + rng() % 9000;
+        uint64_t off = rng() % (kSize - len);
+        if (kind == 0) off &= ~uint64_t(4095);
+        const std::string data(len, char('a' + i % 26));
+        Txn t;
+        const std::string clone = "c" + std::to_string(i);
+        const bool cloned = kind == 2 && i % 200 == 199 && !want[o].empty();
+        if (cloned) t.clone(NewObjects::oid(o), obj(clone));
+        t.write(NewObjects::oid(o), off, bl(data));
+        const int rc = co_await s->commit(std::move(t));
+        most = std::max(most, s->stats().ckpt_over);
+        if (rc == -ENOSPC) {
+          ++refused;
+          continue;
+        }
+        EXPECT_EQ(rc, 0);
+        if (rc) co_return;
+        if (cloned) clones[clone] = want[o];
+        if (want[o].size() < off + len) want[o].resize(off + len, 0);
+        want[o].replace(off, len, data);
+      }
+      checkpoints = s->stats().checkpoints;
+      std::cout << "kind " << kind << ": full " << s->fullness() << ", " << refused << " refused, " << checkpoints
+                << " checkpoints, " << clones.size() << " clones" << std::endl;
+      EXPECT_GT(refused, 0u);
+      EXPECT_GT(checkpoints, 3u);
+      EXPECT_EQ(most, 0u);
+      // Dropped without a close.
+    });
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      if (!s) co_return;
+      for (int o = 0; o < kObjects; ++o)
+        if (co_await read_all(*s, NewObjects::oid(o)) != want[o]) ADD_FAILURE() << "object " << o;
+      for (auto& [c, data] : clones)
+        if (co_await read_all(*s, obj(c)) != data) ADD_FAILURE() << "clone " << c;
+      co_await s->checkpoint();
+      EXPECT_EQ(s->stats().ckpt_over, 0u);
+      co_await fsck_clean(*s);
+      co_await s->close();
+    });
+  }
+}
+
+// Small overwrites of large objects on a store half full, with the PG logs of an
+// OSD: nothing grows, and much more is free than what comes while a checkpoint
+// runs, on an OSD some 4.4 % of the store. No commit waits, even if the checkpoint
+// does not get on at all meanwhile.
+TEST_F(StoreTest, SmallOverwritesOnAHalfFullStoreDoNotWait) {
+  opts.log_size = 64 << 20;
+  opts.ckpt_at = 0.9;
+  opts.idle_ckpt_ms = 0;
+  opts.index_memory = 256 << 20;
+  Store* store = nullptr;
+  bool hold = false, held = false;
+  opts.hold_ckpt = [&] {
+    if (!hold) return false;
+    held = true;                          // its changes are frozen
+    return store->stats().waiting == 0;  // (one that waits would wait for good)
+  };
+  run([&]() -> rt::Task<void> {
+    constexpr int kObjects = 60, kBlocks = 1024, kWriters = 64, kPgs = 32, kLog = 50000;
+    EXPECT_EQ(co_await Store::mkfs(path, (512 + 64) << 20, opts), 0);
+    auto s = co_await open();
+    store = s.get();
+    for (int i = 0; i < kObjects; ++i) {
+      Txn t;
+      t.write(NewObjects::oid(i), 0, bl(std::string(kBlocks * 4096, 'a')));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    std::mt19937 rng(1);
+    int next = 0, rc = 0;
+    double fullest = 0;
+    auto write = [&](int until) -> rt::Task<void> {
+      rt::WaitGroup wg;
+      wg.add(kWriters);
+      for (int w = 0; w < kWriters; ++w)
+        rt::spawn_fn([&]() -> rt::Task<void> {
+          while (next < until && !rc) {
+            const int i = next++;
+            Txn t;
+            char key[32];
+            std::snprintf(key, sizeof key, "%012d", i);
+            const auto log = [](int i) { return ghobject_t::make_pgmeta(1, i % kPgs, shard_id_t::NO_SHARD); };
+            t.omap_setkeys(log(i), {{key, bl(std::string(180, 'l'))}});
+            std::snprintf(key, sizeof key, "%012d", i - kLog);
+            if (i >= kLog) t.omap_rmkeys(log(i - kLog), {key});
+            t.write(NewObjects::oid(int(rng() % kObjects)), (rng() % kBlocks) * 4096, bl(std::string(4096, 'b')));
+            if (int r = co_await s->commit(std::move(t)); r < 0) rc = r;
+            fullest = std::max(fullest, s->fullness());
+          }
+          wg.done();
+        });
+      co_await wg.wait();
+    };
+    co_await write(60000);  // (each block is an extent of its own after a while)
+    for (int round = 0; round < 3; ++round) {
+      co_await s->checkpoint();
+      co_await write(next + 15000);  // (one starts by itself once an eighth of the store waits for it)
+      const auto before = s->stats();
+      hold = true;
+      rt::WaitGroup ck;
+      ck.add();
+      rt::spawn_fn([&]() -> rt::Task<void> {
+        co_await s->checkpoint();
+        ck.done();
+      });
+      while (!held) co_await rt::Reactor::current().sleep_for(std::chrono::microseconds(100));
+      co_await write(next + 5750);
+      const auto st = s->stats();
+      std::cout << "full " << fullest << ", " << st.room_waits - before.room_waits << " waits for room" << std::endl;
+      EXPECT_EQ(st.checkpoints, before.checkpoints) << "the checkpoint is over";
+      EXPECT_EQ(st.room_waits, 0u);
+      hold = held = false;
+      co_await ck.wait();
+    }
+    const auto st = s->stats();
+    EXPECT_EQ(rc, 0);
+    EXPECT_LT(fullest, 0.6);
+    EXPECT_EQ(st.ckpt_over, 0u);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
 // Filled to the brim by many at once, with deletes in between, a third deleted,
 // and filled again; dropped without a close each time. No checkpoint takes more
 // than was kept for its pages, what was acked is there, and a store at the brim

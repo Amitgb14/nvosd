@@ -266,6 +266,7 @@ class Index : public PageFetcher {
     uint64_t walked = 0, moved = 0;
     std::unordered_set<uint64_t> leaves;
     uint64_t pairs = 0;                    // omap entries in it
+    uint64_t extents_extra = 0;            // what its objects' extents take in memory and not in the tree
     // For blocks_for(): how many leaves change, at most, and what goes into them.
     uint64_t leaves_changed(uint64_t more = 0) const {
       return keys - walked + std::min<uint64_t>(walked, leaves.size() + moved + more);

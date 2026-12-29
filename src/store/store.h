@@ -150,6 +150,7 @@ struct Onode {
   bool segmented = false;  // its extents have tree entries of their own
   uint64_t extent_bytes = 0;            // the extents' size in the tree, about
   uint64_t memory = 0;                  // about what it takes in memory
+  uint64_t extent_memory = 0;           // of that, for the extents
   std::set<uint64_t> dirty_segments;    // extents changed since the last checkpoint
 };
 using OnodeRef = std::shared_ptr<const Onode>;

@@ -38,6 +38,10 @@ uint64_t memory_of(const Extent& e) {
   // (Pieces of one allocation share its csums: each counts its own part.)
   return kExtentMemory + (e.csums ? 64 + 4 * uint64_t(csum_range(e).n) : 0);
 }
+// Of an extent, and of an object's: what they take in memory only. (At least: no
+// extent of a segment takes 8 bytes more than encoded_size().)
+uint64_t extra_of(const Extent& e) { return memory_of(e) - encoded_size(e) - 8; }
+uint64_t extents_extra(const Onode& on) { return on.extent_memory - on.extent_bytes - 8 * on.extents.size(); }
 
 // The index cannot be read: nothing true can be said about any object, and an
 // object taken for missing would be made anew. As BlueStore does when RocksDB
@@ -181,7 +185,7 @@ void Index::changed() {
 }
 uint64_t Index::base_memory(const ghobject_t& o, const Onode& on) {
   uint64_t n = kObjectMemory + 2 * (o.hobj.oid.name.size() + o.hobj.nspace.size()) + on.omap_header.length();
-  for (auto& [off, e] : on.extents) n += memory_of(e);
+  n += on.extent_memory;
   for (auto& [k, v] : on.xattrs) n += kAttrMemory + k.size() + v.length();
   return n;
 }
@@ -208,8 +212,12 @@ uint64_t Index::blocks_needed(uint64_t more_keys, uint64_t more_bytes) const {
          (frozen_ ? blocks_for(frozen_->leaves_changed(), frozen_->tree_bytes()) : 0);
 }
 // Less what an omap entry takes in memory only: in a page it has some 20 bytes
-// besides its key and value.
-uint64_t Index::Layer::tree_bytes() const { return bytes - std::min(bytes, pairs * (kOmapMemory - 40)); }
+// besides its key and value. And an object is in the layer with all its extents, in
+// memory: with 1024 of a block each that is ten times what they are in the tree.
+// (Only the segments that changed go there, but many small writes change them all.)
+uint64_t Index::Layer::tree_bytes() const {
+  return bytes - std::min(bytes, pairs * (kOmapMemory - 40) + extents_extra);
+}
 
 uint64_t Index::LeafWalk::leaf(std::string_view k) {
   const std::string key = omap_key(nid_, k);
@@ -422,7 +430,10 @@ std::shared_ptr<Onode> Index::decode_onode(const ghobject_t& o, std::string_view
       if (!get_extents(q, qe, get_be64(c.key().data() + 9) << kSegmentShift, &on->extents, &share)) bad();
     }
   }
-  for (auto& [off, e] : on->extents) on->extent_bytes += encoded_size(e);
+  for (auto& [off, e] : on->extents) {
+    on->extent_bytes += encoded_size(e);
+    on->extent_memory += memory_of(e);
+  }
   on->memory = base_memory(o, *on);
   return on;
 }
@@ -634,6 +645,7 @@ Onode* Index::mutate(const ghobject_t& o, bool create) {
     ++live_.keys;
   }
   live_.bytes += on->memory;
+  live_.extents_extra += extents_extra(*on);
   it->second.on = std::move(on);
   last_ = it;
   changed();
@@ -652,6 +664,7 @@ void Index::remove(const ghobject_t& o) {
     live_.extents.erase(on->nid);
   }
   live_.bytes -= std::min(live_.bytes, on->memory);
+  live_.extents_extra -= std::min(live_.extents_extra, extents_extra(*on));
   auto it = std::exchange(last_, live_.objects.end());
   if (it->second.fresh) live_.objects.erase(it);
   else it->second.on = nullptr;
@@ -691,6 +704,8 @@ void Index::dirty_segment(Onode& on, uint64_t off) {
 void Index::put_extent(Onode& on, uint64_t off, Extent e) {
   const uint64_t mem = memory_of(e);
   on.extent_bytes += encoded_size(e);
+  on.extent_memory += mem;
+  live_.extents_extra += extra_of(e);
   on.extents.insert_or_assign(off, std::move(e));
   dirty_segment(on, off);
   grow(on, int64_t(mem));
@@ -698,6 +713,8 @@ void Index::put_extent(Onode& on, uint64_t off, Extent e) {
 std::map<uint64_t, Extent>::iterator Index::erase_extent(Onode& on, std::map<uint64_t, Extent>::iterator it) {
   const uint64_t mem = memory_of(it->second);
   on.extent_bytes -= encoded_size(it->second);
+  on.extent_memory -= mem;
+  live_.extents_extra -= std::min(live_.extents_extra, extra_of(it->second));
   dirty_segment(on, it->first);
   it = on.extents.erase(it);
   grow(on, -int64_t(mem));
