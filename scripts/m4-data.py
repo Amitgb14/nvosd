@@ -2,7 +2,10 @@
 # Data for the M4 recovery checks: writes objects through librados and keeps
 # a model of what the pool must hold, then checks the pool against it.
 # Runs in the test cluster's mon container.
-#   m4-data.py POOL STATE seed N          N objects (data, xattrs, omap)
+#   m4-data.py POOL STATE seed N [long]   N objects (data, xattrs, omap); long: from
+#                                         here on names of objects, xattrs and
+#                                         omap keys are long, and alike but for
+#                                         their ends
 #   m4-data.py POOL STATE mutate N [SNAP] N random changes: overwrite, partial
 #                                         write, append, truncate, delete,
 #                                         create, xattr, omap; with SNAP, a
@@ -61,6 +64,20 @@ def content(o):
     return bytes(out)
 
 
+# The names. Long ones: an object's as long as Ceph allows, an xattr's too, and omap keys
+# of more than half a page of the store's index, alike in twos.
+def obj_name(i):
+    return "obj-" + "n" * 2037 + "%07d" % i if st.get("long") else "obj-%06d" % i
+
+
+def xattr_name(i):
+    return "k" + "x" * 97 + "%d" % i if st.get("long") else "k%d" % i
+
+
+def omap_key(i):
+    return "m%02d" % (i // 2) + "y" * 2500 + "%d" % (i % 2) if st.get("long") else "m%d" % i
+
+
 def write(name, off, n):
     o = st["objs"].setdefault(name, {"size": 0, "runs": [], "xattrs": {}, "omap": {}})
     seed = rng.getrandbits(32)
@@ -86,7 +103,7 @@ def mutate_one():
     names = sorted(st["objs"])
     k = rng.random()
     if not names or k < 0.15:
-        new_object("obj-%06d" % rng.randrange(1 << 20))
+        new_object(obj_name(rng.randrange(1 << 20)))
         return
     name = rng.choice(names)
     o = st["objs"][name]
@@ -105,11 +122,11 @@ def mutate_one():
         del st["objs"][name]
         st.setdefault("gone", []).append(name)
     elif k < 0.88:
-        key, val = "k%d" % rng.randrange(8), "%x" % rng.getrandbits(64)
+        key, val = xattr_name(rng.randrange(8)), "%x" % rng.getrandbits(64)
         io.set_xattr(name, key, val.encode())
         o["xattrs"][key] = val
     else:
-        keys = ["m%d" % rng.randrange(20) for _ in range(3)]
+        keys = [omap_key(rng.randrange(20)) for _ in range(3)]
         vals = ["%x" % rng.getrandbits(64) for _ in keys]
         with rados.WriteOpCtx() as op:
             io.set_omap(op, tuple(keys), tuple(v.encode() for v in vals))
@@ -132,11 +149,11 @@ def change(name):  # a part of an object that is there; completes later
             op.truncate(n)
             truncated(o, n)
         elif k < 0.85:
-            key, val = "k%d" % rng.randrange(8), "%x" % rng.getrandbits(64)
+            key, val = xattr_name(rng.randrange(8)), "%x" % rng.getrandbits(64)
             op.set_xattr(key, val.encode())
             o["xattrs"][key] = val
         else:
-            kv = {"m%d" % rng.randrange(20): "%x" % rng.getrandbits(64) for _ in range(3)}
+            kv = {omap_key(rng.randrange(20)): "%x" % rng.getrandbits(64) for _ in range(3)}
             io.set_omap(op, tuple(kv), tuple(v.encode() for v in kv.values()))
             o["omap"].update(kv)
         return io.operate_aio_write_op(op, name)
@@ -248,12 +265,22 @@ def check(name, o, snap=None):
 
 
 if cmd == "seed":
+    if len(sys.argv) > 5:
+        if sys.argv[5] != "long":
+            sys.exit("seed: %s is not long" % sys.argv[5])
+        st["long"] = True
     for i in range(int(sys.argv[4])):
-        new_object("obj-%06d" % i)
+        new_object(obj_name(i))
         if i % 2 == 0:
-            key = "k0"
-            io.set_xattr("obj-%06d" % i, key, b"seed")
-            st["objs"]["obj-%06d" % i]["xattrs"][key] = "seed"
+            key = xattr_name(0)
+            io.set_xattr(obj_name(i), key, b"seed")
+            st["objs"][obj_name(i)]["xattrs"][key] = "seed"
+        if st.get("long"):  # (enough for a tree of them)
+            kv = {omap_key(k): "seed" for k in range(i % 20 + 1)}
+            with rados.WriteOpCtx() as op:
+                io.set_omap(op, tuple(kv), tuple(v.encode() for v in kv.values()))
+                io.operate_write_op(op, obj_name(i))
+            st["objs"][obj_name(i)]["omap"].update(kv)
 elif cmd == "mutate":
     if len(sys.argv) > 5:
         snap = sys.argv[5]
