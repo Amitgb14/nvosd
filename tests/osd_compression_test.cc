@@ -115,10 +115,15 @@ TEST(OwnCompression, OnlyThoseThatAreSet) {
     name = "bluestore_compression_" + name;
     const std::string usual = *conf.get_val_default(name);
     conf.set_val_or_die(name, "8192");
-    EXPECT_EQ(own_compression(g_ceph_context), (Own{{name, "8192"}}));
+    EXPECT_EQ(own_compression(g_ceph_context), Own()) << name;  // the mode is none: nobody asks for it
+    conf.set_val_or_die("bluestore_compression_mode", "force");
+    EXPECT_EQ(own_compression(g_ceph_context), (Own{{"bluestore_compression_mode", "force"}, {name, "8192"}}));
+    conf.set_val_or_die("bluestore_compression_mode", "none");
     conf.set_val_or_die(name, usual);
-    EXPECT_EQ(own_compression(g_ceph_context), Own()) << name;
   }
+  conf.set_val_or_die("bluestore_compression_algorithm", "lz4");
+  conf.set_val_or_die("bluestore_compression_required_ratio", "0.5");
+  EXPECT_EQ(own_compression(g_ceph_context), Own());
   conf.set_val_or_die("bluestore_compression_mode", "aggressive");
   conf.set_val_or_die("bluestore_compression_algorithm", "lz4");
   conf.set_val_or_die("bluestore_compression_required_ratio", "0.5");
@@ -200,6 +205,10 @@ TEST_F(CompressionTest, NoPrimary) {
   mode("force");
   up(false);
   EXPECT_EQ(look(n, 0, {a}), "1/0 warns");
+  EXPECT_EQ(look(n, 0, {a}), "0/0 warns");
+  mode("passive");  // changed meanwhile
+  EXPECT_EQ(look(n, 0, {a}), "1/0 warns");
+  EXPECT_NE(last.log[0].find("compression_mode = passive"), std::string::npos);
   EXPECT_EQ(look(n, 0, {a}), "0/0 warns");
   up(true);
   first(0);

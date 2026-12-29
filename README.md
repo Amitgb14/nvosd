@@ -61,8 +61,8 @@ nvosd stores data as it was written. `ceph osd pool set POOL compression_mode ..
 `compression_*` options succeed for any pool, as the monitors do not ask the OSDs, but do nothing here:
 writes go on, uncompressed. While one is set, `ceph health detail` has `NVOSD_NO_COMPRESSION` with the pool's
 name, and the cluster log has a line. To end it: `ceph osd pool set POOL compression_mode none`.
-`bluestore_compression_*` options for the OSDs themselves, in `ceph.conf` or `ceph config`, warn as well;
-in a cluster that also has BlueStore OSDs, set them for those only (`ceph config set osd/class:CLASS ...`).
+A `bluestore_compression_mode` other than `none` for the OSDs themselves, in `ceph.conf` or `ceph config`, warns
+as well; in a cluster that also has BlueStore OSDs, set them for those only (`ceph config set osd/class:CLASS ...`).
 
 ### Cores
 

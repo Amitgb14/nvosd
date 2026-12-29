@@ -39,9 +39,11 @@ inline std::string pool_compression(const pool_opts_t& opts) {
 }
 
 // The OSD's own, from ceph.conf, the command line or `ceph config`: those that are not at
-// their default; none if the algorithm is empty. (BlueStore's; a cluster can have them for its ceph-osds.)
+// their default. None while the mode is none (its default) or the algorithm is empty: then nobody
+// asks for compression. (BlueStore's; a cluster can have them for its ceph-osds.)
 inline std::vector<std::pair<std::string, std::string>> own_compression(CephContext* cct) {
   std::vector<std::pair<std::string, std::string>> all;
+  if (std::string mode; cct->_conf.get_val("bluestore_compression_mode", &mode) == 0 && mode == "none") return all;
   for (const char* end : {"mode", "algorithm", "required_ratio", "min_blob_size", "min_blob_size_hdd",
                           "min_blob_size_ssd", "max_blob_size", "max_blob_size_hdd", "max_blob_size_ssd"}) {
     const std::string name = std::string("bluestore_compression_") + end;
@@ -78,22 +80,24 @@ class CompressionNotice {
                                "uncompressed. To end this: ceph osd pool set " + name + " compression_mode none";
       const auto seen = seen_.find(id);
       if (seen == seen_.end() || seen->second != what) {
-        if (seen != seen_.end()) said_.erase(id);  // changed
         int first = -1;
         map.pg_to_acting_osds(pg_t(0, id), nullptr, &first);
         if (first < 0) set.erase(id);  // nobody can tell it now: look again
         if (first == whoami) {
           say.cluster_log.push_back(text);
-          said_.insert(id);  // (it is in the OSD's log with that)
+          said_[id] = what;  // (it is in the OSD's log with that)
         }
       }
       if (!here.count(id)) continue;
-      if (said_.insert(id).second) say.log.push_back(text);
+      if (std::string& said = said_[id]; said != what) {
+        said = what;
+        say.log.push_back(text);
+      }
       if (shown == kPools) ++more;
       else ++shown, say.health += (say.health.empty() ? "" : "; ") + text;
     }
     if (more) say.health += "; and " + std::to_string(more) + " more pools";
-    std::erase_if(said_, [&](int64_t id) { return !wanted.count(id); });
+    std::erase_if(said_, [&](auto& s) { return !wanted.count(s.first); });
     seen_ = std::move(set);  // (without those that are gone: set again, it is said again)
 
     std::string mine, end;
@@ -114,7 +118,7 @@ class CompressionNotice {
  private:
   static constexpr size_t kPools = 10;   // in one OSD's line of `ceph health detail`
   std::map<int64_t, std::string> seen_;  // settings, of all pools
-  std::set<int64_t> said_;               // those of them that are in this OSD's log
+  std::map<int64_t, std::string> said_;  // those that are in this OSD's log
   std::string own_;
 };
 

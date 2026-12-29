@@ -9,7 +9,7 @@
 #   scripts/compression-check.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
-POOL=squeezed
+POOL=squeezed-$$  # another one each time: the cluster log keeps the lines of earlier runs
 CONF=build/cluster/etc/ceph.conf
 c() { timeout 60 podman exec nvosd-mon ceph "$@"; }
 R() { timeout 60 podman exec -i nvosd-mon rados -p $POOL "$@"; }
@@ -21,6 +21,7 @@ again() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; scripts/test-clust
 clean_up() {
   c osd pool rm $POOL $POOL --yes-i-really-really-mean-it
   c config rm osd bluestore_compression_mode
+  c config rm osd bluestore_compression_algorithm
   if grep -q compression "$CONF"; then
     sed -i '/bluestore_compression/d' "$CONF"
     again "${OSDS[0]}"
@@ -54,7 +55,7 @@ for i in 1 2 3; do c osd pool set $POOL pg_num_min $i >/dev/null 2>&1; sleep 2; 
 [[ $(told "pool .$POOL. has compression_mode = aggressive") == 1 ]] || fail "pool: told again with new maps"
 set_ compression_mode force
 until_ 40 "the changed warning" warned "compression_mode = force"
-until_ 20 "the changed line" eval '[[ $(told "compression_mode = force") == 1 ]]'
+until_ 20 "the changed line" eval '[[ $(told "pool .$POOL. has compression_mode = force") == 1 ]]'
 set_ compression_mode none
 until_ 40 "no warning with none" silent
 stored after
@@ -83,7 +84,7 @@ again "${OSDS[0]}"
 until_ 60 "clean" eval '[[ $(c pg ls-by-pool $POOL -f json 2>/dev/null | grep -o "\"state\":\"active+clean\"" | wc -l) == 8 ]]'
 until_ 40 "the OSD that started" warned "compression_mode = passive"
 until_ 20 "its log" grep -q "pool '$POOL' has compression_mode = passive" "build/osd${OSDS[0]}.log"
-(($(told "compression_mode = passive") <= 2)) || fail "restart: told more than once for each start"
+(($(told "pool .$POOL. has compression_mode = passive") <= 2)) || fail "restart: told more than once for each start"
 c osd pool rm $POOL $POOL --yes-i-really-really-mean-it >/dev/null 2>&1
 until_ 40 "no warning without the pool" silent
 ok "restart: warned, and gone with the pool"
@@ -92,9 +93,12 @@ c config set osd bluestore_compression_mode aggressive
 until_ 40 "the OSDs' own" warned "has bluestore_compression_mode = aggressive"
 c config rm osd bluestore_compression_mode
 until_ 40 "the OSDs' own, removed" silent
-printf '[osd]\nbluestore_compression_algorithm = lz4\n' >>"$CONF"
+c config set osd bluestore_compression_algorithm lz4  # with mode none nobody asks for compression
+for i in $(seq 12); do silent || fail "own: a warning for the algorithm with mode none"; sleep 1; done
+c config rm osd bluestore_compression_algorithm
+printf '[osd]\nbluestore_compression_mode = force\nbluestore_compression_algorithm = lz4\n' >>"$CONF"
 again "${OSDS[0]}"
-until_ 40 "ceph.conf" warned "has bluestore_compression_algorithm = lz4"
+until_ 40 "ceph.conf" warned "has bluestore_compression_mode = force, bluestore_compression_algorithm = lz4"
 sed -i '/bluestore_compression/d' "$CONF"
 again "${OSDS[0]}"
 until_ 40 "ceph.conf, removed" silent

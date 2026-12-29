@@ -336,7 +336,7 @@ CephFS, RGW pools, cache tiering, msgr v1.
 No compression, decided on 2026-12-28 (#70): data is stored as it was written. The
 options for it are refused as clearly as an OSD can: the monitors take them without
 asking it, so it warns (see "Compression options" below). `NvStore` under `ceph-osd`
-does not compress either, and does not say so yet.
+does not compress either, and does not say so yet (#199).
 
 ### The path to production: `nvosd-osd`
 
@@ -1005,12 +1005,16 @@ fit.
     leads PGs of the pool: the pool, its options, and the command that ends it. It goes when
     the options do, or with `compression_mode none` (or `compression_algorithm none`). Mode and
     algorithm are taken away with `unset`, the numbers with 0. An OSD can have such a warning by any name
-    (`osd_stat_t::os_alerts`); the manager's summary says only how many OSDs have it.
+    (`osd_stat_t::os_alerts`); the manager's summary says only how many OSDs have it. The line of
+    an OSD that is down stays as it was until that OSD is back, out or removed: the manager keeps
+    its last report, as for BlueStore's warnings.
   - One line in the cluster log for each setting, from the primary of the pool's first PG, and
     one in the log of each OSD that leads PGs of it. Not with each map; again when the
     setting changes, and when an OSD starts.
   - The same warning, and a line in the OSD's own log, for `bluestore_compression_*` options
-    that the OSD was given in `ceph.conf` or by `ceph config` and that are not at their default.
+    that the OSD was given in `ceph.conf` or by `ceph config` and that are not at their default,
+    if `bluestore_compression_mode` is one of them. With mode `none`, the default, nobody asks for
+    compression, and the others mean nothing.
 - **The cluster log** (`osd/cluster_log.h`): what a PG says of damaged, unreadable and unfound
   objects, and what the OSD says of itself, goes to the monitors as in `ceph-osd` (`ceph -w`,
   `ceph log last`), and warnings and errors also to the OSD's own log. A core only queues its
