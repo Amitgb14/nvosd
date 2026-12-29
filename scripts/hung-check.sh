@@ -245,16 +245,21 @@ if want slow; then
 fi
 
 if want early; then
-  restart; wait_clean "early"
-  stop "$O"
-  { sleep $((LIMIT + 4)); : >"$T/hang$O"; } &
-  start "$O" "read hold"
-  (($(sed "/$UP/,\$d" "build/osd$O.log" | grep -c "$UNFIT") > 0)) || fail "early: it said nothing before it was up, so this shows nothing"
-  said=$(grep -oE "osd\.$O: .*$UNFIT.*" "build/osd$O.log" | head -n 1)
-  echo "     $said"
-  for i in $(seq 20); do c log last 1000 debug cluster | grep -qF -- "$said" && break; sleep 1; done
-  ((i < 20)) || fail "early: that is not in the cluster log"
-  wait_clean "early"
+  LIMIT=2; restart; wait_clean "early"
+  # The first reads only ask how many cores the store has, and are watched with nothing but the OSD's
+  # log to tell. Then the store is mounted, with a watch of its own, whose first line has no count.
+  told() { grep "osd\.$O: .*$UNFIT" "build/osd$O.log" 2>/dev/null | grep -v "times since the start" || true; }
+  in_clog() { c log last 1000 error cluster | grep -c "osd\.$O: .*$UNFIT" || true; }
+  before=$(in_clog)
+  stop "$O"; rm -f "build/osd$O.log"
+  { for _ in $(seq 280); do (($(told | wc -l) > 1)) && break; sleep 0.1; done; : >"$T/hang$O"; } &
+  start "$O" "read delay=$((LIMIT * 1000 + 1000))"
+  (($(sed "/$UP/,\$d" "build/osd$O.log" | grep "osd\.$O: .*$UNFIT" | grep -vc "times since the start") > 1)) ||
+    fail "early: it said nothing while the store was mounted, so this shows nothing"
+  echo "     $(told | tail -n 1)"
+  for i in $(seq 20); do (($(in_clog) > before)) && break; sleep 1; done
+  (($(in_clog) > before)) || fail "early: that is in the OSD's own log, and not in the cluster log"
+  LIMIT=4; restart; wait_clean "early"
   ok "early: what it said before it had a session is in the cluster log"
 fi
 
