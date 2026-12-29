@@ -32,6 +32,12 @@ inline constexpr uint64_t kOmapTakes = 3;
 // What of that stays, once the checkpoints are through.
 inline constexpr uint64_t kOmapKeeps = 2;
 
+// The omap of an object as it is, in bytes: all, and what of it a transaction leaves as it is.
+// That goes into the second copy, too.
+struct OldKeys {
+  uint64_t all = 0, stay = 0;
+};
+
 struct Staged {
   ghobject_t meta;    // the object with the large omap (no data)
   std::string guard;  // a key of its omap
@@ -39,11 +45,10 @@ struct Staged {
   std::function<bool()> after_commit = {};
   // Called when the store has refused it in one: it goes in several.
   std::function<void()> begins = {};
-  // Called before that, when it begins to count in Store::staged_left(): in line for its turn.
+  // Called before that, when it begins to count in Store::staged_left(): before the first try.
   std::function<void()> counts = {};
-  // If set: here goes how many bytes of meta's keys stay beside what the transaction writes, once
-  // that is read. They go into the second copy, too. Known from a try before: it counts at once.
-  std::optional<uint64_t>* stays = nullptr;
+  // If set: here goes what meta has, once that is read. Known from a try before: it counts at once.
+  std::optional<OldKeys>* old_keys = nullptr;
   // For tests: false: in several, also when one would do.
   bool try_whole = true;
   // The switch is done, and there is no space to remove a single object more: true

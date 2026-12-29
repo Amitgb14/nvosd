@@ -16,6 +16,7 @@
 #include "osd/PGLog.h"
 #include "osd/peer_room.h"
 #include "osd/pg_commits.h"
+#include "osd/room_line.h"
 #include "osd/short_note.h"
 #include "rt/reactor.h"
 #include "store/ceph_txn.h"
@@ -838,7 +839,7 @@ TEST_F(StagedTest, WhatStaysCountsBeforeItIsRead) {
       bool begun = false;
       int r = 1;
       Staged how = staged();
-      how.counts = [&] { least = s->staged_left(); };
+      how.counts = [&] { least = UINT64_MAX - 1; };
       how.after_commit = [&] {
         begun = true;
         return true;
@@ -850,7 +851,7 @@ TEST_F(StagedTest, WhatStaysCountsBeforeItIsRead) {
       });
       for (int i = 0; i < 100 || !line; ++i) {
         if (begun || r != 1) break;
-        if (least != UINT64_MAX) least = std::min(least, s->staged_left());
+        if (least != UINT64_MAX) least = std::min(least, s->staged_left() + s->staged_unknown());
         co_await rt::Reactor::current().yield_idle(std::chrono::milliseconds(0));
       }
       EXPECT_GT(least, 3u * 7000 * 2000) << (line ? "in line" : "at once");
@@ -880,11 +881,11 @@ TEST_F(StagedTest, TheNextTryKnowsWhatStays) {
       t.omap_setkeys(kMeta, std::move(kv));
       EXPECT_EQ(co_await s->commit(std::move(t)), 0);
     }
-    std::optional<uint64_t> stays;
+    std::optional<store::OldKeys> old_keys;
     for (bool again : {false, true}) {
       uint64_t first = 0;
       Staged how = staged();
-      how.stays = &stays;
+      how.old_keys = &old_keys;
       how.counts = [&] { first = s->staged_left(); };
       how.after_commit = [&] { return again; };  // the first try is given up
       std::map<std::string, ceph::bufferlist> kv;
@@ -892,15 +893,180 @@ TEST_F(StagedTest, TheNextTryKnowsWhatStays) {
       Txn t;
       t.omap_setkeys(kMeta, std::move(kv));
       EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), how), again ? 0 : -ECANCELED);
-      EXPECT_TRUE(stays.has_value());
-      EXPECT_GE(stays.value_or(0), 5000u * 2000);
-      EXPECT_LT(stays.value_or(0), 6000u * 2200);
+      EXPECT_TRUE(old_keys.has_value());
+      const store::OldKeys o = old_keys.value_or(store::OldKeys());
+      EXPECT_GE(o.all, 6000u * 2000);
+      EXPECT_GE(o.stay, 5000u * 2000);
+      EXPECT_LT(o.stay, 5000u * 2200);
       if (again) {
         EXPECT_GT(first, 3u * 7000 * 2000);
         EXPECT_LT(first, 3u * 8000 * 2200) << "it knows them";
       } else {
-        EXPECT_GE(first, s->data_size()) << "nobody knows yet";
+        EXPECT_LT(first, 3u * 2000 * 2200) << "nobody knows yet";
       }
+      EXPECT_EQ(s->staged_left(), 0u);
+    }
+    co_await s->close();
+  });
+}
+
+// A PG log whose old keys are on the disk only: it has to read them to know how much it writes.
+class ColdLogTest : public StagedTest {
+ protected:
+  static std::map<std::string, ceph::bufferlist> keys(int from, int to) {
+    std::map<std::string, ceph::bufferlist> kv;
+    for (int i = from; i < to; ++i) kv["k" + std::to_string(100000 + i)] = bl(std::string(2000, 'x'));
+    return kv;
+  }
+  static Txn log(int from, int to) {
+    Txn t;
+    t.omap_setkeys(kMeta, keys(from, to));
+    return t;
+  }
+  // 6000 keys of 2000 bytes, and nothing of the index in memory.
+  rt::Task<std::unique_ptr<Store>> make_cold(uint64_t size) {
+    auto s = co_await make(size);
+    for (int i = 0; i < 6000; i += 200) EXPECT_EQ(co_await s->commit(log(i, i + 200)), 0);
+    co_await s->close();
+    s.reset();
+    s = co_await open();
+    co_return s;
+  }
+  static rt::Task<void> tick() { co_await rt::Reactor::current().yield_idle(std::chrono::milliseconds(0)); }
+};
+
+// With much room in the store a client's write does not wait for that, no checkpoint starts for it,
+// and primaries still hear a share.
+TEST_F(ColdLogTest, AWriteGoesInMeanwhile) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make_cold(1 << 30);
+    const auto leave = [&] { return osd::leave_free(*s, 0.97, 4, 0); };
+    const uint64_t left_before = leave(), checkpoints = s->stats().checkpoints;
+    int r = 1;
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      Txn t = log(5000, 9000);
+      r = co_await store::commit_staged(*s, std::move(t), staged());
+    });
+    while (r == 1 && !s->staged_unknown()) co_await tick();
+    EXPECT_EQ(r, 1) << "this tests nothing";
+    EXPECT_GT(leave(), left_before + 3u * 9000 * 2000) << "less than it can be";
+    // (What it writes itself is off the share, what is not known yet is not.)
+    const double itself = double(s->staged_left()) / double(s->data_size());
+    EXPECT_EQ(osd::room_share(*s, 0.97, 4), osd::room_share(s->fullness() + itself, 0.97, s->data_size(), s->slack(), 4));
+    EXPECT_GT(osd::room_share(*s, 0.97, 4), osd::kPeerWrite);
+    int slept = 0;
+    std::optional<rt::Clock::time_point> until;
+    osd::RoomLine line;
+    {
+      osd::RoomLine::Place place(line);
+      Txn t;
+      t.write(obj("w"), 0, bl(std::string(4096, 'w')));
+      const store::Need need = co_await s->need(t);
+      const auto sleep = [&](auto d) {
+        ++slept;
+        return rt::Reactor::current().sleep_for(d);
+      };
+      const int got = co_await osd::own_room(place, *s, need, leave, rt::Clock::now(), &until, sleep);
+      EXPECT_EQ(got, 0);
+      EXPECT_TRUE(s->staged_unknown()) << "this tests nothing";
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    EXPECT_EQ(slept, 0);
+    EXPECT_EQ(s->stats().checkpoints, checkpoints);
+    while (r == 1) co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(r, 0);
+    EXPECT_EQ(s->staged_unknown(), 0u);
+    EXPECT_EQ(s->staged_left(), 0u);
+    co_await s->close();
+  });
+}
+
+// One that does not fit beside all that the old keys can be waits until they are read, not for a
+// checkpoint, and none of that counts as its time.
+TEST_F(ColdLogTest, AWriteThatMayNotFitLooksAgain) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make_cold(256 << 20);
+    const auto leave = [&] { return osd::leave_free(*s, 0.97, 4, 0); };
+    Store::StagedLeft log(*s);
+    Txn t;
+    const uint64_t most = [&] {
+      log.unknown(true);
+      const uint64_t n = s->staged_unknown();
+      log.unknown(false);
+      return n;
+    }();
+    EXPECT_GT(most, 3u * 6000 * 2000);
+    // So large that it fits, but not beside that.
+    store::Need need;
+    while (need.blocks += 256, s->has_room(osd::beside(need, leave()))) {}
+    need.blocks -= 512;
+    EXPECT_TRUE(s->has_room(osd::beside(need, leave())));
+    log.unknown(true);
+    EXPECT_FALSE(s->has_room(osd::beside(need, leave())));
+    const uint64_t checkpoints = s->stats().checkpoints;
+    osd::RoomLine line;
+    osd::RoomLine::Place place(line);
+    const auto t0 = rt::Clock::now();
+    std::optional<rt::Clock::time_point> until;
+    rt::Clock::duration slept{};
+    int looks = 0, got = -EAGAIN;
+    while (got == -EAGAIN && looks < 1000) {
+      if (++looks == 600) log.unknown(false);  // 6 s by its clock: longer than it would wait for room
+      got = co_await osd::own_room(place, *s, need, leave, t0 + slept, &until, [&](auto d) {
+        slept += d;
+        return rt::Reactor::current().sleep_for(std::chrono::milliseconds(0));
+      });
+    }
+    EXPECT_EQ(got, 0);
+    EXPECT_EQ(looks, 600);
+    EXPECT_EQ(s->stats().checkpoints, checkpoints);
+    co_await s->close();
+  });
+}
+
+// The log before it ends while it reads: it may go in one now, though it has not waited for its turn.
+TEST_F(ColdLogTest, TheOneBeforeEndsMeanwhile) {
+  opts.log_size = 64 << 20;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make_cold(256 << 20);
+    co_await s->staged_turn().lock();
+    int r = 1, asked = 0, steps = 0;
+    Staged how = staged();
+    how.leave = [&] { return ++asked == 1 ? uint64_t(1) << 40 : 0; };  // no room for the first try
+    how.after_commit = [&] {
+      ++steps;
+      return true;
+    };
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      Txn t = log(5000, 7000);
+      r = co_await store::commit_staged(*s, std::move(t), how);
+    });
+    while (r == 1 && !s->staged_unknown()) co_await tick();
+    EXPECT_EQ(r, 1) << "this tests nothing";
+    s->staged_turn().unlock();
+    while (r == 1) co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(r, 0);
+    EXPECT_EQ(steps, 0) << "it went in several";
+    co_await s->close();
+  });
+}
+
+// What it writes itself counts from the first try on, in one, which can wait for room.
+TEST_F(ColdLogTest, ItsOwnBytesCountFromTheStart) {
+  opts.log_size = 64 << 20;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make_cold(256 << 20);
+    for (const bool small : {false, true}) {
+      uint64_t first = 0;
+      Staged how = staged();
+      how.small = small;
+      how.leave = [&] {
+        if (!first) first = s->staged_left() + 1;
+        return 0;
+      };
+      EXPECT_EQ(co_await store::commit_staged(*s, log(5000, 7000), how), 0);
+      if (small) EXPECT_EQ(first, 1u);
+      else EXPECT_GT(first, 3u * 2000 * 2000);
       EXPECT_EQ(s->staged_left(), 0u);
     }
     co_await s->close();
@@ -1783,6 +1949,48 @@ TEST_F(LogWaitTest, WhatStaysIsLeftFreeToo) {
   });
 }
 
+// Several that wait, each with old keys: what each adds counts, and once what the largest takes
+// meanwhile. The old keys are there already, they add nothing.
+TEST_F(LogWaitTest, SeveralThatWaitCountTheirOldKeysOnce) {
+  wait.every = wait.pause = std::chrono::minutes(10);
+  wait.limit = std::chrono::minutes(2);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    constexpr int kLogs = 4;
+    auto meta = [](int i) { return spg_t(pg_t(20 + i, 1)); };
+    for (int l = 0; l < kLogs; ++l)
+      for (int i = 0; i < 2000; i += 200) {  // 4 MB each that the log leaves
+        std::map<std::string, ceph::bufferlist> kv;
+        for (int k = i; k < i + 200; ++k) kv["zz" + std::to_string(10000 + k)] = bl(std::string(2000, 'x'));
+        Txn t;
+        t.omap_setkeys(ghobject_t(meta(l).make_pgmeta_oid()), std::move(kv));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+    co_await fill(*s, 5 << 20);
+    osd::PgCommits c;
+    std::vector<Result> res(kLogs);
+    uint64_t bytes = 0;
+    for (int l = 0; l < kLogs; ++l) {
+      Txn t = log_txn(1000, 0, 0, "new", 1000, ghobject_t(meta(l).make_pgmeta_oid()));
+      bytes = t.record_bound();
+      start(c, *s, meta(l), char('a' + l), std::move(t), true, &res[l]);
+    }
+    co_await until([&] {
+      for (int l = 0; l < kLogs; ++l)
+        if (!c.refused(meta(l))) return false;
+      return true;
+    });
+    const uint64_t old = 2000 * 2000;
+    EXPECT_GE(c.wanted(), kLogs * 2 * bytes + bytes + 3 * old);
+    EXPECT_LT(c.wanted(), kLogs * 2 * bytes + bytes + 3 * old * 11 / 10);
+    stopping = true;
+    co_await all_done();
+    EXPECT_EQ(c.wanted(), 0u);
+    stopping = false;
+    co_await s->close();
+  });
+}
+
 // What waiting logs count is given back whichever way each ends, and once.
 TEST_F(LogWaitTest, WhatTheyWantIsGivenBack) {
   enum { kIn, kRemoved, kStopped, kGaveUp };
@@ -1800,7 +2008,8 @@ TEST_F(LogWaitTest, WhatTheyWantIsGivenBack) {
       start(c, *s, kPg, 'a', std::move(la), true, &a);
       start(c, *s, other, 'b', std::move(lb), true, &b);
       co_await until([&] { return c.refused(kPg) && c.refused(other); });
-      EXPECT_EQ(c.wanted(), wa + wb);
+      const uint64_t both = (wa + wb) / 3 * 2 + std::max(wa, wb) / 3;  // (one second copy at a time)
+      EXPECT_EQ(c.wanted(), both);
       if (how == kIn) co_await unfill(*s, 0, n);
       if (how == kRemoved) {
         Txn t;
@@ -1816,7 +2025,7 @@ TEST_F(LogWaitTest, WhatTheyWantIsGivenBack) {
       co_await all_done();
       EXPECT_EQ(a.r, how == kIn || how == kRemoved ? 0 : how == kStopped ? -ESHUTDOWN : -ENOSPC);
       // (It gave up: the OSD stops, and until then nobody is to take the room.)
-      EXPECT_EQ(c.wanted(), how == kGaveUp ? wa + wb : 0u);
+      EXPECT_EQ(c.wanted(), how == kGaveUp ? both : 0u);
       co_await s->close();
     });
   }

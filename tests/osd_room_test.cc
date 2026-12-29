@@ -1076,6 +1076,7 @@ struct LineTest : ::testing::Test {
     bool closes = false;
     std::function<void()> made = [] {};
     uint64_t staged_left() const { return 0; }
+    uint64_t staged_unknown() const { return 0; }
     bool has_room(const nvosd::store::Need& n) const { return n.blocks <= free; }
     nvosd::rt::Task<int> admit(nvosd::store::Need n) {
       ++admits;
@@ -1581,6 +1582,7 @@ TEST(OwnRoom, ACheckpointThatIsDueIsNoWantOfRoom) {
     int asked = 0;
     bool room = false;
     uint64_t staged_left() const { return 0; }
+    uint64_t staged_unknown() const { return 0; }
     bool has_room(const nvosd::store::Need&) const { return room; }
     nvosd::rt::Task<int> admit(nvosd::store::Need) {
       room = ++asked == 3;
@@ -1604,6 +1606,7 @@ TEST(OwnRoom, FullIsRefusedInTheEnd) {
   struct Store {
     int asked = 0;
     uint64_t staged_left() const { return 0; }
+    uint64_t staged_unknown() const { return 0; }
     bool has_room(const nvosd::store::Need&) const { return false; }
     nvosd::rt::Task<int> admit(nvosd::store::Need) { ++asked; co_return -ENOSPC; }
   } s;
@@ -1630,6 +1633,7 @@ TEST(OwnRoom, ALogThatIsWrittenIsWaitedFor) {
     struct Store {
       uint64_t free = 100, log = 0;
       uint64_t staged_left() const { return log * 4096; }
+      uint64_t staged_unknown() const { return 0; }
       bool has_room(const nvosd::store::Need& n) const { return n.blocks <= free; }
       nvosd::rt::Task<int> admit(nvosd::store::Need n) { co_return has_room(n) ? 0 : -ENOSPC; }
     } s;
@@ -1658,6 +1662,7 @@ TEST(OwnRoom, ALogThatIsWrittenIsWaitedFor) {
 TEST(OwnRoom, FullBesidesTheLogIsRefused) {
   struct Store {
     uint64_t staged_left() const { return 1 << 20; }
+    uint64_t staged_unknown() const { return 0; }
     bool has_room(const nvosd::store::Need&) const { return false; }
     nvosd::rt::Task<int> admit(nvosd::store::Need) { co_return -ENOSPC; }
   } s;
@@ -1702,6 +1707,7 @@ TEST(OwnRoom, BesideALogThatWaits) {
     struct Store {
       uint64_t free;
       uint64_t staged_left() const { return 0; }
+      uint64_t staged_unknown() const { return 0; }
       bool has_room(const nvosd::store::Need& n) const { return n.blocks <= free; }
       nvosd::rt::Task<int> admit(nvosd::store::Need n) { co_return has_room(n) ? 0 : -ENOSPC; }
     } s{c.free};
@@ -1738,6 +1744,7 @@ TEST(OwnRoom, BesideALogACheckpointIsMade) {
       uint64_t free = 50, after = 200;
       int checkpoints = 0;
       uint64_t staged_left() const { return 100 * 4096; }
+      uint64_t staged_unknown() const { return 0; }
       bool has_room(const nvosd::store::Need& n) const { return n.blocks <= free; }
       nvosd::rt::Task<int> admit(nvosd::store::Need n) {
         if (!has_room(n)) ++checkpoints, free = after;
@@ -1770,6 +1777,7 @@ TEST(OwnRoom, BesideALogACheckpointIsMade) {
 TEST(OwnRoom, BesideLogsThatAreWrittenForLong) {
   struct Store {
     uint64_t staged_left() const { return 100 * 4096; }
+    uint64_t staged_unknown() const { return 0; }
     bool has_room(const nvosd::store::Need& n) const { return n.blocks <= 50; }
     nvosd::rt::Task<int> admit(nvosd::store::Need n) { co_return has_room(n) ? 0 : -ENOSPC; }
   } s;
@@ -1797,6 +1805,7 @@ TEST(OwnRoom, BesideALogTheStoreFails) {
       struct Store {
         int err, asked = 0;
         uint64_t staged_left() const { return 0; }
+        uint64_t staged_unknown() const { return 0; }
         bool has_room(const nvosd::store::Need&) const { return false; }
         nvosd::rt::Task<int> admit(nvosd::store::Need) { co_return ++asked < 3 ? 0 : err; }
       } s{err};

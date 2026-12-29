@@ -56,29 +56,36 @@ class StagedCommit {
 
   rt::Task<int> run(Txn txn) {
     const ghobject_t &meta = how_.meta, fresh = new_meta(meta), list = new_list(meta);
+    // A PG log counts from here on: others leave free what it has to write. (Not a small one: that
+    // goes in one, or not at all.) What the last try has read is known.
+    const uint64_t bytes = txn.record_bound();
+    const bool changes_meta = std::any_of(txn.ops_.begin(), txn.ops_.end(), [&](auto& op) { return changes(op, meta); });
+    const bool known = how_.old_keys && *how_.old_keys;
+    if (changes_meta && !how_.small) {
+      to_write(bytes + (known ? (*how_.old_keys)->stay : 0));
+      if (how_.counts) how_.counts();
+    }
     // Only the store knows how large the record is, and it says so before it
     // changes anything. (No space for all at once: in steps there may be.)
     int whole = -E2BIG;
     if (how_.try_whole) whole = co_await commit_new(txn);
     if (whole != -E2BIG && whole != -ENOSPC) co_return whole;
     if (whole == -ENOSPC && how_.small) co_return whole;
-    if (std::none_of(txn.ops_.begin(), txn.ops_.end(), [&](auto& op) { return changes(op, meta); }))
-      co_return whole;  // (a large push, say)
+    if (!changes_meta) co_return whole;  // (a large push, say)
     // One at a time, to the end of the removals: each has its second copy until
     // its switch, and many at once would refuse each other for want of space, at
     // each start of the OSD again. Whoever has the turn waits only for the store.
-    // (It counts from here on. In line for its turn, not in full: only one is written at a time. But
+    // (In line for its turn it counts not in full: only one is written at a time. But
     // what those before it add must not take what it needs then, so that counts for the largest.)
-    // The old keys that stay are written again. How much that is only the disk knows, and nothing
-    // in memory bounds it: until it is read, for some ms, others leave all of the store.
-    const uint64_t bytes = txn.record_bound();
-    if (how_.stays && *how_.stays) to_write(bytes + **how_.stays);
-    else left_.set(s_.data_size());
-    if (how_.counts) how_.counts();
-    const Bytes old = co_await bytes_of(txn.ops_);
-    if (how_.stays) *how_.stays = old.stay;
+    // The old keys that stay are written again. How much that is only the disk knows. It says so
+    // until it is read (Store::staged_unknown()): with many keys that takes a while.
+    bool waited = s_.staged_turn().locked();
+    left_.unknown(!known);
+    const OldKeys old = co_await bytes_of(txn.ops_);
+    left_.unknown(false);
+    if (how_.old_keys) *how_.old_keys = old;
     const uint64_t all = bytes + old.stay;
-    const bool waited = s_.staged_turn().locked();
+    waited |= s_.staged_turn().locked();  // (the one before it may have ended meanwhile)
     if (waited) {
       const uint64_t adds = kOmapKeeps * (all - std::min(all, old.all));
       left_.set(adds, kOmapTakes * all - adds);
@@ -356,16 +363,13 @@ class StagedCommit {
              std::none_of(gone.begin(), gone.end(), [&](auto& g) { return k >= g.first && k < g.second; });
     }
   };
-  // Of meta's omap as it is: all, and what `ops` leave as it is.
-  struct Bytes {
-    uint64_t all = 0, stay = 0;
-  };
-  rt::Task<Bytes> bytes_of(const std::vector<Txn::Op>& ops) {
+  // Of meta, for `ops`.
+  rt::Task<OldKeys> bytes_of(const std::vector<Txn::Op>& ops) {
     const Stays stays(ops, how_.meta);
-    Bytes bytes;
+    OldKeys bytes;
     std::string at;
     for (bool first = true, more = true; more; first = false) {
-      Bytes here;
+      OldKeys here;
       std::string last;
       co_await s_.read_index([&] {
         more = false;

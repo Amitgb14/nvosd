@@ -1012,9 +1012,14 @@ keep that rule, and do it in several (`src/store/staged.h`):
 - *Others beside it*: from when such a log begins until it ends, or is given up, what
   it still has to write counts as three times its bytes (`Store::staged_left()`), and
   clients, recovery and repair leave that free. The old entries that stay are written again, so
-  they count, too. How many bytes that is must be read first, which takes some ms: until then
-  all of the store counts. Of the logs in line behind it only what each
-  adds in the end counts, and once what the largest takes meanwhile. It is off the shares that
+  they count, too. How many bytes that is must be read first. That takes longer the more there
+  is, 220 to 250 ms for 24 MB that are not in memory. Until then they count as all that they can
+  be: three times the index, its pages and its changes in memory (`Store::staged_unknown()`).
+  The second copy has the same entries, so it takes no more, and that is so for all logs that
+  read at a time together. A write that does not fit beside that looks again every 10 ms, starts
+  no checkpoint, and none of this counts as its time. Primaries' shares go without it: they are
+  promises, which the log leaves free, and if it is refused for them they are all told. Of the
+  logs in line behind it only what each adds in the end counts, and once what the largest takes meanwhile. It is off the shares that
   primaries are told, too. They wait for it, and that wait does not run out: only when there is
   no room besides the log are they refused after 4 s. (One that gets an answer waits 30 s at
   most, `kLogsWritten`.) It is no part of `Store::fullness()`, so the OSD does not say it is
@@ -1036,7 +1041,8 @@ keep that rule, and do it in several (`src/store/staged.h`):
   in line, as for any replica that says "full", and the PG's later ones behind them. The answer of an older build does
   not say it: refused at once, as before.
 - *Others beside one that waits* (see "Then the PG waits"): it counts in the same way, with
-  the old entries that its last try has read, or
+  the old entries that its last try has read, and of several what each adds, and once what the
+  largest takes meanwhile, or
   clients and recovery would take what deletes free, bit by bit, and it would never have
   enough. A client's write to the core's own store that would have room but for that log is
   not refused before the log has waited 7 s: until then it may wait only for shares to run

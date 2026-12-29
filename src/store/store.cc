@@ -31,6 +31,7 @@
 #include "rt/aligned.h"
 #include "store/extent.h"
 #include "store/index.h"
+#include "store/staged.h"
 
 namespace nvosd::store {
 
@@ -858,6 +859,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   bool idle_waiting = false;  // one idle_checkpoint() at most
   rt::Mutex staged_turn;      // store/staged.h
   uint64_t staged_left = 0;
+  int staged_unknown = 0;
   std::multiset<uint64_t> staged_peaks;
   uint64_t checkpoints = 0, replayed = 0;
   uint64_t log_waits = 0, log_wait_us = 0;  // commits that waited for log space
@@ -4980,6 +4982,13 @@ uint64_t Store::max_record() const { return impl_->max_record(); }
 rt::Mutex& Store::staged_turn() { return impl_->staged_turn; }
 uint64_t Store::staged_left() const {
   return impl_->staged_left + (impl_->staged_peaks.empty() ? 0 : *impl_->staged_peaks.rbegin());
+}
+uint64_t Store::staged_unknown() const {
+  if (!impl_->staged_unknown) return 0;
+  return std::max<uint64_t>(1, kOmapTakes * (impl_->meta_blocks * kBlock + impl_->changes_bytes()));
+}
+void Store::StagedLeft::unknown(bool yes) {
+  s_.impl_->staged_unknown += int(yes) - int(std::exchange(unknown_, yes));
 }
 void Store::StagedLeft::set(uint64_t bytes, uint64_t peak) {
   if (peak != peak_) {
