@@ -460,3 +460,59 @@ ceph-fuse as it is, mount's read-ahead 128 KiB, vllm-eager: "s": 2.929 "GBps": 1
 ceph-fuse as it is, mount's read-ahead 128 KiB, vllm: "s": 2.934 "GBps": 1.052 
 ceph-fuse as it is, mount's read-ahead 128 KiB, vllm-prefetch: "s": 8.067 "GBps": 0.383 
 ceph-fuse as it is, mount's read-ahead 128 KiB, vllm-eager: "s": 4.809 "GBps": 0.642 
+## #188, 2026-12-29: hint.sh, nvosd at 98fed6d, a cache of 384 MB in all, with other work on the machine
+H {"store": "nvosd", "round": 1, "hint": false, "before": {"reads": 584, "p50_ms": 0.51, "p99_ms": 2.51, "hits": 100.0}, "during": {"reads": 79, "p50_ms": 7.11, "p99_ms": 17.68, "hits": 42.9}, "after": {"reads": 574, "p50_ms": 0.52, "p99_ms": 2.86, "hits": 69.9}, "model_GBps": 3.02}
+H {"store": "nvosd", "round": 1, "hint": true, "before": {"reads": 591, "p50_ms": 0.5, "p99_ms": 4.4, "hits": 100.0}, "during": {"reads": 59, "p50_ms": 3.24, "p99_ms": 12.78, "hits": 100.0}, "after": {"reads": 602, "p50_ms": 0.53, "p99_ms": 2.66, "hits": 100.0}, "model_GBps": 3.32}
+H {"store": "nvosd", "round": 2, "hint": true, "before": {"reads": 618, "p50_ms": 0.48, "p99_ms": 1.02, "hits": 100.0}, "during": {"reads": 57, "p50_ms": 3.59, "p99_ms": 10.5, "hits": 100.0}, "after": {"reads": 621, "p50_ms": 0.54, "p99_ms": 2.35, "hits": 100.0}, "model_GBps": 3.62}
+H {"store": "nvosd", "round": 2, "hint": false, "before": {"reads": 578, "p50_ms": 0.55, "p99_ms": 4.99, "hits": 100.0}, "during": {"reads": 66, "p50_ms": 6.92, "p99_ms": 13.86, "hits": 42.4}, "after": {"reads": 643, "p50_ms": 0.54, "p99_ms": 3.46, "hits": 73.6}, "model_GBps": 3.35}
+H {"store": "nvosd", "round": 3, "hint": false, "before": {"reads": 574, "p50_ms": 0.46, "p99_ms": 2.44, "hits": 100.0}, "during": {"reads": 63, "p50_ms": 5.27, "p99_ms": 15.33, "hits": 46.0}, "after": {"reads": 593, "p50_ms": 0.58, "p99_ms": 4.66, "hits": 70.7}, "model_GBps": 3.55}
+H {"store": "nvosd", "round": 3, "hint": true, "before": {"reads": 638, "p50_ms": 0.48, "p99_ms": 4.56, "hits": 100.0}, "during": {"reads": 51, "p50_ms": 2.65, "p99_ms": 7.14, "hits": 100.0}, "after": {"reads": 601, "p50_ms": 0.48, "p99_ms": 5.5, "hits": 100.0}, "model_GBps": 3.63}
+## #188, 2026-12-29: 4 KiB reads from the cache, main 4539b2a (base) and 6c53dfd (new). S: OSD, round, reads at once, IOPS, us each, the OSD's CPU us for a read (its cores poll), MiB from the drive
+L before round 1: load 1.41 3.33 5.78, busy 196 of 200 for one CPU
+S base 1 1 28761 33.9 129.57 0.0
+S base 1 16 117100 135.4 32.29 0.0
+S new 1 1 28542 34.2 130.45 0.0
+S new 1 16 117553 134.9 32.06 0.0
+L after round 1: load 2.50 3.34 5.66
+L before round 2: load 2.50 3.34 5.66, busy 16 of 200 for one CPU
+S new 2 1 28757 34.0 129.36 0.0
+S new 2 16 119894 132.3 31.58 0.0
+S base 2 1 28395 34.4 130.95 0.0
+S base 2 16 116738 135.8 32.41 0.0
+L after round 2: load 3.26 3.39 5.56
+L before round 3: load 3.26 3.39 5.56, busy 28 of 200 for one CPU
+S base 3 1 28697 34.0 129.63 0.0
+S base 3 16 116155 136.5 32.51 0.0
+S new 3 1 28699 34.0 129.73 0.0
+S new 3 16 119175 133.0 31.75 0.0
+L after round 3: load 3.59 3.44 5.47
+L before round 4: load 3.30 3.38 5.44, busy 111 of 200 for one CPU
+S new 4 1 28384 34.4 130.65 0.0
+S new 4 16 116853 135.7 32.29 0.0
+S base 4 1 28265 34.5 131.37 0.0
+S base 4 16 117098 135.4 32.24 0.0
+L after round 4: load 3.27 3.34 5.34
+L before round 5: load 3.01 3.28 5.31, busy 19 of 200 for one CPU
+S base 5 1 29007 33.7 128.42 0.0
+S base 5 16 116765 135.8 32.36 0.0
+S new 5 1 28726 34.0 129.32 0.0
+S new 5 16 119703 132.5 31.72 0.0
+L after round 5: load 3.91 3.47 5.28
+L before round 6: load 3.91 3.47 5.28, busy 220 of 200 for one CPU
+S new 6 1 28622 34.1 129.85 0.0
+S new 6 16 117039 135.5 32.27 0.0
+S base 6 1 28501 34.2 130.46 0.0
+S base 6 16 116871 135.7 32.34 0.0
+L after round 6: load 3.79 3.48 5.19
+L before round 7: load 3.79 3.48 5.19, busy 29 of 200 for one CPU
+S base 7 1 29030 33.6 128.31 0.0
+S base 7 16 117840 134.6 32.06 0.0
+S new 7 1 28673 34.1 129.68 0.0
+S new 7 16 118567 133.8 31.91 0.0
+L after round 7: load 4.53 3.71 5.19
+L before round 8: load 4.53 3.71 5.19, busy 90 of 200 for one CPU
+S new 8 1 28725 34.0 129.74 0.0
+S new 8 16 118846 133.4 31.85 0.0
+S base 8 1 28480 34.3 130.38 0.0
+S base 8 16 117648 134.8 32.17 0.0
+L after round 8: load 4.59 3.82 5.16

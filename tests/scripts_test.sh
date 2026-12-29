@@ -895,7 +895,9 @@ FILE
 }
 t_model_load_interrupted() {  # where.py watches a process that lives on
   local sig
-  ml_setup "python3 -I \$H/where.py $$ \$B/stop >/dev/null & touch $ST/now; /usr/bin/sleep 60"
+  # (Who sleeps says itself that it is there. A signal is lost if it comes when bash has forked and not yet run the
+  # program, and an INT also while it waits for a program that then ends as usual, such as touch.)
+  ml_setup "python3 -I \$H/where.py $$ \$B/stop >/dev/null & bash -c ': >$ST/now; exec /usr/bin/sleep 60'"
   for sig in INT TERM; do
     rm -f "$ST/now"; ml "$C/cluster.sh" nvosd "$ST/file" & ml_signalled $sig - "$ST/now" 20; ml_clean "SIG$sig"
   done

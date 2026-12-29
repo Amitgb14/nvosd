@@ -30,6 +30,7 @@
 #include "messages/MOSDPeeringOp.h"
 #include "messages/MOSDPing.h"
 #include "messages/MWatchNotify.h"
+#include "osd/cache_hint.h"
 #include "osd/cls_lock.h"
 #include "osd/commands.h"
 #include "osd/crush_update.h"
@@ -3135,7 +3136,7 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           if (on) {
             uint64_t len = x.length ? x.length : UINT64_MAX;
             const auto s0 = ceph::mono_clock::now();
-            r = co_await store_->read(oid, x.offset, len, &d);
+            r = co_await store_->read(oid, x.offset, len, &d, keep_in_cache(o.op.flags));
             if (g_lat_enabled)
               ctx.store_read_us += std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - s0).count();
             ctx.read_error |= r == -EIO;
@@ -3156,7 +3157,7 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           if (!exists) { r = -ENOENT; break; }
           ceph::bufferlist d;
           if (on && o.indata.length()) {
-            r = co_await store_->read(oid, x.offset, o.indata.length(), &d);
+            r = co_await store_->read(oid, x.offset, o.indata.length(), &d, keep_in_cache(o.op.flags));
             ctx.read_error |= r == -EIO;
             if (r < 0) break;
           }

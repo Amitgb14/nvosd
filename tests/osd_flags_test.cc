@@ -1,4 +1,5 @@
-// What the cluster flags allow (osd/map_flags.h), and the gate at which recovery and
+// What the cluster flags allow (osd/map_flags.h), what a client says about the use of data
+// (osd/cache_hint.h), and the gate at which recovery and
 // backfill wait. All of them in an Osd of its own: osd_quiet_test.cc.
 #include <gtest/gtest.h>
 
@@ -6,6 +7,7 @@
 #include <vector>
 
 #include "osd/backfill.h"
+#include "osd/cache_hint.h"
 #include "osd/map_flags.h"
 #include "osd/pull.h"
 #include "rt/reactor.h"
@@ -19,6 +21,19 @@ namespace {
 constexpr uint32_t kAll[] = {CEPH_OSDMAP_NORECOVER, CEPH_OSDMAP_NOBACKFILL,   CEPH_OSDMAP_NOREBALANCE,
                              CEPH_OSDMAP_NOSCRUB,   CEPH_OSDMAP_NODEEP_SCRUB, CEPH_OSDMAP_NOSNAPTRIM,
                              CEPH_OSDMAP_NOOUT};
+
+// Every set of an op's flags: as BlueStore::_do_read(), with bluestore_default_buffered_read.
+TEST(CacheHint, EveryCombination) {
+  for (uint32_t f = 0; f < 0x200; ++f) {
+    const bool will = f & CEPH_OSD_OP_FLAG_FADVISE_WILLNEED, dont = f & CEPH_OSD_OP_FLAG_FADVISE_DONTNEED,
+               once = f & CEPH_OSD_OP_FLAG_FADVISE_NOCACHE;
+    EXPECT_EQ(keep_in_cache(f), will || (!dont && !once)) << f;
+  }
+  EXPECT_TRUE(keep_in_cache(0));
+  EXPECT_TRUE(keep_in_cache(CEPH_OSD_OP_FLAG_FADVISE_RANDOM | CEPH_OSD_OP_FLAG_FADVISE_SEQUENTIAL));
+  EXPECT_FALSE(keep_in_cache(CEPH_OSD_OP_FLAG_FADVISE_SEQUENTIAL | CEPH_OSD_OP_FLAG_FADVISE_DONTNEED));
+  EXPECT_FALSE(keep_in_cache(CEPH_OSD_OP_FLAG_FADVISE_NOCACHE));
+}
 
 // Every set of flags, of the map and of the pool.
 TEST(MapFlags, EveryCombination) {

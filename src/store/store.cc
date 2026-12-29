@@ -541,15 +541,15 @@ class DataCache {
   // Used from other threads too (Store::read_cached): every call locks.
   void set_shared(bool shared) { shared_ = shared; }
 
-  // The cached buffer holding [disk, disk + n), or false.
-  bool get(uint64_t disk, uint64_t n, ceph::bufferptr* bp, uint64_t* from) {
+  // The cached buffer holding [disk, disk + n), or false. used: it is the newest now.
+  bool get(uint64_t disk, uint64_t n, ceph::bufferptr* bp, uint64_t* from, bool used = true) {
     auto l = lock();
     if (by_disk_.empty()) return false;
     auto it = by_disk_.upper_bound(disk);
     if (it == by_disk_.begin()) return false;
     --it;
     if (it->first + it->second.bp.length() < disk + n) return false;
-    lru_.splice(lru_.end(), lru_, it->second.lru);
+    if (used) lru_.splice(lru_.end(), lru_, it->second.lru);
     *bp = it->second.bp;
     *from = disk - it->first;
     return true;
@@ -4101,8 +4101,9 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
 
   // The len bytes of the pieces, holes as zeros, into *out: from the data cache
   // (if it is to be used) or the disk. On an error nothing is added to *out.
-  rt::Task<int> read_pieces(const ghobject_t& o, std::vector<Piece> pieces, uint64_t len, bool use_cache, bool check,
-                            ceph::bufferlist* out, size_t at_once = SIZE_MAX) {
+  // keep: what comes from the disk goes into the cache (see Store::read()).
+  rt::Task<int> read_pieces(const ghobject_t& o, std::vector<Piece> pieces, uint64_t len, bool use_cache, bool keep,
+                            bool check, ceph::bufferlist* out, size_t at_once = SIZE_MAX) {
     Reading guard(this);  // the blocks stay as they are until we finish
     std::vector<ceph::bufferptr> bufs(pieces.size());
     auto units = by_blocks(pieces);
@@ -4113,7 +4114,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       const Piece& pc = pieces[unit[0]];
       ceph::bufferptr b;
       uint64_t from;
-      if (use_cache && !in_log(pc.disk()) && cache.get(pc.disk(), pc.span(), &b, &from)) {
+      if (use_cache && !in_log(pc.disk()) && cache.get(pc.disk(), pc.span(), &b, &from, keep)) {
         for (uint32_t i : unit) {
           bufs[i] = b;
           pieces[i].from += from;
@@ -4149,7 +4150,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         ceph::bufferptr& b = got[k - i];
         const Piece& pc = pieces[miss[k]->front()];
         // Before the guard goes: a block freed meanwhile drops its entry there.
-        if (use_cache && opts.cache_bytes && !in_log(pc.disk())) cache.put(pc.disk(), b);
+        if (use_cache && keep && opts.cache_bytes && !in_log(pc.disk())) cache.put(pc.disk(), b);
         uint64_t used = 0;
         for (uint32_t p : *miss[k]) used += pieces[p].n;
         // A little of much (a write from before format 5): do not keep it all
@@ -4232,7 +4233,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       g_read_prof.total_ns += (std::chrono::steady_clock::now() - t0).count();
     }
   };
-  rt::Task<int> read(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
+  rt::Task<int> read(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out, bool keep) {
     std::optional<ProfRead> prof;
     if (g_store_prof_on) prof.emplace();
     auto since = [](std::chrono::steady_clock::time_point t) { return uint64_t((std::chrono::steady_clock::now() - t).count()); };
@@ -4257,7 +4258,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     const Onode& on = *found;
     if (off >= on.size) co_return 0;
     len = std::min(len, on.size - off);
-    co_return co_await read_pieces(o, pieces_of(on, off, len, opts.verify_reads), len, true, opts.verify_reads, out);
+    co_return co_await read_pieces(o, pieces_of(on, off, len, opts.verify_reads), len, true, keep, opts.verify_reads,
+                                   out);
   }
 
   rt::Task<int> read_verify(const hobject_t& o, ceph::bufferlist* out) {
@@ -4268,7 +4270,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     if (!found) co_return -ENOENT;
     if (lost(name)) co_return -EIO;
     const uint64_t size = found->size;
-    co_return co_await read_pieces(name, pieces_of(*found, 0, size, true), size, false, true, out,
+    co_return co_await read_pieces(name, pieces_of(*found, 0, size, true), size, false, false, true, out,
                                    kVerifyAtOnce);
   }
 
@@ -5041,9 +5043,9 @@ rt::Task<int> Store::commit(Txn txn) {
   co_return co_await m->commit(std::move(txn));
 }
 
-rt::Task<int> Store::read(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
+rt::Task<int> Store::read(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out, bool keep) {
   auto m = impl_;
-  co_return co_await m->read(o, off, len, out);
+  co_return co_await m->read(o, off, len, out, keep);
 }
 
 rt::Task<int> Store::read_verify(const hobject_t& o, ceph::bufferlist* out) {
