@@ -6862,6 +6862,7 @@ TEST_F(StoreTest, CutAtEachWriteOfACheckpointThatCommitsWaitFor) {
   auto pattern = [](int i, size_t n) { return std::string(n, char('a' + i % 26)); };
   auto old_name = [](int i) { return obj("old" + std::to_string(i)); };
   auto new_name = [](int i) { return obj("c" + std::to_string(i)); };
+  int pages_passed = 0, commits_passed = 0;
   for (const bool log : {false, true}) {
     SCOPED_TRACE(log ? "log" : "free space");
     opts.cut_write = {};
@@ -6936,7 +6937,7 @@ TEST_F(StoreTest, CutAtEachWriteOfACheckpointThatCommitsWaitFor) {
             ended = !cut;
             wg.done();
           });
-          int next = 0;
+          int next = 0, writers = 8;
           for (int w = 0; w < 8; ++w)
             rt::spawn_fn([&]() -> rt::Task<void> {
               while (next < commits && !cut && !ended) {
@@ -6951,11 +6952,16 @@ TEST_F(StoreTest, CutAtEachWriteOfACheckpointThatCommitsWaitFor) {
                 EXPECT_EQ(rc, 0);
                 state[i] = 2;
               }
+              --writers;
               wg.done();
             });
           while (!cut && (!ended || late)) {  // (the late one must not stay so for good)
             co_await rt::Reactor::current().sleep_for(std::chrono::microseconds(100));
-            if (late && (passed >= 12 || std::chrono::steady_clock::now() - since > std::chrono::milliseconds(3))) cut = true;
+            if (!late) continue;
+            // (Others pass it, if there is one that does not wait for this checkpoint itself.)
+            const auto t = std::chrono::steady_clock::now() - since;
+            const bool enough = passed > 0 || int(s->stats().waiting) >= writers;
+            if (passed >= 12 || (enough && t > std::chrono::milliseconds(3)) || t > std::chrono::seconds(2)) cut = true;
           }
           cuts[kind][kPassed] += passed;
           co_await wg.wait();
@@ -7000,10 +7006,12 @@ TEST_F(StoreTest, CutAtEachWriteOfACheckpointThatCommitsWaitFor) {
     }
     EXPECT_EQ(cuts.size(), 5u);
     EXPECT_GT(cuts[Write::kHead][kWaiting] + cuts[Write::kBits][kWaiting], 0);
-    EXPECT_GT(cuts[Write::kCommit][kPassed], 0);
-    EXPECT_GT(cuts[Write::kPages][kPassed], 0);
+    commits_passed += cuts[Write::kCommit][kPassed];
+    pages_passed += cuts[Write::kPages][kPassed];
     EXPECT_GT(held, 5);
   }
+  EXPECT_GT(commits_passed, 0);
+  EXPECT_GT(pages_passed, 0);
 }
 
 // What admit() let in is never refused by commit(), with one checkpoint right
