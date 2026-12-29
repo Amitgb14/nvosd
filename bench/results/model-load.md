@@ -180,6 +180,34 @@ write. It was not tried here.
   (#181). For librbd with 32, trials on a busy machine point to the core that has the client's connection. With 1 the cause is
   not known, and CephFS was not looked at.
 
+## A KV cache on the same OSD, and the hint that a model is not to be cached (#188)
+
+2026-12-29, #188's branch at 98fed6d with main 4539b2a, `bench/model-load/hint.sh`; raw lines at the end of `model-load.txt`. One OSD with 4
+cores and a data cache of 384 MB in all. 200 objects of 1 MiB, all cached, are read at random, 200 a second. Beside
+them an image of 1 GiB is loaded through librbd, 4 MiB each, 8 at once. With the hint each read of the image says
+`LIBRADOS_OP_FLAG_FADVISE_DONTNEED`. Three rounds, the order changed with each; least and most of the three:
+
+| Hits of the KV cache's reads | Without the hint | With it |
+|---|---|---|
+| 3 s before the load | 100 % | 100 % |
+| While the model loads (0.3 s, 51 to 79 reads) | 42 to 46 % | 100 % |
+| 3 s after it | 70 to 74 % | 100 % |
+
+The hits come from what the OSD read from the drive beyond the image. Not shown by this: a difference in the speed of the
+load (3.0 to 3.6 GB/s without the hint, 3.3 to 3.6 with it), or in latency, as other work ran on the machine. The rate and the sizes
+are chosen, not taken from a real KV cache: objects that are read more often than the model's data comes in stay cached
+without the hint, too. No BlueStore beside it: its cache did not come to hold all of the hot objects (11 of 200 MiB
+still missed the tenth time), so its hits would not compare.
+
+**A read without a hint is not slower with #188.** 4 KiB reads from the cache, `rados bench` with 157676 objects, nothing read from the drive;
+the OSD on 4 cores, the client on 4 others; the OSD of main 4539b2a and of #188 (6c53dfd) in turns on the same store, 8 rounds, the
+order changed with each. Medians:
+
+| Reads at once | main | #188 | #188 against main in the 8 rounds |
+|---|---|---|---|
+| 1 | 28599 IOPS, 34.1 us | 28686 IOPS, 34.1 us | -1.2 to +1.3 %, median +0.2 % |
+| 16 | 116985 IOPS, 135.6 us | 118707 IOPS, 133.6 us | -0.2 to +2.7 %, median +0.8 % |
+
 ## What was not possible, and what this does not show
 
 - **S3 does not work on nvosd as it is** (#169). Here it ran with the object classes of Ceph's image and one missing

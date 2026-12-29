@@ -535,12 +535,14 @@ class Store {
   // size is not known (need_at_most() of a clone).
   std::shared_ptr<void> announce(Need n);
 
-  // Reads see every committed transaction.
-  rt::Task<int> read(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out);
+  // Reads see every committed transaction. Without keep the data cache serves
+  // what it has, but stays as it is: nothing goes in, and what is there does
+  // not count as used.
+  rt::Task<int> read(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out, bool keep = true);
   // A coroutine of its own, so the ghobject_t lives in its frame while the
   // read runs (the read keeps a reference to it).
-  rt::Task<int> read(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
-    co_return co_await read(ghobject_t(o), off, len, out);
+  rt::Task<int> read(const hobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out, bool keep = true) {
+    co_return co_await read(ghobject_t(o), off, len, out, keep);
   }
   // The whole object, for deep scrub: always from the disk, never the data
   // cache, with every allocation it uses checked against the crc32c stored
