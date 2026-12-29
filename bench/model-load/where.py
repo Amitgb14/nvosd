@@ -1,4 +1,4 @@
-# where.py PID STOPFILE: what each reactor thread of PID does, looked at all the time until STOPFILE is there:
+# where.py PID STOPFILE: what each reactor thread of PID does, looked at all the time until STOPFILE is there or PID has ended:
 # on a CPU, or waiting in which system call, on which function of the kernel; and its CPU time and page faults.
 import collections, glob, os, sys, time
 pid, stop = sys.argv[1:]
@@ -12,7 +12,10 @@ def slurp(p):
     except OSError: return "?"
 ts = glob.glob(f"/proc/{pid}/task/*"); a = {t: stat(t) for t in ts}
 n = {t: collections.Counter() for t in ts}; t0 = time.time(); rounds = 0
-while not os.path.exists(stop):
+def gone():
+    s = slurp(f"/proc/{pid}/stat")
+    return s == "?" or s.rsplit(")", 1)[1].split()[0] in "ZX"
+while not os.path.exists(stop) and not gone():
     for t in ts:
         s = slurp(t + "/syscall").split(" ")[0]
         if s == "running": n[t]["on a CPU (or ready)"] += 1

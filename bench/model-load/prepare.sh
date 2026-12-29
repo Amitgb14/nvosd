@@ -1,13 +1,20 @@
 #!/bin/bash
 # prepare.sh: once, before run.sh: takes the object classes, ceph-fuse and their libraries out of Ceph's image, and
 # builds rbd-fuse (which no image has) with rbd-fuse-lock.patch, all into $WORK. Changes nothing outside it.
+# Builds the image FIO_IMG with fio and its rbd engine, if there is none (dnf, from the network).
 # Needs podman, fuse3 with its headers, and Ceph as scripts/build-ceph.sh builds it (CEPH_BUILD, by default build/ceph).
 # The loaders are not installed here. $PY must have vllm, runai-model-streamer with its s3 part, and fastsafetensors.
 set -euo pipefail
-R=$(cd "$(dirname "$0")/../.." && pwd) H=$(cd "$(dirname "$0")" && pwd); WORK=${WORK:-$R/build/model-load} IMG=${IMG:-quay.io/ceph/ceph:v21.2.0}
+H=$(cd "$(dirname "$0")" && pwd); . "$H/env.sh"
 CB=$(readlink -f "${CEPH_BUILD:-$R/build/ceph}") L=$WORK/fuse
 C=$(sed -n "s/^CMAKE_HOME_DIRECTORY:INTERNAL=//p" $CB/CMakeCache.txt)   # its source
-mkdir -p $WORK/classes $L $WORK/src
+lock_work
+# From another IMG, nothing of the one before may stay. (But it must be ours: $WORK can be any directory.)
+for d in "fuse ceph-fuse" "classes libcls_rbd.so"; do read -r d f <<<"$d"
+  [[ ! -e $WORK/$d || -e $WORK/$d/$f || -z $(ls -A $WORK/$d) ]] || { echo "$WORK/$d is not from prepare.sh: nothing done"; exit 2; }; done
+rm -rf $WORK/fuse $WORK/classes; mkdir -p $WORK/classes $L $WORK/src
+podman image exists $FIO_IMG || printf 'FROM %s\nRUN dnf install -y fio fio-engine-rbd && dnf clean all\n' $IMG >$WORK/src/Containerfile.fio
+podman image exists $FIO_IMG || podman build -q -t $FIO_IMG -f $WORK/src/Containerfile.fio $WORK/src >/dev/null
 podman run --rm --security-opt label=disable -v $WORK:/out --entrypoint sh $IMG -c '
   cp -L /usr/lib64/rados-classes/libcls_*.so /out/classes/; cp -L /usr/bin/ceph-fuse /usr/lib64/librbd.so.1 /usr/lib64/librados.so.2 /out/fuse/
   for b in ceph-fuse librbd.so.1; do ldd /out/fuse/$b; done | awk "/=> \//{print \$3}" | sort -u | while read l; do

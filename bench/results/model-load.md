@@ -3,7 +3,13 @@
 2026-12-28. `nvosd-osd` of main be76207 with 4 cores, as it is (a core polls for 2 ms before it sleeps) and with
 `--no-poll`, and BlueStore of Ceph v21.2.0. One OSD, size 1, its store in an image file on the machine's NVMe drive
 (Samsung 990 PRO), no flushes. Ryzen 7 7700X, RTX 5070 Ti with 16 GB. vLLM 0.35.0, Run:ai Model Streamer 0.18.1,
-fastsafetensors 0.5.0. Nothing else of weight ran on the machine. Script: `bench/model-load/run.sh`. Raw output: `model-load.txt`.
+fastsafetensors 0.5.0. fio 3.36. Nothing else of weight ran on the machine. Raw output: `model-load.txt`.
+
+**How the numbers were made.** The tables of loads, of CPU and of `extra.sh` come from the scripts that
+`bench/model-load/run.sh` was then made from. `run.sh` itself has run whole only with a 1.5B model and one turn, and was
+changed since (`tests/scripts_test.sh` checks how it fails and cleans up, against stubs). Three things were done by hand, with no
+script here, and are marked so: the traces of the loader, the FUSE programs and `radosgw`; vLLM's loader with other settings; and the
+page faults with the data cache off.
 
 **nvosd loads a model about as fast as BlueStore does. What limits it is the way from the OSD to the loader, not the drive:
 3B loads from the local file at 5.9 to 7.4 GB/s, both stores at 1.2 to 2.9 GB/s.** With `--no-poll` nvosd takes less CPU for it than BlueStore.
@@ -11,11 +17,14 @@ fastsafetensors 0.5.0. Nothing else of weight ran on the machine. Script: `bench
 ## How to read the numbers
 
 Median [least-most] of three turns, with the order of the stores changed. Before each load the OSD was started again and
-the page cache had nothing of the file; the drive's own counter showed that all came from there. `=`: the runs of the
+the page cache had nothing of the file; the drive's own counter showed that all came from there (not looked at for librbd). `=`: the runs of the
 two stores overlap, so no difference is shown. A percentage stands where they do not overlap. With three runs each that
 still happens by chance in one of ten comparisons of equal stores, and there are 32 here: a few of the small ones may be
 chance. For librbd, three more runs of each store (`extra.sh`) agree: behind with 1 read at once (there by 3 %, not 9 %),
 ahead with 8; 32 was not repeated.
+
+1, 8 and 32 reads at once always ran in this order, through S3 with the same `radosgw`: a part of the difference between
+them can be the order. (`run.sh` changes it with each turn now.)
 
 ## Speed: Qwen2.5-3B-Instruct (6.2 GB) into the GPU, GB/s
 
@@ -40,9 +49,27 @@ ahead with 8; 32 was not repeated.
 
 "Plain reads" go to memory and not to the GPU. librbd reads the first 3.5 GB of the first file, 4 MiB each.
 
-- Behind BlueStore: librbd with 1 and 32 reads at once, CephFS with 32. Why is not known; it is looked at next.
+- Behind BlueStore: librbd with 1 and 32 reads at once, CephFS with 32. The ticket for it is named in #155.
 - Ahead: librbd with 8, and vLLM's own loader through CephFS.
 - `--no-poll` against nvosd as it is: no difference shown, but for S3 with 8 (+1 %), S3 with 32 (-3 %), CephFS with 32 (+3 %), RBD, `rbd-fuse` with 1 (-3 %), RBD, librbd with 32 (-3 %).
+
+## The same loads in seconds (6.2 GB)
+
+| Way | Loader | Reads at once | nvosd | nvosd `--no-poll` | BlueStore |
+|---|---|---|---|---|---|
+| S3 | Run:ai | 1 | 2.16 [2.13-2.19] | 2.13 [2.11-2.19] | 2.15 [2.04-2.17] |
+| S3 | Run:ai | 8 | 2.61 [2.60-2.62] | 2.60 [2.59-2.60] | 2.51 [2.48-2.51] |
+| S3 | Run:ai | 32 | 2.94 [2.94-3.02] | 3.03 [3.03-3.13] | 2.95 [2.84-2.95] |
+| CephFS, `ceph-fuse` | vLLM's own | 1 | 4.24 [4.19-4.28] | 4.12 [4.11-4.20] | 4.58 [4.56-4.64] |
+| CephFS, `ceph-fuse` | Run:ai | 1 | 2.37 [2.28-2.52] | 2.33 [2.28-2.36] | 2.23 [2.20-2.36] |
+| CephFS, `ceph-fuse` | Run:ai | 8 | 2.31 [2.30-2.38] | 2.31 [2.14-2.39] | 2.36 [2.16-2.40] |
+| CephFS, `ceph-fuse` | Run:ai | 32 | 2.38 [2.36-2.44] | 2.31 [2.29-2.35] | 2.16 [1.75-2.29] |
+| CephFS, `ceph-fuse` | none, plain reads | 32 | 2.23 [2.18-2.28] | 2.18 [2.17-2.24] | 2.08 [2.05-2.11] |
+| RBD, `rbd-fuse` | vLLM's own | 1 | 5.11 [5.08-5.11] | 5.28 [5.28-5.28] | 5.22 [5.22-5.27] |
+| RBD, `rbd-fuse` | Run:ai | 1 | 2.31 [2.31-2.45] | 2.39 [2.35-2.44] | 2.38 [2.32-2.41] |
+| RBD, `rbd-fuse` | Run:ai | 8 | 2.35 [2.21-2.44] | 2.39 [2.17-2.43] | 2.41 [2.34-2.42] |
+| RBD, `rbd-fuse` | Run:ai | 32 | 2.36 [1.95-2.38] | 2.43 [2.06-2.45] | 2.31 [2.25-2.37] |
+| RBD, `rbd-fuse` | none, plain reads | 32 | 2.09 [2.08-2.10] | 2.07 [2.06-2.09] | 2.05 [2.05-2.08] |
 
 ## The local file, GB/s and seconds
 
@@ -83,14 +110,15 @@ weights fit into this GPU, but nothing beside them: not what vLLM needs to run, 
 | RBD, librbd | none, `fio` | 32 | 0.63 [0.62-0.64] | 0.45 [0.45-0.48] | 0.53 [0.53-0.54] |
 
 As it is, nvosd takes up to three times BlueStore's CPU, but for S3. That is polling: with `--no-poll` it takes less
-than BlueStore everywhere, but for librbd with one read at once, where no difference is shown. `extra.sh` says the same,
+than BlueStore everywhere, but for librbd with one read at once, where it takes slightly more: 0.330 to 0.332 s for a GB
+against 0.298 to 0.327. `extra.sh` says the same,
 three runs each, the first file through librbd:
 
 | Reads at once | | GB/s | OSD's CPU seconds for a GB |
 |---|---|---|---|
 | 1 | nvosd | 2.08 [1.99-2.08] | 0.95 [0.95-0.98] |
-| 1 | nvosd `--no-poll` | 1.95 [1.94-1.96] | 0.31 [0.31-0.32] |
-| 1 | BlueStore | 2.15 [2.14-2.23] | 0.31 [0.29-0.31] |
+| 1 | nvosd `--no-poll` | 1.95 [1.94-1.96] | 0.31 [0.310-0.318] |
+| 1 | BlueStore | 2.15 [2.14-2.23] | 0.31 [0.287-0.307] |
 | 8 | nvosd | 4.07 [3.97-4.23] | 0.65 [0.62-0.66] |
 | 8 | nvosd `--no-poll` | 4.13 [4.10-4.16] | 0.39 [0.39-0.39] |
 | 8 | BlueStore | 3.83 [3.75-3.89] | 0.45 [0.44-0.46] |
@@ -120,14 +148,16 @@ With one read at once `--no-poll` is 6 % slower there (the runs do not overlap);
 - **Not the drive**: it gives 7.4 GB/s to one reader of the local file.
 - **Not the store alone**: BlueStore and nvosd are close to each other in every row, and librbd gets up to 4.2 GB/s from them.
 - **vLLM's own loader through FUSE: small requests, one after the other.** It maps the file, and the mount's read-ahead is
-  128 KiB. In a trace (1.5B, one run each, with other work on the machine) the loader's thread waited for a page 73 % of the
+  128 KiB. In a trace by hand (1.5B, one run each, with other work on the machine) the loader's thread waited for a page 73 % of the
   time through `rbd-fuse` and 47 to 61 % through `ceph-fuse`; the FUSE program's threads waited for a request 60 and 77 %.
-- **Loaders that read much at once: probably the one connection.** In the same trace the client's one network thread was on a
+  The `rbd-fuse` load in it was a slow one, 0.50 GB/s, half of the other 1.5B runs (1.11 and 0.94), and one core of the OSD was on
+  a CPU 96.5 % of its time. A core that polls looks busy, so this does not rule out the OSD.
+- **Loaders that read much at once: probably the one connection.** In a trace by hand the client's one network thread was on a
   CPU 64 to 72 % of the time and the OSD core with the connection 82 to 95 %; the other cores 30 to 53 %. That these two
   are the limit is a guess: one OSD cannot show it. (A core that polls counts as on a CPU.)
 - **S3**: the loader and `radosgw` take 1.8 times the CPU of CephFS for a GB with 1 read at once, and 3.2 times with 32.
 
-vLLM's own loader with other settings, same trace runs, 1.5B, GB/s, two runs where there are two numbers:
+vLLM's own loader with other settings, by hand, 1.5B, with other work on the machine, GB/s, two runs where there are two numbers:
 
 | | `rbd-fuse` | `ceph-fuse` |
 |---|---|---|
@@ -143,10 +173,11 @@ write. It was not tried here.
 ## What nvosd itself loses time on
 
 - **Fresh memory** (#174). After a start, each read's buffer stays in the data cache, so the next read needs new memory,
-  which the kernel zeroes. The first read of the image gave 4.16 GB/s, the second 4.78 (one run). Shown: with the cache
+  which the kernel zeroes. The first read of the image gave 4.16 GB/s, the second 4.78 (one run). Shown, by hand: with the cache
   off, 4,500 to 7,600 page faults for each core instead of 122,000 to 161,000. Not known well: how much speed that costs.
 - **Polling**: CPU, not time (above).
-- librbd with 1 and 32 reads at once: open.
+- **librbd with 1 and 32 reads at once**, 9 to 12 % behind BlueStore, and **CephFS with 32**, 5 to 9 %: the core that
+  has the client's connection is the limit with 32; first results are in the ticket for it, named in #155.
 
 ## What was not possible, and what this does not show
 

@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# scripts/test-cluster.sh, scripts/m4-check.sh, bench/write-cost.sh and some
+# scripts/test-cluster.sh, scripts/m4-check.sh, bench/write-cost.sh,
+# bench/model-load and some
 # functions of scripts/flags-check.sh and scripts/stray-check.sh against
 # stubs of podman, of the ceph and rados commands, of nvosd-osd and of
 # nvosd-bench: no cluster, no container, no root.
 #   tests/scripts_test.sh [CASE...]     (default: every case)
 # Each case runs copies of the scripts in a directory of its own. SCRIPTS=DIR
-# takes them from there instead of this tree, WRITE_COST=FILE write-cost.sh.
+# takes them from there instead of this tree, WRITE_COST=FILE write-cost.sh,
+# MODEL_LOAD=DIR bench/model-load.
 set -uo pipefail
 src=$(cd "$(dirname "$0")/.." && pwd)
 SCRIPTS=${SCRIPTS:-$src/scripts} WRITE_COST=${WRITE_COST:-$src/bench/write-cost.sh}
+MODEL_LOAD=${MODEL_LOAD:-$src/bench/model-load}
 top=$(mktemp -d)
-trap 'for f in "$top"/*/root/build/osd*.pid "$top"/*/st/procs; do [[ -f $f ]] && kill -9 $(<"$f"); done 2>/dev/null; rm -rf "$top"' EXIT
+trap 'for f in "$top"/*/root/build/osd*.pid "$top"/*/st/procs; do [[ -f $f ]] && kill -9 $(<"$f"); done 2>/dev/null; pkill -9 -f "$top/"; rm -rf "$top"' EXIT
 
 # ---- Stubs. Their state is the files in $ST. ----
 mkdir "$top/bin"
@@ -23,6 +26,7 @@ cat >"$top/bin/podman" <<'STUB'
 # ST/ctr/NAME: a container; it holds its state. ST/etc/NAME: what it has at
 # /etc/ceph. ST/cannot_inspect: names podman says nothing about. ST/dies: names that exit at once.
 echo "podman $*" >>"$ST/calls"
+readlink /proc/self/fd/* | grep -a "[./]lock$" >>"$ST/podman_locks"
 cmd=$1; shift
 case $cmd in
   run)
@@ -37,13 +41,17 @@ case $cmd in
       esac
       shift
     done
+    if [[ $entry == fio ]]; then
+      [[ -f $ST/fio_fails ]] && { echo "fio: engine rbd not loadable" >&2; exit 1; }
+      echo '{"jobs": [{"error": 0, "read": {"io_bytes": 4096, "bw_bytes": 1e9, "runtime": 1000, "clat_ns": {"mean": 1}}}]}'
+    fi
     [[ $detach ]] || exit 0
     [[ -f $ST/ctr/$name ]] && { echo "name in use" >&2; exit 125; }
     echo "$etc" >"$ST/etc/$name"
     if grep -qx "$name" "$ST/dies" 2>/dev/null; then echo exited >"$ST/ctr/$name"; exit 0; fi
     echo running >"$ST/ctr/$name"
-    [[ $name == nvosd-mgr && ! -f $ST/mgr_never ]] && echo $(($(<"$ST/mgr_epoch") + 1)) >"$ST/mgr_epoch" && echo true >"$ST/mgr_available"
-    [[ $name == nvosd-osd* && ! -f $ST/osd_never ]] && echo "$((RANDOM + 100))" >"$ST/up/${name#nvosd-osd}"
+    [[ $name == *-mgr && ! -f $ST/mgr_never ]] && echo $(($(<"$ST/mgr_epoch") + 1)) >"$ST/mgr_epoch" && echo true >"$ST/mgr_available"
+    [[ $name == *-osd* && ! -f $ST/osd_never ]] && echo "$((RANDOM + 100))" >"$ST/up/${name##*-osd}"
     exit 0 ;;
   container)
     [[ $1 == exists ]] && { [[ -f $ST/ctr/$2 ]]; exit; }
@@ -63,6 +71,9 @@ case $cmd in
       elif [[ $s == running ]]; then basename "$f"; fi
     done ;;
   unshare) exec "$@" ;;
+  image) [[ ! -f $ST/no_image ]]; exit ;;
+  logs)  # ST/signal_cleanup: model-load's cluster.sh gets it while it cleans up
+    if [[ -f $ST/signal_cleanup ]]; then sig=$(<"$ST/signal_cleanup"); rm "$ST/signal_cleanup"; kill -"$sig" -- -"$(<"$ST/ml.pid")"; /usr/bin/sleep 0.1; fi ;;
   cp) ;;
   exec)
     [[ $1 == -i ]] && shift
@@ -151,6 +162,8 @@ cat >"$top/bin/nvosd-osd" <<'STUB'
 #!/usr/bin/python3 -I
 import os, signal, sys, time
 data = sys.argv[sys.argv.index("--osd-data") + 1]
+if "--mkfs" in sys.argv:
+    sys.exit()
 if not os.path.exists(os.environ["ST"] + "/no_open"):
     f = open(data + "/block", "a")
 print("osd.%s is up in epoch 5" % os.path.basename(data), flush=True)
@@ -161,6 +174,23 @@ if os.path.exists(again):
     os.killpg(int(open(os.environ["ST"] + "/wc.pid").read()), sig)
 while True:
     time.sleep(0.002)  # (uses some CPU time)
+STUB
+cat >"$top/bin/curl" <<'STUB'
+#!/bin/bash
+[[ ! -f $ST/curl_fails ]]
+STUB
+cat >"$top/bin/fuse" <<'STUB'
+#!/bin/bash
+# ceph-fuse, rbd-fuse: goes on in the background, and mounts nothing.
+exec -a "$0" /usr/bin/python3 -I -c 'import os, time
+if os.fork() == 0:
+    os.setsid(); [os.dup2(os.open("/dev/null", os.O_RDWR), i) for i in range(3)]; time.sleep(60)' "$@"
+STUB
+cat >"$top/bin/load-python" <<'STUB'
+#!/bin/bash
+# The Python with the loaders. ST/hang: a load that does not end.
+[[ -f $ST/hang ]] && { touch "$ST/hanging"; exec /usr/bin/sleep 60; }
+echo "{\"loader\": \"$2\", \"threads\": $3, \"s\": 1, \"GBps\": 1, \"bytes\": 1000000000}"
 STUB
 cat >"$top/bin/rados" <<'STUB'
 #!/bin/bash
@@ -756,6 +786,157 @@ t_stray_again_quick_client_ends() {
   kill -0 "$pid" 2>/dev/null && no "the client still runs"
   grep -q paxos_propose_interval "$ST/config" && no "the setting stays"
   true
+}
+
+# ---- bench/model-load ----
+ml_setup() {
+  W=$R/build/model-load C=$R/bench/model-load
+  mkdir -p "$R/bench" "$W"/{fuse,classes} "$ST/3B"; cp -r "$MODEL_LOAD" "$C"
+  touch "$W/cls_shim.so" "$W/classes/libcls_rbd.so"; cp "$top/bin/fuse" "$W/fuse/ceph-fuse"; cp "$top/bin/fuse" "$W/fuse/rbd-fuse"
+  cp "$top/bin/load-python" "$ST/py"; head -c 5000 /dev/zero >"$ST/3B/a.safetensors"; echo "${1:-true}" >"$ST/file"
+}
+ml() {  # in a process group of its own, as in a terminal, and with a lock that the caller holds
+  # shellcheck disable=SC2016
+  (cd "$ST" && MODEL_DIR=$ST/3B MODEL=3B THREADS=${THREADS-1} DEV=cpu MIN_FREE=-9999 SIZE=${SIZE:-1} PY=${PY:-$ST/py} timeout 90 setsid -w env --default-signal=INT,TERM,HUP bash -c \
+    'echo $$ >"$ST/ml.pid"; exec 8>"$ST/callers.lock"; flock 8; exec bash "$@"' ml "$@") >"$ST/out" 2>&1
+  rc=$?
+}
+soon() { for _ in $(seq 500); do "$@" && return 0; /usr/bin/sleep 0.02; done; no "never: $*"; return 1; }
+ml_signalled() {  # ml_signalled SIG PID|-PGID FILE SECONDS: once FILE is there; the script must end within SECONDS
+  local t0=$SECONDS; soon test -e "$3"; kill -"$1" -- "$2$(<"$ST/ml.pid")"; wait "$!"
+  ((SECONDS - t0 <= $4)) || no "signal $1: ended after $((SECONDS - t0)) s"
+}
+ml_clean() {
+  [[ ! -e $W/lane/build/cluster ]] || no "$1: left the cluster"
+  [[ -z $(ls "$ST/ctr" | grep nvload) ]] || no "$1: left $(ls "$ST/ctr" | tr '\n' ' ')"
+  ! pgrep -f "$ST/hang|$W/|$C/" >/dev/null || no "$1: still runs: $(pgrep -af "$W/|$C/" | cut -c1-200)"
+  flock -n "$ST/callers.lock" true || no "$1: something still holds the caller's lock"
+  flock -n "$W/lock" true || no "$1: something still holds the lock"
+}
+theirs() { local c; for c; do echo running >"$ST/ctr/$c"; echo "$ST/other/etc" >"$ST/etc/$c"; done; }
+t_model_load_callers_cluster() {  # NVOSD_CLUSTER is the caller's own
+  ml_setup; stores 0; ml "$C/cluster.sh" nvosd "$ST/file"; expect 0 "a run"
+  [[ -s $NVOSD_CLUSTER/osd/0/fsid ]] || no "deleted the caller's cluster"
+  ml_clean "a run"
+}
+t_model_load_another_runs_containers() {
+  ml_setup; theirs nvload-mon nvload-mgr nvload-rgw nvload-mds
+  ml "$C/cluster.sh" nvosd "$ST/file"; expect 1 "with another checkout's run going on"
+  [[ $(ls "$ST/ctr" | wc -l) == 4 ]] || no "removed another run's: left $(ls "$ST/ctr" | tr '\n' ' ')"
+  rm "$ST"/ctr/*; theirs nvload-rgw nvload-mds  # only these two
+  ml "$C/cluster.sh" nvosd "$ST/file"
+  [[ $(ls "$ST/ctr" | wc -l) == 2 ]] || no "the gateway: left $(ls "$ST/ctr" | tr '\n' ' ')"
+}
+t_model_load_same_checkout_twice() {
+  ml_setup; mkdir -p "$W/lane/build/cluster"; : >"$W/lock"
+  exec 7>"$W/lock"; flock 7; ml "$C/cluster.sh" nvosd "$ST/file"; exec 7>&-
+  expect 97 "while a run goes on"; says "another run"
+  [[ -e $W/lane/build/cluster && ! -s $ST/calls ]] || no "touched the run that goes on"
+}
+t_model_load_after_a_crash() {  # old pid files: one of someone else's process, one of our OSD
+  ml_setup; local D=$W/lane/build/cluster mine other
+  mkdir -p "$D/osd/1" "$D/osd/2"
+  /usr/bin/sleep 60 & other=$!; echo $other >"$W/lane/build/osd1.pid"
+  "$R/build/nvosd/tools/osd/nvosd-osd" --osd-data "$D/osd/2" >/dev/null & mine=$!; echo $mine >"$W/lane/build/osd2.pid"
+  "$W/fuse/rbd-fuse" -c "$D/etc/ceph.conf" "$ST/elsewhere"
+  ml "$C/cluster.sh" nvosd "$ST/file"; expect 0 "after a crash"
+  kill -0 $other 2>/dev/null || no "stopped a process that is not its own"
+  ! kill -0 $mine 2>/dev/null || no "left the OSD of the run before"
+  [[ ! -e $W/lane/build/osd1.pid ]] || no "left the pid file"
+  kill $other; ml_clean "after a crash"
+}
+# rbd-fuse stayed and held the caller's lock; the mount can be anywhere, or not there any more.
+t_model_load_fuse_ends_and_holds_no_lock() {
+  local how
+  ml_setup
+  for how in true false "touch $ST/now; bg /usr/bin/sleep 60"; do
+    cat >"$ST/file" <<FILE
+rbd_mount; fs_mount; F rbd-fuse -c \$D/etc/ceph.conf $ST/elsewhere
+[[ \$(fuse_pids | wc -l) == 3 ]] || echo "only \$(fuse_pids | wc -l)"
+for p in \$(fuse_pids) \$(osd_pid); do readlink /proc/\$p/fd/* | grep "[./]lock\$" | sed "s/^/pid \$p holds /"; done
+$how
+FILE
+    rm -f "$ST/now"
+    if [[ $how == touch* ]]; then ml "$C/cluster.sh" nvosd "$ST/file" & ml_signalled TERM "" "$ST/now" 10; else ml "$C/cluster.sh" nvosd "$ST/file"; fi
+    ! grep -E "holds|only" "$ST/out" || no "$how: $(grep -E "holds|only" "$ST/out" | head -3)"
+    [[ ! -s $ST/podman_locks ]] || no "podman gets a lock: $(sort -u "$ST/podman_locks")"
+    ml_clean "FUSE, $how"
+  done
+}
+t_model_load_interrupted() {  # where.py watches a process that lives on
+  local sig
+  ml_setup "python3 -I \$H/where.py $$ \$B/stop >/dev/null & touch $ST/now; /usr/bin/sleep 60"
+  for sig in INT TERM; do
+    rm -f "$ST/now"; ml "$C/cluster.sh" nvosd "$ST/file" & ml_signalled $sig - "$ST/now" 20; ml_clean "SIG$sig"
+  done
+  for sig in INT TERM; do  # and while it cleans up
+    echo true >"$ST/file"; echo $sig >"$ST/signal_cleanup"; ml "$C/cluster.sh" nvosd "$ST/file"
+    [[ ! -e $ST/signal_cleanup ]] || no "the signal was not sent"
+    ml_clean "SIG$sig in the cleanup"
+  done
+}
+t_model_load_where_ends_with_its_process() {
+  ml_setup; /usr/bin/sleep 60 & local p=$! w
+  timeout 10 python3 -I "$C/where.py" $p "$ST/stop" >"$ST/out" & w=$!
+  /usr/bin/sleep 0.3; kill $p; wait $p 2>/dev/null; wait $w || no "goes on after the process has ended"
+  /usr/bin/sleep 60 & p=$!; timeout 10 python3 -I "$C/where.py" $p "$ST/stop" >"$ST/out" & w=$!
+  /usr/bin/sleep 0.3; touch "$ST/stop"; wait $w || no "goes on after the stop file"; says "looks a second"; kill $p
+}
+t_model_load_stopped_in_a_load() {  # as by the time limit: TERM to cluster.sh, which must not wait for the load
+  ml_setup; touch "$ST/hang"
+  ml "$C/cluster.sh" nvosd "$C/turn.sh" & ml_signalled TERM "" "$ST/hanging" 10; ml_clean "stopped in a load"
+}
+t_model_load_run_interrupted() {
+  ml_setup; local sig
+  cat >"$C/cluster.sh" <<'STUB'
+echo "$1" >>"$ST/started"; trap '/usr/bin/sleep 0.3; echo "$1" >>"$ST/cleaned"; exit 1' TERM; touch "$ST/now"; /usr/bin/sleep 60 & wait $!
+STUB
+  for sig in INT TERM HUP; do
+    rm -f "$ST"/{now,started,cleaned}; ml "$C/run.sh" "$ST/3B" & ml_signalled $sig - "$ST/now" 10; expect_run 130 "$sig"
+    [[ $(cat "$ST/started") == nvosd ]] || no "$sig: went on: $(tr '\n' ' ' <"$ST/started")"
+    [[ -s $ST/cleaned ]] || no "$sig: did not wait for the cleanup"
+  done
+  touch "$ST/hang"; rm -f "$ST/started"; ml "$C/run.sh" "$ST/3B" & ml_signalled INT - "$ST/hanging" 5  # in a local load
+  [[ ! -e $ST/started ]] || no "went on after a local load"
+}
+expect_run() { grep -q interrupted "$ST/out" || no "$2: does not say that it was interrupted: $(tail -2 "$ST/out")"; }
+t_model_load_run_refuses_first() {  # and the results of the run before stay
+  ml_setup; mkdir -p "$W/results" "$ST/empty"; echo old >"$W/results/turn-1-nvosd"
+  LOCAL=$ST/nowhere ml "$C/run.sh" "$ST/3B"; expect 2 "a wrong LOCAL"; says "nowhere"
+  LOCAL=$ST/empty ml "$C/run.sh" "$ST/3B"; expect 2 "a LOCAL without safetensors"
+  PY=$ST/nopy ml "$C/run.sh" "$ST/3B"; expect 2 "no Python"
+  touch "$ST/no_image"; ml "$C/run.sh" "$ST/3B"; expect 2 "no image with fio"; says "prepare.sh"; rm "$ST/no_image"
+  mv "$W/fuse/rbd-fuse" "$ST/"; ml "$C/run.sh" "$ST/3B"; expect 2 "without prepare.sh"; says "prepare.sh"; mv "$ST/rbd-fuse" "$W/fuse/"
+  truncate -s $(((1 << 31) / 3 + 2)) "$ST/3B/a.safetensors"; ml "$C/run.sh" "$ST/3B"; expect 2 "a model that does not fit"; says "SIZE=2"
+  truncate -s $(((1 << 31) / 3 + 1)) "$ST/3B/a.safetensors"; EXTRA=0 TURNS=0 ml "$C/run.sh" "$ST/3B"; ! grep -q "too large" "$ST/out" || no "refuses a model that just fits"
+  [[ $(cat "$W/results/turn-1-nvosd") == old ]] || no "deleted the results of the run before"
+}
+t_model_load_relative_paths() {
+  ml_setup; sed -i 's/fs_mount || return 1/true/' "$C/turn.sh"
+  TURNS=1 EXTRA=0 STORES=nvosd PY=./py WORK=../root/build/model-load ml "$C/run.sh" 3B
+  grep -q '^R .*"path": "s3"' "$W"/results/*/turn-1-nvosd || no "no load with a relative PY and WORK: $(tail -3 "$W"/results/*/turn-1-nvosd)"
+}
+t_model_load_a_way_fails() {  # the others go on, each failure is named
+  ml_setup; local l; touch "$ST/curl_fails"
+  ml "$C/cluster.sh" nvosd "$C/turn.sh"; expect 1 "S3 and FUSE fail"; ml_clean "S3 and FUSE fail"
+  for l in "FAILED: nvosd 3B s3" "FAILED: nvosd 3B cephfs" "FAILED: nvosd 3B rbd" '"path": "librbd"'; do says "$l"; done
+  touch "$ST/fio_fails"; ml "$C/cluster.sh" nvosd "$C/turn.sh"; expect 1 "fio fails"; says "FAILED: fio.*engine rbd not loadable"
+}
+t_model_load_librbd_size() {  # whole 4 MiB, 3300 MiB at most, and not past the end of the file
+  ml_setup; local z; sed -i -E 's/^way (s3|cephfs) .*//; s/way rbd rbd_way;//' "$C/turn.sh"
+  for z in "4194304 4194304" "4194305 4194304" "3460300799 3456106496" "3460300800 3460300800" "3464495104 3460300800"; do
+    rm -f "$ST/calls"; truncate -s ${z% *} "$ST/3B/a.safetensors"; ml "$C/cluster.sh" nvosd "$C/turn.sh"; expect 0 "a file of ${z% *}"
+    grep -q -- "--size=${z#* } " "$ST/calls" || no "a file of ${z% *}: $(grep -o -- "--size=[^ ]*" "$ST/calls" | head -1)"
+  done
+}
+t_model_load_image() {  # IMG is for all of Ceph
+  ml_setup; IMG=example/ceph:x ml "$C/cluster.sh" bluestore "$ST/file"; expect 0 "with IMG"
+  ! grep "podman run" "$ST/calls" | grep -v example/ceph:x | grep . >&2 || no "runs another image"
+}
+t_model_load_prepare_not_ours() {
+  ml_setup; rm "$W/fuse/ceph-fuse" "$W/classes/libcls_rbd.so"; echo mine >"$W/classes/notes"; mkdir -p "$R/build/ceph"; touch "$R/build/ceph/CMakeCache.txt"
+  ml "$C/prepare.sh"; expect 2 "a directory that is not from prepare.sh"
+  [[ -s $W/classes/notes && -e $W/fuse/rbd-fuse ]] || no "deleted it"
 }
 
 run_case() {
