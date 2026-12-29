@@ -5193,7 +5193,13 @@ rt::Task<Need> Store::need(const Txn& txn) {
     n = m.need_of(txn, true);
     if ((n.clones = Impl::clones(txn))) Impl::add(&n, m.need_of_clones(txn));
   };
-  if (!m.read_ready(look)) co_await m.index.read(look);
+  if (m.read_ready(look)) co_return n;
+  if (m.closing) {  // nobody reads the pages any more: what is known without them
+    n = m.need_of(txn, false);
+    n.clones = Impl::clones(txn);
+    co_return n;
+  }
+  co_await m.index.read(look);
   co_return n;
 }
 rt::Task<int> Store::admit(Need n) {

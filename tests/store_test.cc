@@ -7887,3 +7887,40 @@ TEST_F(StoreTest, AllKindsMatchModelAndFitWhatIsKept) {
   }
   std::cout << checked << " checkpoints looked at" << std::endl;
 }
+
+// A store that has closed answers how much a transaction needs, though what that is
+// lies in pages that are not in memory: nobody reads them any more.
+TEST_F(StoreTest, AClosedStoreSaysWhatATransactionNeeds) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    {
+      auto s = co_await open();
+      for (int i = 0; i < 40; ++i) {
+        Txn t;
+        for (int k = 0; k < 100; ++k) t.setattr(obj("o" + std::to_string(i) + "." + std::to_string(k)), "a", bl(std::string(200, 'a')));
+        t.omap_setkeys(obj("o" + std::to_string(i)), {{"k", bl(std::string(3000, 'v'))}});
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+      co_await s->close();
+    }
+    for (const std::string what : {"write", "keys", "clone"}) {
+      auto s = co_await open();  // no page in memory
+      co_await s->close();
+      auto done = std::make_shared<bool>(false);
+      auto t = std::make_shared<Txn>();
+      if (what == "write") t->write(obj("o7"), 0, bl(std::string(4096, 'w')));
+      if (what == "clone") t->clone(obj("o7"), obj("c"));
+      if (what == "keys") {
+        std::map<std::string, ceph::bufferlist> kv;
+        for (int i = 0; i < 8; ++i) kv["k" + std::to_string(i)] = bl("v");
+        t->omap_setkeys(obj("o7"), std::move(kv));
+      }
+      rt::spawn_fn([s = s.get(), done, t]() -> rt::Task<void> {
+        co_await s->need(*t);
+        *done = true;
+      });
+      for (int i = 0; i < 200 && !*done; ++i) co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(5));
+      EXPECT_TRUE(*done) << what;
+    }
+  });
+}
