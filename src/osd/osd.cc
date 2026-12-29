@@ -2578,7 +2578,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   auto note_answered = [&](int r, bool by_us) {
     PG* now = find_pg(spg);
     if (!now) return;
-    if (r >= 0 && accepted->sent_again && !accepted->later_looked_up &&
+    if (r >= 0 && accepted->sent_again && !accepted->later_found &&
         !backoffs_.blocks(c.get(), spg, op->get_hobj().get_head()))
       now->write_dropped(*op, c);
     else
@@ -2687,6 +2687,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   };
   auto answer_logged = [&](PG* p, Logged d) -> rt::Task<void> {
     ++stats_.dup_ops;
+    if (op->get_retry_attempt() > 0) accepted_.found(*op);
     int r = co_await p->wait_for_write(d.v);
     OPTRACE(op, "dup of " << d.v << ": " << r);
     if (r == PG::kCancelled) {
@@ -2706,10 +2707,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   const epoch_t interval = pg->ps().get_info().history.same_interval_since;
   auto& held = held_[spg];  // only until the first wait: the PG may go
   const auto logged = find_logged(pg);
-  if (is_write) {
-    pg->write_looked_up(*op, c, logged ? &logged->v : nullptr);
-    if (op->get_retry_attempt() > 0) accepted_.looked_up(*op);
-  }
+  if (is_write) pg->write_looked_up(*op, c, logged ? &logged->v : nullptr);
   if (auto d = logged) {
     held.begin(began.r);
     co_await answer_logged(pg, *d);
@@ -3041,11 +3039,11 @@ uint64_t Osd::leave_free(bool quick) {
 
 // (The first as in PG::log_to_trim(); the last is what replicas say, and are asked for. A PG log
 // that waits a little may wait only for shares to run out, as in report_loop().)
-bool Osd::logs_may_grow() const {
-  return store_->fullness() <= 0.8 && !pg_commits_.short_of_room(kLogMayWait) &&
-         room_share(*store_, nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio), pgs_.size()) >=
-             kPeerWrite;
+uint64_t Osd::log_share() const {
+  if (pg_commits_.short_of_room(kLogMayWait)) return 0;
+  return room_share(*store_, nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio), pgs_.size());
 }
+bool Osd::logs_may_grow() const { return store_->fullness() <= 0.8 && log_share() >= kPeerWrite; }
 bool Osd::pauses_writes(spg_t pgid, epoch_t e) const {
   const OSDMapRef m = map_ && map_->get_epoch() == e ? map_ : get_map(e);
   return !m || m->test_flag(CEPH_OSDMAP_PAUSEWR) || full_for_clients(*m, pgid);

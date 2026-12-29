@@ -291,6 +291,24 @@ TEST(PeerRoom, AnyShort) {
   EXPECT_TRUE(r.any_short());
 }
 
+// What may be held in the log goes by these.
+TEST(PeerRoom, LeastBesideLogsAndFullest) {
+  Room r;
+  EXPECT_EQ(r.least_beside_logs(), UINT64_MAX);
+  EXPECT_EQ(r.fullest(), 0);
+  r.told(1, 0, t0);  // an older build: says nothing
+  EXPECT_EQ(r.least_beside_logs(), UINT64_MAX);
+  r.told(2, room_to_result(30 * kMiB), t0, false, 0.70);
+  r.told(3, room_to_result(0), t0, true, 0.75);  // it writes a PG log
+  EXPECT_EQ(r.least_beside_logs(), 30 * kMiB);
+  EXPECT_EQ(r.fullest(), 0.75);
+  r.told(3, room_to_result(15 * kMiB), t0);
+  EXPECT_EQ(r.least_beside_logs(), 15 * kMiB);
+  EXPECT_EQ(r.fullest(), 0.70);
+  r.clear();
+  EXPECT_EQ(r.fullest(), 0);
+}
+
 // For the log: who has the least room.
 TEST(PeerRoom, Least) {
   PeerRoom<int> p;

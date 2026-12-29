@@ -8,6 +8,7 @@
 #include <random>
 #include <string>
 
+#include "osd/peer_room.h"
 #include "osd/resent.h"
 
 using namespace std::chrono_literals;
@@ -407,6 +408,117 @@ TEST_F(ResentUnit, IdleAtTheChange) {
   begin();
   EXPECT_EQ(r.hold_from(), at(1));
 }
+// The log is let go: nobody is waited for whose entries are all gone, and all others are.
+TEST_F(ResentUnit, WhatIsGoneIsNotHeld) {
+  add(1, req(1, 10)), add(2, req(2, 5)), add(3, req(1, 12)), add(4, req(3, 1)), add(5, req(4, 1));
+  begin();
+  r.trimmed(eversion_t());
+  EXPECT_EQ(r.hold_from(), at(1));
+  r.trimmed(at(2));  // 1 has another one
+  EXPECT_EQ(r.waits_for().first, 3u);
+  drop(3, 1);        // owed: a copy may be here that gets an entry
+  comes(4, 0);       // it sends its writes again: they get entries
+  answer(4, 0);
+  later(3s);
+  r.trimmed(at(5));
+  EXPECT_EQ(r.waits_for().first, 2u);
+  begin();           // (a log as before)
+  r.trimmed(at(5));
+  EXPECT_EQ(r.waits_for().first, 1u);
+  later(120s);
+  EXPECT_FALSE(r.holds());
+  r.trimmed(at(9));
+}
+// Who sends again now: any may, soon after the change; and later those that came, or were dropped.
+TEST_F(ResentUnit, WhoSendsAgain) {
+  add(1, req(1, 10)), add(2, req(2, 5));
+  begin();
+  EXPECT_TRUE(r.sending(now + R::kSoon - 1ms));
+  EXPECT_FALSE(r.sending(now + R::kSoon));
+  later(R::kSoon);
+  comes(1, 9), answer(1, 9);
+  EXPECT_TRUE(r.sending(now));
+  cut(1), later(1s);
+  EXPECT_FALSE(r.sending(now));
+  drop(2, 5);
+  EXPECT_TRUE(r.sending(now));
+  cut(2), later(1s);
+  EXPECT_FALSE(r.sending(now));
+  comes_with(epoch - 1, 2, 5);  // a copy from before the change
+  EXPECT_TRUE(r.sending(now));
+  r.clear();
+  EXPECT_FALSE(r.sending(now));
+}
+// By the fill of the store, for each kind of client.
+TEST(HoldRoomTest, Levels) {
+  constexpr uint64_t kShare = 64 << 20, kUsual = 4 << 20;
+  for (const double up_to : {HoldRoom::kSending, HoldRoom::kMaybe}) {
+    for (const double full : {0.0, up_to - 0.0001}) EXPECT_EQ(HoldRoom(up_to).look(full, kShare, kUsual, 0), kShare / 4);
+    for (const double full : {up_to, up_to + 0.0001, 1.0}) EXPECT_EQ(HoldRoom(up_to).look(full, kShare, kUsual, 0), 0u);
+  }
+  EXPECT_EQ(HoldRoom(0.75).look(0.5, kUsual, kUsual, 0), kUsual / 4);
+  EXPECT_EQ(HoldRoom(0.75).look(0.5, kUsual - 1, kUsual, 0), 0u);
+  EXPECT_EQ(HoldRoom(0.75).look(0.5, 0, kUsual, 0), 0u);
+  EXPECT_EQ(HoldRoom(0.75).look(0.5, UINT64_MAX, kUsual, 0), UINT64_MAX / 4);
+}
+// All PGs of a core together get 1/16 of what is free, one or many.
+TEST(HoldRoomTest, OnePgAndMany) {
+  constexpr uint64_t kSize = 100ull << 30, kUsual = kPeerWrite;
+  for (const size_t pgs : {1, 2, 50, 200}) {
+    const uint64_t share = room_share(0.5, 0.97, kSize, 0, pgs);
+    const uint64_t all = HoldRoom(0.75).look(0.5, share, kUsual, 0) * pgs, free = (room_end(0.97, kSize, 0, pgs) - 0.5) * kSize;
+    EXPECT_LE(all, free / 16);
+    EXPECT_GE(all, free / 16 - 8 * pgs);
+  }
+  // So many that each has less than a write.
+  EXPECT_EQ(HoldRoom(0.75).look(0.5, room_share(0.5, 0.97, 1ull << 30, 0, 200), kUsual, 0), 0u);
+}
+TEST(HoldRoomTest, NotAgainBeforeThereIsClearlyMore) {
+  constexpr uint64_t kUsual = 4, k = 1000;
+  HoldRoom h(0.75);
+  EXPECT_EQ(h.look(0.74, 4 * k, kUsual, k), k);         // just what it may
+  EXPECT_EQ(h.look(0.74, 4 * k - 4, kUsual, k), k - 1);  // too much
+  EXPECT_EQ(h.look(0.74, 8 * k, kUsual, 0), k - 1);
+  EXPECT_EQ(h.look(0.70, 80 * k, kUsual, 0), k - 1);
+  EXPECT_EQ(h.look(0.6999, 8 * k - 12, kUsual, 0), k - 1);
+  EXPECT_EQ(h.look(0.6999, 8 * k - 8, kUsual, 0, false), k - 1);  // (a replica has not told us)
+  EXPECT_EQ(h.look(0.6999, 8 * k - 8, kUsual, 0), 2 * k - 2);
+  // Up and down: it only falls.
+  for (int i = 0; i < 10; ++i) EXPECT_EQ(h.look(i & 1 ? 0.74 : 0.76, 4 * k, kUsual, i ? 0 : 5), 0u) << i;
+  EXPECT_EQ(h.look(0.6999, 7 * k, kUsual, 0), 0u);
+  EXPECT_EQ(h.look(0.60, 8 * k, kUsual, 0), 2 * k);
+  // Nothing was held: nothing was let go, and the limit follows the room.
+  HoldRoom idle(0.75);
+  for (int i = 0; i < 10; ++i) EXPECT_EQ(idle.look(i & 1 ? 0.74 : 0.76, 4 * k, kUsual, 0), i & 1 ? k : 0) << i;
+}
+TEST(EntrySizeTest, TheMeanOfTheLast) {
+  EntrySize s;
+  EXPECT_EQ(s.mean(), EntrySize::kBesideNames);
+  for (int i = 0; i < 1000; ++i) s.add(10);
+  EXPECT_EQ(s.mean(), EntrySize::kBesideNames + 10);
+  for (int i = 0; i < 5000; ++i) s.add(2048), s.forget(1000);
+  EXPECT_GT(s.mean(), EntrySize::kBesideNames + 1900);
+  s.clear();
+  s.forget(0);
+  EXPECT_EQ(s.mean(), EntrySize::kBesideNames);
+}
+// PGs with a client that sends its writes again get all; the others leave a quarter, and let go.
+TEST(HeldInAllTest, WhoGetsWhat) {
+  HeldInAll h;
+  EXPECT_EQ(h.take(100, 0, true), 0u);
+  EXPECT_EQ(h.take(100, 1000, false), 100u);
+  EXPECT_EQ(h.take(1000, 1000, false), 650u);
+  EXPECT_EQ(h.take(1, 1000, false), 0u);
+  EXPECT_EQ(h.too_many(750, 1000), 0u);
+  EXPECT_EQ(h.take(1000, 1000, true), 250u);
+  EXPECT_EQ(h.take(1, 1000, true), 0u);
+  EXPECT_EQ(h.too_many(750, 1000), 188u);
+  EXPECT_EQ(h.too_many(100, 1000), 26u);
+  EXPECT_EQ(h.too_many(0, 1000), 0u);
+  h.give(1000);
+  EXPECT_EQ(h.all(), 0u);
+  EXPECT_EQ(h.take(UINT64_MAX, UINT64_MAX, true), UINT64_MAX);
+}
 TEST_F(ResentUnit, EntriesToTrim) {
   for (int i = 1; i <= 5; ++i) add(i, req(1, i));
   EXPECT_EQ(entries_to_trim(log, kNone, 3, 0), 3u);
@@ -561,14 +673,17 @@ struct Model {
     const uint64_t over = n > kUsual + limit ? n - kUsual - limit : 0;
     const uint64_t held = entries_to_trim(log, r.hold_from(), n - kUsual, 0);
     const uint64_t go = entries_to_trim(log, r.hold_from(), n - kUsual, over);
+    eversion_t last;
     for (uint64_t i = 0; i < go; ++i) {
       const auto& e = log.front();
       const bool forced = i >= held;
       const bool needed = e.comes_again && clients[e.who].unanswered.count(e.reqid.tid);
       ASSERT_TRUE(forced || !needed) << e.reqid << " is trimmed, and may come again";
       if (needed || clients[e.who].unanswered.count(e.reqid.tid)) excused.insert({e.who, e.reqid.tid});
+      last = e.version;
       log.pop_front();
     }
+    r.trimmed(last);
     if (go > held) ASSERT_GE(log.size(), kUsual + limit) << "more was trimmed than the limit asks for";
   }
 

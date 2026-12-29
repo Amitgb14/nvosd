@@ -80,7 +80,7 @@ struct AcceptedOp : boost::intrusive::list_base_hook<
   // start (again) here, not even once the client may go on. Older ones were dropped
   // then, and are still to come.
   bool sent_again = false;
-  bool later_looked_up = false;  // a later copy of it is here, and was looked up in the PG's log
+  bool later_found = false;  // a later copy of it is here, and has found its entry in the PG's log
   const ceph::ref_t<const MOSDOp> op;
   // It must not start: refuse it if fenced, else forget it.
   bool stopped() const { return fenced || client->dropped(); }
@@ -114,10 +114,10 @@ class AcceptedOps {
     for (auto& a : ops_)
       if (a.client.get() == c && a.op && which(*a.op)) a.sent_again = true;
   }
-  // It is looked up in the log now: said to the earlier copies of it that are here.
-  void looked_up(const MOSDOp& op) {
+  // It has found its entry in the log: said to the earlier copies of it that are here.
+  void found(const MOSDOp& op) {
     for (auto& a : ops_)
-      if (same(a, op) && a.op->get_retry_attempt() < op.get_retry_attempt()) a.later_looked_up = true;
+      if (same(a, op) && a.op->get_retry_attempt() < op.get_retry_attempt()) a.later_found = true;
   }
   // One with the same request id: its client sent it before, perhaps over another connection.
   bool has_another(const MOSDOp& op) const {

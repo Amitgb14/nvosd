@@ -25,6 +25,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <map>
@@ -53,6 +54,9 @@ class Resent {
   // The same where it costs nothing to be surer: a client that has nothing under way.
   static constexpr auto kIdle = std::chrono::seconds(30);
   static inline Duration idle = kIdle;  // (tests of an OSD do not wait so long)
+  // A client that has unanswered writes sends them again so soon after a change, or has a reason not to.
+  static constexpr auto kSoon = std::chrono::seconds(5);
+  static inline Duration soon = kSoon;
 
   // The PG is active in the interval that began with the map `since`, with this log (a list
   // of pg_log_entry_t). wait: how long we wait for a client of which nothing comes, and for
@@ -64,6 +68,7 @@ class Resent {
     began_ = now;
     std::map<Client, Open> were = std::exchange(open_, {});
     oldest_.clear();
+    newest_.clear();
     // Those that were dropped: the client sends them when it may go on, perhaps after
     // later ones. (One that ran runs again here, and is dropped then if its client has to keep it.) All others come in their order.
     std::unordered_map<ClientTid, Write*, Hash> kept;
@@ -84,6 +89,7 @@ class Resent {
       Open& o = it->second;
       if (first) o.oldest = e.version, o.until = now + wait;
       o.last = std::max(o.last, e.reqid.tid);
+      o.newest = e.version;
       if (kept.empty()) continue;
       if (auto k = kept.find({c, e.reqid.tid}); k != kept.end()) {
         keep(o, k->first, *k->second);
@@ -97,6 +103,7 @@ class Resent {
       Open& o = it->second;
       if (first) o.oldest = log.empty() ? eversion_t() : log.back().version, o.until = now + wait;
       o.last = std::max(o.last, id.second);
+      o.newest = eversion_t::max();
       keep(o, id, *w);
     }
     // One that was idle: the last answer of this OSD, the primary before, has arrived. (If a write
@@ -106,13 +113,30 @@ class Resent {
       const bool idle = it->second.owed.empty() && was_idle(it->first, now);
       it = idle ? open_.erase(it) : std::next(it);
     }
-    for (auto& [c, o] : open_) oldest_.emplace(o.oldest, c);
+    for (auto& [c, o] : open_) oldest_.emplace(o.oldest, c), newest_.emplace(o.newest, c);
     prune();
   }
 
   // The entries from here on are to stay; eversion_t::max(): none has to.
   eversion_t hold_from() const { return oldest_.empty() ? eversion_t::max() : oldest_.begin()->first; }
   bool holds() const { return !oldest_.empty(); }
+  // The log ends after `to` now. Nothing is left to hold for a client whose entries are all gone,
+  // but for one that is owed something: a copy of it can be here that gets an entry yet.
+  void trimmed(eversion_t to) {
+    while (!newest_.empty() && newest_.begin()->first <= to) {
+      const auto it = open_.find(newest_.begin()->second);
+      if (it->second.owed.empty()) close(it);
+      else may_get_one(it);
+    }
+  }
+  // A client sends its writes again now, or it is so soon after the change that all may be about to.
+  // Else there are only clients that might come.
+  bool sending(Time now) const {
+    return holds() && (now - began_ < soon || std::any_of(open_.begin(), open_.end(), [](auto& c) {
+             const Open& o = c.second;
+             return !o.owed.empty() || o.old_copy || (o.number && !gone(o));
+           }));
+  }
   // Sent before this interval: its client sends it again.
   bool is_old(uint32_t epoch) const { return epoch < since_; }
 
@@ -130,6 +154,7 @@ class Resent {
       Open& o = open(client(r), at, began_)->second;
       o.last = std::max(o.last, r.tid);
       o.came = false;
+      o.old_copy = true;
       return;
     }
     if (it == open_.end() || !over(it->second, conn, now)) return;
@@ -140,6 +165,7 @@ class Resent {
     o.until = std::max(o.until, now + wait_);
     // (Not settle(): that goes over all it is owed, and this is for each write.)
     if (done(o, now)) close(it);
+    else may_get_one(it);
   }
   // A write is dropped, not looked up: its client sends it again, perhaps after later ones
   // for other objects. at: its entry in the log; the log's head, if it has none, but a copy of
@@ -199,6 +225,7 @@ class Resent {
   void clear() {
     open_.clear();
     oldest_.clear();
+    newest_.clear();
     answered_.clear();
   }
 
@@ -220,10 +247,11 @@ class Resent {
   };
   struct Open {
     ceph_tid_t last = 0;
-    eversion_t oldest;
+    eversion_t oldest, newest;  // its entries; newest is max() while it may still get one
     Time until{};               // it is gone, if nothing comes
     std::weak_ptr<Conn> conn;   // that its writes came over
     uint64_t number = 0;        // its number; 0: none came yet
+    bool old_copy = false;      // one from before the change came: its client is there
     bool came = false;          // one with `last` or a later one, over conn
     std::map<ceph_tid_t, Write> owed;
   };
@@ -263,8 +291,16 @@ class Resent {
       o.oldest = at;
       oldest_.emplace(at, c);
     }
+    if (added) newest_.emplace(o.newest, c);
+    may_get_one(it);
     o.until = std::max(o.until, now + wait_);
     return it;
+  }
+  void may_get_one(It it) {
+    Open& o = it->second;
+    if (o.newest == eversion_t::max()) return;
+    newest_.erase({o.newest, it->first});
+    newest_.emplace(o.newest = eversion_t::max(), it->first);
   }
   // Unless a later copy of it is known.
   static void owes(Open& o, ceph_tid_t tid, Write w) {
@@ -273,7 +309,7 @@ class Resent {
   }
   // It sends all again, as after an interval change.
   void anew(Open& o, Time now) {
-    o.came = false;
+    o.came = o.old_copy = false;
     o.owed.clear();
     o.conn.reset();
     o.number = 0;
@@ -303,11 +339,12 @@ class Resent {
   static bool done(const Open& o, Time now) { return o.owed.empty() && (o.came || now >= o.until); }
   void close(It it) {
     oldest_.erase({it->second.oldest, it->first});
+    newest_.erase({it->second.newest, it->first});
     open_.erase(it);
   }
 
   std::map<Client, Open> open_;
-  std::set<std::pair<eversion_t, Client>> oldest_;  // of open_
+  std::set<std::pair<eversion_t, Client>> oldest_, newest_;  // of open_
   std::unordered_map<Client, Answered, Hash> answered_;
   size_t prune_at_ = 64;
   Duration wait_{};
@@ -350,6 +387,85 @@ class HeldCount {
  private:
   uint64_t base_ = 0, held_ = 0;
   bool on_ = false;
+};
+
+// How many bytes of its log a PG may hold for clients, by the room in its store and its replicas'.
+// The held part must not be what fills a store: from some 77% on writes stand still for room.
+class HoldRoom {
+ public:
+  // Up to this fill for clients that send their writes again now; and for those that only might come,
+  // which are the first to be let go.
+  static constexpr double kSending = 0.75, kMaybe = 0.70;
+  // What was let go is not held again before the store is below this.
+  static constexpr double kAgain = 0.70;
+  // A PG's share is a quarter of what is free for usual writes, divided by the PGs of the core
+  // (room_share()). Of that so much is for the held part: 1/16 of what is free in all.
+  static constexpr uint64_t kPart = 4;
+
+  explicit HoldRoom(double up_to) : up_to_(up_to) {}
+  // Now and then. full: Store::fullness(). share: the least of our own core and the replicas'. usual:
+  // what a usual write takes, with less nothing is held. held: bytes that the PG holds now. known: false
+  // if not all replicas have told us yet; one can be why something was let go.
+  uint64_t look(double full, uint64_t share, uint64_t usual, uint64_t held, bool known = true) {
+    const uint64_t room = share / kPart, may = full >= up_to_ || share < usual ? 0 : room;
+    if (low_ && known && full < kAgain && room / 2 >= low_->room && may) low_.reset();
+    if (low_) low_ = {std::min(low_->room, room), std::min(low_->may, may)};
+    else if (held > may) low_ = {room, may};
+    return low_ ? low_->may : may;
+  }
+
+ private:
+  struct Low {
+    uint64_t room, may;
+  };
+  double up_to_;
+  std::optional<Low> low_;  // since something was let go: the least there was
+};
+
+// What an entry of a PG's log takes on the disk, about: the mean of those that were written lately.
+class EntrySize {
+ public:
+  static constexpr uint64_t kBesideNames = 176;
+  void add(uint64_t names) {
+    bytes_ += kBesideNames + names;
+    ++n_;
+  }
+  // The log has so many: what is no longer there is to count for less and less.
+  void forget(uint64_t entries) {
+    if (n_ > 2 * entries + 100) bytes_ /= 2, n_ /= 2;
+  }
+  void clear() { bytes_ = n_ = 0; }
+  uint64_t mean() const { return n_ ? bytes_ / n_ : kBesideNames; }
+
+ private:
+  uint64_t bytes_ = 0, n_ = 0;
+};
+
+// The entries that all PGs of an OSD hold, on all its cores. A PG takes some at a time and gives back
+// what it does not need every second, so that its writes do not all come here.
+class HeldInAll {
+ public:
+  static constexpr uint64_t kAtOnce = 256;
+  // How many of n it gets. The last quarter of the limit is only for PGs with a client that sends its
+  // writes again now.
+  static uint64_t most(uint64_t limit, bool sending) { return sending ? limit : limit - limit / 4; }
+  uint64_t take(uint64_t n, uint64_t limit, bool sending) {
+    uint64_t was = n_, got;
+    do {
+      got = std::min(n, most(limit, sending) - std::min(most(limit, sending), was));
+    } while (got && !n_.compare_exchange_weak(was, was + got));
+    return got;
+  }
+  void give(uint64_t n) { n_ -= n; }
+  // Of `held`, what a PG with nobody who sends lets go when all have more than such PGs may.
+  uint64_t too_many(uint64_t held, uint64_t limit) const {
+    const uint64_t all = n_, may = most(limit, false);
+    return all > may ? std::min(held, uint64_t(double(held) * double(all - may) / double(all)) + 1) : 0;
+  }
+  uint64_t all() const { return n_; }
+
+ private:
+  std::atomic<uint64_t> n_{0};
 };
 
 }  // namespace nvosd::osd

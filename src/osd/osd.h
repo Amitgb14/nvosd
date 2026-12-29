@@ -141,7 +141,7 @@ struct OsdShared {
   PerfCounters* perf_osd = nullptr;      // thread-safe (atomic counters)
   PerfCounters* perf_rs = nullptr;
   std::atomic<int> total_pgs{0};
-  std::atomic<uint64_t> held_entries{0};  // OsdConfig::resent_entries is the limit
+  HeldInAll held;                        // OsdConfig::resent_entries is the limit
   store::MemoryTarget memory;
 
   // Every second each core reports here what core 0 sends for the OSD:
@@ -218,13 +218,11 @@ class Osd {
   bool logs_may_grow() const;
   // How long a client is waited for that may send writes again; 0: not at all.
   rt::Clock::duration resent_wait() const { return cfg_.resent_entries ? cfg_.resent_wait : rt::Clock::duration(0); }
-  // The entries that a PG holds for that change by `by`.
-  void holds_entries(int64_t by) { sh_.held_entries += by; }
-  // All together, with that of the next write, are so many too many.
-  uint64_t too_many_held() const {
-    const uint64_t n = sh_.held_entries + 1;
-    return n > cfg_.resent_entries ? n - cfg_.resent_entries : 0;
-  }
+  // The log entries that all PGs hold for that, and how many they may.
+  HeldInAll& held_in_all() { return sh_.held; }
+  uint64_t resent_entries() const { return cfg_.resent_entries; }
+  // The share of the room here that a PG has (peer_room.h); 0 while a PG log waits for room.
+  uint64_t log_share() const;
   // A client still has to keep a write of its that was dropped: it was told to, or we had no room.
   bool still_kept(spg_t pgid, const std::shared_ptr<net::Msgr2Conn>& c, const hobject_t& head, ceph_tid_t tid) const {
     const auto d = dropped_.find(pgid);

@@ -28,6 +28,9 @@ namespace nvosd::osd {
 
 namespace {
 
+constexpr uint64_t kFewAtOnce = 200;  // entries that a write trims with little room, or to hold less
+uint64_t names_of(const hobject_t& o) { return o.oid.name.size() + o.nspace.size() + o.get_key().size(); }
+
 // Replicated pools: readable when we have the object, recoverable when
 // anyone has it (Ceph's ReplicatedBackend predicates).
 struct ReadablePred : IsPGReadablePredicate {
@@ -514,7 +517,8 @@ void PG::on_change(ObjectStore::Transaction&) {
   late_.clear();
   if (!ps_.is_primary()) {
     resent_.clear();
-    change_held([&] { held_.end(); });
+    held_.end();
+    give_back(0);
     scrub_moved_ = true;
     if (!ps_.get_osdmap()->have_pg_pool(pgid_.pool())) forget_scrub_request();  // (nothing to ask again)
     else if (scrub_asked_) drop_scrub_request(scrub_repair_asked_, "another OSD became its primary");
@@ -527,7 +531,11 @@ void PG::on_activate_complete() {
   if (osd_.resent_wait() > rt::Clock::duration(0)) {
     const auto& log = ps_.get_pg_log().get_log().log;
     resent_.begin(log, ps_.get_info().history.same_interval_since, rt::Clock::now(), osd_.resent_wait());
-    change_held([&] { held_.begin(log.size(), get_target_pg_log_entries()); });
+    entry_size_.clear();
+    for (auto& e : log) entry_size_.add(names_of(e.soid));
+    held_.begin(log.size(), get_target_pg_log_entries());
+    work_out_limit(false);
+    count_held();
     said_let_go_ = false;
   }
   if (ps_.needs_recovery()) {
@@ -712,6 +720,7 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
 
   r->trim_to = calc_trim_to();
   r->committed_to = ps_.get_pg_committed_to();
+  if (resent_.holds()) entry_size_.add(names_of(oid));
   ps_.pre_submit_op(oid, log, r->v);
   mark();
 
@@ -779,18 +788,23 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   co_return r->result;
 }
 
-uint64_t PG::log_to_trim() const { return log_to_trim(osd_.cct()->_conf->osd_pg_log_trim_min); }
+uint64_t PG::log_to_trim() const { return log_to_trim(osd_.cct()->_conf->osd_pg_log_trim_min, 1); }
 
-uint64_t PG::log_to_trim(uint64_t at_least) const {
+uint64_t PG::log_to_trim(uint64_t at_least, uint64_t more) const {
   const auto& log = ps_.get_pg_log().get_log().log;
-  const uint64_t num =
-      log_trim(log.size(), get_target_pg_log_entries(), at_least, osd_.cct()->_conf->osd_pg_log_trim_max);
+  const bool holding = resent_.holds() || held_.held();
+  const uint64_t num = log_trim(log.size(), holding ? limit_.usual : get_target_pg_log_entries(), at_least,
+                                osd_.cct()->_conf->osd_pg_log_trim_max);
   // Each takes some room before it frees any: on a store nearly full a write
   // must not find none because a long log is trimmed at once.
-  const uint64_t most = num > 200 && osd_.store().fullness() > 0.8 ? 200 : num;
-  if (!most || !resent_.holds() || short_of_room()) return most;
-  const uint64_t n =
-      entries_to_trim(log, resent_.hold_from(), most, std::min(osd_.too_many_held(), held_.held()));
+  // And what was held goes in small steps too, wherever it is short.
+  const bool few = num > kFewAtOnce && (holding || osd_.store().fullness() > 0.8);
+  const uint64_t most = few ? kFewAtOnce : num;
+  if (!most || !resent_.holds()) return most;
+  // Too many with those that come. (Where nothing may be held the log gets its usual length.)
+  const uint64_t may = std::min(limit_.entries, taken_), will = held_.held() + more;
+  const uint64_t over = !may ? most : will > may ? std::min(will - may, held_.held()) : 0;
+  const uint64_t n = entries_to_trim(log, resent_.hold_from(), most, std::min(over, kFewAtOnce));
   return n < std::min(most, at_least) ? 0 : n;
 }
 
@@ -829,7 +843,12 @@ void PG::check_resent() {
           return osd_.still_kept(pgid_, c, o, tid);
         },
         [this](const std::shared_ptr<net::Msgr2Conn>& c) { return osd_.refuses(*c); });
-  if (!resent_.holds() && !held_.held()) return;
+  if (osd_.resent_wait() == rt::Clock::duration(0)) return;
+  const auto& acting = ps_.get_acting_recovery_backfill();
+  work_out_limit(std::all_of(acting.begin(), acting.end(), [&](auto& s) {
+    return s == whoami_ || peer_room_.heard(s);
+  }));  // (also when nothing is held: it may be for the next client)
+  if (!resent_.holds() && !held_.held()) return give_back(0);
   count_held();
   trim_without_write();
 }
@@ -837,21 +856,43 @@ const char* PG::short_of_room() const {
   if (!osd_.logs_may_grow()) return "the store here is short of room";
   return peer_room_.any_short() ? "a replica's store is short of room" : nullptr;
 }
-template <typename F>
-void PG::change_held(F f) {
-  const uint64_t was = held_.held();
-  f();
-  if (const uint64_t n = held_.held(); n != was) osd_.holds_entries(int64_t(n) - int64_t(was));
-}
+// What a write takes from held_in_all() is given back here, and what is held above that is to go.
 void PG::count_held() {
-  change_held([&] { held_.count(ps_.get_pg_log().get_log().log.size(), get_target_pg_log_entries()); });
+  held_.count(ps_.get_pg_log().get_log().log.size(), limit_.usual);
+  give_back(held_.held());
+  if (held_.held() > taken_)
+    taken_ += osd_.held_in_all().take(held_.held() - taken_, osd_.resent_entries(), limit_.sending);
+}
+void PG::give_back(uint64_t but) {
+  if (taken_ > but) osd_.held_in_all().give(taken_ - but), taken_ = but;
+}
+void PG::work_out_limit(bool known) {
+  const uint64_t all = osd_.resent_entries();
+  limit_.usual = get_target_pg_log_entries();
+  limit_.sending = resent_.sending(rt::Clock::now());
+  const double full = std::max(osd_.store().fullness(), peer_room_.fullest());
+  const uint64_t here = osd_.log_share(), there = peer_room_.least_beside_logs();
+  entry_size_.forget(ps_.get_pg_log().get_log().log.size());
+  const uint64_t each = entry_size_.mean(), held = held_.held() * each;
+  // (Those that only might come are let go sooner: that says nothing for those that do. But the
+  // other way round it does.)
+  const uint64_t sending = room_sending_.look(full, std::min(here, there), kPeerWrite, limit_.sending ? held : 0, known);
+  const uint64_t maybe = room_maybe_.look(full, std::min(here, there), kPeerWrite, limit_.sending ? 0 : held, known);
+  limit_.entries = (limit_.sending ? sending : std::min(sending, maybe)) / each;
+  const bool replica = there < here || peer_room_.fullest() > osd_.store().fullness();
+  limit_.why = limit_.entries >= all ? nullptr
+               : replica             ? "a replica's store is short of room"
+                                     : "the store here is short of room";
+  if (const uint64_t n = limit_.sending ? 0 : osd_.held_in_all().too_many(held_.held(), all);
+      n && held_.held() - n < limit_.entries)
+    limit_.entries = held_.held() - n, limit_.why = nullptr;
 }
 
 // What the log held for clients goes with the next writes. When none come it goes by
 // itself: it takes memory, and the disk of each replica.
 void PG::trim_without_write() {
   if (!held_.held() || deleted_ || !ps_.is_primary() || !ps_.is_active() || !repops_.empty() || short_of_room()) return;
-  const eversion_t to = trim_to(log_to_trim(1));
+  const eversion_t to = trim_to(log_to_trim(1, 0));
   if (to <= ps_.get_pg_log().get_tail()) return;
   // No entries, and nobody waits for an answer (0). A build that does not know this
   // trims with the next write, as before.
@@ -877,7 +918,12 @@ void PG::trim_log(eversion_t to, eversion_t committed_to) {
 // whole log from the newest entry: the entry that leaves exactly `target`
 // entries is found from the oldest end, walking only the entries trimmed.
 eversion_t PG::calc_trim_to() {
-  if (resent_.holds() || held_.held()) count_held();
+  if (resent_.holds() || held_.held()) {
+    held_.count(ps_.get_pg_log().get_log().log.size(), limit_.usual);
+    if (held_.held() >= taken_ && taken_ < limit_.entries)
+      taken_ += osd_.held_in_all().take(std::min(HeldInAll::kAtOnce, limit_.entries - taken_), osd_.resent_entries(),
+                                        limit_.sending);
+  }
   return trim_to(log_to_trim());
 }
 eversion_t PG::trim_to(uint64_t num) {
@@ -890,12 +936,13 @@ eversion_t PG::trim_to(uint64_t num) {
   std::advance(it, num - 1);
   trim_to_ = std::max(trim_to_, std::min(it->version, limit));
   if (trim_to_ >= resent_.hold_from() && !std::exchange(said_let_go_, true)) {
-    const char* why = short_of_room();
+    const char* why = held_.held() + 1 > limit_.entries ? limit_.why : nullptr;
     const auto [clients, writes] = resent_.waits_for();
     std::cerr << "pg " << pgid_ << ": trims log entries of writes that clients may send again, which could then be "
               << "applied twice: " << (why ? why : "the OSD holds too many") << " (" << clients << " clients, "
               << writes << " writes that came again; the log has " << log.size() << " entries)" << std::endl;
   }
+  resent_.trimmed(trim_to_);
   return trim_to_;
 }
 
@@ -946,7 +993,10 @@ void PG::handle_repop_reply(ceph::ref_t<MOSDRepOpReply> m) {
   m->finish_decode();
   if (!(m->ack_type & CEPH_OSD_FLAG_ONDISK)) return;
   if (m->map_epoch >= ps_.get_info().history.same_interval_since) {
-    peer_room_.told(m->from, m->result, std::chrono::steady_clock::now(), m->ack_type & net::kRepBehindLog);
+    peer_room_.told(m->from, m->result, std::chrono::steady_clock::now(), m->ack_type & net::kRepBehindLog,
+                     m->ack_type & net::kRepFilled    ? HoldRoom::kSending
+                     : m->ack_type & net::kRepFilling ? HoldRoom::kMaybe
+                                                      : 0);
     if (m->get_tid() == 0) wake_writes();  // the answer to ask_for_room()
   }
   if (g_lat_enabled) {
@@ -1104,6 +1154,8 @@ void PG::set_room(MOSDRepOpReply& r) {
   bool behind_log = false;
   r.result = osd_.room_result(pgid_, &behind_log);
   if (behind_log) r.ack_type |= net::kRepBehindLog;
+  if (const double full = osd_.store().fullness(); full >= HoldRoom::kMaybe)
+    r.ack_type |= full >= HoldRoom::kSending ? net::kRepFilled : net::kRepFilling;
 }
 
 // It is in the primary's log: our store takes it now, from its reserve if need be.

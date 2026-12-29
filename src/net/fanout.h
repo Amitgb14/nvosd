@@ -34,4 +34,7 @@ constexpr uint8_t kRepAckClient = 0x80;      // MOSDRepOp acks_wanted, MOSDRepOp
 // MOSDRepOpReply ack_type, no part of the fan-out: a PG log is written there or waits, so the
 // room that the reply tells may be more soon (osd/peer_room.h). Older builds do not look at it.
 constexpr uint8_t kRepBehindLog = 0x40;
+// The same: the store there is so full that less, or nothing, is held for clients that may send
+// writes again (HoldRoom in osd/resent.h).
+constexpr uint8_t kRepFilling = 0x20, kRepFilled = 0x10;
 }  // namespace nvosd::net

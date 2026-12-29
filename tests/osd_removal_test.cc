@@ -99,7 +99,18 @@ struct OsdTest {
   static uint64_t log_leaves(Osd& o) { return o.log_wait({}, nullptr).leave(); }
   static bool says_full(Osd& o) { return o.pg_commits_.short_of_room(kPromised + 3s); }
   static void load_pgs(Osd& o) { o.load_pgs(); }
-  static uint64_t held_entries(Osd& o) { return o.sh_.held_entries; }
+  static uint64_t held_entries(Osd& o) { return o.sh_.held.all(); }
+  static uint64_t may_hold(Osd& o, spg_t pg) { return o.find_pg(pg)->limit_.entries; }
+  // Others were promised all the room (for some 4 s), or it is there again.
+  static void room_is_promised(Osd& o, bool all) {
+    o.promises_ = {};
+    if (all) o.promises_.told(spg_t(pg_t(77, 77)), 1ull << 40, rt::Clock::now());
+  }
+  static void scrubs_all(PG& pg) {
+    pg.scrub_range_done_ = std::make_shared<rt::Event>();
+    pg.scrub_begin_ = hobject_t(), pg.scrub_end_ = hobject_t::get_max();
+  }
+  static void scrubbed(PG& pg) { pg.end_scrub_range(); }
   // The client is told to wait with an object. (Its connection forgets that by forget().)
   static bool told_to_wait_with(Osd& o, std::shared_ptr<net::Msgr2Conn> c, spg_t pg, hobject_t oid) {
     return o.tell_to_wait(std::move(c), pg, oid, &oid, 0);
@@ -432,6 +443,7 @@ class ResentTest : public RemovalTest {
   ~ResentTest() override {
     PgResent::arrives = PgResent::kArrives;
     PgResent::idle = PgResent::kIdle;
+    PgResent::soon = PgResent::kSoon;
     for (auto& [o, v] : were) g_ctx->_conf.set_val_or_die(o, v);
   }
   void set(const std::string& o, const std::string& v) {
@@ -525,13 +537,16 @@ class ResentTest : public RemovalTest {
     }
   }
   // osd.1 says how much room it has.
-  void replica_says(uint64_t room, bool behind_log = false) {
+  void replica_says(uint64_t room, bool behind_log = false, uint8_t fill = 0) {
+    replica_answers(room_to_result(room), (behind_log ? net::kRepBehindLog : 0) | fill);
+  }
+  void replica_answers(int32_t result, uint8_t flags) {
     auto m = ceph::make_message<MOSDRepOpReply>();
     m->from = pg_shard_t(1);
     m->pgid = pg;
     m->map_epoch = now();
-    m->result = room_to_result(room);
-    m->ack_type = CEPH_OSD_FLAG_ONDISK | (behind_log ? net::kRepBehindLog : 0);
+    m->result = result;
+    m->ack_type = CEPH_OSD_FLAG_ONDISK | flags;
     m->encode_payload(CEPH_FEATURES_ALL);
     m->decode_payload();
     osd->find_pg(pg)->handle_repop_reply(m);
@@ -625,7 +640,9 @@ TEST_F(ResentTest, Limits) {
         EXPECT_LE(log_length(), kLog + entries + 1);
         EXPECT_LE(OsdTest::held_entries(*osd), wait > 0s ? entries : 0);
       }
-      EXPECT_GE(log_length(), kLog + (wait > 0s ? entries : 0));
+      // (The only entry of the one that is waited for went with the first that was too many.)
+      EXPECT_EQ(OsdTest::held_for(*osd, pg), 0u);
+      EXPECT_LE(log_length(), kLog + 1u);
     });
   }
 }
@@ -888,6 +905,7 @@ TEST_F(ResentTest, NoRoomOnAReplica) {
     co_await appends(d, 1, 2 * kLog, "o", 8);
     EXPECT_GE(log_length(), 2u * kLog);
     replica_says(1 << 20);
+    osd->find_pg(pg)->check_resent();
     co_await appends(d, 100, 101, "o", 8);
     EXPECT_LE(log_length(), kLog + 1u);
   });
@@ -903,6 +921,7 @@ TEST_F(ResentTest, NoRoomForAMoment) {
     osd->find_pg(pg)->check_resent();
     co_await appends(d, 1, 2, "o", 8);
     replica_says(1 << 30);
+    osd->find_pg(pg)->check_resent();
     co_await appends(d, 3, 3 * kLog, "o", 8);
     co_await appends(c, 100, 100);
     EXPECT_EQ(size(), 3u * kLog + 1);
@@ -1313,6 +1332,178 @@ TEST_F(ResentTest, AnsweredByTheReplicas) {
     OsdTest::op(*osd, c, append(99, "o", 7, 0, int(CEPH_OSD_FLAG_WRITE | net::kOpFanout)));
     EXPECT_TRUE(co_await until([&] { return osd->stats().fanout_replies > n && size() == 1; }));
     co_await appends(c, 100, 100, "p");
+    osd->find_pg(pg)->check_resent();
+    EXPECT_EQ(OsdTest::held_for(*osd, pg), 0u);
+  });
+}
+// What a replica says counts: how full it is, though it has much room by its size, and its share.
+// An older build says neither, and our own store counts alone.
+TEST_F(ResentTest, AFullerReplica) {
+  struct Case {
+    const char* what;
+    int32_t result;
+    uint8_t flags;
+    bool sending, holds;
+  };
+  const int32_t much = room_to_result(1ull << 40), usual = room_to_result(kPeerWrite), less = room_to_result(kPeerWrite / 2);
+  for (const auto& t : {Case{"below 70 %", much, 0, true, true}, Case{"the same, nobody sends", much, 0, false, true},
+                        Case{"70 to 75 %", much, net::kRepFilling, true, true},
+                        Case{"70 to 75 %, nobody sends", much, net::kRepFilling, false, false},
+                        Case{"75 %", much, net::kRepFilled, true, false}, Case{"one write", usual, 0, true, true},
+                        Case{"less than one", less, 0, true, false},
+                        Case{"less than one, but for a PG log", less, net::kRepBehindLog, true, true},
+                        Case{"an older build", 0, 0, true, true}}) {
+    SCOPED_TRACE(t.what);
+    PgResent::soon = t.sending ? PgResent::kSoon : 0s;
+    run([&]() -> rt::Task<void> {
+      co_await begin();
+      auto c = client(), d = client();
+      co_await appends(c, 100, 100);
+      co_await new_interval();
+      replica_answers(t.result, t.flags);
+      osd->find_pg(pg)->check_resent();
+      EXPECT_EQ(OsdTest::may_hold(*osd, pg) > 0, t.holds);
+      co_await appends(d, 1, 3 * kLog, "o", 8);
+      EXPECT_EQ(log_length() > kLog + 1u, t.holds);
+      const uint64_t n = size();
+      co_await appends(c, 100, 100);
+      EXPECT_EQ(size(), n + (t.holds ? 0 : 1));
+    });
+  }
+}
+// Time alone takes nothing, however often it is looked at.
+TEST_F(ResentTest, HeldWithoutWrites) {
+  configure = [&](OsdConfig& cfg) { cfg.resent_entries = 20; };
+  for (const int writes : {5, 19, 20}) {
+    run([&]() -> rt::Task<void> {
+      co_await begin();
+      auto c = client(), d = client();
+      co_await appends(c, 100, 100);
+      co_await new_interval();
+      co_await appends(d, 1, kLog - 1 + writes, "o", 8);
+      const size_t n = log_length();
+      EXPECT_EQ(n, size_t(kLog + writes));
+      for (int i = 0; i < 10; ++i) {
+        osd->find_pg(pg)->check_resent();
+        co_await r.sleep_for(2ms);
+      }
+      EXPECT_EQ(log_length(), n) << writes;
+      EXPECT_EQ(OsdTest::held_entries(*osd), uint64_t(writes));
+    });
+  }
+}
+// Nothing was held at the change, as the store was full; now there is room, and a client comes with
+// a copy from before the change.
+TEST_F(ResentTest, TheLimitIsNotAnOldOne) {
+  run([&]() -> rt::Task<void> {
+    co_await begin();
+    auto c = client(), d = client();
+    const epoch_t before = now();
+    co_await new_interval();
+    replica_says(1ull << 40, false, net::kRepFilled);
+    osd->find_pg(pg)->check_resent();
+    EXPECT_EQ(OsdTest::may_hold(*osd, pg), 0u);
+    replica_says(1ull << 40);
+    osd->find_pg(pg)->check_resent();
+    co_await appends(c, 100, 100, "o", 7, before);
+    co_await appends(d, 1, 3 * kLog, "o", 8);
+    co_await appends(c, 100, 100);
+    EXPECT_EQ(size(), 3u * kLog + 1);
+  });
+}
+// The limit falls to nothing: the log gets shorter in small steps, with writes and without. And with
+// room again it does not grow for a client whose entry is gone; nor for others until there is much more.
+TEST_F(ResentTest, LetGoInSteps) {
+  store_size = 256 << 20;
+  run([&]() -> rt::Task<void> {
+    co_await begin();
+    auto c = client(), d = client();
+    co_await appends(c, 100, 100);
+    co_await new_interval();
+    co_await appends(d, 1, 1000, "o", 8);
+    EXPECT_GE(log_length(), 1000u);
+    replica_says(1ull << 40, false, net::kRepFilled);
+    size_t was = log_length();
+    for (int i = 0; was > kLog; ++i) {
+      if (i & 1) osd->find_pg(pg)->check_resent();
+      else co_await appends(d, 2000 + i, 2000 + i, "o", 8);
+      co_await r.sleep_for(5ms);
+      const size_t is = log_length();
+      EXPECT_LE(was, is + 200) << i;
+      EXPECT_LT(i, 20);
+      if (HasFailure()) co_return;
+      was = is;
+    }
+    EXPECT_EQ(OsdTest::held_for(*osd, pg), 0u);
+    replica_says(1ull << 40);
+    osd->find_pg(pg)->check_resent();
+    co_await appends(d, 3000, 3000 + 3 * kLog, "o", 8);
+    EXPECT_LE(log_length(), kLog + 1u);
+  });
+}
+// The fill goes up and down around the limit: held once, let go once, and then not again, also in the
+// next interval; until there is clearly more room.
+TEST_F(ResentTest, AroundTheLimit) {
+  store_size = 256 << 20;
+  run([&]() -> rt::Task<void> {
+    co_await begin();
+    auto c = client(), d = client();
+    int tid = 1;
+    auto more = [&]() -> rt::Task<void> {
+      co_await appends(d, tid, tid + 2 * kLog, "o", 8);
+      tid += 100;
+    };
+    co_await appends(c, 100, 100);
+    co_await new_interval();
+    co_await more();
+    EXPECT_GT(log_length(), kLog + 1u);
+    for (int i = 0; i < 3; ++i) {
+      replica_says(8 << 20, false, i & 1 ? 0 : net::kRepFilled);
+      osd->find_pg(pg)->check_resent();
+      EXPECT_EQ(OsdTest::may_hold(*osd, pg), 0u) << i;
+      co_await appends(c, 200 + i, 200 + i);
+      co_await new_interval();
+      EXPECT_EQ(OsdTest::may_hold(*osd, pg), 0u) << i;  // (it has said nothing yet)
+      replica_says(8 << 20, false, i & 1 ? 0 : net::kRepFilled);
+      osd->find_pg(pg)->check_resent();
+      co_await more();
+      EXPECT_LE(log_length(), kLog + 1u) << i;
+    }
+    replica_says(1ull << 40);
+    osd->find_pg(pg)->check_resent();
+    EXPECT_GT(OsdTest::may_hold(*osd, pg), 0u);
+    co_await appends(c, 300, 300);
+    co_await new_interval();
+    co_await more();
+    EXPECT_GT(log_length(), kLog + 1u);
+  });
+}
+// A copy waits for room, not in the log yet, when its client goes on. The next one finds nothing, and
+// waits for a scrub. Then the first gets its room and is answered: that is not the answer its client
+// takes, so its entry has to stay until the other has found it.
+TEST_F(ResentTest, TheLaterCopyHasNotFoundIt) {
+  run([&]() -> rt::Task<void> {
+    co_await begin();
+    auto c = client(), d = client();
+    const uint64_t n = osd->stats().ops;
+    OsdTest::room_is_promised(*osd, true);
+    OsdTest::op(*osd, c, append(100));
+    co_await r.sleep_for(20ms);
+    EXPECT_EQ(osd->stats().ops, n);
+    EXPECT_FALSE(OsdTest::is_free(*osd, object()));
+    EXPECT_TRUE(OsdTest::told_to_wait_with(*osd, c, pg, object()));
+    OsdTest::forget(*osd, c.get());
+    OsdTest::scrubs_all(*osd->find_pg(pg));
+    OsdTest::op(*osd, c, append(100, "o", 7, 0, CEPH_OSD_FLAG_WRITE, 1));
+    co_await r.sleep_for(20ms);
+    OsdTest::room_is_promised(*osd, false);
+    EXPECT_TRUE(co_await until([&] { return osd->stats().ops == n + 1; }));
+    EXPECT_EQ(OsdTest::held_for(*osd, pg), 1u);
+    OsdTest::scrubbed(*osd->find_pg(pg));
+    // (Others' writes to another object: these do not wait.)
+    EXPECT_TRUE(co_await until([&] { return osd->stats().ops == n + 2; }));
+    EXPECT_EQ(size(), 1u);
+    co_await r.sleep_for(2100ms);
     osd->find_pg(pg)->check_resent();
     EXPECT_EQ(OsdTest::held_for(*osd, pg), 0u);
   });

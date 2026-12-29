@@ -187,7 +187,8 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   }
   // How many log entries the next write trims.
   uint64_t log_to_trim() const;
-  uint64_t log_to_trim(uint64_t at_least) const;
+  // at_least: or none; more: entries that come now.
+  uint64_t log_to_trim(uint64_t at_least, uint64_t more) const;
   // resent.h, for a client's write: it was looked up in the log (at: its entry, if it is there);
   // it is dropped without that; its answer was sent, by_us: not by the replicas (net/fanout.h).
   void write_looked_up(const MOSDOp& op, const std::shared_ptr<net::Msgr2Conn>& c, const eversion_t* at);
@@ -546,10 +547,19 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   Resent<net::Msgr2Conn, hobject_t> resent_;
   HeldCount held_;
   bool said_let_go_ = false;  // in this interval
-  // Changes held_ by f(), and what the OSD holds with it.
-  template <typename F>
-  void change_held(F f);
+  // How much may be held, worked out every second (and when the PG gets active), not for each write.
+  struct HoldLimit {
+    uint64_t usual = 0;     // get_target_pg_log_entries()
+    uint64_t entries = 0;   // held at most
+    bool sending = false;   // Resent::sending()
+    const char* why = nullptr;  // nothing, or less than resent_entries, is held
+  } limit_;
+  HoldRoom room_sending_{HoldRoom::kSending}, room_maybe_{HoldRoom::kMaybe};
+  EntrySize entry_size_;
+  uint64_t taken_ = 0;  // of Osd::held_in_all()
+  void work_out_limit(bool known);  // HoldRoom::look()
   void count_held();
+  void give_back(uint64_t but);
   // Why the log may not be longer than usual now; null: it may.
   const char* short_of_room() const;
   void trim_without_write();
