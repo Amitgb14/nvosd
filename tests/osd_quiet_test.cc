@@ -544,6 +544,30 @@ TEST_F(QuietTest, WrongCountsAndDamage) {
   });
 }
 
+// Clones made while a scrub runs, of an object that it has counted already: it counts them, too.
+TEST_F(QuietTest, ClonesMadeDuringAScrub) {
+  run(1, [&]() -> rt::Task<void> {
+    for (int i = 0; i < 300; ++i) co_await write(i);  // (a chunk is 64)
+    int first = 0;
+    for (int i = 1; i < 300; ++i) if (name(i) < name(first)) first = i;
+    std::vector<snapid_t> snaps;
+    the_pg()->request_scrub(true, false);
+    EXPECT_TRUE(OsdTest::scrub(*osd, ceph_clock_now()));
+    while (the_pg()->scrubbing() && snaps.size() < 200) {
+      snaps.insert(snaps.begin(), snaps.size() + 1);
+      co_await write(first, snaps);  // (it waits while its chunk is scrubbed)
+    }
+    EXPECT_TRUE(co_await scrub_ends());
+    const int64_t made = snaps.size();
+    EXPECT_GT(made, 2);
+    const auto& sum = the_pg()->ps().get_info().stats.stats.sum;
+    EXPECT_EQ(int64_t(clones()), made);
+    EXPECT_EQ(sum.num_object_clones, made);
+    EXPECT_EQ(sum.num_objects, 300 + made);
+    EXPECT_EQ(sum.num_bytes, 100 * (300 + made));
+  });
+}
+
 // What each PG says goes there with its priority; what was not acked goes again in a new session.
 TEST_F(QuietTest, ThePgsMessages) {
   run(1, [&]() -> rt::Task<void> {
