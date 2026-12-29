@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Maps older than those that an OSD has decoded in memory (docs/DESIGN.md, "Stored maps"),
-# on the test cluster's three nvosd OSDs, with osd_map_cache_size = 50:
-#   one OSD is away for 80 epochs, with writes meanwhile: it needs no old map for that;
-#   PGs get a third OSD, which is frozen (SIGSTOP) for 80 epochs: their primaries wait for its
-#   answer so long. Then it makes them with the map of the epoch in which that began, and only
-#   its disk has that one. After each: all PGs clean, no object lost or changed. Some three minutes.
+# PGs that are made with an old epoch (docs/DESIGN.md, "Stored maps"), on the test cluster's
+# three nvosd OSDs, with osd_map_cache_size = 50:
+#   one OSD is away for 80 epochs, with writes meanwhile: its PGs need no old map for that;
+#   PGs get a third copy while one OSD is frozen (SIGSTOP) for 80 epochs. Their primaries wait
+#   for its answer so long, and then have the PGs made from the epoch in which that began: on the
+#   frozen one, which gets the 80 maps at once, and on another one that had answered long ago.
+# After each: all PGs clean, no object lost or changed. Some three minutes.
 #   scripts/old-maps-check.sh
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -47,7 +48,7 @@ if what == "check": bad += len(list(io.list_objects())) != b - a
 sys.exit(bad != 0)
 P
 }
-reads() { grep -hoE 'read osdmaps [0-9]+\.\.[0-9]+ again' "build/osd$1.log" || true; }
+made() { grep -oE 'is made from epoch [0-9]+' "build/osd$1.log" | grep -oE '[0-9]+' | sort -n || true; }
 trap '[[ -z $A ]] || kill -CONT "$(cat "build/osd$A.pid")" 2>/dev/null || true; c osd unset nodown >/dev/null 2>&1 || true; for p in $POOL $LATE; do c osd pool rm $p $p --yes-i-really-really-mean-it >/dev/null 2>&1 || true; done' EXIT
 
 for o in "${OSDS[@]}"; do stop "$o"; start "$o"; done
@@ -60,7 +61,7 @@ A=${OSDS[0]}
 stop "$A"; maps 40; data $POOL write 200 300 || fail "writes without osd.$A"; maps 40; start "$A"
 until_clean "osd.$A is back"
 data $POOL check 0 300 || fail "objects are lost or changed"
-[[ -z $(reads "$A") ]] || fail "osd.$A needed old maps for PGs that it had: $(reads "$A")"
+[[ -z $(made "$A") ]] || fail "osd.$A made PGs that it had: from $(made "$A" | tr '\n' ' ')"
 ok "an outage of 80 epochs needs no old map"
 
 c osd pool create $LATE 16 16 replicated nv --autoscale-mode=off >/dev/null 2>&1
@@ -72,13 +73,19 @@ c osd set nodown >/dev/null 2>&1
 kill -STOP "$(cat "build/osd$A.pid")"
 c osd pool set $LATE size 3 >/dev/null 2>&1
 maps 80
-[[ -z $(reads "$A") ]] || fail "osd.$A is not frozen"
+for o in "${OSDS[@]}"; do [[ -z $(made "$o") ]] || fail "osd.$o has made PGs: nobody waits for osd.$A"; done
 kill -CONT "$(cat "build/osd$A.pid")"
 c osd unset nodown >/dev/null 2>&1
 until_clean "a third copy, 80 epochs late"
 data $LATE check 0 100 && data $POOL check 0 300 || fail "objects are lost or changed"
-from=$(reads "$A" | grep -oE '[0-9]+' | sort -n | head -1 || true)
-[[ -n $from ]] || fail "osd.$A says nothing of old maps: this tests nothing"
-((from >= at && from < at + 10)) || fail "osd.$A read maps from $from on (want about $at)"
-ok "PGs that begin 80 epochs ago: osd.$A read maps from $from on"
+other=0
+for o in "${OSDS[@]}"; do
+  read -r -a from <<<"$(made "$o" | tr '\n' ' ')"
+  for e in ${from[@]+"${from[@]}"}; do ((e >= at && e < at + 10)) || fail "osd.$o made a PG from epoch $e (want about $at)"; done
+  [[ $o == "$A" ]] && ((${#from[@]} == 0)) && fail "osd.$A made no PG from an old epoch: this tests nothing"
+  [[ $o == "$A" ]] || ((other += ${#from[@]})) || true
+  echo "     osd.$o made ${#from[@]} PGs from an old epoch"
+done
+((other)) || fail "the others made no PG from an old epoch: this tests nothing"
+ok "PGs that began 80 epochs ago, in epoch $at, are made"
 echo "old-maps-check: all passed"
