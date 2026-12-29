@@ -279,6 +279,7 @@ nobody has yet run them from scratch on another machine.
 | Stored maps | `osd_maps_test`; `scripts/maps-check.sh OLD_NVOSD_OSD` | maps against those of simulated monitors, with crashes, damage, wrong CRCs, no room and maps larger than a log record; on the cluster, with a build from before maps were stored as incrementals: upgrade, refusal by the old build, a damaged map, the way back and up again, with data |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
 | Cost of a change | `bench/write-cost.sh cpu\|iops BEFORE AFTER` | 4 KiB overwrites at QD1, 16 and 64 with two builds of `nvosd-osd` in turn: CPU time per write or IOPS, and how far off the difference can be. For single steps of a write without a cluster: `build/nvosd/tools/bench/nvosd-op-cost` |
+| Loading a model | `bench/model-load/prepare.sh` once, then `bench/model-load/run.sh MODEL_DIR` | seconds, GB/s and CPU to load safetensors through S3, CephFS and RBD, from nvosd, nvosd `--no-poll`, BlueStore and a local file |
 | Fan-out | `build/nvosd/tools/bench/nvosd-bench --pool nv3 --qd 1 --mode both` | with and without client fan-out |
 | Load | `rados bench`, `rbd bench` | throughput; deep-scrub the pool afterwards |
 

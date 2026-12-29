@@ -69,6 +69,26 @@ polling: 131 µs with 1 core, 136 µs with 2 (each on its own physical
 core: the cross-core hop costs ~5–9 µs), 162 µs with 4 (12 polling
 threads on 8 physical cores).
 
+### Loading an LLM model faster
+
+What helps today, measured with Qwen2.5-3B on one host (`bench/results/model-load.md`;
+another machine, and above all a real network, can give other numbers):
+
+- **Use a loader that streams**, in vLLM `--load-format runai_streamer`. From CephFS and
+  RBD it took about half the time of vLLM's normal loader (2.3 s instead of 4.2 to 5.1 s
+  for 6.2 GB). From a local file it does not help: the normal loader was the fastest there.
+- **If it has to be vLLM's normal loader**: it reads through the mount's read-ahead, 128 KiB
+  by default. An operator can raise it, as root, after each mount, for example
+  `echo 4096 > /sys/class/bdi/$(mountpoint -d DIR)/read_ahead_kb`. That should help, but is
+  not measured. vLLM's `--safetensors-load-strategy prefetch` made it slower, and `eager`
+  never faster.
+- **One read at once is enough from S3** (`RUNAI_STREAMER_CONCURRENCY=1`): 2.86 GB/s,
+  and 2.10 GB/s with 32. From CephFS and `rbd-fuse`, 1, 8 and 32 gave the same.
+  (S3 does not work on nvosd as it is yet: #169.)
+- **`--no-poll` saves CPU, not time.** `nvosd-osd --no-poll` took 25 to 30 % less CPU per
+  GB through S3, and less than half of it through CephFS and `rbd-fuse`. The loads took
+  as long, or up to 3 % longer. Small single requests get slower with it (see Cores).
+
 ### Client fan-out (M5)
 
 Our client (`src/client`) can ask for a write's replicas to ack it
