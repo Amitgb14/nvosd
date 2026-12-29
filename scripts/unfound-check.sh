@@ -8,7 +8,10 @@
 #             answered; the lost OSD comes back
 #   older     all three are there, and the new copies nowhere: a revert takes the older one
 #             of the primary or of a replica, whoever has it on its disk; where both lost
-#             it, the object stays unfound, and the next revert deletes it
+#             it, the object stays unfound, and the next revert deletes it; a copy of the
+#             primary that cannot be read is no copy
+#   twice     a second command while the first waits for a replica: it is not answered
+#             before the first is done
 #   delete    the same with delete; a deep scrub puts the PG's stats right, also when it
 #             finds that the primary's disk lost an object
 #   replica   a replica hangs in the middle of a revert, and is marked down
@@ -29,9 +32,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
-STEPS=(commands late revert older delete replica primary early again back)
+STEPS=(commands late revert older twice delete replica primary early again back)
 [[ -z ${OLD_OSD:-} ]] || STEPS+=(old)
-[[ " ${STEPS[*]} all " == *" $WHAT "* ]] || { sed -n '2,28p' "$0"; exit 2; }
+[[ " ${STEPS[*]} all " == *" $WHAT "* ]] || { sed -n '2,31p' "$0"; exit 2; }
 POOL=nvunfound N=6 T=$(mktemp -d)
 STORE=build/nvosd/tools/store/nvosd-store
 D=${NVOSD_CLUSTER:-build/cluster}
@@ -59,6 +62,7 @@ clean_up() {
   c config set mon mon_osd_min_down_reporters "$own_reporters"
   c auth del client.nvunfound
   c osd unset noup
+  c osd unset nodown
   for o in "${OSDS[@]}"; do c osd in "$o"; done
   c osd pool rm $POOL $POOL --yes-i-really-really-mean-it
   for o in "${OSDS[@]}"; do alive "$o" || scripts/test-cluster.sh nvosd-start "$o"; done
@@ -219,18 +223,40 @@ step_older() {
   done <<<"$("$STORE" "$D/osd/$L/block" list "$ID")"
   rm_on "$P" 0 1 4
   rm_on "$R" 3 4
+  "$STORE" "$D/osd/$P/block" rot "$ID" lost2 >/dev/null || fail "rot of lost2"
   start "$L"
   start "$P"
   start "$R"
   until_ 60 "unfound objects ($(pg state acting unfound))" is "$P,$R,$L" ".*active.*recovery_unfound.*" $((N + 1))
   mark revert || fail "revert: $(<"$T/mark")"
   answered
+  until_ 20 "lost2 read on osd.$P" said "$P" "lost2:head is to go back to .* or cannot be read"
   until_ 40 "lost4 alone unfound ($(pg state unfound))" is "$P,$R,$L" ".*active.*recovery_unfound.*" 1
   mark revert || fail "the second revert: $(<"$T/mark")"
   grep -q "pg has 1 objects unfound" "$T/mark" || fail "the second revert: $(<"$T/mark")"
   same
   py see old $N without=4 || fail "the objects"
   ok "older copies of the primary, of a replica, and of nobody"
+}
+step_twice() {
+  lose
+  give_up_l
+  hang "$R" "write hold"
+  mark revert &
+  local m=$! r=0
+  until_ 5 "the first command" said "$P" "lost1:head at .* is given up"
+  timeout 20 podman exec nvosd-mon timeout 4 ceph pg "$PG" mark_unfound_lost delete >"$T/second" 2>&1 || r=$?
+  [[ $r == 124 ]] || fail "the second was answered ($r) before the first was done: $(<"$T/second")"
+  hang "$R" ""
+  wait $m || fail "revert: $(<"$T/mark")"
+  answered
+  until_ 40 "nothing unfound" is "$P,$R" ".*active.*" 0
+  mark delete || fail "delete: $(<"$T/mark")"
+  grep -q "pg has no unfound objects" "$T/mark" || fail "delete: $(<"$T/mark")"
+  py see old $N between || fail "the objects"
+  start "$L"
+  same
+  ok "two commands at once"
 }
 step_delete() {
   lose
@@ -335,14 +361,16 @@ step_again() {
   start "$L" --cache-mb 0 &
   local s=$!
   until_ 30 "osd.$L has started" said "$L" "^loaded"
+  c osd set nodown >/dev/null 2>&1  # osd.P is not to be marked down meanwhile
   kill -STOP "$(pid "$P")"
   c osd unset noup >/dev/null 2>&1
-  until_ 5 "osd.$L up" said "$L" "is up in epoch"
+  until_ 40 "osd.$L up" said "$L" "is up in epoch"
   hang "$L" "read hold"
   kill -CONT "$(pid "$P")"
   wait $s
   until_ 10 "osd.$L taken for backfill" said "$P" "osd.$L came back too late for its log"
   until_ 10 "osd.$L in the PG" is "[0-9]+,[0-9]+,[0-9]+" ".*active.*" "[1-9][0-9]*"
+  c osd unset nodown >/dev/null 2>&1
   c osd out "$L" >/dev/null 2>&1
   kill9 "$L"
   c osd down "$L" >/dev/null 2>&1
