@@ -652,20 +652,34 @@ TEST_F(ScrubTurnsTest, AnotherPrimary) {
       });
     };
     for (bool runs : {false, true}) {
+      const int i = runs ? 3 : 2;
       Said said;
-      at(3)->request_scrub(true, true);
+      at(i)->request_scrub(true, true);
       if (runs) EXPECT_EQ(begin(), "3r");
-      primary(3, 1);
-      EXPECT_FALSE(at(3)->ps().is_primary());
-      if (!runs) at(3)->request_scrub(true, false);
-      primary(3, 0);  // (it can be so before the scrub sees that it was not)
-      EXPECT_TRUE(at(3)->ps().is_primary());
-      EXPECT_TRUE(co_await until([&] { return !at(3)->scrubbing(); }));
+      primary(i, 1);
+      EXPECT_FALSE(at(i)->ps().is_primary());
+      if (!runs) at(i)->request_scrub(true, false);
+      primary(i, 0);  // (it can be so before the scrub sees that it was not)
+      EXPECT_TRUE(at(i)->ps().is_primary());
+      EXPECT_TRUE(co_await until([&] { return !at(i)->scrubbing(); }));
       EXPECT_EQ(said.times("ask for it again"), runs ? 1 : 2) << said.text();
       // (It would ask osd.1 what it wrote, and nobody is there.)
-      at(3)->ps().state_set(PG_STATE_ACTIVE | PG_STATE_CLEAN);
-      EXPECT_FALSE(at(3)->scrub_turn(ceph_clock_now()));
+      at(i)->ps().state_set(PG_STATE_ACTIVE | PG_STATE_CLEAN);
+      EXPECT_FALSE(at(i)->scrub_turn(ceph_clock_now()));
+      at(i)->ps().state_clear(PG_STATE_ACTIVE | PG_STATE_CLEAN);
     }
+    // Asked again as soon as it is back, before the old scrub has seen that it is over.
+    at(4)->request_scrub(true, true);
+    EXPECT_EQ(begin(), "4r");
+    primary(4, 1);
+    primary(4, 0);
+    EXPECT_TRUE(at(4)->scrubbing());
+    at(4)->request_scrub(true, false);
+    EXPECT_TRUE(co_await until([&] { return !at(4)->scrubbing(); }));
+    at(4)->ps().state_set(PG_STATE_ACTIVE | PG_STATE_CLEAN);
+    const auto t = at(4)->scrub_turn(ceph_clock_now());
+    EXPECT_TRUE(t && t->asked && t->deep && !t->repair);
+    at(4)->ps().state_clear(PG_STATE_ACTIVE | PG_STATE_CLEAN);
     EXPECT_EQ(begin(), "");
     co_return;
   });

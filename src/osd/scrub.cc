@@ -44,13 +44,17 @@ void PG::request_scrub(bool deep, bool repair) {
 void PG::drop_scrub_request(bool repair, const char* why) {
   scrub_asked_ = 0;
   scrub_deep_asked_ = scrub_repair_asked_ = false;
+  say_not_scrubbed(repair, why);
+}
+
+void PG::say_not_scrubbed(bool repair, const char* why) const {
   osd_.warn_operator("pg " + stringify(pgid_) + ": the " + (repair ? "repair" : "scrub") +
                      " that was asked for is not done: " + why + "; ask for it again");
 }
 
 void PG::scrub_stopped(const ScrubTurn& t) {
   if (scrub_moved_ || !ps_.is_primary())
-    return drop_scrub_request(t.repair, "another OSD became its primary");
+    return say_not_scrubbed(t.repair, "another OSD became its primary");  // (one that came since stays)
   if (++scrub_tries_ >= kScrubTries)
     return drop_scrub_request(t.repair, "the PG changed each time it ran");
   // Behind the others of its kind: they get their turn, however often this happens.
