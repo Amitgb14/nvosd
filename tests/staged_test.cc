@@ -609,9 +609,13 @@ TEST_F(StagedTest, ALargeLogStopsNobody) {
         Txn t;
         t.write(obj("more" + std::to_string(size)), 0, bl(std::string(size, 'm')));
         std::optional<rt::Clock::time_point> until;
-        const int r = co_await osd::own_room(*s, co_await s->need(t), leave, rt::Clock::now(), &until,
-                                             [](auto d) { return rt::Reactor::current().sleep_for(d); });
-        EXPECT_EQ(r, 0) << size << " bytes, " << pgs << " PGs, " << s->fullness();
+        // (-EAGAIN: it waited, as for a checkpoint under way, and is to look again. All who
+        // call it do. For want of room it would be -ENOSPC in the end, after kPromised.)
+        int r = -EAGAIN, looks = 0;
+        for (; r == -EAGAIN && looks < 200; ++looks)
+          r = co_await osd::own_room(*s, co_await s->need(t), leave, rt::Clock::now(), &until,
+                                     [](auto d) { return rt::Reactor::current().sleep_for(d); });
+        EXPECT_EQ(r, 0) << size << " bytes, " << pgs << " PGs, " << s->fullness() << ", looked " << looks << " times";
       }
     }
     co_await s->close();

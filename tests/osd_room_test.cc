@@ -805,6 +805,7 @@ struct PromiseCase {
   double from;  // how full it is at the start
   bool come = true;  // the others' writes do; or the promises just run out
   bool pushes = false;
+  bool large = false;  // the index has a page of 2.5 MiB: the store keeps twice as much for removals
 };
 void PrintTo(const PromiseCase& c, std::ostream* o) { *o << c.pgs << " PGs from " << c.from; }
 class PromiseTest : public ::testing::TestWithParam<PromiseCase> {};
@@ -817,8 +818,11 @@ INSTANTIATE_TEST_SUITE_P(Room, PromiseTest,
                                            PromiseCase{8, 0.3, false, true}, PromiseCase{50, 0.3, false, true},
                                            PromiseCase{100, 0.3}, PromiseCase{100, 0.3, true, true}, PromiseCase{180, 0.02},
                                            PromiseCase{180, 0.02, true, true}, PromiseCase{200, 0.01},
-                                           PromiseCase{200, 0.01, true, true}),
-                         [](auto& i) { return std::to_string(i.param.pgs) + "from" + std::to_string(int(i.param.from * 100)) + (i.param.come ? "" : "idle") + (i.param.pushes ? "pushes" : ""); });
+                                           PromiseCase{200, 0.01, true, true},
+                                           PromiseCase{1, 0.7, true, false, true}, PromiseCase{50, 0.7, true, false, true},
+                                           PromiseCase{100, 0.3, true, true, true}, PromiseCase{180, 0.02, true, false, true},
+                                           PromiseCase{200, 0.01, true, true, true}),
+                         [](auto& i) { return std::to_string(i.param.pgs) + "from" + std::to_string(int(i.param.from * 100)) + (i.param.come ? "" : "idle") + (i.param.pushes ? "pushes" : "") + (i.param.large ? "large" : ""); });
 TEST_P(PromiseTest, OwnClientsLeaveTheRoom) {
   const auto c = GetParam();
   namespace store = nvosd::store;
@@ -838,6 +842,14 @@ TEST_P(PromiseTest, OwnClientsLeaveTheRoom) {
     EXPECT_EQ(co_await store::Store::mkfs(path, 1024 * kMiB, opts), 0);
     auto s = co_await store::Store::open(path, opts, &err);
     auto& r = rt::Reactor::current();
+    if (c.large) {
+      ceph::bufferlist b;
+      b.append(std::string(5 * kMiB / 2, 'l'));
+      store::Txn t;
+      t.omap_setkeys(hobject_t(object_t("large"), "", CEPH_NOSNAP, 0, 1, ""), {{"k", b}});
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      co_await s->checkpoint();
+    }
     while (s->fullness() < c.from) EXPECT_EQ(co_await s->commit(write(4 * kMiB)), 0);
 
     auto now = t0;
@@ -934,6 +946,13 @@ TEST_P(PromiseTest, OwnClientsLeaveTheRoom) {
     stop = true;
     co_await clients.wait();
     EXPECT_TRUE(::testing::Test::HasFailure() || promises.sum(now) == 0);
+    for (int i = 0; i < 5 && !failed; ++i) {  // and what the store keeps for removals is there
+      store::Txn t;
+      t.remove(hobject_t(object_t("o" + std::to_string(i)), "", CEPH_NOSNAP, 0, 1, ""));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    EXPECT_EQ(s->stats().need_over, 0u);
+    EXPECT_EQ(s->stats().ckpt_over, 0u);
     if (!failed) co_await s->close();
   };
   rt::Reactor r;
