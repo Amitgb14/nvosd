@@ -35,8 +35,9 @@
 #             or there is no space, and the OSD goes on; also when the source of
 #             a repair hangs, and then writes keep their order. Fills the OSDs, if they are small
 #   absent    the OSD a primary recovers an object from does not have it: the
-#             object is unfound while no other is there, then comes from the
-#             other replica, and the OSD that lacked it gets it too; the same
+#             object is unfound while no other is there, and the cluster log
+#             says so; then it comes from the other replica, and the OSD that
+#             lacked it gets it too; the same
 #             when that other one is no longer in the PG's acting set and comes
 #             up later, and clients are waiting for the objects: their ops are
 #             applied once each, in order
@@ -213,6 +214,19 @@ print(sum(1 for p in d if p["last_deep_scrub_stamp"][:19] < sys.argv[1] or "scru
     [[ $n == 0 ]] && return 0
     sleep 1
   done
+  return 1
+}
+# An operator hears of it: the cluster log has the object and the sum, health the PG.
+told_of_damage() {  # PG ERRORS OSD OBJECT
+  local log
+  for _ in $(seq 30); do
+    log=$(c log last 1000 error cluster)
+    grep -qF "$1 deep-scrub $2 errors" <<<"$log" && grep -F "$1 shard osd.$3 " <<<"$log" | grep -qF ":$4:" &&
+      c health detail | grep -qE "pg $1 is .*inconsistent" && return 0
+    sleep 1
+  done
+  grep -F "$1 " <<<"$log" | tail -n 5
+  c health detail | grep -F "$1" | head -n 5
   return 1
 }
 scrub_errors() {
@@ -450,6 +464,8 @@ if [[ $WHAT == all || $WHAT == scrub ]]; then
   read -r e i < <(scrub_errors)
   [[ $e == 5 && $i == 1 ]] || fail "deep scrub found $e errors in $i PGs (want 5 in 1)"
   ok "deep scrub found the 5 damaged copies on osd.$rep"
+  told_of_damage "$pg" 5 "$rep" "${victims[4]}" || fail "the damage is not in the cluster log, or not in health"
+  ok "the cluster log and health detail tell of it"
   scrub_pool repair || fail "repair did not finish"
   scrub_pool || fail "deep scrub after repair did not finish"
   read -r e i < <(scrub_errors)
@@ -705,6 +721,13 @@ print(sum(p["stat_sum"]["num_objects_unfound"] for p in json.load(sys.stdin)["pg
   start_small "$prim"
   wait_serving "$prim" "$lacks" || fail "osd.$prim does not serve $pg"
   wait_unfound 2
+  for o in "${victims[@]}"; do
+    for i in $(seq 30); do
+      c log last 1000 error cluster | grep -F "$pg " | grep -F ":$o:" | grep -qF "is unfound: no OSD in reach has a good copy" && continue 2
+      sleep 1
+    done
+    fail "the cluster log does not say that $o is unfound"
+  done
   start_small "$other"
   wait_clean || fail "no recovery once osd.$other is back"
   [[ $(unfound) == 0 ]] || fail "objects of $pg still unfound"
