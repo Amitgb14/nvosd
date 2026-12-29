@@ -1339,13 +1339,17 @@ class Merger {
       while (i < a.size() && i < z.size() && a[i] == z[i]) ++i;
       return i;
     }
+    // A page above the leaves has two children at least, if there are two, and is larger
+    // than a block then if their keys are long. With one in each, a level would have as many
+    // pages as the one below, and there would be no end to the levels (#182).
+    uint32_t least() const { return level ? 2 : 1; }
     // How many of the first entries fill a page.
     uint32_t fit() const {
       uint64_t b = 0;
       uint32_t n = 0;
       while (n < e.size()) {
         b += Page::entry_size(e[n]);
-        if (n > 0 && Page::kHeader + b - n * shared(n + 1) > Page::kTarget) break;
+        if (n >= least() && Page::kHeader + b - n * shared(n + 1) > Page::kTarget) break;
         ++n;
       }
       return n;
@@ -1373,7 +1377,7 @@ class Merger {
           if (rest < bytes / 2) {
             uint32_t h = 0;
             while (h < n && half < bytes / 2) half += Page::entry_size(e[h++]);
-            n = std::max(1u, h);
+            n = std::max(std::min(least(), n), h);
           }
         }
         cut(n);

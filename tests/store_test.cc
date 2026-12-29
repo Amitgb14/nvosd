@@ -8326,3 +8326,82 @@ TEST_P(ScatteredTest, OneDeleteGoesIn) {
     co_await s->close();
   });
 }
+
+// Keys longer than half a page that begin alike in twos (or fours), and no further: the
+// references above the leaves are as long. A client may send such keys (#182).
+struct LongCase {
+  const char* name;
+  int pairs, alike;   // so many in a row share all but the end
+  size_t key, value;
+  bool names;         // objects with one locator, and such names, instead of omap pairs
+  bool one_by_one;    // a checkpoint after every 50
+};
+void PrintTo(const LongCase& c, std::ostream* o) { *o << c.name; }
+class LongKeysTest : public StoreTest, public ::testing::WithParamInterface<LongCase> {};
+INSTANTIATE_TEST_SUITE_P(Keys, LongKeysTest,
+                         ::testing::Values(LongCase{"p20x2509", 20, 2, 2509, 1600, false, false},
+                                           LongCase{"p100x2509", 100, 2, 2509, 1600, false, false},
+                                           LongCase{"p400x2509", 400, 2, 2509, 1600, false, false},
+                                           LongCase{"p8000x2509", 8000, 2, 2509, 1600, false, false},
+                                           LongCase{"p8000x1009", 8000, 4, 1009, 1600, false, false},
+                                           LongCase{"p400x9000", 400, 2, 9000, 10, false, false},
+                                           LongCase{"p400x2509oneByOne", 400, 2, 2509, 1600, false, true},
+                                           LongCase{"names400", 400, 2, 2000, 2500, true, false}),
+                         [](auto& i) { return std::string(i.param.name); });
+TEST_P(LongKeysTest, TheIndexStaysWithinWhatIsKept) {
+  const LongCase c = GetParam();
+  opts.log_size = 64 << 20;
+  opts.idle_ckpt_ms = 0;
+  opts.ckpt_at = 0.95;
+  opts.index_memory = 1 << 30;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 300 << 20, opts), 0);
+    auto s = co_await open();
+    uint64_t bytes = 0;
+    auto key = [&](int i) {
+      std::string k = key_of("k", i / c.alike) + std::string(c.key - 9, char('a' + i / c.alike % 26)) + key_of("", i % c.alike).substr(4);
+      return k;
+    };
+    auto name = [&](int i) { return ghobject_t(hobject_t(object_t(key(i)), std::string(2000, 'l'), CEPH_NOSNAP, 77, 1, "")); };
+    for (int i = 0; i < c.pairs;) {
+      Txn t;
+      std::map<std::string, ceph::bufferlist> kv;
+      for (const int end = std::min(c.pairs, i + 50); i < end; ++i) {
+        bytes += c.key + c.value + (c.names ? 2300 : 0);
+        if (c.names) t.setattr(name(i), "a", bl(std::string(c.value, 'v')));
+        else kv[key(i)] = bl(std::string(c.value, 'v'));
+      }
+      if (!c.names) t.omap_setkeys(obj("o"), std::move(kv));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      if (c.one_by_one) co_await s->checkpoint();
+      if (HasFailure()) co_return;
+    }
+    co_await s->checkpoint();
+    const auto st = s->stats();
+    std::cout << c.name << ": " << bytes / 4096 << " blocks of pairs, index " << st.index_bytes / 4096 << ", over " << st.ckpt_over
+              << ", " << (s->failure().empty() ? "lives" : s->failure()) << std::endl;
+    no_shortage(*s);
+    EXPECT_LE(st.index_bytes / 4096, 4 * bytes / 4096 + 64);
+    if (HasFailure()) co_return;
+    // One small change, and it is as after a mount.
+    Txn t;
+    if (c.names) t.remove(name(c.pairs / 2));
+    else t.omap_rmkeys(obj("o"), {key(c.pairs / 2)});
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    co_await s->checkpoint();
+    no_shortage(*s);
+    co_await s->close();
+    s = co_await open();
+    if (!c.names) EXPECT_EQ(omap(*s, obj("o")).size(), size_t(c.pairs - 1));
+    co_await fsck_clean(*s);
+    Txn d;
+    if (!c.names) d.remove(obj("o"));
+    for (int i = 0; i < c.pairs && c.names; ++i)
+      if (i != c.pairs / 2) d.remove(name(i));
+    EXPECT_EQ(co_await s->commit(std::move(d)), 0);
+    co_await s->checkpoint();
+    no_shortage(*s);
+    EXPECT_LT(s->stats().index_bytes, 64u << 10);
+    co_await s->close();
+  });
+}
