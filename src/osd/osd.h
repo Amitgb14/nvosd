@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "common/perf_counters.h"
+#include "messages/MMonGetPurgedSnaps.h"
 #include "messages/MOSDBackoff.h"
 #include "messages/MOSDOp.h"
 #include "msg/msg_types.h"
@@ -50,6 +51,7 @@
 #include "osd/peers.h"
 #include "osd/pg.h"
 #include "osd/pg_commits.h"
+#include "osd/purged_snaps.h"
 #include "osd/push.h"
 #include "osd/room_line.h"
 #include "rt/reactor.h"
@@ -344,6 +346,9 @@ class Osd {
   // To the operator who asked for it.
   void say_not_scrubbed(spg_t pgid, bool repair, const char* why);
   void chunk_scrubbed(spg_t pgid, const hobject_t& begin, const hobject_t& end);
+  // The snapshots of the pool that all PGs had trimmed by our map's epoch: the monitors know
+  // them. Null: they do not answer.
+  rt::Task<std::shared_ptr<const PurgedSnaps::Set>> purged_snaps(int64_t pool);
   // Ask the monitors to raise our up_thru to want (MOSDAlive).
   void send_alive(epoch_t want);
   epoch_t trim_lower_bound() const { return trim_lower_bound_; }
@@ -396,6 +401,7 @@ class Osd {
   // answer to its log until a new interval: the operator hears of it, once for each.
   void say_not_made(spg_t pgid, const PGPeeringEvent& evt);
   void send_boot();
+  rt::Task<void> purged_loop();     // core 0: while the monitors are asked for purged snapshots
   rt::Task<void> boot_loop();       // core 0: until we are up, and when we no longer are
   rt::Task<void> beacon_loop();
   rt::Task<void> pg_summary_loop();
@@ -536,6 +542,13 @@ class Osd {
   std::map<epoch_t, FullIn> epochs_;
   bool pgs_loaded_ = false;
   std::deque<ceph::ref_t<MOSDMap>> map_queue_;
+  PurgedSnaps purged_{[this](epoch_t after, epoch_t last) {  // core 0
+    if (!mon_) return;
+    auto m = new MMonGetPurgedSnaps(after, last);
+    m->version = last;  // a monitor that is behind answers once it has that map
+    mon_->send(m);
+  }};
+  bool purged_loop_ = false;
   bool map_busy_ = false;
   bool map_helping_ = false;      // the helper has a message of ours
   std::unique_ptr<MapStore> map_store_;  // core 0

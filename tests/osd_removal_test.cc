@@ -141,6 +141,7 @@ struct OsdTest {
   static net::Msgr2Server& server(Osd& o) { return *o.server_; }
   static rt::Task<void> purge(Osd& o, int64_t pool) { return o.purge_pool(pool); }
   static rt::Task<int> store_full(Osd& o, epoch_t e, ceph::bufferlist b) { return o.store_full(nullptr, e, std::move(b)); }
+  static void from_mon(Osd& o, ceph::ref_t<Message> m) { o.handle_mon_message(std::move(m)); }
   static bool stores_our_maps(Osd& o) { return o.builder_.checking(); }
   static void message(Osd& o, std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
     o.handle_message(std::move(c), std::move(m));
@@ -197,8 +198,8 @@ class RemovalTest : public ::testing::Test {
   rt::Task<void> serve(OsdConfig cfg, std::function<rt::Task<void>()> f) {
     if (configure) configure(cfg);
     auto shared = std::make_unique<OsdShared>(g_ctx.get(), cfg, 1);
-    shared->mon = std::make_unique<MonSession>(g_ctx.get(), 0, cfg.public_addrs, r,
-                                               [](ceph::ref_t<Message>) {});
+    if (to_mon) shared->mon = std::make_unique<SentToMon>(cfg, r, to_mon);
+    else shared->mon = std::make_unique<MonSession>(g_ctx.get(), 0, cfg.public_addrs, r, [](ceph::ref_t<Message>) {});
     auto o = std::make_unique<Osd>(*shared, 0, r);
     shared->shards[0] = o.get();
     osd = o.get();
@@ -339,6 +340,14 @@ class RemovalTest : public ::testing::Test {
   net::ClientBudget budget{1};
   uint64_t log_size = 4 << 20, store_size = 64 << 20;
   std::function<void(OsdConfig&)> configure;
+  // What the OSD sends to the monitors, if set. (Else it goes nowhere.)
+  struct SentToMon : MonSession {
+    SentToMon(const OsdConfig& cfg, rt::Reactor& r, std::function<void(ceph::ref_t<Message>)> f)
+        : MonSession(g_ctx.get(), 0, cfg.public_addrs, r, [](ceph::ref_t<Message>) {}), f(std::move(f)) {}
+    void send(Message* m) override { f(ceph::ref_t<Message>(m, false)); }
+    std::function<void(ceph::ref_t<Message>)> f;
+  };
+  std::function<void(ceph::ref_t<Message>)> to_mon;
   TempFile file;
   rt::Reactor r;
   std::vector<std::pair<std::unique_ptr<OsdShared>, std::unique_ptr<Osd>>> gone;
@@ -432,6 +441,34 @@ TEST_F(RemovalTest, TheReplicasHaveAWriteBeforeWeCommitIt) {
     EXPECT_TRUE(co_await until([&] { return ended; }));
     theirs.reset();
   });
+}
+
+// ---- which snapshots are gone (purged_snaps.h, #162)
+
+// The first question is lost, the second is answered; then the monitors say nothing.
+TEST_F(RemovalTest, TheMonitorsAreAskedForPurgedSnapshots) {
+  PurgedSnaps::again = 100ms, PurgedSnaps::wait = 1s;
+  int asked = 0;
+  to_mon = [&](ceph::ref_t<Message> m) {
+    if (m->get_type() != MSG_MON_GET_PURGED_SNAPS || ++asked != 2) return;
+    auto q = ceph::ref_cast<MMonGetPurgedSnaps>(m);
+    EXPECT_EQ(q->last, now());
+    EXPECT_EQ(q->version, now());
+    auto a = ceph::make_message<MMonGetPurgedSnapsReply>(q->start, q->last);
+    a->purged_snaps[q->last][pg.pool()].insert(3);
+    r.post([this, a] { OsdTest::from_mon(*osd, a); });
+  };
+  run([&]() -> rt::Task<void> {
+    auto s = co_await osd->purged_snaps(pg.pool());
+    EXPECT_TRUE(s && s->contains(3) && s->size() == 1);
+    EXPECT_EQ(asked, 2);
+    EXPECT_EQ(co_await osd->purged_snaps(pg.pool()), nullptr);
+    EXPECT_GT(asked, 3);
+    const int n = asked;
+    co_await r.sleep_for(1200ms);
+    EXPECT_EQ(asked, n);  // nobody waits any more
+  });
+  PurgedSnaps::again = PurgedSnaps::kAgain, PurgedSnaps::wait = PurgedSnaps::kWait;
 }
 
 // ---- a write that is sent again after an interval change (resent.h, #131)

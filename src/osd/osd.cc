@@ -491,6 +491,9 @@ void Osd::handle_mon_message(ceph::ref_t<Message> m) {
     case MSG_OSD_MARK_ME_DOWN:
       boot_.mark_down_answered();
       break;
+    case MSG_MON_GET_PURGED_SNAPS_REPLY:
+      purged_.answer(static_cast<const MMonGetPurgedSnapsReply&>(*m), rt::Clock::now());
+      break;
     case MSG_OSD_PG_CREATE2:
       handle_pg_create(ceph::ref_cast<MOSDPGCreate2>(m));
       break;
@@ -1023,6 +1026,34 @@ rt::Task<void> Osd::boot_loop() {
       });
     co_await reactor_.sleep_for(std::chrono::seconds(1));
   }
+}
+
+rt::Task<std::shared_ptr<const PurgedSnaps::Set>> Osd::purged_snaps(int64_t pool) {
+  struct Answer {
+    rt::Event came;
+    std::shared_ptr<const PurgedSnaps::Set> snaps;
+  };
+  auto a = std::make_shared<Answer>();
+  Osd* o = &core0();
+  o->post([this, o, a, pool, upto = epoch()] {
+    o->purged_.ask(pool, upto, rt::Clock::now(), [this, a](auto snaps) {
+      post([a, snaps] {
+        a->snaps = snaps;
+        a->came.set();
+      });
+    });
+    if (!std::exchange(o->purged_loop_, true)) rt::spawn(o->purged_loop());
+  });
+  co_await a->came.wait();
+  co_return a->snaps;
+}
+
+rt::Task<void> Osd::purged_loop() {
+  while (!stopping_ && purged_.waits()) {
+    co_await reactor_.sleep_for(std::chrono::milliseconds(500));
+    if (!stopping_) purged_.tick(rt::Clock::now());
+  }
+  purged_loop_ = false;
 }
 
 // Snapshot trimming: once a snapshot is in the pool's removed-snaps queue,

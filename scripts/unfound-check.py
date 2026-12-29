@@ -6,11 +6,16 @@
 #   put old|new N    writes N objects in that state. Of `new`: a snapshot of the pool
 #                    ("between") is taken before it, so that the writes make clones, and
 #                    "lost-new" is made, which `old` does not have
+#   put layers N     N objects "lost0", ... with two clones each: the older one for the snapshot
+#                    "gone1", the newer one for "kept" and "gone2"; and "lost-white", deleted, with
+#                    a clone for "gone1" alone. They are in the state `old` then
+#   put over N       all of these are written again, as `new`
 #   fill K           K appends to other objects, one after another: they fill the PG's log
 #   see old|new|gone N [WHAT...]
 #                    all N objects are in that state, with xattr and omap, and "lost-new" is
 #                    there only if it is new; WHAT: "between": so it is at that snapshot;
 #                    "without=I": but lost<I> is gone
+#   see layers N     as after `put layers`, and "kept" shows what it did
 #   wait old|new|gone I   reads lost<I> and appends to it, while it is unfound, says
 #                    "waiting", and ends once both are answered, as that state wants
 #   hold I S         reads lost<I>, which is not answered, and goes after S seconds
@@ -23,7 +28,7 @@ c = rados.Rados(conffile="/etc/ceph/ceph.conf")
 atexit.register(c.shutdown)
 c.connect()
 io = c.open_ioctx(pool)
-SIZE = {"old": 5000, "new": 9000}
+SIZE = {"old": 5000, "new": 9000, "first": 7000, "second": 3000}
 
 
 def data(state, i):
@@ -54,7 +59,33 @@ def check(state, name, i):
         assert list(it) == [("k", state.encode())], name
 
 
-if cmd == "put":
+if cmd == "put" and args[0] == "layers":
+    n = int(args[1])
+    for i in range(n):
+        write("first", f"lost{i}", i)
+    write("first", "lost-white", 0)
+    io.create_snap("gone1")
+    for i in range(n):
+        write("second", f"lost{i}", i)
+    io.remove_object("lost-white")
+    io.create_snap("kept")
+    io.create_snap("gone2")
+    for i in range(n):
+        write("old", f"lost{i}", i)
+elif cmd == "put" and args[0] == "over":
+    for i in range(int(args[1])):
+        write("new", f"lost{i}", i)
+    write("new", "lost-white", 0)
+elif cmd == "see" and args[0] == "layers":
+    n = int(args[1])
+    for i in range(n):
+        check("old", f"lost{i}", i)
+    check("gone", "lost-white", 0)
+    io.set_read(io.lookup_snap("kept").snap_id)
+    for i in range(n):
+        check("second", f"lost{i}", i)
+    check("gone", "lost-white", 0)
+elif cmd == "put":
     state, n = args[0], int(args[1])
     if state == "new":
         io.create_snap("between")

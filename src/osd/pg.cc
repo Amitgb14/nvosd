@@ -243,6 +243,8 @@ void PG::advance_map(OSDMapRef next, PeeringCtx& ctx) {
   // PG::on_new_interval / advance of new_purged_snaps.
   const auto& np = next->get_new_purged_snaps();
   if (auto j = np.find(pgid_.pool()); j != np.end()) {
+    ++snaps_pruned_;
+    purged_snaps_.reset();
     interval_set<snapid_t> rm;
     for (auto k = j->second.begin(); k != j->second.end(); ++k) rm.insert(k.get_start(), k.get_len());
     interval_set<snapid_t> have;
@@ -506,6 +508,7 @@ void PG::on_change(ObjectStore::Transaction&) {
   written_bytes_.clear();
   late_asked_.clear();
   reverts_.clear();
+  purged_snaps_.reset();
   late_.clear();
   if (!ps_.is_primary()) {
     resent_.clear();

@@ -469,6 +469,33 @@ rt::Task<int> PG::recover_object(const hobject_t& oid) {
   co_return 0;
 }
 
+rt::Task<bool> PG::drop_purged_clones(std::vector<PushOp>& pushes, std::vector<snapid_t>* removed) {
+  if (snapset_in(pushes.back()).clones.empty()) co_return true;
+  auto alive = alive_;
+  Osd& osd = osd_;
+  while (!purged_snaps_) {
+    const uint64_t pruned = snaps_pruned_;
+    auto s = co_await osd.purged_snaps(pgid_.pool());
+    if (!*alive) co_return false;
+    if (!s) {
+      std::cerr << "pg " << pgid_ << ": " << pushes.back().soid << " cannot go back to its older copy yet: "
+                << "the monitors do not say which of its snapshots are gone" << std::endl;
+      co_return false;
+    }
+    if (pruned == snaps_pruned_) purged_snaps_ = std::move(s);  // else some are missing in it
+  }
+  const auto& queue = ps_.get_osdmap()->get_removed_snaps_queue();
+  const auto q = queue.find(pgid_.pool());
+  auto gone = [&](snapid_t s) {
+    return is_gone(s, *purged_snaps_, q == queue.end() ? nullptr : &q->second, ps_.get_info().purged_snaps);
+  };
+  drop_clones(pushes, gone, removed);
+  if (!removed->empty())
+    std::cerr << "pg " << pgid_ << ": " << pushes.back().soid << " goes back without " << removed->size()
+              << " of its clones: their snapshots are gone" << std::endl;
+  co_return true;
+}
+
 rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
   auto alive = alive_;
   uint64_t gen = rec_gen_;
@@ -516,8 +543,22 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
       if (!live()) co_return kCancelled;
       if (!still()) co_return -EAGAIN;
       if (carries_object(own) && is_copy_at(own.back(), *back_to, Known::kYes)) {
+        std::vector<snapid_t> gone;
+        const bool known = co_await drop_purged_clones(own, &gone);
+        if (!live()) co_return kCancelled;
+        if (!still()) co_return -EAGAIN;
+        if (!known) co_return -EIO;  // again later
+        const coll_t c(pgid_);
+        const ghobject_t head(oid, ghobject_t::NO_GEN, pgid_.shard);
         auto attr = reverted(own.back().attrset[kMtimeAttr], need);
-        t.setattr(coll_t(pgid_), ghobject_t(oid, ghobject_t::NO_GEN, pgid_.shard), kMtimeAttr, attr);
+        t.setattr(c, head, kMtimeAttr, attr);
+        if (auto ss = own.back().attrset.find(kSnapsetAttr); ss != own.back().attrset.end())
+          t.setattr(c, head, kSnapsetAttr, ss->second);
+        for (auto s : gone) {
+          ghobject_t clone = head;
+          clone.hobj.snap = s;
+          t.remove(c, clone);
+        }
         here = true;
       } else {
         std::cerr << "pg " << pgid_ << ": " << oid << " is to go back to " << *back_to
@@ -561,6 +602,12 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
               co_return PullResult::kNoCopy;
             }
             head.attrset[kMtimeAttr] = reverted(head.attrset[kMtimeAttr], need);
+          }
+          if (back_to) {
+            std::vector<snapid_t> gone;  // (apply_pushes() removes ours)
+            const bool known = co_await drop_purged_clones(pushes, &gone);
+            if (!live() || !still()) co_return PullResult::kCancelled;
+            if (!known) co_return PullResult::kNotStored;  // tried again later
           }
           const Stored s = co_await apply_pushes(pushes, t);
           if (!live() || !still()) co_return PullResult::kCancelled;

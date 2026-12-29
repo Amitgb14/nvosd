@@ -434,6 +434,12 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   }
   LateAsked late_asked_;
   Reverts reverts_;
+  // Of an older copy that is taken back: without the clones whose snapshots were removed and
+  // trimmed since. *removed: those. False: it is not known which, or the PG is gone.
+  rt::Task<bool> drop_purged_clones(std::vector<PushOp>& pushes, std::vector<snapid_t>* removed);
+  // What the monitors said, until the map has more. Null: not asked yet.
+  std::shared_ptr<const interval_set<snapid_t>> purged_snaps_;
+  uint64_t snaps_pruned_ = 0;  // how often the map had more
   // Recovery stopped with objects unfound, and now there is an OSD to ask.
   void recover_if_found();
   // The log entry that gives oid up, at `need`, is not yet on every OSD of the PG.
