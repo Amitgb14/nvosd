@@ -11,13 +11,15 @@
 #   FILE         instead of cases.sh, in one turn: limit.sh, whether the client limits the result; fits.sh, whether
 #                the index fits in its memory with $CASES
 #   LIMIT        seconds for a turn (900)
+#   BELOW        waits before each turn until the load is below this (off)
 set -uo pipefail
-[[ $# -le 1 && ${1:-} != -* ]] || { sed -n 2,13p "$0"; exit 2; }
+[[ $# -le 1 && ${1:-} != -* ]] || { sed -n 2,14p "$0"; exit 2; }
 H=$(cd "$(dirname "$0")" && pwd); export WORK=${WORK:-$H/../../build/key-length}; . "$H/../model-load/env.sh"
 no() { echo "$*" >&2; exit 2; }
 export PREFIX=${PREFIX:-nvkeys} MON_PORT=${MON_PORT:-23150} SHIM=0 CLASSES=0 CORES=2 SIZE=${SIZE:-5}
 export SECS=${SECS:-1} SMALL=${SMALL:-5000} LARGE=${LARGE:-100000} CLIENTS=${CLIENTS:-4} TURNS=${TURNS:-3}
 for v in SMALL LARGE CLIENTS TURNS; do [[ ${!v} =~ ^[1-9][0-9]{0,8}$ ]] || no "$v is a whole number from 1 on: '${!v}'"; done
+[[ ! ${BELOW:-} || $BELOW =~ ^[1-9][0-9]{0,3}$ ]] || no "BELOW is a load, a whole number from 1 on: '$BELOW'"
 [[ $SECS =~ ^[0-9]{1,4}(\.[0-9]+)?$ && $SECS =~ [1-9] ]] || no "SECS is a time above 0: '$SECS'"
 if [[ -z ${OSD_CPUS+x} ]]; then   # the last two cores
   OSD_CPUS=$(lscpu -p=CPU,CORE | awk -F, '!/^#/ {if (!($2 in f)) {f[$2] = $1; n++} } END {if (n >= 4) print f[n-2] "," f[n-1]}')
@@ -44,6 +46,8 @@ bad=0 t0=$SECONDS k=${#C[@]}
 for ((t = 1; t <= TURNS; t++)); do
   # Forward, backward, then from the middle on; and so on.
   D=(); for ((i = 0; i < k; i++)); do case $((t % 3)) in 1) j=$i ;; 2) j=$((k - 1 - i)) ;; 0) j=$(((i + k / 2) % k)) ;; esac; D+=(${C[j]}); done
+  [[ ! ${BELOW:-} ]] || until awk -v b=$BELOW '{exit !($1 < b)}' /proc/loadavg; do sleep 2; done
+  echo "$(date +%T) turn $t starts, load $(cut -d' ' -f1-3 /proc/loadavg)" | tee -a $O/about
   TURN=$t CASES="${D[*]}" timeout -k 400 ${LIMIT:-900} bash $H/../model-load/cluster.sh nvosd $FILE >$O/turn-$t 2>&1 & child=$!; wait $child; r=$?; child=; ((r == 0)) || bad=1
   echo "$(date +%T) turn $t rc $r, $((SECONDS - t0)) s so far, load $(cut -d' ' -f1 /proc/loadavg)"; grep -hE "^fits|FAILED|GB free|cannot|another run|refuse" $O/turn-$t | head -${#C[@]}
 done

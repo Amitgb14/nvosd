@@ -1002,6 +1002,7 @@ t_key_length_options() {
   for v in 0 -1 x 1.5 ""; do [[ ! $v ]] || { TURNS=$v kl; expect 2 "TURNS=$v"; }; done
   for v in 0 0.0 -1 x 1.; do SECS=$v kl; expect 2 "SECS=$v"; done
   for v in obj:16 key:16:differ:100:10 obj:16:both:100:10 obj:-1:differ:100:10; do CASES="obj:16:differ:100:10 $v" kl; expect 2 "CASES=$v"; says "not a case: '$v'"; done
+  for v in 0 -1 x 1.5; do BELOW=$v kl; expect 2 "BELOW=$v"; done
   kl --help; expect 2 "--help"; says "run.sh \[NAME\]"
   FILE=$ST/none kl; expect 2 "no such FILE"
   rm "$W/client"; kl; expect 2 "without a client"; says "run prepare.sh"
@@ -1009,11 +1010,12 @@ t_key_length_options() {
 }
 t_key_length_turns() {
   kl_setup; TURNS=3 kl a/b; expect 0 "three turns"; kl_clean "three turns"
-  says "raw output: .*-a_b-"; says "| | 16 | 512 |"; says "read, 1: a second | 6250 (6250 to 6250) | 195 (195 to 195) -97% |"
+  says "turn 1 starts, load [0-9.]"; says "raw output: .*-a_b-"; says "| | 16 | 512 |"; says "read, 1: a second | 6250 (6250 to 6250) | 195 (195 to 195) -97% |"
   says "index, MiB | 2.00 (2.00 to 2.00) | 2.00 (2.00 to 2.00) ~ |"; says "written to the drive for each write, KiB"
   # Each turn has every case, and the second begins with the last one.
   [[ $(grep -o "keys obj [0-9]* .* fill" "$ST/key_calls" | cut -d' ' -f3 | tr '\n' ' ') == "16 512 512 16 512 16 " ]] || no "the order: $(grep -o "keys obj [0-9]* .* fill" "$ST/key_calls" | cut -d' ' -f3 | tr '\n' ' ')"
-  CASES= kl; [[ $(grep -c " fill:16" "$ST/key_calls") == 28 ]] || no "all cases: $(grep -c " fill:16" "$ST/key_calls") less 6, not 22"
+  rm "$ST/key_calls"; CASES="obj:16:differ:100:10" TURNS=1 BELOW=9999 kl; expect 0 "the load is low enough"; says "turn 1 starts, load [0-9.]"
+  rm "$ST/key_calls"; CASES= kl; [[ $(grep -c " fill:16" "$ST/key_calls") == 22 ]] || no "all cases: $(grep -c " fill:16" "$ST/key_calls"), not 22"
   FILE=$C/limit.sh kl; expect 0 "limit.sh"; says "| | 1 | 2 | 4 | 8 |"; kl_clean limit.sh
 }
 t_key_length_a_case_fails() {  # it is named, and the others go on
