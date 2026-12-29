@@ -958,8 +958,8 @@ fit.
     it is surely for: MonClient may deliver a message from before the new session first. A message
     can be in the cluster log twice, as with `ceph-osd`: the monitors know only the last 50 again.
     So no more than 50 are on their way at once, unless no answer comes for 5 s.
-  - Nothing is sent before the start of the session is over: until then the cluster's fsid is not
-    known, and the monitors drop what has another one, without an answer.
+  - Nothing is sent before the start of the session is over: until then the cluster's fsid may not be
+    known (if `ceph.conf` has none), and the monitors drop what has another one, without an answer.
   - A clean stop waits until the monitors have the last ones, 2 s at most. Without monitors it
     takes up to 7 s, with the 5 s for being marked down, and the time to close the stores.
 - **Which PG is scrubbed next** (`osd/scrub_turn.h`): each core scrubs one PG at a time.

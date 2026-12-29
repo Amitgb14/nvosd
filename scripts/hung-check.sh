@@ -17,7 +17,8 @@
 #             OSD asks to be marked down, and ends
 #   slow      each I/O takes a second: nothing happens
 #   early     reads hang while an OSD mounts its store, before it has a monitor session: what it
-#             says of that is in the cluster log once it is up
+#             says of that is in the cluster log once it is up. Its ceph.conf has no fsid: then it
+#             knows the cluster's only from the monitors, which drop messages with another one
 #   defaults  `primary` with Ceph's times (15 and 150 s), not in `all`
 # In each step all records that were acknowledged are there, once and in order; at
 # the end a deep scrub finds all copies the same. About ten minutes.
@@ -26,7 +27,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
 STEPS=(off replica primary answers reads flushes one turns stop end slow early)
-[[ " ${STEPS[*]} defaults all " == *" $WHAT "* ]] || { sed -n '2,26p' "$0"; exit 2; }
+[[ " ${STEPS[*]} defaults all " == *" $WHAT "* ]] || { sed -n '2,27p' "$0"; exit 2; }
 T=$(mktemp -d)
 POOL=nvhung
 LIMIT=4 END=60  # osd_op_thread_timeout and osd_op_thread_suicide_timeout
@@ -253,7 +254,9 @@ if want early; then
   before=$(in_clog)
   stop "$O"; rm -f "build/osd$O.log"
   { for _ in $(seq 280); do (($(told | wc -l) > 1)) && break; sleep 0.1; done; : >"$T/hang$O"; } &
-  start "$O" "read delay=$((LIMIT * 1000 + 1000))"
+  grep -v "^fsid" "${NVOSD_CLUSTER:-build/cluster}/etc/ceph.conf" >"$T/no-fsid.conf"
+  EXTRA=(-c "$T/no-fsid.conf"); start "$O" "read delay=$((LIMIT * 1000 + 1000))"; EXTRA=()
+  tr '\0' ' ' <"/proc/$(pid "$O")/cmdline" | grep -q "no-fsid.conf" || fail "early: it has another ceph.conf"
   (($(sed "/$UP/,\$d" "build/osd$O.log" | grep "osd\.$O: .*$UNFIT" | grep -vc "times since the start") > 1)) ||
     fail "early: it said nothing while the store was mounted, so this shows nothing"
   echo "     $(told | tail -n 1)"
