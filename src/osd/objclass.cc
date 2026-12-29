@@ -5,6 +5,7 @@
 
 #include <dlfcn.h>
 #include <sys/random.h>
+#include <unistd.h>
 
 #include <cstdarg>
 #include <cstring>
@@ -37,8 +38,8 @@ bool in_list(const std::set<std::string>& l, const std::string& name) {
 }
 }  // namespace
 
-ClassHost::ClassHost(CephContext* cct, std::string dir, ClsEnv env)
-    : env(std::move(env)), cct(cct), dir_(std::move(dir)) {
+ClassHost::ClassHost(CephContext* cct, std::vector<std::string> dirs, ClsEnv env)
+    : env(std::move(env)), cct(cct), dirs_(std::move(dirs)) {
   g_class_host = this;
 }
 
@@ -55,19 +56,33 @@ ClassHost::Class* ClassHost::load(const std::string& name) {
       return nullptr;
     }
   }
-  std::string path = dir_ + "/libcls_" + name + ".so";
-  void* h = dlopen(path.c_str(), RTLD_NOW);
-  if (!h) {
-    lderr(cct) << "cannot load class " << name << " from " << path << ": " << dlerror() << dendl;
-    classes_[name] = nullptr;
-    return nullptr;
+  std::string why, broken;
+  for (auto& dir : dirs_) {
+    const std::string path = dir + "/libcls_" + name + ".so";
+    if (Class* c = load_from(name, path, &why)) {
+      if (!broken.empty()) lderr(cct) << "class " << name << " is taken from " << path << ", not from" << broken << ": " << why << dendl;
+      return c;
+    }
+    if (::access(path.c_str(), F_OK) == 0) broken += " " + path;
   }
+  lderr(cct) << "cannot load class " << name << ": " << why << dendl;
+  classes_[name] = nullptr;
+  return nullptr;
+}
+
+// Null: not that one. *why gets the reason.
+ClassHost::Class* ClassHost::load_from(const std::string& name, const std::string& path, std::string* why) {
+  auto no = [&](const std::string& what) {
+    if (!why->empty()) *why += "; ";
+    *why += what;
+    return nullptr;
+  };
+  void* h = dlopen(path.c_str(), RTLD_NOW);
+  if (!h) return no(dlerror());
   auto init = reinterpret_cast<void (*)()>(dlsym(h, "__cls_init"));
   if (!init) {
-    lderr(cct) << "class " << name << " has no __cls_init" << dendl;
     dlclose(h);
-    classes_[name] = nullptr;
-    return nullptr;
+    return no(path + " has no __cls_init");
   }
   auto cls = std::make_unique<Class>();
   cls->name = name;

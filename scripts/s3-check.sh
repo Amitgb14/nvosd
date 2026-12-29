@@ -30,6 +30,11 @@ OSDS=$(c osd crush class ls-osd nvosd)
 ! podman container exists $NAME || fail "there is a container $NAME already: if nobody uses it, podman rm -f $NAME"
 ! (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null || fail "port $PORT is in use: set RGW_PORT"
 started=""
+# What our OSDs say from now on. (Their logs can have older lines, and one starts afresh with the OSD.)
+declare -A seen
+for o in $OSDS; do seen[$o]=$(stat -c %s "build/osd$o.log") || fail "no log of osd.$o in build"; done
+said=""
+said_by() { said+=$(tail -c +$((seen[$1] + 1)) "build/osd$1.log" | grep -E 'cannot load class|not marked WR|Operation not supported' | sort | uniq -c || true); }
 KEYRING=ceph.client.rgw.$Z.keyring
 clean_up() {
   local p
@@ -107,6 +112,8 @@ o=$(head -1 <<<"$OSDS")
 pid=$(cat "build/osd$o.pid")
 kill -9 "$pid"
 for _ in $(seq 100); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+said_by "$o"
+seen[$o]=0
 scripts/test-cluster.sh nvosd-start "$o" >/dev/null || fail "osd.$o did not start again"
 ok "osd.$o killed and started again"
 client after || { show; exit 1; }
@@ -119,6 +126,6 @@ left=$(podman exec nvosd-mon rados -p $Z.rgw.buckets.data ls)
 ok "the garbage collection leaves nothing"
 
 # ---- no class was missing, and nothing was refused as unknown
-bad=$(cat build/osd*.log | grep -E 'cannot load class|has no __cls_init|not marked WR|Operation not supported' | sort | uniq -c | head -5 || true)
-[[ -z $bad ]] || fail "the OSDs say: $bad"
+for o in $OSDS; do said_by "$o"; done
+[[ -z $said ]] || fail "the OSDs say: $(head -5 <<<"$said")"
 echo "S3 check passed"

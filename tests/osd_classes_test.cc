@@ -5,13 +5,17 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <filesystem>
+#include <fstream>
 #include <set>
 #include <sstream>
 
+#include "cls/lock/cls_lock_ops.h"
 #include "cls/log/cls_log_ops.h"
 #include "global/global_context.h"
 #include "global/global_init.h"
 #include "objclass/objclass.h"
+#include "osd/cls_lock.h"
 #include "osd/objclass.h"
 #include "osd/op_ctx.h"
 #include "rt/reactor.h"
@@ -62,6 +66,37 @@ TEST(Classes, EachLoadsWithAllItsSymbols) {
   }
   bool allowed = false;
   EXPECT_EQ(host.method_flags("log", "no_such_method", &allowed), -EOPNOTSUPP);
+}
+
+// Each class from the first directory where it loads: one that has only some of them, or one
+// that does not load, does not hide ours.
+TEST(Classes, EachFromTheFirstDirectoryThatHasIt) {
+  namespace fs = std::filesystem;
+  char d[] = "/var/tmp/nvosd-classdir-XXXXXX";
+  ASSERT_TRUE(mkdtemp(d));
+  const std::string dir = d, ours = NVOSD_CLASS_DIR, none = dir + "/none";
+  fs::create_symlink(ours + "/libcls_lock.so", dir + "/libcls_lock.so");
+  // (Under another name, to see which one was taken: it has the methods of version.)
+  fs::create_symlink(ours + "/libcls_version.so", dir + "/libcls_refcount.so");
+  std::ofstream(dir + "/libcls_log.so") << "not a library";
+  auto loads = [&](std::vector<std::string> dirs, const std::string& c, const std::string& method) {
+    ClassHost h(g_ctx.get(), dirs, {});
+    bool allowed;
+    const int f = h.method_flags(c, method, &allowed);
+    EXPECT_EQ(h.loaded(c), f != -EOPNOTSUPP || method == "none") << c;
+    return f > 0;
+  };
+  for (const std::string& first : {dir, none, std::string()}) {
+    EXPECT_TRUE(loads({first, ours}, "lock", "lock"));
+    EXPECT_TRUE(loads({first, ours}, "log", "add"));  // the first one's does not load
+    EXPECT_TRUE(loads({first, ours}, "rgw", "bucket_init_index"));
+  }
+  EXPECT_TRUE(loads({dir, ours}, "refcount", "inc"));  // the first one's
+  EXPECT_TRUE(loads({ours, dir}, "refcount", "get"));
+  EXPECT_FALSE(loads({dir}, "log", "add"));
+  EXPECT_FALSE(loads({dir, none}, "rgw", "bucket_init_index"));
+  EXPECT_FALSE(loads({}, "lock", "lock"));
+  fs::remove_all(dir);
 }
 
 class ClassesTest : public ::testing::Test {
@@ -312,9 +347,103 @@ TEST_F(ClassesTest, XattrsAsBeforeTheMessage) {
       EXPECT_EQ(cls_cxx_remove(x->h()), 0);
       co_await commit(*x, eversion_t(1, 3), 3, SnapContext(3, {snapid_t(3)}));
     }
-    auto x = msg();
-    EXPECT_EQ(cls_cxx_getxattr(x->h(), "c", &b), -ENOENT);
-    EXPECT_EQ(cls_cxx_getxattrs(x->h(), &all), -ENOENT);
+    // The whiteout is an object without xattrs for a message that may write, and none for one
+    // that only reads.
+    for (bool may_write : {true, false}) {
+      auto x = msg();
+      (*x)->may_write = may_write;
+      for (int after : {0, 1}) {
+        EXPECT_EQ(cls_cxx_getxattr(x->h(), "c", &b), may_write ? -ENODATA : -ENOENT);
+        all["left"] = old;
+        EXPECT_EQ(cls_cxx_getxattrs(x->h(), &all), may_write ? 0 : -ENOENT);
+        EXPECT_TRUE(all.empty());
+        if (!may_write) break;
+        if (!after) EXPECT_EQ(cls_cxx_setxattr(x->h(), "c", &fresh), 0);  // it is made again
+      }
+    }
+    // New data for all of the object, and a clone's in its place.
+    {
+      auto x = msg("p");
+      EXPECT_EQ(cls_cxx_setxattr(x->h(), "a", &old), 0);
+      co_await commit(*x, eversion_t(1, 4), 4);
+      auto y = msg("p");
+      EXPECT_EQ(cls_cxx_setxattr(y->h(), "a", &fresh), 0);
+      co_await commit(*y, eversion_t(1, 5), 5, SnapContext(5, {snapid_t(5)}));
+      auto z = msg("p");
+      EXPECT_EQ(cls_cxx_write_full(z->h(), &old), 0);
+      EXPECT_EQ(cls_cxx_getxattr(z->h(), "a", &b), 4);
+      EXPECT_EQ((*z)->rollback(5), 0);
+      EXPECT_EQ(cls_cxx_getxattr(z->h(), "a", &b), 4);
+      EXPECT_TRUE(b.contents_equal(fresh));
+      EXPECT_EQ(cls_cxx_getxattrs(z->h(), &all), 0);
+      EXPECT_TRUE(all.size() == 1 && all["a"].contents_equal(fresh));
+      co_await commit(*z, eversion_t(1, 6), 6, SnapContext(5, {snapid_t(5)}));
+      EXPECT_EQ(cls_cxx_getxattr(msg("p")->h(), "a", &b), 3);  // the clone's by now
+    }
+  });
+}
+
+// The built-in lock class, for want of libcls_lock.so, answers as that does: a lock that the
+// message has just taken is not there yet.
+TEST_F(ClassesTest, BothLockClassesReadAlike) {
+  ClassHost host(g_ctx.get(), NVOSD_CLASS_DIR, {});
+  run([&]() -> rt::Task<void> {
+    auto call = [&](bool plugin, Msg& x, const std::string& method, auto op) {
+      ceph::bufferlist in, out;
+      encode(op, in);
+      bool wr;
+      if (plugin) return host.call(*x.ctx, "lock", method, in, &out, &wr);
+      ClsObject co = cls_object(*x.ctx);
+      return cls_lock_call(method, in, &out, co);
+    };
+    cls_lock_lock_op lock;
+    lock.name = "l";
+    lock.type = ClsLockType::EXCLUSIVE;
+    lock.cookie = "c";
+    cls_lock_unlock_op unlock;
+    unlock.name = "l";
+    unlock.cookie = "c";
+    cls_lock_get_info_op info;
+    info.name = "l";
+    version_t v = 0;
+    for (const std::string how : {"new", "there", "whiteout"}) {
+      std::vector<std::vector<int>> all;
+      for (bool plugin : {true, false}) {
+        const std::string o = how + (plugin ? "1" : "2");
+        if (how != "new") {
+          auto x = msg(o);
+          EXPECT_EQ((*x)->create(true), 0);
+          ++v;
+          co_await commit(*x, eversion_t(1, v), v);
+        }
+        if (how == "whiteout") {
+          auto x = msg(o);
+          (*x)->remove();
+          ++v;
+          co_await commit(*x, eversion_t(1, v), v, SnapContext(3, {snapid_t(3)}));
+        }
+        std::vector<int> got;
+        {
+          auto x = msg(o);
+          (*x)->may_write = false;
+          got.push_back(call(plugin, *x, "get_info", info));
+        }
+        auto x = msg(o);
+        got.push_back(call(plugin, *x, "get_info", info));
+        got.push_back(call(plugin, *x, "lock", lock));
+        got.push_back(call(plugin, *x, "get_info", info));
+        got.push_back(call(plugin, *x, "unlock", unlock));
+        ++v;
+        co_await commit(*x, eversion_t(1, v), v);
+        auto y = msg(o);
+        got.push_back(call(plugin, *y, "unlock", unlock));  // now it is there
+        got.push_back(call(plugin, *y, "unlock", unlock));  // and still
+        all.push_back(got);
+      }
+      EXPECT_EQ(all[0], all[1]) << how;
+      EXPECT_EQ(all[0][4], -ENOENT) << how;
+      EXPECT_EQ(all[0][5], 0) << how;
+    }
   });
 }
 
