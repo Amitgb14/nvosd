@@ -8787,6 +8787,111 @@ TEST_P(LongKeysDeepTest, AFewChangesFit) {
   });
 }
 
+// The header has what the tree is like above the leaves, and its longest key: the same after
+// a mount, also after a crash, when the log has more. fsck_clean() compares them with the tree.
+TEST_F(StoreTest, TheHeaderHasTheNumbersOfTheIndex) {
+  opts.log_size = 32 << 20;
+  opts.idle_ckpt_ms = 0;
+  using Numbers = std::tuple<bool, uint64_t, uint64_t, uint64_t>;
+  auto of = [](const Store& s) {
+    const auto st = s.stats();
+    return Numbers{st.index_known, st.index_above, st.index_wide, st.index_longest};
+  };
+  auto put = [](Store& s, int from, int n, size_t len) -> rt::Task<void> {
+    Txn t;
+    std::map<std::string, ceph::bufferlist> kv;
+    for (int i = from; i < from + n; ++i) kv[key_of("k", i / 2) + std::string(len - 9, 'x') + key_of("", i % 2).substr(4)] = bl(std::string(1600, 'v'));
+    t.omap_setkeys(obj("o"), std::move(kv));
+    EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+  };
+  Numbers was;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 200 << 20, opts), 0);
+    auto s = co_await open();
+    EXPECT_EQ(of(*s), Numbers(true, 0, 0, 0)) << "nothing in it";
+    co_await put(*s, 0, 200, 100);
+    co_await s->checkpoint();
+    EXPECT_GT(s->stats().index_above, 0u);
+    EXPECT_EQ(s->stats().index_wide, 0u);
+    EXPECT_EQ(s->stats().index_longest, 109u);
+    co_await fsck_clean(*s);
+    co_await put(*s, 200, 200, 9000);
+    co_await s->checkpoint();
+    EXPECT_GT(s->stats().index_wide, 100u);
+    EXPECT_EQ(s->stats().index_longest, 9009u);
+    co_await fsck_clean(*s);
+    was = of(*s);
+    co_await put(*s, 400, 10, 12000);  // in the log only
+    EXPECT_EQ(of(*s), was);
+  });
+  run([&]() -> rt::Task<void> {  // after a crash
+    auto s = co_await open();
+    // (The mount has put the log's into the tree. What was there before it knows from the header.)
+    EXPECT_EQ(s->stats().index_longest, 12009u);
+    EXPECT_GT(of(*s), was);
+    co_await fsck_clean(*s);
+    was = of(*s);
+    co_await s->close();
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_EQ(of(*s), was);
+    co_await fsck_clean(*s);
+    Txn t;
+    t.remove(obj("o"));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    co_await s->checkpoint();
+    EXPECT_EQ(of(*s), Numbers(true, 0, 0, 0)) << "empty again";
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// A store with a tree of a build that did not write them: they are not known, and are not
+// written as if they were, however many checkpoints come. Once the tree has been empty they
+// are. tests/data/make_v8_tree_store.cc made it.
+TEST_F(StoreTest, NumbersThatAnOlderBuildDidNotWrite) {
+  opts.idle_ckpt_ms = 0;
+  ASSERT_EQ(system(("xz -dc " NVOSD_TEST_DATA "/store-v8-tree.img.xz > " + path).c_str()), 0);
+  for (int turn = 0; turn < 3; ++turn)
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      if (!s) co_return;
+      EXPECT_FALSE(s->stats().index_known) << turn;
+      EXPECT_EQ(omap(*s, obj("o")).size(), 60u);
+      Txn t;
+      t.omap_setkeys(obj("new"), {{"k" + std::to_string(turn), bl("v")}});
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      co_await s->checkpoint();
+      EXPECT_FALSE(s->stats().index_known) << turn;
+      no_shortage(*s);
+      co_await fsck_clean(*s);
+      co_await s->close();
+    });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    if (!s) co_return;
+    Txn t;
+    t.remove(obj("o"));
+    t.remove(obj("new"));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    co_await s->checkpoint();
+    EXPECT_TRUE(s->stats().index_known);
+    t = Txn();
+    t.omap_setkeys(obj("o"), {{std::string(3000, 'k'), bl("v")}});
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    co_await s->close();
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    if (!s) co_return;
+    EXPECT_TRUE(s->stats().index_known);
+    EXPECT_EQ(s->stats().index_longest, 3009u);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
 // What a transaction needs has its longest key in it, and what is long of all of them.
 TEST_F(StoreTest, TheNeedHasTheLongKeys) {
   run([&]() -> rt::Task<void> {

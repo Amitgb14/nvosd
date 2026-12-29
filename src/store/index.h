@@ -81,12 +81,15 @@ class Index : public PageFetcher {
     uint64_t blocks = 0;  // of all its pages
     uint64_t next_page = 1;
     uint32_t largest = 1;  // blocks of the largest page there was
-    // Not in the header, see load(): the blocks of its pages above the leaves, and how
-    // many all its pages would take at most, written again.
-    uint64_t above = 0, again = 0;
-    // Nor these: what the pages above the leaves take beyond a block each, the length of the
-    // longest key there was, and the levels above the leaves.
-    uint64_t wide = 0, longest = 0, levels = 0;
+    // The blocks of its pages above the leaves, what of them is beyond a block for each page,
+    // and the length of the longest key there was. A header has them if they are known: not
+    // for a tree that a build from before them has written, until it is empty once. Then
+    // `above` is a guess, see load(), and the others are what was seen since the mount.
+    uint64_t above = 0, wide = 0, longest = 0;
+    bool known = false;
+    // Not in the header: how many blocks all its pages would take at most, written again,
+    // and the levels above the leaves.
+    uint64_t again = 0, levels = 0;
   };
 
   explicit Index(Io& io) : io_(io) {}

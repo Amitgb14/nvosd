@@ -2188,6 +2188,11 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       encode(bits, body);
     }
     encode(h.bits_crc, body);
+    if (h.root.known) {  // (Builds from before these skip what is behind the last they know.)
+      encode(h.root.above, body);
+      encode(h.root.wide, body);
+      encode(h.root.longest, body);
+    }
     const uint64_t total = rt::align_up(8 + body.length());
     if (total + bits_pages(nblocks) * kBlock > sb.ckpt_size) co_return -ENOSPC;
     rt::AlignedBuf b(total);
@@ -2268,6 +2273,12 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         decode(h.colls[cid], p);
       }
       decode(h.bits_crc, p);
+      if (!p.end()) {
+        decode(h.root.above, p);
+        decode(h.root.wide, p);
+        decode(h.root.longest, p);
+        h.root.known = true;
+      }
       h.valid = true;
     } catch (const ceph::buffer::error&) {
     }
@@ -5408,6 +5419,10 @@ StoreStats Store::stats() const {
   s.kept_over = m.index.kept_over();
   s.data_bytes_used = (m.used_blocks - m.meta_blocks) * kBlock;
   s.index_bytes = m.meta_blocks * kBlock;
+  s.index_above = m.index.root().above;
+  s.index_wide = m.index.root().wide;
+  s.index_longest = m.index.root().longest;
+  s.index_known = m.index.root().known;
   s.index_memory = m.changes_bytes() + m.index.cache_bytes();
   s.index_changes = m.changes_bytes();
   s.index_misses = m.index.page_misses();

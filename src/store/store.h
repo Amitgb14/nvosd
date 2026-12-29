@@ -422,6 +422,10 @@ struct StoreStats {
   uint64_t data_bytes_total = 0;
   uint64_t data_bytes_used = 0;
   uint64_t index_bytes = 0;    // the index's pages on the disk (not in data_bytes_used)
+  // Of the index's tree, in blocks, as Index::Root has it: pages above the leaves, what of
+  // them is beyond a block each; the longest key; and whether these are known.
+  uint64_t index_above = 0, index_wide = 0, index_longest = 0;
+  bool index_known = false;
   uint64_t index_memory = 0;   // what it takes in memory: changes and caches
   uint64_t index_changes = 0;  // the changes alone
   uint64_t index_misses = 0;   // pages that were not in memory

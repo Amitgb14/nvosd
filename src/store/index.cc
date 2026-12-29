@@ -279,8 +279,8 @@ void Index::count_big(Onode& on) {
 //      three times the longest key is the most for one that the merge before makes. And one
 //      with long references can become three, not two: a small rest, a long one, a small rest.
 //    - The levels are three, or as many as the tree has.
-//    After a mount, Root::longest and Root::wide are not known (NOT covered: a store that has
-//    long keys from before the mount, in leaves that small changes part).
+//    The header has Root::longest and Root::wide. NOT covered: a tree with long keys that a
+//    build from before that has written, in leaves that small changes part (Root::known).
 // 6. A merge under way, and a layer that waits for the next: both must have their room,
 //    so it is the sum, always. The first frees what it replaces only at its end, and that
 //    is not counted on. The second meets a tree that has grown by what the first put in
@@ -513,7 +513,8 @@ rt::Task<void> Index::load_all(std::vector<PageRef> pages) {
 
 void Index::load(const Root& root, uint64_t next_nid, uint64_t objects) {
   root_ = root;
-  root_.above = std::min(root.blocks, root.blocks / 16 + 1);
+  if (!root.page) root_.known = true, root_.above = root_.wide = root_.longest = 0;  // (nothing in it)
+  if (!root_.known) root_.above = std::min(root.blocks, root.blocks / 16 + 1);
   root_.again = 2 * root.blocks;
   next_nid_ = next_nid;
   live_.first_nid = next_nid;
@@ -1134,6 +1135,7 @@ void Index::freeze() {
   merge_most_ = blocks_for(frozen_change_, nullptr);
   last_ = live_.objects.end();
   merged_ = root_;
+  merged_.longest = std::max(root_.longest, frozen_->longest);  // (before the header is written)
   obsolete_.clear();
   obsolete_blocks_ = 0;
   changed();
@@ -1312,6 +1314,10 @@ class Merger {
     }
     ix_.merged_.page = std::move(root);
     ix_.merged_.levels = level;
+    if (!ix_.merged_.page) {  // empty: whatever there was, all is known again
+      ix_.merged_.above = ix_.merged_.wide = ix_.merged_.longest = 0;
+      ix_.merged_.known = true;
+    }
     co_return 0;
   }
 
@@ -1712,7 +1718,6 @@ std::vector<PageRef> Index::switch_to_merged() {
   if (live_.walked) live_.moved += frozen_change_.leaves_out();  // (else it has looked up none)
   if (merge_blocks_ > merge_most_) merge_over_ = std::max(merge_over_, merge_blocks_ - merge_most_);
   merged_.again = std::min(2 * merged_.blocks, root_.again + 2 * frozen_change_.grown());
-  merged_.longest = std::max(root_.longest, frozen_->longest);
   root_ = merged_;
   for (auto& r : obsolete_) pages_.erase(r.id);
   obsolete_blocks_ = 0;
@@ -1739,7 +1744,7 @@ rt::Task<void> Index::free_retired() {
 
 rt::Task<void> Index::check_pages(std::function<void(const PageRef&)> mark,
                                   std::function<void(std::string)> problem) {
-  uint64_t blocks = 0;
+  uint64_t blocks = 0, above = 0, wide = 0, longest = 0;
   std::vector<std::pair<PageRef, int>> todo;  // and the level it must be of (-1: any)
   if (root_.page) todo.emplace_back(root_.page, -1);
   std::string last;
@@ -1760,9 +1765,12 @@ rt::Task<void> Index::check_pages(std::function<void(const PageRef&)> mark,
       for (uint32_t i = 0; i < p->size(); ++i) {
         std::string k = p->key(i);
         if (k <= last) problem(name + ": keys out of order");
+        longest = std::max<uint64_t>(longest, k.size());
         last = std::move(k);
       }
     } else {
+      above += r.blocks();
+      wide += r.blocks() - 1;
       for (uint32_t i = p->size(); i-- > 0;) {
         PageRef c = p->child(i);
         if (c) todo.emplace_back(std::move(c), p->level() - 1);
@@ -1772,6 +1780,10 @@ rt::Task<void> Index::check_pages(std::function<void(const PageRef&)> mark,
   }
   if (blocks != root_.blocks)
     problem("the index has " + std::to_string(blocks) + " blocks, not " + std::to_string(root_.blocks));
+  // (A key that is gone may have been the longest. Keys of counts and extents are not looked at.)
+  if (root_.known && (above != root_.above || wide != root_.wide || longest > std::max(root_.longest, kShortKey)))
+    problem("the index has " + std::to_string(above) + " blocks above the leaves, " + std::to_string(wide) + " of them in larger pages, and a key of " +
+            std::to_string(longest) + " bytes, not " + std::to_string(root_.above) + ", " + std::to_string(root_.wide) + " and " + std::to_string(root_.longest));
 }
 
 }  // namespace nvosd::store
