@@ -1359,7 +1359,7 @@ Not done: `ceph-osd` stops when it was marked down 6 times in 10 minutes
 (`osd_max_markdown_count`); `nvstore` in `ceph-osd` has only what that measures; a core
 that stands still for less than seconds is #102.
 
-`nvosd-osd --inject-hung-io FILE` holds I/O back, for `scripts/hung-check.sh`.
+`nvosd-osd --inject-hung-io FILE` holds I/O back, for `scripts/hung-check.sh` and `scripts/flags-check.sh`.
 
 ### Fencing after an upgrade
 

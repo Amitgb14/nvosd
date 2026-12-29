@@ -3,8 +3,9 @@
 # cluster of three nvosd OSDs (quickstart.sh --size 3). In each step the work is there and does
 # not move while the flag is set; unset, it ends, and no OSD was restarted for it.
 #   norecover           an OSD was down during writes; an object that is read is recovered
-#   nobackfill          an OSD goes out, and comes back if need be, until the flag was seen to
-#                       come in the middle. (By short PG logs, or recovery would do it all)
+#   nobackfill          an OSD goes out; unset for a moment and set again, the flag stops the
+#                       backfill in the middle: the disks are slow meanwhile (--inject-hung-io).
+#                       (By short PG logs, or recovery would do it all)
 #   norebalance         the same; and it does not hold a degraded PG
 #   norecover-backfill  the same as nobackfill: norecover holds backfill, too
 #   noscrub             periodic scrubs; one that is asked for runs
@@ -19,6 +20,7 @@ ALL=(norecover nobackfill norebalance norecover-backfill noscrub noscrub-pool no
 STEPS=("${@:-${ALL[@]}}")
 for s in "${STEPS[@]}"; do [[ " ${ALL[*]} " == *" $s "* ]] || { sed -n '2,15p' "$0"; exit 2; }; done
 T=$(mktemp -d)
+: >"$T/disk"
 HOLD=11  # seconds: longer than the OSDs and the manager take to report
 c() { timeout 60 podman exec nvosd-mon ceph "$@"; }
 R() { timeout 100 podman exec -i nvosd-mon rados -p flags "$@"; }
@@ -30,7 +32,12 @@ A=${OSDS[0]}
 alive() { kill -0 "$(cat "build/osd$1.pid" 2>/dev/null)" 2>/dev/null; }
 EXTRA=(unknown)  # options for a step; the first one starts the OSDs anew
 SHORT=(--osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1)
-start() { scripts/test-cluster.sh nvosd-start "$1" --osd-heartbeat-interval 1 --osd-heartbeat-grace 6 "${EXTRA[@]}" >/dev/null || fail "osd.$1 did not start"; }
+start() { scripts/test-cluster.sh nvosd-start "$1" --osd-heartbeat-interval 1 --osd-heartbeat-grace 6 \
+    --inject-hung-io "$T/disk" "${EXTRA[@]}" >/dev/null || fail "osd.$1 did not start"; }
+# Each write of each OSD takes 100 ms longer (a backfill sends the next objects when the last are
+# written: one of thousands of them takes many seconds, a new map about one), or no more. They
+# look at the file every 100 ms.
+disks() { [[ $1 == slow ]] && echo "write delay=100" >"$T/new" || : >"$T/new"; cat "$T/new" >"$T/disk"; sleep 0.3; }
 stop() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; }
 again() {  # each OSD, with these options from now on
   [[ "$*" != "${EXTRA[*]}" ]] || return 0
@@ -121,31 +128,27 @@ for_a_moment() {  # FLAG SECONDS
 }
 
 backfill() {  # FLAG
-  local p n way t total m= seen=
+  local p n t total m
   short_logs
   p=$(pids) n=$(backfills "${OSDS[@]}")
-  for way in out in out in; do
-    set_flag "$1"
-    c osd "$way" "$A" >/dev/null 2>&1
-    stays misplaced "$1"
-    [[ $way != out || $m ]] || ok "$1: backfill held"
-    total=$(misplaced)
-    for t in 0 0 1 2 4; do  # let it go on for a moment, a longer one each time, until some is done and not all
-      for_a_moment "$1" "$t"
-      sleep "$HOLD"
-      m=$(misplaced)
-      ((m == total)) || break
-    done
-    if ((m > 0 && m < total)); then
-      stays misplaced "$1 in the middle"
-      ok "$1: held in the middle ($m of $total left)"
-      seen=1
-    fi
-    unset_flag "$1"
-    wait_clean "$1"
-    [[ ! $seen ]] || break
+  disks slow
+  set_flag "$1"
+  c osd out "$A" >/dev/null 2>&1
+  stays misplaced "$1"
+  ok "$1: backfill held"
+  total=$(misplaced)
+  for t in 0 1 2 4; do  # let it go on for a moment, a longer one each time, until some is done
+    for_a_moment "$1" "$t"
+    sleep "$HOLD"
+    m=$(misplaced)
+    ((m == total)) || break
   done
-  [[ $seen ]] || fail "$1: the flag never came in the middle of a backfill ($m of $total left)"
+  ((m > 0 && m < total)) || fail "$1: the flag did not come in the middle of the backfill ($m of $total left)"
+  stays misplaced "$1 in the middle"
+  ok "$1: held in the middle ($m of $total left)"
+  disks fast
+  unset_flag "$1"
+  wait_clean "$1"
   (($(backfills "${OSDS[@]}") > n)) || fail "$1: no backfill: this shows nothing"
   [[ $p == "$(pids)" ]] || fail "$1: an OSD restarted"
   c osd in "$A" >/dev/null 2>&1
