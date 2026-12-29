@@ -74,6 +74,10 @@ struct OsdTest {
   static bool log_waits(Osd& o) { return o.pg_commits_.short_of_room(); }
   static int32_t room_result(Osd& o, spg_t pg) { return o.room_result(pg); }
   static uint64_t leave_free(Osd& o) { return o.leave_free(); }
+  // So many PGs' primaries have heard a share, and are not there to be told anything else.
+  static void promise(Osd& o, int pgs) {
+    for (int i = 0; i < pgs; ++i) o.promises_.told(spg_t(pg_t(100000 + i, 77)), 1, rt::Clock::now());
+  }
   static uint64_t promised(Osd& o) { return o.promises_.may_come(rt::Clock::now(), 0); }
   // As a usual write of 4 KiB asks for room; returns once it has an answer, whichever.
   static rt::Task<void> asks_for_room(Osd& o, spg_t pg, hobject_t oid) {
@@ -1337,6 +1341,36 @@ TEST_P(TellsTest, ALogThatWaitsTellsThePrimaries) {
 
 // What a primary is told, and that a PG log is why it is so little: while one is written, and while
 // one waits. Not without one, also if there is no room.
+// More PGs than the store has room for a write from each: what their primaries may still send is more
+// than all of it, and nobody can tell them that it is full. The log goes in all the same, after some
+// seconds, and the OSD says why, once.
+TEST_F(LogRoomTest, SharesOfMoreThanTheStore) {
+  store_size = 256 << 20;
+  ::testing::internal::CaptureStderr();
+  run([&]() -> rt::Task<void> {
+    change_and_apply({1, 0}, 1);
+    log_from_primary(50);
+    EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 50; })) << state();
+    for (int entries : {500, 700}) {
+      OsdTest::promise(*osd, 300);
+      co_await r.sleep_for(5500ms);
+      EXPECT_EQ(OsdTest::log_leaves(*osd), 300 * kPeerWrite) << "forgot them";
+      change_and_apply({1}, 1);
+      change_and_apply({1, 0}, 1);
+      const auto t0 = rt::Clock::now();
+      log_from_primary(entries);
+      EXPECT_TRUE(co_await until([&] { return OsdTest::log_waits(*osd); })) << state();
+      EXPECT_TRUE(co_await until([&] { return entries_on_disk() == size_t(entries); }, 20s)) << entries_on_disk();
+      EXPECT_LT(rt::Clock::now() - t0, 10s);
+      EXPECT_FALSE(OsdTest::log_waits(*osd));
+    }
+  });
+  const std::string said = ::testing::internal::GetCapturedStderr(), what = "more than the store of";
+  const auto at = said.find(what);
+  EXPECT_NE(at, std::string::npos) << said;
+  EXPECT_EQ(said.find(what, at + 1), std::string::npos) << "once is enough";
+}
+
 TEST_F(LogRoomTest, SaysThatALogTakesTheRoom) {
   store_size = 256 << 20;
   run([&]() -> rt::Task<void> {

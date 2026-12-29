@@ -67,9 +67,10 @@ TEST(PeerRoom, Share) {
   // them past the ratio.
   EXPECT_GT(room_share(0.9, 0.97, 1024 * kMiB, 24 * kMiB, 8), 0u);
   EXPECT_EQ(room_share(0.9, 0.97, 1024 * kMiB, 24 * kMiB, 40), 0u);
-  // But never before four fifths of the ratio.
-  EXPECT_GT(room_share(0.77, 0.97, 64 * kMiB, 0, 1000), 0u);
-  EXPECT_EQ(room_share(0.78, 0.97, 64 * kMiB, 0, 1000), 0u);
+  // However early that is: with too many PGs there is none on an empty store.
+  EXPECT_GT(room_share(0.5, 0.97, 1024 * kMiB, 24 * kMiB, 100), 0u);
+  EXPECT_EQ(room_share(0.6, 0.97, 1024 * kMiB, 24 * kMiB, 100), 0u);
+  EXPECT_EQ(room_share(0, 0.97, 64 * kMiB, 0, 1000), 0u);
 }
 
 // From what fill a write that needs 8, 16 or 32 MiB does not go to a replica any
@@ -686,11 +687,31 @@ TEST(Promises, AnIdleOneMaySendOneWrite) {
   EXPECT_EQ(p.may_come(t1 + 60s, all), kPeerWrite);
 }
 
-// A replica has told its PGs their shares. Its own clients then write as fast as
-// they are let in, and just before the shares are 2 s old all PGs send at once what
-// they may. Every commit must do. (Not so with 100 PGs on this 1 GiB: room_end()
-// keeps no more than a fifth for them, see DESIGN.) Then the promises run out: the
-// own clients go on. The same with what recovery brings in place of own clients.
+// Where a store ends, by its size and PGs: a write from every PG has its room behind that.
+TEST(PeerRoom, End) {
+  using nvosd::osd::room_end, nvosd::osd::room_lost;
+  constexpr uint64_t kGiB = 1024 * kMiB;
+  for (uint64_t size : {uint64_t(0), uint64_t(1), 64 * kMiB, kGiB, 10 * kGiB, 100 * kGiB, 500 * kGiB})
+    for (size_t pgs : {0, 1, 30, 100, 200, 228, 1000, 100000})
+      for (double failsafe : {0.0, 0.5, 0.97, 1.0, 5.0}) {
+        const uint64_t slack = size / 43;
+        const double end = room_end(failsafe, size, slack, pgs);
+        EXPECT_GE(end, 0);
+        EXPECT_LE(end, std::min(failsafe, 1.0));
+        EXPECT_LE(end, room_end(failsafe, size, slack, pgs / 2) + 1e-9);
+        if (end > 0) {
+          EXPECT_GE((1 - end) * double(size) + double(slack) + 1, double(std::max<size_t>(1, pgs) * kPeerWrite)) << size << " " << pgs;
+        }
+      }
+  EXPECT_NEAR(room_end(0.97, kGiB, 24 * kMiB, 100), 0.58, 0.01);
+  EXPECT_NEAR(room_end(0.97, kGiB, 24 * kMiB, 200), 0.14, 0.01);
+  EXPECT_EQ(room_end(0.97, kGiB, 24 * kMiB, 240), 0);
+  EXPECT_EQ(room_end(0.97, 100 * kGiB, 24 * kMiB, 200), 0.97);
+  EXPECT_FALSE(room_lost(room_end(0.97, kGiB, 24 * kMiB, 30), 0.97));
+  EXPECT_TRUE(room_lost(room_end(0.97, kGiB, 24 * kMiB, 100), 0.97));
+  EXPECT_FALSE(room_lost(0.97, 5));
+}
+
 // What puts a pushed object of 4 MiB in place.
 ceph::os::Transaction push(const std::string& name, nvosd::store::Store& s) {
   PushOp p;
@@ -708,6 +729,76 @@ ceph::os::Transaction push(const std::string& name, nvosd::store::Store& s) {
   return last;
 }
 
+// An older build filled the store past the end that it has now, with 100 PGs. Data waits,
+// pushes too, so recovery pauses. Deletes go on, and so do peering and what primaries
+// have logged. Once enough is deleted the same push goes in.
+TEST(AboveTheEnd, PushesWaitUntilSomethingIsDeleted) {
+  namespace store = nvosd::store;
+  namespace rt = nvosd::rt;
+  constexpr int kPgs = 100;
+  const std::string path = "/var/tmp/nvosd-room-above-" + std::to_string(getpid());
+  auto main = [&]() -> rt::Task<void> {
+    store::StoreOptions opts;
+    opts.log_size = 128 * kMiB;
+    std::string err;
+    EXPECT_EQ(co_await store::Store::mkfs(path, 1024 * kMiB, opts), 0);
+    auto s = co_await store::Store::open(path, opts, &err);
+    auto& r = rt::Reactor::current();
+    auto name = [](int n) { return hobject_t(object_t("o" + std::to_string(n)), "", CEPH_NOSNAP, 0, 1, ""); };
+    auto write = [&](int n, uint64_t bytes) {
+      ceph::bufferlist b;
+      b.append(std::string(bytes, 'd'));
+      store::Txn t;
+      t.write(name(n), 0, b);
+      return t;
+    };
+    int n = 0;
+    while (s->fullness() < 0.75) EXPECT_EQ(co_await s->commit(write(n++, 4 * kMiB)), 0);
+    const auto leave = [&] { return nvosd::osd::leave_free(*s, 0.97, kPgs, 0); };
+    auto usual = [&] { return nvosd::osd::has_usual_room(*s, 0.97, kPgs); };
+    auto pushed = [&]() -> rt::Task<int> {
+      ceph::os::Transaction last = push("pushed", *s);
+      int rc = co_await nvosd::osd::room_for_push(*s, last, leave, [] { return true; }, std::chrono::milliseconds(200));
+      if (rc) co_return rc;
+      store::Txn t;
+      EXPECT_EQ(store::from_ceph(last, &t, nullptr), 0);
+      co_return co_await s->commit(std::move(t));
+    };
+    EXPECT_FALSE(usual());
+    EXPECT_EQ(co_await pushed(), -ENOSPC);
+    // One logged write from half the PGs, and what peering writes: nobody asks for room there.
+    for (int i = 0; i < kPgs / 2; ++i) EXPECT_EQ(co_await s->commit(write(100000 + i, 64 << 10)), 0);
+    store::Txn info;
+    info.omap_setkeys(name(200000), {{"info", ceph::bufferlist()}});
+    EXPECT_EQ(co_await s->commit(std::move(info)), 0);
+    int deleted = 0;
+    for (; !usual() && deleted < n; ++deleted) {
+      store::Txn t;
+      t.remove(name(deleted));
+      const store::Need need = co_await s->need(t);
+      EXPECT_TRUE(need.frees());
+      std::optional<Room::Time> until;
+      EXPECT_EQ(co_await nvosd::osd::own_room(*s, need, leave, rt::Clock::now(), &until, [&](auto d) { return r.sleep_for(d); }), 0);
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    EXPECT_TRUE(usual());
+    EXPECT_GT(deleted, 10);
+    EXPECT_LT(deleted, n);
+    int rc = -ENOSPC;
+    for (int i = 0; i < 20 && rc == -ENOSPC; ++i) rc = co_await pushed();  // (as recovery does, again and again)
+    EXPECT_EQ(rc, 0);
+    co_await s->close();
+  };
+  rt::Reactor r;
+  rt::spawn_fn(main);
+  r.run();
+  std::remove(path.c_str());
+}
+
+// A replica has told its PGs their shares. Its own clients then write as fast as
+// they are let in, and just before the shares are 2 s old all PGs send at once what
+// they may. Every commit must do, also with 180 PGs on this 1 GiB (of which some 900 MiB are for data). Then the promises run out: the
+// own clients go on. The same with what recovery brings in place of own clients.
 struct PromiseCase {
   int pgs;
   double from;  // how full it is at the start
@@ -722,7 +813,9 @@ INSTANTIATE_TEST_SUITE_P(Room, PromiseTest,
                                            PromiseCase{8, 0.3, false}, PromiseCase{50, 0.3, false}, PromiseCase{100, 0.3, false},
                                            PromiseCase{1, 0.7, true, true}, PromiseCase{8, 0.7, true, true},
                                            PromiseCase{40, 0.7, true, true}, PromiseCase{50, 0.7, true, true},
-                                           PromiseCase{8, 0.3, false, true}, PromiseCase{50, 0.3, false, true}),
+                                           PromiseCase{8, 0.3, false, true}, PromiseCase{50, 0.3, false, true},
+                                           PromiseCase{100, 0.3}, PromiseCase{100, 0.3, true, true}, PromiseCase{180, 0.02},
+                                           PromiseCase{180, 0.02, true, true}),
                          [](auto& i) { return std::to_string(i.param.pgs) + "from" + std::to_string(int(i.param.from * 100)) + (i.param.come ? "" : "idle") + (i.param.pushes ? "pushes" : ""); });
 TEST_P(PromiseTest, OwnClientsLeaveTheRoom) {
   const auto c = GetParam();
@@ -855,9 +948,10 @@ struct OwnRoomCase : PromiseCase {
   int clients = 16;
 };
 class OwnRoomTest : public ::testing::TestWithParam<OwnRoomCase> {};
+// (72%: with 50 PGs this store ends, for usual writes, at some 72.8%.)
 INSTANTIATE_TEST_SUITE_P(Room, OwnRoomTest,
-                         ::testing::Values(OwnRoomCase{{50, 0.73}}, OwnRoomCase{{8, 0.93}}, OwnRoomCase{{50, 0.73, true, true}},
-                                           OwnRoomCase{{8, 0.93, true, true}}, OwnRoomCase{{50, 0.73}, 32}, OwnRoomCase{{8, 0.93}, 32}),
+                         ::testing::Values(OwnRoomCase{{50, 0.72}}, OwnRoomCase{{8, 0.93}}, OwnRoomCase{{50, 0.72, true, true}},
+                                           OwnRoomCase{{8, 0.93, true, true}}, OwnRoomCase{{50, 0.72}, 32}, OwnRoomCase{{8, 0.93}, 32}),
                          [](auto& i) {
                            return std::to_string(i.param.pgs) + "from" + std::to_string(int(i.param.from * 100)) +
                                   (i.param.pushes ? "pushes" : "") + "by" + std::to_string(i.param.clients);

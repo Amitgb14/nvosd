@@ -2349,7 +2349,7 @@ TEST_F(LogWaitTest, IdlePrimariesWritesGoInBesideALog) {
     for (int pg = 0; pg < kPgs; ++pg) promises.told(pg, 1 << 20, now());
     skew = std::chrono::minutes(5);
     bool told = false;
-    wait.leave = [&] { return promises.may_come(now(), s->data_size() / 5); };
+    wait.leave = [&] { return promises.may_come(now()); };
     wait.first = [&] {
       told = true;
       for (int pg = 0; pg < kPgs; ++pg) promises.told_full(pg, now());
@@ -2391,39 +2391,86 @@ TEST_F(LogWaitTest, IdlePrimariesWritesGoInBesideALog) {
   wait.first = {};
 }
 
-// 100 primaries that heard a share long ago on 1 GiB: one write from each is 450 MiB. A log goes
-// in all the same, at once or once they have heard "full", with all of that kept or a fifth.
-TEST_F(LogWaitTest, GoesInBesideAHundredIdlePrimaries) {
-  constexpr int kPgs = 100;
+// Many primaries that heard a share long ago on 1 GiB, and then nothing for 5 minutes: 100 may still
+// send 450 MiB, 300 more than the store has. A PG log goes in all the same, at once or once
+// they have heard "full" and some seconds are over. All that send their write as the log is in, or waits, find the room for it.
+struct IdleCase {
+  int pgs, left, entries;  // MiB free
+  bool send;
+};
+void PrintTo(const IdleCase& c, std::ostream* o) { *o << c.pgs << " PGs, " << c.left << " MiB free, " << c.entries << " entries"; }
+class IdleLogTest : public LogWaitTest, public ::testing::WithParamInterface<IdleCase> {};
+INSTANTIATE_TEST_SUITE_P(Idle, IdleLogTest,
+                         ::testing::Values(IdleCase{100, 200, 1000, false}, IdleCase{100, 440, 1000, true}, IdleCase{100, 500, 1000, true},
+                                           IdleCase{100, 700, 1000, true}, IdleCase{100, 500, 10000, true}, IdleCase{100, 700, 10000, true},
+                                           IdleCase{100, 440, 10000, true}, IdleCase{100, 420, 10000, true},
+                                           IdleCase{300, 600, 1000, false}, IdleCase{300, 600, 10000, false}),
+                         [](auto& i) {
+                           return std::to_string(i.param.pgs) + "PGs" + std::to_string(i.param.left) + "MiB" +
+                                  std::to_string(i.param.entries) + (i.param.send ? "send" : "");
+                         });
+TEST_P(IdleLogTest, GoesIn) {
+  const auto c = GetParam();
   wait.every = std::chrono::minutes(10);
   wait.limit = std::chrono::minutes(2);
-  for (bool fifth : {true, false})
-    for (int left : {200, 430, 600}) run([&]() -> rt::Task<void> {
-      auto s = co_await make(1 << 30);
-      co_await fill(*s, uint64_t(left) << 20);
-      osd::Promises<int> promises;
-      rt::Clock::duration skew{};
-      auto now = [&] { return rt::Clock::now() + skew; };
-      for (int pg = 0; pg < kPgs; ++pg) promises.told(pg, 1 << 20, now());
-      skew = std::chrono::minutes(5);
-      wait.leave = [&] { return promises.may_come(now(), fifth ? s->data_size() / 5 : UINT64_MAX); };
-      wait.first = [&] {
-        for (int pg = 0; pg < kPgs; ++pg) promises.told_full(pg, now());
-      };
-      osd::PgCommits c;
-      Result a;
-      start(c, *s, kPg, 'a', log_txn(1000, 0, 0, "1", 1000), true, &a);
-      co_await until([&] { return a.r != 1 || c.refused(kPg); });
-      const bool waited = a.r == 1;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(1 << 30);
+    co_await fill(*s, uint64_t(c.left) << 20);
+    osd::Promises<int> promises;
+    rt::Clock::duration skew{};
+    auto now = [&] { return rt::Clock::now() + skew; };
+    for (int pg = 0; pg < c.pgs; ++pg) promises.told(pg, 1 << 20, now());
+    skew = std::chrono::minutes(5);
+    EXPECT_EQ(promises.may_come(now()), c.pgs * osd::kPeerWrite) << "silence does not end them";
+    bool told = false;
+    wait.leave = [&] { return promises.may_come(now()); };
+    wait.first = [&] {
+      told = true;
+      promises.told_full(now());
+    };
+    osd::PgCommits commits;
+    Result a;
+    start(commits, *s, kPg, 'a', log_txn(c.entries, 0, 0, "1", 1000), true, &a);
+    co_await until([&] { return a.r != 1 || commits.refused(kPg); });
+    const bool waited = a.r == 1;
+    EXPECT_EQ(waited, told);
+    int lost = 0;
+    if (c.send) {
+      for (int n = 0; n < c.pgs; ++n) {
+        ++running;
+        rt::spawn_fn([&, n]() -> rt::Task<void> {
+          Txn t;
+          t.write(fill_name(100000 + n), 0, bl(std::string(4 << 20, 'w')));
+          if (co_await s->commit(std::move(t)) != 0) ++lost;
+          --running;
+        });
+      }
+      co_await until([&] { return running == int(a.r == 1); });
+    }
+    EXPECT_EQ(lost, 0);
+    if (waited) {
+      for (int i = 0; i < 50; ++i) co_await pass(ms(1));
+      EXPECT_EQ(a.r, 1) << "it did not wait for them";
       skew += std::chrono::seconds(5);
-      for (int i = 0; i < 3000 && a.r == 1; ++i) co_await pass(ms(1));
-      EXPECT_EQ(a.r, 0) << left << " MiB free, " << (fifth ? "a fifth" : "all") << " kept";
-      std::cerr << left << " MiB free, " << (fifth ? "a fifth" : "all") << " kept: " << (waited ? "in, later" : "in") << "\n";
-      stopping = true;
-      co_await all_done();
-      stopping = false;
-      co_await s->close();
-    });
+      EXPECT_EQ(promises.may_come(now()), 0u);
+      for (int i = 0; i < 1000 && a.r == 1; ++i) co_await pass(ms(1));
+      if (a.r == 1) {  // their writes took the room: deletes make it
+        EXPECT_TRUE(c.send);
+        for (int n = 0; n < c.pgs; ++n) {
+          Txn t;
+          t.remove(fill_name(100000 + n));
+          EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        }
+        for (int i = 0; i < 10000 && a.r == 1; ++i) co_await pass(ms(1));
+      }
+    }
+    EXPECT_EQ(a.r, 0);
+    std::cerr << c.pgs << " PGs, " << c.left << " MiB free, " << c.entries << " entries: " << (waited ? "waited" : "at once") << ", lost " << lost << "\n";
+    stopping = true;
+    co_await all_done();
+    stopping = false;
+    co_await s->close();
+  });
   wait.leave = {};
   wait.first = {};
 }

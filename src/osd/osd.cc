@@ -1051,6 +1051,7 @@ rt::Task<void> Osd::report_loop() {
     }
     r.store = store_->stats();
     r.pgs = pgs_.size();
+    say_room_lost();  // (PGs came)
     // (Not at once for a log that waits: it may wait only for shares to run out, and
     // the full flag stops the clients of all OSDs.)
     r.room = has_usual_room() && !pg_commits_.short_of_room(kLogMayWait);
@@ -1371,6 +1372,7 @@ void Osd::load_pgs() {
     std::cout << "loaded " << pgs_.size() << " PGs"
               << (sh_.nshards > 1 ? " on core " + std::to_string(shard_) : std::string())
               << std::endl;
+  say_room_lost();
   // A loaded PG of a deleted pool deletes itself (PeeringState): leave
   // its pool to it; what it leaves, the next start sweeps.
   for (auto& [pgid, pg] : pgs_) deleted_pools.erase(pgid.pool());
@@ -1589,11 +1591,20 @@ LogWait Osd::log_wait(spg_t pgid, std::optional<store::Need>* need) {
   };
   // Not leave_free(): that has one write from every PG in it, and clients fill a store up to
   // there. Only what primaries may send by a share they were told: in 4 s that is over.
-  // And one write for each that heard one longer ago, up to a fifth of the store as leave_free():
-  // if the log does not fit beside those, it is refused, they are told, and it goes in after that.
-  w.leave = [this] { return promises_.may_come(rt::Clock::now(), store_->data_size() / 5); };
+  // And one write for each that heard one longer ago, however many: if the log does not fit
+  // beside those, it is refused, they are told, and it goes in after that.
+  w.leave = [this] { return promises_.may_come(rt::Clock::now()); };
   w.first = [this] {
+    const auto now = rt::Clock::now();
+    const uint64_t shares = promises_.may_come(now), size = store_->data_size();
     for (auto& [id, pg] : pgs_) pg->tell_room();
+    // All, also what nobody could be told of: no log waits for that for ever.
+    promises_.told_full(now);
+    if (shares > size && !std::exchange(shares_said_, true))
+      std::cerr << "osd." + std::to_string(cfg_.whoami) + ": the primaries of our PGs may still send " +
+                       std::to_string(shares >> 20) + " MiB by what they were told, more than the store of " +
+                       std::to_string(size >> 20) + " MiB: a PG log waits some seconds until they have heard that it is full. " +
+                       "Fewer PGs or a larger store help\n" << std::flush;
   };
   w.say = [pgid](const std::string& what) { std::cerr << "pg " + stringify(pgid) + ": " + what + "\n" << std::flush; };
   return w;
@@ -2899,6 +2910,19 @@ uint64_t Osd::leave_free(bool quick) {
   return osd::leave_free(*store_, nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio), pgs_.size(),
                          quick ? promises_.at_most() : promises_.sum(rt::Clock::now())) +
          pg_commits_.wanted();
+}
+
+void Osd::say_room_lost() {
+  const double failsafe = nvosd::failsafe_ratio(cct_->_conf->osd_failsafe_full_ratio);
+  const double end = osd::room_end(failsafe, store_->data_size(), store_->slack(), pgs_.size());
+  if (!osd::room_lost(end, failsafe) || (end > room_end_said_ - 0.1 && !(end <= 0 && room_end_said_ > 0))) return;
+  room_end_said_ = end;
+  std::ostringstream o;
+  o << "osd." << cfg_.whoami << (sh_.nshards > 1 ? "/" + std::to_string(shard_) : std::string()) << ": " << pgs_.size()
+    << " PGs are many for a store of " << (store_->data_size() >> 20) << " MiB: it is full at " << int(end * 100)
+    << "%, the rest is kept for one write from each of them. "
+    << (end <= 0 ? "It takes no data. " : "") << "Fewer PGs or a larger store help\n";
+  std::cerr << o.str() << std::flush;
 }
 
 bool Osd::has_usual_room() const {

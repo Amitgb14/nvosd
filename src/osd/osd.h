@@ -334,6 +334,10 @@ class Osd {
   void send_full_state(double used, bool room, nvosd::FullReport* report);
   // Whether this core's store has room for usual writes. If not, the OSD is full.
   bool has_usual_room() const;
+  // Says once, and again when it has become much worse, that the PGs take a large part of the store.
+  void say_room_lost();
+  double room_end_said_ = 1;
+  bool shares_said_ = false;  // that a PG log waits for more than the store holds
   Promises<spg_t> promises_;
   void say_full();  // the clients wait for the map to show it: OsdShared::was_full
   rt::Task<void> memory_loop();
