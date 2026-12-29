@@ -409,6 +409,7 @@ struct StoreStats {
   uint64_t replayed_records = 0;
   uint64_t flushes = 0;
   uint64_t split_writes = 0;  // writes put in pieces: no free run was long enough
+  uint64_t split_moves = 0;   // and inline writes, when a checkpoint moved them
   uint64_t log_waits = 0, log_wait_us = 0;  // commits that waited for a checkpoint, and how long
   uint64_t memory_waits = 0;                // ... as the changes took too much memory
 
@@ -507,6 +508,9 @@ class Store {
   void inject_mdata_error(const ghobject_t& o);
   bool has_mdata_error(const ghobject_t& o) const;
   void inject_index_error(ReadFault fault, int64_t times);
+  // For tests: the object's pieces have no checksums by block, as those a store
+  // wrote before format 5 (all of an allocation is read to check it).
+  void forget_csums(const ghobject_t& o);
   // [off, off + len) of o into *out without I/O, when every piece of it
   // is in the data cache (holes read as zeros; nothing past the end):
   // true. Else false and nothing done: read() it. With
@@ -591,6 +595,8 @@ class Store {
   // device.
   rt::Task<void> close();
   StoreStats stats() const;
+  // Why the store takes no commits any more (they return -EIO). Empty: it does.
+  const std::string& failure() const;
   // Reads one block of the disk, which no cache has: does it answer?
   rt::Task<bool> probe();
   // The largest Txn::record_bound() that commit() takes for sure; for more it
