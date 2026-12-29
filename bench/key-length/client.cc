@@ -5,7 +5,8 @@
 // Stages, one after the other; DEPTH requests at once, each from a thread of its own:
 //   fill:DEPTH        writes every entry once
 //   all:DEPTH         reads every entry once
-//   cold:DEPTH:SECS   reads entries that no cold stage of this call has read yet, in an order of their own
+//   cold:DEPTH:SECS   reads entries once, in an order of their own; each cold stage of a call has as many of them,
+//                     and no two have the same. It ends early when it has read all of its own.
 //   read:DEPTH:SECS   reads any
 //   write:DEPTH:SECS  writes any again, whole
 // Prints a line of JSON for each. A failed request, or a read of anything but the entry's value, ends it with 1.
@@ -104,6 +105,9 @@ int main(int argc, char** argv) {
 
   std::vector<uint64_t> order;  // of the cold stages
   std::atomic<uint64_t> cold{0};
+  const uint64_t colds = std::count_if(argv + 10, argv + argc, [](const char* s) { return !std::strncmp(s, "cold:", 5); });
+  if (colds > entries) die("fewer entries than cold stages");
+  uint64_t cold_end = 0;
   for (int a = 10; a < argc; ++a) {
     std::stringstream ss(argv[a]);
     std::string what, d, s;
@@ -122,6 +126,7 @@ int main(int argc, char** argv) {
       for (uint64_t i = 0; i < entries; ++i) order[i] = i;
       std::shuffle(order.begin(), order.end(), std::mt19937_64(7));
     }
+    if (what == "cold") cold = cold_end, cold_end += entries / colds;
     std::atomic<uint64_t> next{0};
     std::vector<std::vector<float>> lat(depth);
     std::vector<std::thread> threads;
@@ -139,7 +144,7 @@ int main(int argc, char** argv) {
           if (once) {
             if ((i = next++) >= entries) break;
           } else if (what == "cold") {
-            if ((i = cold++) >= entries) break;  // all of them are read
+            if ((i = cold++) >= cold_end) break;
             i = order[i];
           } else {
             i = rng() % entries;

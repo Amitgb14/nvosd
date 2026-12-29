@@ -28,7 +28,7 @@ export OSD_CPUS CLIENT_CPUS=${CLIENT_CPUS:-}
 all=(); for e in $SMALL $LARGE; do
   for l in 16 128 512; do all+=(obj:$l:differ:100:$e); done
   for k in 16:differ 128:common 128:differ 512:common 512:differ; do all+=(omap:$k:100:$e); done; done
-for v in 4096:2000 1048576:200; do for l in 16 128 512; do all+=(obj:$l:differ:$v); done; done
+for v in 4096:2000 1048576:400; do for l in 16 128 512; do all+=(obj:$l:differ:$v); done; done
 read -ra C <<<"${CASES:-${all[*]}}"
 for x in "${C[@]}"; do [[ $x =~ ^(obj|omap):[0-9]+:(common|differ):[0-9]+:[0-9]+$ ]] || no "not a case: '$x'"; done
 FILE=${FILE:-$H/cases.sh}; [[ -f $FILE ]] || no "no $FILE"; [[ $FILE != */limit.sh ]] || TURNS=1
