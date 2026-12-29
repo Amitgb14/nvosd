@@ -92,6 +92,18 @@ may behave differently:
 - **`--no-poll` saves CPU, not time.** `nvosd-osd --no-poll` took 25 to 30 % less CPU per
   GB through S3, and less than half of it through `ceph-fuse` and `rbd-fuse`. The loads took
   as long, or up to 3 % longer. Small single requests get slower with it (see Cores).
+- **If a KV cache or other hot data is on the same OSDs**, a loader that reads through
+  librbd or librados can say that the model need not stay in the OSDs' data cache:
+  `Image.read(off, len, rados.LIBRADOS_OP_FLAG_FADVISE_DONTNEED)` in Python,
+  `rbd_read2()` and `rbd_aio_read2()` in C, with each read. Without it a model of 1 GiB
+  pushed hot data out of a cache of 384 MB: 42 to 46 % of the reads of it were hits during
+  the load, and 70 to 74 % in the 3 s after it. With it all were. That was a
+  program of ours: the loaders named above read through a mount or S3, and `rbd-fuse` does
+  not set the hint. Two kinds of librbd's reads lose it:
+  - Reads of an image that is a clone, of what is still in its parent. Flatten the clone first
+    (`rbd flatten`).
+  - librbd's own read-ahead for reads in sequence: up to 512 KiB at a time, and only in the first
+    50 MB after an image is opened. With `LIBRADOS_OP_FLAG_FADVISE_RANDOM` beside it there is none.
 
 ### Names for a KV cache
 
