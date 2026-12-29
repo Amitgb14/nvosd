@@ -956,6 +956,7 @@ fit.
   - A request is dropped after the third, and when another OSD is the PG's primary (by the map
     that the mgr had when it sent it, or a newer one). The cluster log says so, as an error, and
     to ask for it again; not when the pool was deleted. It is not kept over a restart.
+    Not said yet (#176): a request whose PG is not on this OSD once that map has come.
   - At most one begins a second on each core: with an interval of fewer seconds than a core has
     PGs, all get their turn, but less often than that.
 - Ack only after **all** replicas in the acting set are durable (Ceph's
