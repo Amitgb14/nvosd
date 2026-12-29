@@ -250,6 +250,33 @@ TEST(PeerRoom, ALargeWriteDoesNotGo) {
     }
 }
 
+// The replica says that a PG log makes its share small, or nothing. That refuses nothing for its
+// size. One whose client gets an answer waits, too, but not for ever: until the log has waited so
+// long that the map has the OSD as full, or 30 s for logs that are written.
+TEST(PeerRoom, BehindALog) {
+  using namespace std::chrono_literals;
+  for (const bool full : {false, true}) {
+    Room r;
+    auto check = [&](uint64_t size, bool dropped, auto waited) { return r.check(1, size, full, dropped, t0, waited); };
+    r.told(1, room_to_result(2 * kMiB), t0, true);
+    EXPECT_EQ(check(kPeerWrite, false, 0s), Go::kYes);
+    for (const auto waited : {0s, 6s, 1000s}) EXPECT_EQ(check(kPeerWrite + 1, true, waited), Go::kBehindLog);
+    const auto limit = full ? std::chrono::seconds(7) : std::chrono::seconds(30);
+    EXPECT_EQ(check(kPeerWrite + 1, false, limit - 1ms), Go::kBehindLog);
+    EXPECT_EQ(check(kPeerWrite + 1, false, limit), Go::kTooLarge);
+    r.told(1, room_to_result(0), t0, true);
+    EXPECT_EQ(check(1, false, 0ms), Go::kBehindLog);
+    EXPECT_EQ(check(1, false, limit - 1ms), Go::kBehindLog);
+    EXPECT_EQ(check(1, false, limit), Go::kNoRoom);
+    EXPECT_EQ(check(1, true, 0s), full ? Go::kNoRoom : Go::kWait);  // the flag tells that client
+    // Full, or too small, without any log: at once, as ever.
+    r.told(1, room_to_result(0), t0);
+    EXPECT_EQ(check(1, false, 0s), Go::kNoRoom);
+    r.told(1, room_to_result(2 * kMiB), t0);
+    for (const bool dropped : {false, true}) EXPECT_EQ(check(kPeerWrite + 1, dropped, 0s), Go::kTooLarge);
+  }
+}
+
 // For the log: who has the least room.
 TEST(PeerRoom, Least) {
   PeerRoom<int> p;
@@ -575,20 +602,81 @@ TEST(Promises, OneForEachPgAndNotForLong) {
   using nvosd::osd::kPeerWrite;
   p.told(3, 0, t0 + keep);  // "full": it sends nothing
   p.told(4, 3 * kPeerWrite, t0 + keep);
-  EXPECT_EQ(p.may_come(t0 + keep), 4 * kPeerWrite);  // (9 bytes are a share: one write)
-  EXPECT_EQ(p.may_come(t0 + 2 * keep), 0u);
+  EXPECT_EQ(p.may_come(t0 + keep, 0), 4 * kPeerWrite);  // (9 bytes are a share: one write)
+  EXPECT_EQ(p.may_come(t0 + 2 * keep, 0), 0u);
   // A smaller one does not take back what went by the larger one, for as long as that counts.
   const auto t1 = t0 + 10 * keep;
   p.told(5, 3 * kPeerWrite, t1);
   for (int i = 1; i <= 4; ++i) p.told(5, i % 2, t1 + i * keep / 4 - std::chrono::milliseconds(1));
-  EXPECT_EQ(p.may_come(t1 + keep), 3 * kPeerWrite);
+  EXPECT_EQ(p.may_come(t1 + keep, 0), 3 * kPeerWrite);
   for (int i = 5; i <= 12; ++i) p.told(5, 0, t1 + i * keep / 4);
-  EXPECT_EQ(p.may_come(t1 + 3 * keep), 0u) << "for ever, as long as it writes";
+  EXPECT_EQ(p.may_come(t1 + 3 * keep, 0), 0u) << "for ever, as long as it writes";
   EXPECT_EQ(p.sum(t1 + 4 * keep), 0u);
   p.told(2, 9, t0 + keep);
   p.drop(2);
   EXPECT_EQ(p.sum(t0 + keep), 0u);
   EXPECT_EQ(p.at_most(), 0u);
+}
+
+// A primary that is told "full" asks again and again. The large share it had before counts for its
+// 4 s, or little more: a PG log that waits for it is in before the OSD says that it is full (7 s).
+TEST(Promises, AnOldShareEndsAlsoIfThePrimaryAsksOn) {
+  using namespace std::chrono_literals;
+  using nvosd::osd::kPeerWrite;
+  for (const auto every : {10ms, 500ms, 1000ms, 2000ms, 3999ms})
+    for (const auto begin : {0ms, 1ms, 999ms, 1500ms, 3999ms}) {
+      nvosd::osd::Promises<int> p;
+      for (auto t = 0ms; t < begin; t += 100ms) p.told(1, 1, t0 + t);  // (a window may have begun before)
+      p.told(1, 9 * kPeerWrite, t0 + begin);
+      auto ends = 0ms;
+      auto asked = 0ms, first = 0ms;  // when it was told "full"
+      for (auto t = 1ms; t < 20s && ends == 0ms; t += 1ms) {
+        if (t - asked >= every) p.told(1, 0, t0 + begin + (asked = t)), first = first == 0ms ? t : first;
+        if (p.may_come(t0 + begin + t, 0) == 0) ends = t;
+      }
+      EXPECT_GE(ends, p.kKeep) << every.count() << " " << begin.count();
+      EXPECT_LE(ends, first + p.kKeep + 1s) << every.count() << " " << begin.count();
+    }
+  // The largest that still counts, not the last one: 9, then 5, then 2, a second apart.
+  nvosd::osd::Promises<int> p;
+  for (int i = 0; i < 3; ++i) p.told(1, (i == 0 ? 9 : i == 1 ? 5 : 2) * kPeerWrite, t0 + i * 1000ms);
+  EXPECT_EQ(p.may_come(t0 + 3999ms, 0), 9 * kPeerWrite);
+  p.told(1, 0, t0 + 4500ms);
+  EXPECT_GE(p.may_come(t0 + 4999ms, 0), 5 * kPeerWrite);
+  // Told "full" after 4.5 s: until then it could send one usual write by the last share.
+  EXPECT_EQ(p.may_come(t0 + 8499ms, 0), kPeerWrite);
+  EXPECT_EQ(p.may_come(t0 + 8500ms, 0), 0u);
+}
+
+// A primary that heard a share and wrote nothing since may send one write by it, however long ago
+// that was: it counts until some seconds after it is told "full". Not after another interval.
+TEST(Promises, AnIdleOneMaySendOneWrite) {
+  using namespace std::chrono_literals;
+  using nvosd::osd::kPeerWrite;
+  constexpr uint64_t all = UINT64_MAX;
+  nvosd::osd::Promises<int> p;
+  p.told(1, 9 * kPeerWrite, t0);
+  p.told(2, 1, t0);
+  p.told(3, 0, t0);
+  p.told(4, 1, t0);
+  p.told_full(5, t0);  // one that never heard a share
+  EXPECT_EQ(p.may_come(t0 + 1s, all), 11 * kPeerWrite);
+  for (const auto t : {6s, 60s, 100000s}) {
+    EXPECT_EQ(p.sum(t0 + t), 0u) << "own clients leave it free besides, for each PG";
+    EXPECT_EQ(p.may_come(t0 + t, all), 3 * kPeerWrite);
+    EXPECT_EQ(p.may_come(t0 + t, 2 * kPeerWrite), 2 * kPeerWrite);
+    EXPECT_EQ(p.may_come(t0 + t, 0), 0u);
+  }
+  const auto t1 = t0 + 200000s;
+  p.told_full(1, t1);  // a write of before that can be on its way
+  p.told(2, 0, t1);
+  p.drop(4);
+  EXPECT_EQ(p.may_come(t1, 0), 2 * kPeerWrite);
+  EXPECT_EQ(p.may_come(t1 + 3999ms, 0), 2 * kPeerWrite);
+  p.told_full(1, t1 + 4s);  // again: it goes by "full" already
+  EXPECT_EQ(p.may_come(t1 + 5s, all), 0u);
+  p.told(1, 1, t1 + 6s);
+  EXPECT_EQ(p.may_come(t1 + 60s, all), kPeerWrite);
 }
 
 // A replica has told its PGs their shares. Its own clients then write as fast as
@@ -872,6 +960,7 @@ TEST(OwnRoom, ACheckpointThatIsDueIsNoWantOfRoom) {
   struct Store {
     int asked = 0;
     bool room = false;
+    uint64_t staged_left() const { return 0; }
     bool has_room(const nvosd::store::Need&) const { return room; }
     nvosd::rt::Task<int> admit(nvosd::store::Need) {
       room = ++asked == 3;
@@ -894,6 +983,7 @@ TEST(OwnRoom, ACheckpointThatIsDueIsNoWantOfRoom) {
 TEST(OwnRoom, FullIsRefusedInTheEnd) {
   struct Store {
     int asked = 0;
+    uint64_t staged_left() const { return 0; }
     bool has_room(const nvosd::store::Need&) const { return false; }
     nvosd::rt::Task<int> admit(nvosd::store::Need) { ++asked; co_return -ENOSPC; }
   } s;
@@ -910,6 +1000,201 @@ TEST(OwnRoom, FullIsRefusedInTheEnd) {
   EXPECT_EQ(got, -ENOSPC);
   EXPECT_EQ(s.asked, tries);  // each time: what it frees counts
   EXPECT_EQ(now, t0 + nvosd::osd::kPromised);
+}
+
+// While only a PG log that is being written is in the way, the wait does not run out,
+// however long that takes: then there is room. If the store is full besides, or once
+// the log has taken it all, it is refused after its 4 s, counted from then.
+TEST(OwnRoom, ALogThatIsWrittenIsWaitedFor) {
+  for (uint64_t free : {100, 0}) {  // blocks when the log is done
+    struct Store {
+      uint64_t free = 100, log = 0;
+      uint64_t staged_left() const { return log * 4096; }
+      bool has_room(const nvosd::store::Need& n) const { return n.blocks <= free; }
+      nvosd::rt::Task<int> admit(nvosd::store::Need n) { co_return has_room(n) ? 0 : -ENOSPC; }
+    } s;
+    s.log = 200;
+    auto now = t0;
+    const auto done = t0 + std::chrono::seconds(60);
+    std::optional<Room::Time> until;
+    nvosd::store::Need need;
+    need.blocks = 10;
+    int got = 0;
+    nvosd::rt::Reactor r;
+    nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
+      auto sleep = [&](auto d) {
+        now += d;
+        if (now >= done) s.log = 0, s.free = free;
+        return r.sleep_for(d / 1000);
+      };
+      auto leave = [&] { return s.staged_left() + 5 * 4096; };
+      while ((got = co_await nvosd::osd::own_room(s, need, leave, now, &until, sleep)) == -EAGAIN) {}
+    });
+    r.run();
+    EXPECT_EQ(got, free ? 0 : -ENOSPC);
+    EXPECT_EQ(now, free ? done : done + nvosd::osd::kPromised);
+  }
+}
+TEST(OwnRoom, FullBesidesTheLogIsRefused) {
+  struct Store {
+    uint64_t staged_left() const { return 1 << 20; }
+    bool has_room(const nvosd::store::Need&) const { return false; }
+    nvosd::rt::Task<int> admit(nvosd::store::Need) { co_return -ENOSPC; }
+  } s;
+  auto now = t0;
+  std::optional<Room::Time> until;
+  int got = 0;
+  nvosd::rt::Reactor r;
+  nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
+    auto sleep = [&](auto d) { now += d; return r.sleep_for(d / 1000); };
+    auto leave = [&] { return s.staged_left(); };
+    while ((got = co_await nvosd::osd::own_room(s, nvosd::store::Need(), leave, now, &until, sleep)) == -EAGAIN) {}
+  });
+  r.run();
+  EXPECT_EQ(got, -ENOSPC);
+  EXPECT_EQ(now, t0 + nvosd::osd::kPromised);
+}
+
+// A PG log waits for room, and only that is in a write's way. The log may wait only for shares to
+// run out, so the write is not refused before the OSD says that it is full, but after 7 s in all,
+// whatever comes after that log. If the store is full besides, it is refused after 4 s.
+TEST(OwnRoom, BesideALogThatWaits) {
+  using std::chrono::milliseconds;
+  struct Case {
+    const char* what;
+    int log_since;      // ms before the write
+    int in;             // the log is in then
+    int next = -1;      // and every so often there is another one, that has just begun to wait
+    uint64_t free = 100;  // blocks: the log's 90 are of these
+    int want, after;
+  };
+  for (const Case& c : {Case{.what = "refused with the write", .log_since = 0, .in = 60000, .want = -ENOSPC, .after = 7000},
+                        Case{.what = "2 s before it", .log_since = 2000, .in = 60000, .want = -ENOSPC, .after = 5000},
+                        Case{.what = "just before 3 s", .log_since = 2950, .in = 60000, .want = -ENOSPC, .after = 4050},
+                        Case{.what = "3 s", .log_since = 3000, .in = 60000, .want = -ENOSPC, .after = 4000},
+                        Case{.what = "long ago", .log_since = 60000, .in = 60000, .want = -ENOSPC, .after = 4000},
+                        Case{.what = "in soon", .log_since = 0, .in = 1000, .want = 0, .after = 1000},
+                        Case{.what = "in just in time", .log_since = 0, .in = 6950, .want = 0, .after = 6950},
+                        Case{.what = "one after the other", .log_since = 0, .in = 60000, .next = 1000, .want = -ENOSPC, .after = 7000},
+                        Case{.what = "full besides", .log_since = 0, .in = 60000, .free = 5, .want = -ENOSPC, .after = 4000},
+                        Case{.what = "full besides, then not", .log_since = 0, .in = 2000, .free = 5, .want = -ENOSPC, .after = 4000}}) {
+    SCOPED_TRACE(c.what);
+    struct Store {
+      uint64_t free;
+      uint64_t staged_left() const { return 0; }
+      bool has_room(const nvosd::store::Need& n) const { return n.blocks <= free; }
+      nvosd::rt::Task<int> admit(nvosd::store::Need n) { co_return has_room(n) ? 0 : -ENOSPC; }
+    } s{c.free};
+    auto now = t0;
+    std::optional<Room::Time> until;
+    nvosd::store::Need need;
+    need.blocks = 20;
+    int got = 0;
+    nvosd::rt::Reactor r;
+    nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
+      auto sleep = [&](auto d) { now += d; return r.sleep_for(d / 1000); };
+      auto log = [&] { return now < t0 + milliseconds(c.in) ? uint64_t(90 * 4096) : 0; };
+      do {
+        nvosd::osd::LogsBeside logs{log()};
+        if (log()) {
+          auto since = t0 - milliseconds(c.log_since);
+          if (c.next > 0) since = t0 + (now - t0) / milliseconds(c.next) * milliseconds(c.next);
+          logs.until = since + nvosd::osd::kLogMayWait;
+        }
+        got = co_await nvosd::osd::own_room(s, need, log, now, &until, sleep, nvosd::osd::kPromised, logs);
+      } while (got == -EAGAIN);
+    });
+    r.run();
+    EXPECT_EQ(got, c.want);
+    EXPECT_EQ(std::chrono::duration_cast<milliseconds>(now - t0).count(), c.after);
+  }
+}
+
+// Room for the write and the log is there once the store has made a checkpoint: it is asked for
+// that, whether the log is written or waits. (Asked only for the write's room it would say yes.)
+TEST(OwnRoom, BesideALogACheckpointIsMade) {
+  for (const bool waits : {false, true}) {
+    struct Store {
+      uint64_t free = 50, after = 200;
+      int checkpoints = 0;
+      uint64_t staged_left() const { return 100 * 4096; }
+      bool has_room(const nvosd::store::Need& n) const { return n.blocks <= free; }
+      nvosd::rt::Task<int> admit(nvosd::store::Need n) {
+        if (!has_room(n)) ++checkpoints, free = after;
+        co_return has_room(n) ? 0 : -ENOSPC;
+      }
+    } s;
+    nvosd::store::Need need;
+    need.blocks = 10;
+    auto now = t0;
+    std::optional<Room::Time> until;
+    int got = 0;
+    nvosd::rt::Reactor r;
+    nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
+      auto sleep = [&](auto d) { now += d; return r.sleep_for(d / 1000); };
+      nvosd::osd::LogsBeside logs{s.staged_left()};
+      if (waits) logs.until = t0 + nvosd::osd::kLogMayWait;
+      else logs.give_up = t0 + nvosd::osd::kLogsWritten;
+      do got = co_await nvosd::osd::own_room(s, need, [&] { return s.staged_left(); }, now, &until, sleep,
+                                             nvosd::osd::kPromised, logs);
+      while (got == -EAGAIN);
+    });
+    r.run();
+    EXPECT_EQ(got, 0) << waits;
+    EXPECT_EQ(s.checkpoints, 1);
+    EXPECT_EQ(now, t0);
+  }
+}
+
+// One that gets ENOSPC waits 30 s for logs that are written, and no longer.
+TEST(OwnRoom, BesideLogsThatAreWrittenForLong) {
+  struct Store {
+    uint64_t staged_left() const { return 100 * 4096; }
+    bool has_room(const nvosd::store::Need& n) const { return n.blocks <= 50; }
+    nvosd::rt::Task<int> admit(nvosd::store::Need n) { co_return has_room(n) ? 0 : -ENOSPC; }
+  } s;
+  auto now = t0;
+  std::optional<Room::Time> until;
+  int got = 0;
+  nvosd::rt::Reactor r;
+  nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
+    auto sleep = [&](auto d) { now += d; return r.sleep_for(d / 1000); };
+    nvosd::osd::LogsBeside logs{s.staged_left()};
+    logs.give_up = t0 + nvosd::osd::kLogsWritten;
+    do got = co_await nvosd::osd::own_room(s, nvosd::store::Need(), [&] { return s.staged_left(); }, now, &until, sleep,
+                                           nvosd::osd::kPromised, logs);
+    while (got == -EAGAIN);
+  });
+  r.run();
+  EXPECT_EQ(got, -ENOSPC);
+  EXPECT_EQ(now, t0 + std::chrono::seconds(30));
+}
+
+// The store fails or closes meanwhile: the write hears that at once.
+TEST(OwnRoom, BesideALogTheStoreFails) {
+  for (const int err : {-EIO, -ESHUTDOWN})
+    for (const bool waits : {false, true}) {
+      struct Store {
+        int err, asked = 0;
+        uint64_t staged_left() const { return 0; }
+        bool has_room(const nvosd::store::Need&) const { return false; }
+        nvosd::rt::Task<int> admit(nvosd::store::Need) { co_return ++asked < 3 ? 0 : err; }
+      } s{err};
+      std::optional<Room::Time> until;
+      int got = 0;
+      nvosd::rt::Reactor r;
+      nvosd::rt::spawn_fn([&]() -> nvosd::rt::Task<void> {
+        nvosd::osd::LogsBeside logs{1 << 20};
+        if (waits) logs.until = t0 + nvosd::osd::kLogMayWait;
+        do got = co_await nvosd::osd::own_room(s, nvosd::store::Need(), [] { return uint64_t(1 << 20); }, t0, &until,
+                                               [&](auto) { return r.sleep_for(std::chrono::microseconds(10)); },
+                                               nvosd::osd::kPromised, logs);
+        while (got == -EAGAIN);
+      });
+      r.run();
+      EXPECT_EQ(got, err);
+      EXPECT_EQ(s.asked, 3);
+    }
 }
 
 // A push that waits for room stops when it is not wanted any more: not after 4 s.

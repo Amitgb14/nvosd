@@ -20,11 +20,17 @@
 //
 // A write that needs more than its PG's share, and more than kPeerWrite, does not
 // go at all: it could be more than the replica has.
+//
+// A PG log that the replica writes, or that waits there, makes the share small or
+// nothing for a while, and the reply says so (net::kRepBehindLog). That refuses no
+// write: a large one waits, and so does one whose client would get ENOSPC, but that
+// one not for ever.
 #pragma once
 
 #include <errno.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <limits>
@@ -70,6 +76,13 @@ inline uint64_t room_share(double fullness, double failsafe, uint64_t size, uint
   return left <= 0 ? 0 : uint64_t(left) / (4 * std::max<size_t>(1, pgs));
 }
 
+// Of a store as it is. What a PG log that is being written still takes is not to be had.
+template <typename Store>
+uint64_t room_share(const Store& s, double failsafe, size_t pgs) {
+  const double log = double(s.staged_left()) / double(std::max<uint64_t>(1, s.data_size()));
+  return room_share(s.fullness() + log, failsafe, s.data_size(), s.slack(), pgs);
+}
+
 // Whether a store has room for usual writes. If not, the OSD is full. Not by
 // Store::has_room(): that is for now, and there may be much more after the next
 // checkpoint.
@@ -83,6 +96,12 @@ bool has_usual_room(const Store& s, double failsafe, size_t pgs) {
 // The primary goes by one for 2 s (PeerRoom::kFresh). The rest is for the way there
 // and for the writes that are sent by then.
 inline constexpr auto kPromised = std::chrono::seconds(4);
+// A PG log that waits for room may wait only for those to run out. Once it has waited for so
+// long, there is none: the OSD says that it is full.
+inline constexpr auto kLogMayWait = kPromised + std::chrono::seconds(3);
+// A log that is being written is soon done, but others can be in line behind it. A write that gets
+// ENOSPC for want of room (FULL_TRY, the MDS's, exec()) waits for them no longer than this.
+inline constexpr auto kLogsWritten = std::chrono::seconds(30);
 template <typename Pg>
 class Promises {
  public:
@@ -92,8 +111,14 @@ class Promises {
   void told(const Pg& pg, uint64_t bytes, Time now) {
     auto& t = told_[pg];
     sum_ += bytes - t.bytes;
-    if (now - t.since >= kKeep) t.before = std::exchange(t.most, 0), t.since = now;
-    t = {bytes, now, std::max(t.most, bytes), t.before, t.since};
+    t.bytes = bytes;
+    t.at = now;
+    t.count(bytes, now);
+  }
+  // It is told that there is no room now, for a PG log that waits. What it was promised before
+  // counts on.
+  void told_full(const Pg& pg, Time now) {
+    if (auto it = told_.find(pg); it != told_.end()) it->second.count(0, now);
   }
   void drop(const Pg& pg) {
     if (auto it = told_.find(pg); it != told_.end()) {
@@ -105,38 +130,64 @@ class Promises {
   uint64_t sum(Time now) {
     std::erase_if(told_, [&](auto& t) {
       if (now - t.second.at < kKeep) return false;
-      sum_ -= t.second.bytes;
-      return true;
+      sum_ -= std::exchange(t.second.bytes, 0);
+      if (now - t.second.heard < kKeep) return false;
+      t.second.most.fill(0);
+      return !t.second.may_send;  // (one write, however long ago that was)
     });
     return sum_;
   }
   // What may be on its way by those that count still: with any share at all a primary may
-  // send one usual write (PeerRoom::check()). By the largest of the last 4 s (or some more):
+  // send one usual write (PeerRoom::check()). By the largest of the last 4 s (5 at most):
   // writes sent by that can still be on their way when a smaller one is told.
-  uint64_t may_come(Time now) {
+  // And one that heard a share long ago and has written nothing since may still send that one
+  // write, until it is told "full". idle_most: so much for all of these at most (as room_end():
+  // or no log would go into a small store with many PGs that is half empty).
+  uint64_t may_come(Time now, uint64_t idle_most) {
     sum(now);
-    uint64_t n = 0;
-    for (auto& [pg, t] : told_)
-      if (const uint64_t most = std::max(t.most, t.before)) n += std::max(most, kPeerWrite);
-    return n;
+    uint64_t n = 0, idle = 0;
+    for (auto& [pg, t] : told_) {
+      t.pass(now);
+      if (const uint64_t most = t.largest()) n += std::max(most, kPeerWrite);
+      else if (t.may_send) idle += kPeerWrite;
+    }
+    return n + std::min(idle, idle_most);
   }
 
  private:
   struct Told {
     uint64_t bytes = 0;
-    Time at{};
-    uint64_t most = 0, before = 0;  // the largest from `since` on, and in the time before
-    Time since{};
+    Time at{}, heard{};  // when it was told a share, or that and "full"
+    // The largest of each second, up to `second`.
+    std::array<uint64_t, kKeep / std::chrono::seconds(1) + 1> most{};
+    uint64_t second = 0;
+    bool may_send = false;  // the last one was a share, not "full"
+    uint64_t largest() const { return *std::max_element(most.begin(), most.end()); }
+    void count(uint64_t bytes, Time now) {
+      pass(heard = now);
+      auto& m = most[second % most.size()];
+      m = std::max({m, bytes, uint64_t(may_send)});  // (until it hears this it goes by the last one)
+      may_send = bytes > 0;
+    }
+    void pass(Time now) {
+      const uint64_t to = std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+      if (to <= second) return;
+      if (to - second >= most.size()) most.fill(0);
+      else for (uint64_t i = second; i < to;) most[++i % most.size()] = 0;
+      second = to;
+    }
   };
   std::map<Pg, Told> told_;
   uint64_t sum_ = 0;
 };
 
 // What all others leave free in a store for the writes that its PGs' primaries
-// send: one usual write from every PG, and what they were promised.
+// send: one usual write from every PG, and what they were promised. And for a large PG
+// log, while one is written (store/staged.h): its commit cannot be refused either.
 template <typename Store>
 uint64_t leave_free(const Store& s, double failsafe, size_t pgs, uint64_t promised) {
-  return uint64_t((1 - room_end(failsafe, s.data_size(), s.slack(), pgs)) * double(s.data_size())) + promised;
+  return uint64_t((1 - room_end(failsafe, s.data_size(), s.slack(), pgs)) * double(s.data_size())) + promised +
+         s.staged_left();
 }
 // The need of a write that leaves so many bytes free.
 template <typename Need>
@@ -145,21 +196,43 @@ Need beside(Need n, uint64_t bytes) {
   return n;
 }
 
+// The PG logs of a store that are written or wait for room (pg_commits.h).
+struct LogsBeside {
+  uint64_t bytes = 0;  // what they will take; a part of what is left free
+  // One waits: until then it may be only for promises. None: all are being written.
+  std::optional<std::chrono::steady_clock::time_point> until = {};
+  // Refused then, if all are being written. None: it waits until they are done.
+  std::optional<std::chrono::steady_clock::time_point> give_up = {};
+};
+
 // Room in our own store for a client's write or a push, which leaves leave() bytes free. 0;
 // -EAGAIN: it has waited, look again; -ENOSPC. The store makes what room it can at
 // each try (a checkpoint that is due is no want of room). Promises run out, so it
 // waits for those as well, but not longer than one counts (*until): new ones come
-// all the time.
+// all the time. A PG log that is being written ends soon: while only that is in the way,
+// none of the time counts. If one waits, and only logs are in the way, it is not refused before
+// logs.until, but after kLogMayWait in all: until then it would be a full flag for nothing.
 template <typename Store, typename Need, typename Leave, typename Sleep>
 rt::Task<int> own_room(Store& s, const Need& need, Leave leave, std::chrono::steady_clock::time_point now,
                        std::optional<std::chrono::steady_clock::time_point>* until, Sleep sleep,
-                       std::chrono::milliseconds wait = kPromised) {
-  const Need all = beside(need, leave());
-  if (s.has_room(all)) co_return 0;
-  const int r = co_await s.admit(all);
+                       std::chrono::milliseconds wait = kPromised, std::optional<LogsBeside> logs = {}) {
+  if (!logs) logs = LogsBeside{s.staged_left()};
+  const uint64_t free = leave(), log = std::min(free, logs->bytes);
+  if (s.has_room(beside(need, free))) co_return 0;
+  // (With what the logs take: there can be room for all after a checkpoint, and this makes it.)
+  const int r = co_await s.admit(beside(need, free));
   if (r != -ENOSPC) co_return r == 0 ? -EAGAIN : r;
+  const bool only_logs = log && s.has_room(beside(need, free - log));
+  if (only_logs && !logs->until) {
+    if (logs->give_up && now >= *logs->give_up) co_return -ENOSPC;
+    until->reset();
+    co_await sleep(std::chrono::milliseconds(50));
+    co_return -EAGAIN;
+  }
   if (!*until) *until = now + wait;
-  if (now >= **until) co_return -ENOSPC;
+  auto end = **until;
+  if (only_logs) end = std::max(end, std::min(*logs->until, **until - wait + kLogMayWait));
+  if (now >= end) co_return -ENOSPC;
   co_await sleep(std::chrono::milliseconds(50));
   co_return -EAGAIN;
 }
@@ -195,6 +268,7 @@ class PeerRoom {
     kWait,    // a little, or for an answer
     kNoRoom,
     kTooLarge,  // there is room, but not for this one
+    kBehindLog,  // one of these two, but only because of a PG log there: wait a little
   };
 
   void sent(const Peer& p, uint64_t size) {
@@ -208,10 +282,12 @@ class PeerRoom {
     it->second.inflight -= std::min(it->second.inflight, size);
     --it->second.n;
   }
-  void told(const Peer& p, int32_t result, Time now) {
+  // behind_log: net::kRepBehindLog.
+  void told(const Peer& p, int32_t result, Time now, bool behind_log = false) {
     auto& s = peers_[p];
     s.heard = true;
     s.says = room_from_result(result, &s.room);
+    s.behind_log = behind_log;
     s.at = now;
   }
   // The interval is over: nothing is in flight, and all may be different.
@@ -222,15 +298,19 @@ class PeerRoom {
 
   // May a write of `size` bytes go to p? full: in the OSD map. dropped: without
   // room the client gets no answer. That has to wait until the map says so too:
-  // from it the client hears when to send the write again.
-  Go check(const Peer& p, uint64_t size, bool full, bool dropped, Time now) const {
+  // from it the client hears when to send the write again. waited: so long ago
+  // it came to the OSD.
+  Go check(const Peer& p, uint64_t size, bool full, bool dropped, Time now, Time::duration waited = {}) const {
     auto it = peers_.find(p);
     static const State none;
     const State& s = it == peers_.end() ? none : it->second;
     if (s.heard && !s.says) return Go::kYes;
     if (unsure(s, size, full, now)) return Go::kWait;
-    if (!s.room) return full || !dropped ? Go::kNoRoom : Go::kWait;
-    if (size > std::max(s.room, kPeerWrite)) return Go::kTooLarge;
+    // One that waits is over, or in the map as full, after kLogMayWait.
+    const bool log = s.behind_log && (dropped || waited < (full ? Time::duration(kLogMayWait) : kLogsWritten));
+    if (!s.room && dropped) return full ? Go::kNoRoom : Go::kWait;
+    if (!s.room) return log ? Go::kBehindLog : Go::kNoRoom;
+    if (size > std::max(s.room, kPeerWrite)) return log ? Go::kBehindLog : Go::kTooLarge;
     return s.n == 0 || (fresh(s, now) && s.inflight + size <= s.room) ? Go::kYes : Go::kWait;
   }
   // After a kWait for a write of `size`: is p to be asked now how much room it
@@ -268,7 +348,7 @@ class PeerRoom {
 
  private:
   struct State {
-    bool heard = false, says = false;
+    bool heard = false, says = false, behind_log = false;
     uint64_t room = 0;
     Time at{};
     uint64_t inflight = 0;  // bytes of the writes it has not acked

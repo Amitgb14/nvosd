@@ -857,6 +857,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   std::shared_ptr<bool> alive = std::make_shared<bool>(true);
   bool idle_waiting = false;  // one idle_checkpoint() at most
   rt::Mutex staged_turn;      // store/staged.h
+  uint64_t staged_left = 0;
+  std::multiset<uint64_t> staged_peaks;
   uint64_t checkpoints = 0, replayed = 0;
   uint64_t log_waits = 0, log_wait_us = 0;  // commits that waited for log space
   int paced = 0;                            // commits waiting now
@@ -2388,6 +2390,21 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     ckpt_wanted = true;
     rt::spawn(checkpoint());
   }
+  // Store::log_wrote(). It can be called with the index locked, so the checkpoint starts a little
+  // later; and also if one runs, which may have begun before the log was in: it is the next then.
+  void log_wrote() {
+    if (failed || closing) return;
+    if (!std::exchange(log_changes, true))
+      rt::Reactor::current().post([w = weak_from_this()] {
+        auto s = w.lock();
+        if (!s || !*s->alive || s->failed || s->closing || !s->log_changes) return;
+        if (s->fullness() <= 0.5) s->log_changes = false;
+        else if (!s->ckpt_wanted) {
+          s->ckpt_wanted = true;
+          rt::spawn(s->checkpoint());
+        }
+      });
+  }
   rt::Task<void> checkpoint() {
     auto self = shared_from_this();
     co_await ckpt_lock.lock();
@@ -2425,6 +2442,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       auto l = lock_index();
       index.freeze();
       removed = false;
+      log_taken = std::exchange(log_changes, false);
     }
     h.seq = ckpt_seq + 1;
     h.gen = gen;
@@ -2484,6 +2502,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     for (auto* v : {&b.data, &b.meta})
       for (auto& [block, n] : *v) limbo_blocks += n;
     limbo.push_back(std::move(b));
+    log_taken = false;
     release_frees();
     co_await index.free_retired();
     co_return 0;
@@ -2498,6 +2517,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   bool space_waits() const { return !pending_free.empty() || removed || (index.dirty() && fullness() > 0.5); }
   rt::Clock::time_point last_ckpt{};  // when it was done
   bool removed = false;  // objects or omaps, since the last one began
+  bool log_changes = false, log_taken = false;  // of PG logs: since then; in the one that runs
 
   void maybe_checkpoint() {
     if (ckpt_wanted || ckpt_lock.locked()) return;
@@ -2917,7 +2937,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   }
   uint64_t slack() const { return spare() + reserve() / 2; }
   bool may_enter(Need n) const {
-    const uint64_t more = n.frees() ? 0 : slack();
+    uint64_t more = n.frees() ? 0 : slack();
+    more -= std::min(more, n.into_slack);
     n.blocks += queued.blocks;
     n.keys += queued.keys + n.log_keys;
     n.bytes += queued.bytes + n.log_bytes;
@@ -4957,6 +4978,19 @@ rt::Task<bool> Store::probe() {
 
 uint64_t Store::max_record() const { return impl_->max_record(); }
 rt::Mutex& Store::staged_turn() { return impl_->staged_turn; }
+uint64_t Store::staged_left() const {
+  return impl_->staged_left + (impl_->staged_peaks.empty() ? 0 : *impl_->staged_peaks.rbegin());
+}
+void Store::StagedLeft::set(uint64_t bytes, uint64_t peak) {
+  if (peak != peak_) {
+    auto& peaks = s_.impl_->staged_peaks;
+    if (peak_) peaks.erase(peaks.find(peak_));
+    if (peak) peaks.insert(peak);
+    peak_ = peak;
+  }
+  s_.impl_->staged_left += bytes - bytes_;
+  if (std::exchange(bytes_, bytes) && !bytes) s_.log_wrote();
+}
 
 uint64_t Txn::record_bound() const {
   static_assert(kRecordBase >= sizeof(RecHdr) + sizeof(uint32_t) + kBlock + kInlinePerRecord);
@@ -4972,6 +5006,8 @@ uint64_t Txn::record_bound() const {
   }
   return n;
 }
+void Store::log_wrote() { impl_->log_wrote(); }
+bool Store::log_settles() const { return (impl_->log_changes || impl_->log_taken) && !impl_->failed; }
 bool Store::has_room(const Need& n) const { return impl_->may_enter(n); }
 bool Store::commit_has_room(const Need& n) const { return impl_->have_room(n); }
 rt::Task<Need> Store::need(const Txn& txn) {
