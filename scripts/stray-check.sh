@@ -122,8 +122,39 @@ readback() {
   done
   echo "     read back: ${WROTE[1]}, ${WROTE[2]} and ${WROTE[3]} objects"
 }
-# (A removal takes some time.)
-checked() { sleep "${2:-8}"; copies "$1" none; readback "$1"; ok "$1"; }
+# How many copies the OSDs have, those that are being removed too, that the map does
+# not want; the bytes all OSDs store, which go down with each object removed; 1 if
+# each OSD has reported twice since the reports $1, else 0; and these reports' numbers.
+left() {
+  c pg dump -f json 2>/dev/null | python3 -I -c '
+import json, sys
+m = json.load(sys.stdin)["pg_map"]
+osds = sorted(m["osd_stats"], key=lambda o: o["osd"])
+want = sum(len(set(p["up"]) | set(p["acting"])) for p in m["pg_stats"])
+seq = [o["seq"] for o in osds]
+first = [int(x) for x in sys.argv[1].split(",")] if sys.argv[1] else seq
+print(sum(o["num_pgs"] for o in osds) - want, sum(o["statfs"]["data_stored"] for o in osds),
+      int(all(a >= b + 2 for a, b in zip(seq, first))), ",".join(str(x) for x in first))' "$1"
+}
+# Until there are no more than $2 old copies. That takes as long as the disk makes it:
+# it fails when nothing has gone for 90 s, and says what is there ($3: as in copies()).
+settled() {
+  local n=? bytes fresh first='' o least='' least_bytes='' since=$SECONDS
+  while ((SECONDS - since < 90)); do
+    for o in "${OSDS[@]}"; do alive "$o" || fail "$1: osd.$o stopped"; done
+    if read -r n bytes fresh first <<<"$(left "$first")" && [[ $first ]] && ((fresh)); then
+      ((n > $2)) || return 0
+      if [[ ! $least ]] || ((n < least || bytes < least_bytes)); then
+        least=$n least_bytes=$bytes since=$SECONDS
+      fi
+    fi
+    sleep 1
+  done
+  echo "     $n old copies, $2 may stay, and nothing went for 90 s"
+  copies "$1" "$3"
+  fail "$1: old copies stay"
+}
+checked() { settled "$1" 0 none; copies "$1" none; readback "$1"; ok "$1"; }
 stamps() { c pg dump pgs -f json 2>/dev/null | python3 -I -c '
 import json, sys
 pools = {str(p["pool_id"]) for p in json.load(open(sys.argv[1])) if p["pool_name"].startswith("stray")}
@@ -189,7 +220,7 @@ if [[ $WHAT == all || $WHAT == restarts ]]; then
   n=$(awk -v p="$P" '$3 == p' "$T/old" | wc -l)
   others=$(awk -v p="$P" '$3 != p' "$T/old" | wc -l)
   stop "$P"; EXTRA=(); start "$P"; wait_clean "the primary restarted"
-  sleep 8
+  settled "the primary restarted" "$others" "but:$P"
   EXTRA=(--osd-debug-no-purge-strays true)
   copies "the primary restarted" "but:$P"
   stayed=$(wc -l <"$T/old")
@@ -251,11 +282,11 @@ if [[ $WHAT == all || $WHAT == again ]]; then
     ((i % 2)) || { wait_clean "again, round $i"; in_use_again; }
   done
   wait_clean "again"
-  sleep 8
+  settled "again" 0 none
   given_up=$(sort -u "$T/again" | wc -l)
   echo "     rounds with a removal under way: $under_way of 8; removals given up: $(removals), of these seen with the copy in use again: $given_up"
   ((given_up > 0)) || fail "again: no copy was in use again while it was removed"
-  checked "again" 0
+  checked "again"
 fi
 
 if [[ $WHAT == all || $WHAT == killed ]]; then

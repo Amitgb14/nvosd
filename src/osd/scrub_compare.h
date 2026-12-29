@@ -9,6 +9,7 @@
 
 #include "include/buffer.h"
 #include "osd/osd_types.h"
+#include "osd/prior_version.h"
 
 namespace nvosd::osd {
 
@@ -30,6 +31,12 @@ struct Signature {
   bool deep = false;
   bool read_error = false;  // its data does not match its checksum, or cannot be read
   uint32_t digest = 0, omap_digest = 0;
+  // Its version cannot be read (kMtimeAttr): it takes no writes.
+  bool damaged() const {
+    if (!exists) return false;
+    const auto it = attrs.find(kMtimeAttr);
+    return !stored_version(it == attrs.end() ? nullptr : &it->second, 1);
+  }
   bool operator==(const Signature& o) const {
     if (exists != o.exists) return false;
     if (!exists) return true;
@@ -73,6 +80,7 @@ inline std::string diff(const Signature& a, const Signature& auth) {
   if (!auth.exists) return a.read_error ? "read error (checksum); " : "should not exist";
   std::string out;
   if (a.read_error) out += "read error (checksum); ";
+  if (a.damaged()) out += std::string("attr ") + kMtimeAttr + " is damaged; ";
   if (a.size != auth.size) out += "size " + std::to_string(a.size) + " != " + std::to_string(auth.size) + "; ";
   for (auto& [k, v] : auth.attrs) {
     auto it = a.attrs.find(k);
@@ -87,14 +95,14 @@ inline std::string diff(const Signature& a, const Signature& auth) {
 }
 
 // The copy the others are held to: from the largest group of equal copies
-// that exist and could be read (ties: the primary's group). None if every
-// copy that exists has a read error: a bad copy must never replace another.
+// that exist and could be read, their version too (ties: the primary's group).
+// None if no copy that exists is so: a bad copy must never replace another.
 inline std::optional<pg_shard_t> authoritative(const std::map<pg_shard_t, Signature>& sigs,
                                                pg_shard_t primary) {
   std::optional<pg_shard_t> auth;
   size_t best = 0;
   for (auto& [s, sig] : sigs) {
-    if (!sig.exists || sig.read_error) continue;
+    if (!sig.exists || sig.read_error || sig.damaged()) continue;
     size_t n = std::count_if(sigs.begin(), sigs.end(), [&](auto& x) { return x.second == sig; });
     if (n > best || (n == best && s == primary)) {
       best = n;
@@ -102,6 +110,14 @@ inline std::optional<pg_shard_t> authoritative(const std::map<pg_shard_t, Signat
     }
   }
   return auth;
+}
+
+// What a repair did, for the logs. later: copies that wait for ours, which was bad
+// too and is mended first.
+inline std::string repair_result(uint64_t fixed, uint64_t later) {
+  std::string out = ", " + std::to_string(fixed) + " fixed";
+  if (later) out += ", " + std::to_string(later) + " left for another repair: repair again";
+  return out;
 }
 
 }  // namespace nvosd::osd

@@ -529,6 +529,105 @@ TEST_F(LimitsTest, ReadsPastTheEnd) {
   });
 }
 
+// The version that submit_write() gets for the log entry, from the object as it is
+// before each kind of write; and what comes of objects of older builds.
+TEST_F(LimitsTest, WhatAWriteFinds) {
+  run([&]() -> rt::Task<void> {
+    const coll_t c(spg_t(pg_t(0, 1)));
+    const hobject_t head(object_t("o"), "", CEPH_NOSNAP, 0, 1, "");
+    const ghobject_t g(head, ghobject_t::NO_GEN, shard_id_t::NO_SHARD);
+    uint64_t version = 0;
+    bool old_build = false;
+    PGLog::IndexedLog log;
+    // One message as the OSD runs it, with submit_write()'s own steps for the
+    // version and the log entry. The entry's prior version.
+    auto write = [&](std::function<void(OpCtx&)> op, snapid_t snap = 0) -> rt::Task<eversion_t> {
+      auto x = msg();
+      op(*x->ctx);
+      (*x)->finish_snaps(snap ? SnapContext(snap, {snap}) : SnapContext());
+      EXPECT_EQ((*x)->check_object(), 0);
+      const bool stored = (*x)->exists || !(*x)->snapset.clones.empty();
+      ++version;
+      if (stored) {  // (submit_write())
+        set_version(x->t, c, g, utime_t(version, 0), eversion_t(2, version), version);
+        if (old_build) {
+          ceph::bufferlist m;
+          encode(utime_t(version, 0), m);
+          x->t.setattr(c, g, kMtimeAttr, m);
+        }
+      }
+      const auto e = log_entry(log, head, stored, eversion_t(2, version), x->wi.old_version, version,
+                               osd_reqid_t(), utime_t(version, 0));
+      EXPECT_EQ(e.is_delete(), !stored);
+      EXPECT_EQ(e.version, eversion_t(2, version));
+      EXPECT_EQ(e.user_version, version);
+      log.log.push_back(e);
+      log.head = e.version;
+      log.index(log.log.back());
+      EXPECT_EQ(co_await commit(*x), 0);
+      EXPECT_EQ(st->lookup(head) != nullptr, stored);
+      const auto on = st->lookup(head);
+      if (on && !old_build) EXPECT_EQ(before_write(on).old_version, e.version);
+      if (on) EXPECT_EQ(on->version, version);
+      co_return e.prior_version;
+    };
+    auto at = [](uint64_t v) { return eversion_t(2, v); };
+    auto put = [](OpCtx& x) { EXPECT_EQ(x.write(0, data(4096)), 0); };
+    auto rm = [](OpCtx& x) { x.remove(); };
+    EXPECT_EQ(before_write(st->lookup(head)).old_version, eversion_t()) << "none";
+    EXPECT_FALSE(before_write(st->lookup(head)).damaged);
+    EXPECT_EQ(co_await write(put), eversion_t()) << "new";          // 1
+    EXPECT_EQ(co_await write(put), at(1)) << "written over";        // 2
+    EXPECT_EQ(co_await write(put, 5), at(2)) << "cloned";           // 3
+    hobject_t clone = head;
+    clone.snap = 5;
+    EXPECT_EQ(before_write(st->lookup(clone)).old_version, at(2)) << "the clone has the version it had as the head";
+    EXPECT_EQ(co_await write([](OpCtx& x) { EXPECT_EQ(x.rollback(5), 0); }, 5), at(3));  // 4
+    EXPECT_EQ(before_write(st->lookup(head)).old_version, at(4)) << "rolled back: not the clone's version";
+    EXPECT_EQ(co_await write(rm, 5), at(4)) << "deleted, its clone stays";  // 5
+    EXPECT_TRUE(is_whiteout(st->lookup(head)));
+    auto w = before_write(st->lookup(head));  // as a snap trim, too
+    EXPECT_FALSE(w.existed);
+    EXPECT_EQ(w.old_size, 0u);
+    EXPECT_EQ(w.old_version, at(5)) << "a whiteout";
+    EXPECT_EQ(co_await write(put, 5), at(5)) << "made again over a whiteout";  // 6
+    EXPECT_FALSE(is_whiteout(st->lookup(head)));
+    // An older build in between.
+    old_build = true;
+    co_await write(put, 5);  // 7
+    old_build = false;
+    EXPECT_EQ(co_await write(put, 5), at(7)) << "of the older form: by the log";  // 8
+    old_build = true;
+    EXPECT_EQ(co_await write(rm, 5), at(8));  // 9
+    old_build = false;
+    EXPECT_EQ(co_await write(put, 5), at(9)) << "over an older whiteout";  // 10
+    EXPECT_EQ(co_await write(rm, 5), at(10));
+    Txn trim;  // of the last clone: the whiteout goes, too
+    trim.remove(g);
+    EXPECT_EQ(co_await st->commit(std::move(trim)), 0);
+    EXPECT_EQ(co_await write(put), eversion_t()) << "made again";
+    EXPECT_EQ(co_await write(rm), at(12));
+    EXPECT_EQ(co_await write(put), eversion_t()) << "made again after a delete";
+    // A damaged attribute: no write, not a guess; reads go on.
+    for (unsigned n : {0, 7, 9, 19, 21}) {
+      Txn t;
+      t.setattr(g, kMtimeAttr, data(n));
+      EXPECT_EQ(co_await st->commit(std::move(t)), 0);
+      for (auto& op : std::vector<std::function<void(OpCtx&)>>{put, rm}) {
+        auto x = msg();
+        EXPECT_EQ((*x)->check_object(), 0) << "a read";
+        op(*x->ctx);
+        (*x)->finish_snaps(SnapContext());
+        EXPECT_EQ((*x)->check_object(), -EIO) << n;
+      }
+    }
+    Txn t;
+    t.rmattr(g, kMtimeAttr);
+    EXPECT_EQ(co_await st->commit(std::move(t)), 0);
+    EXPECT_TRUE(before_write(st->lookup(head)).damaged);
+  });
+}
+
 // fits_in_record's quick answer is never yes where the bound says no, and
 // never wrong otherwise, for transactions of any make.
 TEST(FitsInRecord, AsTheBound) {

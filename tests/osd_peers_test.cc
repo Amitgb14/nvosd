@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 
 #include <arpa/inet.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -51,6 +52,19 @@ class Proxy {
     int n = 0;
     for (auto& l : links_) n += !l->cut;
     return n;
+  }
+
+  // Within a second, bytes are on the way in a link that is open, to the one that
+  // connected or from it. Without running the reactor: they were written before.
+  bool waiting_in_a_link(bool to_it) const {
+    for (int i = 0; i < 100; ++i) {
+      for (auto& l : links_) {
+        pollfd p{l->fd[to_it], POLLIN, 0};
+        if (!l->cut && ::poll(&p, 1, 0) == 1) return true;
+      }
+      ::usleep(10000);
+    }
+    return false;
   }
 
   // The bytes that go through before a new link is cut, in each direction.
@@ -180,6 +194,7 @@ struct Node {
                 [this](std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
                   if (m->get_type() == MSG_OSD_PING) {
                     ++pings;
+                    if (on_ping) on_ping(c, ceph::ref_cast<MOSDPing>(m));
                     return;
                   }
                   EXPECT_EQ(m->get_connection()->get_peer_type(), CEPH_ENTITY_TYPE_OSD);
@@ -207,6 +222,7 @@ struct Node {
   std::map<int, std::vector<uint64_t>> got;  // by sender
   std::map<int, int> lost;                   // on_reset, by peer
   int pings = 0;
+  std::function<void(std::shared_ptr<net::Msgr2Conn>, ceph::ref_t<MOSDPing>)> on_ping;
   uint64_t bytes = 0;
 };
 
@@ -254,11 +270,13 @@ class PeersTest : public ::testing::Test {
     nodes[from]->peers->send(to, numbered(n, bytes));
   }
   rt::Task<bool> until(std::function<bool()> f, rt::Clock::duration limit = 10s) {
-    for (auto end = rt::Clock::now() + limit; !f();) {
-      if (rt::Clock::now() > end) co_return false;
+    for (auto end = rt::Clock::now() + limit; rt::Clock::now() < end;) {
+      if (f()) co_return true;
       co_await r.sleep_for(1ms);
     }
-    co_return true;
+    // The whole process may have stood still until now: what has come meanwhile counts.
+    for (int i = 0; i < 100 && !f(); ++i) co_await r.sleep_for(1ms);
+    co_return f();
   }
   template <typename F>
   void run(F f) {
@@ -305,6 +323,9 @@ TEST_F(PeersTest, ArriveInOrderAndAreLetGo) {
 // At each byte of the first connection, in either direction: the banner, the
 // handshake, the messages and the ACK.
 TEST_F(PeersTest, CutAtEveryByte) {
+  // A handshake that hangs must fail here, and not end by its own limit and be tried again.
+  const auto limit = std::to_string(g_ctx->_conf->ms_connection_ready_timeout);
+  g_ctx->_conf.set_val_or_die("ms_connection_ready_timeout", "0");
   run([&]() -> rt::Task<void> {
     // More than an uncut connection takes, with 3 messages and their ACK.
     const int64_t whole[] = {4000, 2000};
@@ -323,13 +344,15 @@ TEST_F(PeersTest, CutAtEveryByte) {
           return way ? std::pair(Proxy::kNever, at) : std::pair(at, Proxy::kNever);
         };
         for (int i = 0; i < 3; ++i) send(0, 1, ++n);
-        const bool there = co_await until([&] { return b().got[0].size() >= 3; });
-        EXPECT_TRUE(there) << way << " " << at;
+        const bool there = co_await until([&] { return b().got[0].size() >= 3; }, 60s);
+        EXPECT_TRUE(there) << way << " " << at << ": " << b().got[0].size() << " came, " << b().proxy.links - links
+                           << " connections, " << b().proxy.cuts - cuts << " cut, " << b().proxy.open() << " open, "
+                           << a().peers->held(1) << " messages held";
         if (!there) co_return;
         EXPECT_EQ(b().got[0], upto(n, n - 2)) << way << " " << at;
         // The rest of the first connection: messages after the cut, too.
         send(0, 1, ++n);
-        EXPECT_TRUE(co_await until([&] { return b().got[0].size() >= 4; })) << way << " " << at;
+        EXPECT_TRUE(co_await until([&] { return b().got[0].size() >= 4; }, 60s)) << way << " " << at;
         EXPECT_EQ(b().got[0], upto(n, n - 3)) << way << " " << at;
         before_ident += b().proxy.links > links + 1;
         uncut[way] += b().proxy.cuts <= cuts + 1;  // (the last round's connection)
@@ -340,6 +363,7 @@ TEST_F(PeersTest, CutAtEveryByte) {
     for (int n : uncut) EXPECT_GT(n, 0);  // it went through all of it
     EXPECT_EQ(a().lost[1], 0);
   });
+  g_ctx->_conf.set_val_or_die("ms_connection_ready_timeout", limit);
 }
 
 // Both send to each other all the time, from the same moment on; connections
@@ -592,6 +616,39 @@ TEST_F(PeersTest, HeartbeatsAreLossy) {
     EXPECT_EQ(a().lost[1], 0);  // nothing of a PG's was lost
     a().peers->heartbeat_round(now + 6s);
     EXPECT_TRUE(co_await until([&] { return b().pings == 2; }));
+  });
+}
+
+// What an OSD sends another is written before send() returns, not once the tasks that
+// are ready have run: messages of PGs, heartbeats, and the answers to these.
+TEST_F(PeersTest, WrittenBeforeTheCallerGoesOn) {
+  run([&]() -> rt::Task<void> {
+    send(0, 1, 1);
+    EXPECT_TRUE(co_await until([&] { return a().peers->held(1) == 0; }));
+    co_await r.sleep_for(50ms);  // nothing is on the way any more
+    EXPECT_FALSE(b().proxy.waiting_in_a_link(false));
+    send(0, 1, 2);
+    EXPECT_TRUE(b().proxy.waiting_in_a_link(false));
+    EXPECT_TRUE(co_await until([&] { return a().peers->held(1) == 0; }));
+
+    a().peers->set_hb_peers(1, {1});
+    const auto now = rt::Clock::now();
+    a().peers->heartbeat_round(now);
+    EXPECT_TRUE(co_await until([&] { return b().pings == 1; }));
+    co_await r.sleep_for(50ms);
+    bool answered = false;
+    b().on_ping = [&](std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDPing> m) {
+      EXPECT_FALSE(b().proxy.waiting_in_a_link(true));
+      c->write_at_once();  // as Osd::handle_message() does
+      b().peers->handle_ping(std::move(c), std::move(m), rt::Clock::now());
+      answered = b().proxy.waiting_in_a_link(true);
+    };
+    EXPECT_FALSE(b().proxy.waiting_in_a_link(false));
+    a().peers->heartbeat_round(now + 6s);
+    EXPECT_TRUE(b().proxy.waiting_in_a_link(false));
+    EXPECT_TRUE(co_await until([&] { return b().pings == 2; }));
+    EXPECT_TRUE(answered);
+    b().on_ping = {};
   });
 }
 

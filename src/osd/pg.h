@@ -67,6 +67,7 @@ struct LatHist {
 };
 struct WriteLat {
   LatHist queue, local, replicas, total;  // arrival->submit, submit->commits, arrival->reply
+  LatHist hop;                            // received on the connection's core -> arrival (on the PG's)
   LatHist replica;                        // on replicas: repop received->committed
   LatHist sends, store;                   // primary: sending repops; any PG store commit
   LatHist append_log, translate;          // PeeringState::append_log; Ceph txn -> store txn
@@ -76,6 +77,13 @@ struct WriteLat {
   LatHist rep_rtt, rep_ack, rep_pre, rep_post, rep_total;
   LatHist rep_decode, rep_stats, rep_append, rep_queue, store_submit;  // replica steps; store's sync part
 };
+// Reads (ops that write nothing), with g_lat_enabled: received on the
+// connection's core -> run on the PG's (the hop between them and the wait
+// for the core), run -> reply, and the store's reads in it.
+struct ReadLat {
+  LatHist hop, total, store;
+};
+extern thread_local ReadLat g_read_lat;  // per core
 // The slowest writes' timelines (µs from submit), kept per report.
 struct SlowWrite {
   double total = 0, sent = 0, logged = 0, queued = 0, local = 0, replicas = 0;
@@ -84,8 +92,6 @@ extern thread_local std::vector<SlowWrite> g_slowest;
 extern bool g_lat_enabled;
 extern thread_local WriteLat g_write_lat;  // per core
 
-// Our object attr holding the mtime (an encoded utime_t).
-inline constexpr const char* kMtimeAttr = "@mtime";
 
 class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
  public:
@@ -108,6 +114,9 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void advance_map(OSDMapRef next, PeeringCtx& ctx);
   void activate_map(PeeringCtx& ctx);
   void do_peering_event(PGPeeringEventRef evt, PeeringCtx& ctx);
+  void link_before_merge(const PGPeeringEvent& evt);
+  // A write was refused since our copy's version cannot be read.
+  void report_damaged(const hobject_t& oid);
   // Send ctx's messages and commit its transaction.
   void dispatch(PeeringCtx& ctx);
 
@@ -116,6 +125,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // Commits of this PG not yet complete (flushes wait for 0).
   int inflight_commits() const { return inflight_; }
   void commit_started() { ++inflight_; }
+  void log_dropped() { log_dropped_ = true; }
   void commit_finished();
 
   // ---- replication, primary side
@@ -128,6 +138,10 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
     uint64_t old_size = 0, new_size = 0;
     uint64_t bytes_written = 0;
     version_t old_user_version = 0;
+    // The object's version before (stored_version()), 0 if there was none, visible
+    // or not. Damaged: it cannot be read, so there is to be no write.
+    eversion_t old_version;
+    bool damaged = false;
   };
   // Returned when the write was dropped by an interval change: no reply,
   // the client resends it.
@@ -440,6 +454,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   int placing_ = 0;  // stores of pushes that have, or may have, an object under another name
   uint64_t renew_gen_ = 0, readable_gen_ = 0;
   bool flush_waiting_ = false;
+  bool log_dropped_ = false;  // the log on the disk went, the one in memory did not
   bool deleted_ = false;
   StrayOrders stray_orders_;
   bool new_blocklist_ = false;  // a map since the last activate_map() had entries

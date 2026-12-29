@@ -36,8 +36,17 @@
 //                                                its user version, as if this copy
 //                                                had missed a write
 //   nvosd-store PATH rm POOL NAME [SNAP]         remove the object (this copy)
-//   nvosd-store PATH setattr POOL NAME KEY VAL   set a user xattr (this copy)
+//   nvosd-store PATH setattr POOL NAME KEY VAL   set a user xattr (this copy), or
+//                                                one of the OSD's, which begin with @
 //   nvosd-store PATH setomap POOL NAME KEY VAL   set an omap value (this copy)
+//   nvosd-store PATH maps-to-old-form            the way back to an nvosd-osd from
+//                                                before the maps were stored as
+//                                                incrementals (it refuses the store with
+//                                                "corrupt stored osdmap ... cannot
+//                                                decode v=255"). All or nothing; refused
+//                                                without room. A newer nvosd-osd
+//                                                starts on the result too, and changes it
+//                                                again with the first map it gets
 // SNAP: a clone id (default: the head). A store formatted for several OSD
 // cores has one store per core: list shows them all, the others change the
 // core's store that holds the object.
@@ -51,6 +60,7 @@
 #include <string>
 #include <vector>
 
+#include "osd/map_store.h"
 #include "rt/reactor.h"
 #include "rt/task.h"
 #include "store/store.h"
@@ -63,6 +73,7 @@ int usage() {
   std::cerr << "usage: nvosd-store PATH list [POOL]\n"
                "       nvosd-store PATH restore [SAVE]\n"
                "       nvosd-store PATH fsck [deep] [repair]\n"
+               "       nvosd-store PATH maps-to-old-form\n"
                "       nvosd-store PATH corrupt|rot|rm POOL NAME [SNAP]\n"
                "       nvosd-store PATH where POOL NAME [SNAP|head [OFFSET]]\n"
                "       nvosd-store PATH setversion POOL NAME VERSION\n"
@@ -157,6 +168,19 @@ int main(int argc, char** argv) {
       co_await close_all();
       co_return;
     }
+    if (cmd == "maps-to-old-form" && a.size() == 2) {
+      size_t maps = 0;
+      if (co_await osd::MapStore::to_old_form(*stores[0], &maps, &err) < 0) {
+        std::cerr << cmd << ": " << err << "\n";
+        rc = 1;
+      } else if (maps == 0) {
+        std::cout << "the maps have the old form already\n";
+      } else {
+        std::cout << maps << " maps written in the old form\n";
+      }
+      co_await close_all();
+      co_return;
+    }
     if (a.size() < 4) {
       rc = usage();
       co_await close_all();
@@ -217,7 +241,7 @@ int main(int argc, char** argv) {
     } else if (cmd == "setattr" && a.size() == 6) {
       ceph::bufferlist bl;
       bl.append(a[5]);
-      t.setattr(*target, "_" + a[4], std::move(bl));
+      t.setattr(*target, a[4].starts_with("@") ? a[4] : "_" + a[4], std::move(bl));
     } else if (cmd == "setomap" && a.size() == 6) {
       ceph::bufferlist bl;
       bl.append(a[5]);

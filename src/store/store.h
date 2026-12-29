@@ -364,8 +364,25 @@ class Txn {
 // Commit CPU before the I/O (debugging): ns sums over n commits.
 struct CommitProf {
   uint64_t n = 0, ops_ns = 0, rec_ns = 0, apply_ns = 0;
+  // With g_store_prof_on: applied -> durable, summed over the commits; the
+  // log records (each with its group's data) written, and how long each
+  // took; device flushes (flush durability) and their time.
+  uint64_t durable_ns = 0;
+  uint64_t groups = 0, group_write_ns = 0;
+  uint64_t flushes = 0, flush_ns = 0;
 };
 extern thread_local CommitProf g_commit_prof;
+// Where the time of client reads (read()) goes, with g_store_prof_on.
+struct ReadProf {
+  uint64_t n = 0, total_ns = 0;
+  uint64_t unwritten_waits = 0, unwritten_ns = 0;  // for data still being written
+  uint64_t index_reads = 0, index_ns = 0;          // for index pages from the disk
+  uint64_t hits = 0, misses = 0;                   // read units: from the cache, the disk
+  uint64_t disk_ns = 0;                            // for the disk
+  uint64_t check_ns = 0;                           // checking checksums (any read, scrub too)
+};
+extern thread_local ReadProf g_read_prof;
+extern bool g_store_prof_on;  // NVOSD_LAT is set; tests may set it
 
 struct StoreStats {
   uint64_t objects = 0;
@@ -446,6 +463,9 @@ class Store {
   // ask need() again.
   rt::Task<int> admit(Need n);
   bool has_room(const Need& n) const;
+  // The same as commit() goes by, without what the others keep to spare. For the
+  // OSD's own, which may use the last of the room.
+  bool commit_has_room(const Need& n) const;
   // Would there be, if the store were nearly empty?
   bool could_fit(const Need& n) const;
   // Bytes that commit() takes when has_room() says no.
@@ -571,6 +591,8 @@ class Store {
   // device.
   rt::Task<void> close();
   StoreStats stats() const;
+  // Reads one block of the disk, which no cache has: does it answer?
+  rt::Task<bool> probe();
   // The largest Txn::record_bound() that commit() takes for sure; for more it
   // may return -E2BIG.
   uint64_t max_record() const;

@@ -36,6 +36,26 @@ namespace nvosd::store {
 
 namespace {
 
+// Calls that wait for the disk on this thread. What watches the reactor sees them.
+namespace disk {
+ssize_t pread(int fd, void* buf, size_t n, off_t off) {
+  rt::Reactor::Blocking b(rt::IoKind::kRead);
+  return ::pread(fd, buf, n, off);
+}
+ssize_t pwrite(int fd, const void* buf, size_t n, off_t off) {
+  rt::Reactor::Blocking b(rt::IoKind::kWrite);
+  return ::pwrite(fd, buf, n, off);
+}
+int fdatasync(int fd) {
+  rt::Reactor::Blocking b(rt::IoKind::kFlush);
+  return ::fdatasync(fd);
+}
+int fsync(int fd) {
+  rt::Reactor::Blocking b(rt::IoKind::kFlush);
+  return ::fsync(fd);
+}
+}  // namespace disk
+
 constexpr uint64_t kBlock = 4096;
 constexpr uint64_t kSbMagic = 0x3142535344564f4eull;    // "NVODSSB1"
 constexpr uint64_t kCkptMagic1 = 0x3154504b43564f4eull;  // "NVOCKPT1" (no omap)
@@ -647,6 +667,8 @@ class FreeRuns {
 }  // namespace
 
 thread_local CommitProf g_commit_prof;
+thread_local ReadProf g_read_prof;
+bool g_store_prof_on = getenv("NVOSD_LAT") != nullptr;
 
 struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   std::string path;
@@ -931,7 +953,11 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         if (f->second.fault == ReadFault::kError) rc = -EIO;
         if (f->second.left > 0 && --f->second.left == 0) data_faults.erase(f);
       }
-    if (rc == 0 && check && !blocks_good(e, u.first, u.n, buf)) rc = -EILSEQ;
+    if (rc == 0 && check) {
+      const auto c0 = g_store_prof_on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+      if (!blocks_good(e, u.first, u.n, buf)) rc = -EILSEQ;
+      if (g_store_prof_on) g_read_prof.check_ns += (std::chrono::steady_clock::now() - c0).count();
+    }
     if (rc == 0) {
       if (tries) ++reread_ok;
       return 0;
@@ -954,7 +980,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     const uint64_t n = u.n * kBlock;
     for (uint32_t tries = 0;; ++tries) {
       data_read += n;
-      const ssize_t got = ::pread(fd, buf, n, off_t(base + e.alloc + u.first * kBlock));
+      const ssize_t got = disk::pread(fd, buf, n, off_t(base + e.alloc + u.first * kBlock));
       const int rc = judge(o, e, u, buf, got == ssize_t(n) ? 0 : got < 0 ? -errno : -EIO, check, tries);
       if (rc <= 0) return rc;
     }
@@ -1256,7 +1282,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     for (auto& [block, n] : p.runs) {
       const uint64_t len = uint64_t(n) * kBlock;
       if (block + n > nblocks) return -EINVAL;
-      ssize_t k = ::pread(fd, buf, len, base + sb.data_off + block * kBlock);
+      ssize_t k = disk::pread(fd, buf, len, base + sb.data_off + block * kBlock);
       if (k != ssize_t(len)) return k < 0 ? -errno : -EIO;
       buf += len;
     }
@@ -2040,7 +2066,13 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     auto self = shared_from_this();
     while (durable.value() < written.value()) {
       uint64_t target = written.value();
-      if (co_await device_flush() < 0) {
+      const auto f0 = std::chrono::steady_clock::now();
+      const int fr = co_await device_flush();
+      if (g_store_prof_on) {
+        ++g_commit_prof.flushes;
+        g_commit_prof.flush_ns += (std::chrono::steady_clock::now() - f0).count();
+      }
+      if (fr < 0) {
         fail_store();
         break;
       }
@@ -2052,7 +2084,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   rt::Task<int> device_flush() {
     if (!*alive) co_return -EBADF;
     long res = co_await r.fdatasync(fd);
-    if (res == -EINVAL || res == -EOPNOTSUPP) res = ::fdatasync(fd) < 0 ? -errno : 0;  // no aio fsync
+    if (res == -EINVAL || res == -EOPNOTSUPP) res = disk::fdatasync(fd) < 0 ? -errno : 0;  // no aio fsync
     co_return int(res);
   }
 
@@ -3037,6 +3069,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // Record(s) and data in parallel, neighbours in one write.
   static rt::Task<void> write_group(Impl* s, std::shared_ptr<Group> g) {
     auto self = s->shared_from_this();
+    const auto w0 = std::chrono::steady_clock::now();
     auto& w = g->writes;
     std::sort(w.begin(), w.end(), [](auto& a, auto& b) { return a.second < b.second; });
     auto io = [](Impl* s, Group* g, size_t i, size_t j) -> rt::Task<void> {
@@ -3053,6 +3086,10 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       rt::spawn(io(s, g.get(), i, j));
     }
     co_await g->wg.wait();
+    if (g_store_prof_on) {
+      ++g_commit_prof.groups;
+      g_commit_prof.group_write_ns += (std::chrono::steady_clock::now() - w0).count();
+    }
     if (g->err < 0) {
       s->fail_store();  // the index already has the change; stop accepting writes
       co_return;
@@ -3377,6 +3414,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     else if (first) rt::spawn(seal_soon(shared_from_this(), g));
     // (Commits wait in the order they came, so they are acked in it.)
     co_await durable.wait_for(lsn + 1);
+    if (g_store_prof_on) g_commit_prof.durable_ns += (std::chrono::steady_clock::now() - pt3).count();
     if (failed) co_return -EIO;
     maybe_checkpoint();
     co_return 0;
@@ -3707,6 +3745,10 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       }
     }
     if (use_cache) cache_misses += miss.size();
+    if (use_cache && g_store_prof_on) {
+      g_read_prof.hits += units.size() - miss.size();
+      g_read_prof.misses += miss.size();
+    }
     for (size_t i = 0; i < miss.size();) {
       std::vector<ceph::bufferptr> got(miss.size() - i);
       rt::WaitGroup wg;
@@ -3720,7 +3762,9 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         rt::spawn(read_unit(this, &o, &pc, check, &got[j - i], &wg, &err));
       }
       most_reads = std::max<uint64_t>(most_reads, j - i);
+      const auto d0 = std::chrono::steady_clock::now();
       co_await wg.wait();
+      if (use_cache && g_store_prof_on) g_read_prof.disk_ns += (std::chrono::steady_clock::now() - d0).count();
       if (err) co_return err;
       for (size_t k = i; k < j; ++k) {
         ceph::bufferptr& b = got[k - i];
@@ -3801,19 +3845,33 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     return true;
   }
 
+  // Counts a read's time in g_read_prof, however it ends.
+  struct ProfRead {
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    ~ProfRead() {
+      ++g_read_prof.n;
+      g_read_prof.total_ns += (std::chrono::steady_clock::now() - t0).count();
+    }
+  };
   rt::Task<int> read(const ghobject_t& o, uint64_t off, uint64_t len, ceph::bufferlist* out) {
+    std::optional<ProfRead> prof;
+    if (g_store_prof_on) prof.emplace();
+    auto since = [](std::chrono::steady_clock::time_point t) { return uint64_t((std::chrono::steady_clock::now() - t).count()); };
     // Data not on disk yet: wait for it (commits complete in lsn order),
     // then look again, as the object may have changed meanwhile.
     OnodeRef found;
     auto find = [&] { found = index.find(o); };
     for (;;) {
+      const auto w0 = std::chrono::steady_clock::now();
       if (auto u = unwritten.find(o); u != unwritten.end()) {
         if (lost(o)) co_return -EIO;
         co_await written.wait_for(u->second + 1);
+        if (prof) ++g_read_prof.unwritten_waits, g_read_prof.unwritten_ns += since(w0);
       } else if (read_ready(find)) {
         break;
       } else {
         co_await index.read(find);
+        if (prof) ++g_read_prof.index_reads, g_read_prof.index_ns += since(w0);
       }
     }
     if (!found) co_return -ENOENT;
@@ -3862,6 +3920,7 @@ namespace {
 // locks the whole device. -errno on failure (-EBUSY if locked).
 int open_device(const std::string& path, bool create) {
   int flags = O_RDWR | O_DIRECT | O_CLOEXEC | (create ? O_CREAT : 0);
+  rt::Reactor::Blocking b(rt::IoKind::kRead);  // (a dead device may hang here already)
   int fd = ::open(path.c_str(), flags, 0600);
   return fd < 0 ? -errno : fd;
 }
@@ -3876,10 +3935,10 @@ int lock_range(int fd, uint64_t off, uint64_t len) {
 }
 
 bool read_block(int fd, uint64_t off, rt::AlignedBuf& b) {
-  return ::pread(fd, b.data(), kBlock, off) == ssize_t(kBlock);
+  return disk::pread(fd, b.data(), kBlock, off) == ssize_t(kBlock);
 }
 bool write_block(int fd, uint64_t off, const rt::AlignedBuf& b) {
-  return ::pwrite(fd, b.data(), kBlock, off) == ssize_t(kBlock);
+  return disk::pwrite(fd, b.data(), kBlock, off) == ssize_t(kBlock);
 }
 
 // A sign in the first block that something else has the device: a name for
@@ -3913,7 +3972,7 @@ Gap look_in_gap(int fd, uint64_t base) {
   constexpr uint64_t kGap = kNearCopy - kBlock;
   rt::AlignedBuf all(kGap);
   Gap g;
-  if (::pread(fd, all.data(), kGap, base + kBlock) == ssize_t(kGap) && all_zero(all.data(), kGap)) return g;
+  if (disk::pread(fd, all.data(), kGap, base + kBlock) == ssize_t(kGap) && all_zero(all.data(), kGap)) return g;
   for (uint64_t at = base + kBlock; at < base + kNearCopy; at += kBlock) {
     if (!read_block(fd, at, all)) g.unreadable.push_back(at);
     else if (!all_zero(all.data(), kBlock)) g.written.push_back(at);
@@ -4178,9 +4237,9 @@ int wipe_copies(int fd, uint64_t size, uint64_t end, const ShardTable& table) {
   // The gap is empty (look_in_gap()), and no first block of a shard is left.
   const rt::AlignedBuf start(kReserved);
   for (unsigned i = 0; i <= (table.region ? table.shards : 0); ++i)
-    if (::pwrite(fd, start.data(), kReserved, i ? table.base(i - 1) : 0) != ssize_t(kReserved))
+    if (disk::pwrite(fd, start.data(), kReserved, i ? table.base(i - 1) : 0) != ssize_t(kReserved))
       return errno ? -errno : -EIO;
-  return ::fsync(fd) < 0 ? -errno : 0;
+  return disk::fsync(fd) < 0 ? -errno : 0;
 }
 
 // The first last: until it is there a mount needs another good one.
@@ -4318,11 +4377,11 @@ int Store::restore_first(const std::string& path, const std::string& save, std::
   for (uint64_t a : clear)
     if (!write_block(fd, a, zero)) return fail(errno ? -errno : -EIO, "cannot clear the block at " + std::to_string(a));
   if (!clear.empty()) {
-    if (::fsync(fd) < 0) return fail(-errno, "cannot clear " + name_blocks(clear));
+    if (disk::fsync(fd) < 0) return fail(-errno, "cannot clear " + name_blocks(clear));
     done->push_back("cleared " + name_blocks(clear));
   }
   for (auto& w : todo) {
-    if (!write_block(fd, w.at, w.block) || ::fsync(fd) < 0)
+    if (!write_block(fd, w.at, w.block) || disk::fsync(fd) < 0)
       return fail(errno ? -errno : -EIO, "cannot write " + w.what + " at " + std::to_string(w.at));
     done->push_back("wrote " + w.what + " at " + std::to_string(w.at));
   }
@@ -4391,7 +4450,7 @@ rt::Task<int> Store::mkfs(const std::string& path, uint64_t size, StoreOptions o
   // The copies are what makes a store: none while it is being written, and
   // any one of them is enough once it is all on the disk.
   int rc = wipe_copies(fd, size, end, table);
-  auto flush = [&] { return ::fsync(fd) < 0 ? -errno : 0; };
+  auto flush = [&] { return disk::fsync(fd) < 0 ? -errno : 0; };
   sb->device_id = table.device_id;
   for (unsigned i = 0; i < table.shards && rc == 0; ++i) {
     sb->store_id = random_id();
@@ -4803,6 +4862,12 @@ rt::Task<void> Store::close() {
   impl_->shut();
 }
 
+rt::Task<bool> Store::probe() {
+  auto m = impl_;
+  rt::AlignedBuf b(kBlock);
+  co_return co_await m->pread_all(b.data(), kBlock, 0) == 0;
+}
+
 uint64_t Store::max_record() const { return impl_->max_record(); }
 rt::Mutex& Store::staged_turn() { return impl_->staged_turn; }
 
@@ -4821,6 +4886,7 @@ uint64_t Txn::record_bound() const {
   return n;
 }
 bool Store::has_room(const Need& n) const { return impl_->may_enter(n); }
+bool Store::commit_has_room(const Need& n) const { return impl_->have_room(n); }
 rt::Task<Need> Store::need(const Txn& txn) {
   Impl& m = *impl_;
   Need n;

@@ -38,7 +38,11 @@
 #include "osd/dropped.h"
 #include "osd/fence.h"
 #include "osd/full_state.h"
+#include "osd/health.h"
 #include "osd/held.h"
+#include "osd/helper.h"
+#include "osd/map_builder.h"
+#include "osd/map_store.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/mon_session.h"
 #include "osd/peers.h"
@@ -69,6 +73,10 @@ struct OsdConfig {
   std::string store_path;
   store::StoreOptions store_opts;
   int64_t data_cache_fixed = -1;  // bytes per core; -1: by osd_memory_target
+  std::vector<int> cpus;           // of the cores, if they are pinned
+  rt::Clock::duration log_wait = LogWait().limit;  // (another one: for tests)
+  std::function<void()> on_stop_short = {};  // for tests: instead of the abort
+  bool boot_without_room = false;  // in spite of a note (short_note.h)
   uint32_t cut_one_in = 0;        // Msgr2Server::set_cut_one_in (tests)
 };
 
@@ -92,6 +100,14 @@ struct OsdShared {
   // 0's reactor), CRUSH location. Returns 0 or -errno; *err explains.
   int start_mon(rt::Reactor& core0, std::string* err);
 
+  // Watches the cores and their I/O, from before the stores are opened.
+  void watch(std::vector<const rt::IoSign*> cores);
+  // What a HealthWatch needs of an OSD that has no monitor session yet.
+  static HealthWatch::Env watch_alone(CephContext* cct, int whoami);
+  // Before the monitor session goes.
+  void end_mon();
+  void clog(clog_type prio, const std::string& text);  // any thread
+
   // The core that owns a PG (the same on every OSD with as many cores).
   unsigned shard_of(spg_t pgid) const { return shard_of(pgid.pgid); }
   unsigned shard_of(pg_t pgid) const {
@@ -105,6 +121,13 @@ struct OsdShared {
   net::ClientBudget client_budget;
   std::vector<Osd*> shards;              // core i's Osd
   std::unique_ptr<MonSession> mon;       // thread-safe
+  std::unique_ptr<HealthWatch> health;   // thread-safe; none in tests
+  bool healthy() const { return !health || health->healthy(); }
+  bool may_boot() const { return !health || health->may_boot(); }
+  // For threads that are not cores: mon, while there is a session.
+  std::mutex mon_lock;
+  MonSession* mon_up = nullptr;
+  std::atomic<epoch_t> epoch{0};         // of core 0's map
   std::unique_ptr<ClassHost> classes;    // thread-safe
   HbStamps hb;                           // thread-safe
   net::InSessions sessions;              // our peers', thread-safe
@@ -140,6 +163,9 @@ struct OsdShared {
   // by the next report.
   // This is the epoch of the core's map then (0: none). See FullReport.
   std::atomic<epoch_t> was_full{0};
+  std::atomic<int> short_cores{0};  // whose store has a note that keeps the OSD down (short_note.h)
+  // Makes the maps, and frees old ones. (Last: it ends first.)
+  Helper helper;
 };
 
 class Osd {
@@ -158,6 +184,10 @@ class Osd {
   // On the core's reactor, after OsdShared::start_mon: our server and
   // peer connections.
   void start();
+  // Core 0, on its reactor, after every core's start() and before run(): if a
+  // stored map is damaged, the maps from there on, from the monitors. PGs may be
+  // at those epochs, so none is loaded without. Returns 0 or -errno.
+  rt::Task<int> refetch_maps(std::string* err);
   // On the core's reactor: load PGs, (core 0: boot, and accept on
   // listener), run until stop().
   void run(net::TcpListener* listener);
@@ -166,7 +196,11 @@ class Osd {
   // On the core's reactor: stop the PGs, close the store.
   rt::Task<void> stop();
   // Run fn on this core's reactor (any thread).
-  void post(std::function<void()> fn) { reactor_.post(std::move(fn)); }
+  // From another core: with the others it posts to this one in its round.
+  void post(std::function<void()> fn) { reactor_.post_batched(std::move(fn)); }
+  // Into this core's queue before returning (after what this thread's core
+  // has handed it).
+  void post_at_once(std::function<void()> fn) { reactor_.post(std::move(fn)); }
   unsigned shard() const { return shard_; }
 
   bool is_up() const { return up_; }
@@ -209,8 +243,9 @@ class Osd {
   // size (-E2BIG) or for want of space (-ENOSPC). It says so before it changes
   // anything. Only for a transaction that nothing else depends on.
   // need: what room_for_write() found it needs, if it was asked.
+  // peering: a PG log that finds no space waits for it (LogWait).
   void queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<void(int)> refused = {},
-                         const store::Need* need = nullptr);
+                         const store::Need* need = nullptr, bool peering = false);
   void want_pg_temp(pg_t pgid, const std::vector<int>& acting);
   void clear_want_pg_temp(pg_t pgid);
   void remove_pg(spg_t pgid);
@@ -264,8 +299,16 @@ class Osd {
   // Maps. Core 0 receives, stores and hands out every map; each core
   // applies them to its PGs (apply_maps) in order.
   void handle_mon_message(ceph::ref_t<Message> m);
+  // Core 0, a new session with the monitors: say again what they may not have got.
+  void on_mon_session();
   rt::Task<void> process_maps();
-  rt::Task<int> store_map(const OSDMap& m);
+  void ask_full(epoch_t e);
+  [[noreturn]] void no_map_stored(epoch_t first, epoch_t last, int r);
+  void hold_maps(ceph::ref_t<MOSDMap> m);
+  rt::Task<int> store_full(ceph::ref_t<MOSDMap> m, epoch_t newest, ceph::bufferlist ours);
+  // Core 0: there are maps up to e that we need. They are asked for until they are here.
+  void need_maps(epoch_t e);
+  void catch_up();
   struct UpState {
     bool up = false;
     epoch_t up_epoch = 0;
@@ -306,6 +349,8 @@ class Osd {
   // Run fn once our map reaches epoch e. op, conn: a client's op that fn runs.
   void wait_for_map(epoch_t e, std::function<void()> fn, ceph::ref_t<MOSDOp> op = nullptr,
                     std::shared_ptr<net::Msgr2Conn> conn = nullptr);
+  // Any core: there is a map e, or will be; see to it that we get it.
+  void want_map(epoch_t e);
 
   // Messages. handle_message runs on the connection's core and passes
   // the message to the core of its PG (or core 0), where
@@ -385,11 +430,38 @@ class Osd {
   std::map<epoch_t, OSDMapRef> maps_;  // recent maps (also kept in the store)
   std::deque<ceph::ref_t<MOSDMap>> map_queue_;
   bool map_busy_ = false;
+  bool map_helping_ = false;      // the helper has a message of ours
+  std::unique_ptr<MapStore> map_store_;  // core 0
+  MapBuilder builder_;            // core 0; used on the helper
+  epoch_t want_full_ = 0;         // asked for: no incremental is used for it
+  uint64_t full_asked_ = 0;
+  // Maps that came while we wait for that one, for after it; past so many bytes
+  // they are dropped, and asked for again.
+  std::deque<ceph::ref_t<MOSDMap>> maps_held_;
+  uint64_t maps_held_bytes_ = 0, maps_held_max_ = 32 << 20;
+  epoch_t maps_needed_ = 0;       // see need_maps()
+  bool maps_lost_ = false;        // the monitors sent maps after ours that we do not have
+  bool maps_timer_ = false;
+  int maps_tries_ = 0;            // without a new map
+  std::optional<epoch_t> maps_asked_from_;  // the last time that they were to send again
+  rt::Clock::duration map_retry_ = std::chrono::seconds(5);
+  epoch_t their_full_ = 0;        // asked for, to be stored: see store_full()
+  epoch_t refetch_from_ = 0, refetch_to_ = 0;  // see refetch_maps(); 0: nothing is damaged
+  rt::Clock::duration refetch_timeout_ = std::chrono::seconds(60);  // without a new map
   epoch_t trim_lower_bound_ = 1;
   BootState boot_;        // core 0
   BootRetry boot_retry_;  // core 0
   bool up_ = false;
   bool stopping_ = false;
+  // A transaction of a PG on its way to the store.
+  struct PgTxn;
+  void txn_done(PgTxn& t, int r);
+  LogWait log_wait(spg_t pgid, std::optional<store::Need>* need);
+  // No room for its log, for too long: stops the OSD.
+  rt::Task<void> stop_short(spg_t pgid, std::optional<store::Need> need);
+  rt::Task<void> room_loop();  // while a note of that holds (short_note.h)
+  bool short_ = false;         // it did when we started
+  bool may_boot() const;       // core 0: the disk answers, and there is room
   epoch_t up_epoch_ = 0;
   std::map<pg_t, rt::Clock::time_point> mixed_reported_;  // when last
   epoch_t last_pg_create_epoch_ = 0;
@@ -400,6 +472,7 @@ class Osd {
   rt::Task<void> snap_trim_loop();
   rt::Task<void> scrub_sched_loop();
   rt::Task<bool> trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim);
+  std::map<spg_t, rt::Clock::time_point> trim_later_;  // held up by damaged objects, until then
   uint64_t trim_tid_ = 0;
 
   std::map<spg_t, std::unique_ptr<PG>> pgs_;
@@ -427,6 +500,7 @@ class Osd {
   std::map<spg_t, HeldOps<hobject_t, HeldOp>> held_;
   ClientBackoffs backoffs_;
   RecoveryLoops<std::pair<spg_t, hobject_t>> recovery_loops_;  // recover_held()
+  RecoveryTurns recovery_turns_;
   std::set<spg_t> release_pgs_;  // to look at in the posted function
   std::set<std::pair<spg_t, hobject_t>> release_objects_;
   bool release_posted_ = false;
