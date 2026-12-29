@@ -49,6 +49,7 @@
 #include "osd/pg.h"
 #include "osd/pg_commits.h"
 #include "osd/push.h"
+#include "osd/room_line.h"
 #include "rt/reactor.h"
 #include "rt/sync.h"
 #include "store/memory_target.h"
@@ -220,6 +221,7 @@ class Osd {
   // Heartbeat peers for owner (a PG): kept by core 0.
   void set_hb_peers(uint64_t owner, std::set<int> peers);
   store::Store& store() { return *store_; }
+  RoomLine& room_line() { return room_line_; }
   PiecesTurn& pieces_turn() { return pieces_turn_; }  // for store_pieces()
   // The room this core's store has for one PG's writes, for a repop's reply.
   // *behind_log: a PG log is written or waits, so it may be more soon.
@@ -334,6 +336,10 @@ class Osd {
   void send_full_state(double used, bool room, nvosd::FullReport* report);
   // Whether this core's store has room for usual writes. If not, the OSD is full.
   bool has_usual_room() const;
+  // Says once, and again when it has become much worse, that the PGs take a large part of the store.
+  void say_room_lost();
+  double room_end_said_ = 1;
+  bool shares_said_ = false;  // that a PG log waits for more than the store holds
   Promises<spg_t> promises_;
   void say_full();  // the clients wait for the map to show it: OsdShared::was_full
   rt::Task<void> memory_loop();
@@ -436,6 +442,7 @@ class Osd {
   MonSession* mon_ = nullptr;  // sh_.mon
   std::unique_ptr<net::Msgr2Server> server_;
   std::unique_ptr<store::Store> store_;
+  RoomLine room_line_;  // what waits for room in this core's store
   PiecesTurn pieces_turn_;
   std::unique_ptr<Peers> peers_;
   OSDMapRef map_;
