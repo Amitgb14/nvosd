@@ -26,6 +26,7 @@
 #include "net/fanout.h"
 #include "osd/op_caps.h"
 #include "osd/osd.h"
+#include "osd/purge.h"
 #include "osd/short_note.h"
 #include "rt/reactor.h"
 #include "store/store.h"
@@ -121,6 +122,9 @@ struct OsdTest {
   static size_t tries(Osd& o) { return o.recovery_turns_.tries(); }
   static size_t turns_waiting(Osd& o) { return o.recovery_turns_.waiting(); }
   static net::Msgr2Server& server(Osd& o) { return *o.server_; }
+  static rt::Task<void> purge(Osd& o, int64_t pool) { return o.purge_pool(pool); }
+  static rt::Task<int> store_full(Osd& o, epoch_t e, ceph::bufferlist b) { return o.store_full(nullptr, e, std::move(b)); }
+  static bool stores_our_maps(Osd& o) { return o.builder_.checking(); }
   static void message(Osd& o, std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
     o.handle_message(std::move(c), std::move(m));
   }
@@ -1810,6 +1814,137 @@ TEST_P(RemovalFullTest, GoesThrough) {
   g_ctx->_conf.set_val_or_die("osd_target_transaction_size", "30");
 }
 
+// What is left of a deleted pool fills the store to the brim, as with a build that let it:
+// it goes at the start, which nobody else could make room for. Another pool's objects stay.
+class PurgeFullTest : public RemovalTest, public ::testing::WithParamInterface<std::pair<int, int>> {};
+INSTANTIATE_TEST_SUITE_P(BatchAndLargest, PurgeFullTest,
+                         ::testing::Values(std::pair(30, 256 << 10), std::pair(1000, 256 << 10), std::pair(30, 4096),
+                                           std::pair(1000, 4096)));
+TEST_P(PurgeFullTest, GoesThrough) {
+  g_ctx->_conf.set_val_or_die("osd_target_transaction_size", std::to_string(GetParam().first));
+  run([&]() -> rt::Task<void> {
+    auto& s = osd->store();
+    const int64_t gone_pool = 77;
+    auto name = [](int n, int64_t pool) {
+      return hobject_t(object_t("o" + std::to_string(n)), "", CEPH_NOSNAP, n * 7919 * 65537u, pool, "");
+    };
+    int n = 0, others = 0;
+    for (; others < 20; ++others) {
+      store::Txn t;
+      t.touch(ghobject_t(name(others, others % 2 ? gone_pool - 1 : gone_pool + 1)));
+      EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+    }
+    for (int size : {256 << 10, 32 << 10, 4096, 100})
+      for (; size <= GetParam().second; ++n) {
+        ceph::bufferlist v;
+        v.append(std::string(size, 'v'));
+        store::Txn t;
+        if (n % 2) t.write(ghobject_t(name(n, gone_pool)), 0, v);
+        else t.omap_setkeys(ghobject_t(name(n, gone_pool)), {{"k", v}});
+        if (co_await s.commit(std::move(t)) != 0) break;
+      }
+    EXPECT_GT(s.fullness(), 0.97);
+    co_await OsdTest::purge(*osd, gone_pool);
+    int left = 0, kept = 0;
+    hobject_t next;
+    for (auto& o : s.list_range(hobject_t(), hobject_t::get_max(), 1000000, &next)) {
+      left += o.pool == gone_pool;
+      kept += o.pool == gone_pool - 1 || o.pool == gone_pool + 1;
+    }
+    EXPECT_EQ(left, 0) << "of " << n;
+    EXPECT_EQ(kept, others);
+    EXPECT_LT(s.fullness(), 0.3);
+  });
+  g_ctx->_conf.set_val_or_die("osd_target_transaction_size", "30");
+}
+
+// Commits find no room although it looked as if there were: fewer at once, down to one. If not
+// even one goes, again later, until there is room; or the OSD stops, or the store fails.
+struct RefusingStore {
+  store::Store& s;
+  std::function<int(size_t)> refuses;  // of so many objects: 0 or -errno
+  std::vector<size_t> tried = {};
+  size_t listed = 0;
+  bool has_room(const store::Need& n) const { return s.has_room(n); }
+  rt::Task<std::vector<hobject_t>> list(hobject_t b, hobject_t e, uint32_t max, hobject_t* next) {
+    auto v = co_await s.list(b, e, max, next);
+    listed = v.size();
+    co_return v;
+  }
+  rt::Task<int> commit(store::Txn t) {
+    tried.push_back(listed);
+    if (int r = refuses(listed); r < 0) co_return r;
+    co_return co_await s.commit(std::move(t));
+  }
+};
+TEST_F(RemovalTest, APurgeWithoutRoom) {
+  run([&]() -> rt::Task<void> {
+    auto& s = osd->store();
+    const hobject_t begin(object_t(), "", 0, 0, 77, ""), end(object_t(), "", 0, 0, 78, "");
+    auto make = [&](int n) -> rt::Task<void> {
+      store::Txn t;
+      for (int i = 0; i < n; ++i)
+        t.touch(ghobject_t(hobject_t(object_t("o" + std::to_string(i)), "", CEPH_NOSNAP, i * 7919, 77, "")));
+      EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+    };
+    int slept = 0, said = 0;
+    bool stop = false;
+    Purge how;
+    how.most = 8;
+    how.stopping = [&] { return stop; };
+    how.sleep = [&](std::chrono::milliseconds d) -> rt::Task<void> {
+      EXPECT_EQ(d, how.pause);
+      ++slept;
+      co_return;
+    };
+    how.say = [&](const std::string&) { ++said; };
+    using Sizes = std::vector<size_t>;
+    uint64_t removed = 0;
+    {  // nothing to do
+      RefusingStore none{s, [](size_t) { return -EIO; }};
+      EXPECT_EQ(co_await purge(none, begin, end, how, &removed), 0);
+      EXPECT_EQ(none.tried, Sizes());
+    }
+    {  // room for 3 at most, then for all: it takes more again
+      co_await make(20);
+      int n = 0;
+      RefusingStore some{s, [&](size_t k) { return ++n < 5 && k > 3 ? -ENOSPC : 0; }};
+      EXPECT_EQ(co_await purge(some, begin, end, how, &removed), 0);
+      EXPECT_EQ(some.tried, (Sizes{8, 4, 2, 4, 2, 4, 8, 4}));
+      EXPECT_EQ(removed, 20u);
+      EXPECT_EQ(slept, 0);
+      EXPECT_EQ(said, 0);
+    }
+    {  // not even for one, for a while: said once
+      co_await make(3);
+      removed = 0;
+      RefusingStore late{s, [&](size_t) { return slept < 5 ? -ENOSPC : 0; }};
+      EXPECT_EQ(co_await purge(late, begin, end, how, &removed), 0);
+      EXPECT_EQ(removed, 3u);
+      EXPECT_EQ(slept, 5);
+      EXPECT_EQ(said, 1);
+    }
+    {  // the OSD stops meanwhile
+      co_await make(3);
+      removed = 0;
+      how.sleep = [&](std::chrono::milliseconds) -> rt::Task<void> {
+        stop = true;
+        co_return;
+      };
+      RefusingStore never{s, [](size_t) { return -ENOSPC; }};
+      EXPECT_EQ(co_await purge(never, begin, end, how, &removed), 0);
+      EXPECT_EQ(never.tried, (Sizes{3, 1}));
+      EXPECT_EQ(removed, 0u);
+      stop = false;
+    }
+    {  // another error ends it
+      RefusingStore broken{s, [](size_t) { return -EIO; }};
+      EXPECT_EQ(co_await purge(broken, begin, end, how, &removed), -EIO);
+      EXPECT_EQ(broken.tried, (Sizes{3}));
+    }
+  });
+}
+
 // With osd_debug_no_purge_strays nobody is told anything, however often it says
 // that it has a copy. Without it, from the next time that the PG gets clean.
 TEST_F(RemovalTest, NoOrderIfStraysAreToStay) {
@@ -1954,6 +2089,52 @@ TEST_F(LogRoomTest, ANewIntervalEndsTheRemoval) {
     EXPECT_FALSE(removing()) << state();
     EXPECT_EQ(entries_in_memory(), 1000u);
     EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 1000; })) << entries_on_disk() << " " << state();
+  });
+}
+
+// #166: a log waits, and then there is room for it. A full osdmap that is due just then is put
+// off: the log has 2 minutes, the map can go in at any time.
+TEST_F(LogRoomTest, AFullMapLeavesALogItsRoom) {
+  run([&]() -> rt::Task<void> {
+    change_and_apply({1, 0}, 1);
+    log_from_primary(50);
+    EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 50; })) << state();
+    const int n = co_await fill();
+    change_and_apply({1}, 1);
+    change_and_apply({1, 0}, 1);
+    log_from_primary(1000);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::log_waits(*osd); })) << state();
+    EXPECT_TRUE(OsdTest::stores_our_maps(*osd));
+    // Room comes, 1 MiB at a time, and each time a map is due that is larger than that.
+    ceph::bufferlist map;
+    map.append(std::string(3 << 20, 'm'));
+    int stored = 0, waited = 0;
+    epoch_t e = 1000;
+    for (int i = 0; i < n && entries_on_disk() != 1000; ++i) {
+      store::Txn t;
+      t.remove(ghobject_t(mine(i)));
+      EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+      co_await osd->store().checkpoint();
+      if (OsdTest::log_waits(*osd)) {
+        ++waited;
+        const int r = co_await OsdTest::store_full(*osd, ++e, map);
+        EXPECT_GE(r, 0);
+        stored += r;
+      }
+      co_await r.sleep_for(120ms);
+    }
+    EXPECT_GT(waited, 1) << "this tests nothing";
+    EXPECT_EQ(stored, 0) << "maps took the room that the log waits for";
+    EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 1000; }, 20s)) << entries_on_disk() << " " << state();
+    EXPECT_TRUE(co_await until([&] { return !OsdTest::log_waits(*osd); }));
+    // The next time it goes in.
+    for (int i = 0; i < n; ++i) {
+      store::Txn t;
+      t.remove(ghobject_t(mine(i)));
+      EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+    }
+    co_await osd->store().checkpoint();
+    EXPECT_EQ(co_await OsdTest::store_full(*osd, ++e, map), 1);
   });
 }
 

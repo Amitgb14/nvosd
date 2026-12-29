@@ -713,20 +713,37 @@ TEST_P(LogsInLineTest, DoNotCountInFull) {
       if (!fresh) { EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), Staged{meta(p), kGuard}), 0); }
     }
     uint64_t most = 0, in_line = 0;
-    int left = kLogs, steps = 0;
+    int left = kLogs, steps = 0, counted = 0;
+    // All stand in line, behind us, until each has read what it replaces: up to then it counts in
+    // full, and on a busy machine the first could be written before that.
+    co_await s->staged_turn().lock();
     for (int p = 0; p < kLogs; ++p)
       rt::spawn_fn([&, p]() -> rt::Task<void> {
         Staged how{meta(p), kGuard};
         how.try_whole = false;
+        how.counts = [&] { ++counted; };
         how.after_commit = [&] {
-          // (For some ms, until each has read what it replaces, all count in full.)
-          if (left < kLogs) most = std::max(most, s->staged_left());
+          most = std::max(most, s->staged_left());
           if (left == kLogs - 1 && !steps++) in_line = s->staged_left();
           return true;
         };
         EXPECT_EQ(co_await store::commit_staged(*s, log_txn(kEntries, 0, 0, "new", 1, meta(p)), how), 0);
         --left;
       });
+    // Fresh, each adds 2/3 of its own, and the largest takes 1/3 besides: 17/3 of one, and 18/3
+    // while one of them counts in full. Else 1, and 2.
+    const uint64_t settled = fresh ? one[0] * 35 / 6 : one[0] * 3 / 2;
+    const auto give_up = rt::Clock::now() + std::chrono::seconds(30);
+    uint64_t least = UINT64_MAX;
+    while ((counted < kLogs || s->staged_left() > settled) && rt::Clock::now() < give_up) {
+      if (counted == kLogs) least = std::min(least, s->staged_left());
+      co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+    }
+    EXPECT_EQ(counted, kLogs);
+    EXPECT_LE(s->staged_left(), settled) << "in line they count in full";
+    EXPECT_GE(least, s->staged_left()) << "less was kept before they had read it";
+    EXPECT_EQ(left, kLogs);
+    s->staged_turn().unlock();
     while (left) co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
     // One is written, and counts in full; six are in line. Two thirds of a new log stay.
     if (fresh) {
