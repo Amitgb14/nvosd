@@ -224,10 +224,10 @@ class Osd {
   // The room this core's store has for one PG's writes, for a repop's reply.
   // *behind_log: a PG log is written or waits, so it may be more soon.
   int32_t room_result(spg_t pgid, bool* behind_log = nullptr);
-  // A PG log is written or waits, or has just been: the store may look full because of it.
-  bool log_here() const {
-    return store_->staged_left() > 0 || pg_commits_.short_of_room() || store_->log_settles();
-  }
+  // A PG log is written in this core's store, or waits for room there.
+  bool log_needs_room() const { return store_->staged_left() > 0 || pg_commits_.short_of_room(); }
+  // Or has just been: the store may look full because of it.
+  bool log_here() const { return log_needs_room() || store_->log_settles(); }
   // The bytes that everything but those writes leaves free in this core's store: our
   // own clients' and what recovery and repair bring. With what PG logs take that are written
   // or wait. quick: or some more.

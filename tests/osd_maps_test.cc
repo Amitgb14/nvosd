@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <random>
@@ -1568,6 +1569,80 @@ TEST_F(MonitoredTest, StoresTheMonitorsFullMapWhileTheCheckIsOff) {
     EXPECT_LT(OsdTest::maps(*osd).chain(), MapStore::kOverdue);
     EXPECT_GT(OsdTest::maps(*osd).fulls().back(), f);
     co_await end();
+  });
+}
+
+// While a PG log takes or needs core 0's room no full map is stored, nor asked for, and the
+// incrementals go on. The first map after that brings it. Ours, or the monitors' own.
+class FullMapBesideALog : public MonitoredTest, public ::testing::WithParamInterface<bool> {};
+INSTANTIATE_TEST_SUITE_P(Theirs, FullMapBesideALog, ::testing::Bool());
+TEST_P(FullMapBesideALog, IsPutOff) {
+  const bool theirs = GetParam();
+  go([&]() -> rt::Task<void> {
+    Mon mon(200);
+    mon.steps(9);
+    std::string err;
+    EXPECT_EQ(co_await start_with(mon, &err), 0) << err;
+    subscribe();
+    EXPECT_TRUE(co_await reaches(10));
+    // A map whose CRC we cannot make turns the check off: then theirs are asked for.
+    auto more = [&](int k) -> rt::Task<void> {
+      while (k--) {
+        if (theirs) {
+          OSDMap::Incremental i(mon.newest() + 1);
+          i.fsid = mon.now->get_fsid();
+          i.new_up_thru[1] = i.epoch;
+          mon.add(i, kFeatures & ~uint64_t(CEPH_FEATURE_SERVER_REEF), kFeatures & ~uint64_t(CEPH_FEATURE_SERVER_TENTACLE));
+          sim->check();
+        } else {
+          sim->step();
+        }
+        EXPECT_TRUE(co_await reaches(mon.newest()));
+      }
+      co_await r.sleep_for(30ms);
+    };
+    co_await more(1);
+    EXPECT_EQ(OsdTest::builder(*osd).checking(), !theirs);
+    auto& maps = OsdTest::maps(*osd);
+    const auto asked = sim->fulls_asked.size();
+    const auto fulls = maps.fulls();
+    {
+      store::Store::StagedLeft log(OsdTest::store(*osd));
+      log.set(1 << 20);
+      co_await more(MapStore::kDue + 2 * MapStore::kAgain);
+      EXPECT_TRUE(maps.full_due());
+      EXPECT_EQ(maps.fulls(), fulls);
+      EXPECT_EQ(sim->fulls_asked.size(), asked);
+    }
+    if (theirs) {
+      // The log comes when theirs is on its way, or while the helper looks at it: then it is
+      // asked for again with the next map after the log, not kAgain maps later.
+      for (bool helping : {false, true}) {
+        store::Store::StagedLeft log(OsdTest::store(*osd));
+        std::promise<void> go_on;
+        if (helping) sim->garble = [&](auto&) { shared->helper.post([&] { go_on.get_future().wait(); }); };
+        else sim->garble = [&](auto&) { log.set(1 << 20); };
+        const auto before = sim->fulls_asked.size();
+        co_await more(1);
+        EXPECT_EQ(sim->fulls_asked.size(), before + 1);
+        if (helping) {
+          EXPECT_TRUE(OsdTest::helping(*osd));
+          log.set(1 << 20);
+          go_on.set_value();
+          EXPECT_TRUE(co_await until([&] { return !OsdTest::busy(*osd); }));
+        }
+        EXPECT_EQ(maps.fulls(), fulls);
+        EXPECT_TRUE(maps.full_due());
+        sim->garble = {};
+      }
+    }
+    co_await more(1);
+    EXPECT_GT(maps.fulls().size(), fulls.size());
+    EXPECT_FALSE(maps.full_due());
+    co_await end();
+    auto s = co_await open();
+    co_await check(*s, mon, mon.newest(), 11);
+    co_await s->close();
   });
 }
 

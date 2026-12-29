@@ -91,6 +91,11 @@ struct OsdTest {
   static size_t turns_waiting(Osd& o) { return o.recovery_turns_.waiting(); }
   static net::Msgr2Server& server(Osd& o) { return *o.server_; }
   static rt::Task<void> purge(Osd& o, int64_t pool) { return o.purge_pool(pool); }
+  static rt::Task<int> store_full(Osd& o, epoch_t e, ceph::bufferlist b) { return o.store_full(nullptr, e, std::move(b)); }
+  static bool stores_our_maps(Osd& o) { return o.builder_.checking(); }
+  static void message(Osd& o, std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
+    o.handle_message(std::move(c), std::move(m));
+  }
 };
 
 namespace {
@@ -1096,6 +1101,52 @@ TEST_F(LogRoomTest, ANewIntervalEndsTheRemoval) {
     EXPECT_FALSE(removing()) << state();
     EXPECT_EQ(entries_in_memory(), 1000u);
     EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 1000; })) << entries_on_disk() << " " << state();
+  });
+}
+
+// #166: a log waits, and then there is room for it. A full osdmap that is due just then is put
+// off: the log has 2 minutes, the map can go in at any time.
+TEST_F(LogRoomTest, AFullMapLeavesALogItsRoom) {
+  run([&]() -> rt::Task<void> {
+    change_and_apply({1, 0}, 1);
+    log_from_primary(50);
+    EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 50; })) << state();
+    const int n = co_await fill();
+    change_and_apply({1}, 1);
+    change_and_apply({1, 0}, 1);
+    log_from_primary(1000);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::log_waits(*osd); })) << state();
+    EXPECT_TRUE(OsdTest::stores_our_maps(*osd));
+    // Room comes, 1 MiB at a time, and each time a map is due that is larger than that.
+    ceph::bufferlist map;
+    map.append(std::string(3 << 20, 'm'));
+    int stored = 0, waited = 0;
+    epoch_t e = 1000;
+    for (int i = 0; i < n && entries_on_disk() != 1000; ++i) {
+      store::Txn t;
+      t.remove(ghobject_t(mine(i)));
+      EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+      co_await osd->store().checkpoint();
+      if (OsdTest::log_waits(*osd)) {
+        ++waited;
+        const int r = co_await OsdTest::store_full(*osd, ++e, map);
+        EXPECT_GE(r, 0);
+        stored += r;
+      }
+      co_await r.sleep_for(120ms);
+    }
+    EXPECT_GT(waited, 1) << "this tests nothing";
+    EXPECT_EQ(stored, 0) << "maps took the room that the log waits for";
+    EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 1000; }, 20s)) << entries_on_disk() << " " << state();
+    EXPECT_TRUE(co_await until([&] { return !OsdTest::log_waits(*osd); }));
+    // The next time it goes in.
+    for (int i = 0; i < n; ++i) {
+      store::Txn t;
+      t.remove(ghobject_t(mine(i)));
+      EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+    }
+    co_await osd->store().checkpoint();
+    EXPECT_EQ(co_await OsdTest::store_full(*osd, ++e, map), 1);
   });
 }
 

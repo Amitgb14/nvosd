@@ -651,7 +651,9 @@ from the epoch each had when it stopped. A map is stored before any PG sees it.
   by one if they do not fit together. A full map with no
   room is put off; after 250 epochs without one it goes in pieces into the last of
   the room, if that leaves enough for the next 80 epochs (then older maps can
-  go), tried again when there are 10 more. Without room for an incremental, maps older than 80 epochs go
+  go), tried again when there are 10 more. It is also put off while a PG log is written
+  in core 0's store or waits for room there: the next map brings it once the log is in.
+  Without room for an incremental, maps older than 80 epochs go
   first. If that is not enough, the OSD stops and says why. The number of
   incrementals since the last full map has no limit: all OSDs would reach it at
   about the same time. A start with a long chain takes longer.

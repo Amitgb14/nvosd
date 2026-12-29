@@ -555,6 +555,8 @@ void Osd::no_map_stored(epoch_t first, epoch_t last, int r) {
 // A full map is due. While maps are not compared with the monitors' CRC, ours may lack
 // what we cannot decode, and later builds would start from it: then theirs is asked
 // for, and stored when it comes (in m). Ours only if theirs does not come for long.
+// Put off while a PG log needs this core's room: the log has 2 minutes for it, and then
+// the OSD stops. The next map comes here again.
 rt::Task<int> Osd::store_full(ceph::ref_t<MOSDMap> m, epoch_t newest, ceph::bufferlist ours) {
   if (m) {
     const epoch_t e = their_full_;
@@ -563,8 +565,13 @@ rt::Task<int> Osd::store_full(ceph::ref_t<MOSDMap> m, epoch_t newest, ceph::buff
     co_await sh_.helper.run([&] { good = MapBuilder::good(m->maps.at(e), e); });
     map_helping_ = false;
     if (stopping_ || !good || e > epoch() || !map_store_->full_due()) co_return 0;
+    if (log_needs_room()) {
+      their_full_ = 0;  // asked for again once the log is in
+      co_return 0;
+    }
     co_return co_await map_store_->put_full(e, m->maps.at(e));
   }
+  if (log_needs_room()) co_return 0;
   if (builder_.checking() || map_store_->chain() >= MapStore::kOverdue) {
     their_full_ = 0;
     co_return co_await map_store_->put_full(newest, std::move(ours));
