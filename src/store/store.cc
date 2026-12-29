@@ -939,8 +939,19 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     progress.advance(UINT64_MAX);
   }
 
-  rt::Task<int> pwrite_all(const char* buf, size_t len, uint64_t off) {
+  using Write = StoreOptions::Write;
+  // For tests: the first n bytes of a write, and then what was there before.
+  rt::Task<int> cut_short(const char* buf, size_t len, uint64_t off, size_t n) {
+    if (n == 0) co_return 0;
+    rt::AlignedBuf b(len, rt::AlignedBuf::Uninit{});
+    if (co_await r.pread(fd, b.data(), len, base + off) != long(len)) co_return -EIO;
+    std::memcpy(b.data(), buf, n);
+    co_return co_await r.pwrite(fd, b.data(), len, base + off) == long(len) ? 0 : -EIO;
+  }
+  rt::Task<int> pwrite_all(const char* buf, size_t len, uint64_t off, Write what) {
     if (!*alive) co_return -EBADF;  // (the file may be another's by now)
+    if (opts.cut_write)
+      if (const size_t n = opts.cut_write(what, len); n < len) co_return co_await cut_short(buf, len, off, n);
     long res = co_await r.pwrite(fd, buf, len, base + off);
     co_return res == long(len) ? 0 : (res < 0 ? int(res) : -EIO);
   }
@@ -948,6 +959,13 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     if (!*alive) co_return -EBADF;
     size_t len = 0;
     for (auto& i : v) len += i.iov_len;
+    if (opts.cut_write)
+      if (const size_t n = opts.cut_write(Write::kCommit, len); n < len) {
+        rt::AlignedBuf b(len, rt::AlignedBuf::Uninit{});
+        size_t at = 0;
+        for (auto& i : v) std::memcpy(b.data() + std::exchange(at, at + i.iov_len), i.iov_base, i.iov_len);
+        co_return co_await cut_short(b.data(), len, off, n);
+      }
     long res = co_await r.pwritev(fd, v.data(), int(v.size()), base + off);
     co_return res == long(len) ? 0 : (res < 0 ? int(res) : -EIO);
   }
@@ -1397,14 +1415,14 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
           len += todo[j++].buf.size();
         int rc;
         if (j == i + 1) {
-          rc = co_await paced_write(todo[i].buf.data(), len, todo[i].off);
+          rc = co_await paced_write(todo[i].buf.data(), len, todo[i].off, Write::kPages);
         } else {
           rt::AlignedBuf b(len, rt::AlignedBuf::Uninit{});
           for (uint64_t at = 0; size_t k : std::views::iota(i, j)) {
             std::memcpy(b.data() + at, todo[k].buf.data(), todo[k].buf.size());
             at += todo[k].buf.size();
           }
-          rc = co_await paced_write(b.data(), len, todo[i].off);
+          rc = co_await paced_write(b.data(), len, todo[i].off, Write::kPages);
         }
         if (rc < 0) co_return rc;
         i = j;
@@ -1417,9 +1435,10 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   }
   // A checkpoint's write: at opts.ckpt_write_mbps, or faster the fuller the
   // log (up to 4x).
-  rt::Task<int> paced_write(const char* buf, size_t n, uint64_t off) {
+  rt::Task<int> paced_write(const char* buf, size_t n, uint64_t off, Write what) {
+    while (opts.hold_ckpt && !failed && opts.hold_ckpt()) co_await r.sleep_for(std::chrono::microseconds(100));
     auto t0 = rt::Clock::now();
-    int rc = co_await pwrite_all(buf, n, off);
+    int rc = co_await pwrite_all(buf, n, off, what);
     ckpt_bytes += n;
     if (rc == 0 && opts.ckpt_write_mbps) {
       double mbps = opts.ckpt_write_mbps * (1 + 3 * ckpt_urgency());
@@ -1481,7 +1500,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         }
         bits_crc[slot][first + i] = crc(p, kBlock);
       }
-      if (int rc = co_await paced_write(b.data(), b.size(), bits_off(slot) + uint64_t(first) * kBlock); rc < 0)
+      if (int rc = co_await paced_write(b.data(), b.size(), bits_off(slot) + uint64_t(first) * kBlock, Write::kBits); rc < 0)
         co_return rc;
     }
     co_return 0;
@@ -2159,7 +2178,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     std::memcpy(b.data(), &len, 4);
     std::memcpy(b.data() + 4, &c, 4);
     ckpt_bytes += total;
-    co_return co_await pwrite_all(b.data(), total, sb.ckpt_off[slot]);
+    co_return co_await pwrite_all(b.data(), total, sb.ckpt_off[slot], Write::kHead);
   }
   // Collections are in the header: how many bytes there is room for.
   bool colls_fit(uint64_t more) const {
@@ -2310,7 +2329,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
             if (rc < 0) break;
             char* p = b.data() + uint64_t(run.first) * kBlock;
             if (runs->size() > 1) checksum_part(x, run.first, run.n, p, good, run.sums);
-            rc = co_await s->pwrite_all(p, uint64_t(run.n) * kBlock, run.to);
+            rc = co_await s->pwrite_all(p, uint64_t(run.n) * kBlock, run.to, Write::kInline);
           }
           if (rc < 0) *e = rc;
           g->done();
@@ -4571,7 +4590,7 @@ static rt::Task<int> mkfs_region(int fd, uint64_t base, const Superblock& sb, St
   if (rc == 0) {
     // Invalidate slot B (an old checkpoint of a previous store).
     rt::AlignedBuf zero(kBlock);
-    rc = co_await impl->pwrite_all(zero.data(), kBlock, sb.ckpt_off[1]);
+    rc = co_await impl->pwrite_all(zero.data(), kBlock, sb.ckpt_off[1], StoreOptions::Write::kHead);
   }
   impl->fd = -1;  // the caller's
   co_return rc;
@@ -4727,7 +4746,7 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
     // that one would mount the store as it was.
     rt::AlignedBuf zero(kBlock);
     std::memset(zero.data(), 0, kBlock);
-    int rc = co_await m.pwrite_all(zero.data(), kBlock, m.sb.ckpt_off[1 - m.ckpt_slot]);
+    int rc = co_await m.pwrite_all(zero.data(), kBlock, m.sb.ckpt_off[1 - m.ckpt_slot], StoreOptions::Write::kHead);
     if (rc == 0 && opts.durability == Durability::kFlush) rc = co_await m.device_flush();
     if (rc < 0) m.fail_store(std::string("the older checkpoint: ") + std::strerror(-rc));
   }

@@ -96,6 +96,14 @@ struct StoreOptions {
   // For tests: this read of the disk while the store is opened (0: the first)
   // returns bad data, once. -1: none.
   int64_t bad_read_at_open = -1;
+  // For tests: called before each write of the store, but for repairs, with what
+  // it is and its size: so many bytes of it get to the disk. Fewer, as at a power
+  // cut: the store is not told.
+  enum class Write { kCommit, kInline, kPages, kBits, kHead };  // (all but the first: a checkpoint's)
+  std::function<uint64_t(Write, uint64_t)> cut_write = {};
+  // For tests: asked before each write of a checkpoint's pages and bitmap, which
+  // waits as long as this is true. So a test does not depend on the disk's speed.
+  std::function<bool()> hold_ckpt = {};
   // Let other threads read the index while holding Store::share_index():
   // the store's thread then takes it exclusively whenever it changes the
   // index (applying a commit, moving inline data at a checkpoint). Off:
