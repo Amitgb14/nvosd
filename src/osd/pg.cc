@@ -497,8 +497,11 @@ void PG::clear_want_pg_temp() { osd_.clear_want_pg_temp(pgid_.pgid); }
 
 void PG::publish_stats_to_osd() {
   if (!ps_.is_primary()) return;
+  const bool degraded = ps_.is_degraded();
   if (auto s = ps_.prepare_stats_for_publish(pg_stats_, object_stat_collection_t()))
     pg_stats_ = std::move(s);
+  // This is where it becomes degraded, with no new map: norebalance holds it no more.
+  if (ps_.is_degraded() != degraded) gate_.look_again();
 }
 
 void PG::on_change(ObjectStore::Transaction&) {
@@ -1072,6 +1075,17 @@ bool PG::is_missing_anywhere(const hobject_t& oid) const {
     if (it != ps_.get_peer_missing().end() && it->second.is_missing(oid)) return true;
   }
   return false;
+}
+
+bool PG::can_trim() const {
+  if (!ps_.is_primary() || !ps_.is_active() || !ps_.is_clean()) return false;
+  if (ps_.get_pg_log().get_missing().num_missing()) return false;
+  for (auto& s : ps_.get_acting_recovery_backfill()) {
+    if (s == whoami_) continue;
+    auto it = ps_.get_peer_missing().find(s);
+    if (it != ps_.get_peer_missing().end() && it->second.num_missing()) return false;
+  }
+  return true;
 }
 
 void PG::reply_repop(const ceph::ref_t<MOSDRepOp>& m, eversion_t lc, bool client_acked) {

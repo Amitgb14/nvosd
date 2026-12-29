@@ -8,6 +8,7 @@
 #include <random>
 
 #include "osd/backfill.h"
+#include "osd/map_flags.h"
 #include "rt/reactor.h"
 #include "rt/sync.h"
 
@@ -43,7 +44,8 @@ struct Model {
   std::function<int()> outcome = [] { return kStored; };  // of a push
   int refused = 0, unread = 0;
   size_t max_behind = kMaxBehind;
-  bool live = true;
+  bool live = true, may = true;  // may: no flag holds the backfill back
+  Gate gate;
   int serial = 0, removals = 0, removed = 0;
   std::function<rt::Task<void>()> wait = []() -> rt::Task<void> { co_return; };
   std::function<void()> looking = [] {};  // in the middle of a look
@@ -121,6 +123,7 @@ struct Model {
     hobject_t done = told, from = told.is_min() ? hobject_t() : list_after(told);
     co_return co_await backfill_in_batches<BackfillItem>(
         [&]() -> rt::Task<std::optional<BackfillBatch<BackfillItem>>> {
+          if (!co_await gate.pass([&] { return may; }, [&] { return live; })) co_return std::nullopt;
           std::vector<hobject_t> raw;
           auto it = ours.lower_bound(from);
           for (; it != ours.end() && raw.size() < batch; ++it) raw.push_back(it->first);
@@ -152,6 +155,7 @@ struct Model {
         [&](std::vector<BackfillItem> v) -> rt::Task<std::vector<BackfillItem>> {
           std::vector<BackfillItem> failed;
           for (auto& i : v) {
+            if (!co_await gate.pass([&] { return may; }, [&] { return live; })) break;
             co_await locks[i.head].lock();
             if (live && !co_await push(i)) failed.push_back(i);
             locks[i.head].unlock();
@@ -338,11 +342,11 @@ TEST(BackfillPush, OnlyTheirs) {
 // Any ops of clients during a backfill, onto a target that has old objects,
 // some of them deleted meanwhile: it ends with what we have. In a part of the
 // runs the target has all up to some object already (an earlier backfill was cut
-// off), or pushes are refused or ours cannot be read, until a later try. (Not
+// off), or a flag holds the backfill back now and then, or pushes are refused or ours cannot be read, until a later try. (Not
 // while snapshots are trimmed: the OSD does not start that on a PG that is not
 // clean.)
 TEST(Backfill, ClientsMatchModel) {
-  int removed = 0, refused = 0, unread = 0, later = 0;
+  int removed = 0, refused = 0, unread = 0, later = 0, held = 0;
   auto one = [&](rt::Reactor& r, int seed) -> rt::Task<void> {
     Model m(r);
     std::mt19937 rnd(seed);
@@ -390,6 +394,18 @@ TEST(Backfill, ClientsMatchModel) {
         g.done();
       });
     }
+    if (rnd() % 2) {
+      g.add();
+      rt::spawn_fn([&]() -> rt::Task<void> {
+        while (!stop) {
+          m.may = !m.may;
+          m.gate.look_again();
+          co_await m.pause(m.may ? rnd() % 200 : 300 + rnd() % 700);  // (many writes meanwhile)
+          held += !m.may && m.gate.waited_at();
+        }
+        g.done();
+      });
+    }
     EXPECT_TRUE(co_await m.backfill());
     m.told = hobject_t::get_max();
     stop = true;
@@ -411,6 +427,7 @@ TEST(Backfill, ClientsMatchModel) {
     EXPECT_EQ(ended, 60);
   }
   EXPECT_GT(removed, 1000);
+  EXPECT_GT(held, 500);
   EXPECT_GT(refused, 100);
   EXPECT_GT(unread, 100);
   EXPECT_GT(later, 100);
