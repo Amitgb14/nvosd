@@ -519,9 +519,11 @@ from the hot path.
   class methods, log replay) block the thread instead.
 - **Mount** reads the header, the bitmap and the tree's root, then replays
   the log. At its end the header has the blocks of the pages above the leaves, what
-  of them is beyond a block each, and the length of the longest key: the room for a
-  checkpoint is reckoned with them. Older builds of format 8 skip them, and write none;
-  then they are not known until the tree has been empty once. The OSD finds its PGs from the collections, without listing
+  of them is beyond a block each, the longest key and how many are long: the room for a
+  checkpoint is reckoned with them. Older builds of format 8 skip them, and write none.
+  After one of those the pages above the leaves are read at the mount, before the log is
+  replayed; the longest key counts as half a page then, until the tree has been empty once.
+  The OSD finds its PGs from the collections, without listing
   objects.
 - **Blocks in use**: a piece of an extent uses the blocks its data is in, and
   no others: what small writes replace in a large extent is free after the

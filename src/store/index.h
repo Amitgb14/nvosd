@@ -106,6 +106,7 @@ class Index : public PageFetcher {
   // The store's size. (An entry for kRefGroup blocks has 400 bytes at most: 128 runs of one
   // block, and a count of up to 16383. In pages half full, and 1/32 for those above.)
   void set_blocks(uint64_t n) { count_blocks_ = n / 630 + 7; }
+  void set_most_levels(uint32_t n) { most_levels_ = std::min<uint32_t>(n, UINT8_MAX); }
   // The most blocks of a page that there is, or that the changes will make.
   uint64_t largest() const;
   const Root& now() const { return root_; }
@@ -350,6 +351,7 @@ class Index : public PageFetcher {
     uint64_t leaves_out() const { return 2 * leaves + std::min(shared, leaves + apart) + fresh() + apart + 1; }
   };
   static constexpr uint64_t kHalfPage = kBigEntry / 2;
+  uint32_t most_levels_ = UINT8_MAX;
   static constexpr size_t kMeasured = 128;  // pages at a time
   rt::Task<void> measure();
   void count_key(uint64_t size) {  // one more in live_

@@ -103,9 +103,10 @@ struct StoreOptions {
   static constexpr uint64_t kInFlight = UINT64_MAX;
   enum class Write { kCommit, kInline, kPages, kBits, kHead };  // (all but the first: a checkpoint's)
   std::function<uint64_t(Write, uint64_t)> cut_write = {};
+  bool index_numbers = true;  // for tests: false writes headers as builds before #182 do, see Index::Root::known
+  uint32_t index_levels = 255;  // for tests: a checkpoint that needs more levels above the leaves fails
   // For tests: asked before each write of a checkpoint but the header, which
   // waits as long as this is true. So a test does not depend on the disk's speed.
-  bool index_numbers = true;  // for tests: false writes headers as builds before #182 do, see Index::Root::known
   bool keep_own = true;  // for tests: false fills it as builds before #167 do, which kept nothing for removals
   std::function<bool()> hold_ckpt = {};
   // Let other threads read the index while holding Store::share_index():

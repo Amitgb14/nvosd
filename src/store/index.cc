@@ -315,8 +315,11 @@ void Index::count_big(Onode& on) {
 //    those alone the store keeps Store::Impl::own() free. That holds, because:
 //    - One object always fits into it, whatever it is. Its own leaf and those at the ends of
 //      its omap and of its extents are 5: 2 * 5 + 2 * 3 * 5 + 16 = 56 blocks, 1 for the
-//      bytes reckoned with them, and all counts. (What lies between the ends goes unread and
-//      unwritten.) So none has to go in steps. A batch may not fit: the store says how many
+//      bytes reckoned with them, and all counts. That is with keys up to kShortKey and three
+//      levels. With longer ones, more levels or larger pages above it is more, by case 5, so
+//      the store asks for these 5 leaves here (Store::Impl::one_object()): it grows with what
+//      is in the tree, and with what a commit brings, which must leave that much free itself.
+//      (What lies between the ends is not written, and read only to count long keys.) So none has to go in steps. A batch may not fit: the store says how many
 //      do, by the most that commit() can reckon (Store::removals_that_fit()).
 //    - All others leave it free. So it is there, once what is in the layers is on the disk.
 //    - And it is there again after the removal's checkpoint, which gives back what it replaced.
@@ -1369,7 +1372,7 @@ class Merger {
     }
     while (top.size() > 1) {
       // (A page has its level in a byte. With two children in each page it never comes to this.)
-      if (level == UINT8_MAX) co_return -EOVERFLOW;
+      if (level >= ix_.most_levels_) co_return -EOVERFLOW;
       Builder b(*this, ++level);
       b.begin("");
       for (auto& c : top) add_child(b, c);

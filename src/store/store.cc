@@ -4996,6 +4996,7 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
     m.colls_tracked = ck.colls_tracked;
     m.meta_blocks = ck.root.blocks;
     m.index.set_blocks(m.nblocks);
+  m.index.set_most_levels(m.opts.index_levels);
     m.index.load(ck.root, ck.next_nid, ck.objects);
     if (rc = co_await m.index.check_root(); rc < 0) {
       *err = "corrupt index: cannot read its root page";
