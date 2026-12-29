@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Live check of full OSDs, on a test cluster of three nvosd OSDs with small
-# stores (scripts/quickstart.sh --osds 3 --size 2), and nothing else on it.
+# stores (scripts/quickstart.sh --osds 3 --size 2 --cores 1), and nothing else on
+# it. One core: the pools of toofull and noroom have one PG, so all their data is
+# in the store of one core, and has to fit there.
 #   tiny | mid | large | data | small | mix
 #             a pool is filled with that until writes are refused or wait: omap
 #             of small, middle and large values, data, or all of it (see
@@ -211,6 +213,21 @@ noroom() {
     ok "$what of an object with no room for it waits as ${what}_toofull"
   done
 }
+
+# Before anything runs: toofull and noroom need a store of 1000 MiB for the core of
+# their PG, and noroom takes its sizes from the whole OSD.
+if [[ " ${WHAT[*]} " =~ \ (toofull|noroom)\  ]]; then
+  for o in "${OSDS[@]}"; do
+    cores=$(sed -nE 's/^osd\.[0-9]+ listening on .*, ([0-9]+) cores?$/\1/p' "build/osd$o.log" | tail -1)
+    [[ -n $cores ]] || fail "cannot tell from build/osd$o.log how many cores osd.$o has"
+    mib=$(c osd df -f json | python3 -I -c 'import json, sys; print(next(n["kb"] for n in json.load(sys.stdin)["nodes"] if n["id"] == int(sys.argv[1])) // 1024)' "$o")
+    if ((mib / cores < 1000)) || { ((cores > 1)) && [[ " ${WHAT[*]} " == *" noroom "* ]]; }; then
+      echo "toofull and noroom do not fit: osd.$o has $mib MiB on $cores core(s). They need a cluster of"
+      echo "scripts/quickstart.sh --osds 3 --size 2 --cores 1. (${KINDS[*]} and order also run on this one.)"
+      exit 1
+    fi
+  done
+fi
 
 for w in "${WHAT[@]}"; do
   # What ran before may have filled the OSDs, and the flag stays a while: a pool made
