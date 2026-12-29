@@ -7,6 +7,7 @@ S=$(readlink -f "${CEPH_SRC:-$R/third_party/ceph}")/src/include
 [[ -f $S/rados/librados.hpp ]] || { echo "no $S/rados/librados.hpp: set CEPH_SRC"; exit 2; }
 mkdir -p $WORK/lib
 podman run --rm --security-opt label=disable -v $WORK/lib:/out --entrypoint sh $IMG -c 'cp -L /usr/lib64/librados.so.2 /usr/lib64/ceph/libceph-common.so.2 /out/'
-g++ -std=c++20 -O2 -Wall -I$S -o $WORK/client $H/client.cc $WORK/lib/librados.so.2 -Wl,-rpath-link,$WORK/lib -Wl,--unresolved-symbols=ignore-in-shared-libs -lpthread
-missing=$(LD_LIBRARY_PATH=$WORK/lib ldd $WORK/client | grep "not found" || true); [[ -z $missing ]] || { echo "this machine lacks:$missing"; exit 1; }
+# librados looks for libceph-common in /usr/lib64/ceph first, where another version can be: the client has it loaded already.
+g++ -std=c++20 -O2 -Wall -I$S -o $WORK/client $H/client.cc -Wl,--no-as-needed $WORK/lib/libceph-common.so.2 $WORK/lib/librados.so.2 -Wl,-rpath-link,$WORK/lib -Wl,--unresolved-symbols=ignore-in-shared-libs -lpthread
+missing=$(LD_LIBRARY_PATH=$WORK/lib ldd -r $WORK/client 2>&1 | grep -E "not found|undefined symbol|/usr/lib64/ceph/" || true); [[ -z $missing ]] || { echo "the client does not get its libraries:$missing"; exit 1; }
 echo "ready: $WORK"
