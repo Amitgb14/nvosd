@@ -3,19 +3,20 @@
 # in a cluster of its own (../model-load/cluster.sh): TURNS (3) turns, each with every case once and in another order.
 # Prints the tables (sum.py); the raw output is in a new directory in $WORK/results. Ctrl-C ends it, and takes the
 # cluster away first. Some 30 minutes; nothing else should run on the machine. First: ninja -C build/nvosd, prepare.sh.
-#   SECS         seconds for each timed stage (1.5)      SMALL, LARGE  entries (20000 200000): the index fits, or not
+#   SECS         seconds for each timed stage (1)        SMALL, LARGE  entries (5000 100000): the index fits, or not
 #   CLIENTS      librados clients (4), see limit.sh      SIZE          GiB of the store (5); MIN_FREE: cluster.sh
 #   OSD_CPUS, CLIENT_CPUS  where they run ("": anywhere). By default the OSD has the last two cores, with both
 #                threads of each, and the client the others.
 #   CASES        "KIND:KEYLEN:SHAPE:VALUE:ENTRIES ...", instead of all
-#   FILE         limit.sh: whether the client limits the result, instead of the cases, in one turn
+#   FILE         instead of cases.sh, in one turn: limit.sh, whether the client limits the result; fits.sh, whether
+#                the index fits in its memory with $CASES
 #   LIMIT        seconds for a turn (900)
 set -uo pipefail
-[[ $# -le 1 && ${1:-} != -* ]] || { sed -n 2,14p "$0"; exit 2; }
+[[ $# -le 1 && ${1:-} != -* ]] || { sed -n 2,13p "$0"; exit 2; }
 H=$(cd "$(dirname "$0")" && pwd); export WORK=${WORK:-$H/../../build/key-length}; . "$H/../model-load/env.sh"
 no() { echo "$*" >&2; exit 2; }
 export PREFIX=${PREFIX:-nvkeys} MON_PORT=${MON_PORT:-23150} SHIM=0 CLASSES=0 CORES=2 SIZE=${SIZE:-5}
-export SECS=${SECS:-1.5} SMALL=${SMALL:-20000} LARGE=${LARGE:-200000} CLIENTS=${CLIENTS:-4} TURNS=${TURNS:-3}
+export SECS=${SECS:-1} SMALL=${SMALL:-5000} LARGE=${LARGE:-100000} CLIENTS=${CLIENTS:-4} TURNS=${TURNS:-3}
 for v in SMALL LARGE CLIENTS TURNS; do [[ ${!v} =~ ^[1-9][0-9]{0,8}$ ]] || no "$v is a whole number from 1 on: '${!v}'"; done
 [[ $SECS =~ ^[0-9]{1,4}(\.[0-9]+)?$ && $SECS =~ [1-9] ]] || no "SECS is a time above 0: '$SECS'"
 if [[ -z ${OSD_CPUS+x} ]]; then   # the last two cores
@@ -31,7 +32,7 @@ all=(); for e in $SMALL $LARGE; do
 for v in 4096:2000 1048576:400; do for l in 16 128 512; do all+=(obj:$l:differ:$v); done; done
 read -ra C <<<"${CASES:-${all[*]}}"
 for x in "${C[@]}"; do [[ $x =~ ^(obj|omap):[0-9]+:(common|differ):[0-9]+:[0-9]+$ ]] || no "not a case: '$x'"; done
-FILE=${FILE:-$H/cases.sh}; [[ -f $FILE ]] || no "no $FILE"; [[ $FILE != */limit.sh ]] || TURNS=1
+FILE=${FILE:-$H/cases.sh}; [[ -f $FILE ]] || no "no $FILE"; [[ $FILE == */cases.sh ]] || TURNS=1
 for f in $WORK/client $WORK/lib/librados.so.2; do [[ -e $f ]] || no "no $f: run prepare.sh"; done
 for f in osd/nvosd-osd store/nvosd-store; do [[ -x $R/build/nvosd/tools/$f ]] || no "no build/nvosd/tools/$f: build it"; done
 lock_work run.lock
@@ -44,6 +45,6 @@ for ((t = 1; t <= TURNS; t++)); do
   # Forward, backward, then from the middle on; and so on.
   D=(); for ((i = 0; i < k; i++)); do case $((t % 3)) in 1) j=$i ;; 2) j=$((k - 1 - i)) ;; 0) j=$(((i + k / 2) % k)) ;; esac; D+=(${C[j]}); done
   TURN=$t CASES="${D[*]}" timeout -k 400 ${LIMIT:-900} bash $H/../model-load/cluster.sh nvosd $FILE >$O/turn-$t 2>&1 & child=$!; wait $child; r=$?; child=; ((r == 0)) || bad=1
-  echo "$(date +%T) turn $t rc $r, $((SECONDS - t0)) s so far, load $(cut -d' ' -f1 /proc/loadavg)"; grep -hE "FAILED|GB free|cannot|another run|refuse" $O/turn-$t | head -5
+  echo "$(date +%T) turn $t rc $r, $((SECONDS - t0)) s so far, load $(cut -d' ' -f1 /proc/loadavg)"; grep -hE "^fits|FAILED|GB free|cannot|another run|refuse" $O/turn-$t | head -${#C[@]}
 done
-python3 -I $H/sum.py $O/turn-* | tee $O/table; exit $bad
+[[ $FILE == */fits.sh ]] || python3 -I $H/sum.py $O/turn-* | tee $O/table; exit $bad
