@@ -585,6 +585,51 @@ t_other_checks_leave_reporters() {
   ! grep -Eq "ceph config (set|rm)" "$ST/calls" || no "touched the configuration"
 }
 
+# ---- no-crash.sh ----
+nc_setup() {  # a check script that does what $ST/does says; it hangs after "started", and cleans up slowly
+  mkdir -p "$R/build"; cat >"$R/scripts/some-check.sh" <<'CHECK'
+#!/usr/bin/env bash
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" "${EXPECTED:-}" "$0" "$@"
+trap 'echo begun >>"$ST/cleaned"; /usr/bin/sleep 0.3; echo done >>"$ST/cleaned"' EXIT
+trap 'exit 7' INT TERM HUP
+cd "$(dirname "$0")/.."
+. "$ST/does"
+CHECK
+  chmod +x "$R/scripts/some-check.sh"
+}
+nc() { echo "$1" >"$ST/does"; timeout 60 "$R/scripts/some-check.sh" >"$ST/out" 2>&1; rc=$?; }
+t_no_crash() {
+  nc_setup
+  nc 'exit 0'; expect 0 "nothing happened"
+  nc 'exit 3'; expect 3 "the check's own status"
+  nc 'echo "*** Caught signal" >>build/osd1.log'; expect 1 "a crash"; says "FAIL an OSD crashed"; says "osd1: "
+  nc 'exit 0'; expect 0 "an old crash"
+  nc 'echo "osd2: FAILED ceph_assert" >>build/osd-crashes.log'; expect 1 "a crash before a new start"; says "osd2: "
+  EXPECTED='of the test' nc 'echo "ceph_abort_msg(\"of the test\")" >>build/osd1.log'; expect 0 "one that is meant"
+  EXPECTED='of the test' nc 'echo "ceph_abort_msg(\"another\")" >>build/osd1.log'; expect 1 "another than is meant"
+  nc 'true & wait $!; echo $! >build/osd0.pid'; expect 1 "an OSD that is gone"; says "not running any more: osd0"
+}
+t_no_crash_stopped() {  # to the guard alone, and as from timeout: to it, then to its group. The check cleans up, once.
+  nc_setup; echo 'touch "$ST/started"; /usr/bin/sleep 20; exit 0' >"$ST/does"
+  local sig how pid t0
+  for sig in TERM INT HUP; do for how in alone group; do
+    rm -f "$ST/started" "$ST/cleaned"; t0=$SECONDS
+    # shellcheck disable=SC2016
+    setsid -w env --default-signal=INT,TERM,HUP bash -c 'echo $$ >"$ST/nc.pid"; exec "$R/scripts/some-check.sh"' >"$ST/out" 2>&1 &
+    soon test -e "$ST/started"; pid=$(<"$ST/nc.pid"); kill -$sig "$pid"; [[ $how == alone ]] || kill -$sig -- "-$pid"
+    wait $!; rc=$?
+    [[ $rc != 0 ]] || no "$sig, $how: it says that all is well"
+    [[ $(tr '\n' ' ' <"$ST/cleaned") == "begun done " ]] || no "$sig, $how: cleaned up: $(tr '\n' ' ' <"$ST/cleaned")"
+    ((SECONDS - t0 <= 10)) || no "$sig, $how: ended after $((SECONDS - t0)) s"
+  done; done
+}
+t_no_crash_in_every_check() {  # m0 and the one of NvStore have no nvosd OSDs
+  local f
+  for f in "$SCRIPTS"/*-check.sh; do
+    [[ $f == */m0-check.sh || $f == */nvstore-cluster-check.sh ]] || grep -q '^\[\[ ${NO_CRASH:-} \]\] || exec .*/no-crash.sh' "$f" || no "$(basename "$f") does not call no-crash.sh"
+  done
+}
+
 # ---- quickstart ----
 t_quickstart_size_for_cores() {  # before it makes anything
   local s

@@ -26,8 +26,22 @@ gone() {  # OSDs that were started, not stopped, and do not run
   done
 }
 before=$(crashes | sort) gone_before=$(gone)
-NO_CRASH=1 "$@"
-r=$?
+# A stop signal goes to the script once, and we wait for its clean-up. It has a process group of its own: from
+# timeout or a terminal the signal would come to it twice, and the second can end a clean-up that just begins.
+child="" stop="" sent=""
+send() { [[ ! $stop || ! $child || $sent ]] || { sent=1; kill -TERM -- "-$child" 2>/dev/null; }; }
+trap 'stop=1; send' INT TERM HUP
+set -m
+NO_CRASH=1 "$@" <&0 &
+child=$!
+set +m
+send  # if it came before we knew the child
+while :; do  # (a signal ends "wait", not the script)
+  wait "$child"
+  r=$?
+  kill -0 "$child" 2>/dev/null || break
+done
+[[ ! $stop || $r != 0 ]] || r=130
 sleep 3  # what the clean-up set off
 new=$(comm -13 <(printf "%s\n" "$before") <(crashes | sort) | { [[ $expected ]] && grep -vE "$expected" || cat; } | sort -u)
 lost=$(comm -13 <(sort <<<"$gone_before") <(gone | sort))

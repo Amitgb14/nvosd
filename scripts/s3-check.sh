@@ -12,6 +12,7 @@
 # the key client.rgw.s3check and the container nvosd-rgw.
 # Not covered: several gateways, resharding, versioned buckets, lifecycle, multisite,
 # notifications, Swift.
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 set -euo pipefail
 cd "$(dirname "$0")/.."
 D=$(realpath -m "${NVOSD_CLUSTER:-build/cluster}")
