@@ -938,7 +938,7 @@ struct RefusingStore {
   std::function<int(size_t)> refuses;  // of so many objects: 0 or -errno
   std::vector<size_t> tried = {};
   size_t listed = 0;
-  size_t removals_that_fit(const std::vector<hobject_t>& o) const { return s.removals_that_fit(o); }
+  size_t removals_that_fit(size_t n) const { return s.removals_that_fit(n); }
   rt::Task<std::vector<hobject_t>> list(hobject_t b, hobject_t e, uint32_t max, hobject_t* next) {
     auto v = co_await s.list(b, e, max, next);
     listed = v.size();

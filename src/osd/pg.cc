@@ -587,7 +587,7 @@ std::pair<ghobject_t, bool> PG::do_delete_work(ObjectStore::Transaction& t, ghob
     return {ghobject_t(end), false};
   }
   std::erase(objs, pgmeta_oid_.hobj);
-  objs.resize(osd_.store().removals_that_fit(objs));
+  objs.resize(osd_.store().removals_that_fit(objs.size()));
   for (auto& o : objs) t.remove(cid, ghobject_t(o));
   t.register_on_commit(new LambdaContext([osd, pgid, e](int) {
     osd->queue_pg_event(pgid, std::make_shared<PGPeeringEvent>(e, e, PeeringState::DeleteSome()));

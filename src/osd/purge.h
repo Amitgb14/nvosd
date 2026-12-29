@@ -34,7 +34,7 @@ rt::Task<int> purge(Store& s, hobject_t begin, hobject_t end, Purge how, uint64_
     hobject_t next;
     auto objs = co_await s.list(begin, end, limit, &next);
     if (objs.empty()) break;
-    objs.resize(s.removals_that_fit(objs));
+    objs.resize(s.removals_that_fit(objs.size()));
     store::Txn t;
     for (auto& o : objs) t.remove(o);
     const int r = co_await s.commit(std::move(t));

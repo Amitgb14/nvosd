@@ -3039,6 +3039,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // exact: with that; reads the index.
   // Entries that change as an object goes, besides its own: the leaves at the ends of
   // its omap and of its extents. (And counts for blocks that others share: shares_of().)
+  static constexpr uint64_t kMostGone = 4;
   uint64_t gone_of(const Onode& on) const {
     return (on.has_omap ? 2 : 0) + (on.segmented ? 2 : 0);
   }
@@ -5284,12 +5285,13 @@ void Store::log_wrote() { impl_->log_wrote(); }
 bool Store::log_settles() const { return (impl_->log_changes || impl_->log_taken) && !impl_->failed; }
 bool Store::has_room(const Need& n) const { return impl_->may_enter(n); }
 bool Store::commit_has_room(const Need& n) const { return impl_->have_room(n); }
-size_t Store::removals_that_fit(const std::vector<hobject_t>& objects) const {
-  size_t n = objects.size();
+size_t Store::removals_that_fit(size_t n) const {
   for (; n > 1; n /= 2) {
-    Txn t;
-    for (size_t i = 0; i < n; ++i) t.remove(objects[i]);
-    if (impl_->may_enter(impl_->need_of(t, true))) break;
+    Need most;  // (need_of(): each its own entry, gone_of(), and where shared blocks are counted)
+    most.keys = n * (1 + Impl::kMostGone);
+    most.counts = UINT32_MAX;
+    most.removes = most.drops = most.only_removes = true;
+    if (impl_->may_enter(most)) break;
   }
   return n;
 }
@@ -5327,6 +5329,7 @@ rt::Task<int> Store::admit(Need n) {
     co_await m->r.sleep_for(std::chrono::milliseconds(5));
     if (m->failed) co_return -EIO;
     if (m->closing) co_return -ESHUTDOWN;
+    wait.last = 0;  // two more checkpoints, for what others have changed since
   }
 }
 double Store::fullness() const { return impl_->fullness(); }
