@@ -6,19 +6,34 @@ The client is a small librados program (`client.cc`) on the other six cores, fou
 Raw output: `key-length.txt`, `key-length-limit.txt`; `bench/key-length/sum.py FILE` makes the tables from them.
 
 **Short is better once the index is larger than its memory: with 100,000 entries, reads with keys of 512 bytes run at about half the speed,
-in object names and in omap keys. As long as the index fits, or with values of 1 MiB, there is little or no difference. Long omap keys
-that begin alike cost about as much as short ones.**
+in object names and in omap keys. As long as the index fits, reads from memory and overwrites are no more than 4 % slower with 512 bytes, but
+the first reads after a restart are 15 to 37 % slower one at a time, new objects 9 to 16 %, and an overwritten small object writes 35 to 40 % more to the drive.
+With values of 1 MiB no difference in speed was seen. Long omap keys that begin alike cost about as much as short ones.**
 
 ## How to read the numbers
 
 Median (least to most) of three turns, each with the 22 cases in another order and a new store for each case. A percentage is against keys of 16
 bytes, and stands only where the turns of the two do not overlap; `~`: they do, so no difference is claimed. With three turns each that still happens by
 chance in one of ten comparisons of equals, and there are some 400 here: many of the small percentages, also those in favour of
-long keys, are chance. The timed stages take 1 s each.
+long keys, are chance. The stages that read and write any entry again take 1 s each.
 
 - **The index's memory** is 32 MiB for each core, the least that the OSD gives it. So "fits" and "does not fit" are about the size of the index next
   to 64 MiB, whatever the machine has. An OSD with more memory for it gets to the same place with more entries.
-- **"Read after a restart"** is the first read of each entry, from the drive. "Read" is after all was read once.
+- **"Read after a restart"** reads entries that were not read since the OSD started, first one at a time, then others with 16 at once. "Read" is after all was read once.
+  - An object's value comes from the drive each time. **An omap value is in a page of the index, with its neighbours:** after the page's first
+    read the others come from memory. So for omap keys these rows are mostly reads from memory, above all with 16 at once, which comes second: there they say
+    the same as "read, 16". What a read of omap keys from the drive costs with 16 at once was not measured.
+  - They end when they have read their half of the entries, so most are shorter than 1 s, and the p99 of the small cases is weak (of 200 reads it is the second or third
+    slowest):
+
+    | | Reads | One at a time, s | 16 at once, s |
+    |---|---|---|---|
+    | Names, 100 bytes, 5,000 entries | 2,500 | 0.22 to 0.26 | 0.026 to 0.032 |
+    | Names, 100 bytes, 100,000 entries | 7,300 to 10,000; 50,000 with 16 | 1 | 0.56 to 0.83 |
+    | Names, 4 KiB, 2,000 entries | 1,000 | 0.09 to 0.11 | 0.011 to 0.013 |
+    | Names, 1 MiB, 400 entries | 200 | 0.15 to 0.17 | 0.06 |
+    | Omap keys, 5,000 entries | 2,500 | 0.08 to 0.12 | 0.012 to 0.017 |
+    | Omap keys, 100,000 entries | 12,400 to 28,000; 50,000 with 16 | 1 | 0.24 to 0.61 |
 - **The client** does not limit the reads: with 16 requests at once, small reads level off from two connections on. Small writes get slower
   with more connections (names of 16 bytes: 46,800 a second with one, 36,300 with four, 34,500 with eight). The numbers for writes are those of four, and not the most
   that an OSD can do.
@@ -33,18 +48,20 @@ long keys, are chance. The timed stages take 1 s each.
 | Expected, from reading the code | Measured |
 |---|---|
 | Values of 1 MiB: about equal | Yes: no throughput is clearly lower with long names. |
-| Small entries, index in memory: short a little faster | For names a little: new ones 9 % slower with 512 bytes (16 % with values of 4 KiB), single reads 3 to 4 %, the first ones after a restart 15 to 20 %. For omap keys at most 3 %, but the first reads after a restart: up to 37 %. |
+| Small entries, index in memory: short a little faster | For names a little: new ones 9 % slower with 512 bytes (16 % with values of 4 KiB), single reads 3 to 4 %, single ones after a restart 15 to 20 %. For omap keys at most 3 %, but the first reads after a restart: up to 37 %. |
 | Index larger than its memory: short clearly faster | For reads yes: 47 to 55 % slower with 512 bytes, also after a restart for omap keys (27 to 32 % for names). |
 | Many small writes: short clearly faster | For names yes: 25 to 31 % slower. For omap keys **no**: 5 to 10 %. |
 | Omap keys that differ only at the end: close to short | Yes: the index is 10 % larger, not three times, and no throughput is more than 8 % lower. |
-| A page holds some 30 entries with keys of 16 bytes and values of 100, some 6 with 512 | About 12 and 4 for omap keys: 349 and 1,044 bytes of index for each. See below. |
+| A page holds some 30 entries with keys of 16 bytes and values of 100, some 6 with 512 | Yes, for the entries themselves: 125 and 621 bytes for an omap key with its value, some 33 and 6.6 in a page. The index for each is larger, 349 and 1,045 bytes, as it has the PG's log and free space too: see below. |
 
-128 bytes are mostly as good as 16. With 100,000 names of 128 bytes, 16 writes at once are 20 % slower and single reads after a restart 14 %.
+128 bytes are mostly as good as 16. The exceptions: with 100,000 names, 16 overwrites at once are 20 % slower and single reads after a restart 14 %; with omap keys that
+differ, single reads after a restart are 14 % (5,000 entries) and 21 % (100,000) slower.
 
 ## Why an object name takes twice as much index as an omap key
 
 An object name of 496 bytes more takes 1,430 bytes more index, an omap key 700. Counted in stores of 100,000 entries that were made in the same way (on 29 December, one
-of each, beside other work on the machine), bytes for each entry:
+of each, beside other work on the machine), bytes for each entry. The count was made with a changed `nvosd-store` that is not in the repository, so the scripts here do not
+repeat it; `nvosd-store PATH stats` gives the last row:
 
 | | Name of 16 | Name of 512 | Omap key of 16 | Omap key of 512 |
 |---|---|---|---|---|
