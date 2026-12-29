@@ -291,6 +291,8 @@ class Osd {
   // those of a chunk that is scrubbed.
   void pg_readable(spg_t pgid);
   void object_readable(spg_t pgid, const hobject_t& oid);
+  uint64_t next_scrub_request() { return ++scrubs_asked_; }
+  void warn_operator(const std::string& text);  // our log and the cluster log, as an error
   void chunk_scrubbed(spg_t pgid, const hobject_t& begin, const hobject_t& end);
   // Ask the monitors to raise our up_thru to want (MOSDAlive).
   void send_alive(epoch_t want);
@@ -488,6 +490,11 @@ class Osd {
   rt::Task<void> watch_sweep_loop();
   rt::Task<void> snap_trim_loop();
   rt::Task<void> scrub_sched_loop();
+  void handle_scrub_request(spg_t pgid, epoch_t e, bool deep, bool repair);
+  bool start_next_scrub(utime_t now);  // false: none waits, or one runs
+  bool scrubs_by_itself_ = true;       // (a test starts them)
+  uint64_t scrubs_asked_ = 0;          // so far, for PGs of this core
+  uint32_t requests_in_a_row_ = 0;     // that began since the last periodic one
   rt::Task<bool> trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim);
   std::map<spg_t, rt::Clock::time_point> trim_later_;  // held up by damaged objects, until then
   uint64_t trim_tid_ = 0;
