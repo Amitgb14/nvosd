@@ -466,6 +466,84 @@ TEST_F(QuietTest, DamageIsInTheClusterLog) {
   });
 }
 
+// Counts that are wrong are put right by a scrub, without an alarm. With an object that cannot be
+// read they may come from it: the cluster log hears of them, and only a repair changes them.
+TEST_F(QuietTest, WrongCountsAndDamage) {
+  run(1, [&]() -> rt::Task<void> {
+    for (int i = 0; i < 3; ++i) co_await write(i);
+    co_await write(0, {1});  // (a clone)
+    OsdTest::stats(*osd);
+    auto sum = [&] { return the_pg()->ps().get_info().stats.stats.sum; };
+    auto counts = [](const object_stat_sum_t& s) {
+      return std::vector<int64_t>{s.num_objects, s.num_object_clones, s.num_whiteouts, s.num_bytes};
+    };
+    const std::vector<int64_t> right{4, 1, 0, 400};
+    EXPECT_EQ(counts(sum()), right);
+    EXPECT_TRUE(counts_clones(the_pg()->ps().get_info().stats));  // since the first write, with no scrub
+    object_stat_sum_t d;
+    d.num_objects = 5;
+    d.num_object_clones = 2;
+    d.num_whiteouts = 1;
+    d.num_bytes = 1000;
+    const std::vector<int64_t> wrong{9, 3, 1, 1400};
+    auto scrub = [&](bool deep, bool repair) -> rt::Task<void> {
+      const utime_t before = scrubbed();
+      the_pg()->request_scrub(deep, repair);
+      EXPECT_TRUE(OsdTest::scrub(*osd, ceph_clock_now()));
+      EXPECT_TRUE(co_await scrub_ends());
+      EXPECT_GT(scrubbed(), before);
+    };
+    auto inconsistent = [&] { return state().find("inconsistent") != std::string::npos; };
+    auto told = [&](const char* what, int n) { return until([&, what, n] { return mon->count(what, CLOG_ERROR) >= n; }); };
+    // Nothing is damaged.
+    for (bool deep : {false, true}) {
+      the_pg()->ps().apply_op_stats(name(0), d);
+      EXPECT_EQ(counts(sum()), wrong);
+      co_await scrub(deep, false);
+      EXPECT_EQ(counts(sum()), right) << deep;
+      EXPECT_FALSE(inconsistent()) << state();
+    }
+    // Damaged, and counted right.
+    osd->store().inject_data_error(name(1), store::Store::ReadFault::kError);
+    co_await scrub(true, false);
+    EXPECT_EQ(counts(sum()), right);
+    EXPECT_TRUE(inconsistent()) << state();
+    EXPECT_TRUE(co_await told("deep-scrub 1 errors", 1));
+    EXPECT_EQ(mon->count("stat mismatch", CLOG_ERROR), 0);  // (nor before)
+    // Both.
+    the_pg()->ps().apply_op_stats(name(0), d);
+    co_await scrub(true, false);
+    EXPECT_EQ(counts(sum()), wrong);
+    EXPECT_TRUE(inconsistent()) << state();
+    EXPECT_TRUE(co_await told("deep-scrub 1 errors", 2));
+    EXPECT_EQ(mon->count("stat mismatch, got 4/9 objects, 1/3 clones, 0/1 whiteouts, 400/1400 bytes: a repair corrects it",
+                         CLOG_ERROR), 1);
+    // The repair: the counts are right, the object (there is no other copy) stays as it is.
+    co_await scrub(true, true);
+    EXPECT_EQ(counts(sum()), right);
+    EXPECT_TRUE(inconsistent()) << state();
+    EXPECT_TRUE(co_await told("stat mismatch", 2));
+    EXPECT_EQ(mon->count("400/1400 bytes: corrected", CLOG_ERROR), 1);
+    // Of an older build, which counted no clones: the first scrub counts them, damage or not.
+    d = object_stat_sum_t();
+    d.num_objects = d.num_object_clones = -1;
+    the_pg()->ps().apply_op_stats(name(0), d);
+    the_pg()->ps().update_stats([](pg_history_t&, pg_stat_t& s) {
+      s.dirty_stats_invalid = false;
+      return false;
+    });
+    const auto heads = counts(sum());
+    EXPECT_EQ(heads, (std::vector<int64_t>{3, 0, 0, 400}));
+    co_await write(2, {2, 1});  // (a clone more, which waits for the scrub, too)
+    EXPECT_EQ(counts(sum()), heads);
+    co_await scrub(true, false);
+    EXPECT_EQ(counts(sum()), (std::vector<int64_t>{5, 2, 0, 500}));
+    EXPECT_TRUE(counts_clones(the_pg()->ps().get_info().stats));
+    EXPECT_TRUE(co_await told("deep-scrub 1 errors", 4));
+    EXPECT_EQ(mon->count("stat mismatch", CLOG_ERROR), 2);
+  });
+}
+
 // What each PG says goes there with its priority; what was not acked goes again in a new session.
 TEST_F(QuietTest, ThePgsMessages) {
   run(1, [&]() -> rt::Task<void> {

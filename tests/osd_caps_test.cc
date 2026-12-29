@@ -5,6 +5,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <random>
 #include <thread>
 
 #include "common/ceph_argparse.h"
@@ -876,6 +877,401 @@ TEST_F(OpTest, DeleteWithAndWithoutClones) {
     EXPECT_EQ(co_await read("none"), "again");
     EXPECT_TRUE(load_snapset(head("none")).clones.empty());
   });
+}
+
+// num_bytes after a rollback, in numbers: a clone counts what changed since, not all of it. And
+// the overlaps that clients read (rbd export-diff) say so, too.
+TEST_F(OpTest, BytesAfterARollback) {
+  run([&]() -> rt::Task<void> {
+    co_await make_pg();
+    int64_t bytes = 0;
+    int n = 0;
+    std::string name;
+    auto fresh = [&] { name = "r" + std::to_string(++n); bytes = 0; };
+    auto op = [&](std::vector<snapid_t> snaps, std::function<void(OpCtx&)> f) -> rt::Task<int64_t> {
+      auto x = msg(name);
+      f(*x->ctx);
+      x->ctx->finish_snaps(SnapContext(snaps.empty() ? snapid_t(0) : snaps[0], snaps));
+      x->ctx->finish_info();
+      bytes += x->wi.stats().num_bytes;
+      co_await commit(std::move(x->t));
+      co_return bytes;
+    };
+    auto write = [](uint64_t off, uint64_t len) {
+      return [=](OpCtx& c) { c.write(off, data(std::string(len, 'a' + off % 26))); };
+    };
+    auto back = [](snapid_t s) { return [s](OpCtx& c) { EXPECT_EQ(c.rollback(s), 0); }; };
+    // To the newest clone.
+    fresh();
+    EXPECT_EQ(co_await op({}, write(0, 100000)), 100000);
+    EXPECT_EQ(co_await op({5}, write(1, 10)), 100010);
+    EXPECT_EQ(co_await op({5}, back(5)), 100010);
+    EXPECT_EQ(co_await op({5}, back(5)), 100010);  // again
+    EXPECT_EQ(co_await op({5}, write(3, 2)), 100010);
+    EXPECT_EQ(co_await op({5}, write(500, 7)), 100017);
+    // To an older one: both what changed before and after the newer clone.
+    fresh();
+    co_await op({}, write(0, 100000));
+    EXPECT_EQ(co_await op({5}, write(1, 10)), 100010);
+    EXPECT_EQ(co_await op({9, 5}, write(50000, 20)), 100030);
+    EXPECT_EQ(co_await op({9, 5}, back(5)), 100040);
+    // With one in between: what changed only between those two is not shared either.
+    fresh();
+    co_await op({}, write(0, 100000));
+    EXPECT_EQ(co_await op({5}, write(1, 10)), 100010);
+    EXPECT_EQ(co_await op({9, 5}, write(50000, 20)), 100030);
+    EXPECT_EQ(co_await op({12, 9, 5}, write(70000, 40)), 100070);
+    EXPECT_EQ(co_await op({12, 9, 5}, back(5)), 100100);
+    // The same with a snapshot just before, so that the clone in between is the newest until then.
+    fresh();
+    co_await op({}, write(0, 100000));
+    EXPECT_EQ(co_await op({5}, write(1, 10)), 100010);
+    EXPECT_EQ(co_await op({9, 5}, write(50000, 20)), 100030);
+    EXPECT_EQ(co_await op({12, 9, 5}, back(5)), 100060);
+    // With a snapshot just before: the head is cloned first.
+    fresh();
+    co_await op({}, write(0, 100000));
+    EXPECT_EQ(co_await op({5}, write(1, 10)), 100010);
+    EXPECT_EQ(co_await op({9, 5}, back(5)), 100020);
+    // To a smaller one, and with a snapshot just before.
+    fresh();
+    co_await op({}, write(0, 1000));
+    EXPECT_EQ(co_await op({5}, write(1000, 2000)), 3000);
+    EXPECT_EQ(co_await op({5}, back(5)), 1000);
+    EXPECT_EQ(co_await op({5}, write(1000, 2000)), 3000);
+    EXPECT_EQ(co_await op({9, 5}, back(5)), 3000);
+    // To a larger one: as Ceph, what comes back does not count as shared.
+    fresh();
+    co_await op({}, write(0, 3000));
+    EXPECT_EQ(co_await op({5}, [](OpCtx& c) { c.truncate(1000); }), 3000);
+    EXPECT_EQ(co_await op({5}, back(5)), 5000);
+    // Of a whiteout; to a snapshot at which it was not there; of an empty object.
+    fresh();
+    co_await op({}, write(0, 1000));
+    EXPECT_EQ(co_await op({5}, [](OpCtx& c) { c.remove(); }), 1000);
+    EXPECT_EQ(co_await op({5}, back(5)), 2000);
+    fresh();
+    EXPECT_EQ(co_await op({5}, write(0, 1000)), 1000);
+    EXPECT_EQ(co_await op({5}, back(3)), 0);
+    fresh();
+    co_await op({}, [](OpCtx& c) { c.create(false); });
+    EXPECT_EQ(co_await op({5}, write(0, 10)), 10);
+    EXPECT_EQ(co_await op({5}, back(5)), 0);
+    // The head has not changed since.
+    fresh();
+    co_await op({}, write(0, 1000));
+    EXPECT_EQ(co_await op({5}, back(5)), 1000);
+    // After a write in the same message.
+    fresh();
+    co_await op({}, write(0, 1000));
+    EXPECT_EQ(co_await op({5}, write(1, 10)), 1010);
+    EXPECT_EQ(co_await op({5}, [&](OpCtx& c) { write(500, 5)(c); back(5)(c); }), 1015);
+    // A SnapSet without the clone's overlap: nothing is shared.
+    fresh();
+    co_await op({}, write(0, 1000));
+    EXPECT_EQ(co_await op({5}, write(1, 10)), 1010);
+    {
+      auto x = msg(name);
+      x->ctx->snapset.clone_overlap.erase(5);
+      EXPECT_EQ(x->ctx->rollback(5), 0);
+      x->ctx->finish_snaps(SnapContext(5, {5}));
+      EXPECT_EQ(clone_bytes(x->ctx->snapset), 1000);
+    }
+  });
+}
+
+// Snapshots made and trimmed after an upgrade, with no scrub yet: their bytes do not pile up.
+TEST(WriteInfo, RotationWithoutTheMark) {
+  object_stat_sum_t old, all;
+  old.num_objects = all.num_objects = 1;
+  old.num_bytes = all.num_bytes = 1000;
+  for (int i = 0; i < 24; ++i)
+    for (int more : {1, -1}) {  // a clone, and its trim
+      PG::WriteInfo w;
+      w.existed = w.exists = true;
+      w.old_size = w.new_size = 1000;
+      w.clones = more;
+      w.clone_bytes = more * 100;
+      old.add(never_counted(w.stats(false), old));
+      all.add(never_counted(w.stats(), all));
+      EXPECT_EQ(old.num_bytes, 1000);
+      EXPECT_EQ(old.num_objects, 1);
+      EXPECT_EQ(old.num_object_clones, 0);
+      EXPECT_EQ(all.num_bytes, more > 0 ? 1100 : 1000);
+      EXPECT_EQ(all.num_objects, more > 0 ? 2 : 1);
+    }
+}
+
+// What Ceph counts of one object, byte by byte and apart from our SnapSet: PrimaryLogPG's
+// modified_ranges (write_update_size_and_usage, _delete_oid, _do_rollback_to), make_writeable, trim_object.
+struct CephObject {
+  struct Clone {
+    snapid_t id;
+    std::vector<bool> shared;  // each byte, with the next newer one or the head
+    std::set<snapid_t> snaps;
+  };
+  std::vector<Clone> clones;
+  size_t size = 0, before = 0;  // the head's
+  std::vector<bool> modified;
+
+  void begin() { before = size; modified.assign(20000, false); }
+  void mark(size_t off, size_t len) { std::fill_n(modified.begin() + off, len, true); }
+  void write(size_t off, size_t len) {
+    mark(off, len);
+    size = std::max(size, off + len);
+  }
+  void truncate(size_t s) {
+    if (s < size) mark(s, size - s);
+    size = s;
+  }
+  void write_full(size_t len) { mark(0, size); size = 0; write(0, len); }
+  void rollback(snapid_t to) {
+    std::vector<bool> same(size, true);
+    for (auto& c : clones)
+      for (size_t i = 0; c.id >= to && i < size; ++i) same[i] = same[i] && i < c.shared.size() && c.shared[i];
+    for (size_t i = 0; i < size; ++i) if (!same[i]) modified[i] = true;
+    size = std::find_if(clones.begin(), clones.end(), [&](auto& c) { return c.id == to; })->shared.size();
+  }
+  void end(bool existed, snapid_t seq, const std::vector<snapid_t>& snaps, snapid_t seen) {
+    std::set<snapid_t> newer;
+    for (auto s : snaps) if (s > seen) newer.insert(s);
+    if (existed && !newer.empty()) clones.push_back({seq, std::vector<bool>(before, true), newer});
+    if (clones.empty()) return;
+    auto& s = clones.back().shared;
+    for (size_t i = 0; i < s.size(); ++i) if (modified[i]) s[i] = false;
+  }
+  void trim(snapid_t gone) {
+    for (size_t i = 0; i < clones.size();) {
+      auto& c = clones[i];
+      if (!c.snaps.erase(gone) || !c.snaps.empty()) { ++i; continue; }
+      if (i)
+        for (size_t k = 0; k < clones[i - 1].shared.size(); ++k)
+          if (k >= c.shared.size() || !c.shared[k]) clones[i - 1].shared[k] = false;
+      clones.erase(clones.begin() + i);
+    }
+  }
+  int64_t bytes() const {
+    int64_t n = size;
+    for (auto& c : clones) n += std::count(c.shared.begin(), c.shared.end(), false);
+    return n;
+  }
+  bool same_overlaps(const SnapSet& ss) const {
+    if (ss.clones.size() != clones.size()) return false;
+    for (auto& c : clones) {
+      const auto ov = ss.clone_overlap.find(c.id);
+      if (ov == ss.clone_overlap.end()) return false;
+      std::vector<bool> theirs(c.shared.size(), false);
+      for (auto i = ov->second.begin(); i != ov->second.end(); ++i) {
+        if (i.get_start() + i.get_len() > theirs.size()) return false;
+        std::fill_n(theirs.begin() + i.get_start(), i.get_len(), true);
+      }
+      if (theirs != c.shared) return false;
+    }
+    return true;
+  }
+};
+
+// The PG's statistics against what the store has, and Ceph's rule for the bytes: random writes, deletes, rollbacks,
+// snapshots and trims, while a scrub counts, too.
+TEST_F(OpTest, StatsMatchModel) {
+  run([&]() -> rt::Task<void> {
+    co_await make_pg();
+    const coll_t coll(spg_t(pg_t(0, 1)));
+    auto name = [](int i) { return "o" + std::to_string(i); };
+    auto head = [&](int i) { return hobject_t(object_t(name(i)), "", CEPH_NOSNAP, 0, 1, ""); };
+    constexpr int kObjects = 6;
+    auto count = [&](ObjectCount& n, int i) {
+      const auto on = st->lookup(head(i));
+      if (!on) return;
+      const SnapSet ss = load_snapset(on);
+      for (snapid_t s = 1; s < 400; ++s) {  // those that are there, not those it lists
+        auto c = head(i);
+        c.snap = s;
+        if (const auto clone = st->lookup(c)) n.add(c, clone->size, false, SnapSet());
+      }
+      n.add(head(i), on->size, is_whiteout(on), ss);
+    };
+    std::mt19937 rng(146);
+    auto rnd = [&](uint32_t n) { return uint32_t(rng() % n); };
+    // What an overlap calls shared (rbd export-diff leaves it out) is the same data in the store.
+    int64_t compared = 0;
+    auto truly_shared = [&](int i) -> rt::Task<bool> {
+      const auto on = st->lookup(head(i));
+      const SnapSet ss = load_snapset(on);
+      auto stored = [&](snapid_t s) -> rt::Task<std::string> {
+        auto o = head(i);
+        o.snap = s;
+        ceph::bufferlist b;
+        EXPECT_GE(co_await st->read(o, 0, 20000, &b), 0);
+        co_return b.to_str();
+      };
+      if (ss.clones.empty()) co_return true;
+      std::string clone = co_await stored(ss.clones[0]);
+      for (size_t k = 0; k < ss.clones.size(); ++k) {
+        const std::string next = co_await stored(k + 1 < ss.clones.size() ? ss.clones[k + 1] : snapid_t(CEPH_NOSNAP));
+        const auto& ov = ss.clone_overlap.at(ss.clones[k]);
+        for (auto r = ov.begin(); r != ov.end(); ++r) {
+          const size_t off = r.get_start(), len = r.get_len();
+          if (off + len > std::min(clone.size(), next.size()) || clone.compare(off, len, next, off, len) != 0)
+            co_return false;
+          compared += len;
+        }
+        clone = next;
+      }
+      co_return true;
+    };
+    int written = 0;
+    auto some = [&](size_t len) {  // different with each write, and at each place
+      std::string s(len, 0);
+      ++written;
+      for (size_t k = 0; k < len; ++k) s[k] = char(1 + (written * 31 + k * k / 7) % 251);
+      return data(s);
+    };
+    std::vector<CephObject> model(kObjects);
+    int rollbacks = 0, far = 0, after_one = 0;  // far: past two clones and more
+    object_stat_sum_t stats, old;  // old: without the mark, so of heads only
+    ObjectCount scrub;
+    int scrubbed = 0, clones_seen = 0, whiteouts_seen = 0, scrubs = 0;
+    std::vector<snapid_t> snaps;  // newest first
+    snapid_t last = 0;
+    for (int step = 0; step < 3000; ++step) {
+      const int i = rnd(kObjects);
+      object_stat_sum_t d;
+      if (const uint32_t what = rnd(20); what == 0 && last < 390) {
+        snaps.insert(snaps.begin(), ++last);
+      } else if (what == 1 && snaps.size() > rnd(8)) {  // trimmed, on every object: some 4 stay
+        const auto at = snaps.begin() + rnd(snaps.size());
+        const snapid_t gone = *at;
+        snaps.erase(at);
+        for (int k = 0; k < kObjects; ++k) {
+          const auto on = st->lookup(head(k));
+          SnapSet ss = load_snapset(on);
+          std::vector<snapid_t> removed;
+          const int64_t n = ss.clones.size(), bytes = clone_bytes(ss);
+          model[k].trim(gone);
+          if (!on || !trim_clones(ss, [&](snapid_t s) { return s == gone; }, &removed)) continue;
+          ObjectStore::Transaction t;
+          for (auto s : removed) {
+            auto c = head(k);
+            c.snap = s;
+            t.remove(coll, ghobject_t(c));
+          }
+          PG::WriteInfo w = before_write(on);
+          w.exists = w.existed;
+          w.new_size = w.old_size;
+          w.stored = w.whiteout && !ss.clones.empty();
+          w.clones = int64_t(ss.clones.size()) - n;
+          w.clone_bytes = clone_bytes(ss) - bytes;
+          if (w.whiteout && !w.stored) {
+            t.remove(coll, ghobject_t(head(k)));
+          } else {
+            ceph::bufferlist bl;
+            ss.encode(bl);
+            t.setattr(coll, ghobject_t(head(k)), kSnapsetAttr, bl);
+          }
+          co_await commit(std::move(t));
+          stats.add(w.stats());
+          old.add(never_counted(w.stats(false), old));
+          scrub.written(head(k), w.stats());
+        }
+      } else {
+        auto x = msg(name(i));
+        OpCtx& c = *x->ctx;
+        CephObject& m = model[i];
+        m.begin();
+        const bool existed = c.exists;
+        const snapid_t seen = c.snapset.seq;
+        bool rolled = false;
+        for (int ops = 1 + rnd(4); ops > 0; --ops) {
+          after_one += rolled;
+          const uint32_t at = rnd(9000), len = rnd(5000);
+          switch (rnd(7)) {
+            case 0: c.remove(); m.truncate(0); break;
+            case 1: c.write_full(some(at)); m.write_full(at); break;
+            case 2: if (c.exists) { c.truncate(at); m.truncate(at); } break;
+            case 3:
+              if (!snaps.empty()) {
+                const snapid_t s = snaps[rnd(snaps.size())];
+                snapid_t to;
+                if (resolve_snap(c.snapset, existed, s, &to) < 0) m.truncate(0);
+                else if (to != CEPH_NOSNAP) {
+                  far += m.clones.size() > 2 && m.clones[m.clones.size() - 3].id >= to;
+                  m.rollback(to);
+                  ++rollbacks;
+                  rolled = true;
+                }
+                c.rollback(s);
+              }
+              break;
+            case 4: c.create(false); break;
+            default: c.write(at, some(len)); m.write(at, len);
+          }
+        }
+        if (!c.writes) continue;
+        m.end(existed, last, snaps, seen);
+        c.finish_snaps(SnapContext(last, snaps));
+        c.finish_info();
+        d = x->wi.stats();
+        co_await commit(std::move(x->t));
+        stats.add(d);
+        old.add(never_counted(x->wi.stats(false), old));
+        scrub.written(head(i), d);
+      }
+      ObjectCount all;
+      for (int k = 0; k < kObjects; ++k) count(all, k);
+      EXPECT_TRUE(all.matches(stats)) << "step " << step << ": " << all.text(stats);
+      int64_t bytes = 0, heads = 0;
+      for (int k = 0; k < kObjects; ++k) {
+        bytes += model[k].bytes();
+        heads += model[k].size;
+        EXPECT_TRUE(model[k].same_overlaps(load_snapset(st->lookup(head(k))))) << "step " << step << ", " << name(k);
+        EXPECT_TRUE(co_await truly_shared(k)) << "step " << step << ", " << name(k);
+      }
+      EXPECT_EQ(stats.num_bytes, bytes) << "step " << step;
+      if (!all.matches(stats) || HasFailure()) co_return;
+      clones_seen += stats.num_object_clones > 0;
+      whiteouts_seen += stats.num_whiteouts > 0;
+      const int64_t visible = stats.num_objects - stats.num_object_clones - stats.num_whiteouts;
+      // What clients see, to the byte: nothing grows, and nothing goes missing.
+      EXPECT_EQ(old.num_objects, visible) << "step " << step;
+      EXPECT_EQ(old.num_bytes, heads) << "step " << step;
+      EXPECT_TRUE(old.num_object_clones == 0 && old.num_whiteouts == 0) << "step " << step;
+      if (rnd(4) == 0) {  // the scrub's next chunk
+        count(scrub, scrubbed++);
+        scrub.to = head(scrubbed - 1).get_max_object_boundary();
+        if (scrubbed == kObjects) {
+          EXPECT_TRUE(scrub.matches(stats)) << "step " << step << ": " << scrub.text(stats);
+          scrub = ObjectCount();
+          scrubbed = 0;
+          ++scrubs;
+        }
+      }
+    }
+    EXPECT_GT(clones_seen, 1000);
+    EXPECT_GT(whiteouts_seen, 100);
+    EXPECT_GT(scrubs, 50);
+    EXPECT_GT(rollbacks, 100);
+    EXPECT_GT(far, 20);
+    EXPECT_GT(after_one, 100);
+    EXPECT_GT(compared, 10000000);
+  });
+}
+
+// A damaged SnapSet in one copy must not end the scrub.
+TEST(SnapsetOf, NoneOrDamaged) {
+  std::map<std::string, ceph::bufferlist> attrs;
+  EXPECT_TRUE(snapset_of(attrs).clones.empty());
+  SnapSet ss;
+  ss.clones = {3};
+  ss.clone_size[3] = 10;
+  ss.clone_snaps[3] = {3};
+  ss.clone_overlap[3];
+  ss.encode(attrs[kSnapsetAttr]);
+  EXPECT_EQ(clone_bytes(snapset_of(attrs)), 10);
+  ceph::bufferlist part;
+  part.substr_of(attrs[kSnapsetAttr], 0, attrs[kSnapsetAttr].length() - 3);
+  attrs[kSnapsetAttr] = part;
+  EXPECT_TRUE(snapset_of(attrs).clones.empty());
 }
 
 // An ack for a notify, sent to another object (in a pool the client may

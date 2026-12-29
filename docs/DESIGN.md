@@ -270,6 +270,7 @@ nobody has yet run them from scratch on another machine.
 | Different logs | `scripts/small-log-check.sh OLD_NVOSD_OSD` | an object that one OSD's log cannot take: backfill, recovery and repair go on with the others. Needs a build from before the limits, and a cluster of `quickstart.sh --size 7 --cores 1` |
 | Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9 of one OSD and of all at once, scrub, a primary with unreadable copies, client reads of damaged copies, a recovery source without the object, resent writes, thrash (with `mon_osd_min_down_reporters` at 1 meanwhile, put back after); every object checked against a model. With `M4_CUT=100` the OSDs also cut the connections between them at random meanwhile |
 | Hung disk, without a cluster | `osd_health_test`, `osd_hung_start_test.sh` (in `ctest`) | the rule by itself, against a model, and with the real reactor and store; an OSD started on a dead disk, also with a log that takes nothing |
+| Statistics | `StatsMatchModel` in `osd_caps_test`; `scripts/clone-stats-check.sh [OLD_NVOSD_OSD]` (`quickstart.sh --size 3`) | the counts against what the store has, with random writes, rollbacks and trims while a scrub counts; on the cluster `rados df` against `rados listsnaps`: writes, recovery, another primary, backfill, a deep scrub, trims, and an upgrade from a build that counts no clones |
 | Unfound objects | `scripts/unfound-check.sh` (`quickstart.sh --size 3`) | the one OSD with the newest copies comes back too late for its log, and they are taken from its disk; `mark_unfound_lost revert` and `delete`, with snapshots, with clients that wait, with a replica that hangs, a primary that is killed and the lost OSD coming back meanwhile; with `OLD_OSD=NVOSD_OSD`, refused while an older build is in the PG |
 | Hung disk | `scripts/hung-check.sh` (`quickstart.sh --size 3`) | reads, writes, flushes or a single write of one OSD are never answered: it is marked down, clients go on, no write is lost or done twice, and it is back once the disk answers; it ends when that takes too long, also with one other OSD only; a disk that takes a second for each I/O is left alone |
 | Old copies | `scripts/stray-check.sh` (`quickstart.sh --size 3`) | copies of a PG on OSDs that no longer serve it go once the PG is clean, and none that is needed: moves; restarts of all OSDs, of the primary and of the OSD with the old copy; an OSD that was away; copies in use again while they are removed; SIGKILL of all OSDs during recovery, backfill and removals. Pools of one, two and three copies: the PGs in the stores compared with the map, every object read, a deep scrub at the end |
@@ -989,6 +990,29 @@ fit.
     known (if `ceph.conf` has none), and the monitors drop what has another one, without an answer.
   - A clean stop waits until the monitors have the last ones, 2 s at most. Without monitors it
     takes up to 7 s, with the 5 s for being marked down, and the time to close the stores.
+- **What a PG's statistics count** (`osd/pg_stats.h`), so `rados df`, `ceph df` and pool quotas:
+  as in ceph-osd, all objects that are stored. A clone is an object and counts in `num_object_clones`,
+  too; so does what is left of a deleted object that has clones (`num_whiteouts`). Of a clone
+  `num_bytes` has what it does not share. The primary counts with each write and trim, the
+  replicas take its numbers.
+  - Every scrub counts again, and corrects them. That is a line in the OSD's log. Only if the
+    scrub also found damaged objects is it an error in the cluster log, and left to a repair.
+  - Builds before this counted only the objects that clients see and their bytes. After an upgrade the
+    clones that are there are missing until each PG's next scrub, once a day by default. Until then
+    its writes and trims go on counting as before, only what clients see, as nobody can tell which clones
+    were counted. A PG's statistics have a mark once all is counted (`dirty_stats_invalid`, which
+    is true here: nothing counts `num_objects_dirty`). No format changes; older builds hand it on. From
+    then on a pool with snapshots shows more objects and bytes than before, which can reach a quota that
+    it did not reach.
+  - **No way back for the numbers:** an older build never takes a counted clone out again, not in a trim, a
+    scrub or a repair. After a downgrade such pools show too much for good, and can reach a quota with
+    space free. The same goes for a PG that was counted while an older OSD is its primary, so during a rolling
+    upgrade, and for an upgrade after a downgrade; there a scrub by this build puts it right.
+  - A rollback leaves what the newest clone and the head still share, as in ceph-osd. Older builds forgot
+    all of it. Such clones count in full, and `listsnaps` shows them so, until they are trimmed.
+  - `num_objects_omap`, `num_omap_keys` and `num_omap_bytes` (the values) are those of the last deep
+    scrub. In ceph-osd the first of them goes with each write; here a write does not
+    know whether an object's last key goes. There is no warning about objects with much omap.
 - **Which PG is scrubbed next** (`osd/scrub_turn.h`): each core scrubs one PG at a time.
   What somebody asked for comes first, repairs before scrubs, each in the order they came;
   then the periodic scrub that is due for longest. After eight requests in a row one periodic
