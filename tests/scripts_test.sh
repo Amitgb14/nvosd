@@ -248,9 +248,10 @@ awk -v i=$iops -v s="$secs" 'BEGIN {printf "usual   ops=%d iops=%d avg=1.0us\n",
 STUB
 cat >"$top/bin/key-client" <<'STUB'
 #!/bin/bash
-# The client of bench/key-length. ST/key_fails: "KEYLEN STAGE" that fails. ST/hang: it does not end.
+# The client of bench/key-length. ST/key_fails: "KEYLEN STAGE" that fails. ST/hang: it does not end,
+# if it is to do the stage that is in there.
 echo "$*" >>"$ST/key_calls"
-[[ -f $ST/hang ]] && { touch "$ST/hanging"; exec /usr/bin/sleep 60; }
+[[ -f $ST/hang && "$*" == *"$(<"$ST/hang")"* ]] && { touch "$ST/hanging"; exec /usr/bin/sleep 60; }
 klen=$5
 for s in "${@:10}"; do
   IFS=: read -r what depth _ <<<"$s"
@@ -998,10 +999,12 @@ kl_clean() {
   flock -n "$W/run.lock" true || no "$1: something still holds the run's lock"
 }
 t_key_length_options() {
-  kl_setup; local v
+  kl_setup; local v k
   for v in 0 -1 x 1.5 ""; do [[ ! $v ]] || { TURNS=$v kl; expect 2 "TURNS=$v"; }; done
   for v in 0 0.0 -1 x 1.; do SECS=$v kl; expect 2 "SECS=$v"; done
   for v in obj:16 key:16:differ:100:10 obj:16:both:100:10 obj:-1:differ:100:10; do CASES="obj:16:differ:100:10 $v" kl; expect 2 "CASES=$v"; says "not a case: '$v'"; done
+  for k in SMALL LARGE CLIENTS SIZE LIMIT STAGE_LIMIT; do for v in 0 -1 x 1.5; do (export $k=$v; kl; expect 2 "$k=$v"; says "$k is"; exit $bad) || bad=1; done; done
+  for k in OSD_CPUS CLIENT_CPUS; do for v in x -1 1, 1-; do (export $k=$v; kl; expect 2 "$k=$v"; says "$k is"; exit $bad) || bad=1; done; done
   for v in 0 -1 x 1.5; do BELOW=$v kl; expect 2 "BELOW=$v"; done
   kl --help; expect 2 "--help"; says "run.sh \[NAME\]"
   FILE=$ST/none kl; expect 2 "no such FILE"
@@ -1020,17 +1023,45 @@ t_key_length_turns() {
 }
 t_key_length_a_case_fails() {  # it is named, and the others go on
   kl_setup; local s
-  for s in fill cold read write; do
+  for s in fill cold all read write; do
     echo "16 $s" >"$ST/key_fails"; kl; expect 1 "$s fails"; says "FAILED: obj:16:differ:100:10, .*$s:.* -5"; says "| | .*512 |"; kl_clean "$s fails"
   done
   rm "$ST/key_fails"; echo 'exit 1' >"$R/build/nvosd/tools/store/nvosd-store"; kl; expect 1 "no index size"; says "the restart"; kl_clean "no index size"
 }
 t_key_length_stopped() {
-  kl_setup; local sig to; touch "$ST/hang"
-  for sig in TERM INT; do for to in "" -; do
-    rm -f "$ST/hanging"; kl & ml_signalled $sig "$to" "$ST/hanging" 10; kl_clean "$sig to $to"
-  done; done
+  kl_setup; local sig to at; touch "$ST/hang"
+  for sig in TERM INT; do for to in "" -; do for at in cases:fill cases:cold cases:write limit:fill limit:read; do
+    echo "${at#*:}:" >"$ST/hang"; rm -f "$ST/hanging"
+    FILE=$C/${at%:*}.sh kl & ml_signalled $sig "$to" "$ST/hanging" 10; kl_clean "$sig to $to in $at"
+  done; done; done
+  echo fill: >"$ST/hang"
   rm -f "$ST/hanging"; LIMIT=3 kl; expect 1 "the time limit"; kl_clean "the time limit"
+}
+t_key_length_cpus() {  # each of the two set alone, both, and none
+  kl_setup; local v cores others
+  about() { grep -h "^SECS=" "$W"/results/*/about; rm -r "$W/results"; }
+  klc() { (unset OSD_CPUS CLIENT_CPUS; export PGS=7 TURNS=1 CASES=obj:16:differ:100:10 "$@"; ml "$C/run.sh"; expect 0 "$*"; exit $bad) || bad=1; }
+  cores=$(lscpu -p=CORE | grep -v "^#" | sort -u | wc -l)
+  klc CLIENT_CPUS=0; [[ $(about) == *" CLIENT_CPUS=0" ]] || no "CLIENT_CPUS alone is not kept"
+  klc OSD_CPUS=0; others=$(about); others=,${others##*=},
+  ((cores < 2)) || [[ $others != ,, && $others != *,0,* ]] || no "OSD_CPUS=0 alone: the client has $others"
+  for v in $(sed 's/-/ /; s/,/ /g' /sys/devices/system/cpu/cpu0/topology/thread_siblings_list); do [[ $others != *,$v,* ]] || no "the client has the OSD's core: $others"; done
+  klc OSD_CPUS=0 CLIENT_CPUS=0; [[ $(about) == *" OSD_CPUS=0 CLIENT_CPUS=0" ]] || no "both set are not kept"
+  klc OSD_CPUS=; [[ $(about) == *" OSD_CPUS= CLIENT_CPUS=" ]] || no "OSD_CPUS= still pins the client"
+}
+t_key_length_long_stages() {  # the time limits grow with SECS, and one that is set is kept
+  kl_setup; sed -i 's/^exec 3>&2/echo "limits $LIMIT $STAGE_LIMIT"; exit; &/' "$C/run.sh"
+  SECS=1 kl; says "limits 988 124"; SECS=0.5 kl; says "limits 900 122"; SECS=60 kl; says "limits 6180 242"; SECS=0090.5 kl; says "limits 8820 302"
+  SECS=60 LIMIT=7 STAGE_LIMIT=8 kl; says "limits 7 8"
+}
+t_key_length_fits() {
+  kl_setup; FILE=$C/fits.sh kl; expect 0 "fits.sh"; says "fits obj:16:differ:100:10: 0 pages in some 9 s, 6250 reads"; says "fits obj:512:"; kl_clean fits.sh
+  echo "16 read" >"$ST/key_fails"; FILE=$C/fits.sh kl; expect 1 "fits.sh, a read fails"; says "FAILED: obj:16"; says "fits obj:512:"; kl_clean "fits.sh, a read fails"
+}
+t_key_length_another_runs_containers() {
+  kl_setup; theirs nvkeys-mon nvkeys-mgr nvkeys-osd0
+  kl; expect 1 "with another checkout's run going on"
+  [[ $(ls "$ST/ctr" | wc -l) == 3 ]] || no "removed another run's: left $(ls "$ST/ctr" | tr '\n' ' ')"
 }
 t_key_length_tables() {  # no difference is claimed where the turns overlap, nor from one turn
   sums() { local v k; rc=0; for v; do IFS=, read -r k i <<<"$v"; echo "R {\"kind\": \"obj\", \"klen\": $k, \"shape\": \"differ\", \"value\": 100, \"entries\": 9, \"turn\": 1, \"stage\": \"read\", \"depth\": 1, \"ops\": 1, \"iops\": $i, \"p50\": 1, \"p99\": 1}"; done >"$ST/in"

@@ -5,12 +5,12 @@
 # cluster away first. Some 30 minutes; nothing else should run on the machine. First: ninja -C build/nvosd, prepare.sh.
 #   SECS         seconds for each timed stage (1)        SMALL, LARGE  entries (5000 100000): the index fits, or not
 #   CLIENTS      librados clients (4), see limit.sh      SIZE          GiB of the store (5); MIN_FREE: cluster.sh
-#   OSD_CPUS, CLIENT_CPUS  where they run ("": anywhere). By default the OSD has the last two cores, with both
-#                threads of each, and the client the others.
+#   OSD_CPUS, CLIENT_CPUS  where they run ("": anywhere). By default the OSD has the last two cores, and the
+#                client all but the OSD's, with both threads of each.
 #   CASES        "KIND:KEYLEN:SHAPE:VALUE:ENTRIES ...", instead of all
 #   FILE         instead of cases.sh, in one turn: limit.sh, whether the client limits the result; fits.sh, whether
 #                the index fits in its memory with $CASES
-#   LIMIT        seconds for a turn (900)
+#   LIMIT, STAGE_LIMIT  seconds for a turn, and for a call of the client: by default more with a longer SECS
 #   BELOW        waits before each turn until the load is below this (off)
 set -uo pipefail
 [[ $# -le 1 && ${1:-} != -* ]] || { sed -n 2,14p "$0"; exit 2; }
@@ -21,11 +21,17 @@ export SECS=${SECS:-1} SMALL=${SMALL:-5000} LARGE=${LARGE:-100000} CLIENTS=${CLI
 for v in SMALL LARGE CLIENTS TURNS; do [[ ${!v} =~ ^[1-9][0-9]{0,8}$ ]] || no "$v is a whole number from 1 on: '${!v}'"; done
 [[ ! ${BELOW:-} || $BELOW =~ ^[1-9][0-9]{0,3}$ ]] || no "BELOW is a load, a whole number from 1 on: '$BELOW'"
 [[ $SECS =~ ^[0-9]{1,4}(\.[0-9]+)?$ && $SECS =~ [1-9] ]] || no "SECS is a time above 0: '$SECS'"
-if [[ -z ${OSD_CPUS+x} ]]; then   # the last two cores
+for v in SIZE ${LIMIT:+LIMIT} ${STAGE_LIMIT:+STAGE_LIMIT}; do [[ ${!v} =~ ^[1-9][0-9]{0,8}$ ]] || no "$v is a whole number from 1 on: '${!v}'"; done
+for v in OSD_CPUS CLIENT_CPUS; do [[ ${!v:-} =~ ^([0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*)?$ ]] || no "$v is a list of CPUs, such as 6,7 or 0-5: '${!v}'"; done
+# Time for the timed stages: 4 for each of 22 cases, or 64 in limit.sh; 2 in a call of the client.
+s=${SECS%.*}; export STAGE_LIMIT=${STAGE_LIMIT:-$((120 + 2 * (10#$s + 1)))}; LIMIT=${LIMIT:-$((900 + 88 * 10#$s))}
+cpus() { python3 -I -c 'import re,sys
+print(*sorted({i for a, b in re.findall(r"(\d+)(?:-(\d+))?", sys.stdin.read()) for i in range(int(a), int(b or a) + 1)}))'; }
+[[ ${OSD_CPUS+x} ]] ||   # the last two cores
   OSD_CPUS=$(lscpu -p=CPU,CORE | awk -F, '!/^#/ {if (!($2 in f)) {f[$2] = $1; n++} } END {if (n >= 4) print f[n-2] "," f[n-1]}')
-  mine=",$(for x in ${OSD_CPUS//,/ }; do cat /sys/devices/system/cpu/cpu$x/topology/thread_siblings_list; done | python3 -I -c 'import re,sys
-print(*[i for a, b in re.findall(r"(\d+)(?:-(\d+))?", sys.stdin.read()) for i in range(int(a), int(b or a) + 1)], sep=",")'),"
-  CLIENT_CPUS=$(for ((x = 0; x < $(nproc --all); x++)); do [[ $mine == *,$x,* ]] || echo $x; done | paste -sd,)
+if [[ -z ${CLIENT_CPUS+x} && $OSD_CPUS ]]; then   # all but the OSD's cores
+  mine=" $(for x in $(cpus <<<"$OSD_CPUS"); do cat /sys/devices/system/cpu/cpu$x/topology/thread_siblings_list || echo $x; done 2>/dev/null | cpus) "
+  CLIENT_CPUS=$(for ((x = 0; x < $(nproc --all); x++)); do [[ $mine == *" $x "* ]] || echo $x; done | paste -sd,)
 fi
 export OSD_CPUS CLIENT_CPUS=${CLIENT_CPUS:-}
 all=(); for e in $SMALL $LARGE; do
@@ -48,7 +54,7 @@ for ((t = 1; t <= TURNS; t++)); do
   D=(); for ((i = 0; i < k; i++)); do case $((t % 3)) in 1) j=$i ;; 2) j=$((k - 1 - i)) ;; 0) j=$(((i + k / 2) % k)) ;; esac; D+=(${C[j]}); done
   [[ ! ${BELOW:-} ]] || until awk -v b=$BELOW '{exit !($1 < b)}' /proc/loadavg; do sleep 2; done
   echo "$(date +%T) turn $t starts, load $(cut -d' ' -f1-3 /proc/loadavg)" | tee -a $O/about
-  TURN=$t CASES="${D[*]}" timeout -k 400 ${LIMIT:-900} bash $H/../model-load/cluster.sh nvosd $FILE >$O/turn-$t 2>&1 & child=$!; wait $child; r=$?; child=; ((r == 0)) || bad=1
+  TURN=$t CASES="${D[*]}" timeout -k 400 $LIMIT bash $H/../model-load/cluster.sh nvosd $FILE >$O/turn-$t 2>&1 & child=$!; wait $child; r=$?; child=; ((r == 0)) || bad=1
   echo "$(date +%T) turn $t rc $r, $((SECONDS - t0)) s so far, load $(cut -d' ' -f1 /proc/loadavg)"; grep -hE "^fits|FAILED|GB free|cannot|another run|refuse" $O/turn-$t | head -${#C[@]}
 done
 [[ $FILE == */fits.sh ]] || python3 -I $H/sum.py $O/turn-* | tee $O/table; exit $bad
