@@ -14,8 +14,10 @@
 #        cannot be done yet. Until they are (240 s at most), numbers are appended to
 #        other objects without a break, MOST under way at once: each must be there in
 #        the end, once and in order
-#   overload-check.py resent POOL N           appends N numbers to one object, and says how many
-#        have an answer after 3 s. Each must be there in the end, once and in order
+#   overload-check.py resent POOL N           appends numbers to one object, one by one until
+#        there is no answer, then N at once, and says how many have one after
+#        3 s. Each must be there in the end, once and in order
+#   overload-check.py count POOL              how many of these are in the object
 import os, signal, sys, threading, time
 import rados
 
@@ -158,19 +160,36 @@ def order():  # (pool with one PG)
 
 
 def resent():  # (stopped after it has said so, and let go on after the interval has changed)
-    c, io = client()
-    n, done = int(sys.argv[3]), []
-    for k in range(n):
-        done.append(io.aio_append("resent", b"%09d\n" % k))
+    c, io = client(ms_inject_delay_type="osd", ms_inject_delay_max="5", ms_inject_delay_probability="0")
+    n, done, last = int(sys.argv[3]), [], time.time()
+
+    def append():
+        done.append(io.aio_append("resent", b"%09d\n" % len(done)))
+
+    # One after the other until an OSD answers no more, and then the rest at once: the
+    # primary sends them only as long as it has just heard how much room that OSD has.
+    append()
+    while time.time() - last < 0.3:
+        if done[-1].is_complete():
+            if len(done) == 20:
+                print("ready", flush=True)
+            append()
+            last = time.time()
+        time.sleep(0.01)
+    before = len(done) - 1
+    while len(done) < before + n:
+        append()
     time.sleep(3)
-    print(f"{n} appends sent, {sum(d.is_complete() for d in done)} answered", flush=True)
+    print(f"{n} appends sent, {sum(d.is_complete() for d in done[before:])} answered, {before} before them", flush=True)
+    # Answers from before the change come after the new map: it does not know them by then.
+    c.conf_set("ms_inject_delay_probability", "1")
     for d in done:
         d.wait_for_complete()
     bad = [d.get_return_value() for d in done if d.get_return_value() != 0]
     got = [int(x) for x in io.read("resent", 1 << 20).split()]
     twice = len(got) - len(set(got))
-    print(f"{len(got)} appends in the object, {twice} of them twice; errors: {bad[:3]}", flush=True)
-    return not bad and got == list(range(n))
+    print(f"{len(done)} appends, {twice} of them twice; errors: {bad[:3]}", flush=True)
+    return not bad and got == list(range(len(done)))
 
 
 def live():
@@ -236,6 +255,10 @@ elif what == "order":
     ok = order()
 elif what == "resent":
     ok = resent()
+elif what == "count":
+    c, io = client()
+    print(io.stat("resent")[0] // 10, flush=True)
+    ok = True
 elif what == "live":
     live()
 else:

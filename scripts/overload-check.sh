@@ -12,7 +12,8 @@
 # sent again: with another primary, and with the one that stays. About seven minutes. The OSDs
 # need two cores or more (quickstart.sh --cores 2): a client's ops then wait on several cores
 # of an OSD at once.
-#   scripts/overload-check.sh [inactive] [stopped] [cap] [order] [resent]
+#   scripts/overload-check.sh [inactive] [stopped] [cap] [order]
+#     [resent, or one of its two cases: resent-another, resent-same]
 # Makes and deletes the pools nvheld, nvlive, nvorder and nvresent.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -239,16 +240,17 @@ fi
 # Their client stops, the interval changes, another one writes more than the log and its dups
 # hold, and the first goes on and sends its writes again.
 resent() {  # resent another|same: the primary after the change
-  local id p r1 r2 h n=100 log
+  local id p r1 r2 h n=100 log there known
   c osd pool create nvresent 1 1 replicated "$rule" --autoscale-mode=off >/dev/null 2>&1
   c osd pool set nvresent size 3 >/dev/null 2>&1
   c osd pool set nvresent min_size 1 >/dev/null 2>&1
   wait_clean
   id=$(c osd pool ls detail | awk '$3 == "\x27nvresent\x27" {print $2}')
   read -r p r1 r2 < <(c pg map "$id.0" | sed 's/.*acting \[\([0-9]*\),\([0-9]*\),\([0-9]*\)\].*/\1 \2 \3/')
-  kill -STOP "$(cat "build/osd$r2.pid")"
   py resent nvresent $n >build/overload.resent 2>&1 &
   h=$!
+  for _ in $(seq 60); do grep -q ready build/overload.resent && break; sleep 0.5; done
+  kill -STOP "$(cat "build/osd$r2.pid")"
   for _ in $(seq 60); do grep -q "appends sent" build/overload.resent && break; sleep 0.5; done
   grep -q "$n appends sent, 0 answered" build/overload.resent || fail "resent $1: $(tail -3 build/overload.resent)"
   podman exec nvosd-mon pkill -STOP -f "overload-check.py resent"
@@ -263,6 +265,11 @@ resent() {  # resent another|same: the primary after the change
   fi
   py names nvresent other 5000 x || fail "resent $1: writes of the other client"
   grep "may send again, which could then be" "$log" && fail "resent $1: the OSD did not hold them"
+  # Without one that was applied and not answered this shows nothing. (Not all are: the primary
+  # sends a replica that does not answer only so many.)
+  there=$(py count nvresent) || fail "resent $1: the object"
+  known=$(grep -oE "[0-9]+ before them" build/overload.resent | cut -d' ' -f1)
+  ((there > known)) || fail "resent $1: none was applied without an answer ($there there, $known answered)"
   podman exec nvosd-mon pkill -CONT -f "overload-check.py resent"
   wait $h || fail "resent $1: $(tail -3 build/overload.resent)"
   kill -CONT "$(cat "build/osd$r2.pid")" 2>/dev/null || true
@@ -270,12 +277,13 @@ resent() {  # resent another|same: the primary after the change
   stopped=
   wait_clean
   c osd pool rm nvresent nvresent --yes-i-really-really-mean-it >/dev/null 2>&1
-  echo "ok   resent, $1 primary: $(tail -1 build/overload.resent), after 5000 of another client"
+  echo "ok   resent, $1 primary: $(tail -1 build/overload.resent); $((there - known)) were applied and not answered, before 5000 of another client"
 }
-if want resent; then
+if want resent || want resent-another || want resent-same; then
   for o in osd_min_pg_log_entries osd_max_pg_log_entries osd_pg_log_dups_tracked; do c config set osd $o 1000 >/dev/null; done
   sleep 3
-  resent another
-  resent same
+  for how in another same; do
+    if want resent || want "resent-$how"; then resent $how; fi
+  done
 fi
 echo "Overload check passed"
