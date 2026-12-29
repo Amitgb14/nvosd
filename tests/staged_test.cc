@@ -1485,6 +1485,11 @@ class LogWaitTest : public StagedTest {
       co_await pass(ms(1));
     }
   }
+  // Until then, or so long.
+  template <typename F>
+  static rt::Task<void> at_most(rt::Clock::duration d, F cond) {
+    for (const auto end = rt::Clock::now() + d; !cond() && rt::Clock::now() < end;) co_await pass(ms(1));
+  }
   rt::Task<void> all_done() { co_await until([&] { return !running; }); }
   static Txn mark(const std::string& v, const ghobject_t& meta = kMeta) {
     Txn t;
@@ -2492,21 +2497,23 @@ TEST_F(LogWaitTest, AShareToldDuringTheTry) {
     SCOPED_TRACE(during);
     auto s = co_await make(256 << 20);
     co_await fill(*s, 60 << 20);
-    std::optional<rt::Clock::time_point> told;
-    if (!during) told = rt::Clock::now();
-    wait.leave = [&] { return told && rt::Clock::now() - *told < ms(500) ? 40 << 20 : 0; };
+    bool told = !during, over = false;  // (not by the clock: it must not be over before the log is refused)
+    wait.leave = [&] { return told && !over ? 40 << 20 : 0; };
     osd::PgCommits c;
     Result a;
     int steps = 0;
     Staged how;
     how.after_commit = [&] {
-      if (++steps == 3 && !told) told = rt::Clock::now();
+      if (++steps == 3) told = true;
       return true;
     };
     start(c, *s, kPg, 'a', log_txn(8000, 0, 0, "1", 1000), true, &a, how);
     co_await until([&] { return a.r != 1 || c.refused(kPg); });
     EXPECT_EQ(a.r, 1) << "this tests nothing";
-    for (int i = 0; i < 5000 && a.r == 1; ++i) co_await pass(ms(1));
+    co_await pass(ms(100));
+    EXPECT_EQ(a.r, 1) << "went in though the share is not over";
+    over = true;
+    co_await at_most(std::chrono::seconds(15), [&] { return a.r != 1; });
     EXPECT_EQ(a.r, 0) << "waits on though the share is over";
     stopping = true;
     co_await all_done();
