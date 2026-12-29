@@ -265,6 +265,10 @@ if [[ $WHAT == all || $WHAT == behind ]]; then
   ok "an OSD that missed 7000 writes"
 fi
 if [[ $WHAT == all || $WHAT == primary ]]; then
+  # Not into the pool of the step before: with its 7000 objects and their log on the core of 189 MiB
+  # there are some 86 MiB left. This log takes 82, and the store keeps 7 for itself: the OSD would
+  # wait for room for 2 minutes, and stop.
+  [[ $WHAT != all ]] || fresh "${LONG[@]}"
   stop "$X"
   py make primary 7000 || fail "writes"
   beside_begin primary
@@ -591,18 +595,25 @@ fi
 # osd.$X, behind by 7000 writes, comes back, and its core has no room for the log. What
 # fills it is in a pool of one copy, in a PG that is on the same core of osd.$X. With "stop"
 # it ends once osd.$X is stopped.
+# FILL_PGS, FILL_MB: the fill pool's PGs, and what it puts on the core.
 full_core() {
-  local pool fill i pg up
+  local pool fill i pg up n=${FILL_PGS:-128}
   fresh "${LONG[@]}"
-  c osd pool create $FILL 128 128 replicated nv --autoscale-mode=off >/dev/null 2>&1
-  c osd pool set $FILL size 1 --yes-i-really-mean-it >/dev/null 2>&1 || fail "$1: a pool of one copy"
-  c osd pool set $FILL min_size 1 >/dev/null 2>&1
   pool=${PG%%.*} FILL_KEY=
-  fill=$(c osd map $FILL x -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["pool_id"])')
-  for i in $(seq 300); do
-    read -r pg up <<<"$(c osd map $FILL "k$i" -f json | python3 -I -c 'import json,sys; m=json.load(sys.stdin); print(m["pgid"], *m["up"])')"
-    # (OsdShared::shard_of(), of 8 cores.)
-    if [[ $up == "$X" ]] && ((((0x${pg#*.} ^ fill) & 7) == (pool & 7))); then FILL_KEY=k$i; break; fi
+  # (By chance none of its PGs is on that core of osd.$X, with 64 of them in 4 of 100 runs: again,
+  # with another id they are elsewhere.)
+  for _ in 1 2 3 4 5; do
+    c osd pool create $FILL "$n" "$n" replicated nv --autoscale-mode=off >/dev/null 2>&1
+    c osd pool set $FILL size 1 --yes-i-really-mean-it >/dev/null 2>&1 || fail "$1: a pool of one copy"
+    c osd pool set $FILL min_size 1 >/dev/null 2>&1
+    fill=$(c osd map $FILL x -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["pool_id"])')
+    for i in $(seq 300); do
+      read -r pg up <<<"$(c osd map $FILL "k$i" -f json | python3 -I -c 'import json,sys; m=json.load(sys.stdin); print(m["pgid"], *m["up"])')"
+      # (OsdShared::shard_of(), of 8 cores.)
+      if [[ $up == "$X" ]] && ((((0x${pg#*.} ^ fill) & 7) == (pool & 7))); then FILL_KEY=k$i; break; fi
+    done
+    [[ -z $FILL_KEY ]] || break
+    c osd pool rm $FILL $FILL --yes-i-really-really-mean-it >/dev/null 2>&1
   done
   [[ -n $FILL_KEY ]] || fail "$1: no PG on the core"
   for _ in $(seq 60); do c pg stat 2>/dev/null | grep -qE '(creating|peering|unknown)' || break; sleep 1; done
@@ -628,7 +639,7 @@ full_core() {
   within 60 "$1: osd.$X did not wait for room" said 'no room for a PG log'
   waits_since=$SECONDS
 }
-filled() { timeout 280 podman exec nvosd-mon python3 -I /tmp/pg-log-check.py $FILL "$1" data 105 "$FILL_KEY"; }
+filled() { timeout 280 podman exec nvosd-mon python3 -I /tmp/pg-log-check.py $FILL "$1" data "${FILL_MB:-105}" "$FILL_KEY"; }
 # No write of the client failed, however long it waited for the full flag to go.
 stream_end() {
   echo >&$bin
@@ -735,13 +746,17 @@ if [[ $WHAT == all || $WHAT == fullout ]]; then
 fi
 if [[ $WHAT == all || $WHAT == small ]]; then
   # The fill first, while the core has few PGs: what clients leave free goes by their number.
-  # Even so clients leave a fifth of the core free, some 38 MiB: 16 such logs fit, 32 do not.
-  # Then, while osd.$X is down, 256 PGs come, 32 on each core, with 140 entries each. It misses all
+  # With some 8 PGs the core of 189 MiB is full at about 83%, and the fill and the client beside it
+  # bring it to 76%. A log takes three times its size while it is written: some 14 of them fit.
+  # Then, while osd.$X is down, 160 PGs come, 20 on each core, with 140 entries each. (With them a
+  # core is full at some 35%. The other two OSDs must stay below that: with 32 on each core it
+  # would be less than 10%, and they would take no writes.) It misses all
   # the objects, so an entry takes up to 7 KiB (three times the name), and a log is just below
   # 1 MiB: the OSD writes it in one transaction. Those of its fullest core have to wait.
+  FILL_PGS=64 FILL_MB=120
   full_core small stop
   c config set global mon_max_pg_per_osd 500 >/dev/null 2>&1
-  c osd pool create $SMALL 256 256 replicated nv --autoscale-mode=off >/dev/null 2>&1
+  c osd pool create $SMALL 160 160 replicated nv --autoscale-mode=off >/dev/null 2>&1
   c osd pool set $SMALL size 3 >/dev/null 2>&1; c osd pool set $SMALL min_size 1 >/dev/null 2>&1
   small=$(c osd map $SMALL x -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["pool_id"])')
   keys=() pgs=" "
@@ -749,7 +764,7 @@ if [[ $WHAT == all || $WHAT == small ]]; then
     ((((0x${pg#*.} ^ small) & 7) == (${PG%%.*} & 7))) && [[ $pgs != *" $pg "* ]] || continue
     keys+=("$k") pgs+="$pg "
   done < <(timeout 60 podman exec nvosd-mon python3 -I /tmp/pg-log-check.py $SMALL pgs k 2000)
-  ((${#keys[@]} >= 28)) || fail "small: only ${#keys[@]} PGs on the core"
+  ((${#keys[@]} >= 18)) || fail "small: only ${#keys[@]} PGs on the core"
   IFS=, ; all_keys="${keys[*]}"; unset IFS
   each=140
   timeout 280 podman exec nvosd-mon python3 -I /tmp/pg-log-check.py $SMALL make small $((each * ${#keys[@]})) "$all_keys" || fail "small: writes"
@@ -774,6 +789,7 @@ if [[ $WHAT == all || $WHAT == small ]]; then
   ok "${#keys[@]} PG logs just below 1 MiB on a full core: $n waited, and all are in"
   c osd pool rm $SMALL $SMALL --yes-i-really-really-mean-it >/dev/null 2>&1
   rm_fill
+  unset FILL_PGS FILL_MB
 fi
 if [[ -n $OLD && ( $WHAT == all || $WHAT == older ) ]]; then
   fresh "${LONG[@]}"

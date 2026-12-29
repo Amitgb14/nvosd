@@ -29,7 +29,7 @@ in `bench/results/`.
 | Client capabilities | cephx caps enforced as `ceph-osd` does | Every client op is checked against its key's osd caps with Ceph's `OSDCap` (`src/osd/op_caps.cc`); refused ops get EPERM, and caps that are missing or do not parse allow nothing. Stricter than `ceph-osd` here: a grant with an object prefix never allows a listing, whatever locator key the client sends; a client's id must be its ticket's; op codes that neither read nor write need a write cap; caps followed by other bytes count as broken. A connection keeps the caps it was opened with, as with classic OSDs. Whatever the caps, a client cannot reach a PG's own object (empty name), write at a snapshot or over a clone, answer a notify through another object, or use another client's id. Whether a message writes is decided by its ops, never by `CEPH_OSD_FLAG_WRITE`, also for duplicates, scrub and a full store. Classes must be in `osd_class_load_list`, read when the first class is called: a change needs a restart. |
 | Fencing | Blocklisted clients refused as `ceph-osd` does | Every client op is checked against the OSD map's blocklist (address and nonce, whole address, range) and refused with EBLOCKLISTED (`src/osd/fence.h`): when it comes, and once more just before its write gets its place in the PG log. Ops that wait in between (for a map, their PG, an object, a scrub) are marked when a map with the entry comes, and stay refused if the entry is removed or expires while they wait; `ceph-osd` would run them then. What was under way before is ordered before anything of the new owner, whose ops carry the epoch of the map with the entry and wait until the OSD has it. Listings are refused too. Blocklisted clients' watches are dropped. Clients are known by the address they give themselves (`IP:0/nonce`, the same after a reconnect), as in `ceph-osd`: in watches, locks, for object classes and in the blocklist. It is the client's word: one that lies can dodge the blocklist, or take a lock in another client's name, so that breaking the lock fences that one; with the address `IP:0/0` even every client on that IP, as such an entry stands for the whole address. Fencing stops clients that do not know they have lost their lock, not hostile ones: take away their key for that. Upgrading from a build without it: "Fencing after an upgrade". The capabilities' network check goes by the socket's address. |
 | Placement | CRUSH as classic OSDs | `crush_location` and `osd_crush_update_on_start` honoured at start, so a restarted OSD stays where it was put. |
-| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (24), msgr2 against misbehaving peers and its sessions (12), messages between OSDs while connections are cut (32), client capabilities and what no client may do (37), fencing (20), OSD placement and full state (14), the room in replicas' stores (58, with a real store filled by many primaries), the order of writes dropped for want of room (6, with a model of the clients), heartbeats (8), booting (20), objects as recovery sends them, and into a full store (27), which reply answers which recovery or scrub request (21), which OSD an object is pulled from, when again, and the order of a backfill (30), a backfill while clients write, delete and make objects again (7), the order of ops that wait or start again (38), unfound objects (28), which log entries stay for writes that are sent again (32, two of them with a model of clients, and 50 in an OSD, one with a model of clients, too), when a PG's old copies go (15), what comes for a PG while its copy is removed, and PG logs that wait for room (62), scrub's comparison and chunks (9), the cluster's flags and trimming, and the order of scrubs (48) and store (146: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, stores filled to the end, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/caps-check.sh` (client capabilities), `scripts/fence-check.sh` (blocklisted clients), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
+| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (24), msgr2 against misbehaving peers and its sessions (12), messages between OSDs while connections are cut (32), client capabilities and what no client may do (37), fencing (20), OSD placement and full state (14), the room in replicas' stores (80, with a real store filled by many primaries), the order of writes dropped for want of room (6, with a model of the clients), heartbeats (8), booting (20), objects as recovery sends them, and into a full store (27), which reply answers which recovery or scrub request (21), which OSD an object is pulled from, when again, and the order of a backfill (30), a backfill while clients write, delete and make objects again (7), the order of ops that wait or start again (38), unfound objects (28), which log entries stay for writes that are sent again (32, two of them with a model of clients, and 50 in an OSD, one with a model of clients, too), when a PG's old copies go (15), what comes for a PG while its copy is removed, and PG logs that wait for room (70), scrub's comparison and chunks (9), the cluster's flags and trimming, and the order of scrubs (48) and store (146: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, stores filled to the end, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/caps-check.sh` (client capabilities), `scripts/fence-check.sh` (blocklisted clients), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
 | Memory allocator | Not specified | tcmalloc, as `ceph-osd` uses. |
 
 | Milestone | State |
@@ -778,21 +778,37 @@ and the other replicas have the write by then. Hence:
   the shares that this core told the primaries in the last 4 to 5 s (the 2 s that one
   counts, and the way there; kept by the second): the store's own clients, what recovery and backfill
   push or pull, and a repair (`Osd::leave_free()`). A pushed object without that room
-  is refused, as below. Without other PGs' writes a store fills up to 97%; one of
-  1 GiB per core up to 78% with 50 or 100 PGs, one of 10 GiB with 100 PGs up to 96%.
-  While shares are out they stop earlier, by up to a quarter of what is left. If the
-  room is not enough all the same the OSD stops, as `ceph-osd` does. That takes more
-  than some 50 PGs for each GiB of a core's store (the part kept for them is at most
-  a fifth of it), its own clients that fill it, and most PGs at once: seen with 100
-  PGs on 1 GiB, where 18 of 100 failed (#118).
+  is refused, as below. While shares are out they stop earlier, by up to a quarter of
+  what is left. If the room is not enough all the same the OSD stops, as `ceph-osd` does.
+  How full a store gets (before #118, when no more than a fifth of it was kept, in
+  brackets where that differs, worked out with `room_end()`). A store's size here is its
+  room for data, without the log:
+
+  | Store of a core | 30 PGs | 100 PGs | 200 PGs |
+  |---|---|---|---|
+  | 1 GiB | 89% | 58% (78%) | 14% (78%) |
+  | 10 GiB | 97% | 96% | 91% |
+  | 100 GiB | 97% | 97% | 97% |
+  | 500 GiB | 97% | 97% | 97% |
+
+  With some 230 PGs or more for each GiB it takes no data at all. An OSD whose PGs take
+  more than a fifth of a store says so in its log at the start, and when PGs come.
+  **After an upgrade** a small store with many PGs can be above its new end: it is full,
+  takes deletes, peering and what primaries have logged, and recovery to it pauses. It
+  goes on by itself once there is room, so such a PG can stay degraded until something
+  is deleted.
 - **Waiting for our own store**: a client's write that finds no room beside all that
   asks again every 50 ms for up to 4 s, by when the shares have run out, and each
   time the store makes what room a checkpoint can. On a store that is full it is
   refused after those 4 s. (Longer beside PG logs that are written or wait for room: "PG
-  logs of any size".) Those that wait have no order among them: new small ones
-  can pass a larger one, and one that gets no turn in 4 s is dropped with the full
-  flag though usual writes have room (seen with 32 clients that write 500 keys at a
-  time, within 5% of the end: 0 to 15 of 2000; #119). A write that also stood in its PG's
+  logs of any size".) Clients' writes and pushes wait in one
+  line for each core (`RoomLine`), in the order they came. Only the first makes the
+  store try. A smaller one goes past it if there is room for that now; during the first
+  one's tries all of those together, pushes too, take no more than it needs itself, so it
+  gets in. One that has to wait for a replica meanwhile holds up nobody in this line, and
+  comes back to where it stood.
+  The 4 s begin again when a first one gets its room: while the line moves nobody is
+  refused. A write that also stood in its PG's
   line for the replicas keeps its place there meanwhile, and the PG's others wait
   behind it.
 - **Accepted all the same**: deletes, peering and the PG log. A delete is what
@@ -831,7 +847,7 @@ and the other replicas have the write by then. Hence:
   that as a client's write does, up to 4 s for each piece. Then the push is refused
   to the primary, which goes on with the other objects. A read repair without room
   gives the client EIO. A small store with many PGs that an older build filled past
-  the end above (78% with 50 PGs on 1 GiB) recovers only once something is deleted.
+  the end above (58% with 100 PGs on 1 GiB) recovers only once something is deleted.
   While only refused ones are left, the PG shows `recovery_toofull` or
   `backfill_toofull`, also far below every ratio, keeps its reservations, and
   tries them again every 30 s. In a refusal the object is followed by three names
@@ -1039,9 +1055,12 @@ keep that rule, and do it in several (`src/store/staged.h`):
   removals, and what takes a log's place when its PG is removed may take the slack. It does
   not leave one write free for every PG, as clients and recovery do: it would find no
   room on any store that clients have filled. But a primary that heard a share longer ago, and
-  has written nothing since, may still send one write by it: that is left free as well, for a
-  fifth of the store at most, until it is told "full" or the interval is over. A log that does
-  not fit beside those waits, they are told, and it goes in some 5 s later. While it waits the core promises nothing new, so
+  has written nothing since, may still send one write by it: that is left free as well, for
+  all of them, until it is told "full" or the interval is over. (For a fifth of the store at
+  most before #118: such writes could then find no room.) A log that does not fit beside
+  those waits, all are told, and it goes in some 5 s later. So it does with so many PGs that
+  their writes would take more than the whole store: that never keeps a log out for longer.
+  The OSD says so once in its log. While it waits the core promises nothing new, so
   the promises run out, and it is tried again then: some 5 s later.
 - *Then the PG waits* (`LogWait` in `src/osd/pg_commits.h`), at most 2 minutes from its
   first refusal. The same transaction is tried again when there is more room, once a

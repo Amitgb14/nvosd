@@ -248,7 +248,7 @@ rt::Task<PG::Stored> PG::apply_pushes(const std::vector<PushOp>& pushes,
                     &temps, &last)) {
     why = "an omap value or xattr of it is larger than its log takes";
     result = Stored::kTooLarge;
-  } else if (!before.empty() || !room_now(osd_.store(), last, osd_.leave_free())) {
+  } else if (!before.empty() || !room_now(osd_.store(), last, osd_.leave_free(), &osd_.room_line())) {
     const bool in_pieces = !before.empty();
     auto alive = alive_;
     const uint64_t gen = rec_gen_, ended = reservations_ended_;
@@ -278,8 +278,8 @@ rt::Task<PG::Stored> PG::apply_pushes(const std::vector<PushOp>& pushes,
       // removal of the PG.
       commit_started();
       ++placing_;
-      r = in_pieces ? co_await store_pieces(osd.store(), std::move(before), std::move(temps), leave, live, wait)
-                 : co_await room_for_push(osd.store(), last, leave, live);
+      r = in_pieces ? co_await store_pieces(osd.store(), std::move(before), std::move(temps), leave, live, wait, &osd.room_line())
+                 : co_await room_for_push(osd.store(), last, leave, live, kPromised, &osd.room_line());
       if (*alive) {
         --placing_;
         commit_finished();

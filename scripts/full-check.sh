@@ -15,15 +15,19 @@
 #   noroom    the same two states when only the store says that there is no room:
 #             an object that does not fit beside its old copy, with the OSD far
 #             from any ratio. The other objects arrive all the same
+#   above     a store above its own end, as a small one with many PGs can be after an
+#             upgrade: here the PGs come once it is filled. They peer all the same, the
+#             OSD says why it is full, recovery to it pauses, and goes on by itself
+#             after deletes
 #   order     writes of one client to one object, some without room, arrive in the
 #             order it sent them
-#   scripts/full-check.sh [KIND... | order | toofull | noroom | all]   (default all)
+#   scripts/full-check.sh [KIND... | order | toofull | noroom | above | all]   (default all)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 KINDS=(tiny mid large data small mix)
 WHAT=("$@")
 ((${#WHAT[@]})) || WHAT=(all)
-[[ ${WHAT[*]} != all ]] || WHAT=("${KINDS[@]}" order toofull noroom)
+[[ ${WHAT[*]} != all ]] || WHAT=("${KINDS[@]}" order toofull noroom above)
 SECONDS_TO_FILL=${FULL_FILL_SECONDS:-120}
 c() { timeout 60 podman exec nvosd-mon ceph "$@"; }
 F() { timeout "$1" podman exec nvosd-mon python3 /tmp/full-fill.py "${@:2}"; }
@@ -84,7 +88,8 @@ podman cp scripts/full-fill.py nvosd-mon:/tmp/full-fill.py
 # Each ratio counts as no lower than the one before it.
 ratios() { c osd set-nearfull-ratio "$1" && c osd set-backfillfull-ratio "$2" && c osd set-full-ratio "$3"; } >/dev/null 2>&1
 restore() { ratios 0.85 0.90 0.95; }
-trap restore EXIT
+pg_limit() { c config rm global mon_max_pg_per_osd >/dev/null 2>&1 || true; }  # (above raises it)
+trap "restore; pg_limit" EXIT
 
 fill() {
   local kind=$1 p=full-$1 o=${OSDS[$((RANDOM % 3))]}
@@ -215,15 +220,57 @@ noroom() {
   done
 }
 
-# Before anything runs: toofull and noroom need a store of 1000 MiB for the core of
+peered() { ! c pg dump pgs_brief 2>/dev/null | awk '$1 ~ /^[0-9]+\./ {print $2}' | grep -qE "peering|unknown|creating|inactive|stale|down"; }
+
+above() {
+  local v=${OSDS[2]} o mib pgs left
+  for o in "${OSDS[@]}"; do restart "$o" --osd-min-pg-log-entries 100000 --osd-max-pg-log-entries 100000; done
+  pool above 1
+  until_ 60 "clean" clean
+  mib=$(c osd df -f json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["nodes"][0]["kb"] // 1024)')
+  # 60% of the store for data, in 4 MiB each; then so many PGs that it ends at some 45%.
+  F 100 above fill data 90 $((60 * mib / 400)) && fail "writes were refused" || [[ $? == 2 ]] || fail "writes"
+  until_ 60 "clean" clean
+  scripts/test-cluster.sh nvosd-stop "$v" >/dev/null
+  away above
+  F 60 above fill small 20 60 || [[ $? == 2 ]] || fail "writes with osd.$v away"
+  pgs=$((57 * mib / 450))
+  c config set global mon_max_pg_per_osd 600 >/dev/null 2>&1 || fail "mon_max_pg_per_osd"
+  pool above-pgs "$pgs"
+  until_ 90 "above: the map says full" full
+  scripts/test-cluster.sh nvosd-start "$v" "${RETRY[@]}" --osd-min-pg-log-entries 100000 --osd-max-pg-log-entries 100000 >/dev/null ||
+    fail "start of osd.$v"
+  until_ 120 "above: $pgs PGs peer on full OSDs" peered
+  echo "     $(used)% used with $pgs PGs more"
+  for o in "${OSDS[@]}"; do grep -q "PGs are many for a store of" "build/osd$o.log" || fail "above: osd.$o does not say why it is full"; done
+  until_ 60 "above: recovery_toofull" pgs_say recovery_toofull
+  left=$(missing above)
+  ((left > 0)) || fail "above: nothing is left to recover"
+  sleep 15
+  [[ $(missing above) == "$left" ]] || fail "above: recovery went on though the OSD is full"
+  alive "recovery to a store above its end"
+  F 60 above delete 100 data || fail "above: deletes"
+  until_ 60 "above: no longer full" not_full
+  until_ 150 "above: clean once there is room" clean
+  until_ 10 "above: no longer toofull" no_longer toofull
+  F 200 above verify || fail "above: data"
+  alive "above"
+  drop_pool above
+  drop_pool above-pgs
+  pg_limit
+  until_ 60 "the space is back" below 30
+  ok "recovery to a store above its end pauses, and goes on after deletes"
+}
+
+# Before anything runs: toofull, noroom and above need a store of 1000 MiB for the core of
 # their PG, and noroom takes its sizes from the whole OSD.
-if [[ " ${WHAT[*]} " =~ \ (toofull|noroom)\  ]]; then
+if [[ " ${WHAT[*]} " =~ \ (toofull|noroom|above)\  ]]; then
   for o in "${OSDS[@]}"; do
     cores=$(sed -nE 's/^osd\.[0-9]+ listening on .*, ([0-9]+) cores?$/\1/p' "build/osd$o.log" | tail -1)
     [[ -n $cores ]] || fail "cannot tell from build/osd$o.log how many cores osd.$o has"
     mib=$(c osd df -f json | python3 -I -c 'import json, sys; print(next(n["kb"] for n in json.load(sys.stdin)["nodes"] if n["id"] == int(sys.argv[1])) // 1024)' "$o")
-    if ((mib / cores < 1000)) || { ((cores > 1)) && [[ " ${WHAT[*]} " == *" noroom "* ]]; }; then
-      echo "toofull and noroom do not fit: osd.$o has $mib MiB on $cores core(s). They need a cluster of"
+    if ((mib / cores < 1000)) || { ((cores > 1)) && [[ " ${WHAT[*]} " =~ \ (noroom|above)\  ]]; }; then
+      echo "toofull, noroom and above do not fit: osd.$o has $mib MiB on $cores core(s). They need a cluster of"
       echo "scripts/quickstart.sh --osds 3 --size 2 --cores 1. (${KINDS[*]} and order also run on this one.)"
       exit 1
     fi
@@ -235,9 +282,9 @@ for w in "${WHAT[@]}"; do
   # now would get nothing.
   until_ 90 "$w: the space of what ran before is back" below 30
   until_ 90 "$w: no OSD is full" not_full
-  if [[ $w == order || $w == toofull || $w == noroom ]]; then "$w"
+  if [[ $w == order || $w == toofull || $w == noroom || $w == above ]]; then "$w"
   elif [[ " ${KINDS[*]} " == *" $w "* ]]; then fill "$w"
-  else echo "unknown: $w (one of ${KINDS[*]} order toofull noroom all)"; exit 1; fi
+  else echo "unknown: $w (one of ${KINDS[*]} order toofull noroom above all)"; exit 1; fi
 done
 if grep -h "store commit failed" build/osd*.log; then fail "a commit failed"; fi
 echo "all checks passed"
