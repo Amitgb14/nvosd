@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# What happens when pg_num of a pool on nvosd changes, which nvosd cannot follow yet (#15).
+# Needs a test cluster with 3 nvosd OSDs (scripts/quickstart.sh).
+#   autoscaler  a pool whose autoscaler is on is warned of; nopgchange ends that, and stops changes
+#   shrink      the OSDs refuse to merge: all objects can be read and written; warned until it is ended
+#   grow        warned, in the cluster log once, also after a restart; the pool cannot be used after it
+#   scripts/pg-num-check.sh
+set -euo pipefail
+cd "$(dirname "$0")/.."
+A=pgnum-a-$$ B=pgnum-b-$$
+c() { timeout 60 podman exec nvosd-mon ceph "$@"; }
+fail() { echo "FAIL $*"; exit 1; }
+ok() { echo "ok   $*"; }
+read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
+[[ ${#OSDS[@]} == 3 ]] || fail "need exactly 3 nvosd OSDs (found: ${OSDS[*]:-none})"
+clean_up() { for p in $A $B; do c osd pool set $p nodelete false; c osd pool rm $p $p --yes-i-really-really-mean-it; done; } >/dev/null 2>&1
+trap clean_up EXIT
+until_() {  # until_ SECONDS WHAT COMMAND...
+  local end=$((SECONDS + $1)) what=$2
+  shift 2
+  until "$@"; do ((SECONDS < end)) || { c health detail; c osd pool ls detail | grep pgnum; fail "not in time: $what"; }; sleep 1; done
+}
+# (Into a variable first: grep -q leaves at the first match, and what writes to it then fails.)
+warned() { local d; d=$(c health detail 2>/dev/null) && [[ $d == *NVOSD_PG_NUM* ]] && grep -qE "^ +osd\.[0-9]+ .*$1" <<<"$d"; }
+silent() { local d; d=$(c health detail 2>/dev/null) && [[ $d == HEALTH_* ]] && ! grep -qE "^ +osd\.[0-9]+ .*'$1'" <<<"$d"; }
+told() { c log last 2000 debug cluster 2>/dev/null | grep -cE "osd\.[0-9]+ .*$1" || true; }
+set_() { c osd pool set "$@" >/dev/null 2>&1; }
+make() { c osd pool create $1 8 8 replicated nv --size=3 --autoscale-mode=off >/dev/null 2>&1 && c osd pool application enable $1 test >/dev/null 2>&1; }
+all() {  # all put|get POOL: each of 64 objects, one after the other per worker; prints how many worked
+  timeout 100 podman exec -i nvosd-mon bash -c 'echo data >/tmp/d; seq 64 | xargs -P16 -I{} sh -c "timeout '"${3:-15}"' rados -p '$2' '$1' o{} \$([ '$1' = put ] && echo /tmp/d || echo /dev/null) 2>/dev/null && echo y" | grep -c y' || true
+}
+pending() { c osd pool ls detail -f json 2>/dev/null | python3 -I -c '
+import json, sys
+print(next(p["pg_num_pending"] for p in json.load(sys.stdin) if p["pool_name"] == sys.argv[1]))' "$1"; }
+
+make $A && make $B || fail "pools"
+[[ $(all put $A) == 64 && $(all put $B) == 64 ]] || fail "64 objects written to each pool"
+until_ 40 "no warning before" silent $A
+
+set_ $A pg_autoscale_mode on
+until_ 40 "the autoscaler's warning" warned "autoscaler may change pg_num of pool '$A'.*ceph osd pool set $A nopgchange true"
+set_ $A nopgchange true
+until_ 40 "no warning with nopgchange" silent $A
+! set_ $A pg_num 16 || fail "the monitors change pg_num in spite of nopgchange"
+set_ $A nopgchange false && set_ $A pg_autoscale_mode off || fail "flags"
+ok "autoscaler: warned, and stopped by nopgchange"
+
+set_ $A pg_num 4 || fail "pg_num 4"
+until_ 60 "the warning" warned "pool '$A' is to go from pg_num 8 to 4"
+until_ 60 "an attempt that was refused" eval '[[ $(c osd pool ls detail | grep "'"'$A'"'" | grep -oE "lfor [0-9/]+") != "" ]]'
+for i in 1 2 3; do
+  [[ $(all put $A 30) == 64 && $(all get $A 30) == 64 ]] || fail "shrink: ops hang while the manager tries to merge"
+done
+[[ $(told "pool .$A. is to go from pg_num 8 to 4") == 1 ]] || fail "shrink: not once in the cluster log"
+set_ $A pg_num 8 || fail "pg_num 8"
+until_ 40 "no warning after the way back" silent $A
+until_ 20 "no attempt is left" eval '[[ $(pending $A) == 8 ]]'
+[[ $(all get $A) == 64 ]] || fail "shrink: objects after the way back"
+ok "shrink: refused, all objects read and written meanwhile, and ended"
+
+set_ $B pg_num 16 || fail "pg_num 16"
+until_ 60 "the warning" warned "pool '$B' grew to pg_num 16"
+until_ 20 "the cluster log" eval '[[ $(told "pool .$B. grew to pg_num 16") == 1 ]]'
+c health detail | grep -A3 NVOSD_PG_NUM | cut -c1-330
+[[ $(all get $A) == 64 ]] || fail "grow: objects of the other pool"
+n=$(all get $B 4)
+((n < 64)) || fail "grow: nothing is lost? then this check and the warning are out of date"
+o=${OSDS[0]}
+scripts/test-cluster.sh nvosd-stop "$o" >/dev/null; scripts/test-cluster.sh nvosd-start "$o" >/dev/null || fail "osd.$o did not start"
+until_ 60 "its own log after a restart" grep -q "pool '$B' grew to pg_num 16" "build/osd$o.log"
+ok "grow: warned, also after a restart ($n of 64 objects can still be read)"
+echo PASS

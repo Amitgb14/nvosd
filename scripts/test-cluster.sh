@@ -92,6 +92,7 @@ auth_client_required = cephx
 auth_allow_insecure_global_id_reclaim = false
 osd_pool_default_size = 1
 osd_pool_default_min_size = 1
+osd_pool_default_pg_autoscale_mode = off
 mon_allow_pool_size_one = true
 mon_warn_on_pool_no_redundancy = false
 osd_crush_chooseleaf_type = 0

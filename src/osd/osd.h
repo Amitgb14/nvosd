@@ -160,6 +160,7 @@ struct OsdShared {
     epoch_t min_lec = 0;  // 0: no primary PGs
     store::StoreStats store;
     unsigned pgs = 0;
+    std::set<int64_t> unsplit;  // pools, see is_unsplit()
     bool room = true;  // for usual writes, see Osd::has_usual_room()
     bool valid = false;
   };
