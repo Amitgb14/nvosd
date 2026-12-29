@@ -1033,8 +1033,7 @@ fit.
   - **Shrinking is refused.** The monitors announce each merge (`pg_num_pending`), and both PGs take
     no writes until their OSDs are ready. Each nvosd OSD that has one of the two answers "not ready",
     at most a second later, and the monitors drop the attempt. The manager tries again, so ops on
-    these two PGs wait a moment again and again until somebody sets `pg_num` back. A pool that also
-    has BlueStore OSDs is not safe by that: if their primary says "ready" first, the PGs are merged.
+    these two PGs wait a moment again and again until somebody sets `pg_num` back.
 - **The cluster log** (`osd/cluster_log.h`): what a PG says of damaged, unreadable and unfound
   objects, and what the OSD says of itself, goes to the monitors as in `ceph-osd` (`ceph -w`,
   `ceph log last`), and warnings and errors also to the OSD's own log. A core only queues its
