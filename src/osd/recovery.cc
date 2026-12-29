@@ -459,7 +459,7 @@ rt::Task<int> PG::recover_object(const hobject_t& oid) {
       r = co_await do_recover_object(oid);
     }
     if (!*alive || gen != rec_gen_) co_return kCancelled;
-    if (r < 0) co_return kCancelled;
+    if (r < 0 && r != -EAGAIN) co_return kCancelled;
   }
   co_return 0;
 }
@@ -495,6 +495,13 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
     bool del = it->second.is_delete();
     const eversion_t have = it->second.have;
     // Set: it is given up at `need`, and gets this older version back.
+    // It can be given up while we wait, at a newer version: a copy of `need` is then not
+    // the one to store, and an OSD without it no reason to name that version again.
+    // -EAGAIN: from the start, for the newer one.
+    auto still = [&] {
+      const auto now = items.find(oid);
+      return now != items.end() && now->second.need == need;
+    };
     const auto back_to = del ? std::nullopt : reverts_.to(ps_.get_pg_log().get_log(), oid, need);
     ObjectStore::Transaction t;
     bool here = false;
@@ -502,6 +509,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
       // (Read, with its clones: nobody asks the others for it once it has the new version.)
       auto own = co_await build_pushes(oid, need, true);
       if (!live()) co_return kCancelled;
+      if (!still()) co_return -EAGAIN;
       if (carries_object(own) && is_copy_at(own.back(), *back_to, Known::kYes)) {
         auto attr = reverted(own.back().attrset[kMtimeAttr], need);
         t.setattr(coll_t(pgid_), ghobject_t(oid, ghobject_t::NO_GEN, pgid_.shard), kMtimeAttr, attr);
@@ -535,7 +543,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
         osd->send_to_osd(from.osd, m);
         const bool late = !ps_.get_missing_loc().get_locations(oid).count(from);
         auto reply = co_await req.reply();
-        if (!live()) co_return PullResult::kCancelled;
+        if (!live() || !still()) co_return PullResult::kCancelled;
         if (!reply) co_return PullResult::kReadError;  // it went down: check_recovery_sources()
         auto& pushes = static_cast<MOSDPGPush*>(reply.get())->pushes;
         if (carries_object(pushes)) {
@@ -550,6 +558,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
             head.attrset[kMtimeAttr] = reverted(head.attrset[kMtimeAttr], need);
           }
           const Stored s = co_await apply_pushes(pushes, t);
+          if (!live() || !still()) co_return PullResult::kCancelled;
           if (s == Stored::kYes) {
             for (auto& p : pushes)
               if (!is_absent(p)) got.push_back(p.soid);
@@ -564,8 +573,9 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
           std::cerr << "pg " << pgid_ << ": osd." << from.osd
                     << (bad ? " cannot read " : " does not have ") << oid << " to recover"
                     << std::endl;
-        // (A late one is asked once: else there would be no giving up the object.)
-        co_return bad && !late ? PullResult::kReadError : PullResult::kNoCopy;
+        // (A late one, or one with the older copy, is asked once: else there would be no
+        // giving up the object.)
+        co_return bad && !late && !back_to ? PullResult::kReadError : PullResult::kNoCopy;
       };
       // As Ceph's on_failed_pull: that OSD misses the object too. It is no
       // source any more, gets a copy below once we have one, and the object
@@ -591,7 +601,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
             return loc.is_unfound(oid) ? late_sources(oid) : loc.get_locations(oid);
           },
           ask, drop);
-      if (r == PullResult::kCancelled) co_return kCancelled;
+      if (r == PullResult::kCancelled) co_return live() && !still() ? -EAGAIN : kCancelled;
       if (r != PullResult::kGot) co_return -EIO;
     }
     ps_.recover_got(oid, need, del, t);
@@ -689,6 +699,11 @@ std::vector<std::pair<hobject_t, eversion_t>> PG::unfound_objects() const {
   for (auto& [oid, item] : ps_.get_missing_loc().get_needs_recovery())
     if (ps_.get_missing_loc().is_unfound(oid) && !being_given_up(item.need)) v.emplace_back(oid, item.need);
   return v;
+}
+
+bool PG::all_asked(const std::vector<std::pair<hobject_t, eversion_t>>& unfound) const {
+  return ps_.all_unfound_are_queried_or_lost(ps_.get_osdmap()) &&
+         std::all_of(unfound.begin(), unfound.end(), [&](auto& o) { return late_sources(o.first).empty(); });
 }
 
 void PG::find_reverted(const hobject_t& oid) {
@@ -802,8 +817,7 @@ rt::Task<CommandAnswer> PG::give_up_unfound(std::string mode) {
       find_all_reverted();
       const auto unfound = unfound_objects();
       s.unfound = unfound.size();
-      s.all_asked = ps_.all_unfound_are_queried_or_lost(ps_.get_osdmap()) &&
-                    std::all_of(unfound.begin(), unfound.end(), [&](auto& o) { return late_sources(o.first).empty(); });
+      s.all_asked = all_asked(unfound);
       if (!s.all_asked) recover_if_found();  // asks those that are up
     }
     return refuse_mark(mode, s);
@@ -851,7 +865,8 @@ rt::Task<CommandAnswer> PG::give_up_unfound(std::string mode) {
       queue_event(std::make_shared<PGPeeringEvent>(e, e, PeeringState::DoRecovery()));
     }
   };
-  const auto n = co_await give_up_all([this] { return unfound_objects(); }, commit, live, recover);
+  const auto n = co_await give_up_all([this] { return unfound_objects(); },
+                                      [this](const auto& batch) { return all_asked(batch); }, commit, live, recover);
   if (!n) co_return changed;
   const std::string text = "pg has " + std::to_string(*n) + " objects unfound and apparently lost marking";
   get_clog_info() << pgid_ << " " << text;

@@ -313,11 +313,13 @@ struct GiveUp {
   std::vector<size_t> batches;
   size_t done = 0;
 };
-GiveUp give_up(size_t n, size_t over = 0, bool cancelled = false) {
+// `source`: while batch `at` waits, an OSD comes up that is to be asked for the last object.
+GiveUp give_up(size_t n, size_t over = 0, bool cancelled = false, size_t source = 0) {
   GiveUp g;
   std::map<hobject_t, eversion_t> lost;
   for (size_t i = 0; i < n; ++i) lost[obj(std::to_string(i))] = at(6, i + 1);
   bool live = true;
+  std::optional<hobject_t> to_ask;
   rt::Reactor r(rt::ReactorOptions{});
   rt::spawn_fn([&]() -> rt::Task<void> {
     auto unfound = [&] { return std::vector<std::pair<hobject_t, eversion_t>>(lost.begin(), lost.end()); };
@@ -325,15 +327,20 @@ GiveUp give_up(size_t n, size_t over = 0, bool cancelled = false) {
       g.batches.push_back(batch.size());
       for (auto& [o, need] : batch) {
         EXPECT_EQ(need, lost.at(o));
+        EXPECT_FALSE(to_ask && o == *to_ask);
         lost.erase(o);
       }
       // Others are given up anew meanwhile, at another version.
       for (auto& [o, need] : lost) need = at(9, need.version + 1000 * g.batches.size());
       co_await r.sleep_for(std::chrono::milliseconds(1));
+      if (g.batches.size() == source) to_ask = lost.empty() ? obj("0") : lost.rbegin()->first;
       if (g.batches.size() == over) live = false, lost.clear();
       co_return !(cancelled && !live);
     };
-    g.answer = co_await give_up_all(unfound, commit, [&] { return live; }, [&](const auto& b) {
+    auto asked = [&](const auto& batch) {
+      return std::none_of(batch.begin(), batch.end(), [&](auto& o) { return to_ask && o.first == *to_ask; });
+    };
+    g.answer = co_await give_up_all(unfound, asked, commit, [&] { return live; }, [&](const auto& b) {
       EXPECT_TRUE(live);
       g.done += b.size();
     });
@@ -362,6 +369,19 @@ TEST(MarkUnfound, NewIntervalBetweenBatches) {
       EXPECT_EQ(g.done, over == 1 ? 0 : kLostAtOnce);
     }
   }
+}
+// An OSD comes up between two batches, and an object is on its way from there: it is not
+// given up, and the command does not say that all is done.
+TEST(MarkUnfound, SourceBetweenBatches) {
+  auto g = give_up(2 * kLostAtOnce, 0, false, 1);
+  EXPECT_FALSE(g.answer);
+  EXPECT_EQ(g.batches, std::vector<size_t>({kLostAtOnce}));
+  EXPECT_EQ(g.done, kLostAtOnce);
+  g = give_up(2 * kLostAtOnce + 1, 0, false, 1);  // for one of a later batch: stops there
+  EXPECT_FALSE(g.answer);
+  EXPECT_EQ(g.batches.size(), 2u);
+  g = give_up(kLostAtOnce, 0, false, 1);  // too late: all are given up
+  EXPECT_EQ(g.answer, kLostAtOnce);
 }
 // Two batches, of which one is on its way.
 TEST(MarkUnfound, NothingIsRevertedBeforeAllHaveTheEntry) {

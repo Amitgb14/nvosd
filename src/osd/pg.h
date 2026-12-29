@@ -394,6 +394,8 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   bool being_given_up(eversion_t need) const;
   // Those that a command would give up, and the versions they are missing at.
   std::vector<std::pair<hobject_t, eversion_t>> unfound_objects() const;
+  // Nobody is left to ask for them.
+  bool all_asked(const std::vector<std::pair<hobject_t, eversion_t>>& unfound) const;
   // If oid is being reverted: tells PeeringState who has the older copy.
   void find_reverted(const hobject_t& oid);
   void find_all_reverted();

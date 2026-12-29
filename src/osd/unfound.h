@@ -162,12 +162,15 @@ inline std::vector<std::pair<hobject_t, eversion_t>> next_batch(
 // Gives up all that is unfound at the start, batch after batch. How many; none: the PG
 // changed meanwhile, and nobody knows how many.
 //   unfound()       those that are unfound now, and at which version
+//   asked(batch)    whether nobody is left to ask for these. An OSD can have come up since
+//                   the last batch, and one of them be on its way from there: it must not
+//                   be given up now
 //   commit(batch)   Task<bool>: once it is on every OSD of the PG; false: cancelled
 //   live()          false: a new interval. commit() can have ended well and the interval
 //                   be over before we go on: then nothing is unfound, and not all is done
 //   done(batch)     recovery may take them now
-template <typename Unfound, typename Commit, typename Live, typename Done>
-rt::Task<std::optional<size_t>> give_up_all(Unfound unfound, Commit commit, Live live, Done done) {
+template <typename Unfound, typename Asked, typename Commit, typename Live, typename Done>
+rt::Task<std::optional<size_t>> give_up_all(Unfound unfound, Asked asked, Commit commit, Live live, Done done) {
   // What the revert of one batch leaves unfound is for the next command, not for this.
   std::set<hobject_t> todo;
   for (auto& [oid, need] : unfound()) todo.insert(oid);
@@ -175,6 +178,7 @@ rt::Task<std::optional<size_t>> give_up_all(Unfound unfound, Commit commit, Live
   for (;;) {
     const auto batch = next_batch(&todo, unfound());
     if (batch.empty()) co_return n;
+    if (!asked(batch)) co_return std::nullopt;
     if (!co_await commit(batch) || !live()) co_return std::nullopt;
     done(batch);
   }
