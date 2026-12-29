@@ -59,6 +59,7 @@
 # is a cut every second or so. Default 0: never.
 #   scripts/m4-check.sh [recovery|backfill|crash|outage|scrub|readerr|read|absent|resend|thrash|all]   (default all)
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
 POOL=nvrec

@@ -30,6 +30,7 @@
 # After each: all copies are the same (deep scrub). About fifteen minutes.
 #   scripts/unfound-check.sh [STEP|all]
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
 STEPS=(commands late revert older twice delete replica primary early again back)

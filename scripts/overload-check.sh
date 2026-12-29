@@ -12,6 +12,7 @@
 #   scripts/overload-check.sh [inactive] [stopped] [cap] [order]
 # Makes and deletes the pools nvheld, nvlive and nvorder.
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 MORE=${OVERLOAD_MORE:-1000}  # MiB an OSD may grow by
 c() { timeout 120 podman exec nvosd-mon ceph "$@"; }

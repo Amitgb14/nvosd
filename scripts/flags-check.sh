@@ -15,6 +15,7 @@
 # About a quarter of an hour.
 #   scripts/flags-check.sh [STEP...]     (all without one)
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 ALL=(norecover nobackfill norebalance norecover-backfill noscrub noscrub-pool nodeep-scrub nosnaptrim)
 STEPS=("${@:-${ALL[@]}}")

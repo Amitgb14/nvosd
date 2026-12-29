@@ -12,6 +12,7 @@
 # as the first write to the object after a snapshot needs 41 MiB at once on each OSD, for
 # every one of the 33 PGs on its core: DESIGN, "Large writes". 24 GiB of disk in all.)
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 [[ -x ${1:-} ]] || { sed -n '2,13p' "$0"; exit 2; }
 OLD=$(realpath "$1") NEW=$(realpath build/nvosd/tools/osd/nvosd-osd) STORE=build/nvosd/tools/store/nvosd-store

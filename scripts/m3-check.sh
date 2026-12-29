@@ -8,6 +8,7 @@
 # RBD snapshots (snapshot reads, diff, rollback, protect/clone/flatten, trim),
 # pool snapshots (reads at a snap, delete with clones, rollback, trim).
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 POOL=${1:-nvrbd}
 SNAPPOOL=${2:-nvsnap}
 R() { timeout 300 podman exec nvosd-mon "$@"; }

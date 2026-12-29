@@ -17,6 +17,7 @@
 # a deep scrub finds all copies the same. About ten minutes.
 #   scripts/stray-check.sh [moved|restarts|away|again|killed|all]
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
 [[ $WHAT =~ ^(moved|restarts|away|again|killed|all)$ ]] || { sed -n '2,18p' "$0"; exit 2; }

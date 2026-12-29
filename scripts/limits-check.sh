@@ -14,6 +14,7 @@
 # ENOSPC, and the check says so. They are tested with 330 MiB free for each PG on an
 # OSD: quickstart.sh --size 16 --cores 1, or --size 5 with pool nv3 made again with 4 PGs.
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 POOL=nvlimits
 SMALL=(--osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1)

@@ -24,6 +24,7 @@
 # the end a deep scrub finds all copies the same. About ten minutes.
 #   scripts/hung-check.sh [STEP|all]
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" 'the disk does not answer, or a core stands still' "$0" "$@"
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
 STEPS=(off replica primary answers reads flushes one turns stop end slow early)
