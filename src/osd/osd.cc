@@ -565,10 +565,7 @@ rt::Task<int> Osd::store_full(ceph::ref_t<MOSDMap> m, epoch_t newest, ceph::buff
     co_await sh_.helper.run([&] { good = MapBuilder::good(m->maps.at(e), e); });
     map_helping_ = false;
     if (stopping_ || !good || e > epoch() || !map_store_->full_due()) co_return 0;
-    if (log_needs_room()) {
-      their_full_ = 0;  // asked for again once the log is in
-      co_return 0;
-    }
+    if (log_needs_room()) co_return 0;  // asked for again kAgain epochs after the last time
     co_return co_await map_store_->put_full(e, m->maps.at(e));
   }
   if (log_needs_room()) co_return 0;

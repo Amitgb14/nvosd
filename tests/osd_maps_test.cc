@@ -1573,7 +1573,7 @@ TEST_F(MonitoredTest, StoresTheMonitorsFullMapWhileTheCheckIsOff) {
 }
 
 // While a PG log takes or needs core 0's room no full map is stored, nor asked for, and the
-// incrementals go on. The first map after that brings it. Ours, or the monitors' own.
+// incrementals go on. The first map after that brings it: ours, or the question for the monitors' own.
 class FullMapBesideALog : public MonitoredTest, public ::testing::WithParamInterface<bool> {};
 INSTANTIATE_TEST_SUITE_P(Theirs, FullMapBesideALog, ::testing::Bool());
 TEST_P(FullMapBesideALog, IsPutOff) {
@@ -1616,13 +1616,15 @@ TEST_P(FullMapBesideALog, IsPutOff) {
     }
     if (theirs) {
       // The log comes when theirs is on its way, or while the helper looks at it: then it is
-      // asked for again with the next map after the log, not kAgain maps later.
+      // asked for again, but not with each map: kAgain epochs after the last time.
       for (bool helping : {false, true}) {
         store::Store::StagedLeft log(OsdTest::store(*osd));
         std::promise<void> go_on;
         if (helping) sim->garble = [&](auto&) { shared->helper.post([&] { go_on.get_future().wait(); }); };
         else sim->garble = [&](auto&) { log.set(1 << 20); };
         const auto before = sim->fulls_asked.size();
+        if (helping) co_await more(sim->fulls_asked.back() + MapStore::kAgain - 1 - mon.newest());
+        EXPECT_EQ(sim->fulls_asked.size(), before);
         co_await more(1);
         EXPECT_EQ(sim->fulls_asked.size(), before + 1);
         if (helping) {
@@ -1635,6 +1637,8 @@ TEST_P(FullMapBesideALog, IsPutOff) {
         EXPECT_TRUE(maps.full_due());
         sim->garble = {};
       }
+      co_await more(sim->fulls_asked.back() + MapStore::kAgain - 1 - mon.newest());
+      EXPECT_EQ(maps.fulls(), fulls);
     }
     co_await more(1);
     EXPECT_GT(maps.fulls().size(), fulls.size());
