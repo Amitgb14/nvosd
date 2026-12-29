@@ -55,10 +55,20 @@ constexpr int kOsds = 3;
 // The monitors, as far as the cluster log goes: they get it, and nobody else is there.
 struct LogMon : MonSession {
   using MonSession::MonSession;
+  uuid_d fsid() const override { return there ? cluster() : uuid_d(); }
+  static uuid_d cluster() {
+    uuid_d u;
+    u.parse("11111111-2222-3333-4444-555555555555");
+    return u;
+  }
   void send(Message* m) override {
     ceph::ref_t<Message> ref(m, false);
     if (m->get_type() != MSG_LOG) return;
     std::lock_guard l(lock);
+    if (ceph::ref_cast<MLog>(ref)->fsid != cluster()) {  // the monitors drop it, and say nothing
+      ++dropped;
+      return;
+    }
     for (auto& e : ceph::ref_cast<MLog>(ref)->entries) entries.push_back(e);
     if (!answers) return;
     late.emplace_back([this, last = entries.back().seq] {
@@ -75,6 +85,8 @@ struct LogMon : MonSession {
   }
   mutable std::mutex lock;  // (it comes on the session's thread)
   std::vector<LogEntry> entries;
+  std::atomic<bool> there = true;  // the monitors' map
+  std::atomic<int> dropped = 0;
   std::atomic<bool> answers = false;  // 0.1 s later
   std::atomic<int> answered = 0;
   std::vector<std::jthread> late;
@@ -125,6 +137,7 @@ class QuietTest : public ::testing::Test {
                                                 [](ceph::ref_t<Message>) {});
       mon = monitors.get();
       shared->use_mon(std::move(monitors));
+      shared->mon_ready();
       auto o = std::make_unique<Osd>(*shared, 0, r);
       shared->shards[0] = o.get();
       osd = o.get();
@@ -451,6 +464,32 @@ TEST_F(QuietTest, SentAgainWhileCore0Hangs) {
     for (int i = 0; i < 300 && mon->count("damage", CLOG_ERROR) < 2; ++i) std::this_thread::sleep_for(10ms);
     EXPECT_EQ(mon->count("damage", CLOG_ERROR), 2);
   });
+}
+
+// Said before there is a session, as of a slow disk while the store is mounted. MonClient connects,
+// and has no map of the monitors yet: the message goes once it has, with the cluster's fsid.
+TEST(EarlyTest, SaidBeforeTheFirstSession) {
+  rt::Reactor r;
+  OsdConfig cfg;
+  cfg.whoami = 0;
+  OsdShared shared(g_ctx.get(), cfg, 1);
+  shared.clog(CLOG_ERROR, "a slow disk");
+  entity_addr_t a;
+  a.parse("v2:127.0.0.1:1/1");
+  auto m = std::make_unique<LogMon>(g_ctx.get(), 0, entity_addrvec_t(a), r, [](ceph::ref_t<Message>) {});
+  LogMon* mon = m.get();
+  mon->there = false;
+  shared.use_mon(std::move(m));
+  mon->on_connect();
+  shared.clog(CLOG_ERROR, "and another");
+  std::this_thread::sleep_for(200ms);
+  EXPECT_EQ(mon->dropped.load(), 0);
+  mon->there = true;
+  shared.mon_ready();
+  for (int i = 0; i < 300 && mon->count("and another", CLOG_ERROR) < 1; ++i) std::this_thread::sleep_for(10ms);
+  EXPECT_EQ(mon->count("a slow disk", CLOG_ERROR), 1);
+  EXPECT_EQ(mon->count("and another", CLOG_ERROR), 1);
+  EXPECT_EQ(mon->dropped.load(), 0);
 }
 
 // The OSD stops: it waits until the monitors have what was said last, and what was left out.

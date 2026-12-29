@@ -95,15 +95,14 @@ class ClusterLog {
   void acked(uint64_t seq) {
     {
       std::lock_guard l(lock_);
-      uint64_t first = 0;
       if (auto e = earlier_.find(seq); e != earlier_.end()) {
-        first = e->second;
-        earlier_.erase(e);
-        drop(first, seq, kept_.size());
+        // There can be more answers to it, also in later sessions: neither it nor what was sent
+        // again of it is forgotten.
+        drop(e->second, seq, kept_.size());
       } else {
         drop(0, seq, sent_);
+        std::erase_if(batches_, [&](auto& b) { return b.second <= seq; });
       }
-      std::erase_if(batches_, [&](auto& b) { return first <= b.first && b.second <= seq; });
       while (!earlier_.empty() && (kept_.empty() || earlier_.begin()->first < kept_.front().seq))
         earlier_.erase(earlier_.begin());
     }

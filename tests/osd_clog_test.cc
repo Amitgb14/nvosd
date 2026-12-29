@@ -126,6 +126,31 @@ TEST_F(ClogTest, AnswerToTheEarlierOne) {
   log.new_session();  // before the monitors had the others
   EXPECT_EQ(sent(), Texts({"m0", "m1", "m2", "m3", "m4"}));
 }
+// And a second answer to it, in the session after that: MonClient had the copy that was sent again,
+// and the monitors had forgotten the first.
+TEST_F(ClogTest, TwoAnswersToTheEarlierOne) {
+  auto both = [&] {
+    EXPECT_EQ(sent().size(), 50u);
+    now += 10s;
+    EXPECT_EQ(sent().size(), 50u);
+    now += 10s;
+  };
+  say(100);
+  both();
+  const uint64_t end = last;
+  log.new_session();
+  both();
+  log.acked(end);
+  log.new_session();
+  EXPECT_EQ(sent().size(), 50u);  // the first half
+  log.acked(end);
+  log.new_session();
+  EXPECT_EQ(sent().size(), 50u);  // still not answered
+  log.acked(last);
+  EXPECT_FALSE(log.waits());
+  log.new_session();
+  EXPECT_EQ(sent(), Texts());
+}
 // An answer to what was sent in this session is one for all that was sent in it before.
 TEST_F(ClogTest, AnswersThatDoNotCome) {
   say(3);

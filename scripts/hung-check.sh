@@ -16,6 +16,8 @@
 #   end       it hangs for ever, and there is one other OSD, too few to report it: the
 #             OSD asks to be marked down, and ends
 #   slow      each I/O takes a second: nothing happens
+#   early     reads hang while an OSD mounts its store, before it has a monitor session: what it
+#             says of that is in the cluster log once it is up
 #   defaults  `primary` with Ceph's times (15 and 150 s), not in `all`
 # In each step all records that were acknowledged are there, once and in order; at
 # the end a deep scrub finds all copies the same. About ten minutes.
@@ -23,8 +25,8 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
-STEPS=(off replica primary answers reads flushes one turns stop end slow)
-[[ " ${STEPS[*]} defaults all " == *" $WHAT "* ]] || { sed -n '2,24p' "$0"; exit 2; }
+STEPS=(off replica primary answers reads flushes one turns stop end slow early)
+[[ " ${STEPS[*]} defaults all " == *" $WHAT "* ]] || { sed -n '2,26p' "$0"; exit 2; }
 T=$(mktemp -d)
 POOL=nvhung
 LIMIT=4 END=60  # osd_op_thread_timeout and osd_op_thread_suicide_timeout
@@ -37,8 +39,8 @@ read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
 O=${OSDS[0]} OTHERS=("${OSDS[@]:1}")
 pid() { cat "build/osd$1.pid" 2>/dev/null; }
 alive() { kill -0 "$(pid "$1")" 2>/dev/null; }
-start() {
-  : >"$T/hang$1"
+start() {  # OSD [WHAT HANGS]
+  printf '%s\n' "${2:-}" >"$T/hang$1"
   scripts/test-cluster.sh nvosd-start "$1" --osd-heartbeat-interval 1 --osd-heartbeat-grace 6 \
     --osd-op-thread-timeout "$LIMIT" --osd-op-thread-suicide-timeout "$END" --cache-mb 0 \
     --inject-hung-io "$T/hang$1" "${EXTRA[@]}" >/dev/null || fail "osd.$1 did not start"
@@ -240,6 +242,20 @@ if want slow; then
   client_end "slow" 20 1
   for o in "${OSDS[@]}"; do (($(logs "$o" "$UNFIT|has stood still|stopping, after") == 0)) || fail "slow: osd.$o took its disk for dead"; done
   ok "slow: for $((END + 15)) s each I/O took a second, and nothing happened"
+fi
+
+if want early; then
+  restart; wait_clean "early"
+  stop "$O"
+  { sleep $((LIMIT + 4)); : >"$T/hang$O"; } &
+  start "$O" "read hold"
+  (($(sed "/$UP/,\$d" "build/osd$O.log" | grep -c "$UNFIT") > 0)) || fail "early: it said nothing before it was up, so this shows nothing"
+  said=$(grep -oE "osd\.$O: .*$UNFIT.*" "build/osd$O.log" | head -n 1)
+  echo "     $said"
+  for i in $(seq 20); do c log last 1000 debug cluster | grep -qF -- "$said" && break; sleep 1; done
+  ((i < 20)) || fail "early: that is not in the cluster log"
+  wait_clean "early"
+  ok "early: what it said before it had a session is in the cluster log"
 fi
 
 if want defaults; then

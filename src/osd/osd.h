@@ -116,8 +116,10 @@ struct OsdShared {
   void post_clog();
   // The same here and now. all: see ClusterLog::take().
   void send_clog(bool all);
-  // Lets what comes from the session into cluster_log.
+  // Lets what comes from the session into cluster_log. Nothing is sent before mon_ready():
+  // MonSession::fsid() is not known until then, and the monitors drop what has another one.
   void use_mon(std::unique_ptr<MonSession> m);
+  void mon_ready();
 
   // The core that owns a PG (the same on every OSD with as many cores).
   unsigned shard_of(spg_t pgid) const { return shard_of(pgid.pgid); }
@@ -170,6 +172,7 @@ struct OsdShared {
   std::atomic<uint64_t> reads_repaired{0};  // objects written again for a client's read
   ClusterLog cluster_log;                   // thread-safe
   std::mutex clog_send_lock;                // from take() until it is sent: they go in their order
+  std::atomic<bool> clog_ready{false};      // see mon_ready()
   std::atomic<bool> clog_posted{false};     // post_clog()'s is not done yet
   ClogSink clog_sink{cluster_log, false}, clog_results{cluster_log, true};
   // A core dropped a write for want of room: the clients wait for the full flag

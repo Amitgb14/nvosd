@@ -111,6 +111,15 @@ void OsdShared::use_mon(std::unique_ptr<MonSession> m) {
   };
 }
 
+void OsdShared::mon_ready() {
+  {
+    std::lock_guard l(mon_lock);
+    mon_up = mon.get();
+  }
+  clog_ready = true;
+  post_clog();
+}
+
 int OsdShared::start_mon(rt::Reactor& core0, std::string* err) {
   use_mon(std::make_unique<MonSession>(cct, cfg.whoami, cfg.public_addrs, core0, [this](ceph::ref_t<Message> m) {
     shards[0]->handle_mon_message(std::move(m));
@@ -119,10 +128,7 @@ int OsdShared::start_mon(rt::Reactor& core0, std::string* err) {
     if (!shards.empty() && shards[0]) shards[0]->on_mon_session();
   };
   if (int r = mon->start(30, err); r < 0) return r;
-  {
-    std::lock_guard l(mon_lock);
-    mon_up = mon.get();
-  }
+  mon_ready();
 
   // As classic OSDs: to crush_location, unless osd_crush_update_on_start
   // is off (an OSD placed in a root of its own stays there).
@@ -149,7 +155,7 @@ void OsdShared::end_mon() {
   bool had;
   do send_clog(true);
   while ((had = cluster_log.wait_acked(until)) && cluster_log.waits());
-  if (!had) std::cerr << "the monitors did not answer to the last messages for the cluster log\n";
+  if (!had) std::cerr << "no answer from the monitors to the last messages for the cluster log; they may have them\n";
   mon->shutdown();
 }
 
@@ -195,7 +201,7 @@ void OsdShared::clog(clog_type prio, const std::string& text) {
 }
 
 void OsdShared::post_clog() {
-  if (!cluster_log.waits() || clog_posted.exchange(true)) return;
+  if (!clog_ready || !cluster_log.waits() || clog_posted.exchange(true)) return;
   mon->run([this] {
     clog_posted = false;
     send_clog(false);

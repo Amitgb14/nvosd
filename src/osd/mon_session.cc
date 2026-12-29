@@ -66,9 +66,10 @@ int MonSession::start(double timeout, std::string* err) {
     *err = "no rotating service keys from the monitors: " + cpp_strerror(r);
     return r;
   }
+  fsid_ = monc_.get_fsid();
   mgrc_.set_pgstats_cb([this]() -> MPGStats* {
     std::lock_guard l(stats_lock_);
-    auto* m = new MPGStats(monc_.get_fsid(), stats_ ? stats_->epoch : 0);
+    auto* m = new MPGStats(fsid_, stats_ ? stats_->epoch : 0);
     if (stats_) {
       m->osd_stat = stats_->osd_stat;
       m->pg_stat = stats_->pg_stat;
