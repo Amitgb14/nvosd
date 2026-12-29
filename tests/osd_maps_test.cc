@@ -106,6 +106,7 @@ struct OsdTest {
     o.dropped_.erase(pg);
     return may;
   }
+  static bool paused(Osd& o, spg_t pg, epoch_t e) { return o.pauses_writes(pg, e); }
   static void boot(Osd& o) { o.send_boot(); }
   template <class O>
   static void retry(O& o, rt::Clock::duration d, uint64_t held = 0) {
@@ -2430,6 +2431,36 @@ TEST_F(OldMapsTest, StayAWhile) {
     EXPECT_TRUE(co_await until([&] { return OsdTest::decoded(*osd) == 10; }));
     co_await stop();
     co_await r.sleep_for(1100ms);  // (the loop ends)
+  });
+}
+
+// A client's write is looked at with the map that it was sent with: did that one pause writes, by the
+// flag or a full pool (#131)? When it is no longer in memory the answer is yes, so that the PG log is
+// held for that client rather than trimmed.
+TEST_F(OldMapsTest, AMapThatIsGonePausesWrites) {
+  go([&]() -> rt::Task<void> {
+    Mon mon(2, 1, 2);
+    const int64_t pool = mon.now->get_pools().begin()->first;
+    plain(mon, 119, [&](OSDMap::Incremental& i) {
+      i.new_flags = i.epoch == 113 ? CEPH_OSDMAP_PAUSEWR : 0;
+      if (i.epoch == 115 || i.epoch == 116) {
+        auto* p = i.get_new_pool(pool, mon.now->get_pg_pool(pool));
+        if (i.epoch == 115) p->set_flag(pg_pool_t::FLAG_FULL);
+        else p->unset_flag(pg_pool_t::FLAG_FULL);
+      }
+    });
+    EXPECT_EQ(mon.newest(), 120u);
+    for (int decoded : {200, 10, 1}) {
+      co_await start_with(mon, decoded);
+      const epoch_t oldest = OsdTest::oldest_decoded(*osd);
+      EXPECT_EQ(oldest, decoded == 200 ? 1u : 121u - decoded);
+      for (epoch_t e = 100; e <= 120; ++e)
+        EXPECT_EQ(OsdTest::paused(*osd, pg(mon, 0), e), e < oldest || e == 113 || e == 115) << e << ", " << decoded;
+      EXPECT_TRUE(OsdTest::paused(*osd, pg(mon, 0), 0));
+      EXPECT_TRUE(OsdTest::paused(*osd, pg(mon, 0), 121));  // not here yet
+      co_await stop();
+      EXPECT_EQ(co_await store::Store::mkfs(file.path(), size, opts), 0);
+    }
   });
 }
 
