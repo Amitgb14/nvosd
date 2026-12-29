@@ -148,6 +148,8 @@ lose() {
   start "$P"
   until_ 60 "$((N + 1)) unfound objects ($(pg state acting unfound))" is "$P,$R" ".*active.*recovery_unfound.*" $((N + 1))
 }
+in_cluster_log() { c log last 1000 error cluster | grep -qE -- "$1"; }
+in_health() { c health detail | grep -qE -- "$1"; }
 give_up_l() { c osd lost "$L" --yes-i-really-mean-it >/dev/null 2>&1 || fail "osd lost"; }
 answered() { grep -q "pg has $((N + 1)) objects unfound and apparently lost marking" "$T/mark" || fail "the answer: $(<"$T/mark")"; }
 waits() {  # waits STATE I: a client in the background, until its ops wait
@@ -175,6 +177,7 @@ step_commands() {
 }
 step_late() {
   lose
+  until_ 30 "the unfound objects in health detail" in_health "pg $ID\.0 .*$((N + 1)) unfound"
   py fill 60 || fail "writes to other objects"
   waits new 1
   start "$L"
@@ -183,6 +186,7 @@ step_late() {
   py see new $N between || fail "the objects"
   said "$P" "osd.$L came back too late for its log: that ends at [0-9]+'[0-9]+ .* begins at [0-9]+'[0-9]+ .* [0-9]+ objects are unfound" ||
     fail "osd.$P does not say why"
+  until_ 30 "that in the cluster log" in_cluster_log "$ID\.0 osd.$L came back too late for its log"
   ok "objects of an OSD that came back too late for its log"
 }
 step_revert() {
