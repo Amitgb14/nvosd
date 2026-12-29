@@ -1163,6 +1163,12 @@ keep that rule, and do it in several (`src/store/staged.h`):
 - *Why not for ever*: a PG is active once all its OSDs have the log. An OSD that is up and
   waits keeps the PG out of service on all of them; one that is down does not. So at the
   end it says why, has itself marked down, and stops.
+- *How long the PG can be without service for this*: the 2 minutes, and some seconds until the OSD is
+  marked down and the others have peered, 124 s for the slowest client in `pg-log-check.sh fullprimary`. If room
+  comes earlier, until up to 5 s after that. The clients' reads and writes wait and get no error, whether
+  the OSD is the PG's primary or a replica. As the primary it is rare: by default an OSD that is more than 100
+  objects behind is not the primary before it has them (`osd_force_auth_primary_missing_objects`,
+  `osd_async_recovery_min_cost`), and gets its log as a replica.
 - *The next start* on a store still full does not boot (a note in the store,
   `src/osd/short_note.h`): each boot would cost the PG 2 minutes more, and have the monitors
   wait `mon_osd_down_out_interval` anew, so that the copies are never made elsewhere. It runs, stays down,

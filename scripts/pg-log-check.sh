@@ -4,7 +4,8 @@
 # object names of 2 KiB (docs/DESIGN.md, "PG logs of any size"):
 #   behind     an OSD that missed 7000 writes merges their log entries, and has all
 #              the objects missing; twice as much as a transaction takes
-#   primary    it is the primary, and gets the log from another OSD
+#   primary    it is the primary (by default another OSD is, until it has the objects), and gets
+#              the log from another OSD
 #   divergent  7600 objects of which a lost OSD has versions that nobody else has:
 #              when it is back they go, with their log entries, and it gets the others'
 #   created    20 objects that only a lost OSD has: they go when it is back, as a
@@ -26,6 +27,9 @@
 #              PGs of that core
 #   fullout    the same, and what an operator can do: --boot-without-room, for one start;
 #              noin, and out, so that the OSD gives up its PGs
+#   fullprimary  the first and the last case of `full`, with the OSD as the PG's primary: clients of the
+#              PG wait, for reads too, and get no error; without room to the end another OSD becomes
+#              the primary, and none of their writes is lost
 #   upgrade    (only with OLD_NVOSD_OSD, a build from before prior versions were
 #              right) `twice` with the older build's logs, all OSDs new when the lost
 #              one is back
@@ -44,15 +48,15 @@
 #   small      many PGs whose logs are just below 1 MiB come at once to a core that clients
 #              have filled as far as they may: they wait, the OSD stays up, and they go
 #              in once deletes make room
-# At the end every copy is the same (deep scrub). About 25 minutes.
-#   scripts/pg-log-check.sh [behind|primary|divergent|created|twice|several|killed|strays|full|fullout|small|older|upgrade|back|missed|stray|damaged|all] [OLD_NVOSD_OSD]
+# At the end every copy is the same (deep scrub). About 35 minutes.
+#   scripts/pg-log-check.sh [behind|primary|divergent|created|twice|several|killed|strays|full|fullout|fullprimary|small|older|upgrade|back|missed|stray|damaged|all] [OLD_NVOSD_OSD]
 # (default all; without an older build: all but that)
 # For a cluster of quickstart.sh --size 2 --cores 8: with fewer cores the log is
 # larger, and what is to be too large for a record fits.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
-[[ $WHAT =~ ^(behind|primary|divergent|created|twice|several|killed|strays|full|fullout|small|older|upgrade|back|missed|stray|damaged|all)$ ]] || { sed -n '2,51p' "$0"; exit 2; }
+[[ $WHAT =~ ^(behind|primary|divergent|created|twice|several|killed|strays|full|fullout|fullprimary|small|older|upgrade|back|missed|stray|damaged|all)$ ]] || { sed -n '2,55p' "$0"; exit 2; }
 OLD=${2:-}
 [[ ! $WHAT =~ ^(older|upgrade|back|missed)$ || -x $OLD ]] || { echo "$WHAT needs the older build's nvosd-osd"; exit 2; }
 D=${NVOSD_CLUSTER:-build/cluster}
@@ -251,6 +255,16 @@ beside_end() {
 }
 # All of a step's entries, whatever the number of PGs makes of the default.
 LONG=(--osd-min-pg-log-entries 8000 --osd-max-pg-log-entries 8000)
+# Else an OSD that misses more than 100 objects does not become the primary: the PG goes to
+# another one (pg_temp) until it has them, for either of these.
+STAYS=(--osd-force-auth-primary-missing-objects 1000000 --osd-async-recovery-min-cost 1000000)
+primary_now() { c osd map $POOL x -f json 2>/dev/null | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["acting_primary"])'; }
+said() { grep -q "$1" "build/osd$X.log"; }
+within() {  # SECONDS WHAT COMMAND...
+  local end=$((SECONDS + $1)) what=$2; shift 2
+  until "$@"; do ((SECONDS < end)) || fail "$what (not in time: $*)"; sleep 0.5; done
+}
+is_primary() { [[ $(primary_now) == "$1" ]]; }
 new_pool
 
 if [[ $WHAT == all || $WHAT == behind ]]; then
@@ -273,7 +287,10 @@ if [[ $WHAT == all || $WHAT == primary ]]; then
   py make primary 7000 || fail "writes"
   beside_begin primary
   affinity "$X"  # also for the client beside it: its writes ask the store with the large log
+  EXTRA+=("${STAYS[@]}")
   start "$X"
+  within 60 "primary: osd.$X wrote no large PG log" said 'in several transactions'
+  is_primary "$X" || fail "primary: osd.$(primary_now) is the primary, not osd.$X"
   wait_clean primary; large "$X" primary
   beside_end primary
   scrub primary
@@ -594,7 +611,8 @@ fi
 # osd.$X, behind by 7000 writes, comes back, and its core has no room for the log. What
 # fills it is in a pool of one copy, in a PG that is on the same core of osd.$X. With "stop"
 # it ends once osd.$X is stopped.
-# FILL_PGS, FILL_MB: the fill pool's PGs, and what it puts on the core.
+# FILL_PGS, FILL_MB: the fill pool's PGs, and what it puts on the core. AS_PRIMARY: it comes back as
+# the primary, and a client writes to the PG and reads from it, until tick_end.
 full_core() {
   local pool fill i pg up n=${FILL_PGS:-128}
   fresh "${LONG[@]}"
@@ -634,6 +652,12 @@ full_core() {
   stop "$X"
   [[ ${2:-} != stop ]] || return 0
   py make "$1" 7000 || fail "$1: writes"
+  if [[ -n ${AS_PRIMARY:-} ]]; then
+    exec {tin}> >(timeout 900 podman exec -i nvosd-mon python3 -I /tmp/pg-log-check.py $POOL tick tick 20 >build/tick.out 2>&1; echo "rc $?" >>build/tick.out)
+    within 60 "$1: the PG's client" grep -q ready build/tick.out
+    affinity "$X"
+    EXTRA+=("${STAYS[@]}")
+  fi
   start "$X"
   within 60 "$1: osd.$X did not wait for room" said 'no room for a PG log'
   waits_since=$SECONDS
@@ -647,15 +671,20 @@ stream_end() {
   exec {bin}>&- {bout}<&-
   echo "     beside it: $line"
 }
-said() { grep -q "$1" "build/osd$X.log"; }
+# The PG's client got no error, and what it wrote is there. Its slowest took $2 to $3 seconds.
+tick_end() {
+  local s
+  echo >&$tin; exec {tin}>&-
+  within 280 "$1: the PG's client does not end" grep -q '^rc ' build/tick.out
+  grep -q '^rc 0$' build/tick.out || fail "$1: the PG's client: $(tail -3 build/tick.out)"
+  s=$(grep -oE 'took [0-9]+' build/tick.out | cut -d' ' -f2)
+  ((s >= $2 && s <= $3)) || fail "$1: the PG's client waited $s s, not $2 to $3"
+  echo "     in the PG: $(grep slowest build/tick.out)"
+}
 in_map() { c osd dump -f json 2>/dev/null | python3 -I -c 'import json,sys; o=[o for o in json.load(sys.stdin)["osds"] if o["osd"] == int(sys.argv[1])][0]; sys.exit(not o[sys.argv[2]])' "$X" "$1"; }
 not_in_map() { local r=0; in_map "$1" || r=$?; ((r == 1)); }
 active_now() { [[ $(state || true) == active* ]]; }
 stopped() { ! alive "$X"; }
-within() {  # SECONDS WHAT COMMAND...
-  local end=$((SECONDS + $1)) what=$2; shift 2
-  until "$@"; do ((SECONDS < end)) || fail "$what (not in time: $*)"; sleep 0.5; done
-}
 # Its PGs are still on the OSDs for a while. fresh() must not take them for copies that were
 # there before, or it does not wait for the PG of its own pool: so count before.
 rm_fill() { WAS=$(pgs_too_many); c osd pool rm $FILL $FILL --yes-i-really-really-mean-it >/dev/null 2>&1; }
@@ -742,6 +771,37 @@ if [[ $WHAT == all || $WHAT == fullout ]]; then
   py check out 7000 || fail "out: objects"
   stream_end out
   ok "no room: osd.$X, out and noin, gave up its PGs, and is back"
+fi
+if [[ $WHAT == all || $WHAT == fullprimary ]]; then
+  AS_PRIMARY=1
+  full_core fullprimary
+  is_primary "$X" || fail "fullprimary: osd.$(primary_now) is the primary, not osd.$X"
+  sleep 10
+  ! active_now || fail "fullprimary: the PG is active without the log"
+  filled free || fail "fullprimary: deletes"
+  within 90 "fullprimary: the log did not go in" said 'the PG log found its room'
+  is_primary "$X" || fail "fullprimary: osd.$X is no longer the primary"
+  wait_clean fullprimary; scrub fullprimary
+  py check fullprimary 7000 || fail "fullprimary: objects"
+  tick_end fullprimary 10 100
+  stream_end fullprimary
+  ok "the primary's PG log waited for room, and deletes made it"
+  rm_fill
+
+  full_core pstopped
+  is_primary "$X" || fail "pstopped: osd.$(primary_now) is the primary, not osd.$X"
+  stops_full pstopped
+  ! is_primary "$X" || fail "pstopped: osd.$X is still the primary"
+  stays_down pstopped
+  tick_end pstopped 100 160
+  rm_fill
+  within 60 "pstopped: osd.$X did not boot when there was room" in_map up
+  wait_clean pstopped; scrub pstopped
+  is_primary "$X" || fail "pstopped: osd.$X did not become the primary again"
+  py check pstopped 7000 || fail "pstopped: objects"
+  stream_end pstopped
+  AS_PRIMARY=
+  ok "no room for the primary's PG log: it stopped after 2 minutes, osd.$A or osd.$B went on, and it is back"
 fi
 if [[ $WHAT == all || $WHAT == small ]]; then
   # The fill first, while the core has few PGs: what clients leave free goes by their number.

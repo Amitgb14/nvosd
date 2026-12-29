@@ -12,6 +12,9 @@
 #   pg-log-check.py POOL stream SET COUNT writes COUNT objects of 1 MiB, says so, and writes
 #                                         them again and again until stdin ends, however long one
 #                                         waits; then each is as written last. Removes them
+#   pg-log-check.py POOL tick SET COUNT   gives COUNT objects in turn another xattr and reads it, ten
+#                                         times a second until stdin ends, however long one waits;
+#                                         then each is as written last. Removes them
 #   pg-log-check.py POOL fill SET COUNT   writes COUNT times 1 MiB
 #   pg-log-check.py POOL free SET COUNT   removes them, also if the pool is full
 #   pg-log-check.py POOL pgs SET COUNT    prints COUNT locator keys, each with its PG
@@ -25,7 +28,7 @@ import time
 import rados
 
 pool, cmd, name, count = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
-cluster = rados.Rados(conffile="/etc/ceph/ceph.conf", conf={"rados_osd_op_timeout": "270" if cmd == "stream" else "60"})
+cluster = rados.Rados(conffile="/etc/ceph/ceph.conf", conf={"rados_osd_op_timeout": "270" if cmd in ("stream", "tick") else "60"})
 atexit.register(cluster.shutdown)
 cluster.connect()
 io = cluster.open_ioctx(pool)
@@ -94,6 +97,24 @@ elif cmd == "stream":
             sys.exit("object %d is not as written last" % i)
         io.remove_object("%s-%d" % (name, i))
     print("%d writes of 1 MiB, the slowest took %.1f s" % (n, slowest))
+elif cmd == "tick":
+    n, slowest, last = 0, 0, {}
+    while n < count or not select.select([sys.stdin], [], [], 0.1)[0]:
+        o, t = "%s-%d" % (name, n % count), time.time()
+        with rados.WriteOpCtx() as op:
+            op.set_xattr("n", b"%d" % n)
+            io.operate_write_op(op, o)
+        last[o] = b"%d" % n
+        if io.get_xattr(o, "n") != last[o]:
+            sys.exit("object %s is not as just written" % o)
+        n, slowest = n + 1, max(slowest, time.time() - t)
+        if n == count:
+            print("ready", flush=True)
+    for o, v in last.items():
+        if io.get_xattr(o, "n") != v:
+            sys.exit("object %s is not as written last" % o)
+        io.remove_object(o)
+    print("%d writes and reads, the slowest took %.1f s" % (n, slowest))
 elif cmd == "fill":
     for i in range(count):
         at(i)

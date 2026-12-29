@@ -2085,36 +2085,59 @@ TEST_F(LogRoomTest, DeletesGoOnWhileLogsWait) {
 
 // No room to the end: the OSD says so in its store and stops. The next start does not
 // boot; if the operator asks for it, it does, and the note stays: until the log is in.
-class StopsShortTest : public LogRoomTest, public ::testing::WithParamInterface<bool> {};
-INSTANTIATE_TEST_SUITE_P(BootWithoutRoom, StopsShortTest, ::testing::Bool());
+// As a replica, and as the primary: there a client's op waits, and gets no answer.
+class StopsShortTest : public TurnsTest, public ::testing::WithParamInterface<std::tuple<bool, bool>> {};
+INSTANTIATE_TEST_SUITE_P(BootWithoutRoomAsPrimary, StopsShortTest, ::testing::Combine(::testing::Bool(), ::testing::Bool()));
 TEST_P(StopsShortTest, AndTheNextStart) {
+  const auto [boot_without_room, primary] = GetParam();
   g_ctx->_conf.set_val_or_die("osd_mon_shutdown_timeout", "0.2");
   int stops = 0, n = 0, starts = 0;
   configure = [&](OsdConfig& c) {
     c.log_wait = 700ms;
     c.on_stop_short = [&] { ++stops; };
-    c.boot_without_room = starts++ > 0 && GetParam();
+    c.boot_without_room = starts++ > 0 && boot_without_room;
   };
   run([&]() -> rt::Task<void> {
-    change_and_apply({1, 0}, 1);
-    log_from_primary(50);
+    auto log = [&](int entries) -> rt::Task<void> {
+      if (primary) {
+        co_await peer(pg, entries);
+      } else {
+        log_from_primary(entries);
+      }
+    };
+    if (primary) both_ours(spg_t(pg_t(1, pg.pool())));
+    else change_and_apply({1, 0}, 1);
+    co_await log(50);
     EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 50; })) << state();
+    if (primary) EXPECT_TRUE(co_await until([&] { return active(pg); })) << state();
     n = co_await fill();
     change_and_apply({1}, 1);
-    change_and_apply({1, 0}, 1);
-    log_from_primary(1000);
+    if (primary) change_and_apply({0, 1}, 0);
+    else change_and_apply({1, 0}, 1);
+    co_await log(1000);
+    if (primary) {
+      EXPECT_TRUE(co_await until([&] { return OsdTest::log_waits(*osd); })) << state();
+      ask(pg, 1, 3);
+      EXPECT_EQ(OsdTest::ops_held(*osd, pg), 3u);
+    }
     EXPECT_TRUE(co_await until([&] { return stops == 1; })) << state();
     EXPECT_EQ(entries_on_disk(), 50u);
+    if (primary) {
+      EXPECT_FALSE(active(pg)) << state();
+      EXPECT_EQ(OsdTest::ops_held(*osd, pg), 3u);
+      EXPECT_EQ(osd->stats().ops, 0u) << "answered";
+    }
     EXPECT_TRUE(co_await noted_short(osd->store()));
     EXPECT_FALSE(OsdTest::is_short(*osd)) << "that is for the next start";
+    conn.reset();
   }, {}, [&]() -> rt::Task<void> {
     EXPECT_TRUE(OsdTest::is_short(*osd));
-    EXPECT_EQ(OsdTest::may_boot(*osd), GetParam());
+    EXPECT_EQ(OsdTest::may_boot(*osd), boot_without_room);
     OsdTest::room_loop(*osd);
     co_await r.sleep_for(1200ms);
     EXPECT_TRUE(OsdTest::is_short(*osd));
     EXPECT_TRUE(co_await noted_short(osd->store()));
-    if (GetParam()) {  // the PG's log changes, though there is no room by the note: it is in
+    if (boot_without_room) {  // the PG's log changes, though there is no room by the note: it is in
       auto on = osd->store().lookup(ghobject_t(pg.make_pgmeta_oid()));
       pg_info_t i = info_on_disk();
       i.last_update.version += 1;
