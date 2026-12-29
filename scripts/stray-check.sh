@@ -252,23 +252,33 @@ if [[ $WHAT == all || $WHAT == away ]]; then
   c osd in "$O" 2>/dev/null; wait_clean "away: in"
 fi
 
-# Adds to $T/again the removals that were given up as the copy is in use again: the
-# last that the OSD logged of the PG is that a removal began, and it serves the PG.
+# Adds to $T/again the removals of PGs of pool $1 that were given up as the copy is in use
+# again: the last that the OSD logged of the PG is that a removal began, and it serves the
+# PG. (Only that pool: each run makes a new one, so what the logs have from before, or of
+# others' PGs, does not count.)
 in_use_again() {
   c pg dump pgs -f json 2>/dev/null >"$T/pgs"
-  python3 -I - "$T/pgs" "${OSDS[@]}" >>"$T/again" <<'P'
+  python3 -I - "$T/pgs" "$1" "${OSDS[@]}" >>"$T/again" <<'P'
 import json, re, sys
+pool = re.escape(sys.argv[2])
 pgs = {p["pgid"]: p["up"] + p["acting"] for p in json.load(open(sys.argv[1]))["pg_stats"]}
-for o in sys.argv[2:]:
+for o in sys.argv[3:]:
     began, last = {}, {}
     for l in open(f"build/osd{o}.log", errors="replace"):
-        if m := re.search(r"pg (\S+): (removing our copy|our copy is removed)", l):
+        if m := re.search(rf"pg ({pool}\.\S+): (removing our copy|our copy is removed)", l):
             last[m[1]] = m[2].startswith("removing")
             began[m[1]] = began.get(m[1], 0) + last[m[1]]
     for p in last:
         if last[p] and int(o) in pgs.get(p, []):
             print(o, p, began[p])
 P
+}
+# Fails if in_use_again found none. $1: how many of the 8 rounds had a removal under way.
+again_seen() {
+  local n
+  n=$(sort -u "$T/again" | wc -l)
+  echo "     rounds with a removal under way: $1 of 8; removals given up, with the copy in use again: $n"
+  ((n > 0)) || fail "again: no copy was in use again while it was removed"
 }
 # "ceph osd in" at once: a removal takes some tenths of a second on a fast machine, and
 # the command as long to start alone, then the monitor up to a second for the next map.
@@ -288,6 +298,16 @@ quick_in() {
   local l
   echo "$1" >&"${QUICK[1]}"
   read -r -t 30 -u "${QUICK[0]}" l && [[ $l == 0 ]] || fail "osd.$1 does not come in: ${l:-no answer}"
+}
+# The client goes, and the monitor waits as before: the steps after are not to differ.
+quick_end() {
+  local pid=${QUICK_PID:-}
+  if [[ $pid ]]; then
+    exec {QUICK[1]}>&-
+    timeout 30 tail --pid="$pid" -f /dev/null || fail "$1: the client for quick commands does not end"
+    wait "$pid" || true
+  fi
+  c config rm mon paxos_propose_interval || fail "$1: paxos_propose_interval stays set"
 }
 # Runs a command, and returns as soon as osd.$1 logs after it that it begins to remove a copy
 # of a PG of pool $2 (30 s at most).
@@ -313,13 +333,12 @@ if [[ $WHAT == all || $WHAT == again ]]; then
     # Its PGs move away, and it removes its copies: then it gets the PGs back.
     until_it_removes "$o" "$pool" c osd out "$o" 2>/dev/null && under_way=$((under_way + 1))
     quick_in "$o"
-    ((i % 2)) || { wait_clean "again, round $i"; in_use_again; }
+    ((i % 2)) || { wait_clean "again, round $i"; in_use_again "$pool"; }
   done
+  quick_end "again"
   wait_clean "again"
   settled "again" 0 none
-  given_up=$(sort -u "$T/again" | wc -l)
-  echo "     rounds with a removal under way: $under_way of 8; removals given up: $(removals), of these seen with the copy in use again: $given_up"
-  ((given_up > 0)) || fail "again: no copy was in use again while it was removed"
+  again_seen "$under_way"
   checked "again"
 fi
 

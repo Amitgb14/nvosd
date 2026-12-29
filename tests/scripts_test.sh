@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# scripts/test-cluster.sh, scripts/m4-check.sh and bench/write-cost.sh against
+# scripts/test-cluster.sh, scripts/m4-check.sh, bench/write-cost.sh and some
+# functions of scripts/stray-check.sh against
 # stubs of podman, of the ceph and rados commands, of nvosd-osd and of
 # nvosd-bench: no cluster, no container, no root.
 #   tests/scripts_test.sh [CASE...]     (default: every case)
@@ -692,6 +693,53 @@ t_write_cost_osd_not_running() {
   cost iops 1; expect 1 "an OSD does not run"; says "osd.2 does not run"
   [[ ! -e $ST/bench ]] || no "it wrote"
   NVOSD_OSD=$ST/builds/mine tc nvosd-start 2; wc_clean "an OSD does not run"
+}
+
+# Functions of stray-check.sh, in this shell (each case has one of its own).
+stray_functions() {
+  local f
+  for f in "$@"; do eval "$(sed -n "/^$f() {/,/^}/p" "$SCRIPTS/stray-check.sh")"; declare -F "$f" >/dev/null || no "no $f() in stray-check.sh"; done
+  T=$ST/t OSDS=(0 1 2)
+  mkdir -p "$T"
+  fail() { echo "FAIL $*"; exit 1; }
+}
+# The step 'again' shows something only if a removal of its own pool (7) was given up.
+t_stray_again_counts_its_own_pool() {
+  stray_functions in_use_again again_seen
+  mkdir -p "$ST/run/build"; cd "$ST/run" || return
+  c() { echo '{"pg_stats": [{"pgid": "1.0", "up": [0, 1, 2], "acting": [0, 1, 2]},
+    {"pgid": "7.1", "up": [0, 1], "acting": [0, 1]}, {"pgid": "7.2", "up": [1, 2], "acting": [1, 2]},
+    {"pgid": "17.1", "up": [0, 1], "acting": [0, 1]}, {"pgid": "71.0", "up": [0, 1], "acting": [0, 1]}]}'; }
+  seen() {  # LOG of osd.0, exit code, what for
+    : >"$T/again"; : >build/osd1.log; : >build/osd2.log
+    printf "$1" >build/osd0.log
+    in_use_again 7
+    (again_seen 0 >"$ST/seen"); local rc=$?
+    [[ $rc == "$2" ]] || no "$3: exit $rc, not $2: $(cat "$ST/seen")"
+  }
+  local on='removing our copy, as the PG is clean' off='our copy is removed'
+  seen "" 1 "an empty log"
+  seen "pg 1.0: $on\n" 1 "only PG 1.0"
+  seen "pg 6.1: $on\npg 17.1: $on\npg 71.0: $on\n" 1 "pools of runs before, and others whose number has a 7"
+  seen "pg 7.1: $on\npg 7.1: $off\n" 1 "a removal that ended"
+  seen "pg 7.2: $on\n" 1 "a PG that the OSD does not serve"
+  seen "pg 1.0: $on\npg 7.1: $on\n" 0 "one of its own"
+  seen "pg 7.1: $on\npg 7.1: $off\npg 7.1: $on\n" 0 "one that ended, then one given up"
+}
+# After 'again' the monitor waits as before, and the client is gone.
+t_stray_again_quick_client_ends() {
+  stray_functions quick_mon quick_in quick_end
+  c() { "$STUBS/ceph" "$@"; }
+  podman() { echo ready; while read -r _; do echo 0; done; echo gone >"$ST/client"; }
+  quick_mon t 2>/dev/null
+  grep -q paxos_propose_interval "$ST/config" || no "the setting is not there meanwhile"
+  local pid=$QUICK_PID
+  quick_in 1
+  quick_end t
+  [[ -f $ST/client ]] || no "the client was not at its end"
+  kill -0 "$pid" 2>/dev/null && no "the client still runs"
+  grep -q paxos_propose_interval "$ST/config" && no "the setting stays"
+  true
 }
 
 run_case() {
