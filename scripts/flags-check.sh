@@ -90,6 +90,19 @@ import json, sys
 d = json.load(sys.stdin)
 print(sum(o["statfs"]["data_stored"] for o in d.get("osd_stats", d) if o["osd"] >= 0) // 4096)'; }
 still() { local a b; a=$(stored) && sleep "$HOLD" && b=$(stored) && [[ $a && $a == "$b" ]]; }
+# Nothing is copied for a while: the count never rises from one look to the next. It may fall: blocks that
+# were written over or freed count until the store's next checkpoint gives them back, and with slow disks that
+# can end long after the flag has stopped the backfill (seen: 9 to 15 blocks less, 10 to 14 s after it).
+# (Looked at each second, or a fall would hide what is copied in the same time.)
+no_more() {
+  local was now _
+  was=$(stored) && [[ $was ]] || return 1
+  for _ in $(seq "$HOLD"); do
+    sleep 1
+    now=$(stored) && [[ $now ]] && ((now <= was)) || return 1
+    was=$now
+  done
+}
 backfills() { local o; for o in "$@"; do cat "build/osd$o.log"; done | grep -c "backfill done" || true; }
 pids() { local o; for o in "${OSDS[@]}"; do cat "build/osd$o.pid"; done | tr '\n' ' '; }
 write() { R bench 60 write -b 4096 -t 64 --max-objects "$1" --no-cleanup --run-name "$2" >/dev/null || fail "writes"; }
@@ -145,7 +158,7 @@ backfill() {  # FLAG
   c osd out "$A" >/dev/null 2>&1
   stays misplaced "$1"
   total=$(misplaced) first=$(stored)
-  still || fail "$1: objects are copied"
+  no_more || fail "$1: objects are copied"
   ok "$1: backfill held"
   for t in 0 1 2 4; do  # let it go on for a moment, a longer one each time, until some is done
     for_a_moment "$1" "$t"
@@ -154,7 +167,9 @@ backfill() {  # FLAG
     ((copied == 0)) || break
   done
   ((copied > 0 && copied < total)) || fail "$1: the flag did not come in the middle of the backfill ($copied of $total copied)"
-  still || fail "$1: objects are copied with the flag set again"
+  sleep "$HOLD"  # (what was on its way ends; with these disks that was seen to take 10 s)
+  no_more || fail "$1: objects are copied with the flag set again"
+  some misplaced || fail "$1: the backfill has ended with the flag set again"
   ok "$1: held in the middle ($copied of $total copied)"
   disks fast
   unset_flag "$1"
