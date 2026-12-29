@@ -7276,6 +7276,51 @@ TEST_F(StoreTest, FirstCheckpointOfLargeExtents) {
     }
 }
 
+// Omap entries about as large as a page or two: many in a row, as in a PG's log, and
+// with small ones between them, of the same commit or in the tree already.
+TEST_F(StoreTest, LargePairsAloneAndBetweenSmallOnes) {
+  opts.log_size = 128 << 20;
+  opts.idle_ckpt_ms = 0;
+  opts.ckpt_at = 0.95;
+  opts.index_memory = 1 << 30;
+  enum { kAlone, kWithSmall, kInTree };
+  for (const int small : {kAlone, kWithSmall, kInTree})
+    for (const size_t size : {2030, 4020, 4080, 4100, 5000, 6200, 8180, 12300}) {
+      SCOPED_TRACE(std::to_string(small) + ", " + std::to_string(size));
+      run([&]() -> rt::Task<void> {
+        EXPECT_EQ(co_await Store::mkfs(path, 512 << 20, opts), 0);
+        auto s = co_await open();
+        constexpr int kPairs = 3000;
+        auto put = [&](bool large, bool little) -> rt::Task<void> {
+          for (int i = 0; i < kPairs; i += 100) {
+            std::map<std::string, ceph::bufferlist> kv;
+            for (int k = i; k < i + 100; ++k) {
+              char key[24];
+              std::snprintf(key, sizeof key, "k%06d", k);
+              if (large) kv[key] = bl(std::string(size, 'v'));
+              if (little) kv[std::string(key) + "+"] = bl("v");
+            }
+            Txn t;
+            t.omap_setkeys(obj("o"), std::move(kv));
+            EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+          }
+        };
+        if (small == kInTree) {
+          co_await put(false, true);
+          co_await s->checkpoint();
+        }
+        const uint64_t before = s->stats().checkpoints;
+        co_await put(true, small == kWithSmall);
+        EXPECT_EQ(s->stats().checkpoints, before);  // all in one
+        co_await s->checkpoint();
+        EXPECT_EQ(s->stats().ckpt_over, 0u);
+        EXPECT_EQ(omap(*s, obj("o")).size(), size_t(small == kAlone ? kPairs : 2 * kPairs));
+        co_await fsck_clean(*s);
+        co_await s->close();
+      });
+    }
+}
+
 // The same, with clones until the store refuses: the checkpoint has the room.
 TEST_F(StoreTest, ClonesOfLargeExtentsToTheBrim) {
   opts.log_size = 64 << 20;

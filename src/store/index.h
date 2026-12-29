@@ -218,9 +218,9 @@ class Index : public PageFetcher {
   // into the same leaf count as one. See LeafWalk.)
   uint64_t blocks_needed(uint64_t keys = 0, uint64_t bytes = 0) const;
   // The same with no changes but those: as after a checkpoint.
-  // (big: entries of more than a block among them; grown: blocks the tree will have
-  // more by then.)
-  uint64_t blocks_for(uint64_t keys, uint64_t bytes, uint64_t big = 0, uint64_t grown = 0) const;
+  // (apart: pages between entries of more than a block, Layer::apart(); shared: how many
+  // more entries change than leaves; grown: blocks the tree will have more by then.)
+  uint64_t blocks_for(uint64_t leaves, uint64_t bytes, uint64_t apart = 0, uint64_t shared = 0, uint64_t grown = 0) const;
   // By how many blocks a merge was past what blocks_for() said, at most: 0,
   // or a store may one day find no space for a checkpoint.
   uint64_t merge_over() const { return merge_over_; }
@@ -269,15 +269,28 @@ class Index : public PageFetcher {
     std::unordered_set<uint64_t> leaves;
     uint64_t pairs = 0;                    // omap entries in it
     uint64_t extents_extra = 0;            // what its objects' extents take in memory and not in the tree
-    uint64_t big = 0;                      // entries that may take more than a block, about
+    // Entries that may take more than a block, about: of objects and extents, and omap
+    // pairs. `runs`: of those pairs, how many have none before them that is large, too.
+    uint64_t big = 0, big_pairs = 0, runs = 0;
     // For blocks_for(): how many leaves change, at most, and what goes into them.
     uint64_t leaves_changed(uint64_t more = 0) const {
       return keys - walked + std::min<uint64_t>(walked, leaves.size() + moved + more);
     }
+    // How many pages of small entries the large ones may leave between them. (A PG's
+    // log can be thousands of large ones in a row, with nothing between.) The tree
+    // below has so many blocks.
+    uint64_t apart(uint64_t blocks) const {
+      constexpr uint64_t kMostInLeaf = kPageBlock / 4;  // small ones of the tree, in a leaf that changes
+      return big + std::min(big_pairs, runs + kMostInLeaf * std::min(leaves_changed(), blocks));
+    }
     uint64_t tree_bytes() const;
   };
-  static uint64_t fresh_blocks(uint64_t bytes, uint64_t big);
+  uint64_t merge_most() const;
+  static uint64_t fresh_blocks(uint64_t bytes, uint64_t apart);
   void count_big(Onode& on);
+  // Counts the pairs from b to e, and the one at e as the next, in the live layer or out of it.
+  using OmapIt = std::map<std::string, std::optional<std::string>, std::less<>>::const_iterator;
+  void count_pairs(const OmapChanges& ch, OmapIt b, OmapIt e, bool in);
   // Leaves at most that a merge of l writes.
   static uint64_t leaves_out(const Layer& l) { return 2 * l.leaves_changed() + l.tree_bytes() / (kPageBlock / 2) + 1; }
   // Decoded objects no layer has, least recently used first out.
