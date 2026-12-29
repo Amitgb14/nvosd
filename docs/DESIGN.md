@@ -778,21 +778,37 @@ and the other replicas have the write by then. Hence:
   the shares that this core told the primaries in the last 4 to 5 s (the 2 s that one
   counts, and the way there; kept by the second): the store's own clients, what recovery and backfill
   push or pull, and a repair (`Osd::leave_free()`). A pushed object without that room
-  is refused, as below. Without other PGs' writes a store fills up to 97%; one of
-  1 GiB per core up to 78% with 50 or 100 PGs, one of 10 GiB with 100 PGs up to 96%.
-  While shares are out they stop earlier, by up to a quarter of what is left. If the
-  room is not enough all the same the OSD stops, as `ceph-osd` does. That takes more
-  than some 50 PGs for each GiB of a core's store (the part kept for them is at most
-  a fifth of it), its own clients that fill it, and most PGs at once: seen with 100
-  PGs on 1 GiB, where 18 of 100 failed (#118).
+  is refused, as below. While shares are out they stop earlier, by up to a quarter of
+  what is left. If the room is not enough all the same the OSD stops, as `ceph-osd` does.
+  How full a store gets (before #118, when no more than a fifth of it was kept, in
+  brackets where that differs, worked out with `room_end()`). A store's size here is its
+  room for data, without the log:
+
+  | Store of a core | 30 PGs | 100 PGs | 200 PGs |
+  |---|---|---|---|
+  | 1 GiB | 89% | 58% (78%) | 14% (78%) |
+  | 10 GiB | 97% | 96% | 91% |
+  | 100 GiB | 97% | 97% | 97% |
+  | 500 GiB | 97% | 97% | 97% |
+
+  With some 230 PGs or more for each GiB it takes no data at all. An OSD whose PGs take
+  more than a fifth of a store says so in its log at the start, and when PGs come.
+  **After an upgrade** a small store with many PGs can be above its new end: it is full,
+  takes deletes, peering and what primaries have logged, and recovery to it pauses. It
+  goes on by itself once there is room, so such a PG can stay degraded until something
+  is deleted.
 - **Waiting for our own store**: a client's write that finds no room beside all that
   asks again every 50 ms for up to 4 s, by when the shares have run out, and each
   time the store makes what room a checkpoint can. On a store that is full it is
   refused after those 4 s. (Longer beside PG logs that are written or wait for room: "PG
-  logs of any size".) Those that wait have no order among them: new small ones
-  can pass a larger one, and one that gets no turn in 4 s is dropped with the full
-  flag though usual writes have room (seen with 32 clients that write 500 keys at a
-  time, within 5% of the end: 0 to 15 of 2000; #119). A write that also stood in its PG's
+  logs of any size".) Clients' writes and pushes wait in one
+  line for each core (`RoomLine`), in the order they came. Only the first makes the
+  store try. A smaller one goes past it if there is room for that now; during the first
+  one's tries all of those together, pushes too, take no more than it needs itself, so it
+  gets in. One that has to wait for a replica meanwhile holds up nobody in this line, and
+  comes back to where it stood.
+  The 4 s begin again when a first one gets its room: while the line moves nobody is
+  refused. A write that also stood in its PG's
   line for the replicas keeps its place there meanwhile, and the PG's others wait
   behind it.
 - **Accepted all the same**: deletes, peering and the PG log. A delete is what
@@ -831,7 +847,7 @@ and the other replicas have the write by then. Hence:
   that as a client's write does, up to 4 s for each piece. Then the push is refused
   to the primary, which goes on with the other objects. A read repair without room
   gives the client EIO. A small store with many PGs that an older build filled past
-  the end above (78% with 50 PGs on 1 GiB) recovers only once something is deleted.
+  the end above (58% with 100 PGs on 1 GiB) recovers only once something is deleted.
   While only refused ones are left, the PG shows `recovery_toofull` or
   `backfill_toofull`, also far below every ratio, keeps its reservations, and
   tries them again every 30 s. In a refusal the object is followed by three names
@@ -1039,9 +1055,12 @@ keep that rule, and do it in several (`src/store/staged.h`):
   removals, and what takes a log's place when its PG is removed may take the slack. It does
   not leave one write free for every PG, as clients and recovery do: it would find no
   room on any store that clients have filled. But a primary that heard a share longer ago, and
-  has written nothing since, may still send one write by it: that is left free as well, for a
-  fifth of the store at most, until it is told "full" or the interval is over. A log that does
-  not fit beside those waits, they are told, and it goes in some 5 s later. While it waits the core promises nothing new, so
+  has written nothing since, may still send one write by it: that is left free as well, for
+  all of them, until it is told "full" or the interval is over. (For a fifth of the store at
+  most before #118: such writes could then find no room.) A log that does not fit beside
+  those waits, all are told, and it goes in some 5 s later. So it does with so many PGs that
+  their writes would take more than the whole store: that never keeps a log out for longer.
+  The OSD says so once in its log. While it waits the core promises nothing new, so
   the promises run out, and it is tried again then: some 5 s later.
 - *Then the PG waits* (`LogWait` in `src/osd/pg_commits.h`), at most 2 minutes from its
   first refusal. The same transaction is tried again when there is more room, once a
