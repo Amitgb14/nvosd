@@ -43,7 +43,7 @@ end_jobs() { local j; j=$(jobs -p); [[ -z $j ]] || kill $j; rm_client; [[ -z $j 
 cleanup() { trap '' INT TERM HUP; trap - EXIT; end_jobs; mkdir -p $B/logs; for x in rgw mds osd${id:-9}; do podman logs --tail 3000 $n-$x >$B/logs/$x.log 2>&1; done; cp build/osd*.log $B/logs/; [[ $rc == 0 ]] || c -s >$B/logs/status 2>&1; down >$B/logs/down 2>&1; }
 # What a run before this one left, after a crash.
 mkdir -p $B/logs; [[ ! -e build/cluster && -z $(fuse_pids) ]] || down >$B/logs/down-before 2>&1; [[ ! -e build/cluster ]] || { echo "cannot take away the cluster in $D: $(tail -3 $B/logs/down-before)"; exit 1; }
-rc=1; trap cleanup EXIT; trap "exit 1" TERM INT HUP
+rc=1; trap cleanup EXIT; trap "cleanup; exit 1" TERM INT HUP   # (a second signal at once, as from timeout: it cleans up then)
 $tc up >/dev/null || exit 1
 mkdir -p $D/ceph-run; crush() { c osd crush rm-device-class $1; c osd crush set-device-class $2 $1; c osd crush rule create-replicated $2 default osd $2; }
 meta=$($tc bluestore-create 3 | tail -1); $tc bluestore-start $meta nosync >/dev/null || exit 1; crush $meta meta >/dev/null 2>&1

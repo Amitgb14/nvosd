@@ -43,8 +43,10 @@ clean_up() {
   c auth rm client.rgw.$Z
   rm -f "$D/etc/$KEYRING"
 } >/dev/null 2>&1
-trap 'rc=$?; clean_up || true; exit $rc' EXIT
-trap 'exit 1' INT TERM HUP
+# (A second signal at once, as from timeout, does not end it before it has cleaned up.)
+end() { trap '' INT TERM HUP; trap - EXIT; clean_up || true; exit "$1"; }
+trap 'end $?' EXIT
+trap 'end 1' INT TERM HUP
 clean_up || true  # from an earlier run
 
 # ---- realm
