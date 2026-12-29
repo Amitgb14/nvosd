@@ -1453,7 +1453,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // A checkpoint's write: at opts.ckpt_write_mbps, or faster the fuller the
   // log (up to 4x).
   rt::Task<int> paced_write(const char* buf, size_t n, uint64_t off, Write what) {
-    while (opts.hold_ckpt && !failed && opts.hold_ckpt()) co_await r.sleep_for(std::chrono::microseconds(100));
+    if (opts.hold_ckpt) co_await held_by_test();
     auto t0 = rt::Clock::now();
     int rc = co_await pwrite_all(buf, n, off, what);
     ckpt_bytes += n;
@@ -2346,6 +2346,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
             if (rc < 0) break;
             char* p = b.data() + uint64_t(run.first) * kBlock;
             if (runs->size() > 1) checksum_part(x, run.first, run.n, p, good, run.sums);
+            if (s->opts.hold_ckpt) co_await s->held_by_test();
             rc = co_await s->pwrite_all(p, uint64_t(run.n) * kBlock, run.to, Write::kInline);
           }
           if (rc < 0) *e = rc;
@@ -3053,30 +3054,37 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   bool unsettled() const {
     return queued.keys || queued.blocks || index.dirty() || index.frozen() || !pending_free.empty() || !limbo.empty();
   }
+  // A transaction that waits for free space, counted once however often it looks.
+  // (One that is refused at once has not waited.)
+  class RoomWait {
+   public:
+    explicit RoomWait(Impl* s) : s_(s) {}
+    RoomWait(const RoomWait&) = delete;
+    void begin() {
+      if (t0_ != rt::Clock::time_point{}) return;
+      t0_ = rt::Clock::now();
+      ++s_->room_waits;
+      ++s_->room_waiting;
+    }
+    ~RoomWait() {
+      if (t0_ == rt::Clock::time_point{}) return;
+      --s_->room_waiting;
+      s_->room_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(rt::Clock::now() - t0_).count());
+    }
+
+   private:
+    Impl* s_;
+    rt::Clock::time_point t0_{};
+  };
   // Waits until ok() says there is room. What a checkpoint frees may be all it
   // takes: two, as the first may have begun before the blocks were freed.
   template <typename Ok>
-  rt::Task<int> wait_for_room(Ok ok, bool refuse_closing = false) {
-    struct Timed {  // (one refused at once has not waited)
-      Impl* s;
-      rt::Clock::time_point t0{};
-      void begin() {
-        if (t0 != rt::Clock::time_point{}) return;
-        t0 = rt::Clock::now();
-        ++s->room_waits;
-        ++s->room_waiting;
-      }
-      ~Timed() {
-        if (t0 == rt::Clock::time_point{}) return;
-        --s->room_waiting;
-        s->room_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(rt::Clock::now() - t0).count());
-      }
-    } timed{this};
+  rt::Task<int> wait_for_room(Ok ok, RoomWait* wait, bool refuse_closing = false) {
     for (const uint64_t last = checkpoints + 2; !ok();) {
       const bool frees = !pending_free.empty() || index.frozen() || index.dirty();
       if (limbo.empty() && !(frees && checkpoints < last)) co_return -ENOSPC;
       if (frees && checkpoints < last) start_checkpoint();
-      timed.begin();
+      wait->begin();
       co_await progress.wait_for(progress.value() + 1);
       if (failed) co_return -EIO;
       if (closing && refuse_closing) co_return -ESHUTDOWN;
@@ -3270,8 +3278,10 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     if (failed) co_return -EIO;
 
     q.set(need);
-    if (!have_room(need))
-      if (int rc = co_await wait_for_room([&] { return have_room(need); }); rc < 0) co_return rc;
+    if (!have_room(need)) {
+      RoomWait wait(this);
+      if (int rc = co_await wait_for_room([&] { return have_room(need); }, &wait); rc < 0) co_return rc;
+    }
     if (coll_ops) {
       if (int rc = check_colls(txn); rc < 0) co_return rc;
       uint64_t more = 0;
@@ -3486,10 +3496,14 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     };
     if (hold || !have_space() || !have_memory()) {
       auto w0 = rt::Clock::now();
-      if (!have_space()) ++log_waits;
-      else if (!have_memory()) ++memory_waits;
+      auto waited = [&] {
+        log_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(rt::Clock::now() - w0).count());
+      };
+      if (hold || !have_space()) ++log_waits;
+      else ++memory_waits;
       for (bool looked = false;;) {
         if (failed) {
+          waited();
           undo();
           co_return -EIO;
         }
@@ -3505,7 +3519,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         co_await progress.wait_for(progress.value() + 1);
         --paced;
       }
-      log_wait_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(rt::Clock::now() - w0).count());
+      waited();
     }
 
     // No wait from here until it is applied. A commit with inline data has a
@@ -5042,11 +5056,13 @@ rt::Task<int> Store::admit(Need n) {
   if (m->failed) co_return -EIO;
   if (m->may_enter(n)) co_return 0;
   Impl::Running running(m.get());
+  Impl::RoomWait wait(m.get());
   for (;;) {
-    const int rc = co_await m->wait_for_room([&] { return m->may_enter(n); }, true);
+    const int rc = co_await m->wait_for_room([&] { return m->may_enter(n); }, &wait, true);
     // What frees space is not refused for the commits before it: it waits, until
     // there are none and no checkpoint has anything left to free.
     if (rc != -ENOSPC || !n.frees() || !m->unsettled()) co_return rc;
+    wait.begin();
     co_await m->r.sleep_for(std::chrono::milliseconds(5));
     if (m->failed) co_return -EIO;
     if (m->closing) co_return -ESHUTDOWN;

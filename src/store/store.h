@@ -103,7 +103,7 @@ struct StoreOptions {
   static constexpr uint64_t kInFlight = UINT64_MAX;
   enum class Write { kCommit, kInline, kPages, kBits, kHead };  // (all but the first: a checkpoint's)
   std::function<uint64_t(Write, uint64_t)> cut_write = {};
-  // For tests: asked before each write of a checkpoint's pages and bitmap, which
+  // For tests: asked before each write of a checkpoint but the header, which
   // waits as long as this is true. So a test does not depend on the disk's speed.
   std::function<bool()> hold_ckpt = {};
   // Let other threads read the index while holding Store::share_index():
@@ -422,7 +422,9 @@ struct StoreStats {
   uint64_t flushes = 0;
   uint64_t split_writes = 0;  // writes put in pieces: no free run was long enough
   uint64_t split_moves = 0;   // and inline writes, when a checkpoint moved them
-  uint64_t log_waits = 0, log_wait_us = 0;  // commits that waited for a checkpoint, and how long
+  // Commits that waited for log space, or for a checkpoint to move the last inline data
+  // out of the log; and how long, with those that waited for memory.
+  uint64_t log_waits = 0, log_wait_us = 0;
   uint64_t memory_waits = 0;                // ... as the changes took too much memory
   uint64_t waiting = 0;  // that wait for any of this now (of commits one: the others are behind it)
   uint64_t room_waits = 0, room_wait_us = 0;  // transactions that waited for free space, and how long

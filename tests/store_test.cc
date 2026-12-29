@@ -6711,41 +6711,58 @@ TEST_F(StoreTest, FilledToTheBrimByManyAtOnce) {
     });
 }
 
-// close() while commits wait for the log that a checkpoint gives back: all of
-// them go in, and are there afterwards.
+// close() while commits wait for what a checkpoint gives back, the log or free
+// space: all of them go in, and are there afterwards. Nobody counts as waiting then.
 TEST_F(StoreTest, CloseWhileCommitsWaitForACheckpoint) {
-  opts.log_size = 8 << 20;
+  opts.idle_ckpt_ms = 0;
   bool hold = false;
   opts.hold_ckpt = [&] { return hold; };
-  opts.idle_ckpt_ms = 0;
-  std::vector<int> rc(900, 1);
-  run([&]() -> rt::Task<void> {
-    EXPECT_EQ(co_await Store::mkfs(path, 256 << 20, opts), 0);
-    auto s = co_await open();
-    NewObjects w{*s};
-    co_await w.write(3000);
-    hold = true;
-    rt::spawn_fn([&]() -> rt::Task<void> { co_await s->checkpoint(); });
-    const auto before = s->stats();
-    for (int i = 0; i < int(rc.size()); ++i)
-      rt::spawn_fn([&, i]() -> rt::Task<void> {
+  for (const bool log : {false, true}) {
+    SCOPED_TRACE(log ? "log" : "free space");
+    opts.log_size = log ? 8 << 20 : 32 << 20;
+    std::vector<int> rc(log ? 900 : 60, 1);
+    const size_t each = log ? 12 << 10 : 1 << 20;
+    auto name = [](int i) { return obj("c" + std::to_string(i)); };
+    auto waited = [&](const store::StoreStats& st) { return log ? st.log_wait_us : st.room_wait_us; };
+    run([&]() -> rt::Task<void> {
+      EXPECT_EQ(co_await Store::mkfs(path, log ? 256 << 20 : 128 << 20, opts), 0);
+      auto s = co_await open();
+      NewObjects w{*s};
+      co_await w.write(3000);
+      for (const bool there : {true, false}) {  // room that only the checkpoint gives back
         Txn t;
-        t.omap_setkeys(obj("c" + std::to_string(i)), {{"k", bl(std::string(12 << 10, char('a' + i % 26)))}});
-        rc[i] = co_await s->commit(std::move(t));
-      });
-    while (s->stats().log_waits == before.log_waits && rc.back() == 1)
-      co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
-    EXPECT_EQ(rc.back(), 1);  // they wait
-    hold = false;
-    co_await s->close();
-    EXPECT_EQ(std::count(rc.begin(), rc.end(), 0), int(rc.size()));
-    s.reset();
-    s = co_await open();
-    for (int i = 0; i < int(rc.size()); ++i)
-      EXPECT_EQ(omap(*s, obj("c" + std::to_string(i)))["k"], std::string(12 << 10, char('a' + i % 26))) << i;
-    co_await fsck_clean(*s);
-    co_await s->close();
-  });
+        if (there) t.write(obj("gone"), 0, bl(std::string(log ? 4096 : 45 << 20, 'g')));
+        else t.remove(obj("gone"));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+      hold = true;
+      rt::spawn_fn([&]() -> rt::Task<void> { co_await s->checkpoint(); });
+      const auto before = s->stats();
+      for (int i = 0; i < int(rc.size()); ++i)
+        rt::spawn_fn([&, i]() -> rt::Task<void> {
+          Txn t;
+          if (log) t.omap_setkeys(name(i), {{"k", bl(std::string(each, char('a' + i % 26)))}});
+          else t.write(name(i), 0, bl(std::string(each, char('a' + i % 26))));
+          rc[i] = co_await s->commit(std::move(t));
+        });
+      while (!s->stats().waiting && rc.back() == 1) co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+      EXPECT_EQ(rc.back(), 1);  // they wait
+      hold = false;
+      co_await s->close();
+      EXPECT_EQ(std::count(rc.begin(), rc.end(), 0), int(rc.size()));
+      EXPECT_EQ(s->stats().waiting, 0u);
+      EXPECT_GT(waited(s->stats()), waited(before));
+      s.reset();
+      s = co_await open();
+      for (int i = 0; i < int(rc.size()); ++i) {
+        const std::string want(each, char('a' + i % 26));
+        if (log) EXPECT_EQ(omap(*s, name(i))["k"], want) << i;
+        else EXPECT_EQ(co_await read_all(*s, name(i)), want) << i;
+      }
+      co_await fsck_clean(*s);
+      co_await s->close();
+    });
+  }
 }
 
 // A write fails while commits wait for a checkpoint, for the log or for free space: each
@@ -6810,6 +6827,8 @@ TEST_F(StoreTest, FailedWriteWhileCommitsWait) {
       }
       EXPECT_EQ(rc.back(), -EIO);
       for (int r : rc) EXPECT_TRUE(r == 0 || r == -EIO) << r;
+      EXPECT_EQ(s->stats().waiting, 0u);
+      EXPECT_GT(log ? s->stats().log_wait_us - before.log_wait_us : s->stats().room_wait_us - before.room_wait_us, 0u);
       co_await s->close();
     });
     run([&]() -> rt::Task<void> {
@@ -7127,3 +7146,85 @@ TEST_F(StoreTest, BlockingReadsOfTheIndexAreCounted) {
     co_await s->close();
   });
 }
+// A delete that admit() holds back behind other commits, with nothing that a
+// checkpoint could free: it waits, once, however often it looks.
+TEST_F(StoreTest, ADeleteThatWaitsInAdmitIsCountedOnce) {
+  opts.idle_ckpt_ms = 0;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 128 << 20, opts), 0);
+    auto s = co_await open();
+    Txn w;
+    w.write(obj("a"), 0, bl("a"));
+    EXPECT_EQ(co_await s->commit(std::move(w)), 0);
+    co_await s->checkpoint();
+    store::Need much;
+    much.blocks = s->stats().data_bytes_total / 4096 - 1;
+    auto others = s->announce(much);  // (commits on their way)
+    EXPECT_TRUE(others);
+    Txn t;
+    t.remove(obj("a"));
+    const store::Need need = co_await s->need(t);
+    EXPECT_TRUE(need.frees());
+    int rc = 1;
+    rt::WaitGroup wg;
+    wg.add();
+    rt::spawn_fn([&]() -> rt::Task<void> { rc = co_await s->admit(need); wg.done(); });
+    co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(40));
+    EXPECT_EQ(rc, 1);
+    EXPECT_EQ(s->stats().waiting, 1u);
+    others.reset();
+    co_await wg.wait();
+    EXPECT_EQ(rc, 0);
+    EXPECT_EQ(s->stats().waiting, 0u);
+    EXPECT_EQ(s->stats().room_waits, 1u);
+    EXPECT_GE(s->stats().room_wait_us, 39000u);
+    co_await s->close();
+  });
+}
+
+// Commits that wait only for a checkpoint to move the last inline data out of the
+// log are counted, too: else there would be time without a commit that waited.
+TEST_F(StoreTest, WaitsForInlineDataToMoveAreCounted) {
+  opts.idle_ckpt_ms = 0;
+  opts.inline_max = 4096;
+  Store* store = nullptr;
+  bool armed = false, more = false, second = false, seen = false;
+  opts.hold_ckpt = [&] {  // the first piece until there is another, that one until a commit waits
+    if (!armed || seen) return false;
+    if (!more) return true;
+    if (!std::exchange(second, true)) return false;
+    seen = store->stats().waiting > 0;
+    return !seen;
+  };
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 128 << 20, opts), 0);
+    auto s = co_await open();
+    store = s.get();
+    auto write = [&](const std::string& name) -> rt::Task<void> {
+      Txn t;
+      t.write(obj(name), 0, bl(std::string(3000, 'i')));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    };
+    co_await write("a");
+    armed = true;
+    rt::WaitGroup wg;
+    wg.add();
+    rt::spawn_fn([&]() -> rt::Task<void> { co_await s->checkpoint(); wg.done(); });
+    co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(2));
+    co_await write("b");
+    more = true;
+    for (int i = 0; i < 2000 && !seen; ++i) {
+      co_await write("c" + std::to_string(i));
+      co_await rt::Reactor::current().sleep_for(std::chrono::microseconds(100));
+    }
+    co_await wg.wait();
+    const auto st = s->stats();
+    EXPECT_TRUE(seen);
+    EXPECT_EQ(st.log_waits, 1u);
+    EXPECT_EQ(st.memory_waits, 0u);
+    EXPECT_GT(st.log_wait_us, 0u);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
