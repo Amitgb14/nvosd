@@ -1082,7 +1082,9 @@ keep that rule, and do it in several (`src/store/staged.h`):
 Other transactions that are no client's: backfill removes what the primary does
 not have, as many objects at once as a record takes (that was any number, and
 stopped an OSD in the same way); the removal of a PG or a pool takes 1000 at most, whatever
-`osd_target_transaction_size` says; snap trim is one object with its clones. An
+`osd_target_transaction_size` says, and fewer on a store with little room, down to one. What is
+left of a deleted pool goes at the start; if there is no room even for that, it is tried
+again every 5 s. Snap trim is one object with its clones. An
 OSD map is one value: one of more than 16 MiB does not fit in the smallest log and
 stops the OSD (noted on #11).
 

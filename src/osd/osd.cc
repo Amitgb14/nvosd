@@ -42,6 +42,7 @@
 #include "osd/osd_perf_counters.h"
 #include "osd/mixed_pg.h"
 #include "osd/pg.h"
+#include "osd/purge.h"
 #include "osd/push.h"
 #include "osd/reply_size.h"
 #include "osd/short_note.h"
@@ -1360,21 +1361,20 @@ void Osd::load_pgs() {
 rt::Task<void> Osd::purge_pool(int64_t pool) {
   hobject_t begin(object_t(), "", 0, 0, pool, "");
   hobject_t end(object_t(), "", 0, 0, pool + 1, "");
-  uint32_t batch = std::clamp<uint32_t>(cct_->_conf->osd_target_transaction_size, 256, kMaxRemovals);
+  const std::string what = "purging pool " + std::to_string(pool) + ": ";
+  Purge how;
+  how.most = std::clamp<uint32_t>(cct_->_conf->osd_target_transaction_size, 256, kMaxRemovals);
+  how.stopping = [this] { return stopping_; };
+  how.sleep = [this](std::chrono::milliseconds d) -> rt::Task<void> { co_await reactor_.sleep_for(d); };
+  how.say = [what](const std::string& m) { std::cerr << what + m + "\n" << std::flush; };
   uint64_t removed = 0;
-  while (!stopping_) {
-    hobject_t next;
-    auto objs = co_await store_->list(begin, end, batch, &next);
-    if (objs.empty()) break;
-    store::Txn t;
-    for (auto& o : objs) t.remove(o);
-    if (int r = co_await store_->commit(std::move(t)); r < 0) {
-      std::cerr << "purging pool " << pool << ": " << cpp_strerror(r) << std::endl;
-      co_return;
-    }
-    removed += objs.size();
+  const int r = co_await purge(*store_, begin, end, how, &removed);
+  if (r < 0) {
+    how.say(cpp_strerror(r));
+    co_return;
   }
-  if (removed && !stopping_) co_await store_->checkpoint();  // releases their blocks
+  if (stopping_) co_return;  // the next start goes on
+  if (removed) co_await store_->checkpoint();  // releases their blocks
   std::cout << "purged deleted pool " << pool << ": " << removed << " objects" << std::endl;
 }
 
