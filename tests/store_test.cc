@@ -8242,6 +8242,68 @@ TEST_P(WaitedTest, IsReckonedOverTheTreeThatIsThere) {
   });
 }
 
+// The same with one piece in every 5 MiB of the store, so that each has its own leaves of
+// counts; and with an omap pair of 2.5 MiB somewhere, which makes the pages above them larger.
+// The store is filled by others' logged writes, and by deletes that come with a log entry.
+class ScatteredWideTest : public StoreTest, public ::testing::WithParamInterface<std::tuple<int, bool>> {};
+INSTANTIATE_TEST_SUITE_P(StoreAndPage, ScatteredWideTest, ::testing::Combine(::testing::Values(300, 1100), ::testing::Bool()));
+TEST_P(ScatteredWideTest, EachRemovalGoesIn) {
+  const auto [mib, large] = GetParam();
+  opts.idle_ckpt_ms = 0;
+  opts.log_size = 32 << 20;
+  run([&, mib = mib, large = large]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, uint64_t(mib) << 20, opts), 0);
+    auto s = co_await open();
+    if (large) {
+      Txn t;
+      t.omap_setkeys(obj("large"), {{"k", bl(std::string(5 << 19, 'l'))}});
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    int pieces = 0;
+    for (; pieces < (mib - 100) / 5; ++pieces) {
+      Txn t;
+      t.write(obj("image"), uint64_t(pieces) * 8192, bl(std::string(4096, 'i')));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      for (int k = 0; k < 80; ++k) {  // small ones, as the piece: they are next to it
+        Txn o;
+        o.write(obj("other" + std::to_string(k % 16)), uint64_t(pieces * 5 + k / 16) << 16, bl(std::string(64 << 10, 'o')));
+        EXPECT_EQ(co_await s->commit(std::move(o)), 0);
+      }
+    }
+    for (const char* to : {"snap1", "snap2"}) {
+      Txn t;
+      t.clone(obj("image"), obj(to));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    int n = 0;
+    for (const size_t kib : {1024, 64, 4})
+      for (int rc = 0; rc == 0; ++n) {
+        Txn t;
+        t.write(obj("fill" + std::to_string(n)), 0, bl(std::string(kib << 10, 'f')));
+        rc = co_await s->commit(std::move(t));
+      }
+    // (Each puts a new object's name into the tree, and frees nothing.)
+    for (int rc = 0, i = 0; rc == 0 && i < 20000; ++i) {
+      Txn t;
+      t.remove(obj("none" + std::to_string(i)));
+      t.omap_setkeys(obj("log" + std::to_string(i)), {{"entry", bl(std::string(3000, 'l'))}});
+      rc = co_await s->commit(std::move(t));
+      EXPECT_TRUE(rc == 0 || rc == -ENOSPC) << rc;
+    }
+    for (const char* o : {"image", "snap1", "snap2"}) {
+      Txn t;
+      t.remove(obj(o));
+      const store::Need need = co_await s->need(t);
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0) << o << " of " << pieces << " pieces, counts " << need.counts;
+      no_shortage(*s);
+      co_await s->checkpoint();
+      no_shortage(*s);
+    }
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
 // A step of a PG's removal, after a restart: objects in many pieces, which others share. None
 // of their pages is in memory, and the core stands still for none.
 TEST_F(StoreTest, ARemovalStepReadsWithoutBlocking) {

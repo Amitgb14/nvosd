@@ -2963,11 +2963,15 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // What only transactions that remove objects, and do nothing else, may take: one of them
   // always goes in (Index::blocks_for(), case 9). All others leave it free, besides
   // what they left before: so what one kind may take that another may not is as it was.
-  // It grows with the largest page, as the pages above the leaves do.
+  // It grows with the largest page, all of it, as the pages above the leaves do
+  // (`wide` in Index::blocks_for()): those above the counts of shared blocks as well.
   uint64_t own(const Need& n = {}) const {
     if (!opts.keep_own) return 0;
     // (The 7 that count_blocks_ has on top are in the 64.)
-    return 64 * (1 + std::max(index.largest(), n.largest / kBlock + 1) / 512) + own_counts;
+    return (64 + own_counts) * own_wide(n);
+  }
+  uint64_t own_wide(const Need& n = {}) const {
+    return 1 + std::max(index.largest(), n.largest / kBlock + 1) / 512;
   }
   // Of own(), for the counts of shared blocks: nblocks / 420, and less only on a store that
   // an older build has filled further than we would. What is there beyond the room that
@@ -2975,8 +2979,9 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   uint64_t own_counts = 0;
   void keep_own() {
     const uint64_t free = nblocks - used_blocks;
-    const uint64_t others = 64 + slack() / 2 + reserve() / 2 + index.blocks_needed() + inline_blocks;
-    own_counts = std::max(own_counts, std::min(nblocks / 420 + 4, free - std::min(free, others)));
+    const uint64_t others = slack() / 2 + reserve() / 2 + index.blocks_needed() + inline_blocks;
+    const uint64_t room = (free - std::min(free, others)) / own_wide();
+    own_counts = std::max(own_counts, std::min(nblocks / 420 + 4, room - std::min<uint64_t>(room, 64)));
   }
   static bool large(const Need& n) { return n.blocks || n.bytes > kSmallGrowth; }
   // `spare`: blocks that must be left on top.

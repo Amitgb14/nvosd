@@ -299,6 +299,8 @@ void Index::count_big(Onode& on) {
 //      each of these leaves, though for each only once: its halves have room then. They are
 //      half of count_blocks_ at most as long as they are full. So what is there after any
 //      number of removals is less by that half, and own() has it on top: 3/2 count_blocks_.
+//    - A page of 2 MiB or more in the tree can make those above larger (`wide`). That goes for
+//      all of these sums, and for own() as a whole.
 //    A client's delete comes with a log entry, so it is not one of these. Its room is
 //    Store::Impl::slack(), which admit() keeps from all that remove nothing: twice what 40
 //    entries take, on top of own().
