@@ -364,9 +364,23 @@ class OpCtx {
     if (target == CEPH_NOSNAP) return 0;  // the head has not changed since s
     hobject_t coid = oid;
     coid.snap = target;
+    // The newest clone still shares with the head what has not changed since the target:
+    // what each clone from there on shares with the next. As Ceph's _do_rollback_to.
+    interval_set<uint64_t> same;
+    if (size) same.insert(0, size);
+    for (auto cid : snapset.clones) {
+      if (cid < target) continue;
+      interval_set<uint64_t> both;
+      if (const auto ov = snapset.clone_overlap.find(cid); ov != snapset.clone_overlap.end())
+        both.intersection_of(same, ov->second);
+      same = std::move(both);
+    }
+    interval_set<uint64_t> changed;
+    if (size) changed.insert(0, size);
+    changed.subtract(same);
+    modified_.union_of(changed);
     touch();
     t_.clone(c_, ghobject_t(coid, ghobject_t::NO_GEN, g_.shard_id), g_);
-    modified(0, std::max(size, snapset.clone_size[target]));
     size = snapset.clone_size[target];
     attrs_cleared_ = true;  // the clone's attrs now (not tracked here)
     attr_changes_.clear();
