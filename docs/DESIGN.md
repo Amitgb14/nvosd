@@ -260,7 +260,7 @@ nobody has yet run them from scratch on another machine.
 | Connections between OSDs | `osd_peers_test`, `net_test` | no message lost, repeated or out of order while connections are cut |
 | Large transactions | `staged_test` | a PG log too large for one transaction, with a crash after each step and at any time |
 | Reads | `store_read_test`, `osd_read_repair_test` | damage on the disk in every kind of read, errors that pass or stay, client ops that need a repair first |
-| Scripts | `tests/scripts_test.sh` (in `ctest`) | `test-cluster.sh` and `m4-check.sh` report failures and never delete a running OSD's store; the scripts in `bench/model-load` touch no other cluster, clean up when interrupted, and leave nothing that holds a lock; against stubs, no cluster needed |
+| Scripts | `tests/scripts_test.sh` (in `ctest`) | `test-cluster.sh` and `m4-check.sh` report failures and never delete a running OSD's store; the scripts in `bench/model-load` and `bench/key-length` touch no other cluster, clean up when interrupted, and leave nothing that holds a lock; against stubs, no cluster needed |
 | Placement | `scripts/m0-check.sh` | CRUSH placement matches Ceph's |
 | Client capabilities | `scripts/caps-check.sh` | with real cephx keys (read-only, one pool, namespace, object prefix, class methods, pool tag, `profile rbd`): what a key allows works, the rest gets EPERM; and `nvosd-bad-client` sends what no Ceph client would (messages cut short, a PG's own object, another client's id, a write over a clone) |
 | Fencing | `scripts/fence-check.sh` | an RBD image's lock is taken over while its owner writes, or wakes up later: none of its writes land in the new owner's data; the same with a lock that an older build stored; ops that wait in the OSD when the blocklist entry comes; every kind of op and entry; a client that reconnects keeps its address and its lock |
@@ -281,6 +281,7 @@ nobody has yet run them from scratch on another machine.
 | Cost of a change | `bench/write-cost.sh cpu\|iops BEFORE AFTER` | 4 KiB overwrites at QD1, 16 and 64 with two builds of `nvosd-osd` in turn: CPU time per write or IOPS, and how far off the difference can be. For single steps of a write without a cluster: `build/nvosd/tools/bench/nvosd-op-cost` |
 | Checkpoints | `build/nvosd/tools/bench/nvosd-ckpt-stall FILE --size-gb 3` | no cluster: commits per second, the longest commit while new objects are written, and what commits waited for; `--overwrites N` after them, `--full PERCENT`, `--omap 1`, `--qd`, `--log-mb`, `--index-mb` |
 | Loading a model | `bench/model-load/prepare.sh` once, then `bench/model-load/run.sh MODEL_DIR` | seconds, GB/s and CPU to load safetensors through S3, CephFS and RBD, from nvosd, nvosd `--no-poll`, BlueStore and a local file |
+| Short and long keys | `bench/key-length/prepare.sh` once, then `bench/key-length/run.sh` | requests a second, latency, size of the index and bytes written, with object names and omap keys of 16, 128 and 512 bytes; `FILE=bench/key-length/limit.sh`: whether the client limits it; results in `bench/results/key-length.md` |
 | Fan-out | `build/nvosd/tools/bench/nvosd-bench --pool nv3 --qd 1 --mode both` | with and without client fan-out |
 | Load | `rados bench`, `rbd bench` | throughput; deep-scrub the pool afterwards |
 
@@ -1030,10 +1031,18 @@ keep that rule, and do it in several (`src/store/staged.h`):
 - *A crash* leaves the old log or the new one, with the info, missing set and
   objects that belong to it. What is left under the other name goes at the next
   start. Without space it is refused in step 1, and the old log is there.
-- *Others beside it*: from when such a log begins until it ends, or is given up, what
-  it still has to write counts as three times its bytes (`Store::staged_left()`), and
-  clients, recovery and repair leave that free. Of the logs in line behind it only what each
-  adds in the end counts, and once what the largest takes meanwhile. It is off the shares that
+- *Others beside it*: from when such a log begins until it ends, or is given up (one of 1 MiB
+  or more also while it is tried in one transaction), what it still has to write counts as three times its bytes (`Store::staged_left()`), and
+  clients, recovery and repair leave that free. The old entries that stay are written again, so
+  they count, too. How many bytes that is must be read first. That takes longer the more there
+  is, 220 to 250 ms for 24 MB that are not in memory. Until then they count as about all that they can
+  be: three times the index, its pages and its changes in memory (`Store::staged_unknown()`).
+  The second copy has the same entries, so its pages take no more, and that is so for all logs that
+  read at a time together. (The count once they are read can be somewhat higher: a page has what
+  its keys begin with only once, the count has each key whole.) A write that does not fit beside that looks again every 10 ms, starts
+  no checkpoint, and for the first in line about none of this counts as its time. Primaries' shares go without it: they are
+  promises, which the log leaves free, and if it is refused for them they are all told. Of the
+  logs in line behind it only what each adds in the end counts, and once what the largest takes meanwhile. It is off the shares that
   primaries are told, too. They wait for it, and that wait does not run out: only when there is
   no room besides the log are they refused after 4 s. (One that gets an answer waits 30 s at
   most, `kLogsWritten`.) It is no part of `Store::fullness()`, so the OSD does not say it is
@@ -1054,7 +1063,9 @@ keep that rule, and do it in several (`src/store/staged.h`):
   every 50 ms, have no place in the PG's line, and the PG's others pass them. Usual writes wait
   in line, as for any replica that says "full", and the PG's later ones behind them. The answer of an older build does
   not say it: refused at once, as before.
-- *Others beside one that waits* (see "Then the PG waits"): it counts in the same way, or
+- *Others beside one that waits* (see "Then the PG waits"): it counts in the same way, with
+  the old entries that its last try has read, and of several what each adds, and once what the
+  largest takes meanwhile, or
   clients and recovery would take what deletes free, bit by bit, and it would never have
   enough. A client's write to the core's own store that would have room but for that log is
   not refused before the log has waited 7 s: until then it may wait only for shares to run

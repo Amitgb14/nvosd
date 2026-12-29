@@ -3601,6 +3601,88 @@ TEST_F(StoreCopiesTest, AnotherFormatOverAStoreIsRefused) {
     }
 }
 
+// nvosd-store PATH stats: a line for each shard, and the same when asked again.
+TEST_F(StoreCopiesTest, ToolTellsTheSizes) {
+  for (unsigned shards : {1, 2}) {
+    format(64 << 20, shards);
+    auto lines = [&](const std::string& args, int want) {
+      std::vector<std::string> v;
+      FILE* f = popen((NVOSD_STORE_TOOL " " + path + " " + args + " 2>/dev/null").c_str(), "r");
+      char buf[512];
+      while (std::fgets(buf, sizeof(buf), f)) v.push_back(buf);
+      const int st = pclose(f);
+      EXPECT_EQ(WIFEXITED(st) ? WEXITSTATUS(st) : -1, want) << args;
+      return v;
+    };
+    auto sizes = [&] {
+      std::array<unsigned long long, 4> n{};
+      const auto v = lines("stats", 0);
+      EXPECT_EQ(v.size(), shards);
+      if (!v.empty())
+        EXPECT_EQ(std::sscanf(v[0].c_str(), "shard 0: objects %llu data %llu of %llu index %llu", &n[0], &n[1], &n[2], &n[3]), 4) << v[0];
+      return n;
+    };
+    const auto empty = sizes();
+    EXPECT_EQ(empty[0], 0u);
+    EXPECT_EQ(empty[1], 0u);
+    write("data");
+    const auto one = sizes();
+    EXPECT_EQ(one[0], 1u);
+    EXPECT_GE(one[1], 4096u);
+    EXPECT_GE(one[2], one[1]);
+    EXPECT_GE(one[3], 4096u);
+    EXPECT_EQ(one, sizes());
+  }
+}
+
+// It opens the store. Wrong arguments are refused before that, a store in use or damaged is left as it is,
+// and one of an older format is converted.
+TEST_F(StoreCopiesTest, ToolTellsTheSizesOfOthers) {
+  auto stats = [&](const std::string& more = "") {
+    std::string said;
+    FILE* f = popen((NVOSD_STORE_TOOL " " + path + " stats" + more + " 2>&1").c_str(), "r");
+    char buf[512];
+    while (std::fgets(buf, sizeof(buf), f)) said += buf;
+    const int st = pclose(f);
+    return std::to_string(WIFEXITED(st) ? WEXITSTATUS(st) : -1) + " " + said;
+  };
+  auto all = [&] { return raw(0, file_size()); };
+  format(64 << 20);
+  write("data");
+  run([&]() -> rt::Task<void> {  // in use
+    auto s = co_await open();
+    const std::string before = all(), got = stats();
+    EXPECT_TRUE(got.starts_with("1 ")) << got;
+    EXPECT_NE(got.find("in use"), std::string::npos) << got;
+    EXPECT_TRUE(all() == before);
+    co_await s->close();
+  });
+  EXPECT_TRUE(stats().starts_with("0 shard 0: objects 1 "));
+  put(0, std::string(kB, 'x'));  // damaged
+  const std::string damaged = all(), got = stats();
+  EXPECT_TRUE(got.starts_with("1 ")) << got;
+  EXPECT_EQ(got.find("shard 0:"), std::string::npos) << got;
+  EXPECT_TRUE(all() == damaged);
+
+  ::unlink(path.c_str());
+  ASSERT_EQ(system(("xz -dc " NVOSD_TEST_DATA "/store-v7.img.xz > " + path).c_str()), 0);
+  const std::string old = all();
+  EXPECT_TRUE(stats(" more").starts_with("2 usage"));
+  EXPECT_TRUE(all() == old);
+  const std::string first = stats();
+  EXPECT_TRUE(first.starts_with("0 shard 0: objects ")) << first;
+  EXPECT_FALSE(all() == old);
+  EXPECT_EQ(stats(), first);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    if (!s) co_return;
+    EXPECT_EQ(s->stats().replayed_records, 0u);  // the tool's checkpoint has them
+    auto r = co_await s->fsck(true);
+    EXPECT_EQ(r.errors, 0u) << (r.problems.empty() ? "" : r.problems[0]);
+    co_await s->close();
+  });
+}
+
 // nvosd-store PATH fsck [deep] [repair]
 TEST_F(StoreCopiesTest, ToolRepairsThem) {
   auto tool = [&](const std::string& args) {
