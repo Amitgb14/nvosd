@@ -42,6 +42,7 @@
 #include "osd/watch.h"
 #include "osd/osd_perf_counters.h"
 #include "osd/mixed_pg.h"
+#include "osd/no_compression.h"
 #include "osd/pg.h"
 #include "osd/purge.h"
 #include "osd/push.h"
@@ -1118,6 +1119,7 @@ rt::Task<void> Osd::stats_loop() {
   bool room = true;
   uint64_t reread_told = 0;
   nvosd::FullReport full_report;
+  CompressionNotice compression;
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(1));
     if (mon_ && !stopping_) sh_.post_clog();
@@ -1125,6 +1127,7 @@ rt::Task<void> Osd::stats_loop() {
     ++seq;
     auto m = ceph::make_message<MPGStats>(mon_->fsid(), map_->get_epoch());
     auto& os = m->osd_stat;
+    std::set<int64_t> pools;
     {
       // Each core's PGs live in its own region of the device: the OSD is
       // as full as its fullest core. Report the space that way, so the
@@ -1139,6 +1142,7 @@ rt::Task<void> Osd::stats_loop() {
       for (auto& r : sh_.reports) {
         if (!r.valid) continue;
         for (auto& [pgid, st] : r.pg_stat) m->pg_stat[pgid] = st;
+        for (auto& pgid : r.primary_pgs) pools.insert(pgid.pool());
         os.statfs.total += r.store.data_bytes_total;
         os.statfs.data_stored += r.store.data_bytes_used;
         os.num_pgs += r.pgs;
@@ -1157,6 +1161,10 @@ rt::Task<void> Osd::stats_loop() {
       }
     }
     send_full_state(used, room, &full_report);
+    auto say = compression.look(*map_, cfg_.whoami, pools, own_compression(cct_));
+    for (auto& l : say.log) std::cerr << "osd." << cfg_.whoami << ": " << l << std::endl;
+    for (auto& l : say.cluster_log) OstreamTemp(CLOG_WARN, &clog_sink()) << l;
+    if (!say.health.empty()) os.os_alerts[cfg_.whoami][kNoCompression] = std::move(say.health);
     os.up_from = up_epoch_;
     os.seq = (uint64_t(up_epoch_) << 32) | seq;
     os.num_osds = 1;
