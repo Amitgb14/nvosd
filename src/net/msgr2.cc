@@ -995,6 +995,7 @@ void Msgr2Conn::queue_changed() {
   const size_t n = outq_.length();
   srv_.queued_ += n;
   srv_.queued_ -= std::exchange(counted_, n);
+  unsent_.store(n != 0, std::memory_order_relaxed);
   if (room_ && !too_much_queued()) room_->set_if_on_reactor();
 }
 

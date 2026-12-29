@@ -328,6 +328,7 @@ class PgCommits {
     }
   };
   std::map<spg_t, Wants> wants_;  // of those: what they will take, but not while one is written
+  friend struct OsdTest;
   std::map<spg_t, rt::Clock::time_point> refused_;  // PGs whose log waits for room: since when
 };
 
