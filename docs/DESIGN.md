@@ -992,8 +992,17 @@ fit.
     scrub also found damaged objects is it an error in the cluster log, and left to a repair.
   - Builds before this counted only the objects that clients see and their bytes. After an upgrade the
     clones that are there are missing until each PG's next scrub, once a day by default. Until then no trim
-    takes from the count what was never in it. From then on a pool with snapshots shows more objects and
-    bytes than before, which can reach a quota that it did not reach.
+    takes any bytes, as nobody can tell which clones were counted: those of clones made and trimmed
+    meanwhile stay in it. A PG's statistics have a mark once all is counted (`dirty_stats_invalid`, which
+    is true here: nothing counts `num_objects_dirty`). No format changes; older builds hand it on. From
+    then on a pool with snapshots shows more objects and bytes than before, which can reach a quota that
+    it did not reach.
+  - **No way back for the numbers:** an older build never takes a counted clone out again, not in a trim, a
+    scrub or a repair. After a downgrade such pools show too much for good, and can reach a quota with
+    space free. The same goes for a PG that was counted while an older OSD is its primary, so during a rolling
+    upgrade, and for an upgrade after a downgrade; there a scrub by this build puts it right.
+  - A rollback leaves what the newest clone and the head still share, as in ceph-osd. Older builds forgot
+    all of it. Such clones count in full, and `listsnaps` shows them so, until they are trimmed.
   - `num_objects_omap`, `num_omap_keys` and `num_omap_bytes` (the values) are those of the last deep
     scrub. In ceph-osd the first of them goes with each write; here a write does not
     know whether an object's last key goes. There is no warning about objects with much omap.

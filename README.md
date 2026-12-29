@@ -48,6 +48,13 @@ day by default), and **can reach its quota (`max_objects`, `max_bytes`) earlier 
 then no more is written to it (clients wait). Before the upgrade compare `ceph osd pool get-quota POOL`
 with what its snapshots take (`rados listsnaps`), and raise the quota if it is close.
 
+Once **all** OSDs run the new build, scrub the pools that have snapshots (`ceph osd pool scrub POOL`): while
+older OSDs are still there, they count some clones wrong.
+
+**There is no way back for these numbers.** An older build never takes a counted clone out again, even when the
+snapshots are removed, and its scrubs and repairs do not correct it. The data is not affected. If you go back
+to one, raise or remove the quotas of pools with snapshots, or clients can wait though there is space.
+
 ### Cores
 
 An OSD runs one reactor thread per core. The store is formatted for a
