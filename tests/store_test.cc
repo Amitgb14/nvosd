@@ -8573,6 +8573,8 @@ TEST_P(LongKeysTest, TheIndexStaysWithinWhatIsKept) {
 // Ceph allows. Some stores crash, and all are opened again with what they have.
 class LongKeysModelTest : public StoreTest, public ::testing::WithParamInterface<int> {};
 INSTANTIATE_TEST_SUITE_P(Seeds, LongKeysModelTest, ::testing::Range(0, 12));
+// (Of 240 more, those that found an object made again in the layer that had removed it.)
+INSTANTIATE_TEST_SUITE_P(Found, LongKeysModelTest, ::testing::Values(118, 126, 133, 191));
 TEST_P(LongKeysModelTest, LongKeysMatchModel) {
   opts.log_size = 64 << 20;
   opts.idle_ckpt_ms = 0;
@@ -8706,6 +8708,85 @@ TEST_P(LongKeysPartedTest, SmallChangesFit) {
   });
 }
 
+// One small change, or a few, deep in a tree whose pages above the leaves are all large: each
+// is a path that is written again. With room to spare, also after a mount; and on a full store,
+// where a small object among those pairs still goes.
+struct DeepCase {
+  const char* name;
+  int pairs;
+  size_t len;
+  bool mount, full;
+};
+void PrintTo(const DeepCase& c, std::ostream* o) { *o << c.name; }
+class LongKeysDeepTest : public StoreTest, public ::testing::WithParamInterface<DeepCase> {};
+INSTANTIATE_TEST_SUITE_P(Keys, LongKeysDeepTest,
+                         ::testing::Values(DeepCase{"k1009", 8000, 1009, false, false}, DeepCase{"k2509", 6000, 2509, false, false},
+                                           DeepCase{"k9000", 2000, 9000, false, false}, DeepCase{"k60000", 400, 60000, false, false},
+                                           DeepCase{"k2509mount", 6000, 2509, true, false}, DeepCase{"k9000mount", 2000, 9000, true, false},
+                                           DeepCase{"k60000mount", 400, 60000, true, false}, DeepCase{"k2509full", 6000, 2509, false, true},
+                                           DeepCase{"k9000full", 2000, 9000, false, true}, DeepCase{"k60000full", 400, 60000, false, true}),
+                         [](auto& i) { return std::string(i.param.name); });
+TEST_P(LongKeysDeepTest, AFewChangesFit) {
+  const DeepCase c = GetParam();
+  opts.log_size = 64 << 20;
+  opts.idle_ckpt_ms = 0;
+  opts.ckpt_at = 0.95;
+  opts.index_memory = 1 << 30;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 600 << 20, opts), 0);
+    auto s = co_await open();
+    auto key = [&](int i) { return key_of("k", i / 2) + std::string(c.len - 9, char('a' + i / 2 % 26)) + key_of("", i % 2).substr(4); };
+    // Each pair is of an object of its own, in the order of the pairs.
+    std::vector<int> have;
+    for (int i = 0; i < c.pairs; i += 20) {
+      Txn t;
+      for (int k = i; k < i + 20; k += 2, have.push_back(k / 2))
+        t.omap_setkeys(obj("p" + std::to_string(k / 2)), {{key(k), bl(std::string(1600, 'v'))}, {key(k + 1), bl(std::string(1600, 'v'))}});
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    co_await s->checkpoint();
+    no_shortage(*s);
+    if (c.mount) {
+      co_await s->close();
+      s = co_await open();
+    }
+    // Room is kept for the paths to what changes, not for all that is long in the tree: with one
+    // small change, all but 24 MiB of what is free can still be had.
+    {
+      Txn t;
+      t.omap_setkeys(obj("small"), {{"k", bl("v")}});
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      store::Need n;
+      n.blocks = uint64_t((1 - s->used_ratio()) * double(s->data_size()) / 4096) - (24 << 20) / 4096;
+      EXPECT_TRUE(s->commit_has_room(n));
+    }
+    std::mt19937 rng(3);
+    std::shuffle(have.begin(), have.end(), rng);
+    if (c.full)
+      for (const size_t kib : {1024, 64, 4})
+        for (int rc = 0, n = 0; rc == 0; ++n) {
+          Txn t;
+          t.write(obj("fill" + std::to_string(kib) + "." + std::to_string(n)), 0, bl(std::string(kib << 10, 'f')));
+          rc = co_await s->commit(std::move(t));
+        }
+    for (const int some : {1, 1, 2, 3, 5, 10, 30, 80}) {
+      for (int i = 0; i < some; ++i) {
+        const int o = have.back();
+        have.pop_back();
+        Txn t;
+        if (c.full || i % 2) t.remove(obj("p" + std::to_string(o)));
+        else t.omap_setkeys(obj("p" + std::to_string(o)), {{key(2 * o), bl(std::string(3000, 'w'))}});
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0) << some;
+      }
+      co_await s->checkpoint();
+      no_shortage(*s);
+      if (HasFailure()) co_return;
+    }
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
 // What a transaction needs has its longest key in it, and what is long of all of them.
 TEST_F(StoreTest, TheNeedHasTheLongKeys) {
   run([&]() -> rt::Task<void> {
@@ -8728,6 +8809,17 @@ TEST_F(StoreTest, TheNeedHasTheLongKeys) {
     Txn c;
     c.clone(obj("o"), obj("c"));  // the pairs go into the index again
     EXPECT_GE((co_await s->need(c)).longest, 5009u);
+    // An object that is in the layer costs nothing more; one that it has removed is new again.
+    Txn made, gone, again;
+    const hobject_t x(object_t(std::string(2000, 'x')), "", CEPH_NOSNAP, 1, 1, "");
+    made.touch(x), gone.remove(x), again.touch(x);
+    const uint64_t held = (co_await s->need(made)).held;
+    EXPECT_GT(held, 2000u);
+    EXPECT_EQ(co_await s->commit(std::move(made)), 0);
+    EXPECT_EQ((co_await s->need(again)).held, 0u);
+    co_await s->checkpoint();
+    EXPECT_EQ(co_await s->commit(std::move(gone)), 0);
+    EXPECT_EQ((co_await s->need(again)).held, held);
     // Names as long as Ceph allows, with bytes that take two in the index.
     for (const hobject_t& h : {hobject_t(object_t(std::string(2048, 'n')), "", CEPH_NOSNAP, 1, 1, std::string(256, 's')),
                                hobject_t(object_t(std::string(2048, '\0')), std::string(2048, 'l'), snapid_t(4), 1, 1, ""), hobject_t()})

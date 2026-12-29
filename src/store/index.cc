@@ -273,8 +273,11 @@ void Index::count_big(Onode& on) {
 //      of the layer. And each key parts two leaves on either side: 2 * `long_bytes` in all.
 //    - Or both were in the tree (or will be, once the layers are in it), in the leaf that is
 //      parted now. They were in one page, so the reference has half a page at most: `old`.
-//    - A page above that is larger than a block counts with all it has: Root::wide. And one with
-//      long references can become three, not two: a small rest, a long one, a small rest.
+//    - A page above may be larger than a block. Written again, those of the paths to the changes
+//      count with what they have beyond it: as much as the largest page each, and all of them
+//      no more than all in the tree (Root::wide). It has three references at most then, so
+//      three times the longest key is the most for one that the merge before makes. And one
+//      with long references can become three, not two: a small rest, a long one, a small rest.
 //    - The levels are three, or as many as the tree has.
 //    After a mount, Root::longest and Root::wide are not known (NOT covered: a store that has
 //    long keys from before the mount, in leaves that small changes part).
@@ -325,8 +328,10 @@ uint64_t Index::blocks_for(const Change& c, const Change* before) const {
   // (A page above can be larger: a large page in many runs has a long reference.)
   const uint64_t all_above = root_.above + (before ? before->leaves_out() / 32 + 4 + before->refs : 0) + 4, wide = 1 + root_.largest / 512;
   const uint64_t levels = std::max<uint64_t>(3, root_.levels), pages = std::max(past_old, past_short(c.longest)) > kHalfPage / 2 ? 3 : 2;
-  const uint64_t above = std::min(levels * c.leaves + root_.wide + (before ? before->refs : 0), all_above) * wide;
   const uint64_t counted = (c.counts + 4) / 5;
+  const uint64_t most_wide = std::max<uint64_t>(root_.largest, before ? 3 * std::max(root_.longest, before->longest) / kPageBlock + 2 : 0);
+  const uint64_t larger = std::min(root_.wide + (before ? before->refs : 0), levels * (c.leaves + counted) * (most_wide - std::min<uint64_t>(most_wide, 1)));
+  const uint64_t above = std::min(levels * c.leaves + larger, all_above) * wide;
   const uint64_t counts = std::min(2 * counted + 2 * std::min(levels * counted, all_above) * wide, count_blocks_ * wide);
   const uint64_t some = 2 * c.leaves + std::min(c.shared, c.leaves + c.apart) + pages * above;
   const uint64_t all = root_.again + (before ? 2 * before->grown() : 0) + c.apart;
@@ -334,14 +339,16 @@ uint64_t Index::blocks_for(const Change& c, const Change* before) const {
 }
 // The blocks that so many new references take in all levels above the leaves, on top of a 32nd
 // of a page for each: their keys have `past` bytes more than kShortKey at most, and all of them
-// together `most`.
+// together `most`. Never less for more of any of them: what a commit needs is reckoned with
+// somewhat more than what comes (Store::need()).
 uint64_t Index::long_above(uint64_t refs, uint64_t past, uint64_t most) {
-  uint64_t blocks = 0;
-  if (past == 0 || most == 0) return 0;
-  for (uint64_t n = refs; n > 0;) {
-    const uint64_t b = (2 * kShortKey * n + std::min(n * past, most)) / kHalfPage + 1;
-    blocks += b - std::min(b, n / 32);
-    n = n == 1 ? 0 : std::min((n + 1) / 2, b);
+  if (refs == 0 || past == 0 || most == 0) return 0;
+  // (The lowest level without that 32nd; 2 * kShortKey bytes each are a little more than it.)
+  uint64_t blocks = std::min(refs * past, most) / kHalfPage + refs / 4096 + 2;
+  for (uint64_t n = refs; n > 1;) {
+    const uint64_t pages = (2 * kShortKey * n + std::min(n * past, most)) / kHalfPage + 1;
+    n = std::min((n + 1) / 2, pages);
+    blocks += (2 * kShortKey * n + std::min(n * past, most)) / kHalfPage + 1;
   }
   return blocks;
 }
@@ -382,7 +389,8 @@ uint64_t Index::largest() const {
 }
 uint64_t Index::blocks_needed() const { return blocks_needed(Need{}); }
 uint64_t Index::unheld(const ghobject_t& o, const Onode* on) const {
-  if (live_.objects.contains(o)) return 0;
+  // (One that this layer has removed comes with all it has, as if it were new.)
+  if (auto it = live_.objects.find(o); it != live_.objects.end() && it->second.on) return 0;
   if (!on) return base_memory(o, {});
   return on->memory - std::min(on->memory, extents_extra(*on));
 }
