@@ -1,5 +1,7 @@
 #include "osd/mon_session.h"
 
+#include <boost/asio/post.hpp>
+
 #include "auth/RotatingKeyRing.h"
 #include "common/Cond.h"
 #include "common/errno.h"
@@ -80,7 +82,7 @@ int MonSession::start(double timeout, std::string* err) {
 }
 
 void MonSession::shutdown() {
-  if (!started_) return;
+  if (!started_) return poolctx_.stop();
   started_ = false;
   mgrc_.shutdown();
   monc_.shutdown();
@@ -120,6 +122,8 @@ void MonSession::subscribe_pg_creates(epoch_t from) {
   if (monc_.sub_want("osd_pg_creates", from, 0)) monc_.renew_subs();
 }
 
+void MonSession::run(std::function<void()> fn) { boost::asio::post(poolctx_.get_io_context(), std::move(fn)); }
+
 void MonSession::send(Message* m) { monc_.send_mon_message(m); }
 
 bool MonSession::mark_down_now(epoch_t e, std::chrono::milliseconds timeout) {
@@ -137,7 +141,9 @@ void MonSession::set_stats(ceph::ref_t<MPGStats> snapshot) {
 const KeyStore* MonSession::service_keys() const { return monc_.rotating_secrets.get(); }
 
 void MonSession::ms_handle_connect(Connection* c) {
-  if (c->get_peer_type() == CEPH_ENTITY_TYPE_MON && on_session) reactor_.post([this] { on_session(); });
+  if (c->get_peer_type() != CEPH_ENTITY_TYPE_MON) return;
+  if (on_connect) on_connect();
+  if (on_session) reactor_.post([this] { on_session(); });
 }
 
 bool MonSession::ms_dispatch(Message* m) {

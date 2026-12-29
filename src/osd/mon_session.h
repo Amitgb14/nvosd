@@ -62,9 +62,14 @@ class MonSession : public Dispatcher {
   // the reactor's help: it may be stuck. False: none in time.
   bool mark_down_now(epoch_t e, std::chrono::milliseconds timeout);
 
+  // Runs fn on a thread of ours that is no core. Not after shutdown().
+  void run(std::function<void()> fn);
+
   // On the reactor, with each new session: what was sent in the last one may be
   // lost. Set before start().
   std::function<void()> on_session;
+  // The same on a thread of the messenger, before anything comes from the new one.
+  std::function<void()> on_connect;
 
   // On a thread of the messenger: the monitors have our messages for the cluster log up to this
   // one. Set before start().

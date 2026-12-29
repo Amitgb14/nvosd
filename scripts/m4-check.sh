@@ -35,8 +35,9 @@
 #             or there is no space, and the OSD goes on; also when the source of
 #             a repair hangs, and then writes keep their order. Fills the OSDs, if they are small
 #   absent    the OSD a primary recovers an object from does not have it: the
-#             object is unfound while no other is there, then comes from the
-#             other replica, and the OSD that lacked it gets it too; the same
+#             object is unfound while no other is there, and the cluster log
+#             says so; then it comes from the other replica, and the OSD that
+#             lacked it gets it too; the same
 #             when that other one is no longer in the PG's acting set and comes
 #             up later, and clients are waiting for the objects: their ops are
 #             applied once each, in order
@@ -720,6 +721,13 @@ print(sum(p["stat_sum"]["num_objects_unfound"] for p in json.load(sys.stdin)["pg
   start_small "$prim"
   wait_serving "$prim" "$lacks" || fail "osd.$prim does not serve $pg"
   wait_unfound 2
+  for o in "${victims[@]}"; do
+    for i in $(seq 30); do
+      c log last 1000 error cluster | grep -F "$pg " | grep -F ":$o:" | grep -qF "is unfound: no OSD in reach has a good copy" && continue 2
+      sleep 1
+    done
+    fail "the cluster log does not say that $o is unfound"
+  done
   start_small "$other"
   wait_clean || fail "no recovery once osd.$other is back"
   [[ $(unfound) == 0 ]] || fail "objects of $pg still unfound"

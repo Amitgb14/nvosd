@@ -107,11 +107,17 @@ struct OsdShared {
   static HealthWatch::Env watch_alone(CephContext* cct, int whoami);
   // Before the monitor session goes.
   void end_mon();
+  static constexpr auto kLastWords = std::chrono::seconds(2);  // how long it waits for the monitors
   // For threads that are not cores: sent at once, with all that waits, also if core 0 hangs.
   // A core uses cluster_log.
   void clog(clog_type prio, const std::string& text);
-  // What waits in cluster_log. Core 0, every second, with its own session.
-  void send_clog(MonSession& to);
+  // What waits in cluster_log, sent by the session's thread. Any thread, and it does not wait.
+  // Each second, and when a session or an answer comes.
+  void post_clog();
+  // The same here and now. all: see ClusterLog::take().
+  void send_clog(bool all);
+  // Lets what comes from the session into cluster_log.
+  void use_mon(std::unique_ptr<MonSession> m);
 
   // The core that owns a PG (the same on every OSD with as many cores).
   unsigned shard_of(spg_t pgid) const { return shard_of(pgid.pgid); }
@@ -163,6 +169,8 @@ struct OsdShared {
   std::unordered_map<uint64_t, std::weak_ptr<net::Msgr2Conn>> clients;
   std::atomic<uint64_t> reads_repaired{0};  // objects written again for a client's read
   ClusterLog cluster_log;                   // thread-safe
+  std::mutex clog_send_lock;                // from take() until it is sent: they go in their order
+  std::atomic<bool> clog_posted{false};     // post_clog()'s is not done yet
   ClogSink clog_sink{cluster_log, false}, clog_results{cluster_log, true};
   // A core dropped a write for want of room: the clients wait for the full flag
   // to come and go, so the monitors must hear of it, also if there is room again

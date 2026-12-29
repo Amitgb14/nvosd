@@ -99,15 +99,25 @@ OsdShared::~OsdShared() {
   delete perf_rs;
 }
 
+void OsdShared::use_mon(std::unique_ptr<MonSession> m) {
+  mon = std::move(m);
+  mon->on_connect = [this] {
+    cluster_log.new_session();
+    post_clog();
+  };
+  mon->on_log_ack = [this](uint64_t seq) {
+    cluster_log.acked(seq);
+    post_clog();
+  };
+}
+
 int OsdShared::start_mon(rt::Reactor& core0, std::string* err) {
-  mon = std::make_unique<MonSession>(cct, cfg.whoami, cfg.public_addrs, core0,
-                                     [this](ceph::ref_t<Message> m) {
-                                       shards[0]->handle_mon_message(std::move(m));
-                                     });
+  use_mon(std::make_unique<MonSession>(cct, cfg.whoami, cfg.public_addrs, core0, [this](ceph::ref_t<Message> m) {
+    shards[0]->handle_mon_message(std::move(m));
+  }));
   mon->on_session = [this] {
     if (!shards.empty() && shards[0]) shards[0]->on_mon_session();
   };
-  mon->on_log_ack = [this](uint64_t seq) { cluster_log.acked(seq); };
   if (int r = mon->start(30, err); r < 0) return r;
   {
     std::lock_guard l(mon_lock);
@@ -130,9 +140,16 @@ int OsdShared::start_mon(rt::Reactor& core0, std::string* err) {
 void OsdShared::end_mon() {
   {
     std::lock_guard l(mon_lock);
-    if (mon_up) send_clog(*mon_up);  // (what the cores said while they stopped)
     mon_up = nullptr;
   }
+  // What the cores said while they stopped, and what was left out. The messenger drops what it has
+  // not written yet, so it goes only once the monitors have it, or do not answer. (Twice, if there
+  // was no room for the count.)
+  const auto until = std::chrono::steady_clock::now() + kLastWords;
+  bool had;
+  do send_clog(true);
+  while ((had = cluster_log.wait_acked(until)) && cluster_log.waits());
+  if (!had) std::cerr << "the monitors did not answer to the last messages for the cluster log\n";
   mon->shutdown();
 }
 
@@ -174,14 +191,23 @@ void OsdShared::watch(std::vector<const rt::IoSign*> cores) {
 void OsdShared::clog(clog_type prio, const std::string& text) {
   cluster_log.add(prio, text, true, rt::Clock::now());
   std::lock_guard l(mon_lock);
-  if (mon_up) send_clog(*mon_up);
+  if (mon_up) send_clog(true);
 }
 
-void OsdShared::send_clog(MonSession& to) {
+void OsdShared::post_clog() {
+  if (!cluster_log.waits() || clog_posted.exchange(true)) return;
+  mon->run([this] {
+    clog_posted = false;
+    send_clog(false);
+  });
+}
+
+void OsdShared::send_clog(bool all) {
+  std::lock_guard l(clog_send_lock);
   for (;;) {
-    auto entries = cluster_log.take(rt::Clock::now());
+    auto entries = cluster_log.take(rt::Clock::now(), all);
     if (entries.empty()) return;
-    to.send(new MLog(to.fsid(), std::move(entries)));
+    mon->send(new MLog(mon->fsid(), std::move(entries)));
   }
 }
 
@@ -430,7 +456,6 @@ void Osd::set_hb_peers(uint64_t owner, std::set<int> peers) {
 // As ceph-osd's ms_handle_connect(). (MonClient does it for subscriptions, and
 // boot_loop(), ask_full() and catch_up() ask again by themselves.)
 void Osd::on_mon_session() {
-  sh_.cluster_log.new_session();
   if (stopping_ || !mon_ || !map_) return;
   pg_temp_dirty_ = true;
   send_pg_temp();
@@ -1049,7 +1074,7 @@ bool Osd::start_next_scrub(utime_t now) {
 }
 
 void Osd::say_not_scrubbed(spg_t pgid, bool repair, const char* why) {
-  OstreamTemp(CLOG_ERROR, &clog_sink(true)) << "pg " << pgid << ": the " << (repair ? "repair" : "scrub")
+  OstreamTemp(CLOG_ERROR, &clog_sink()) << "pg " << pgid << ": the " << (repair ? "repair" : "scrub")
                                             << " that was asked for is not done: " << why << "; ask for it again";
 }
 
@@ -1104,7 +1129,7 @@ rt::Task<void> Osd::stats_loop() {
   nvosd::FullReport full_report;
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(1));
-    if (mon_ && !stopping_) sh_.send_clog(*mon_);
+    if (mon_ && !stopping_) sh_.post_clog();
     if (!up_ || stopping_) continue;
     ++seq;
     auto m = ceph::make_message<MPGStats>(mon_->fsid(), map_->get_epoch());
