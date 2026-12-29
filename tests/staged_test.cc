@@ -868,6 +868,45 @@ TEST_F(StagedTest, WhatStaysCountsBeforeItIsRead) {
   });
 }
 
+// What one try has read is told, and the next has it from the start: it does not count for the
+// whole store again. (Looked at from inside: with the index in memory nobody else has a turn then.)
+TEST_F(StagedTest, TheNextTryKnowsWhatStays) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    for (int i = 0; i < 6000; i += 200) {
+      std::map<std::string, ceph::bufferlist> kv;
+      for (int k = i; k < i + 200; ++k) kv["k" + std::to_string(10000 + k)] = bl(std::string(2000, 'x'));
+      Txn t;
+      t.omap_setkeys(kMeta, std::move(kv));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    std::optional<uint64_t> stays;
+    for (bool again : {false, true}) {
+      uint64_t first = 0;
+      Staged how = staged();
+      how.stays = &stays;
+      how.counts = [&] { first = s->staged_left(); };
+      how.after_commit = [&] { return again; };  // the first try is given up
+      std::map<std::string, ceph::bufferlist> kv;
+      for (int k = 5000; k < 7000; ++k) kv["k" + std::to_string(10000 + k)] = bl(std::string(2000, 'y'));
+      Txn t;
+      t.omap_setkeys(kMeta, std::move(kv));
+      EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), how), again ? 0 : -ECANCELED);
+      EXPECT_TRUE(stays.has_value());
+      EXPECT_GE(stays.value_or(0), 5000u * 2000);
+      EXPECT_LT(stays.value_or(0), 6000u * 2200);
+      if (again) {
+        EXPECT_GT(first, 3u * 7000 * 2000);
+        EXPECT_LT(first, 3u * 8000 * 2200) << "it knows them";
+      } else {
+        EXPECT_GE(first, s->data_size()) << "nobody knows yet";
+      }
+      EXPECT_EQ(s->staged_left(), 0u);
+    }
+    co_await s->close();
+  });
+}
+
 // Until a checkpoint has taken in what a log wrote, the store says so: whether the log went in,
 // was refused or was given up, and also if a checkpoint runs already as it ends. No commit comes
 // after it, so the store has to see to the end by itself.
