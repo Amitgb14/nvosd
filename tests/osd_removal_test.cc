@@ -2117,7 +2117,7 @@ TEST_P(StopsShortTest, AndTheNextStart) {
     co_await log(1000);
     if (primary) {
       EXPECT_TRUE(co_await until([&] { return OsdTest::log_waits(*osd); })) << state();
-      ask(pg, 1, 3);
+      ask(pg, 2001, 2003);  // (not in the log: one that we miss would wait for its recovery anyway)
       EXPECT_EQ(OsdTest::ops_held(*osd, pg), 3u);
     }
     EXPECT_TRUE(co_await until([&] { return stops == 1; })) << state();
