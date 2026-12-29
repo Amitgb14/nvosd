@@ -185,8 +185,8 @@ degraded_pgs() {
   wait_clean "norebalance, end"
 }
 
-# Each core begins one scrub a second, the first PG in order that is due: with a shorter time than
-# a core has PGs, the later ones never get their turn.
+# Each core begins at most one scrub a second, of the PG that is due for longest: with a shorter
+# time than a core has PGs, each gets its turn less often than that.
 DUE=20
 scrub() {  # STEP STAMP HOW-TO-ASK HOW-TO-SET HOW-TO-UNSET
   local a b
