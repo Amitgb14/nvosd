@@ -2391,6 +2391,43 @@ TEST_F(LogWaitTest, IdlePrimariesWritesGoInBesideALog) {
   wait.first = {};
 }
 
+// 100 primaries that heard a share long ago on 1 GiB: one write from each is 450 MiB. A log goes
+// in all the same, at once or once they have heard "full", with all of that kept or a fifth.
+TEST_F(LogWaitTest, GoesInBesideAHundredIdlePrimaries) {
+  constexpr int kPgs = 100;
+  wait.every = std::chrono::minutes(10);
+  wait.limit = std::chrono::minutes(2);
+  for (bool fifth : {true, false})
+    for (int left : {200, 430, 600}) run([&]() -> rt::Task<void> {
+      auto s = co_await make(1 << 30);
+      co_await fill(*s, uint64_t(left) << 20);
+      osd::Promises<int> promises;
+      rt::Clock::duration skew{};
+      auto now = [&] { return rt::Clock::now() + skew; };
+      for (int pg = 0; pg < kPgs; ++pg) promises.told(pg, 1 << 20, now());
+      skew = std::chrono::minutes(5);
+      wait.leave = [&] { return promises.may_come(now(), fifth ? s->data_size() / 5 : UINT64_MAX); };
+      wait.first = [&] {
+        for (int pg = 0; pg < kPgs; ++pg) promises.told_full(pg, now());
+      };
+      osd::PgCommits c;
+      Result a;
+      start(c, *s, kPg, 'a', log_txn(1000, 0, 0, "1", 1000), true, &a);
+      co_await until([&] { return a.r != 1 || c.refused(kPg); });
+      const bool waited = a.r == 1;
+      skew += std::chrono::seconds(5);
+      for (int i = 0; i < 3000 && a.r == 1; ++i) co_await pass(ms(1));
+      EXPECT_EQ(a.r, 0) << left << " MiB free, " << (fifth ? "a fifth" : "all") << " kept";
+      std::cerr << left << " MiB free, " << (fifth ? "a fifth" : "all") << " kept: " << (waited ? "in, later" : "in") << "\n";
+      stopping = true;
+      co_await all_done();
+      stopping = false;
+      co_await s->close();
+    });
+  wait.leave = {};
+  wait.first = {};
+}
+
 // A share that is told while the log is written, and refuses it, is waited for like one from
 // before: until it is over.
 TEST_F(LogWaitTest, AShareToldDuringTheTry) {
