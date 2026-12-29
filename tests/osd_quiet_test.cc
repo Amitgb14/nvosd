@@ -1,5 +1,6 @@
 // The cluster flags (osd/map_flags.h) in an Osd of its own (one core, no monitors): scrub and
-// snapshot trimming, and recovery and backfill to an OSD that only this test plays.
+// snapshot trimming, and recovery and backfill to an OSD that only this test plays. And what
+// a client says about its use of the data (osd/cache_hint.h).
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -239,7 +240,7 @@ class QuietTest : public ::testing::Test {
     EXPECT_TRUE(co_await until([&] { return osd->stats().ops > before.ops; })) << state();
     EXPECT_EQ(osd->stats().errors, before.errors);
   }
-  void send_write(int i, std::vector<snapid_t> snaps = {}) {
+  void connect() {
     if (!conn) {
       int fd[2];
       EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fd), 0);
@@ -252,6 +253,34 @@ class QuietTest : public ::testing::Test {
       ceph::encode(std::string("allow *"), any.caps);
       conn->osd_caps = parse_caps(any);
     }
+  }
+  // An op of code, on bytes of the object at off, with flags of its own.
+  static OSDOp extent(int code, uint64_t off, uint64_t len, uint32_t flags, const std::string& in = "") {
+    OSDOp o;
+    o.op.op = code;
+    o.op.flags = flags;
+    o.op.extent.offset = off;
+    o.op.extent.length = len;
+    o.indata.append(in);
+    o.op.payload_len = in.size();
+    return o;
+  }
+  // One message with these ops on object i, until it is answered.
+  rt::Task<void> ask(int i, std::vector<OSDOp> ops, bool writes = false) {
+    connect();
+    const auto before = osd->stats();
+    auto m = ceph::make_message<MOSDOp>(0, ++tid, name(i), pg, now(),
+                                        writes ? CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_ONDISK : CEPH_OSD_FLAG_READ,
+                                        CEPH_FEATURES_ALL);
+    m->set_src(entity_name_t::CLIENT(1));
+    m->set_mtime(ceph::real_clock::now());
+    m->ops = std::move(ops);
+    OsdTest::op(*osd, conn, m);
+    EXPECT_TRUE(co_await until([&] { return osd->stats().ops > before.ops; })) << state();
+    EXPECT_EQ(osd->stats().errors, before.errors);
+  }
+  void send_write(int i, std::vector<snapid_t> snaps = {}) {
+    connect();
     auto m = ceph::make_message<MOSDOp>(0, ++tid, name(i), pg, now(), CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_ONDISK,
                                         CEPH_FEATURES_ALL);
     m->set_src(entity_name_t::CLIENT(1));
@@ -1417,6 +1446,49 @@ TEST_F(QuietTest, WhatAClientWaitsForIsRecovered) {
     EXPECT_TRUE(co_await until([&] { return sent() > before; }, 1s));
     co_await r.sleep_for(20ms);
     EXPECT_EQ(sent(), before + 1);  // that one alone
+  });
+}
+
+// The hints of a client's read go with each op, and reach the data cache.
+TEST_F(QuietTest, ReadsThatAreNotToBeCached) {
+  run(1, [&]() -> rt::Task<void> {
+    constexpr uint64_t kPart = 64 << 10;
+    constexpr uint32_t dont = CEPH_OSD_OP_FLAG_FADVISE_DONTNEED, once = CEPH_OSD_OP_FLAG_FADVISE_NOCACHE,
+                       will = CEPH_OSD_OP_FLAG_FADVISE_WILLNEED, seq = CEPH_OSD_OP_FLAG_FADVISE_SEQUENTIAL;
+    auto cached = [&] { return osd->store().stats().cache_bytes; };
+    int i = 0;
+    auto fresh = [&]() -> rt::Task<void> {  // two parts, on the disk apart, and not in the cache
+      ++i;
+      for (int p : {0, 1})
+        co_await ask(i, {extent(CEPH_OSD_OP_WRITE, p * kPart, kPart, 0, std::string(kPart, 'a' + p))}, true);
+    };
+    const uint64_t empty = cached();
+    for (int code : {CEPH_OSD_OP_READ, CEPH_OSD_OP_SYNC_READ, CEPH_OSD_OP_SPARSE_READ})
+      for (uint32_t f : {dont, once, dont | once | seq}) {
+        co_await fresh();
+        co_await ask(i, {extent(code, 0, kPart, f)});
+        EXPECT_EQ(cached(), empty) << code << " " << f;
+      }
+    uint64_t was = empty;
+    for (int code : {CEPH_OSD_OP_READ, CEPH_OSD_OP_SYNC_READ, CEPH_OSD_OP_SPARSE_READ})
+      for (uint32_t f : {uint32_t(0), seq, dont | will}) {
+        co_await fresh();
+        co_await ask(i, {extent(code, 0, kPart, f)});
+        EXPECT_EQ(cached(), was += kPart) << code << " " << f;
+      }
+    // Two reads in one message, one of them with the hint.
+    co_await fresh();
+    co_await ask(i, {extent(CEPH_OSD_OP_READ, 0, kPart, dont), extent(CEPH_OSD_OP_READ, kPart, 4096, 0)});
+    EXPECT_EQ(cached(), was += 4096);
+    co_await ask(i, {extent(CEPH_OSD_OP_READ, 0, kPart, 0)});
+    EXPECT_EQ(cached(), was += kPart);
+    // A comparison reads as well.
+    const std::string same(4096, 'a');
+    co_await fresh();
+    co_await ask(i, {extent(CEPH_OSD_OP_CMPEXT, 0, same.size(), dont, same)});
+    EXPECT_EQ(cached(), was);
+    co_await ask(i, {extent(CEPH_OSD_OP_CMPEXT, 0, same.size(), 0, same)});
+    EXPECT_GT(cached(), was);
   });
 }
 

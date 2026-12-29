@@ -1290,6 +1290,108 @@ TEST_F(StoreTest, DataCacheServesRepeatReadsAndNeverStaleData) {
   });
 }
 
+// Reads that are not to be kept (Store::read(), keep): served from the cache,
+// but it stays as it was.
+TEST_F(StoreTest, AReadThatIsNotKeptLeavesTheCacheAsItWas) {
+  constexpr uint64_t kObj = 64 << 10;
+  opts.cache_bytes = 8 * kObj;  // eight of them; one over an eighth is not kept
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    auto data = [](int i) { return std::string(kObj, char('a' + i)); };
+    auto name = [](int i) { return obj("o" + std::to_string(i)); };
+    for (int i = 0; i < 12; ++i) {
+      Txn t;
+      t.write(name(i), 0, bl(data(i)));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    }
+    // Reads one: was it there?
+    auto hit = [&](int i, bool keep) -> rt::Task<bool> {
+      const auto was = s->stats();
+      ceph::bufferlist out;
+      EXPECT_EQ(co_await s->read(name(i), 0, UINT64_MAX, &out, keep), 0);
+      EXPECT_EQ(str(out), data(i));
+      const auto is = s->stats();
+      EXPECT_EQ(is.cache_hits + is.cache_misses, was.cache_hits + was.cache_misses + 1);
+      if (!keep) {
+        EXPECT_EQ(is.cache_bytes, was.cache_bytes);
+      }
+      co_return is.cache_hits > was.cache_hits;
+    };
+    // An empty cache stays empty.
+    EXPECT_FALSE(co_await hit(0, false));
+    EXPECT_FALSE(co_await hit(0, false));
+    EXPECT_EQ(s->stats().cache_bytes, 0u);
+    // A full one keeps what it has, whatever is read past it.
+    for (int i = 0; i < 8; ++i) EXPECT_FALSE(co_await hit(i, true));
+    EXPECT_EQ(s->stats().cache_bytes, 8 * kObj);
+    for (int i = 8; i < 12; ++i) EXPECT_FALSE(co_await hit(i, false));
+    // What is there is served, and is not the newest for it: 0 goes for 8, not 1.
+    EXPECT_TRUE(co_await hit(0, false));
+    EXPECT_FALSE(co_await hit(8, true));
+    EXPECT_TRUE(co_await hit(1, false));
+    EXPECT_FALSE(co_await hit(0, false));
+    // With keep it is: 2 goes for 9, not 1.
+    EXPECT_TRUE(co_await hit(1, true));
+    EXPECT_FALSE(co_await hit(9, true));
+    EXPECT_TRUE(co_await hit(1, false));
+    EXPECT_FALSE(co_await hit(2, false));
+    co_await s->close();
+  });
+}
+
+// The same for a read of which a part is cached, with a hole in it, and for two of
+// the same data at once, of which one is to be kept.
+TEST_F(StoreTest, AReadThatIsNotKeptBesideWhatIsCached) {
+  constexpr uint64_t kPart = 32 << 10;
+  opts.cache_bytes = 8 << 20;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    const auto a = obj("a");
+    const std::string one(kPart, '1'), two(kPart, '2'), whole = one + std::string(kPart, '\0') + two;
+    Txn t;
+    t.write(a, 0, bl(one));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    Txn u;
+    u.write(a, 2 * kPart, bl(two));
+    EXPECT_EQ(co_await s->commit(std::move(u)), 0);
+    ceph::bufferlist part, all, none;
+    EXPECT_EQ(co_await s->read(a, 0, kPart, &part), 0);
+    EXPECT_EQ(s->stats().cache_bytes, kPart);
+    EXPECT_EQ(co_await s->read(a, 0, UINT64_MAX, &all, false), 0);
+    EXPECT_EQ(str(all), whole);
+    auto st = s->stats();
+    EXPECT_EQ(st.cache_bytes, kPart);
+    EXPECT_EQ(st.cache_hits, 1u);
+    EXPECT_EQ(st.cache_misses, 2u);
+    EXPECT_EQ(co_await s->read(a, 3 * kPart, 1, &none, false), 0);  // past the end
+    EXPECT_EQ(none.length(), 0u);
+    EXPECT_EQ(co_await s->read(obj("b"), 0, 1, &none, false), -ENOENT);
+
+    for (const bool first : {false, true}) {
+      const auto o = obj(first ? "kept first" : "kept last");
+      Txn w;
+      w.write(o, 0, bl(one));
+      EXPECT_EQ(co_await s->commit(std::move(w)), 0);
+      const uint64_t was = s->stats().cache_bytes;
+      rt::WaitGroup g;
+      for (const bool keep : {first, !first}) {
+        g.add();
+        rt::spawn_fn([&, keep]() -> rt::Task<void> {
+          ceph::bufferlist out;
+          EXPECT_EQ(co_await s->read(o, 0, UINT64_MAX, &out, keep), 0);
+          EXPECT_EQ(str(out), one);
+          g.done();
+        });
+      }
+      co_await g.wait();
+      EXPECT_EQ(s->stats().cache_bytes, was + kPart);
+    }
+    co_await s->close();
+  });
+}
+
 // NVOSD_LAT's profile (g_store_prof_on): where a commit's time goes (until
 // durable, log writes, flushes) and a read's (cache or disk, checksums); and
 // nothing counted when it is off.
