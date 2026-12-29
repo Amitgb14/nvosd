@@ -14,6 +14,10 @@
 #             without a break, each up to a random moment (later changes would
 #             hide what the backfill got wrong); then a deep scrub compares all
 #             copies
+#   limit     what the PGs hold for clients that may send writes again, as by default:
+#             an OSD that missed more than the usual log, but no more than that, recovers
+#             from the log; then one PG gets more writes than the OSD may hold, and is
+#             backfilled
 #   crash     SIGKILL of an OSD during writes; then SIGKILL of a recovery
 #             source while another OSD recovers from it
 #   outage    SIGKILL of all OSDs at once during writes: they come up again
@@ -57,7 +61,7 @@
 # times that they read or write one (nvosd-osd --inject-socket-failures), in
 # whatever part runs: during peering, writes, recovery, backfill and scrub. 100
 # is a cut every second or so. Default 0: never.
-#   scripts/m4-check.sh [recovery|backfill|crash|outage|scrub|readerr|read|absent|resend|thrash|all]   (default all)
+#   scripts/m4-check.sh [recovery|backfill|limit|crash|outage|scrub|readerr|read|absent|resend|thrash|all]   (default all)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
@@ -343,6 +347,32 @@ if [[ $WHAT == all || $WHAT == backfill ]]; then
     ok "backfill of osd.$v"
   done
   hold usual
+fi
+if [[ $WHAT == all || $WHAT == limit ]]; then
+  pg="$(pool_id).0"
+  read -r prim r1 r2 < <(c pg map "$pg" | sed 's/.*acting \[\([0-9]*\),\([0-9]*\),\([0-9]*\)\].*/\1 \2 \3/')
+  stop "$r1"
+  old=$(backfills "$prim" "$r2")
+  D mutate 600 >/dev/null || fail "writes while osd.$r1 down"
+  start_small "$r1"
+  wait_clean || fail "osd.$r1 did not recover"
+  [[ $(backfills "${OSDS[@]}") == "$old" ]] || fail "a backfill ran, though the log was held"
+  ok "osd.$r1 recovers from a log that is held"
+  stop "$r1"
+  read -r -a names < <(podman exec nvosd-mon python3 -I -c '
+import json; print(*sorted(json.load(open("/tmp/m4.json"))["objs"]))' | tr ' ' '\n' | in_pg | tr '\n' ' ') || true
+  [[ ${#names[@]} -gt 0 ]] || fail "no objects in $pg"
+  # (Held are 40000 at most, or by the room in the stores less.)
+  D flood 45000 "${names[@]}" || fail "many writes while osd.$r1 down"
+  grep -E "^pg $pg: trims log entries .*(the OSD holds too many|store( here)? is short of room)" "build/osd$prim.log" | sed 's/^/     /' | grep . || fail "osd.$prim did not reach its limit"
+  start_small "$r1"
+  wait_clean || fail "osd.$r1 did not recover"
+  grep -h "^pg $pg: backfill done" "build/osd$prim.log" | sed 's/^/     /' | grep . || fail "no backfill of $pg ran"
+  scrub_pool || fail "deep scrub after the backfill of $pg"
+  read -r e i < <(scrub_errors)
+  [[ $e == 0 && $i == 0 ]] || fail "copies differ after the backfill of $pg: $e errors, $i PGs"
+  for v in "${OSDS[@]}"; do verify_alone "$v"; done
+  ok "backfill of a PG with more writes than an OSD holds"
 fi
 if [[ $WHAT == all || $WHAT == crash ]]; then
   # SIGKILL during writes: the writes go on with the other two.
