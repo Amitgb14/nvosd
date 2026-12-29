@@ -483,7 +483,9 @@ class Osd {
   rt::Task<void> watch_sweep_loop();
   rt::Task<void> snap_trim_loop();
   rt::Task<void> scrub_sched_loop();
+  void handle_scrub_request(spg_t pgid, epoch_t e, bool deep, bool repair);
   bool start_next_scrub(utime_t now);  // false: none waits, or one runs
+  bool scrubs_by_itself_ = true;       // (a test starts them)
   uint64_t scrubs_asked_ = 0;          // so far, for PGs of this core
   uint32_t requests_in_a_row_ = 0;     // that began since the last periodic one
   rt::Task<bool> trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim);

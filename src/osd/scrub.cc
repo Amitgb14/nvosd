@@ -42,8 +42,7 @@ void PG::request_scrub(bool deep, bool repair) {
 }
 
 void PG::drop_scrub_request(bool repair, const char* why) {
-  scrub_asked_ = 0;
-  scrub_deep_asked_ = scrub_repair_asked_ = false;
+  forget_scrub_request();
   say_not_scrubbed(repair, why);
 }
 
@@ -53,6 +52,7 @@ void PG::say_not_scrubbed(bool repair, const char* why) const {
 }
 
 void PG::scrub_stopped(const ScrubTurn& t) {
+  if (!ps_.get_osdmap()->have_pg_pool(pgid_.pool())) return forget_scrub_request();
   if (scrub_moved_ || !ps_.is_primary())
     return say_not_scrubbed(t.repair, "another OSD became its primary");  // (one that came since stays)
   if (++scrub_tries_ >= kScrubTries)
@@ -82,8 +82,7 @@ std::optional<ScrubTurn> PG::scrub_turn(utime_t now) const {
 }
 
 void PG::start_scrub(const ScrubTurn& t, utime_t now) {
-  scrub_asked_ = 0;
-  scrub_deep_asked_ = scrub_repair_asked_ = false;
+  forget_scrub_request();
   scrub_tried_ = now;
   scrub_active_ = true;
   scrub_moved_ = false;

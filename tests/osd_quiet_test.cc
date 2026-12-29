@@ -13,6 +13,7 @@
 #include "messages/MOSDPGPushReply.h"
 #include "messages/MOSDPGScan.h"
 #include "messages/MOSDPGCreate2.h"
+#include "messages/MOSDScrub2.h"
 #include "osd/op_caps.h"
 #include "osd/osd.h"
 #include "rt/reactor.h"
@@ -36,6 +37,11 @@ struct OsdTest {
   static net::Msgr2Server& server(Osd& o) { return *o.server_; }
   static bool scrub(Osd& o, utime_t now) { return o.start_next_scrub(now); }
   static void remove(Osd& o, spg_t pg, int from, epoch_t e) { o.handle_pg_remove(pg, from, e); }
+  static void no_scrubs_by_itself(Osd& o) { o.scrubs_by_itself_ = false; }
+  static void from_mgr(Osd& o, spg_t pg, epoch_t e, bool deep, bool repair) {
+    std::vector<spg_t> pgs{pg};
+    o.handle_mon_message(ceph::make_message<MOSDScrub2>(uuid_d(), e, pgs, repair, deep));
+  }
   static void trim(Osd& o) { rt::spawn(o.snap_trim_loop()); }
 };
 
@@ -378,6 +384,7 @@ class ScrubTurnsTest : public QuietTest {
         co_await create();
         EXPECT_TRUE(co_await until([&] { return the_pg()->ps().is_clean(); })) << state();
       }
+      OsdTest::no_scrubs_by_itself(*osd);
       hold(true);
       co_await f();
       hold(false);
@@ -685,6 +692,54 @@ TEST_F(ScrubTurnsTest, AnotherPrimary) {
   });
 }
 
+// The mgr has a newer map than we do: what it asks for waits for that map. Then it is taken, or
+// refused, once, if another OSD is the primary there, too.
+TEST_F(ScrubTurnsTest, ARequestBeforeItsMap) {
+  with_pgs([&]() -> rt::Task<void> {
+    const int64_t pool = pg.pool();
+    auto primary = [&](int i, int o) {
+      change([&](OSDMap::Incremental& inc) {
+        inc.new_pg_upmap[pg_t(i, pool)] = mempool::osdmap::vector<int32_t>({o});
+        inc.new_primary_temp[pg_t(i, pool)] = o;
+      });
+    };
+    auto ask = [&](int i, int ahead) { OsdTest::from_mgr(*osd, spg_t(pg_t(i, pool)), now() + ahead, true, true); };
+    Said said;
+    ask(1, 0);  // the map we have
+    ask(2, 1);
+    co_await r.sleep_for(5ms);
+    EXPECT_EQ(co_await next(2), "1r ");
+    flags(0);
+    co_await r.sleep_for(5ms);
+    EXPECT_EQ(co_await next(2), "2r ");
+    EXPECT_EQ(said.times("ask for it again"), 0) << said.text();
+    // Another OSD is the primary, and two maps later this one is.
+    primary(3, 1);
+    primary(4, 1);
+    ask(3, 2);
+    ask(4, 2);
+    ask(9, 1);  // no such PG
+    flags(0);
+    co_await r.sleep_for(5ms);
+    EXPECT_EQ(said.times("ask for it again"), 0) << said.text();
+    primary(3, 0);
+    co_await r.sleep_for(5ms);
+    EXPECT_EQ(said.times("ask for it again"), 1) << said.text();
+    EXPECT_EQ(said.times("pg " + stringify(pg_t(4, pool)) + ": the repair that was asked for is not done"), 1) << said.text();
+    // (It would ask osd.1 what it wrote, and nobody is there.)
+    at(3)->ps().state_set(PG_STATE_ACTIVE | PG_STATE_CLEAN);
+    const auto t = at(3)->scrub_turn(ceph_clock_now());
+    EXPECT_TRUE(t && t->asked && t->repair);
+    at(3)->ps().state_clear(PG_STATE_ACTIVE | PG_STATE_CLEAN);
+    flags(0);
+    co_await r.sleep_for(5ms);
+    EXPECT_EQ(said.times("ask for it again"), 1) << said.text();
+    ask(4, 0);  // refused at once
+    co_await r.sleep_for(5ms);
+    EXPECT_EQ(said.times("ask for it again"), 2) << said.text();
+  });
+}
+
 // The pool is deleted, or the PG is on another OSD and its copy here goes: a request that waits
 // or runs goes with it, and holds up no other PG.
 TEST_F(ScrubTurnsTest, ThePgGoes) {
@@ -692,6 +747,7 @@ TEST_F(ScrubTurnsTest, ThePgGoes) {
     for (bool runs : {false, true})
       with_pgs([&]() -> rt::Task<void> {
         const spg_t gone(pg_t(2, pg.pool()));
+        Said said;
         at(2)->request_scrub(true, true);
         if (runs) EXPECT_EQ(begin(), "2r");
         if (pool) {
@@ -706,6 +762,9 @@ TEST_F(ScrubTurnsTest, ThePgGoes) {
         }
         EXPECT_TRUE(co_await until([&] { return !osd->find_pg(gone); })) << pool << runs;
         co_await r.sleep_for(5ms);  // (the scrub looks each ms)
+        // (There is nobody to ask again when the pool is gone. While one runs, the PG can go before
+        // the scrub looks.)
+        if (pool || !runs) EXPECT_EQ(said.times("ask for it again"), pool ? 0 : 1) << said.text();
         if (!pool) {
           at(4)->request_scrub(false, false);
           EXPECT_TRUE(OsdTest::scrub(*osd, ceph_clock_now()));

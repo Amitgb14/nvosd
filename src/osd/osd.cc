@@ -455,8 +455,8 @@ void Osd::handle_mon_message(ceph::ref_t<Message> m) {
       auto s = ceph::ref_cast<MOSDScrub2>(m);
       for (auto& pgid : s->scrub_pgs) {
         Osd* o = &core(sh_.shard_of(pgid));
-        o->post([o, pgid, deep = s->deep, repair = s->repair] {
-          if (PG* pg = o->find_pg(pgid)) pg->request_scrub(deep, repair);
+        o->post([o, pgid, e = s->epoch, deep = s->deep, repair = s->repair] {
+          o->handle_scrub_request(pgid, e, deep, repair);
         });
       }
       break;
@@ -998,11 +998,21 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
   co_return damaged == 0;  // (the snapshots are marked purged with no wait after this)
 }
 
+// The mgr takes the PG's primary from its map, which can be newer than ours.
+void Osd::handle_scrub_request(spg_t pgid, epoch_t e, bool deep, bool repair) {
+  if (stopping_) return;
+  if (!map_ || e > map_->get_epoch()) {
+    wait_for_map(e, [this, pgid, e, deep, repair] { handle_scrub_request(pgid, e, deep, repair); });
+    return;
+  }
+  if (PG* pg = find_pg(pgid)) pg->request_scrub(deep, repair);
+}
+
 // Scrubs: one at a time on this core, and at most one begins each second.
 rt::Task<void> Osd::scrub_sched_loop() {
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(1));
-    if (up_ && !stopping_) start_next_scrub(ceph_clock_now());
+    if (up_ && !stopping_ && scrubs_by_itself_) start_next_scrub(ceph_clock_now());
   }
 }
 
