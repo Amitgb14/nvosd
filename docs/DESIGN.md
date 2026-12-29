@@ -260,7 +260,7 @@ nobody has yet run them from scratch on another machine.
 | Connections between OSDs | `osd_peers_test`, `net_test` | no message lost, repeated or out of order while connections are cut |
 | Large transactions | `staged_test` | a PG log too large for one transaction, with a crash after each step and at any time |
 | Reads | `store_read_test`, `osd_read_repair_test` | damage on the disk in every kind of read, errors that pass or stay, client ops that need a repair first |
-| Scripts | `tests/scripts_test.sh` (in `ctest`) | `test-cluster.sh` and `m4-check.sh` report failures and never delete a running OSD's store; the scripts in `bench/model-load` touch no other cluster, clean up when interrupted, and leave nothing that holds a lock; against stubs, no cluster needed |
+| Scripts | `tests/scripts_test.sh` (in `ctest`) | `test-cluster.sh` and `m4-check.sh` report failures and never delete a running OSD's store; the scripts in `bench/model-load` and `bench/key-length` touch no other cluster, clean up when interrupted, and leave nothing that holds a lock; against stubs, no cluster needed |
 | Placement | `scripts/m0-check.sh` | CRUSH placement matches Ceph's |
 | Client capabilities | `scripts/caps-check.sh` | with real cephx keys (read-only, one pool, namespace, object prefix, class methods, pool tag, `profile rbd`): what a key allows works, the rest gets EPERM; and `nvosd-bad-client` sends what no Ceph client would (messages cut short, a PG's own object, another client's id, a write over a clone) |
 | Fencing | `scripts/fence-check.sh` | an RBD image's lock is taken over while its owner writes, or wakes up later: none of its writes land in the new owner's data; the same with a lock that an older build stored; ops that wait in the OSD when the blocklist entry comes; every kind of op and entry; a client that reconnects keeps its address and its lock |
@@ -281,6 +281,7 @@ nobody has yet run them from scratch on another machine.
 | Cost of a change | `bench/write-cost.sh cpu\|iops BEFORE AFTER` | 4 KiB overwrites at QD1, 16 and 64 with two builds of `nvosd-osd` in turn: CPU time per write or IOPS, and how far off the difference can be. For single steps of a write without a cluster: `build/nvosd/tools/bench/nvosd-op-cost` |
 | Checkpoints | `build/nvosd/tools/bench/nvosd-ckpt-stall FILE --size-gb 3` | no cluster: commits per second, the longest commit while new objects are written, and what commits waited for; `--overwrites N` after them, `--full PERCENT`, `--omap 1`, `--qd`, `--log-mb`, `--index-mb` |
 | Loading a model | `bench/model-load/prepare.sh` once, then `bench/model-load/run.sh MODEL_DIR` | seconds, GB/s and CPU to load safetensors through S3, CephFS and RBD, from nvosd, nvosd `--no-poll`, BlueStore and a local file |
+| Short and long keys | `bench/key-length/prepare.sh` once, then `bench/key-length/run.sh` | requests a second, latency, size of the index and bytes written, with object names and omap keys of 16, 128 and 512 bytes; `FILE=bench/key-length/limit.sh`: whether the client limits it; results in `bench/results/key-length.md` |
 | Fan-out | `build/nvosd/tools/bench/nvosd-bench --pool nv3 --qd 1 --mode both` | with and without client fan-out |
 | Load | `rados bench`, `rbd bench` | throughput; deep-scrub the pool afterwards |
 

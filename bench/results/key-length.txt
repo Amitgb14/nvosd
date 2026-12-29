@@ -1,0 +1,726 @@
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.153, "iops": 32632, "p50": 448.1, "p99": 2132.8, "client_cpu": 0.54}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "index", "depth": 0, "bytes": 1671168, "objects": 5036}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.217, "iops": 11500, "p50": 84.4, "p99": 142.7, "client_cpu": 0.22}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.027, "iops": 93862, "p50": 165.7, "p99": 281.0, "client_cpu": 1.54}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.022, "iops": 225536, "p50": 67.2, "p99": 128.5, "client_cpu": 3.27}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "read", "depth": 1, "ops": 36852, "secs": 1.000, "iops": 36850, "p50": 26.7, "p99": 33.4, "client_cpu": 0.63}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "read", "depth": 16, "ops": 218150, "secs": 1.000, "iops": 218118, "p50": 69.6, "p99": 140.1, "client_cpu": 3.23}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "memory", "depth": 0, "kib": 74000}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "write", "depth": 1, "ops": 9023, "secs": 1.000, "iops": 9022, "p50": 109.7, "p99": 134.0, "client_cpu": 0.15}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "write", "depth": 16, "ops": 32661, "secs": 1.001, "iops": 32638, "p50": 435.6, "p99": 2054.3, "client_cpu": 0.46}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "drive", "depth": 0, "bytes": 280440832, "ops": 41684}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.150, "iops": 33281, "p50": 448.9, "p99": 1651.9, "client_cpu": 0.56}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "index", "depth": 0, "bytes": 2883584, "objects": 5036}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.240, "iops": 10398, "p50": 86.3, "p99": 153.2, "client_cpu": 0.21}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.028, "iops": 88281, "p50": 175.6, "p99": 326.4, "client_cpu": 1.59}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.025, "iops": 201176, "p50": 75.3, "p99": 149.1, "client_cpu": 3.21}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "read", "depth": 1, "ops": 36033, "secs": 1.000, "iops": 36032, "p50": 27.0, "p99": 36.1, "client_cpu": 0.61}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "read", "depth": 16, "ops": 219601, "secs": 1.000, "iops": 219565, "p50": 70.0, "p99": 133.6, "client_cpu": 3.34}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "memory", "depth": 0, "kib": 77644}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "write", "depth": 1, "ops": 9167, "secs": 1.000, "iops": 9167, "p50": 109.9, "p99": 127.9, "client_cpu": 0.17}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "write", "depth": 16, "ops": 33623, "secs": 1.000, "iops": 33614, "p50": 428.2, "p99": 2020.5, "client_cpu": 0.48}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "drive", "depth": 0, "bytes": 315170816, "ops": 42790}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.163, "iops": 30622, "p50": 508.8, "p99": 1334.6, "client_cpu": 0.57}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "index", "depth": 0, "bytes": 7655424, "objects": 5036}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.261, "iops": 9580, "p50": 89.3, "p99": 152.3, "client_cpu": 0.19}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.032, "iops": 79250, "p50": 198.5, "p99": 304.6, "client_cpu": 1.37}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.034, "iops": 147497, "p50": 105.4, "p99": 189.3, "client_cpu": 2.25}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "read", "depth": 1, "ops": 35563, "secs": 1.000, "iops": 35562, "p50": 27.7, "p99": 34.5, "client_cpu": 0.64}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "read", "depth": 16, "ops": 146048, "secs": 1.000, "iops": 146022, "p50": 107.6, "p99": 192.9, "client_cpu": 2.27}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "memory", "depth": 0, "kib": 88532}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "write", "depth": 1, "ops": 8771, "secs": 1.000, "iops": 8771, "p50": 112.2, "p99": 151.6, "client_cpu": 0.17}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "write", "depth": 16, "ops": 32772, "secs": 1.000, "iops": 32760, "p50": 443.9, "p99": 1898.6, "client_cpu": 0.49}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "drive", "depth": 0, "bytes": 391802880, "ops": 41543}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.110, "iops": 45471, "p50": 338.3, "p99": 661.0, "client_cpu": 0.79}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "index", "depth": 0, "bytes": 1753088, "objects": 100}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.078, "iops": 32046, "p50": 27.0, "p99": 95.0, "client_cpu": 0.56}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.017, "iops": 145040, "p50": 105.7, "p99": 193.4, "client_cpu": 2.29}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.034, "iops": 146358, "p50": 105.9, "p99": 191.4, "client_cpu": 2.21}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "read", "depth": 1, "ops": 36084, "secs": 1.000, "iops": 36083, "p50": 27.2, "p99": 33.6, "client_cpu": 0.64}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "read", "depth": 16, "ops": 145172, "secs": 1.000, "iops": 145145, "p50": 108.1, "p99": 193.9, "client_cpu": 2.10}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "memory", "depth": 0, "kib": 48072}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "write", "depth": 1, "ops": 10897, "secs": 1.000, "iops": 10896, "p50": 91.3, "p99": 112.0, "client_cpu": 0.21}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "write", "depth": 16, "ops": 42130, "secs": 1.000, "iops": 42115, "p50": 354.7, "p99": 1518.9, "client_cpu": 0.65}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "drive", "depth": 0, "bytes": 135180288, "ops": 53027}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.106, "iops": 46978, "p50": 327.2, "p99": 620.4, "client_cpu": 0.79}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "index", "depth": 0, "bytes": 1892352, "objects": 100}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.081, "iops": 30736, "p50": 27.1, "p99": 95.9, "client_cpu": 0.55}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.013, "iops": 189141, "p50": 79.9, "p99": 161.0, "client_cpu": 2.99}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.026, "iops": 195364, "p50": 78.7, "p99": 154.5, "client_cpu": 2.95}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "read", "depth": 1, "ops": 34850, "secs": 1.000, "iops": 34849, "p50": 27.5, "p99": 36.4, "client_cpu": 0.62}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "read", "depth": 16, "ops": 184487, "secs": 1.000, "iops": 184457, "p50": 84.1, "p99": 168.8, "client_cpu": 2.93}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "memory", "depth": 0, "kib": 50720}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "write", "depth": 1, "ops": 11078, "secs": 1.000, "iops": 11077, "p50": 89.6, "p99": 108.2, "client_cpu": 0.21}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "write", "depth": 16, "ops": 45628, "secs": 1.000, "iops": 45617, "p50": 326.7, "p99": 1651.7, "client_cpu": 0.63}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "drive", "depth": 0, "bytes": 139808768, "ops": 56706}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.108, "iops": 46379, "p50": 342.1, "p99": 614.8, "client_cpu": 0.79}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "index", "depth": 0, "bytes": 2334720, "objects": 100}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.091, "iops": 27583, "p50": 28.0, "p99": 102.9, "client_cpu": 0.51}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.012, "iops": 202863, "p50": 73.9, "p99": 140.8, "client_cpu": 3.45}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.024, "iops": 209727, "p50": 72.2, "p99": 139.6, "client_cpu": 3.40}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "read", "depth": 1, "ops": 36021, "secs": 1.000, "iops": 36020, "p50": 27.1, "p99": 34.6, "client_cpu": 0.63}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "read", "depth": 16, "ops": 212124, "secs": 1.000, "iops": 212093, "p50": 72.7, "p99": 137.4, "client_cpu": 3.32}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "memory", "depth": 0, "kib": 50024}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "write", "depth": 1, "ops": 10889, "secs": 1.000, "iops": 10888, "p50": 91.4, "p99": 110.2, "client_cpu": 0.21}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "write", "depth": 16, "ops": 42580, "secs": 1.000, "iops": 42566, "p50": 348.6, "p99": 1609.6, "client_cpu": 0.62}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "drive", "depth": 0, "bytes": 143204352, "ops": 53469}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.112, "iops": 44607, "p50": 336.1, "p99": 1245.7, "client_cpu": 0.76}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "index", "depth": 0, "bytes": 1990656, "objects": 100}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.083, "iops": 29945, "p50": 27.5, "p99": 101.8, "client_cpu": 0.53}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.014, "iops": 175090, "p50": 88.0, "p99": 168.7, "client_cpu": 2.95}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.029, "iops": 174608, "p50": 86.0, "p99": 173.2, "client_cpu": 2.77}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "read", "depth": 1, "ops": 36032, "secs": 1.000, "iops": 36030, "p50": 27.3, "p99": 33.2, "client_cpu": 0.63}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "read", "depth": 16, "ops": 182482, "secs": 1.000, "iops": 182448, "p50": 85.7, "p99": 169.8, "client_cpu": 2.75}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "memory", "depth": 0, "kib": 50528}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "write", "depth": 1, "ops": 10948, "secs": 1.000, "iops": 10948, "p50": 90.1, "p99": 109.7, "client_cpu": 0.19}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "write", "depth": 16, "ops": 42333, "secs": 1.000, "iops": 42321, "p50": 357.9, "p99": 1418.0, "client_cpu": 0.61}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 1, "stage": "drive", "depth": 0, "bytes": 147320832, "ops": 53281}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.113, "iops": 44106, "p50": 342.9, "p99": 1123.6, "client_cpu": 0.79}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "index", "depth": 0, "bytes": 4558848, "objects": 100}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.123, "iops": 20314, "p50": 30.1, "p99": 100.2, "client_cpu": 0.38}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.014, "iops": 181375, "p50": 84.4, "p99": 174.8, "client_cpu": 3.05}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.026, "iops": 188807, "p50": 81.3, "p99": 160.3, "client_cpu": 2.98}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "read", "depth": 1, "ops": 35105, "secs": 1.000, "iops": 35104, "p50": 28.1, "p99": 33.9, "client_cpu": 0.64}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "read", "depth": 16, "ops": 185743, "secs": 1.000, "iops": 185712, "p50": 84.1, "p99": 163.9, "client_cpu": 2.94}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "memory", "depth": 0, "kib": 50536}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "write", "depth": 1, "ops": 10893, "secs": 1.000, "iops": 10892, "p50": 91.2, "p99": 109.9, "client_cpu": 0.21}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "write", "depth": 16, "ops": 42911, "secs": 1.000, "iops": 42897, "p50": 353.8, "p99": 1515.7, "client_cpu": 0.64}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 1, "stage": "drive", "depth": 0, "bytes": 153845760, "ops": 53804}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "fill", "depth": 16, "ops": 100000, "secs": 3.325, "iops": 30074, "p50": 482.0, "p99": 2079.3, "client_cpu": 0.44}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "index", "depth": 0, "bytes": 32141312, "objects": 100036}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "cold", "depth": 1, "ops": 9969, "secs": 1.000, "iops": 9969, "p50": 87.2, "p99": 154.9, "client_cpu": 0.19}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.613, "iops": 81519, "p50": 194.4, "p99": 295.1, "client_cpu": 1.15}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "all", "depth": 16, "ops": 100000, "secs": 1.078, "iops": 92780, "p50": 160.7, "p99": 359.3, "client_cpu": 1.43}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "read", "depth": 1, "ops": 35159, "secs": 1.000, "iops": 35158, "p50": 28.1, "p99": 34.2, "client_cpu": 0.59}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "read", "depth": 16, "ops": 133383, "secs": 1.000, "iops": 133359, "p50": 117.8, "p99": 214.2, "client_cpu": 1.86}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "memory", "depth": 0, "kib": 617544}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "write", "depth": 1, "ops": 9110, "secs": 1.000, "iops": 9109, "p50": 106.9, "p99": 128.8, "client_cpu": 0.16}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "write", "depth": 16, "ops": 30091, "secs": 1.000, "iops": 30078, "p50": 482.0, "p99": 1933.5, "client_cpu": 0.45}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "drive", "depth": 0, "bytes": 301142016, "ops": 39201}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "fill", "depth": 16, "ops": 100000, "secs": 3.559, "iops": 28100, "p50": 518.9, "p99": 2055.6, "client_cpu": 0.42}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "index", "depth": 0, "bytes": 60293120, "objects": 100036}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "cold", "depth": 1, "ops": 8625, "secs": 1.000, "iops": 8625, "p50": 131.4, "p99": 159.6, "client_cpu": 0.16}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.589, "iops": 84857, "p50": 185.3, "p99": 339.9, "client_cpu": 1.26}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "all", "depth": 16, "ops": 100000, "secs": 0.948, "iops": 105514, "p50": 134.6, "p99": 343.4, "client_cpu": 1.69}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "read", "depth": 1, "ops": 34234, "secs": 1.000, "iops": 34233, "p50": 28.6, "p99": 36.7, "client_cpu": 0.57}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "read", "depth": 16, "ops": 163246, "secs": 1.000, "iops": 163221, "p50": 95.7, "p99": 194.9, "client_cpu": 2.42}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "memory", "depth": 0, "kib": 641432}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "write", "depth": 1, "ops": 9474, "secs": 1.000, "iops": 9473, "p50": 104.6, "p99": 131.7, "client_cpu": 0.18}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "write", "depth": 16, "ops": 23967, "secs": 1.001, "iops": 23951, "p50": 592.1, "p99": 2286.3, "client_cpu": 0.41}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "drive", "depth": 0, "bytes": 321380352, "ops": 33441}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "fill", "depth": 16, "ops": 100000, "secs": 4.551, "iops": 21975, "p50": 665.0, "p99": 2244.5, "client_cpu": 0.37}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "index", "depth": 0, "bytes": 175239168, "objects": 100036}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "cold", "depth": 1, "ops": 7368, "secs": 1.000, "iops": 7368, "p50": 139.2, "p99": 189.8, "client_cpu": 0.15}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.809, "iops": 61843, "p50": 252.1, "p99": 454.9, "client_cpu": 1.06}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "all", "depth": 16, "ops": 100000, "secs": 1.377, "iops": 72618, "p50": 211.3, "p99": 485.5, "client_cpu": 1.25}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "read", "depth": 1, "ops": 15988, "secs": 1.000, "iops": 15987, "p50": 37.6, "p99": 110.3, "client_cpu": 0.27}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "read", "depth": 16, "ops": 91423, "secs": 1.000, "iops": 91396, "p50": 159.3, "p99": 389.1, "client_cpu": 1.57}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "memory", "depth": 0, "kib": 731384}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "write", "depth": 1, "ops": 6807, "secs": 1.000, "iops": 6806, "p50": 156.8, "p99": 258.1, "client_cpu": 0.13}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "write", "depth": 16, "ops": 20800, "secs": 1.000, "iops": 20792, "p50": 700.7, "p99": 2794.0, "client_cpu": 0.35}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "drive", "depth": 0, "bytes": 352325632, "ops": 27607}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "fill", "depth": 16, "ops": 100000, "secs": 2.300, "iops": 43485, "p50": 337.3, "p99": 1621.2, "client_cpu": 0.68}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "index", "depth": 0, "bytes": 34889728, "objects": 100}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "cold", "depth": 1, "ops": 27725, "secs": 1.000, "iops": 27724, "p50": 28.0, "p99": 97.6, "client_cpu": 0.51}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.238, "iops": 210090, "p50": 73.3, "p99": 140.3, "client_cpu": 3.22}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "all", "depth": 16, "ops": 100000, "secs": 0.472, "iops": 211896, "p50": 72.3, "p99": 138.9, "client_cpu": 3.25}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "read", "depth": 1, "ops": 36266, "secs": 1.000, "iops": 36265, "p50": 27.3, "p99": 32.3, "client_cpu": 0.62}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "read", "depth": 16, "ops": 207438, "secs": 1.000, "iops": 207404, "p50": 74.0, "p99": 142.0, "client_cpu": 3.19}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "memory", "depth": 0, "kib": 147484}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "write", "depth": 1, "ops": 10493, "secs": 1.000, "iops": 10493, "p50": 94.4, "p99": 119.6, "client_cpu": 0.18}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "write", "depth": 16, "ops": 41215, "secs": 1.000, "iops": 41201, "p50": 370.3, "p99": 1399.3, "client_cpu": 0.59}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "drive", "depth": 0, "bytes": 158363648, "ops": 51708}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "fill", "depth": 16, "ops": 100000, "secs": 2.328, "iops": 42960, "p50": 350.8, "p99": 1473.8, "client_cpu": 0.65}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "index", "depth": 0, "bytes": 34631680, "objects": 100}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "cold", "depth": 1, "ops": 27547, "secs": 1.000, "iops": 27546, "p50": 27.8, "p99": 101.6, "client_cpu": 0.48}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.280, "iops": 178497, "p50": 87.3, "p99": 175.6, "client_cpu": 2.69}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "all", "depth": 16, "ops": 100000, "secs": 0.549, "iops": 182294, "p50": 85.3, "p99": 170.3, "client_cpu": 2.72}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "read", "depth": 1, "ops": 35767, "secs": 1.000, "iops": 35766, "p50": 27.5, "p99": 33.7, "client_cpu": 0.60}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "read", "depth": 16, "ops": 181055, "secs": 1.000, "iops": 181030, "p50": 86.2, "p99": 171.8, "client_cpu": 2.70}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "memory", "depth": 0, "kib": 156780}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "write", "depth": 1, "ops": 10920, "secs": 1.000, "iops": 10919, "p50": 88.9, "p99": 116.0, "client_cpu": 0.19}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "write", "depth": 16, "ops": 40791, "secs": 1.000, "iops": 40775, "p50": 363.6, "p99": 1686.1, "client_cpu": 0.58}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "drive", "depth": 0, "bytes": 174051328, "ops": 51711}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "fill", "depth": 16, "ops": 100000, "secs": 2.168, "iops": 46124, "p50": 326.9, "p99": 1029.2, "client_cpu": 0.64}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "index", "depth": 0, "bytes": 45604864, "objects": 100}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "cold", "depth": 1, "ops": 21019, "secs": 1.000, "iops": 21019, "p50": 30.8, "p99": 100.3, "client_cpu": 0.40}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.266, "iops": 188251, "p50": 78.9, "p99": 169.8, "client_cpu": 3.10}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "all", "depth": 16, "ops": 100000, "secs": 0.505, "iops": 198041, "p50": 76.8, "p99": 154.8, "client_cpu": 3.27}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "read", "depth": 1, "ops": 35369, "secs": 1.000, "iops": 35367, "p50": 27.8, "p99": 33.7, "client_cpu": 0.62}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "read", "depth": 16, "ops": 207545, "secs": 1.000, "iops": 207512, "p50": 74.2, "p99": 141.6, "client_cpu": 3.28}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "memory", "depth": 0, "kib": 154136}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "write", "depth": 1, "ops": 10778, "secs": 1.000, "iops": 10777, "p50": 93.2, "p99": 110.3, "client_cpu": 0.20}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "write", "depth": 16, "ops": 41549, "secs": 1.000, "iops": 41536, "p50": 363.0, "p99": 1157.0, "client_cpu": 0.57}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "drive", "depth": 0, "bytes": 193806336, "ops": 52327}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "fill", "depth": 16, "ops": 100000, "secs": 2.404, "iops": 41601, "p50": 350.9, "p99": 1581.7, "client_cpu": 0.64}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "index", "depth": 0, "bytes": 38412288, "objects": 100}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "cold", "depth": 1, "ops": 25520, "secs": 1.000, "iops": 25519, "p50": 28.4, "p99": 103.0, "client_cpu": 0.46}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.272, "iops": 183610, "p50": 84.9, "p99": 168.4, "client_cpu": 2.79}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "all", "depth": 16, "ops": 100000, "secs": 0.547, "iops": 182790, "p50": 85.2, "p99": 168.3, "client_cpu": 2.79}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "read", "depth": 1, "ops": 35908, "secs": 1.000, "iops": 35907, "p50": 27.5, "p99": 33.7, "client_cpu": 0.63}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "read", "depth": 16, "ops": 175199, "secs": 1.000, "iops": 175164, "p50": 87.0, "p99": 185.7, "client_cpu": 2.73}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "memory", "depth": 0, "kib": 149300}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "write", "depth": 1, "ops": 10514, "secs": 1.000, "iops": 10514, "p50": 94.9, "p99": 118.4, "client_cpu": 0.18}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "write", "depth": 16, "ops": 38729, "secs": 1.000, "iops": 38716, "p50": 382.8, "p99": 1755.5, "client_cpu": 0.56}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 1, "stage": "drive", "depth": 0, "bytes": 191483904, "ops": 49243}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "fill", "depth": 16, "ops": 100000, "secs": 2.446, "iops": 40885, "p50": 358.0, "p99": 1615.9, "client_cpu": 0.65}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "index", "depth": 0, "bytes": 104493056, "objects": 100}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "cold", "depth": 1, "ops": 12397, "secs": 1.000, "iops": 12396, "p50": 89.9, "p99": 135.7, "client_cpu": 0.26}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.526, "iops": 95026, "p50": 160.2, "p99": 353.0, "client_cpu": 1.63}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "all", "depth": 16, "ops": 100000, "secs": 1.039, "iops": 96256, "p50": 154.3, "p99": 346.6, "client_cpu": 1.64}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "read", "depth": 1, "ops": 16669, "secs": 1.000, "iops": 16668, "p50": 77.2, "p99": 98.3, "client_cpu": 0.30}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "read", "depth": 16, "ops": 97898, "secs": 1.000, "iops": 97877, "p50": 149.6, "p99": 354.8, "client_cpu": 1.69}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "memory", "depth": 0, "kib": 158584}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "write", "depth": 1, "ops": 10330, "secs": 1.000, "iops": 10330, "p50": 93.6, "p99": 121.4, "client_cpu": 0.19}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "write", "depth": 16, "ops": 37016, "secs": 1.000, "iops": 37002, "p50": 397.2, "p99": 1582.7, "client_cpu": 0.60}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 1, "stage": "drive", "depth": 0, "bytes": 268763136, "ops": 47346}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "fill", "depth": 16, "ops": 2000, "secs": 0.057, "iops": 35006, "p50": 435.4, "p99": 928.7, "client_cpu": 0.62}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "index", "depth": 0, "bytes": 712704, "objects": 2036}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "cold", "depth": 1, "ops": 1000, "secs": 0.086, "iops": 11575, "p50": 84.8, "p99": 140.7, "client_cpu": 0.22}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "cold", "depth": 16, "ops": 1000, "secs": 0.011, "iops": 88302, "p50": 174.9, "p99": 296.2, "client_cpu": 1.57}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "all", "depth": 16, "ops": 2000, "secs": 0.011, "iops": 188425, "p50": 81.3, "p99": 164.0, "client_cpu": 2.80}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "read", "depth": 1, "ops": 36400, "secs": 1.000, "iops": 36399, "p50": 27.1, "p99": 32.2, "client_cpu": 0.63}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "read", "depth": 16, "ops": 179501, "secs": 1.000, "iops": 179472, "p50": 84.9, "p99": 179.5, "client_cpu": 2.72}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "memory", "depth": 0, "kib": 52196}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "write", "depth": 1, "ops": 9197, "secs": 1.000, "iops": 9196, "p50": 108.4, "p99": 132.2, "client_cpu": 0.15}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "write", "depth": 16, "ops": 31211, "secs": 1.000, "iops": 31200, "p50": 444.8, "p99": 2316.0, "client_cpu": 0.46}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "drive", "depth": 0, "bytes": 272752640, "ops": 40408}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "fill", "depth": 16, "ops": 2000, "secs": 0.061, "iops": 32640, "p50": 470.5, "p99": 1165.2, "client_cpu": 0.60}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "index", "depth": 0, "bytes": 1200128, "objects": 2036}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "cold", "depth": 1, "ops": 1000, "secs": 0.090, "iops": 11077, "p50": 86.0, "p99": 147.2, "client_cpu": 0.22}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "cold", "depth": 16, "ops": 1000, "secs": 0.013, "iops": 77614, "p50": 199.3, "p99": 296.4, "client_cpu": 1.42}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "all", "depth": 16, "ops": 2000, "secs": 0.014, "iops": 144790, "p50": 105.8, "p99": 190.8, "client_cpu": 2.22}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "read", "depth": 1, "ops": 36034, "secs": 1.000, "iops": 36033, "p50": 27.4, "p99": 32.6, "client_cpu": 0.64}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "read", "depth": 16, "ops": 138221, "secs": 1.000, "iops": 138194, "p50": 111.3, "p99": 205.6, "client_cpu": 2.15}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "memory", "depth": 0, "kib": 54620}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "write", "depth": 1, "ops": 8953, "secs": 1.000, "iops": 8952, "p50": 110.3, "p99": 141.2, "client_cpu": 0.16}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "write", "depth": 16, "ops": 33452, "secs": 1.000, "iops": 33440, "p50": 428.3, "p99": 2086.4, "client_cpu": 0.49}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "drive", "depth": 0, "bytes": 309239808, "ops": 42405}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "fill", "depth": 16, "ops": 2000, "secs": 0.066, "iops": 30276, "p50": 490.2, "p99": 1756.4, "client_cpu": 0.57}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "index", "depth": 0, "bytes": 3108864, "objects": 2036}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "cold", "depth": 1, "ops": 1000, "secs": 0.108, "iops": 9267, "p50": 91.7, "p99": 169.5, "client_cpu": 0.20}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "cold", "depth": 16, "ops": 1000, "secs": 0.012, "iops": 85573, "p50": 178.3, "p99": 327.8, "client_cpu": 1.64}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "all", "depth": 16, "ops": 2000, "secs": 0.010, "iops": 201341, "p50": 74.5, "p99": 141.4, "client_cpu": 3.40}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "read", "depth": 1, "ops": 34915, "secs": 1.000, "iops": 34914, "p50": 28.2, "p99": 34.8, "client_cpu": 0.63}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "read", "depth": 16, "ops": 207597, "secs": 1.000, "iops": 207563, "p50": 74.1, "p99": 141.2, "client_cpu": 3.39}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "memory", "depth": 0, "kib": 60512}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "write", "depth": 1, "ops": 8955, "secs": 1.000, "iops": 8954, "p50": 111.8, "p99": 131.1, "client_cpu": 0.17}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "write", "depth": 16, "ops": 33189, "secs": 1.000, "iops": 33179, "p50": 436.2, "p99": 1972.6, "client_cpu": 0.52}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 1, "stage": "drive", "depth": 0, "bytes": 384024576, "ops": 42144}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "fill", "depth": 16, "ops": 400, "secs": 0.110, "iops": 3620, "p50": 4283.4, "p99": 10849.1, "client_cpu": 2.09}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "index", "depth": 0, "bytes": 745472, "objects": 436}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "cold", "depth": 1, "ops": 200, "secs": 0.153, "iops": 1309, "p50": 738.0, "p99": 1171.4, "client_cpu": 0.16}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "cold", "depth": 16, "ops": 200, "secs": 0.064, "iops": 3141, "p50": 5157.6, "p99": 9685.8, "client_cpu": 0.47}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "all", "depth": 16, "ops": 400, "secs": 0.044, "iops": 8999, "p50": 1757.1, "p99": 4201.4, "client_cpu": 1.12}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "read", "depth": 1, "ops": 5418, "secs": 1.000, "iops": 5417, "p50": 190.4, "p99": 282.6, "client_cpu": 0.62}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "read", "depth": 16, "ops": 9305, "secs": 1.002, "iops": 9289, "p50": 1713.9, "p99": 4240.1, "client_cpu": 1.06}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "memory", "depth": 0, "kib": 451196}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "write", "depth": 1, "ops": 1949, "secs": 1.000, "iops": 1948, "p50": 505.2, "p99": 645.1, "client_cpu": 0.29}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "write", "depth": 16, "ops": 3945, "secs": 1.002, "iops": 3937, "p50": 4110.0, "p99": 7587.2, "client_cpu": 1.99}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "drive", "depth": 0, "bytes": 6209888256, "ops": 5894}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "fill", "depth": 16, "ops": 400, "secs": 0.118, "iops": 3391, "p50": 4798.6, "p99": 9096.6, "client_cpu": 2.15}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "index", "depth": 0, "bytes": 831488, "objects": 436}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "cold", "depth": 1, "ops": 200, "secs": 0.151, "iops": 1323, "p50": 732.1, "p99": 1196.1, "client_cpu": 0.16}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "cold", "depth": 16, "ops": 200, "secs": 0.058, "iops": 3474, "p50": 4540.8, "p99": 8358.4, "client_cpu": 0.52}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "all", "depth": 16, "ops": 400, "secs": 0.038, "iops": 10416, "p50": 1433.6, "p99": 2984.4, "client_cpu": 1.30}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "read", "depth": 1, "ops": 5981, "secs": 1.000, "iops": 5980, "p50": 163.7, "p99": 211.4, "client_cpu": 0.65}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "read", "depth": 16, "ops": 10514, "secs": 1.002, "iops": 10494, "p50": 1462.7, "p99": 3344.6, "client_cpu": 1.27}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "memory", "depth": 0, "kib": 453516}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "write", "depth": 1, "ops": 1988, "secs": 1.000, "iops": 1987, "p50": 482.9, "p99": 755.2, "client_cpu": 0.27}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "write", "depth": 16, "ops": 3777, "secs": 1.001, "iops": 3773, "p50": 4294.6, "p99": 8008.1, "client_cpu": 1.91}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "drive", "depth": 0, "bytes": 6078058496, "ops": 5765}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "fill", "depth": 16, "ops": 400, "secs": 0.109, "iops": 3669, "p50": 4389.6, "p99": 9196.2, "client_cpu": 1.90}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "index", "depth": 0, "bytes": 1236992, "objects": 436}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "cold", "depth": 1, "ops": 200, "secs": 0.155, "iops": 1294, "p50": 750.7, "p99": 1111.0, "client_cpu": 0.16}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "cold", "depth": 16, "ops": 200, "secs": 0.062, "iops": 3206, "p50": 5031.8, "p99": 9011.4, "client_cpu": 0.50}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "all", "depth": 16, "ops": 400, "secs": 0.044, "iops": 9120, "p50": 1711.3, "p99": 4280.3, "client_cpu": 1.15}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "read", "depth": 1, "ops": 5211, "secs": 1.000, "iops": 5210, "p50": 189.8, "p99": 354.4, "client_cpu": 0.60}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "read", "depth": 16, "ops": 9503, "secs": 1.002, "iops": 9487, "p50": 1702.0, "p99": 4040.1, "client_cpu": 1.09}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "memory", "depth": 0, "kib": 452568}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "write", "depth": 1, "ops": 1869, "secs": 1.000, "iops": 1868, "p50": 519.7, "p99": 733.9, "client_cpu": 0.29}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "write", "depth": 16, "ops": 3761, "secs": 1.001, "iops": 3756, "p50": 4381.1, "p99": 7908.8, "client_cpu": 1.85}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 1, "stage": "drive", "depth": 0, "bytes": 5957828608, "ops": 5630}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "fill", "depth": 16, "ops": 400, "secs": 0.107, "iops": 3729, "p50": 4054.3, "p99": 9652.4, "client_cpu": 2.03}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "index", "depth": 0, "bytes": 1236992, "objects": 436}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "cold", "depth": 1, "ops": 200, "secs": 0.153, "iops": 1310, "p50": 743.8, "p99": 1071.8, "client_cpu": 0.16}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "cold", "depth": 16, "ops": 200, "secs": 0.060, "iops": 3361, "p50": 4622.4, "p99": 8874.5, "client_cpu": 0.52}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "all", "depth": 16, "ops": 400, "secs": 0.039, "iops": 10359, "p50": 1492.7, "p99": 3184.4, "client_cpu": 1.34}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "read", "depth": 1, "ops": 5639, "secs": 1.000, "iops": 5639, "p50": 166.6, "p99": 343.4, "client_cpu": 0.63}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "read", "depth": 16, "ops": 10420, "secs": 1.002, "iops": 10401, "p50": 1481.6, "p99": 3381.5, "client_cpu": 1.27}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "memory", "depth": 0, "kib": 452716}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "write", "depth": 1, "ops": 1827, "secs": 1.000, "iops": 1826, "p50": 506.5, "p99": 951.6, "client_cpu": 0.28}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "write", "depth": 16, "ops": 3291, "secs": 1.002, "iops": 3285, "p50": 4799.8, "p99": 8883.3, "client_cpu": 1.83}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "drive", "depth": 0, "bytes": 5415612416, "ops": 5118}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "fill", "depth": 16, "ops": 400, "secs": 0.108, "iops": 3702, "p50": 4135.7, "p99": 9198.5, "client_cpu": 2.02}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "index", "depth": 0, "bytes": 835584, "objects": 436}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "cold", "depth": 1, "ops": 200, "secs": 0.165, "iops": 1210, "p50": 743.2, "p99": 4033.7, "client_cpu": 0.15}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "cold", "depth": 16, "ops": 200, "secs": 0.063, "iops": 3196, "p50": 5045.6, "p99": 8781.3, "client_cpu": 0.50}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "all", "depth": 16, "ops": 400, "secs": 0.044, "iops": 9070, "p50": 1710.5, "p99": 4212.3, "client_cpu": 1.16}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "read", "depth": 1, "ops": 5315, "secs": 1.000, "iops": 5315, "p50": 192.3, "p99": 239.1, "client_cpu": 0.62}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "read", "depth": 16, "ops": 9240, "secs": 1.002, "iops": 9222, "p50": 1739.6, "p99": 4181.9, "client_cpu": 1.09}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "memory", "depth": 0, "kib": 451436}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "write", "depth": 1, "ops": 1973, "secs": 1.000, "iops": 1972, "p50": 500.7, "p99": 686.2, "client_cpu": 0.29}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "write", "depth": 16, "ops": 3904, "secs": 1.002, "iops": 3896, "p50": 4044.7, "p99": 7986.3, "client_cpu": 1.98}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "drive", "depth": 0, "bytes": 6196465664, "ops": 5877}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "fill", "depth": 16, "ops": 400, "secs": 0.114, "iops": 3504, "p50": 4281.3, "p99": 11560.9, "client_cpu": 1.94}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "index", "depth": 0, "bytes": 745472, "objects": 436}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "cold", "depth": 1, "ops": 200, "secs": 0.155, "iops": 1289, "p50": 742.5, "p99": 1167.5, "client_cpu": 0.16}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "cold", "depth": 16, "ops": 200, "secs": 0.063, "iops": 3162, "p50": 5161.2, "p99": 9500.5, "client_cpu": 0.48}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "all", "depth": 16, "ops": 400, "secs": 0.045, "iops": 8878, "p50": 1631.8, "p99": 4743.3, "client_cpu": 1.10}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "read", "depth": 1, "ops": 5178, "secs": 1.000, "iops": 5177, "p50": 191.7, "p99": 284.0, "client_cpu": 0.61}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "read", "depth": 16, "ops": 9517, "secs": 1.002, "iops": 9502, "p50": 1658.9, "p99": 4188.1, "client_cpu": 1.11}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "memory", "depth": 0, "kib": 451176}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "write", "depth": 1, "ops": 1923, "secs": 1.000, "iops": 1922, "p50": 507.6, "p99": 633.8, "client_cpu": 0.30}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "write", "depth": 16, "ops": 3924, "secs": 1.003, "iops": 3912, "p50": 4107.2, "p99": 7738.6, "client_cpu": 2.01}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 2, "stage": "drive", "depth": 0, "bytes": 6160285696, "ops": 5847}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "fill", "depth": 16, "ops": 2000, "secs": 0.067, "iops": 29857, "p50": 520.8, "p99": 1236.9, "client_cpu": 0.61}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "index", "depth": 0, "bytes": 3108864, "objects": 2036}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "cold", "depth": 1, "ops": 1000, "secs": 0.104, "iops": 9650, "p50": 89.2, "p99": 152.5, "client_cpu": 0.20}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "cold", "depth": 16, "ops": 1000, "secs": 0.012, "iops": 86427, "p50": 179.3, "p99": 304.6, "client_cpu": 1.68}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "all", "depth": 16, "ops": 2000, "secs": 0.010, "iops": 206970, "p50": 71.8, "p99": 140.3, "client_cpu": 3.41}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "read", "depth": 1, "ops": 34923, "secs": 1.000, "iops": 34922, "p50": 28.3, "p99": 34.2, "client_cpu": 0.64}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "read", "depth": 16, "ops": 209895, "secs": 1.000, "iops": 209865, "p50": 73.4, "p99": 138.1, "client_cpu": 3.42}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "memory", "depth": 0, "kib": 60816}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "write", "depth": 1, "ops": 8809, "secs": 1.000, "iops": 8808, "p50": 111.7, "p99": 138.7, "client_cpu": 0.17}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "write", "depth": 16, "ops": 31033, "secs": 1.000, "iops": 31024, "p50": 461.9, "p99": 2048.2, "client_cpu": 0.53}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "drive", "depth": 0, "bytes": 362913792, "ops": 39842}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "fill", "depth": 16, "ops": 2000, "secs": 0.058, "iops": 34248, "p50": 459.8, "p99": 913.8, "client_cpu": 0.63}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "index", "depth": 0, "bytes": 1196032, "objects": 2036}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "cold", "depth": 1, "ops": 1000, "secs": 0.091, "iops": 11014, "p50": 86.2, "p99": 150.6, "client_cpu": 0.23}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "cold", "depth": 16, "ops": 1000, "secs": 0.011, "iops": 88165, "p50": 176.4, "p99": 286.2, "client_cpu": 1.60}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "all", "depth": 16, "ops": 2000, "secs": 0.011, "iops": 177180, "p50": 85.3, "p99": 170.7, "client_cpu": 2.86}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "read", "depth": 1, "ops": 35435, "secs": 1.000, "iops": 35434, "p50": 27.7, "p99": 35.2, "client_cpu": 0.64}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "read", "depth": 16, "ops": 186598, "secs": 1.000, "iops": 186563, "p50": 82.7, "p99": 165.9, "client_cpu": 2.85}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "memory", "depth": 0, "kib": 54628}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "write", "depth": 1, "ops": 8904, "secs": 1.000, "iops": 8904, "p50": 110.8, "p99": 135.9, "client_cpu": 0.15}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "write", "depth": 16, "ops": 32501, "secs": 1.000, "iops": 32489, "p50": 438.7, "p99": 2034.5, "client_cpu": 0.48}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "drive", "depth": 0, "bytes": 303509504, "ops": 41405}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "fill", "depth": 16, "ops": 2000, "secs": 0.055, "iops": 36295, "p50": 419.2, "p99": 922.3, "client_cpu": 0.63}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "index", "depth": 0, "bytes": 712704, "objects": 2036}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "cold", "depth": 1, "ops": 1000, "secs": 0.089, "iops": 11221, "p50": 86.8, "p99": 140.4, "client_cpu": 0.24}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "cold", "depth": 16, "ops": 1000, "secs": 0.012, "iops": 85589, "p50": 180.7, "p99": 291.2, "client_cpu": 1.64}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "all", "depth": 16, "ops": 2000, "secs": 0.012, "iops": 171336, "p50": 88.2, "p99": 177.3, "client_cpu": 2.77}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "read", "depth": 1, "ops": 36244, "secs": 1.000, "iops": 36243, "p50": 27.2, "p99": 33.2, "client_cpu": 0.63}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "read", "depth": 16, "ops": 184904, "secs": 1.000, "iops": 184871, "p50": 82.6, "p99": 168.9, "client_cpu": 2.77}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "memory", "depth": 0, "kib": 58024}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "write", "depth": 1, "ops": 9034, "secs": 1.000, "iops": 9033, "p50": 110.2, "p99": 134.9, "client_cpu": 0.16}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "write", "depth": 16, "ops": 31846, "secs": 1.000, "iops": 31840, "p50": 448.7, "p99": 2109.6, "client_cpu": 0.48}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 2, "stage": "drive", "depth": 0, "bytes": 273440768, "ops": 40880}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "fill", "depth": 16, "ops": 100000, "secs": 2.453, "iops": 40772, "p50": 359.2, "p99": 1641.8, "client_cpu": 0.67}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "index", "depth": 0, "bytes": 104431616, "objects": 100}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "cold", "depth": 1, "ops": 12478, "secs": 1.000, "iops": 12477, "p50": 89.4, "p99": 136.6, "client_cpu": 0.25}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.609, "iops": 82066, "p50": 194.3, "p99": 375.2, "client_cpu": 1.35}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "all", "depth": 16, "ops": 100000, "secs": 1.226, "iops": 81541, "p50": 195.6, "p99": 346.2, "client_cpu": 1.33}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "read", "depth": 1, "ops": 16955, "secs": 1.000, "iops": 16954, "p50": 79.4, "p99": 96.5, "client_cpu": 0.29}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "read", "depth": 16, "ops": 80303, "secs": 1.000, "iops": 80285, "p50": 191.7, "p99": 408.3, "client_cpu": 1.39}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "memory", "depth": 0, "kib": 160188}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "write", "depth": 1, "ops": 10558, "secs": 1.000, "iops": 10558, "p50": 94.8, "p99": 119.0, "client_cpu": 0.18}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "write", "depth": 16, "ops": 38026, "secs": 1.000, "iops": 38012, "p50": 387.8, "p99": 1570.5, "client_cpu": 0.57}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "drive", "depth": 0, "bytes": 275865600, "ops": 48584}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "fill", "depth": 16, "ops": 100000, "secs": 2.440, "iops": 40977, "p50": 357.4, "p99": 1668.7, "client_cpu": 0.64}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "index", "depth": 0, "bytes": 38404096, "objects": 100}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "cold", "depth": 1, "ops": 25844, "secs": 1.000, "iops": 25843, "p50": 28.2, "p99": 100.0, "client_cpu": 0.46}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.251, "iops": 199565, "p50": 77.1, "p99": 149.8, "client_cpu": 3.12}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "all", "depth": 16, "ops": 100000, "secs": 0.498, "iops": 200778, "p50": 76.3, "p99": 148.3, "client_cpu": 3.16}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "read", "depth": 1, "ops": 35814, "secs": 1.000, "iops": 35813, "p50": 27.5, "p99": 33.3, "client_cpu": 0.61}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "read", "depth": 16, "ops": 201448, "secs": 1.000, "iops": 201410, "p50": 76.4, "p99": 147.0, "client_cpu": 3.15}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "memory", "depth": 0, "kib": 154936}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "write", "depth": 1, "ops": 10662, "secs": 1.000, "iops": 10661, "p50": 92.0, "p99": 117.9, "client_cpu": 0.20}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "write", "depth": 16, "ops": 37142, "secs": 1.000, "iops": 37128, "p50": 398.7, "p99": 1533.8, "client_cpu": 0.60}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "drive", "depth": 0, "bytes": 184877056, "ops": 47804}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "fill", "depth": 16, "ops": 100000, "secs": 2.381, "iops": 42004, "p50": 348.2, "p99": 1629.9, "client_cpu": 0.63}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "index", "depth": 0, "bytes": 45666304, "objects": 100}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "cold", "depth": 1, "ops": 22052, "secs": 1.000, "iops": 22051, "p50": 28.8, "p99": 99.4, "client_cpu": 0.40}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.244, "iops": 204521, "p50": 74.6, "p99": 146.4, "client_cpu": 3.18}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "all", "depth": 16, "ops": 100000, "secs": 0.538, "iops": 186044, "p50": 78.5, "p99": 175.0, "client_cpu": 3.03}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "read", "depth": 1, "ops": 35032, "secs": 1.000, "iops": 35031, "p50": 27.9, "p99": 35.1, "client_cpu": 0.62}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "read", "depth": 16, "ops": 208014, "secs": 1.000, "iops": 207981, "p50": 74.2, "p99": 140.1, "client_cpu": 3.25}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "memory", "depth": 0, "kib": 149664}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "write", "depth": 1, "ops": 10804, "secs": 1.000, "iops": 10803, "p50": 93.0, "p99": 113.0, "client_cpu": 0.18}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "write", "depth": 16, "ops": 41471, "secs": 1.000, "iops": 41456, "p50": 360.9, "p99": 1385.6, "client_cpu": 0.57}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "drive", "depth": 0, "bytes": 193703936, "ops": 52275}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "fill", "depth": 16, "ops": 100000, "secs": 2.178, "iops": 45906, "p50": 327.2, "p99": 1064.3, "client_cpu": 0.68}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "index", "depth": 0, "bytes": 34557952, "objects": 100}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "cold", "depth": 1, "ops": 28021, "secs": 1.000, "iops": 28020, "p50": 28.0, "p99": 98.0, "client_cpu": 0.51}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.272, "iops": 183789, "p50": 84.7, "p99": 168.5, "client_cpu": 2.75}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "all", "depth": 16, "ops": 100000, "secs": 0.550, "iops": 181827, "p50": 85.4, "p99": 170.4, "client_cpu": 2.74}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "read", "depth": 1, "ops": 36607, "secs": 1.000, "iops": 36605, "p50": 27.0, "p99": 32.2, "client_cpu": 0.62}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "read", "depth": 16, "ops": 181774, "secs": 1.000, "iops": 181745, "p50": 86.0, "p99": 170.1, "client_cpu": 2.72}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "memory", "depth": 0, "kib": 147168}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "write", "depth": 1, "ops": 10352, "secs": 1.000, "iops": 10351, "p50": 93.9, "p99": 122.6, "client_cpu": 0.18}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "write", "depth": 16, "ops": 39611, "secs": 1.000, "iops": 39600, "p50": 374.4, "p99": 1640.1, "client_cpu": 0.59}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 2, "stage": "drive", "depth": 0, "bytes": 168919040, "ops": 49963}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "fill", "depth": 16, "ops": 100000, "secs": 2.322, "iops": 43057, "p50": 339.1, "p99": 1656.5, "client_cpu": 0.67}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "index", "depth": 0, "bytes": 34926592, "objects": 100}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "cold", "depth": 1, "ops": 27665, "secs": 1.000, "iops": 27664, "p50": 27.8, "p99": 97.7, "client_cpu": 0.48}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.266, "iops": 187683, "p50": 83.0, "p99": 163.1, "client_cpu": 2.82}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "all", "depth": 16, "ops": 100000, "secs": 0.529, "iops": 189086, "p50": 82.4, "p99": 161.5, "client_cpu": 2.85}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "read", "depth": 1, "ops": 36544, "secs": 1.000, "iops": 36543, "p50": 27.0, "p99": 31.9, "client_cpu": 0.63}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "read", "depth": 16, "ops": 184829, "secs": 1.000, "iops": 184794, "p50": 83.9, "p99": 167.5, "client_cpu": 2.84}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "memory", "depth": 0, "kib": 147816}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "write", "depth": 1, "ops": 10755, "secs": 1.000, "iops": 10754, "p50": 92.8, "p99": 111.0, "client_cpu": 0.19}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "write", "depth": 16, "ops": 41511, "secs": 1.000, "iops": 41498, "p50": 359.1, "p99": 1512.9, "client_cpu": 0.60}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "drive", "depth": 0, "bytes": 163565568, "ops": 52266}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "fill", "depth": 16, "ops": 100000, "secs": 4.548, "iops": 21989, "p50": 671.6, "p99": 2172.9, "client_cpu": 0.36}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "index", "depth": 0, "bytes": 175370240, "objects": 100036}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "cold", "depth": 1, "ops": 7331, "secs": 1.000, "iops": 7331, "p50": 139.7, "p99": 190.0, "client_cpu": 0.15}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.834, "iops": 59917, "p50": 260.3, "p99": 469.0, "client_cpu": 1.00}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "all", "depth": 16, "ops": 100000, "secs": 1.435, "iops": 69663, "p50": 224.8, "p99": 504.5, "client_cpu": 1.21}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "read", "depth": 1, "ops": 16757, "secs": 1.000, "iops": 16757, "p50": 35.8, "p99": 99.9, "client_cpu": 0.30}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "read", "depth": 16, "ops": 84728, "secs": 1.000, "iops": 84708, "p50": 174.5, "p99": 415.6, "client_cpu": 1.45}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "memory", "depth": 0, "kib": 729492}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "write", "depth": 1, "ops": 6691, "secs": 1.000, "iops": 6691, "p50": 157.9, "p99": 271.7, "client_cpu": 0.12}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "write", "depth": 16, "ops": 21068, "secs": 1.002, "iops": 21024, "p50": 683.0, "p99": 2595.9, "client_cpu": 0.35}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "drive", "depth": 0, "bytes": 354021376, "ops": 27759}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "fill", "depth": 16, "ops": 100000, "secs": 3.492, "iops": 28633, "p50": 499.5, "p99": 2039.3, "client_cpu": 0.44}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "index", "depth": 0, "bytes": 60190720, "objects": 100036}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "cold", "depth": 1, "ops": 8555, "secs": 1.000, "iops": 8554, "p50": 132.4, "p99": 158.4, "client_cpu": 0.17}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.595, "iops": 84035, "p50": 188.6, "p99": 341.0, "client_cpu": 1.27}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "all", "depth": 16, "ops": 100000, "secs": 0.959, "iops": 104226, "p50": 136.5, "p99": 349.2, "client_cpu": 1.66}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "read", "depth": 1, "ops": 34534, "secs": 1.000, "iops": 34533, "p50": 28.5, "p99": 34.0, "client_cpu": 0.57}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "read", "depth": 16, "ops": 144197, "secs": 1.000, "iops": 144171, "p50": 105.2, "p99": 234.3, "client_cpu": 2.23}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "memory", "depth": 0, "kib": 647116}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "write", "depth": 1, "ops": 9374, "secs": 1.000, "iops": 9373, "p50": 104.8, "p99": 129.6, "client_cpu": 0.16}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "write", "depth": 16, "ops": 24941, "secs": 1.002, "iops": 24889, "p50": 574.0, "p99": 2055.3, "client_cpu": 0.38}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "drive", "depth": 0, "bytes": 328462336, "ops": 34315}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "fill", "depth": 16, "ops": 100000, "secs": 3.419, "iops": 29252, "p50": 489.8, "p99": 2148.9, "client_cpu": 0.46}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "index", "depth": 0, "bytes": 32157696, "objects": 100036}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "cold", "depth": 1, "ops": 9994, "secs": 1.000, "iops": 9993, "p50": 87.6, "p99": 151.6, "client_cpu": 0.20}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.556, "iops": 90002, "p50": 174.8, "p99": 303.7, "client_cpu": 1.36}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "all", "depth": 16, "ops": 100000, "secs": 0.857, "iops": 116667, "p50": 121.7, "p99": 323.9, "client_cpu": 1.87}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "read", "depth": 1, "ops": 33052, "secs": 1.000, "iops": 33051, "p50": 28.9, "p99": 38.7, "client_cpu": 0.56}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "read", "depth": 16, "ops": 169803, "secs": 1.000, "iops": 169776, "p50": 91.3, "p99": 183.1, "client_cpu": 2.61}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "memory", "depth": 0, "kib": 618268}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "write", "depth": 1, "ops": 9159, "secs": 1.000, "iops": 9158, "p50": 106.7, "p99": 129.6, "client_cpu": 0.16}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "write", "depth": 16, "ops": 31195, "secs": 1.000, "iops": 31180, "p50": 455.3, "p99": 1996.7, "client_cpu": 0.42}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 2, "stage": "drive", "depth": 0, "bytes": 303656960, "ops": 40354}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.110, "iops": 45440, "p50": 330.5, "p99": 1121.6, "client_cpu": 0.78}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "index", "depth": 0, "bytes": 4558848, "objects": 100}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.124, "iops": 20158, "p50": 30.8, "p99": 101.7, "client_cpu": 0.38}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.013, "iops": 198078, "p50": 74.5, "p99": 159.1, "client_cpu": 3.44}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.024, "iops": 208642, "p50": 72.5, "p99": 139.3, "client_cpu": 3.36}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "read", "depth": 1, "ops": 34347, "secs": 1.000, "iops": 34346, "p50": 28.0, "p99": 37.0, "client_cpu": 0.63}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "read", "depth": 16, "ops": 202182, "secs": 1.000, "iops": 202148, "p50": 76.0, "p99": 147.6, "client_cpu": 3.40}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "memory", "depth": 0, "kib": 49628}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "write", "depth": 1, "ops": 10939, "secs": 1.000, "iops": 10939, "p50": 92.4, "p99": 110.5, "client_cpu": 0.20}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "write", "depth": 16, "ops": 42755, "secs": 1.000, "iops": 42741, "p50": 351.4, "p99": 1525.2, "client_cpu": 0.65}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "drive", "depth": 0, "bytes": 156041216, "ops": 53694}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.113, "iops": 44376, "p50": 348.7, "p99": 1310.1, "client_cpu": 0.76}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "index", "depth": 0, "bytes": 1990656, "objects": 100}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.082, "iops": 30467, "p50": 27.4, "p99": 96.1, "client_cpu": 0.54}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.012, "iops": 206059, "p50": 72.8, "p99": 138.4, "client_cpu": 3.40}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.024, "iops": 211433, "p50": 71.4, "p99": 139.2, "client_cpu": 3.29}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "read", "depth": 1, "ops": 35997, "secs": 1.000, "iops": 35996, "p50": 27.4, "p99": 32.8, "client_cpu": 0.64}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "read", "depth": 16, "ops": 209333, "secs": 1.000, "iops": 209302, "p50": 73.7, "p99": 139.6, "client_cpu": 3.26}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "memory", "depth": 0, "kib": 49928}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "write", "depth": 1, "ops": 11086, "secs": 1.000, "iops": 11085, "p50": 90.2, "p99": 108.3, "client_cpu": 0.20}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "write", "depth": 16, "ops": 42568, "secs": 1.000, "iops": 42553, "p50": 352.2, "p99": 1596.9, "client_cpu": 0.62}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "drive", "depth": 0, "bytes": 150786048, "ops": 53654}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.115, "iops": 43493, "p50": 340.9, "p99": 1359.8, "client_cpu": 0.76}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "index", "depth": 0, "bytes": 2338816, "objects": 100}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.089, "iops": 27965, "p50": 27.6, "p99": 98.5, "client_cpu": 0.52}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.012, "iops": 213865, "p50": 70.0, "p99": 134.6, "client_cpu": 3.48}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.023, "iops": 218444, "p50": 69.3, "p99": 133.9, "client_cpu": 3.39}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "read", "depth": 1, "ops": 35776, "secs": 1.000, "iops": 35775, "p50": 27.6, "p99": 33.8, "client_cpu": 0.64}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "read", "depth": 16, "ops": 213803, "secs": 1.000, "iops": 213767, "p50": 72.0, "p99": 137.0, "client_cpu": 3.35}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "memory", "depth": 0, "kib": 48332}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "write", "depth": 1, "ops": 10870, "secs": 1.000, "iops": 10870, "p50": 90.9, "p99": 114.4, "client_cpu": 0.20}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "write", "depth": 16, "ops": 41058, "secs": 1.000, "iops": 41041, "p50": 362.4, "p99": 1509.0, "client_cpu": 0.65}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "drive", "depth": 0, "bytes": 139456512, "ops": 51928}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.110, "iops": 45512, "p50": 344.2, "p99": 918.2, "client_cpu": 0.77}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "index", "depth": 0, "bytes": 1896448, "objects": 100}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.085, "iops": 29287, "p50": 27.8, "p99": 102.6, "client_cpu": 0.55}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.014, "iops": 181490, "p50": 85.2, "p99": 165.3, "client_cpu": 2.90}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.027, "iops": 186114, "p50": 81.9, "p99": 164.0, "client_cpu": 2.80}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "read", "depth": 1, "ops": 36022, "secs": 1.000, "iops": 36020, "p50": 27.5, "p99": 32.6, "client_cpu": 0.63}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "read", "depth": 16, "ops": 175531, "secs": 1.000, "iops": 175504, "p50": 86.6, "p99": 183.2, "client_cpu": 2.72}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "memory", "depth": 0, "kib": 48032}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "write", "depth": 1, "ops": 11015, "secs": 1.000, "iops": 11014, "p50": 90.9, "p99": 115.5, "client_cpu": 0.19}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "write", "depth": 16, "ops": 43487, "secs": 1.000, "iops": 43480, "p50": 342.0, "p99": 1643.7, "client_cpu": 0.62}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 2, "stage": "drive", "depth": 0, "bytes": 142966784, "ops": 54502}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.105, "iops": 47404, "p50": 322.5, "p99": 691.4, "client_cpu": 0.80}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "index", "depth": 0, "bytes": 1753088, "objects": 100}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.080, "iops": 31143, "p50": 27.4, "p99": 101.9, "client_cpu": 0.56}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.014, "iops": 184586, "p50": 81.9, "p99": 160.6, "client_cpu": 3.02}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.027, "iops": 186201, "p50": 83.1, "p99": 161.8, "client_cpu": 2.94}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "read", "depth": 1, "ops": 36075, "secs": 1.000, "iops": 36074, "p50": 27.4, "p99": 33.6, "client_cpu": 0.64}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "read", "depth": 16, "ops": 191461, "secs": 1.000, "iops": 191432, "p50": 81.5, "p99": 159.7, "client_cpu": 2.88}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "memory", "depth": 0, "kib": 50376}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "write", "depth": 1, "ops": 10731, "secs": 1.000, "iops": 10730, "p50": 94.3, "p99": 110.6, "client_cpu": 0.22}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "write", "depth": 16, "ops": 41780, "secs": 1.001, "iops": 41725, "p50": 348.8, "p99": 1804.6, "client_cpu": 0.61}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "drive", "depth": 0, "bytes": 135954432, "ops": 52511}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.168, "iops": 29766, "p50": 491.6, "p99": 2044.9, "client_cpu": 0.54}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "index", "depth": 0, "bytes": 7651328, "objects": 5036}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.261, "iops": 9564, "p50": 89.6, "p99": 153.1, "client_cpu": 0.19}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.029, "iops": 86906, "p50": 179.8, "p99": 313.1, "client_cpu": 1.57}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.023, "iops": 213606, "p50": 70.8, "p99": 134.0, "client_cpu": 3.44}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "read", "depth": 1, "ops": 35690, "secs": 1.000, "iops": 35689, "p50": 27.7, "p99": 33.2, "client_cpu": 0.64}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "read", "depth": 16, "ops": 213812, "secs": 1.000, "iops": 213780, "p50": 72.0, "p99": 136.3, "client_cpu": 3.43}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "memory", "depth": 0, "kib": 92000}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "write", "depth": 1, "ops": 8857, "secs": 1.000, "iops": 8856, "p50": 111.7, "p99": 148.6, "client_cpu": 0.16}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "write", "depth": 16, "ops": 33066, "secs": 1.002, "iops": 33011, "p50": 441.5, "p99": 1927.0, "client_cpu": 0.50}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "drive", "depth": 0, "bytes": 394915840, "ops": 41923}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.153, "iops": 32598, "p50": 456.6, "p99": 1674.0, "client_cpu": 0.56}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "index", "depth": 0, "bytes": 2883584, "objects": 5036}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.228, "iops": 10988, "p50": 84.9, "p99": 149.3, "client_cpu": 0.21}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.026, "iops": 94364, "p50": 165.9, "p99": 285.9, "client_cpu": 1.59}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.022, "iops": 225555, "p50": 67.8, "p99": 127.9, "client_cpu": 3.35}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "read", "depth": 1, "ops": 37039, "secs": 1.000, "iops": 37038, "p50": 26.6, "p99": 32.0, "client_cpu": 0.64}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "read", "depth": 16, "ops": 220865, "secs": 1.000, "iops": 220828, "p50": 69.2, "p99": 132.7, "client_cpu": 3.33}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "memory", "depth": 0, "kib": 78384}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "write", "depth": 1, "ops": 9121, "secs": 1.000, "iops": 9121, "p50": 109.3, "p99": 132.4, "client_cpu": 0.15}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "write", "depth": 16, "ops": 33478, "secs": 1.000, "iops": 33463, "p50": 438.2, "p99": 1841.1, "client_cpu": 0.49}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "drive", "depth": 0, "bytes": 313712640, "ops": 42599}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.147, "iops": 33958, "p50": 435.4, "p99": 1875.0, "client_cpu": 0.56}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "index", "depth": 0, "bytes": 1675264, "objects": 5036}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.238, "iops": 10517, "p50": 84.7, "p99": 149.9, "client_cpu": 0.20}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.028, "iops": 87756, "p50": 175.2, "p99": 312.5, "client_cpu": 1.45}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.027, "iops": 188331, "p50": 81.5, "p99": 173.6, "client_cpu": 2.79}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "read", "depth": 1, "ops": 36874, "secs": 1.000, "iops": 36873, "p50": 26.5, "p99": 33.4, "client_cpu": 0.61}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "read", "depth": 16, "ops": 196073, "secs": 1.000, "iops": 196044, "p50": 79.1, "p99": 158.1, "client_cpu": 2.83}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "memory", "depth": 0, "kib": 74416}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "write", "depth": 1, "ops": 9204, "secs": 1.000, "iops": 9204, "p50": 108.6, "p99": 127.0, "client_cpu": 0.17}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "write", "depth": 16, "ops": 32591, "secs": 1.000, "iops": 32580, "p50": 429.6, "p99": 2284.3, "client_cpu": 0.47}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 2, "stage": "drive", "depth": 0, "bytes": 280449024, "ops": 41795}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "fill", "depth": 16, "ops": 100000, "secs": 2.382, "iops": 41978, "p50": 346.2, "p99": 1630.6, "client_cpu": 0.68}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "index", "depth": 0, "bytes": 34881536, "objects": 100}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "cold", "depth": 1, "ops": 27759, "secs": 1.000, "iops": 27758, "p50": 27.8, "p99": 97.1, "client_cpu": 0.50}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.270, "iops": 185339, "p50": 84.0, "p99": 166.5, "client_cpu": 2.75}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "all", "depth": 16, "ops": 100000, "secs": 0.541, "iops": 184988, "p50": 83.9, "p99": 166.4, "client_cpu": 2.77}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "read", "depth": 1, "ops": 35552, "secs": 1.000, "iops": 35551, "p50": 27.8, "p99": 34.0, "client_cpu": 0.65}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "read", "depth": 16, "ops": 182266, "secs": 1.000, "iops": 182237, "p50": 85.5, "p99": 169.7, "client_cpu": 2.77}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "memory", "depth": 0, "kib": 147748}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "write", "depth": 1, "ops": 10472, "secs": 1.000, "iops": 10471, "p50": 93.8, "p99": 119.0, "client_cpu": 0.18}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "write", "depth": 16, "ops": 40048, "secs": 1.000, "iops": 40035, "p50": 378.1, "p99": 1452.8, "client_cpu": 0.61}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "drive", "depth": 0, "bytes": 153473024, "ops": 50520}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "fill", "depth": 16, "ops": 100000, "secs": 2.418, "iops": 41362, "p50": 352.8, "p99": 1741.5, "client_cpu": 0.64}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "index", "depth": 0, "bytes": 34611200, "objects": 100}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "cold", "depth": 1, "ops": 27585, "secs": 1.000, "iops": 27584, "p50": 27.9, "p99": 99.9, "client_cpu": 0.49}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.358, "iops": 139601, "p50": 112.4, "p99": 203.5, "client_cpu": 2.15}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "all", "depth": 16, "ops": 100000, "secs": 0.698, "iops": 143272, "p50": 110.2, "p99": 193.7, "client_cpu": 2.12}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "read", "depth": 1, "ops": 36514, "secs": 1.000, "iops": 36512, "p50": 27.1, "p99": 31.9, "client_cpu": 0.62}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "read", "depth": 16, "ops": 143797, "secs": 1.000, "iops": 143772, "p50": 109.8, "p99": 193.9, "client_cpu": 2.15}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "memory", "depth": 0, "kib": 147312}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "write", "depth": 1, "ops": 10684, "secs": 1.000, "iops": 10683, "p50": 94.8, "p99": 112.4, "client_cpu": 0.20}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "write", "depth": 16, "ops": 40448, "secs": 1.000, "iops": 40435, "p50": 370.0, "p99": 1477.7, "client_cpu": 0.59}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "drive", "depth": 0, "bytes": 172924928, "ops": 51132}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "fill", "depth": 16, "ops": 100000, "secs": 2.260, "iops": 44248, "p50": 338.1, "p99": 1257.4, "client_cpu": 0.64}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "index", "depth": 0, "bytes": 45682688, "objects": 100}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "cold", "depth": 1, "ops": 21912, "secs": 1.000, "iops": 21911, "p50": 29.1, "p99": 98.5, "client_cpu": 0.41}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.269, "iops": 185629, "p50": 83.6, "p99": 166.8, "client_cpu": 2.87}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "all", "depth": 16, "ops": 100000, "secs": 0.571, "iops": 175230, "p50": 86.0, "p99": 190.1, "client_cpu": 2.75}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "read", "depth": 1, "ops": 34375, "secs": 1.000, "iops": 34374, "p50": 28.1, "p99": 37.3, "client_cpu": 0.61}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "read", "depth": 16, "ops": 186435, "secs": 1.000, "iops": 186404, "p50": 83.7, "p99": 165.3, "client_cpu": 2.88}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "memory", "depth": 0, "kib": 148088}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "write", "depth": 1, "ops": 10961, "secs": 1.000, "iops": 10960, "p50": 90.0, "p99": 119.7, "client_cpu": 0.19}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "write", "depth": 16, "ops": 42874, "secs": 1.000, "iops": 42858, "p50": 353.1, "p99": 1050.8, "client_cpu": 0.60}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "drive", "depth": 0, "bytes": 199639040, "ops": 53835}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "fill", "depth": 16, "ops": 100000, "secs": 2.465, "iops": 40567, "p50": 371.8, "p99": 1574.2, "client_cpu": 0.64}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "index", "depth": 0, "bytes": 38400000, "objects": 100}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "cold", "depth": 1, "ops": 25503, "secs": 1.000, "iops": 25502, "p50": 28.4, "p99": 101.6, "client_cpu": 0.47}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.280, "iops": 178548, "p50": 87.4, "p99": 173.1, "client_cpu": 2.70}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "all", "depth": 16, "ops": 100000, "secs": 0.561, "iops": 178188, "p50": 87.3, "p99": 173.6, "client_cpu": 2.71}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "read", "depth": 1, "ops": 36220, "secs": 1.000, "iops": 36219, "p50": 27.3, "p99": 32.6, "client_cpu": 0.62}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "read", "depth": 16, "ops": 177991, "secs": 1.000, "iops": 177962, "p50": 87.9, "p99": 174.8, "client_cpu": 2.71}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "memory", "depth": 0, "kib": 148780}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "write", "depth": 1, "ops": 10324, "secs": 1.000, "iops": 10323, "p50": 94.5, "p99": 124.5, "client_cpu": 0.18}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "write", "depth": 16, "ops": 38319, "secs": 1.000, "iops": 38305, "p50": 394.2, "p99": 1451.1, "client_cpu": 0.58}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 100000, "turn": 3, "stage": "drive", "depth": 0, "bytes": 187170816, "ops": 48643}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "fill", "depth": 16, "ops": 100000, "secs": 2.500, "iops": 39996, "p50": 371.0, "p99": 1582.3, "client_cpu": 0.64}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "index", "depth": 0, "bytes": 104353792, "objects": 100}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "cold", "depth": 1, "ops": 12529, "secs": 1.000, "iops": 12528, "p50": 90.1, "p99": 137.1, "client_cpu": 0.25}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.530, "iops": 94383, "p50": 160.1, "p99": 364.5, "client_cpu": 1.62}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "all", "depth": 16, "ops": 100000, "secs": 1.028, "iops": 97266, "p50": 153.3, "p99": 343.5, "client_cpu": 1.64}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "read", "depth": 1, "ops": 16446, "secs": 1.000, "iops": 16444, "p50": 80.7, "p99": 106.8, "client_cpu": 0.29}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "read", "depth": 16, "ops": 92953, "secs": 1.000, "iops": 92931, "p50": 155.4, "p99": 406.4, "client_cpu": 1.69}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "memory", "depth": 0, "kib": 162800}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "write", "depth": 1, "ops": 10533, "secs": 1.000, "iops": 10532, "p50": 95.6, "p99": 119.5, "client_cpu": 0.19}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "write", "depth": 16, "ops": 36780, "secs": 1.001, "iops": 36729, "p50": 397.9, "p99": 1404.9, "client_cpu": 0.58}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "drive", "depth": 0, "bytes": 262639616, "ops": 47313}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "fill", "depth": 16, "ops": 2000, "secs": 0.056, "iops": 35465, "p50": 431.5, "p99": 831.8, "client_cpu": 0.62}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "index", "depth": 0, "bytes": 712704, "objects": 2036}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "cold", "depth": 1, "ops": 1000, "secs": 0.087, "iops": 11518, "p50": 84.9, "p99": 141.8, "client_cpu": 0.23}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "cold", "depth": 16, "ops": 1000, "secs": 0.012, "iops": 80376, "p50": 193.1, "p99": 275.4, "client_cpu": 1.48}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "all", "depth": 16, "ops": 2000, "secs": 0.014, "iops": 145557, "p50": 105.1, "p99": 186.9, "client_cpu": 2.19}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "read", "depth": 1, "ops": 36339, "secs": 1.000, "iops": 36337, "p50": 27.1, "p99": 32.0, "client_cpu": 0.63}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "read", "depth": 16, "ops": 147250, "secs": 1.000, "iops": 147227, "p50": 106.7, "p99": 191.8, "client_cpu": 2.13}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "memory", "depth": 0, "kib": 53280}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "write", "depth": 1, "ops": 8788, "secs": 1.000, "iops": 8787, "p50": 110.8, "p99": 135.7, "client_cpu": 0.15}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "write", "depth": 16, "ops": 30636, "secs": 1.000, "iops": 30626, "p50": 463.7, "p99": 2108.0, "client_cpu": 0.47}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "drive", "depth": 0, "bytes": 265125888, "ops": 39424}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "fill", "depth": 16, "ops": 2000, "secs": 0.060, "iops": 33401, "p50": 464.2, "p99": 1525.0, "client_cpu": 0.60}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "index", "depth": 0, "bytes": 1196032, "objects": 2036}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "cold", "depth": 1, "ops": 1000, "secs": 0.094, "iops": 10687, "p50": 86.1, "p99": 146.6, "client_cpu": 0.21}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "cold", "depth": 16, "ops": 1000, "secs": 0.012, "iops": 85553, "p50": 180.8, "p99": 302.9, "client_cpu": 1.51}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "all", "depth": 16, "ops": 2000, "secs": 0.011, "iops": 183514, "p50": 82.3, "p99": 160.1, "client_cpu": 2.96}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "read", "depth": 1, "ops": 35284, "secs": 1.000, "iops": 35283, "p50": 27.3, "p99": 35.8, "client_cpu": 0.62}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "read", "depth": 16, "ops": 187808, "secs": 1.000, "iops": 187777, "p50": 82.6, "p99": 167.9, "client_cpu": 2.88}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "memory", "depth": 0, "kib": 54656}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "write", "depth": 1, "ops": 9023, "secs": 1.000, "iops": 9023, "p50": 111.2, "p99": 131.0, "client_cpu": 0.17}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "write", "depth": 16, "ops": 32344, "secs": 1.000, "iops": 32331, "p50": 440.4, "p99": 2129.2, "client_cpu": 0.50}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "drive", "depth": 0, "bytes": 302641152, "ops": 41367}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "fill", "depth": 16, "ops": 2000, "secs": 0.069, "iops": 28879, "p50": 517.5, "p99": 2271.4, "client_cpu": 0.57}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "index", "depth": 0, "bytes": 3108864, "objects": 2036}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "cold", "depth": 1, "ops": 1000, "secs": 0.108, "iops": 9217, "p50": 92.2, "p99": 166.5, "client_cpu": 0.21}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "cold", "depth": 16, "ops": 1000, "secs": 0.012, "iops": 83929, "p50": 182.6, "p99": 326.6, "client_cpu": 1.73}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "all", "depth": 16, "ops": 2000, "secs": 0.010, "iops": 202859, "p50": 73.8, "p99": 138.1, "client_cpu": 3.44}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "read", "depth": 1, "ops": 34656, "secs": 1.000, "iops": 34654, "p50": 28.4, "p99": 34.9, "client_cpu": 0.64}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "read", "depth": 16, "ops": 212226, "secs": 1.000, "iops": 212193, "p50": 72.6, "p99": 136.9, "client_cpu": 3.45}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "memory", "depth": 0, "kib": 62880}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "write", "depth": 1, "ops": 8667, "secs": 1.000, "iops": 8666, "p50": 116.7, "p99": 137.2, "client_cpu": 0.17}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "write", "depth": 16, "ops": 32206, "secs": 1.000, "iops": 32194, "p50": 457.7, "p99": 1795.9, "client_cpu": 0.53}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 4096, "entries": 2000, "turn": 3, "stage": "drive", "depth": 0, "bytes": 372801536, "ops": 40873}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "fill", "depth": 16, "ops": 400, "secs": 0.114, "iops": 3517, "p50": 4368.7, "p99": 10150.3, "client_cpu": 2.04}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "index", "depth": 0, "bytes": 745472, "objects": 436}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "cold", "depth": 1, "ops": 200, "secs": 0.150, "iops": 1329, "p50": 732.1, "p99": 1100.4, "client_cpu": 0.16}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "cold", "depth": 16, "ops": 200, "secs": 0.058, "iops": 3435, "p50": 4753.6, "p99": 7765.0, "client_cpu": 0.51}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "all", "depth": 16, "ops": 400, "secs": 0.039, "iops": 10378, "p50": 1484.0, "p99": 3242.5, "client_cpu": 1.29}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "read", "depth": 1, "ops": 5183, "secs": 1.000, "iops": 5182, "p50": 192.1, "p99": 280.3, "client_cpu": 0.61}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "read", "depth": 16, "ops": 10463, "secs": 1.002, "iops": 10444, "p50": 1449.5, "p99": 3392.4, "client_cpu": 1.29}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "memory", "depth": 0, "kib": 450496}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "write", "depth": 1, "ops": 1837, "secs": 1.000, "iops": 1836, "p50": 531.5, "p99": 764.0, "client_cpu": 0.32}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "write", "depth": 16, "ops": 3565, "secs": 1.002, "iops": 3558, "p50": 4540.8, "p99": 9345.7, "client_cpu": 1.83}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "drive", "depth": 0, "bytes": 5691101184, "ops": 5402}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "fill", "depth": 16, "ops": 400, "secs": 0.111, "iops": 3607, "p50": 4310.7, "p99": 11458.4, "client_cpu": 2.07}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "index", "depth": 0, "bytes": 835584, "objects": 436}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "cold", "depth": 1, "ops": 200, "secs": 0.150, "iops": 1331, "p50": 731.9, "p99": 1047.8, "client_cpu": 0.16}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "cold", "depth": 16, "ops": 200, "secs": 0.058, "iops": 3459, "p50": 4725.4, "p99": 8003.2, "client_cpu": 0.53}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "all", "depth": 16, "ops": 400, "secs": 0.038, "iops": 10564, "p50": 1401.7, "p99": 3306.1, "client_cpu": 1.36}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "read", "depth": 1, "ops": 5176, "secs": 1.000, "iops": 5175, "p50": 193.3, "p99": 218.1, "client_cpu": 0.61}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "read", "depth": 16, "ops": 10782, "secs": 1.002, "iops": 10763, "p50": 1430.5, "p99": 3475.6, "client_cpu": 1.31}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "memory", "depth": 0, "kib": 451364}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "write", "depth": 1, "ops": 1984, "secs": 1.000, "iops": 1983, "p50": 482.3, "p99": 857.9, "client_cpu": 0.26}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "write", "depth": 16, "ops": 3794, "secs": 1.002, "iops": 3787, "p50": 4292.3, "p99": 7778.3, "client_cpu": 1.90}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "drive", "depth": 0, "bytes": 6091927552, "ops": 5778}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "fill", "depth": 16, "ops": 400, "secs": 0.113, "iops": 3544, "p50": 4382.7, "p99": 9103.9, "client_cpu": 1.92}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "index", "depth": 0, "bytes": 1236992, "objects": 436}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "cold", "depth": 1, "ops": 200, "secs": 0.154, "iops": 1295, "p50": 755.0, "p99": 991.8, "client_cpu": 0.16}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "cold", "depth": 16, "ops": 200, "secs": 0.062, "iops": 3205, "p50": 4960.0, "p99": 7653.5, "client_cpu": 0.49}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "all", "depth": 16, "ops": 400, "secs": 0.043, "iops": 9202, "p50": 1700.7, "p99": 3993.4, "client_cpu": 1.18}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "read", "depth": 1, "ops": 4966, "secs": 1.000, "iops": 4965, "p50": 195.3, "p99": 354.1, "client_cpu": 0.59}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "read", "depth": 16, "ops": 9056, "secs": 1.002, "iops": 9039, "p50": 1775.4, "p99": 4351.8, "client_cpu": 1.09}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "memory", "depth": 0, "kib": 452704}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "write", "depth": 1, "ops": 1910, "secs": 1.000, "iops": 1909, "p50": 504.2, "p99": 769.0, "client_cpu": 0.28}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "write", "depth": 16, "ops": 3855, "secs": 1.002, "iops": 3846, "p50": 4135.0, "p99": 7937.1, "client_cpu": 1.94}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 1048576, "entries": 400, "turn": 3, "stage": "drive", "depth": 0, "bytes": 6101606400, "ops": 5765}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.155, "iops": 32272, "p50": 458.4, "p99": 1740.8, "client_cpu": 0.53}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "index", "depth": 0, "bytes": 1671168, "objects": 5036}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.221, "iops": 11287, "p50": 85.5, "p99": 143.9, "client_cpu": 0.22}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.029, "iops": 87454, "p50": 180.4, "p99": 301.7, "client_cpu": 1.46}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.027, "iops": 188294, "p50": 82.2, "p99": 167.0, "client_cpu": 2.80}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "read", "depth": 1, "ops": 36872, "secs": 1.000, "iops": 36870, "p50": 26.7, "p99": 32.2, "client_cpu": 0.63}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "read", "depth": 16, "ops": 199116, "secs": 1.000, "iops": 199083, "p50": 78.2, "p99": 154.8, "client_cpu": 2.85}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "memory", "depth": 0, "kib": 74412}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "write", "depth": 1, "ops": 8895, "secs": 1.000, "iops": 8894, "p50": 110.5, "p99": 134.7, "client_cpu": 0.16}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "write", "depth": 16, "ops": 31772, "secs": 1.001, "iops": 31729, "p50": 439.1, "p99": 2378.8, "client_cpu": 0.45}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "drive", "depth": 0, "bytes": 272654336, "ops": 40667}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.170, "iops": 29422, "p50": 444.3, "p99": 2672.5, "client_cpu": 0.50}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "index", "depth": 0, "bytes": 2883584, "objects": 5036}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.229, "iops": 10923, "p50": 85.5, "p99": 146.9, "client_cpu": 0.21}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.030, "iops": 82288, "p50": 189.9, "p99": 302.3, "client_cpu": 1.35}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.033, "iops": 149365, "p50": 104.7, "p99": 186.3, "client_cpu": 2.23}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "read", "depth": 1, "ops": 36707, "secs": 1.000, "iops": 36706, "p50": 26.9, "p99": 31.7, "client_cpu": 0.64}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "read", "depth": 16, "ops": 150972, "secs": 1.000, "iops": 150950, "p50": 104.3, "p99": 186.8, "client_cpu": 2.19}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "memory", "depth": 0, "kib": 76328}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "write", "depth": 1, "ops": 8936, "secs": 1.000, "iops": 8935, "p50": 111.8, "p99": 132.8, "client_cpu": 0.17}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "write", "depth": 16, "ops": 33106, "secs": 1.000, "iops": 33096, "p50": 434.7, "p99": 1941.1, "client_cpu": 0.50}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "drive", "depth": 0, "bytes": 309800960, "ops": 42042}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.169, "iops": 29504, "p50": 509.4, "p99": 1632.4, "client_cpu": 0.53}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "index", "depth": 0, "bytes": 7651328, "objects": 5036}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.262, "iops": 9541, "p50": 88.9, "p99": 151.7, "client_cpu": 0.19}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.028, "iops": 89285, "p50": 174.9, "p99": 309.7, "client_cpu": 1.62}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.024, "iops": 209604, "p50": 73.0, "p99": 139.5, "client_cpu": 3.41}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "read", "depth": 1, "ops": 35645, "secs": 1.000, "iops": 35644, "p50": 27.7, "p99": 33.0, "client_cpu": 0.66}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "read", "depth": 16, "ops": 212755, "secs": 1.000, "iops": 212721, "p50": 71.9, "p99": 137.7, "client_cpu": 3.42}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "memory", "depth": 0, "kib": 89532}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "write", "depth": 1, "ops": 8565, "secs": 1.000, "iops": 8563, "p50": 115.6, "p99": 148.1, "client_cpu": 0.15}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "write", "depth": 16, "ops": 33520, "secs": 1.000, "iops": 33507, "p50": 434.1, "p99": 1859.6, "client_cpu": 0.50}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "drive", "depth": 0, "bytes": 395972608, "ops": 42085}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.108, "iops": 46135, "p50": 328.5, "p99": 756.0, "client_cpu": 0.79}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "index", "depth": 0, "bytes": 1753088, "objects": 100}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.078, "iops": 31961, "p50": 27.1, "p99": 97.2, "client_cpu": 0.56}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.013, "iops": 187147, "p50": 81.7, "p99": 157.0, "client_cpu": 3.01}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.026, "iops": 190558, "p50": 81.0, "p99": 153.4, "client_cpu": 2.87}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "read", "depth": 1, "ops": 35536, "secs": 1.000, "iops": 35535, "p50": 27.4, "p99": 36.0, "client_cpu": 0.63}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "read", "depth": 16, "ops": 186041, "secs": 1.000, "iops": 186010, "p50": 82.6, "p99": 166.2, "client_cpu": 2.94}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "memory", "depth": 0, "kib": 48200}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "write", "depth": 1, "ops": 10897, "secs": 1.000, "iops": 10896, "p50": 91.5, "p99": 111.4, "client_cpu": 0.20}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "write", "depth": 16, "ops": 43054, "secs": 1.001, "iops": 42995, "p50": 344.7, "p99": 1640.4, "client_cpu": 0.61}
+R {"kind": "omap", "klen": 16, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "drive", "depth": 0, "bytes": 137682944, "ops": 53951}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.105, "iops": 47770, "p50": 319.7, "p99": 613.3, "client_cpu": 0.77}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "index", "depth": 0, "bytes": 1896448, "objects": 100}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.082, "iops": 30617, "p50": 27.2, "p99": 97.1, "client_cpu": 0.55}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.012, "iops": 210558, "p50": 71.1, "p99": 133.4, "client_cpu": 3.49}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.023, "iops": 213229, "p50": 70.9, "p99": 134.5, "client_cpu": 3.35}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "read", "depth": 1, "ops": 34894, "secs": 1.000, "iops": 34893, "p50": 27.4, "p99": 37.2, "client_cpu": 0.62}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "read", "depth": 16, "ops": 206367, "secs": 1.000, "iops": 206334, "p50": 74.1, "p99": 147.9, "client_cpu": 3.31}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "memory", "depth": 0, "kib": 47904}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "write", "depth": 1, "ops": 10819, "secs": 1.000, "iops": 10819, "p50": 92.7, "p99": 109.4, "client_cpu": 0.20}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "write", "depth": 16, "ops": 42475, "secs": 1.000, "iops": 42464, "p50": 353.8, "p99": 1482.6, "client_cpu": 0.63}
+R {"kind": "omap", "klen": 128, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "drive", "depth": 0, "bytes": 141574144, "ops": 53294}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.111, "iops": 45106, "p50": 329.6, "p99": 1494.2, "client_cpu": 0.78}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "index", "depth": 0, "bytes": 2338816, "objects": 100}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.103, "iops": 24177, "p50": 27.9, "p99": 101.8, "client_cpu": 0.45}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.012, "iops": 206321, "p50": 72.8, "p99": 135.9, "client_cpu": 3.43}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.023, "iops": 213204, "p50": 71.3, "p99": 136.3, "client_cpu": 3.39}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "read", "depth": 1, "ops": 35331, "secs": 1.000, "iops": 35330, "p50": 27.2, "p99": 36.3, "client_cpu": 0.62}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "read", "depth": 16, "ops": 210564, "secs": 1.000, "iops": 210485, "p50": 73.0, "p99": 140.8, "client_cpu": 3.33}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "memory", "depth": 0, "kib": 52424}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "write", "depth": 1, "ops": 10859, "secs": 1.000, "iops": 10858, "p50": 90.9, "p99": 109.5, "client_cpu": 0.20}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "write", "depth": 16, "ops": 42166, "secs": 1.000, "iops": 42154, "p50": 354.5, "p99": 1548.3, "client_cpu": 0.63}
+R {"kind": "omap", "klen": 128, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "drive", "depth": 0, "bytes": 141979648, "ops": 53025}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.111, "iops": 44883, "p50": 341.5, "p99": 702.7, "client_cpu": 0.77}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "index", "depth": 0, "bytes": 1990656, "objects": 100}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.087, "iops": 28723, "p50": 29.5, "p99": 99.9, "client_cpu": 0.56}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.015, "iops": 168617, "p50": 89.5, "p99": 173.3, "client_cpu": 2.80}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.027, "iops": 186744, "p50": 82.0, "p99": 161.1, "client_cpu": 2.95}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "read", "depth": 1, "ops": 35728, "secs": 1.000, "iops": 35726, "p50": 27.6, "p99": 33.2, "client_cpu": 0.64}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "read", "depth": 16, "ops": 187399, "secs": 1.000, "iops": 187366, "p50": 83.2, "p99": 163.0, "client_cpu": 2.86}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "memory", "depth": 0, "kib": 48540}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "write", "depth": 1, "ops": 10624, "secs": 1.000, "iops": 10623, "p50": 94.8, "p99": 112.0, "client_cpu": 0.20}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "write", "depth": 16, "ops": 41746, "secs": 1.000, "iops": 41731, "p50": 365.2, "p99": 1547.6, "client_cpu": 0.60}
+R {"kind": "omap", "klen": 512, "shape": "common", "value": 100, "entries": 5000, "turn": 3, "stage": "drive", "depth": 0, "bytes": 145010688, "ops": 52370}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "fill", "depth": 16, "ops": 5000, "secs": 0.111, "iops": 44942, "p50": 345.9, "p99": 700.5, "client_cpu": 0.75}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "index", "depth": 0, "bytes": 4558848, "objects": 100}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "cold", "depth": 1, "ops": 2500, "secs": 0.124, "iops": 20174, "p50": 29.7, "p99": 101.2, "client_cpu": 0.39}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "cold", "depth": 16, "ops": 2500, "secs": 0.012, "iops": 201437, "p50": 75.2, "p99": 143.5, "client_cpu": 3.42}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "all", "depth": 16, "ops": 5000, "secs": 0.024, "iops": 210870, "p50": 72.3, "p99": 140.0, "client_cpu": 3.37}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "read", "depth": 1, "ops": 35095, "secs": 1.000, "iops": 35094, "p50": 28.2, "p99": 33.7, "client_cpu": 0.64}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "read", "depth": 16, "ops": 208201, "secs": 1.000, "iops": 208168, "p50": 74.2, "p99": 140.2, "client_cpu": 3.35}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "memory", "depth": 0, "kib": 50200}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "write", "depth": 1, "ops": 10512, "secs": 1.000, "iops": 10512, "p50": 94.8, "p99": 110.9, "client_cpu": 0.21}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "write", "depth": 16, "ops": 40395, "secs": 1.000, "iops": 40384, "p50": 371.3, "p99": 1571.4, "client_cpu": 0.65}
+R {"kind": "omap", "klen": 512, "shape": "differ", "value": 100, "entries": 5000, "turn": 3, "stage": "drive", "depth": 0, "bytes": 146329600, "ops": 50907}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "fill", "depth": 16, "ops": 100000, "secs": 3.423, "iops": 29214, "p50": 488.7, "p99": 2248.2, "client_cpu": 0.46}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "index", "depth": 0, "bytes": 32178176, "objects": 100036}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "cold", "depth": 1, "ops": 10025, "secs": 1.000, "iops": 10024, "p50": 87.1, "p99": 151.9, "client_cpu": 0.19}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.569, "iops": 87834, "p50": 180.9, "p99": 302.1, "client_cpu": 1.28}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "all", "depth": 16, "ops": 100000, "secs": 0.930, "iops": 107561, "p50": 132.6, "p99": 342.8, "client_cpu": 1.70}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "read", "depth": 1, "ops": 35494, "secs": 1.000, "iops": 35493, "p50": 27.9, "p99": 33.0, "client_cpu": 0.58}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "read", "depth": 16, "ops": 166128, "secs": 1.000, "iops": 166100, "p50": 94.3, "p99": 191.4, "client_cpu": 2.38}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "memory", "depth": 0, "kib": 618316}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "write", "depth": 1, "ops": 8749, "secs": 1.000, "iops": 8748, "p50": 109.6, "p99": 144.9, "client_cpu": 0.14}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "write", "depth": 16, "ops": 29254, "secs": 1.000, "iops": 29239, "p50": 501.5, "p99": 1815.5, "client_cpu": 0.43}
+R {"kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "drive", "depth": 0, "bytes": 290463744, "ops": 38003}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "fill", "depth": 16, "ops": 100000, "secs": 3.671, "iops": 27239, "p50": 524.5, "p99": 2254.2, "client_cpu": 0.42}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "index", "depth": 0, "bytes": 60174336, "objects": 100036}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "cold", "depth": 1, "ops": 8628, "secs": 1.000, "iops": 8628, "p50": 132.1, "p99": 153.5, "client_cpu": 0.17}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.587, "iops": 85121, "p50": 185.9, "p99": 333.5, "client_cpu": 1.27}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "all", "depth": 16, "ops": 100000, "secs": 0.942, "iops": 106154, "p50": 134.2, "p99": 342.5, "client_cpu": 1.70}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "read", "depth": 1, "ops": 34299, "secs": 1.000, "iops": 34298, "p50": 28.8, "p99": 34.6, "client_cpu": 0.58}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "read", "depth": 16, "ops": 161937, "secs": 1.000, "iops": 161911, "p50": 96.0, "p99": 197.7, "client_cpu": 2.39}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "memory", "depth": 0, "kib": 648680}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "write", "depth": 1, "ops": 9270, "secs": 1.000, "iops": 9269, "p50": 105.8, "p99": 129.6, "client_cpu": 0.17}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "write", "depth": 16, "ops": 21057, "secs": 1.001, "iops": 21027, "p50": 600.4, "p99": 3794.1, "client_cpu": 0.36}
+R {"kind": "obj", "klen": 128, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "drive", "depth": 0, "bytes": 291803136, "ops": 30327}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "fill", "depth": 16, "ops": 100000, "secs": 4.612, "iops": 21682, "p50": 670.8, "p99": 2373.5, "client_cpu": 0.37}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "index", "depth": 0, "bytes": 175308800, "objects": 100036}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "cold", "depth": 1, "ops": 7292, "secs": 1.000, "iops": 7292, "p50": 139.6, "p99": 188.9, "client_cpu": 0.15}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "cold", "depth": 16, "ops": 50000, "secs": 0.832, "iops": 60116, "p50": 259.5, "p99": 464.8, "client_cpu": 1.02}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "all", "depth": 16, "ops": 100000, "secs": 1.483, "iops": 67422, "p50": 228.2, "p99": 537.4, "client_cpu": 1.18}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "read", "depth": 1, "ops": 16488, "secs": 1.000, "iops": 16487, "p50": 36.5, "p99": 101.4, "client_cpu": 0.29}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "read", "depth": 16, "ops": 87873, "secs": 1.000, "iops": 87856, "p50": 171.5, "p99": 385.7, "client_cpu": 1.47}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "memory", "depth": 0, "kib": 728068}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "write", "depth": 1, "ops": 6805, "secs": 1.000, "iops": 6805, "p50": 158.4, "p99": 252.2, "client_cpu": 0.13}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "write", "depth": 16, "ops": 20837, "secs": 1.002, "iops": 20795, "p50": 696.1, "p99": 2794.7, "client_cpu": 0.35}
+R {"kind": "obj", "klen": 512, "shape": "differ", "value": 100, "entries": 100000, "turn": 3, "stage": "drive", "depth": 0, "bytes": 352497664, "ops": 27642}
