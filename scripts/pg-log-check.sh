@@ -265,6 +265,10 @@ if [[ $WHAT == all || $WHAT == behind ]]; then
   ok "an OSD that missed 7000 writes"
 fi
 if [[ $WHAT == all || $WHAT == primary ]]; then
+  # Not into the pool of the step before: with its 7000 objects and their log on the core of 189 MiB
+  # there are some 86 MiB left. This log takes 82, and the store keeps 7 for itself: the OSD would
+  # wait for room for 2 minutes, and stop.
+  [[ $WHAT != all ]] || fresh "${LONG[@]}"
   stop "$X"
   py make primary 7000 || fail "writes"
   beside_begin primary
