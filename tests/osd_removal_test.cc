@@ -12,12 +12,16 @@
 
 #include "auth/KeyRing.h"
 #include "auth/none/AuthNoneProtocol.h"
+#include "cls/lock/cls_lock_ops.h"
 #include "global/global_init.h"
 #include "messages/MOSDPing.h"
 #include "messages/MOSDPGCreate2.h"
 #include "messages/MOSDPGLog.h"
+#include "messages/MOSDRepOpReply.h"
+#include "net/fanout.h"
 #include "osd/op_caps.h"
 #include "osd/osd.h"
+#include "osd/purge.h"
 #include "osd/short_note.h"
 #include "rt/reactor.h"
 #include "store/store.h"
@@ -70,9 +74,25 @@ struct OsdTest {
   static bool log_waits(Osd& o) { return o.pg_commits_.short_of_room(); }
   static int32_t room_result(Osd& o, spg_t pg) { return o.room_result(pg); }
   static uint64_t leave_free(Osd& o) { return o.leave_free(); }
-  static uint64_t promised(Osd& o) { return o.promises_.may_come(rt::Clock::now()); }
+  static uint64_t promised(Osd& o) { return o.promises_.may_come(rt::Clock::now(), 0); }
+  // As a usual write of 4 KiB asks for room; returns once it has an answer, whichever.
+  static rt::Task<void> asks_for_room(Osd& o, spg_t pg, hobject_t oid) {
+    ObjectStore::Transaction t;
+    ceph::bufferlist b;
+    b.append(std::string(4096, 'w'));
+    t.write(coll_t(pg), ghobject_t(oid), 0, b.length(), b);
+    store::Need need;
+    co_await o.room_for_write(pg, o.find_pg(pg)->ps().get_info().history.same_interval_since, oid, t, true,
+                              rt::Clock::now(), &need);
+  }
+  static uint64_t log_leaves(Osd& o) { return o.log_wait({}, nullptr).leave(); }
   static bool says_full(Osd& o) { return o.pg_commits_.short_of_room(kPromised + 3s); }
+  static size_t tries(Osd& o) { return o.recovery_turns_.tries(); }
+  static size_t turns_waiting(Osd& o) { return o.recovery_turns_.waiting(); }
   static net::Msgr2Server& server(Osd& o) { return *o.server_; }
+  static rt::Task<void> purge(Osd& o, int64_t pool) { return o.purge_pool(pool); }
+  static rt::Task<int> store_full(Osd& o, epoch_t e, ceph::bufferlist b) { return o.store_full(nullptr, e, std::move(b)); }
+  static bool stores_our_maps(Osd& o) { return o.builder_.checking(); }
   static void message(Osd& o, std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
     o.handle_message(std::move(c), std::move(m));
   }
@@ -127,11 +147,11 @@ class RemovalTest : public ::testing::Test {
   }
   rt::Task<void> serve(OsdConfig cfg, std::function<rt::Task<void>()> f) {
     if (configure) configure(cfg);
-    OsdShared shared(g_ctx.get(), cfg, 1);
-    shared.mon = std::make_unique<MonSession>(g_ctx.get(), 0, cfg.public_addrs, r,
-                                              [](ceph::ref_t<Message>) {});
-    auto o = std::make_unique<Osd>(shared, 0, r);
-    shared.shards[0] = o.get();
+    auto shared = std::make_unique<OsdShared>(g_ctx.get(), cfg, 1);
+    shared->mon = std::make_unique<MonSession>(g_ctx.get(), 0, cfg.public_addrs, r,
+                                               [](ceph::ref_t<Message>) {});
+    auto o = std::make_unique<Osd>(*shared, 0, r);
+    shared->shards[0] = o.get();
     osd = o.get();
     std::string err;
     const int m = co_await osd->mount(&err);
@@ -141,9 +161,11 @@ class RemovalTest : public ::testing::Test {
       OsdTest::apply(*osd, map);
       co_await f();
       co_await osd->stop();
-      co_await r.sleep_for(50ms);
+      co_await r.sleep_for(150ms);  // (what waits for room looks every 50 ms)
     }
-    o.reset();
+    // Its timers are still there (a try to connect to a peer sleeps for up to 1 s, and then
+    // looks at its OSD): as in nvosd-osd, it goes once the reactor has stopped.
+    gone.emplace_back(std::move(shared), std::move(o));
   }
   static entity_addrvec_t address(int o) {  // nobody listens there
     entity_addr_t a;
@@ -204,8 +226,8 @@ class RemovalTest : public ::testing::Test {
                pg_query_t(pg_query_t::INFO, shard_id_t::NO_SHARD, shard_id_t::NO_SHARD, history(now()), now()),
                now()));
   }
-  rt::Task<bool> until(std::function<bool()> f) {
-    const auto end = rt::Clock::now() + 5s;
+  rt::Task<bool> until(std::function<bool()> f, rt::Clock::duration limit = 5s) {
+    const auto end = rt::Clock::now() + limit;
     while (!f() && rt::Clock::now() < end) co_await r.yield_idle(0ms);
     co_return f();
   }
@@ -270,6 +292,7 @@ class RemovalTest : public ::testing::Test {
   std::function<void(OsdConfig&)> configure;
   TempFile file;
   rt::Reactor r;
+  std::vector<std::pair<std::unique_ptr<OsdShared>, std::unique_ptr<Osd>>> gone;
   std::shared_ptr<OSDMap> map;
   spg_t pg;
   Osd* osd = nullptr;
@@ -484,6 +507,10 @@ TEST_F(RemovalTest, AClientsOnlyOpGoesToTheOtherCoreAtOnce) {
       start.set_value();
       EXPECT_TRUE(co_await until([&] { return done.load(); }));
       thread.join();
+      // o1 has asked o0 for a map. That runs here, before what is posted now: o0 must be there.
+      bool asked = false;
+      r.post([&] { asked = true; });
+      EXPECT_TRUE(co_await until([&] { return asked; }));
     }
     EXPECT_EQ(order, "a0b1c2");
   });
@@ -799,6 +826,137 @@ TEST_P(RemovalFullTest, GoesThrough) {
   g_ctx->_conf.set_val_or_die("osd_target_transaction_size", "30");
 }
 
+// What is left of a deleted pool fills the store to the brim, as with a build that let it:
+// it goes at the start, which nobody else could make room for. Another pool's objects stay.
+class PurgeFullTest : public RemovalTest, public ::testing::WithParamInterface<std::pair<int, int>> {};
+INSTANTIATE_TEST_SUITE_P(BatchAndLargest, PurgeFullTest,
+                         ::testing::Values(std::pair(30, 256 << 10), std::pair(1000, 256 << 10), std::pair(30, 4096),
+                                           std::pair(1000, 4096)));
+TEST_P(PurgeFullTest, GoesThrough) {
+  g_ctx->_conf.set_val_or_die("osd_target_transaction_size", std::to_string(GetParam().first));
+  run([&]() -> rt::Task<void> {
+    auto& s = osd->store();
+    const int64_t gone_pool = 77;
+    auto name = [](int n, int64_t pool) {
+      return hobject_t(object_t("o" + std::to_string(n)), "", CEPH_NOSNAP, n * 7919 * 65537u, pool, "");
+    };
+    int n = 0, others = 0;
+    for (; others < 20; ++others) {
+      store::Txn t;
+      t.touch(ghobject_t(name(others, others % 2 ? gone_pool - 1 : gone_pool + 1)));
+      EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+    }
+    for (int size : {256 << 10, 32 << 10, 4096, 100})
+      for (; size <= GetParam().second; ++n) {
+        ceph::bufferlist v;
+        v.append(std::string(size, 'v'));
+        store::Txn t;
+        if (n % 2) t.write(ghobject_t(name(n, gone_pool)), 0, v);
+        else t.omap_setkeys(ghobject_t(name(n, gone_pool)), {{"k", v}});
+        if (co_await s.commit(std::move(t)) != 0) break;
+      }
+    EXPECT_GT(s.fullness(), 0.97);
+    co_await OsdTest::purge(*osd, gone_pool);
+    int left = 0, kept = 0;
+    hobject_t next;
+    for (auto& o : s.list_range(hobject_t(), hobject_t::get_max(), 1000000, &next)) {
+      left += o.pool == gone_pool;
+      kept += o.pool == gone_pool - 1 || o.pool == gone_pool + 1;
+    }
+    EXPECT_EQ(left, 0) << "of " << n;
+    EXPECT_EQ(kept, others);
+    EXPECT_LT(s.fullness(), 0.3);
+  });
+  g_ctx->_conf.set_val_or_die("osd_target_transaction_size", "30");
+}
+
+// Commits find no room although it looked as if there were: fewer at once, down to one. If not
+// even one goes, again later, until there is room; or the OSD stops, or the store fails.
+struct RefusingStore {
+  store::Store& s;
+  std::function<int(size_t)> refuses;  // of so many objects: 0 or -errno
+  std::vector<size_t> tried = {};
+  size_t listed = 0;
+  bool has_room(const store::Need& n) const { return s.has_room(n); }
+  rt::Task<std::vector<hobject_t>> list(hobject_t b, hobject_t e, uint32_t max, hobject_t* next) {
+    auto v = co_await s.list(b, e, max, next);
+    listed = v.size();
+    co_return v;
+  }
+  rt::Task<int> commit(store::Txn t) {
+    tried.push_back(listed);
+    if (int r = refuses(listed); r < 0) co_return r;
+    co_return co_await s.commit(std::move(t));
+  }
+};
+TEST_F(RemovalTest, APurgeWithoutRoom) {
+  run([&]() -> rt::Task<void> {
+    auto& s = osd->store();
+    const hobject_t begin(object_t(), "", 0, 0, 77, ""), end(object_t(), "", 0, 0, 78, "");
+    auto make = [&](int n) -> rt::Task<void> {
+      store::Txn t;
+      for (int i = 0; i < n; ++i)
+        t.touch(ghobject_t(hobject_t(object_t("o" + std::to_string(i)), "", CEPH_NOSNAP, i * 7919, 77, "")));
+      EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+    };
+    int slept = 0, said = 0;
+    bool stop = false;
+    Purge how;
+    how.most = 8;
+    how.stopping = [&] { return stop; };
+    how.sleep = [&](std::chrono::milliseconds d) -> rt::Task<void> {
+      EXPECT_EQ(d, how.pause);
+      ++slept;
+      co_return;
+    };
+    how.say = [&](const std::string&) { ++said; };
+    using Sizes = std::vector<size_t>;
+    uint64_t removed = 0;
+    {  // nothing to do
+      RefusingStore none{s, [](size_t) { return -EIO; }};
+      EXPECT_EQ(co_await purge(none, begin, end, how, &removed), 0);
+      EXPECT_EQ(none.tried, Sizes());
+    }
+    {  // room for 3 at most, then for all: it takes more again
+      co_await make(20);
+      int n = 0;
+      RefusingStore some{s, [&](size_t k) { return ++n < 5 && k > 3 ? -ENOSPC : 0; }};
+      EXPECT_EQ(co_await purge(some, begin, end, how, &removed), 0);
+      EXPECT_EQ(some.tried, (Sizes{8, 4, 2, 4, 2, 4, 8, 4}));
+      EXPECT_EQ(removed, 20u);
+      EXPECT_EQ(slept, 0);
+      EXPECT_EQ(said, 0);
+    }
+    {  // not even for one, for a while: said once
+      co_await make(3);
+      removed = 0;
+      RefusingStore late{s, [&](size_t) { return slept < 5 ? -ENOSPC : 0; }};
+      EXPECT_EQ(co_await purge(late, begin, end, how, &removed), 0);
+      EXPECT_EQ(removed, 3u);
+      EXPECT_EQ(slept, 5);
+      EXPECT_EQ(said, 1);
+    }
+    {  // the OSD stops meanwhile
+      co_await make(3);
+      removed = 0;
+      how.sleep = [&](std::chrono::milliseconds) -> rt::Task<void> {
+        stop = true;
+        co_return;
+      };
+      RefusingStore never{s, [](size_t) { return -ENOSPC; }};
+      EXPECT_EQ(co_await purge(never, begin, end, how, &removed), 0);
+      EXPECT_EQ(never.tried, (Sizes{3, 1}));
+      EXPECT_EQ(removed, 0u);
+      stop = false;
+    }
+    {  // another error ends it
+      RefusingStore broken{s, [](size_t) { return -EIO; }};
+      EXPECT_EQ(co_await purge(broken, begin, end, how, &removed), -EIO);
+      EXPECT_EQ(broken.tried, (Sizes{3}));
+    }
+  });
+}
+
 // With osd_debug_no_purge_strays nobody is told anything, however often it says
 // that it has a copy. Without it, from the next time that the PG gets clean.
 TEST_F(RemovalTest, NoOrderIfStraysAreToStay) {
@@ -859,8 +1017,13 @@ class LogRoomTest : public RemovalTest {
       }
     co_return n;
   }
+  static hobject_t logged(epoch_t e, int i, spg_t pg) {
+    const std::string name = std::to_string(e) + "_" + std::to_string(i) + "_";
+    return hobject_t(object_t(name + std::string(2048 - name.size(), 'n')), "", CEPH_NOSNAP, pg.ps(), pg.pool(), "");
+  }
   // osd.1, the primary, starts our backfill from nothing: with its log.
-  void log_from_primary(int entries) {
+  void log_from_primary(int entries) { log_from_primary(entries, pg); }
+  void log_from_primary(int entries, spg_t pg) {
     pg_info_t info(pg);
     info.history = history(now());
     info.history.last_epoch_started = info.last_epoch_started = 1;
@@ -868,8 +1031,7 @@ class LogRoomTest : public RemovalTest {
     info.set_last_backfill(hobject_t());
     auto m = ceph::make_message<MOSDPGLog>(shard_id_t::NO_SHARD, shard_id_t::NO_SHARD, now(), info, now());
     for (int i = 1; i <= entries; ++i) {
-      const std::string name = std::to_string(now()) + "_" + std::to_string(i) + "_";
-      const hobject_t o(object_t(name + std::string(2048 - name.size(), 'n')), "", CEPH_NOSNAP, pg.ps(), pg.pool(), "");
+      const hobject_t o = logged(now(), i, pg);
       m->log.log.push_back(pg_log_entry_t(pg_log_entry_t::MODIFY, o, eversion_t(now(), i), eversion_t(), i,
                                           osd_reqid_t(entity_name_t::CLIENT(1), 0, i), utime_t(), 0));
     }
@@ -939,6 +1101,52 @@ TEST_F(LogRoomTest, ANewIntervalEndsTheRemoval) {
     EXPECT_FALSE(removing()) << state();
     EXPECT_EQ(entries_in_memory(), 1000u);
     EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 1000; })) << entries_on_disk() << " " << state();
+  });
+}
+
+// #166: a log waits, and then there is room for it. A full osdmap that is due just then is put
+// off: the log has 2 minutes, the map can go in at any time.
+TEST_F(LogRoomTest, AFullMapLeavesALogItsRoom) {
+  run([&]() -> rt::Task<void> {
+    change_and_apply({1, 0}, 1);
+    log_from_primary(50);
+    EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 50; })) << state();
+    const int n = co_await fill();
+    change_and_apply({1}, 1);
+    change_and_apply({1, 0}, 1);
+    log_from_primary(1000);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::log_waits(*osd); })) << state();
+    EXPECT_TRUE(OsdTest::stores_our_maps(*osd));
+    // Room comes, 1 MiB at a time, and each time a map is due that is larger than that.
+    ceph::bufferlist map;
+    map.append(std::string(3 << 20, 'm'));
+    int stored = 0, waited = 0;
+    epoch_t e = 1000;
+    for (int i = 0; i < n && entries_on_disk() != 1000; ++i) {
+      store::Txn t;
+      t.remove(ghobject_t(mine(i)));
+      EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+      co_await osd->store().checkpoint();
+      if (OsdTest::log_waits(*osd)) {
+        ++waited;
+        const int r = co_await OsdTest::store_full(*osd, ++e, map);
+        EXPECT_GE(r, 0);
+        stored += r;
+      }
+      co_await r.sleep_for(120ms);
+    }
+    EXPECT_GT(waited, 1) << "this tests nothing";
+    EXPECT_EQ(stored, 0) << "maps took the room that the log waits for";
+    EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 1000; }, 20s)) << entries_on_disk() << " " << state();
+    EXPECT_TRUE(co_await until([&] { return !OsdTest::log_waits(*osd); }));
+    // The next time it goes in.
+    for (int i = 0; i < n; ++i) {
+      store::Txn t;
+      t.remove(ghobject_t(mine(i)));
+      EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+    }
+    co_await osd->store().checkpoint();
+    EXPECT_EQ(co_await OsdTest::store_full(*osd, ++e, map), 1);
   });
 }
 
@@ -1043,9 +1251,14 @@ TEST_F(LogRoomTest, OnAStoreThatClientsHaveFilled) {
   constexpr int log_entries = 1400;
   store_size = 256 << 20;
   run([&]() -> rt::Task<void> {
-    change_and_apply({1, 0}, 1);
+    const spg_t other(pg_t(1, pg.pool()));  // whose primary has the shares
+    change_and_apply({1, 0}, 1, [&](OSDMap::Incremental& i) {
+      i.new_pg_upmap[other.pgid] = {2, 0};
+      i.new_primary_temp[other.pgid] = 2;
+    });
+    log_from_primary(5, other);
     log_from_primary(50);
-    EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 50; })) << state();
+    EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 50 && osd->find_pg(other); })) << state();
     int32_t got = 0;
     for (int n = 0;; ++n) {
       store::Txn t;
@@ -1053,7 +1266,7 @@ TEST_F(LogRoomTest, OnAStoreThatClientsHaveFilled) {
       v.append(std::string(1 << 20, 'v'));
       t.write(ghobject_t(mine(n)), 0, v);
       store::Need need = co_await osd->store().need(t);
-      got = std::max(got, OsdTest::room_result(*osd, pg));  // (the last share is what it goes by)
+      got = std::max(got, OsdTest::room_result(*osd, other));  // (the last share is what it goes by)
       if (co_await osd->store().admit(beside(need, OsdTest::leave_free(*osd))) != 0) break;
       EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
     }
@@ -1064,7 +1277,7 @@ TEST_F(LogRoomTest, OnAStoreThatClientsHaveFilled) {
     const auto t0 = rt::Clock::now();
     log_from_primary(log_entries);
     EXPECT_TRUE(co_await until([&] { return OsdTest::log_waits(*osd); })) << state() << " " << entries_on_disk();
-    EXPECT_EQ(OsdTest::room_result(*osd, pg), 1) << "a new share, which keeps the log out";
+    EXPECT_EQ(OsdTest::room_result(*osd, other), 1) << "a new share, which keeps the log out";
     EXPECT_GT(OsdTest::promised(*osd), 0u) << "forgot what may be on its way";
     bool full = false;
     while (OsdTest::log_waits(*osd) && rt::Clock::now() - t0 < 20s) {
@@ -1075,6 +1288,630 @@ TEST_F(LogRoomTest, OnAStoreThatClientsHaveFilled) {
     EXPECT_LT(rt::Clock::now() - t0, 8s);
     EXPECT_TRUE(co_await until([&] { return entries_on_disk() == size_t(log_entries); })) << entries_on_disk();
     EXPECT_FALSE(full);
+  });
+}
+
+// A log waits: the primaries of the core's other PGs hear at once that it is full, also one that
+// has written nothing for long and would send a write by an old share. Once, not for each log. And
+// (kBackfill) that of a PG whose backfill target we are: up, not acting, and it sends its writes here.
+class TellsTest : public LogRoomTest, public ::testing::WithParamInterface<bool> {};
+INSTANTIATE_TEST_SUITE_P(Backfill, TellsTest, ::testing::Bool());
+TEST_P(TellsTest, ALogThatWaitsTellsThePrimaries) {
+  const bool backfill = GetParam();
+  run([&]() -> rt::Task<void> {
+    // (The pool has three PGs: the last is our own, or the one that is backfilled.)
+    const spg_t other(pg_t(1, pg.pool())), third(pg_t(2, pg.pool()));
+    change_and_apply({1, 0}, 1, [&](OSDMap::Incremental& i) {
+      i.new_pg_upmap[other.pgid] = {2, 0};
+      i.new_primary_temp[other.pgid] = 2;
+      i.new_pg_upmap[third.pgid] = {0, 2};
+      i.new_primary_temp[third.pgid] = backfill ? 2 : 0;
+      if (backfill) i.new_pg_temp[third.pgid] = mempool::osdmap::vector<int32_t>{2};
+    });
+    log_from_primary(5, other);
+    if (backfill) {
+      log_from_primary(5, third);
+      const bool there = co_await until([&] { return osd->find_pg(third) != nullptr; });
+      EXPECT_TRUE(there);
+      if (!there) co_return;
+      const auto& ps = osd->find_pg(third)->ps();
+      EXPECT_TRUE(ps.is_up(pg_shard_t(0)) && !ps.is_acting(pg_shard_t(0))) << "this tests nothing";
+    }
+    log_from_primary(50);
+    EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 50 && osd->find_pg(other); })) << state();
+    EXPECT_GT(OsdTest::room_result(*osd, other), 1);
+    co_await fill();
+    co_await r.sleep_for(50ms);
+    change_and_apply({1}, 1);
+    change_and_apply({1, 0}, 1);
+    co_await r.sleep_for(50ms);
+    const size_t before = sent_to(2);
+    log_from_primary(1000);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::log_waits(*osd); })) << state();
+    EXPECT_TRUE(co_await until([&] { return sent_to(2) >= before + 1 + backfill; })) << "it would send its write";
+    co_await r.sleep_for(300ms);  // (tried again meanwhile)
+    EXPECT_EQ(sent_to(2), before + 1 + backfill);
+    EXPECT_EQ(OsdTest::room_result(*osd, other), 1);
+  });
+}
+
+// What a primary is told, and that a PG log is why it is so little: while one is written, and while
+// one waits. Not without one, also if there is no room.
+TEST_F(LogRoomTest, SaysThatALogTakesTheRoom) {
+  store_size = 256 << 20;
+  run([&]() -> rt::Task<void> {
+    change_and_apply({1, 0}, 1);
+    log_from_primary(50);
+    EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 50; })) << state();
+    struct Told {
+      uint64_t room = 0;
+      bool log = false;
+    };
+    auto told = [&] {
+      auto q = ceph::make_message<MOSDRepOp>(osd_reqid_t(), pg_shard_t(1), pg, hobject_t(), CEPH_OSD_FLAG_ONDISK, now(),
+                                             now(), 0, eversion_t());
+      auto m = ceph::make_message<MOSDRepOpReply>(q.get(), pg_shard_t(0), 0, now(), now(), CEPH_OSD_FLAG_ONDISK);
+      osd->find_pg(pg)->set_room(*m);
+      EXPECT_TRUE(m->ack_type & CEPH_OSD_FLAG_ONDISK);
+      Told t;
+      EXPECT_TRUE(room_from_result(m->result, &t.room));
+      t.log = m->ack_type & net::kRepBehindLog;
+      return t;
+    };
+    co_await r.sleep_for(10ms);  // (the end of a log counts for a moment, also with room)
+    const Told usual = told();
+    EXPECT_GT(usual.room, kPeerWrite);
+    EXPECT_FALSE(usual.log);
+    {
+      store::Store::StagedLeft log(osd->store());
+      log.set(40 << 20);
+      EXPECT_LT(told().room, usual.room);
+      EXPECT_GT(told().room, 0u);
+      EXPECT_TRUE(told().log);
+      log.set(250 << 20);
+      EXPECT_EQ(told().room, 0u);
+      EXPECT_TRUE(told().log);
+    }
+    co_await r.sleep_for(10ms);
+    EXPECT_FALSE(told().log);
+    const int n = co_await fill();
+    EXPECT_EQ(told().room, 0u);
+    EXPECT_FALSE(told().log) << "full, and not for a log";
+    change_and_apply({1}, 1);
+    change_and_apply({1, 0}, 1);
+    // Room again, but the log waits for more.
+    for (int i = 0; i < n && told().room < 1 << 20; ++i) {
+      store::Txn t;
+      t.remove(ghobject_t(mine(i)));
+      EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+    }
+    EXPECT_GT(told().room, 0u);
+    co_await r.sleep_for(50ms);
+    EXPECT_FALSE(told().log);
+    log_from_primary(14000);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::log_waits(*osd); })) << state();
+    EXPECT_EQ(told().room, 0u);
+    EXPECT_TRUE(told().log);
+  });
+}
+
+// A log goes in on a store that is some 95 % full, and until the next checkpoint the store looks
+// full. A write that gets an answer (FULL_FORCE) comes right then, and another one has waited
+// for the log at a primary whose replica we are: neither gets ENOSPC. That has an end by itself.
+// (One transaction: a log that takes several goes in only with more room than that, or waits.)
+TEST_F(LogRoomTest, AfterALogNoWriteIsRefused) {
+  constexpr int entries = 1500, removed = 11;
+  store_size = 256 << 20;
+  log_size = 64 << 20;
+  run([&]() -> rt::Task<void> {
+    spg_t other(pg_t(1, pg.pool()));
+    change_and_apply({1, 0}, 1, [&](OSDMap::Incremental& i) {
+      i.new_pg_upmap[other.pgid] = {0};
+      i.new_primary_temp[other.pgid] = 0;
+    });
+    OsdTest::event(*osd, other, std::make_shared<PGPeeringEvent>(
+                                    now(), now(), NullEvt(), true,
+                                    new PGCreateInfo(other, now(), history(now()), PastIntervals(), false)));
+    log_from_primary(entries);
+    EXPECT_TRUE(co_await until([&] {
+      return entries_on_disk() == size_t(entries) && osd->find_pg(other) && osd->find_pg(other)->ps().is_active();
+    }));
+    const int n = co_await fill();
+    for (int i = 0; i < std::min(n, removed); ++i) {
+      store::Txn t;
+      t.remove(ghobject_t(mine(i)));
+      EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+    }
+    co_await osd->store().checkpoint();
+    change_and_apply({1}, 1);
+    change_and_apply({1, 0}, 1);
+    co_await r.sleep_for(50ms);
+    co_await osd->store().checkpoint();
+    const double before = osd->store().fullness();
+    // What the primary hears, each time it asks.
+    PeerRoom<int> at_primary;
+    auto hears = [&] {
+      auto q = ceph::make_message<MOSDRepOp>(osd_reqid_t(), pg_shard_t(1), pg, hobject_t(), CEPH_OSD_FLAG_ONDISK, now(),
+                                             now(), 0, eversion_t());
+      auto m = ceph::make_message<MOSDRepOpReply>(q.get(), pg_shard_t(0), 0, now(), now(), CEPH_OSD_FLAG_ONDISK);
+      osd->find_pg(pg)->set_room(*m);
+      const auto t = rt::Clock::now();
+      at_primary.told(1, m->result, t, m->ack_type & net::kRepBehindLog);
+      return at_primary.check(1, 8192, false, false, t, 1s);
+    };
+    auto newest = [&] {  // the new log is in: its names have this epoch
+      auto on = osd->store().lookup(ghobject_t(pg.make_pgmeta_oid()));
+      ceph::bufferlist b;
+      return on && osd->store().omap_get(*on, eversion_t(now(), entries).get_key_name(), &b);
+    };
+    log_from_primary(entries);
+    bool waited = false;
+    for (const auto t0 = rt::Clock::now(); !newest() && !waited && rt::Clock::now() - t0 < 10s;) {
+      waited = OsdTest::log_waits(*osd);
+      co_await r.sleep_for(200us);
+    }
+    const double after = osd->store().fullness();
+    std::cerr << removed << " removed: " << before << " full, then " << after << (waited ? ", the log waits" : "") << "\n";
+    EXPECT_FALSE(waited);
+    EXPECT_LT(before, 0.97);
+    EXPECT_GE(after, 0.97) << "this tests nothing";
+    auto conn = client();
+    auto m = ceph::make_message<MOSDOp>(0, 1, hobject_t(object_t("w"), "", CEPH_NOSNAP, 1, pg.pool(), ""), other, now(),
+                                        CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_FULL_FORCE, 0);
+    m->ops.resize(1);
+    m->ops[0].op.op = CEPH_OSD_OP_WRITEFULL;
+    m->ops[0].op.extent.length = 4096;
+    m->ops[0].indata.append(std::string(4096, 'w'));
+    OsdTest::op(*osd, conn, std::move(m));
+    using Go = PeerRoom<int>::Go;
+    Go go = hears();
+    const auto t0 = rt::Clock::now();
+    while (go == Go::kBehindLog && rt::Clock::now() - t0 < 10s) {
+      co_await r.sleep_for(1ms);
+      go = hears();
+    }
+    EXPECT_EQ(go, Go::kYes) << "refused for the log";
+    EXPECT_LT(rt::Clock::now() - t0, 3s);
+    EXPECT_TRUE(co_await until([&] { return osd->stats().ops == 1; }, 5s));
+    EXPECT_TRUE(osd->store().lookup(ghobject_t(hobject_t(object_t("w"), "", CEPH_NOSNAP, 1, pg.pool(), "")))) << "refused";
+    EXPECT_TRUE(co_await until([&] { return !osd->store().log_settles(); }, 3s)) << "for ever";
+    conn.reset();
+  });
+}
+
+// A log leaves room for the one write that each idle primary may still send. (staged_test has
+// what comes of it.) Until that hears "full", or its interval is over.
+TEST_F(LogRoomTest, ALogLeavesRoomForIdlePrimaries) {
+  run([&]() -> rt::Task<void> {
+    const spg_t other(pg_t(1, pg.pool()));
+    auto on = [&](std::vector<int> osds) {
+      return [&, osds](OSDMap::Incremental& i) {
+        i.new_pg_upmap[other.pgid] = mempool::osdmap::vector<int32_t>(osds.begin(), osds.end());
+        i.new_primary_temp[other.pgid] = osds[0];
+      };
+    };
+    change_and_apply({1, 0}, 1, on({2, 0}));
+    log_from_primary(5, other);
+    EXPECT_TRUE(co_await until([&] { return osd->find_pg(other); }));
+    EXPECT_EQ(OsdTest::log_leaves(*osd), 0u);
+    EXPECT_GT(OsdTest::room_result(*osd, other), 1);
+    co_await r.sleep_for(5500ms);
+    EXPECT_EQ(OsdTest::promised(*osd), 0u);
+    EXPECT_EQ(OsdTest::log_leaves(*osd), kPeerWrite);
+    change_and_apply({1, 0}, 1);  // (another map, the same interval)
+    EXPECT_EQ(OsdTest::log_leaves(*osd), kPeerWrite);
+    change_and_apply({1, 0}, 1, on({1, 0}));
+    EXPECT_EQ(OsdTest::log_leaves(*osd), 0u);
+  });
+}
+
+// Recovery for clients that wait takes turns (held.h), and PG logs wait for room. We are the
+// primary, and osd.1 has objects that we miss. It never answers, so tries to recover them hang.
+class TurnsTest : public LogRoomTest {
+ protected:
+  // (Else osd.1 would be the primary: it has more than 100 objects that we miss.)
+  void SetUp() override { g_ctx->_conf.set_val_or_die("osd_force_auth_primary_missing_objects", "100000"); }
+  void TearDown() override { g_ctx->_conf.rm_val("osd_force_auth_primary_missing_objects"); }
+  void both_ours(spg_t other) {
+    change_and_apply({0, 1}, 0, [&](OSDMap::Incremental& i) {
+      auto* p = i.get_new_pool(pg.pool(), map->get_pg_pool(pg.pool()));
+      p->size = p->min_size = 2;  // (else we would be left out: "async recovery")
+      p->last_change = i.epoch;
+      i.new_pg_upmap[other.pgid] = {0, 1};
+      i.new_primary_temp[other.pgid] = 0;
+    });
+  }
+  // osd.1 has a log of so many entries, and we get it. When we have it on the disk, the PG is active.
+  rt::Task<void> peer(spg_t pg, int entries) {
+    pg_info_t info(pg);
+    info.history = history(now());
+    info.history.last_epoch_started = info.last_epoch_started = now() - 1;
+    const epoch_t e = at[pg] = now();
+    info.last_update = info.last_complete = eversion_t(e, entries);
+    const pg_notify_t n(shard_id_t::NO_SHARD, shard_id_t::NO_SHARD, now(), now(), info, PastIntervals(), PG_FEATURE_CLASSIC_ALL);
+    OsdTest::event(*osd, pg, std::make_shared<PGPeeringEvent>(
+                                 now(), now(), MNotifyRec(pg, pg_shard_t(1), n, CEPH_FEATURES_ALL), true,
+                                 new PGCreateInfo(pg, now(), history(now()), PastIntervals(), false)));
+    auto in = [this, pg] { return std::string(osd->find_pg(pg) ? osd->find_pg(pg)->ps().get_current_state() : ""); };
+    EXPECT_TRUE(co_await until([&] { return in().ends_with("GetLog"); })) << in();
+    auto m = ceph::make_message<MOSDPGLog>(shard_id_t::NO_SHARD, shard_id_t::NO_SHARD, now(), info, now());
+    for (int i = 1; i <= entries; ++i)
+      m->log.log.push_back(pg_log_entry_t(pg_log_entry_t::MODIFY, logged(e, i, pg), eversion_t(e, i), eversion_t(), i,
+                                          osd_reqid_t(entity_name_t::CLIENT(1), 0, i), utime_t(), 0));
+    m->log.head = info.last_update;
+    OsdTest::event(*osd, pg, std::make_shared<PGPeeringEvent>(now(), now(), MLogRec(pg_shard_t(1), m.get())));
+    EXPECT_TRUE(co_await until([&] { return in().find("/Active") != std::string::npos; })) << in();
+    // osd.1 has it on its disk.
+    OsdTest::event(*osd, pg, std::make_shared<PGPeeringEvent>(now(), now(), MInfoRec(pg_shard_t(1), info, now())));
+  }
+  bool active(spg_t pg) { return osd->find_pg(pg) && osd->find_pg(pg)->ps().is_active(); }
+  void ask(spg_t pg, int from, int to) {
+    if (!conn) conn = client();
+    for (int i = from; i <= to; ++i) {
+      auto m = ceph::make_message<MOSDOp>(0, ++tid, logged(at[pg], i, pg), pg, now(), CEPH_OSD_FLAG_READ, 0);
+      m->ops.resize(1);
+      m->ops[0].op.op = CEPH_OSD_OP_STAT;
+      OsdTest::op(*osd, conn, std::move(m));
+    }
+  }
+  rt::Task<void> unfill(int n) {
+    for (int i = 0; i < n; ++i) {
+      store::Txn t;
+      t.remove(ghobject_t(mine(i)));
+      EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+    }
+  }
+  std::map<spg_t, epoch_t> at;
+  std::shared_ptr<net::Msgr2Conn> conn;
+  int tid = 0;
+};
+
+// A new interval brings a log that finds no room. The tries of the one before give back their
+// turns, none begins in a PG whose log waits, and they begin again once it is in.
+TEST_F(TurnsTest, NoneInThePgWhoseLogWaits) {
+  run([&]() -> rt::Task<void> {
+    both_ours(spg_t(pg_t(1, pg.pool())));
+    co_await peer(pg, 60);
+    EXPECT_TRUE(co_await until([&] { return active(pg); })) << state();
+    ask(pg, 1, 50);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::tries(*osd) == 8; })) << OsdTest::tries(*osd);
+    EXPECT_GT(OsdTest::turns_waiting(*osd), 30u);
+
+    const int n = co_await fill();
+    change_and_apply({1}, 1);
+    change_and_apply({0, 1}, 0);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::tries(*osd) == 0; })) << OsdTest::tries(*osd) << " hang on";
+    co_await peer(pg, 1000);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::log_waits(*osd); })) << state();
+    ask(pg, 100, 140);
+    for (int i = 0; i < 50 && !OsdTest::tries(*osd) && !active(pg); ++i) co_await r.sleep_for(10ms);
+    EXPECT_FALSE(active(pg)) << state();
+    EXPECT_EQ(OsdTest::tries(*osd), 0u) << "a turn, in a PG that is not active";
+    EXPECT_TRUE(OsdTest::log_waits(*osd));
+
+    co_await unfill(n);  // (tried again 5 s after it was refused)
+    EXPECT_TRUE(co_await until([&] { return !OsdTest::log_waits(*osd) && active(pg); }, 15s)) << state();
+    EXPECT_TRUE(co_await until([&] { return OsdTest::tries(*osd) == 8; })) << OsdTest::tries(*osd);
+    change_and_apply({1}, 1);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::tries(*osd) == 0 && OsdTest::turns_waiting(*osd) == 0; }));
+    conn.reset();
+  });
+}
+
+// We are the primary, and osd.1 says that a PG log makes its room small, or nothing. No write gets
+// ENOSPC for that: not a large one, nor one whose client gets an answer (the MDS's, with
+// FULL_FORCE, and exec(), which is sent as a read). They go once there is room. Without a log
+// they are refused at once, and with one after some time.
+enum class Sent { kLarge, kForced, kExec, kUsual };
+class BehindLogTest : public TurnsTest, public ::testing::WithParamInterface<Sent> {
+ protected:
+  // osd.1 says how much room it has.
+  void tell(uint64_t room, bool log) {
+    auto q = ceph::make_message<MOSDRepOp>(osd_reqid_t(), pg_shard_t(0), pg, hobject_t(), CEPH_OSD_FLAG_ONDISK, now(),
+                                           now(), 0, eversion_t());
+    auto m = ceph::make_message<MOSDRepOpReply>(q.get(), pg_shard_t(1), 0, now(), now(),
+                                                CEPH_OSD_FLAG_ONDISK | (log ? net::kRepBehindLog : 0));
+    m->result = room_to_result(room);
+    osd->find_pg(pg)->handle_repop_reply(m);
+  }
+  hobject_t object(const std::string& name) { return hobject_t(object_t(name), "", CEPH_NOSNAP, pg.ps(), pg.pool(), ""); }
+  void send(const std::string& name) {
+    if (!conn) conn = client();
+    const unsigned flags = GetParam() == Sent::kLarge || GetParam() == Sent::kUsual ? CEPH_OSD_FLAG_WRITE
+                           : GetParam() == Sent::kForced ? CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_FULL_FORCE
+                                                         : CEPH_OSD_FLAG_READ;
+    auto m = ceph::make_message<MOSDOp>(0, ++tid, object(name), pg, now(), flags, 0);
+    m->ops.resize(1);
+    if (GetParam() == Sent::kExec) {
+      cls_lock_lock_op lock;
+      lock.name = "l";
+      lock.type = ClsLockType::EXCLUSIVE;
+      m->ops[0].op.op = CEPH_OSD_OP_CALL;
+      m->ops[0].op.cls.class_len = m->ops[0].op.cls.method_len = 4;
+      m->ops[0].indata.append("locklock");
+      encode(lock, m->ops[0].indata);
+      m->ops[0].op.cls.indata_len = m->ops[0].indata.length() - 8;
+    } else {
+      const uint64_t size = GetParam() == Sent::kLarge ? 6 << 20 : 4096;
+      m->ops[0].op.op = CEPH_OSD_OP_WRITEFULL;
+      m->ops[0].op.extent.length = size;
+      m->ops[0].indata.append(std::string(size, 'w'));
+    }
+    OsdTest::op(*osd, conn, std::move(m));
+  }
+  bool went(const std::string& name) { return osd->store().lookup(ghobject_t(object(name))) != nullptr; }
+  // What osd.1 says while the log is there: a large write would go but for its size.
+  uint64_t little() const { return GetParam() == Sent::kLarge ? 1 << 20 : 0; }
+};
+INSTANTIATE_TEST_SUITE_P(Write, BehindLogTest, ::testing::Values(Sent::kLarge, Sent::kForced, Sent::kExec));
+class BehindLogStopTest : public BehindLogTest {};
+INSTANTIATE_TEST_SUITE_P(Write, BehindLogStopTest,
+                         ::testing::Values(Sent::kLarge, Sent::kForced, Sent::kExec, Sent::kUsual));
+TEST_P(BehindLogTest, WaitsAndGoes) {
+  store_size = 256 << 20;
+  run([&]() -> rt::Task<void> {
+    both_ours(spg_t(pg_t(1, pg.pool())));
+    co_await peer(pg, 5);
+    EXPECT_TRUE(co_await until([&] { return active(pg); })) << state();
+    // Without a log: refused, at once.
+    tell(little(), false);
+    send("refused");
+    EXPECT_TRUE(co_await until([&] { return osd->stats().ops == 1; }, 1s));
+    EXPECT_FALSE(went("refused"));
+
+    tell(little(), true);
+    send("waits");
+    for (int i = 0; i < 6; ++i) {  // (longer than an answer counts: it asks again)
+      co_await r.sleep_for(500ms);
+      tell(little(), true);
+    }
+    EXPECT_EQ(osd->stats().ops, 1u) << "refused for a log";
+    EXPECT_FALSE(went("waits"));
+    if (GetParam() == Sent::kLarge) {  // the PG's small ones pass it
+      auto m = ceph::make_message<MOSDOp>(0, ++tid, object("small"), pg, now(), CEPH_OSD_FLAG_WRITE, 0);
+      m->ops.resize(1);
+      m->ops[0].op.op = CEPH_OSD_OP_WRITEFULL;
+      m->ops[0].op.extent.length = 4096;
+      m->ops[0].indata.append(std::string(4096, 's'));
+      OsdTest::op(*osd, conn, std::move(m));
+      EXPECT_TRUE(co_await until([&] { return went("small"); }, 1s));
+      co_return;  // (it is never acked, and a large one goes alone)
+    }
+    tell(64 << 20, false);
+    EXPECT_TRUE(co_await until([&] { return went("waits"); }, 1s));
+    EXPECT_EQ(osd->stats().failsafe_drops, 0u);
+  });
+  conn.reset();
+}
+TEST_P(BehindLogTest, LargeGoesInTheEnd) {
+  if (GetParam() != Sent::kLarge) GTEST_SKIP();
+  store_size = 256 << 20;
+  run([&]() -> rt::Task<void> {
+    both_ours(spg_t(pg_t(1, pg.pool())));
+    co_await peer(pg, 5);
+    EXPECT_TRUE(co_await until([&] { return active(pg); })) << state();
+    tell(1 << 20, true);
+    send("waits");
+    co_await r.sleep_for(1s);
+    EXPECT_FALSE(went("waits"));
+    tell(64 << 20, false);
+    EXPECT_TRUE(co_await until([&] { return went("waits"); }, 1s));
+    EXPECT_EQ(osd->stats().ops + osd->stats().failsafe_drops, 0u);  // (osd.1 has not answered)
+  });
+  conn.reset();
+}
+// The OSD stops: so does what waits, or it would go on with an OSD that is no more.
+TEST_P(BehindLogStopTest, TheOsdStops) {
+  store_size = 256 << 20;
+  run([&]() -> rt::Task<void> {
+    both_ours(spg_t(pg_t(1, pg.pool())));
+    co_await peer(pg, 5);
+    EXPECT_TRUE(co_await until([&] { return active(pg); })) << state();
+    tell(little(), true);
+    send("waits");
+    co_await r.sleep_for(200ms);
+    EXPECT_GT(conn.use_count(), 1) << "this tests nothing";
+    co_await osd->stop();
+    co_await r.sleep_for(100ms);
+    EXPECT_EQ(conn.use_count(), 1);
+    EXPECT_EQ(osd->stats().ops, 0u);
+  });
+  conn.reset();
+}
+// A usual write that was a step earlier at stop(): it comes to its wait for the replica only then,
+// and nobody wakes it any more.
+TEST_F(TurnsTest, TheOsdStopsBeforeAWriteWaits) {
+  store_size = 256 << 20;
+  bool done = false;
+  run([&]() -> rt::Task<void> {
+    both_ours(spg_t(pg_t(1, pg.pool())));
+    co_await peer(pg, 5);
+    EXPECT_TRUE(co_await until([&] { return active(pg); })) << state();
+    auto q = ceph::make_message<MOSDRepOp>(osd_reqid_t(), pg_shard_t(0), pg, hobject_t(), CEPH_OSD_FLAG_ONDISK, now(),
+                                           now(), 0, eversion_t());
+    auto m = ceph::make_message<MOSDRepOpReply>(q.get(), pg_shard_t(1), 0, now(), now(), CEPH_OSD_FLAG_ONDISK);
+    m->result = room_to_result(0);
+    osd->find_pg(pg)->handle_repop_reply(m);
+    co_await osd->stop();
+    EXPECT_TRUE(osd->find_pg(pg) && active(pg)) << "this tests nothing";
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      co_await OsdTest::asks_for_room(*osd, pg, hobject_t(object_t("late"), "", CEPH_NOSNAP, pg.ps(), pg.pool(), ""));
+      done = true;
+    });
+    co_await r.sleep_for(100ms);
+    EXPECT_TRUE(done);
+  });
+}
+// The log is on our own core, and what it has written so far brings the store past the failsafe
+// ratio. Neither ENOSPC nor the full flag for that, before the write has waited.
+TEST_P(BehindLogTest, OwnStorePastTheFailsafe) {
+  store_size = 256 << 20;
+  run([&]() -> rt::Task<void> {
+    change_and_apply({0}, 0);
+    create();
+    EXPECT_TRUE(co_await until([&] { return active(pg); })) << state();
+    const int n = co_await fill();
+    EXPECT_GE(osd->store().fullness(), 0.97) << "this tests nothing";
+    auto answers = [&] { return osd->stats().ops + osd->stats().failsafe_drops; };
+    send("refused");
+    EXPECT_TRUE(co_await until([&] { return answers() == 1; }, 1s)) << "full, without a log: at once";
+    {
+      store::Store::StagedLeft log(osd->store());
+      log.set(10 << 20);
+      send("waits");
+      co_await r.sleep_for(1s);
+      EXPECT_EQ(answers(), 1u);
+      EXPECT_FALSE(went("waits"));
+      for (int i = 0; i < std::min(n, 100); ++i) {
+        store::Txn t;
+        t.remove(ghobject_t(mine(i)));
+        EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+      }
+    }
+    EXPECT_TRUE(co_await until([&] { return went("waits"); }, 3s));
+    EXPECT_FALSE(went("refused"));
+  });
+  conn.reset();
+}
+// The log waits, and does not get in: the map has osd.1 as full. ENOSPC then, not for ever.
+TEST_P(BehindLogTest, NotForEver) {
+  if (GetParam() == Sent::kLarge) GTEST_SKIP() << "that one waits for the full flag";
+  store_size = 256 << 20;
+  run([&]() -> rt::Task<void> {
+    both_ours(spg_t(pg_t(1, pg.pool())));
+    co_await peer(pg, 5);
+    EXPECT_TRUE(co_await until([&] { return active(pg); })) << state();
+    change({}, 0, [&](OSDMap::Incremental& i) { i.new_state[1] = CEPH_OSD_FULL; });
+    OsdTest::apply(*osd, map);
+    const auto t0 = rt::Clock::now();
+    tell(0, true);
+    send("waits");
+    while (osd->stats().ops == 0 && rt::Clock::now() - t0 < 15s) {
+      co_await r.sleep_for(250ms);
+      tell(0, true);
+    }
+    const double took = std::chrono::duration<double>(rt::Clock::now() - t0).count();
+    EXPECT_GT(took, 6.5);
+    EXPECT_LT(took, 9);
+    EXPECT_FALSE(went("waits"));
+  });
+  conn.reset();
+}
+
+// Another PG of the core has all the turns, and its tries hang. The log neither waits for them
+// nor ends them.
+TEST_F(TurnsTest, ThoseOfAnotherPgAndTheLog) {
+  run([&]() -> rt::Task<void> {
+    const spg_t other(pg_t(1, pg.pool()));
+    both_ours(other);
+    co_await peer(other, 60);
+    EXPECT_TRUE(co_await until([&] { return active(other); }));
+    ask(other, 1, 50);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::tries(*osd) == 8; })) << OsdTest::tries(*osd);
+    const int n = co_await fill();
+    co_await peer(pg, 1000);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::log_waits(*osd); })) << state();
+    EXPECT_GE(OsdTest::tries(*osd), 8u);
+    EXPECT_TRUE(active(other));
+    co_await unfill(n);  // (tried again 5 s after it was refused)
+    EXPECT_TRUE(co_await until([&] { return !OsdTest::log_waits(*osd) && active(pg); }, 15s)) << state();
+    EXPECT_GE(OsdTest::tries(*osd), 8u);
+    EXPECT_GT(OsdTest::turns_waiting(*osd), 0u);
+    change_and_apply({1}, 1, [&](OSDMap::Incremental& i) {
+      i.new_pg_upmap[other.pgid] = {1};
+      i.new_primary_temp[other.pgid] = 1;
+    });
+    EXPECT_TRUE(co_await until([&] { return OsdTest::tries(*osd) == 0 && OsdTest::turns_waiting(*osd) == 0; }));
+    conn.reset();
+  });
+}
+
+// A client's write to another PG of the core, while a log waits that needs more than the write
+// would leave. There is room for the write alone. It waits; it goes once there is room for both;
+// if that does not come, it is dropped until the full flag has come and gone, after 7 s. Also a
+// large one: that is not told ENOSPC, as if its size were at fault. FULL_TRY is, as it asked.
+// Several at once, two of them to one object: all go, in their order.
+enum class Ends { kIn, kNever, kNeverLarge, kNeverFullTry, kOsdStops };
+class WriteBesideLogTest : public LogRoomTest, public ::testing::WithParamInterface<Ends> {};
+INSTANTIATE_TEST_SUITE_P(TheLogIsIn, WriteBesideLogTest,
+                         ::testing::Values(Ends::kIn, Ends::kNever, Ends::kNeverLarge, Ends::kNeverFullTry, Ends::kOsdStops));
+TEST_P(WriteBesideLogTest, WaitsSoLong) {
+  const Ends ends = GetParam();
+  constexpr int kEntries = 14000;  // with 7000 the log goes in, too
+  const uint64_t size = ends == Ends::kNeverLarge ? 6 << 20 : 1 << 20;
+  store_size = 256 << 20;
+  run([&]() -> rt::Task<void> {
+    spg_t other(pg_t(1, pg.pool()));
+    change_and_apply({1, 0}, 1, [&](OSDMap::Incremental& i) {
+      i.new_pg_upmap[other.pgid] = {0};
+      i.new_primary_temp[other.pgid] = 0;
+    });
+    OsdTest::event(*osd, other, std::make_shared<PGPeeringEvent>(
+                                    now(), now(), NullEvt(), true,
+                                    new PGCreateInfo(other, now(), history(now()), PastIntervals(), false)));
+    EXPECT_TRUE(co_await until([&] { return osd->find_pg(other) && osd->find_pg(other)->ps().is_active(); }));
+    const int n = co_await fill();
+    int freed = 0;
+    auto free_one = [&]() -> rt::Task<void> {
+      store::Txn t;
+      t.remove(ghobject_t(mine(freed++)));
+      EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+    };
+    store::Need need;
+    need.blocks = size / 4096;
+    need.keys = 8;
+    const uint64_t usual = OsdTest::leave_free(*osd);
+    // (By admit(): what is removed is free only after a checkpoint, which that makes.)
+    auto room_beside = [&](uint64_t bytes) -> rt::Task<bool> {
+      const int got = co_await osd->store().admit(beside(need, bytes));
+      co_return got == 0;
+    };
+    for (bool room = false; freed < n && !room;) {
+      co_await free_one();
+      room = co_await room_beside(usual + (10 << 20));
+    }
+    co_await r.sleep_for(50ms);
+
+    log_from_primary(kEntries);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::log_waits(*osd); })) << state();
+    EXPECT_GT(OsdTest::leave_free(*osd), usual + 3 * kEntries * 2048);
+    EXPECT_TRUE(co_await room_beside(usual)) << "full without the log: this tests nothing";
+    const auto t0 = rt::Clock::now();
+    auto conn = client();
+    const unsigned writes = ends == Ends::kIn ? 6 : 1;
+    for (unsigned i = 1; i <= writes; ++i) {  // the last one to the object of the first, and shorter
+      const uint64_t bytes = i > 1 && i == writes ? 4096 : size;
+      auto m = ceph::make_message<MOSDOp>(0, i, hobject_t(object_t(i == 1 || i == writes ? "w" : "w" + std::to_string(i)), "", CEPH_NOSNAP, 1, pg.pool(), ""),
+                                          other, now(),
+                                          CEPH_OSD_FLAG_WRITE | (ends == Ends::kNeverFullTry ? CEPH_OSD_FLAG_FULL_TRY : 0), 0);
+      m->ops.resize(1);
+      m->ops[0].op.op = CEPH_OSD_OP_WRITEFULL;
+      m->ops[0].op.extent.length = bytes;
+      m->ops[0].indata.append(std::string(bytes, 'w'));
+      OsdTest::op(*osd, conn, std::move(m));
+    }
+    co_await r.sleep_for(1s);
+    EXPECT_EQ(osd->stats().ops, 0u) << "took the log's room";
+    EXPECT_EQ(osd->stats().failsafe_drops, 0u);
+    EXPECT_TRUE(OsdTest::log_waits(*osd));
+    if (ends == Ends::kIn) {
+      while (freed < n) co_await free_one();
+      EXPECT_TRUE(co_await until([&] { return osd->stats().ops == writes; }, 15s)) << osd->stats().ops;
+      EXPECT_TRUE(co_await until([&] { return !OsdTest::log_waits(*osd); }, 15s));
+      EXPECT_EQ(osd->stats().failsafe_drops, 0u);
+      const auto on = osd->store().lookup(ghobject_t(hobject_t(object_t("w"), "", CEPH_NOSNAP, 1, pg.pool(), "")));
+      EXPECT_TRUE(on);
+      if (on) { EXPECT_EQ(on->size, 4096u); }
+    } else if (ends != Ends::kOsdStops) {
+      EXPECT_TRUE(co_await until([&] { return osd->stats().ops + osd->stats().failsafe_drops; }, 15s));
+      const double took = std::chrono::duration<double>(rt::Clock::now() - t0).count();
+      EXPECT_GT(took, 6);
+      EXPECT_LT(took, 9);
+      EXPECT_EQ(osd->stats().failsafe_drops, ends == Ends::kNeverFullTry ? 0u : 1u);
+      EXPECT_FALSE(osd->store().lookup(ghobject_t(hobject_t(object_t("w"), "", CEPH_NOSNAP, 1, pg.pool(), ""))));
+      EXPECT_TRUE(OsdTest::log_waits(*osd));
+    }
+    conn.reset();
   });
 }
 

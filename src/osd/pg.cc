@@ -496,8 +496,11 @@ void PG::clear_want_pg_temp() { osd_.clear_want_pg_temp(pgid_.pgid); }
 
 void PG::publish_stats_to_osd() {
   if (!ps_.is_primary()) return;
+  const bool degraded = ps_.is_degraded();
   if (auto s = ps_.prepare_stats_for_publish(pg_stats_, object_stat_collection_t()))
     pg_stats_ = std::move(s);
+  // This is where it becomes degraded, with no new map: norebalance holds it no more.
+  if (ps_.is_degraded() != degraded) gate_.look_again();
 }
 
 void PG::on_change(ObjectStore::Transaction&) {
@@ -836,7 +839,7 @@ void PG::handle_repop_reply(ceph::ref_t<MOSDRepOpReply> m) {
   m->finish_decode();
   if (!(m->ack_type & CEPH_OSD_FLAG_ONDISK)) return;
   if (m->map_epoch >= ps_.get_info().history.same_interval_since) {
-    peer_room_.told(m->from, m->result, std::chrono::steady_clock::now());
+    peer_room_.told(m->from, m->result, std::chrono::steady_clock::now(), m->ack_type & net::kRepBehindLog);
     if (m->get_tid() == 0) wake_writes();  // the answer to ask_for_room()
   }
   if (g_lat_enabled) {
@@ -870,7 +873,7 @@ void PG::cancel_repops() {
 }
 
 PeerRoom<pg_shard_t>::Go PG::peers_have_room(const hobject_t& oid, uint64_t size, bool dropped,
-                                             uint64_t* place) {
+                                             uint64_t* place, PeerRoom<pg_shard_t>::Time::duration waited) {
   using Go = PeerRoom<pg_shard_t>::Go;
   auto go = Go::kYes;
   const auto now = std::chrono::steady_clock::now();
@@ -878,11 +881,15 @@ PeerRoom<pg_shard_t>::Go PG::peers_have_room(const hobject_t& oid, uint64_t size
   for (auto& s : ps_.get_acting_recovery_backfill()) {
     if (s == whoami_ || !should_send_op(s, oid)) continue;  // (such gets a log entry only)
     const bool full = map->exists(s.osd) && (map->get_state(s.osd) & CEPH_OSD_FULL);
-    const auto r = peer_room_.check(s, size, full, dropped, now);
+    const auto r = peer_room_.check(s, size, full, dropped, now, waited);
     if (r == Go::kNoRoom || r == Go::kTooLarge) return r;
-    if (r != Go::kWait) continue;
-    go = r;
+    if (r == Go::kYes) continue;
+    if (go != Go::kBehindLog) go = r;
     if (peer_room_.ask(s, size, full, now)) ask_for_room(s);
+  }
+  if (go == Go::kBehindLog) {
+    leave_line(std::exchange(*place, 0));
+    return go;
   }
   if (!peer_room_.first_in_line(*place)) go = Go::kWait;
   if (go == Go::kWait && *place == 0) *place = peer_room_.stand_in_line();
@@ -899,6 +906,20 @@ void PG::ask_for_room(pg_shard_t peer) {
   ObjectStore::Transaction().encode(r.txn_p, r.txn_d, ps_.get_min_peer_features());
   ceph::encode(std::vector<pg_log_entry_t>(), r.logbl);
   osd_.send_to_osd(peer.osd, make_repop(r, peer));
+}
+// A replica says unasked how much room it has: the answer to ask_for_room(), which older builds
+// take at any time as well.
+void PG::tell_room() {
+  // (Also as the target of a backfill, which is up but not acting: that gets writes, too.)
+  if (deleted_ || ps_.is_primary() || !(ps_.is_acting(whoami_) || ps_.is_up(whoami_)) || ps_.get_primary().osd < 0) return;
+  auto q = ceph::make_message<MOSDRepOp>(osd_reqid_t(), ps_.get_primary(), spg_t(pgid_.pgid, whoami_.shard), hobject_t(),
+                                         CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, get_osdmap_epoch(),
+                                         ps_.get_info().history.same_interval_since, 0, eversion_t());
+  auto r = ceph::make_message<MOSDRepOpReply>(q.get(), whoami_, 0, get_osdmap_epoch(), q->min_epoch, CEPH_OSD_FLAG_ONDISK);
+  r->set_last_complete_ondisk(ps_.get_info().last_complete);
+  set_room(*r);
+  r->set_priority(CEPH_MSG_PRIO_HIGH);
+  osd_.send_to_osd(ps_.get_primary().osd, std::move(r));
 }
 void PG::leave_line(uint64_t place) {
   if (place == 0) return;
@@ -952,14 +973,30 @@ bool PG::is_missing_anywhere(const hobject_t& oid) const {
   return false;
 }
 
+bool PG::can_trim() const {
+  if (!ps_.is_primary() || !ps_.is_active() || !ps_.is_clean()) return false;
+  if (ps_.get_pg_log().get_missing().num_missing()) return false;
+  for (auto& s : ps_.get_acting_recovery_backfill()) {
+    if (s == whoami_) continue;
+    auto it = ps_.get_peer_missing().find(s);
+    if (it != ps_.get_peer_missing().end() && it->second.num_missing()) return false;
+  }
+  return true;
+}
+
 void PG::reply_repop(const ceph::ref_t<MOSDRepOp>& m, eversion_t lc, bool client_acked) {
   auto r = ceph::make_message<MOSDRepOpReply>(
       m.get(), whoami_, 0, get_osdmap_epoch(), m->get_min_epoch(),
       CEPH_OSD_FLAG_ONDISK | (client_acked ? net::kRepAckClient : 0));
   r->set_last_complete_ondisk(lc);
-  r->result = osd_.room_result(pgid_);
+  set_room(*r);
   r->set_priority(CEPH_MSG_PRIO_HIGH);
   osd_.send_to_osd(m->get_source().num(), std::move(r));
+}
+void PG::set_room(MOSDRepOpReply& r) {
+  bool behind_log = false;
+  r.result = osd_.room_result(pgid_, &behind_log);
+  if (behind_log) r.ack_type |= net::kRepBehindLog;
 }
 
 // It is in the primary's log: our store takes it now, from its reserve if need be.

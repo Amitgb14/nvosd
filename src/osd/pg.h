@@ -32,6 +32,7 @@
 #include "messages/MOSDRepOpReply.h"
 #include "osd/backfill.h"
 #include "osd/PGPeeringEvent.h"
+#include "osd/map_flags.h"
 #include "osd/peer_room.h"
 #include "store/store.h"
 #include "osd/PeeringState.h"
@@ -167,12 +168,19 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // Before submit_write: may a write that needs so many bytes (Need::size()) go
   // to the replicas, or is one's store full? (Not for deletes: they free space.)
   // *place: of the write among those that wait, 0 at first. It leaves the line
-  // with leave_line(), in the same interval, whatever became of it.
-  PeerRoom<pg_shard_t>::Go peers_have_room(const hobject_t& oid, uint64_t size, bool dropped, uint64_t* place);
+  // with leave_line(), in the same interval, whatever became of it. waited: see PeerRoom::check();
+  // one that waits for a PG log has no place, so the PG's others pass it.
+  PeerRoom<pg_shard_t>::Go peers_have_room(const hobject_t& oid, uint64_t size, bool dropped, uint64_t* place,
+                                           PeerRoom<pg_shard_t>::Time::duration waited = {});
   void leave_line(uint64_t place);
   // The replica that said it has the least room for this PG, and how much.
   std::optional<std::pair<pg_shard_t, uint64_t>> least_room() const { return peer_room_.least(); }
+  void tell_room();  // the primary, if that is another OSD
+  void set_room(MOSDRepOpReply& r);  // what there is here for this PG's writes
   rt::Task<void> wait_for_peers();  // for an ack, a while, or until the writes are cancelled
+  void wake_writes() {
+    if (auto e = std::move(repop_acked_)) e->set();
+  }
   // How many log entries the next write trims.
   uint64_t log_to_trim() const;
   // As a backfill target: what the primary has more than we.
@@ -180,6 +188,8 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // A cluster connection to osd was reset: our repops to it may be lost.
   void resend_repops(int osd);
   bool is_missing_anywhere(const hobject_t& oid) const;
+  // Snapshots can be trimmed: we are the primary, and every OSD has every object.
+  bool can_trim() const;
   // Print the writes in flight for longer than age (once each).
   void report_slow_writes(ceph::timespan age);
 
@@ -223,6 +233,8 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // osd_deep_scrub_interval); true if one started.
   bool maybe_start_scrub(utime_t now);
   bool scrubbing() const { return scrub_active_; }
+  // Recovery or backfill waits, as the cluster's flags hold it back.
+  bool held_back() const { return gate_.waited_at(); }
   // A write to oid that has not begun must wait for the chunk being scrubbed.
   bool scrub_blocks(const hobject_t& oid) const;
   // The same for a read repair, which has the object's lock: it goes ahead if
@@ -299,7 +311,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void set_not_ready_to_merge_source(pg_t) override {}
   void set_ready_to_merge_target(eversion_t, epoch_t, epoch_t) override {}
   void set_ready_to_merge_source(eversion_t) override {}
-  void on_active_actmap() override {}
+  void on_active_actmap() override { gate_.look_again(); }
   void on_active_advmap(const OSDMapRef&) override {}
   epoch_t cluster_osdmap_trim_lower_bound() override;
   void on_backfill_reserved() override;
@@ -445,6 +457,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // when the PG goes (alive).
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
   uint64_t rec_gen_ = 0;
+  Gate gate_;  // where they wait while the cluster's flags hold them back
   bool recovery_runs_ = false;       // recovery_loop(), in this interval
   bool deferring_recovery_ = false;  // it is to stop, for want of room
   // As a backfill target: the bytes that are to come, from the reservation on.
@@ -462,7 +475,8 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   Refusals refusals_;                                 // by our peers, and by us
 
   // ---- scrub (scrub.cc)
-  rt::Task<void> scrub_loop(bool deep, bool repair);
+  rt::Task<void> scrub_loop(bool deep, bool repair, bool asked);  // asked: not a periodic one
+  bool may_scrub_now(bool deep) const;  // a periodic one
   void end_scrub_range();  // let the ops go that wait for it
   rt::Task<ScrubMap> build_scrub_map(hobject_t start, hobject_t end, bool deep);
   // version: given when only the data of our copy is bad. auth's must be at
@@ -504,9 +518,6 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   PeerRoom<pg_shard_t> peer_room_;
   std::shared_ptr<rt::Event> repop_acked_;  // or a place in the line is free
   void ask_for_room(pg_shard_t peer);
-  void wake_writes() {
-    if (auto e = std::move(repop_acked_)) e->set();
-  }
   std::string last_state_;
 };
 
