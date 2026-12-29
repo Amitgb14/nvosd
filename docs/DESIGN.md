@@ -978,7 +978,8 @@ fit.
   uncompressed, and get no error. What the operator sees:
   - `NVOSD_NO_COMPRESSION` in `ceph health detail`, a warning with a line for each OSD that
     leads PGs of the pool: the pool, its options, and the command that ends it. It goes when
-    the options do, or with `compression_mode none` (or `compression_algorithm none`). An OSD can have such a warning by any name
+    the options do, or with `compression_mode none` (or `compression_algorithm none`). Mode and
+    algorithm are taken away with `unset`, the numbers with 0. An OSD can have such a warning by any name
     (`osd_stat_t::os_alerts`); the manager's summary says only how many OSDs have it.
   - One line in the cluster log for each setting, from the primary of the pool's first PG, and
     one in the log of each OSD that leads PGs of it. Not with each map; again when the

@@ -65,7 +65,11 @@ for o in "compression_algorithm zstd" "compression_required_ratio 0.5" "compress
   set_ compression_mode unset
   set_ "$k" "$v"
   until_ 40 "$k" warned "pool '$POOL' has $k = "
-  set_ "$k" unset
+  set_ compression_mode none  # what the warning says to do
+  until_ 40 "$k, with mode none" silent
+  set_ compression_mode unset
+  until_ 40 "$k again" warned "pool '$POOL' has $k = "
+  [[ $k == compression_algorithm ]] && set_ "$k" unset || set_ "$k" 0  # (the monitors take no "unset" for numbers)
   until_ 40 "$k unset" silent
 done
 set_ compression_algorithm none
