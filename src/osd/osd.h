@@ -499,7 +499,9 @@ class Osd {
   NowAndThen no_room_said_;
   rt::Task<Room> room_for_write(spg_t spg, epoch_t interval, hobject_t oid, ObjectStore::Transaction& t,
                                 bool dropped, rt::Clock::time_point came, store::Need* need);
-  rt::Task<int> do_ops(PG& pg, MOSDOp& op, std::shared_ptr<net::Msgr2Conn> conn, WriteOut* out);
+  // pg: only until the first wait. may_write: by its ops and class methods (check_op_caps()).
+  rt::Task<int> do_ops(PG& pg, MOSDOp& op, std::shared_ptr<net::Msgr2Conn> conn, bool may_write,
+                       WriteOut* out);
 
   OsdShared& sh_;
   const unsigned shard_;

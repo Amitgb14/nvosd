@@ -103,6 +103,9 @@ struct StoreOptions {
   static constexpr uint64_t kInFlight = UINT64_MAX;
   enum class Write { kCommit, kInline, kPages, kBits, kHead };  // (all but the first: a checkpoint's)
   std::function<uint64_t(Write, uint64_t)> cut_write = {};
+  bool index_numbers = true;  // for tests: false writes headers as builds before #182 do, see Index::Root::known
+  int64_t index_number = -1;  // for tests: 0 or more: headers have this of the pages above the leaves, and as the longest key
+  uint32_t index_levels = 255;  // for tests: a checkpoint that needs more levels above the leaves fails
   // For tests: asked before each write of a checkpoint but the header, which
   // waits as long as this is true. So a test does not depend on the disk's speed.
   bool keep_own = true;  // for tests: false fills it as builds before #167 do, which kept nothing for removals
@@ -188,10 +191,15 @@ struct Need {
   uint64_t counts = 0;
   // Bytes of the largest omap pair in it, or attributes.
   uint64_t largest = 0;
+  // The longest key that it puts into the index, how many are longer than Index::kShortKey,
+  // and what all of them have past that: the index's pages above the leaves are larger for them.
+  uint64_t longest = 0, longs = 0, long_bytes = 0;
   // It removes objects, and does nothing else: what the store keeps for that is for it.
   bool only_removes = false;
   // In bytes, as the store counts it: a leaf is written as two, half full.
-  uint64_t size() const { return (blocks + 2 * (keys + (counts + 4) / 5)) * 4096 + 2 * bytes; }
+  uint64_t size() const { return (blocks + long_refs() + 2 * (keys + (counts + 4) / 5)) * 4096 + 2 * bytes; }
+  // Blocks above the leaves, for long keys alone (more than Index::kLongKey bytes).
+  uint64_t long_refs() const;
   // The PG log's part, which goes with it: an entry and the PG's info, and
   // `trimmed` entries that go away (each may leave a short one, its reqid).
   uint64_t log_keys = 0, log_bytes = 0;
@@ -419,6 +427,11 @@ struct StoreStats {
   uint64_t data_bytes_total = 0;
   uint64_t data_bytes_used = 0;
   uint64_t index_bytes = 0;    // the index's pages on the disk (not in data_bytes_used)
+  // Of the index's tree, as Index::Root has it: the blocks above the leaves, what of them is
+  // beyond a block for each page, the levels above the leaves; the longest key, and how many
+  // are long; and whether these are known.
+  uint64_t index_above = 0, index_wide = 0, index_levels = 0, index_longest = 0, index_long_keys = 0;
+  bool index_known = false, index_keys_known = false;
   uint64_t index_memory = 0;   // what it takes in memory: changes and caches
   uint64_t index_changes = 0;  // the changes alone
   uint64_t index_misses = 0;   // pages that were not in memory
@@ -634,6 +647,7 @@ class Store {
     uint64_t crc_errors = 0, orphans = 0, repaired = 0;
     uint64_t copies = 0;      // of the superblock, the first included (1: an older store)
     uint64_t bad_copies = 0;  // of the superblock and the shard table
+    uint64_t lone_pages = 0;  // of the index, with one child: older builds made them (#182)
     std::vector<std::string> problems;  // the first few, described
   };
   rt::Task<FsckReport> fsck(bool deep, bool repair = false, bool keep_strays = false);

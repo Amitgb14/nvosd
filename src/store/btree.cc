@@ -94,6 +94,13 @@ std::string object_key(const ghobject_t& o) {
   return k;
 }
 
+size_t object_key_size(const ghobject_t& o) {
+  const hobject_t& h = o.hobj;
+  auto of = [](const std::string& s) { return s.size() + size_t(std::count(s.begin(), s.end(), '\0')) + 2; };
+  const std::string& eff = h.get_effective_key();
+  return 16 + of(h.nspace) + of(eff) + 1 + (h.oid.name != eff ? of(h.oid.name) : 0) + 16;
+}
+
 bool parse_object_key(std::string_view k, ghobject_t* o) {
   const char *p = k.data(), *end = p + k.size();
   if (end - p < 16 || *p != kObjectSpace) return false;
@@ -249,6 +256,15 @@ std::pair<std::string_view, std::string_view> Page::entry(uint32_t i) const {
   get_varint(q, end, &kl);
   get_varint(q, end, &vl);
   return {std::string_view(q, kl), std::string_view(q + kl, vl)};
+}
+
+uint64_t Page::whole_size() const {
+  uint64_t n = 0;
+  for (uint32_t i = 0; i < n_; ++i) {
+    const uint64_t k = key_size(i), v = value(i).size();
+    n += 4 + varint_size(k) + varint_size(v) + k + v;
+  }
+  return n;
 }
 
 std::string Page::key(uint32_t i) const {
