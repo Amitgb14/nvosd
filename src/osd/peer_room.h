@@ -301,11 +301,13 @@ class PeerRoom {
     --it->second.n;
   }
   // behind_log: net::kRepBehindLog.
-  void told(const Peer& p, int32_t result, Time now, bool behind_log = false) {
+  // full: its store is so full at least (0: not so full that it matters, or an older build).
+  void told(const Peer& p, int32_t result, Time now, bool behind_log = false, double full = 0) {
     auto& s = peers_[p];
     s.heard = true;
     s.says = room_from_result(result, &s.room);
     s.behind_log = behind_log;
+    s.full = full;
     s.at = now;
   }
   // The interval is over: nothing is in flight, and all may be different.
@@ -360,6 +362,31 @@ class PeerRoom {
     return r;
   }
 
+// The fill that the fullest has at least, as far as it matters for HoldRoom.
+  double fullest() const {
+    double r = 0;
+    for (auto& [p, s] : peers_) r = std::max(r, s.full);
+    return r;
+  }
+    // The least that one has, or max: of those that say it, and are not only behind a PG log.
+  uint64_t least_beside_logs() const {
+    uint64_t r = UINT64_MAX;
+    for (auto& [p, s] : peers_)
+      if (s.heard && s.says && !s.behind_log) r = std::min(r, s.room);
+    return r;
+  }
+  bool heard(const Peer& p) const {
+    const auto it = peers_.find(p);
+    return it != peers_.end() && it->second.heard;
+  }
+  // One has no room for a usual write, and not only until a PG log there is written.
+  bool any_short() const {
+    return std::any_of(peers_.begin(), peers_.end(), [](auto& p) {
+      const State& s = p.second;
+      return s.heard && s.says && !s.behind_log && s.room < kPeerWrite;
+    });
+  }
+
   bool idle() const {
     return std::all_of(peers_.begin(), peers_.end(), [](auto& p) { return p.second.n == 0; });
   }
@@ -368,6 +395,7 @@ class PeerRoom {
   struct State {
     bool heard = false, says = false, behind_log = false;
     uint64_t room = 0;
+    double full = 0;
     Time at{};
     uint64_t inflight = 0;  // bytes of the writes it has not acked
     unsigned n = 0;         // how many

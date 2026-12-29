@@ -30,6 +30,8 @@
 #include "messages/MOSDRepScrub.h"
 #include "messages/MOSDRepScrubMap.h"
 #include "messages/MOSDRepOpReply.h"
+#include "messages/MOSDOp.h"
+#include "net/msgr2.h"
 #include "osd/backfill.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/map_flags.h"
@@ -41,6 +43,7 @@
 #include "osd/pull.h"
 #include "osd/read_repair.h"
 #include "osd/replies.h"
+#include "osd/resent.h"
 #include "osd/scrub_turn.h"
 #include "osd/unfound.h"
 #include "rt/sync.h"
@@ -202,6 +205,16 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   }
   // How many log entries the next write trims.
   uint64_t log_to_trim() const;
+  // at_least: or none; more: entries that come now.
+  uint64_t log_to_trim(uint64_t at_least, uint64_t more) const;
+  // resent.h, for a client's write: it was looked up in the log (at: its entry, if it is there);
+  // it is dropped without that; its answer was sent, by_us: not by the replicas (net/fanout.h).
+  void write_looked_up(const MOSDOp& op, const std::shared_ptr<net::Msgr2Conn>& c, const eversion_t* at);
+  void write_dropped(const MOSDOp& op, const std::shared_ptr<net::Msgr2Conn>& c);
+  void write_answered(const MOSDOp& op, const std::shared_ptr<net::Msgr2Conn>& c, bool by_us);
+  // Every second.
+  void check_resent();
+  void count_held_now() { count_held(); }  // (tests)
   // As a backfill target: what the primary has more than we.
   uint64_t backfill_to_come() const;
   // A cluster connection to osd was reset: our repops to it may be lost.
@@ -363,6 +376,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   unsigned get_subsys() const override;
 
  private:
+  friend struct OsdTest;
   // Run evt on this PG later (never inside a PeeringState call).
   void queue_event(PGPeeringEventRef evt, float delay = 0);
 
@@ -523,6 +537,10 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void reply_repop(const ceph::ref_t<MOSDRepOp>& m, eversion_t lc, bool client_acked = false);
   void cancel_repops();
   eversion_t calc_trim_to();
+  // The version up to which that leaves with `num` entries. Never less than before.
+  eversion_t trim_to(uint64_t num);
+  // Without an entry: only trims.
+  void trim_log(eversion_t to, eversion_t committed_to);
 
   Osd& osd_;
   spg_t pgid_;
@@ -543,6 +561,25 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   eversion_t trim_to_;  // as PeeringState's pg_trim_to: never moves back
   std::set<eversion_t> replica_inflight_;  // repops being committed here
   PeerRoom<pg_shard_t> peer_room_;
+  Resent<net::Msgr2Conn, hobject_t> resent_;
+  HeldCount held_;
+  bool said_let_go_ = false;  // in this interval
+  // How much may be held, worked out every second (and when the PG gets active), not for each write.
+  struct HoldLimit {
+    uint64_t usual = 0;     // get_target_pg_log_entries()
+    uint64_t entries = 0;   // held at most
+    bool sending = false;   // Resent::sending()
+    const char* why = nullptr;  // nothing, or less than resent_entries, is held
+  } limit_;
+  HoldRoom room_sending_{HoldRoom::kSending}, room_maybe_{HoldRoom::kMaybe};
+  EntrySize entry_size_;
+  uint64_t taken_ = 0;  // of Osd::held_in_all()
+  void work_out_limit(bool known);  // HoldRoom::look()
+  void count_held();
+  void give_back(uint64_t but);
+  // Why the log may not be longer than usual now; null: it may.
+  const char* short_of_room() const;
+  void trim_without_write();
   std::shared_ptr<rt::Event> repop_acked_;  // or a place in the line is free
   void ask_for_room(pg_shard_t peer);
   std::string last_state_;

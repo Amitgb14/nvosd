@@ -14,11 +14,12 @@
 #                                         PATH.go on, each object is left alone
 #                                         after a random part of SECS; until
 #                                         PATH.stop (an error after CHURN_MOST)
+#   m4-data.py POOL STATE flood N NAME... N small writes to these objects, many at once
 #   m4-data.py POOL STATE verify          every object, xattr, omap value and
 #                                         snapshot read matches the model;
 #                                         the listing matches too
 # STATE is the model file (JSON). Deterministic for a given state (seeded).
-import atexit, hashlib, json, os, random, sys, time
+import atexit, hashlib, json, os, random, sys, threading, time
 import rados
 
 pool, state_path, cmd = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -262,6 +263,27 @@ elif cmd == "mutate":
         mutate_one()
 elif cmd == "churn":
     churn(sys.argv[4], float(sys.argv[5]))
+elif cmd == "flood":
+    room, failed = threading.Semaphore(128), []
+
+    def written(op):
+        if op.get_return_value() < 0:
+            failed.append(op.get_return_value())
+        room.release()
+
+    names, last = sys.argv[5:], {}
+    for i in range(int(sys.argv[4])):  # (in order for each object: the last one counts)
+        name = names[i % len(names)]
+        last[name] = seed = rng.getrandbits(32)
+        room.acquire()
+        io.aio_write_full(name, gen(seed, 512), oncomplete=written)
+    io.aio_flush()
+    for _ in range(128):
+        room.acquire()
+    if failed:
+        sys.exit("flood: %d writes failed, the first with %d" % (len(failed), failed[0]))
+    for name, seed in last.items():
+        st["objs"][name].update(size=512, runs=[[0, seed, 512, 512]])
 elif cmd == "verify":
     errs = []
     for name, o in sorted(st["objs"].items()):

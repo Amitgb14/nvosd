@@ -578,7 +578,8 @@ fi
 if [[ $WHAT == all || $WHAT == strays ]]; then
   # Few others in the PG: backfill goes by ranges of 64 of the primary's objects,
   # and all of these are to be in one.
-  fresh --osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1
+  # (And none is held for clients that are gone, or there is no backfill.)
+  fresh --osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1 --resent-log-entries 0
   py make strays 9000 || fail "writes"
   stop "$X"
   py drop strays 9000 || fail "deletes"
@@ -591,17 +592,34 @@ if [[ $WHAT == all || $WHAT == strays ]]; then
   py gone strays 9000 || fail "strays: objects that are to be gone"
   ok "9000 objects that a backfill removes"
 fi
+core_pgs() {  # those of all pools on core $1 of osd.$X
+  c pg dump pgs_brief -f json 2>/dev/null | python3 -I -c 'import json,sys
+d = json.load(sys.stdin)
+n = 0
+for p in d["pg_stats"] if isinstance(d, dict) else d:
+    pool, ps = p["pgid"].split(".")
+    n += int(sys.argv[2]) in p["up"] and (int(ps, 16) ^ int(pool)) & 7 == int(sys.argv[1])
+print(n)' "$1" "$X"
+}
+all_active() {  # all $2 PGs of pool $1. (`pg stat` leaves out those that the mgr has not heard of yet.)
+  c pg dump pgs_brief -f json 2>/dev/null | python3 -I -c 'import json,sys
+d = json.load(sys.stdin)
+s = [p["state"] for p in (d["pg_stats"] if isinstance(d, dict) else d) if p["pgid"].startswith(sys.argv[1] + ".")]
+sys.exit(len(s) != int(sys.argv[2]) or not all(x.startswith("active") for x in s))' "$1" "$2"
+}
 # osd.$X, behind by 7000 writes, comes back, and its core has no room for the log. What
 # fills it is in a pool of one copy, in a PG that is on the same core of osd.$X. With "stop"
 # it ends once osd.$X is stopped.
-# FILL_PGS, FILL_MB: the fill pool's PGs, and what it puts on the core.
+# FILL_PGS, FILL_MB: the fill pool's PGs, and what it puts on the core. CORE_PGS: the most PGs that
+# the core may have then.
 full_core() {
-  local pool fill i pg up n=${FILL_PGS:-128}
+  local pool fill i pg up on n=${FILL_PGS:-128}
   fresh "${LONG[@]}"
   pool=${PG%%.*} FILL_KEY=
   # (By chance none of its PGs is on that core of osd.$X, with 64 of them in 4 of 100 runs: again,
-  # with another id they are elsewhere.)
-  for _ in 1 2 3 4 5; do
+  # with another id they are elsewhere. The same if the core then has more than CORE_PGS, those of
+  # all pools: one with many is full earlier, with 14 at 69%, and what is to go in does not fit.)
+  for _ in $(seq 10); do
     c osd pool create $FILL "$n" "$n" replicated nv --autoscale-mode=off >/dev/null 2>&1
     c osd pool set $FILL size 1 --yes-i-really-mean-it >/dev/null 2>&1 || fail "$1: a pool of one copy"
     c osd pool set $FILL min_size 1 >/dev/null 2>&1
@@ -611,11 +629,13 @@ full_core() {
       # (OsdShared::shard_of(), of 8 cores.)
       if [[ $up == "$X" ]] && ((((0x${pg#*.} ^ fill) & 7) == (pool & 7))); then FILL_KEY=k$i; break; fi
     done
-    [[ -z $FILL_KEY ]] || break
+    within 60 "$1: the fill pool's PGs" all_active "$fill" "$n"
+    on=$(core_pgs $((pool & 7)))
+    [[ -z $FILL_KEY ]] || ((on > ${CORE_PGS:-11})) || break
+    FILL_KEY=
     c osd pool rm $FILL $FILL --yes-i-really-really-mean-it >/dev/null 2>&1
   done
-  [[ -n $FILL_KEY ]] || fail "$1: no PG on the core"
-  for _ in $(seq 60); do c pg stat 2>/dev/null | grep -qE '(creating|peering|unknown)' || break; sleep 1; done
+  [[ -n $FILL_KEY ]] || fail "$1: ten times no PG on the core, or too many: $on"
   filled "fill" || fail "$1: filling the core"
   # The client: 24 MiB, in two PGs on that core. All OSDs have them once it is ready.
   fill=$(c osd map nv3 x -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["pool_id"])')
@@ -752,7 +772,8 @@ if [[ $WHAT == all || $WHAT == small ]]; then
   # would be less than 10%, and they would take no writes.) It misses all
   # the objects, so an entry takes up to 7 KiB (three times the name), and a log is just below
   # 1 MiB: the OSD writes it in one transaction. Those of its fullest core have to wait.
-  FILL_PGS=64 FILL_MB=120
+  # (With 10 PGs before that, all logs went in before the client's data was recovered: none waited.)
+  FILL_PGS=64 FILL_MB=120 CORE_PGS=8
   full_core small stop
   c config set global mon_max_pg_per_osd 500 >/dev/null 2>&1
   c osd pool create $SMALL 160 160 replicated nv --autoscale-mode=off >/dev/null 2>&1
@@ -777,6 +798,11 @@ if [[ $WHAT == all || $WHAT == small ]]; then
   ! grep -q "pg $small\.[0-9a-f]*: a PG log of .*in several transactions" "build/osd$X.log" || fail "small: a log of 1 MiB or more"
   awk '$(NF) != "KiB" || $(NF-1) < 800 { bad = 1 } END { exit bad }' <<<"$waited" || fail "small: not just below 1 MiB: $waited"
   filled free || fail "small: deletes"
+  logs_in() { (($(grep -c "pg $small\.[0-9a-f]*: the PG log found its room" "build/osd$X.log") >= $(grep -c "pg $small\.[0-9a-f]*: no room for a PG log" "build/osd$X.log"))); }
+  within 60 "small: not all logs that waited are in" logs_in
+  # What osd.$X misses, with names of 2 KiB, takes 6% of the core until it is recovered, and with
+  # 28 PGs that is just too much: it stays full, and is not recovered. So the fill pool's PGs go.
+  rm_fill
   for ((i = 0; i < 180; ++i)); do
     all_up small
     c pg ls-by-pool $SMALL -f json | python3 -I -c 'import json,sys; sys.exit(any(p["state"] != "active+clean" or len(p["acting"]) != 3 for p in json.load(sys.stdin)["pg_stats"]))' && break
@@ -786,9 +812,9 @@ if [[ $WHAT == all || $WHAT == small ]]; then
   timeout 280 podman exec nvosd-mon python3 -I /tmp/pg-log-check.py $SMALL check small $((each * ${#keys[@]})) "$all_keys" || fail "small: objects"
   stream_end small
   ok "${#keys[@]} PG logs just below 1 MiB on a full core: $n waited, and all are in"
+  WAS=$(pgs_too_many)
   c osd pool rm $SMALL $SMALL --yes-i-really-really-mean-it >/dev/null 2>&1
-  rm_fill
-  unset FILL_PGS FILL_MB
+  unset FILL_PGS FILL_MB CORE_PGS
 fi
 if [[ -n $OLD && ( $WHAT == all || $WHAT == older ) ]]; then
   fresh "${LONG[@]}"
