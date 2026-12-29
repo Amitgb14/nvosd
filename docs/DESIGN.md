@@ -653,7 +653,10 @@ from the epoch each had when it stopped. A map is stored before any PG sees it.
   by one if they do not fit together. A full map with no
   room is put off; after 250 epochs without one it goes in pieces into the last of
   the room, if that leaves enough for the next 80 epochs (then older maps can
-  go), tried again when there are 10 more. Without room for an incremental, maps older than 80 epochs go
+  go), tried again when there are 10 more. It is also put off while a PG log is written
+  in core 0's store or waits for room there: the next map brings it once the log is in, or, if the
+  monitors' own came while there was a log, one of the next 10.
+  Without room for an incremental, maps older than 80 epochs go
   first. If that is not enough, the OSD stops and says why. The number of
   incrementals since the last full map has no limit: all OSDs would reach it at
   about the same time. A start with a long chain takes longer.
@@ -1098,7 +1101,9 @@ keep that rule, and do it in several (`src/store/staged.h`):
 Other transactions that are no client's: backfill removes what the primary does
 not have, as many objects at once as a record takes (that was any number, and
 stopped an OSD in the same way); the removal of a PG or a pool takes 1000 at most, whatever
-`osd_target_transaction_size` says; snap trim is one object with its clones. An
+`osd_target_transaction_size` says, and fewer on a store with little room, down to one. What is
+left of a deleted pool goes at the start; if there is no room even for that, it is tried
+again every 5 s. Snap trim is one object with its clones. An
 OSD map is one value: one of more than 16 MiB does not fit in the smallest log and
 stops the OSD (noted on #11).
 
