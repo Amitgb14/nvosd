@@ -47,7 +47,7 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-unknown-pragmas
   -Wno-ignored-qualifiers -Wno-calloc-transposed-args -Wno-array-bounds)  # last three: Ceph headers
 
 # Runtime: coroutine tasks and the per-core reactor (no Ceph dependency).
-add_library(nvosd_rt STATIC src/rt/reactor.cc)
+add_library(nvosd_rt STATIC src/rt/reactor.cc src/rt/io_faults.cc)
 target_include_directories(nvosd_rt PUBLIC ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(nvosd_rt PUBLIC aio)
 
@@ -57,10 +57,14 @@ target_link_libraries(nvosd_net PUBLIC nvosd_rt ceph_deps)
 
 # The OSD: monitor session, OSDMap, boot, client op handling.
 add_library(nvosd_osd STATIC src/osd/mon_session.cc src/osd/osd.cc src/osd/cls_lock.cc
-  src/osd/crush_update.cc src/osd/op_caps.cc
+  src/osd/crush_update.cc src/osd/op_caps.cc src/osd/health.cc
   src/osd/peers.cc src/osd/pg.cc src/osd/watch.cc
   src/osd/recovery.cc src/osd/push.cc
   src/osd/scrub.cc)
+# The OSD's maps: made from what the monitors send, and stored (also for nvosd-store).
+add_library(nvosd_maps STATIC src/osd/map_builder.cc src/osd/map_store.cc)
+target_link_libraries(nvosd_maps PUBLIC nvosd_store ceph_osd_reuse)
+target_link_libraries(nvosd_osd PUBLIC nvosd_maps)
 # Our client (benchmarks, tests): fan-out writes.
 add_library(nvosd_client STATIC src/client/client.cc)
 target_link_libraries(nvosd_client PUBLIC nvosd_net ceph_osd_reuse)
@@ -140,6 +144,14 @@ set_tests_properties(osd_room_test PROPERTIES TIMEOUT 600)
 add_executable(osd_boot_retry_test tests/osd_boot_retry_test.cc)
 target_link_libraries(osd_boot_retry_test PRIVATE nvosd_rt GTest::gtest_main)
 add_test(NAME osd_boot_retry_test COMMAND osd_boot_retry_test)
+add_executable(osd_health_test tests/osd_health_test.cc src/osd/health.cc)
+target_link_libraries(osd_health_test PRIVATE nvosd_store GTest::gtest_main)
+target_compile_definitions(osd_health_test PRIVATE NVOSD_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data")
+foreach(part RANGE 2)  # thirds: some cases have to wait for long
+  add_test(NAME osd_health_test_${part} COMMAND osd_health_test)
+  set_tests_properties(osd_health_test_${part} PROPERTIES
+    ENVIRONMENT "GTEST_TOTAL_SHARDS=3;GTEST_SHARD_INDEX=${part}")
+endforeach()
 add_executable(osd_strays_test tests/osd_strays_test.cc)
 target_include_directories(osd_strays_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
 target_link_libraries(osd_strays_test PRIVATE GTest::gtest_main)
@@ -206,6 +218,10 @@ add_executable(osd_removal_test tests/osd_removal_test.cc)
 target_link_libraries(osd_removal_test PRIVATE nvosd_osd nvosd_objclass GTest::gtest)
 set_target_properties(osd_removal_test PROPERTIES ENABLE_EXPORTS ON)  # for class plugins
 add_test(NAME osd_removal_test COMMAND osd_removal_test)
+add_executable(osd_maps_test tests/osd_maps_test.cc)
+target_link_libraries(osd_maps_test PRIVATE nvosd_osd nvosd_objclass GTest::gtest)
+set_target_properties(osd_maps_test PROPERTIES ENABLE_EXPORTS ON)  # for class plugins
+add_test(NAME osd_maps_test COMMAND osd_maps_test)
 add_executable(osd_limits_test tests/osd_limits_test.cc)
 target_link_libraries(osd_limits_test PRIVATE nvosd_osd nvosd_objclass GTest::gtest)
 set_target_properties(osd_limits_test PROPERTIES ENABLE_EXPORTS ON)  # for class plugins
@@ -222,6 +238,7 @@ add_test(NAME osd_mixed_test COMMAND osd_mixed_test)
 # The test cluster's scripts, against stubs of podman and ceph.
 add_test(NAME scripts_test COMMAND ${CMAKE_SOURCE_DIR}/tests/scripts_test.sh)
 add_test(NAME osd_options_test COMMAND ${CMAKE_SOURCE_DIR}/tests/osd_options_test.sh $<TARGET_FILE:nvosd-osd>)
+add_test(NAME osd_hung_start_test COMMAND ${CMAKE_SOURCE_DIR}/tests/osd_hung_start_test.sh $<TARGET_FILE:nvosd-osd>)
 add_executable(osd_watch_test tests/osd_watch_test.cc src/osd/watch.cc)
 target_link_libraries(osd_watch_test PRIVATE nvosd_net nvosd_store ceph_osd_reuse GTest::gtest)
 add_test(NAME osd_watch_test COMMAND osd_watch_test)

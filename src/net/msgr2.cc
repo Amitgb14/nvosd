@@ -53,10 +53,12 @@ constexpr uint64_t kMaxControlFrame = 4096;
 
 // A client's message holds its share until it is freed, wherever that is.
 struct ShareHook final : Message::CompletionHook {
-  ShareHook(Message* m, ClientBudget::Share s) : CompletionHook(m), share(std::move(s)) {}
+  ShareHook(Message* m, ClientBudget::Share s, std::shared_ptr<OpUnderWay> o)
+      : CompletionHook(m), share(std::move(s)), op(std::move(o)) {}
   void finish(int) override {}
   ClientBudget::Share share;
   uint64_t more = 0;  // of it: charge_more()
+  std::shared_ptr<OpUnderWay> op;  // null: not an op, or answered
 };
 
 // A peer whose host is gone, or the network to it, closes nothing. Only this
@@ -89,7 +91,15 @@ class NoCompression final : public Compressor {
 };
 }  // namespace
 
-void hold_share(Message& m, ClientBudget::Share s) { m.set_completion_hook(new ShareHook(&m, std::move(s))); }
+void hold_share(Message& m, ClientBudget::Share s, std::shared_ptr<OpUnderWay> op) {
+  m.set_completion_hook(new ShareHook(&m, std::move(s), std::move(op)));
+}
+
+std::shared_ptr<OpUnderWay> answered(Message& m) {
+  // (Only we set these hooks.)
+  auto* h = static_cast<ShareHook*>(m.get_completion_hook());
+  return h ? std::exchange(h->op, nullptr) : nullptr;
+}
 
 void charge_more(Message& m, uint64_t bytes) {
   // (Only we set these hooks.)
@@ -224,10 +234,15 @@ Msgr2Conn::~Msgr2Conn() = default;
 void Msgr2Conn::close() {
   // (No reactor on this thread: the reactors are stopped, at exit.)
   if (auto* cur = rt::Reactor::current_or_null(); cur && cur != r_) {
-    r_->post([self = shared_from_this()] { self->close(); });
+    r_->post_batched([self = shared_from_this()] { self->close(); });
     return;
   }
   if (closed_) return;
+  // What was sent before goes out first, as it would have at once.
+  if (kick_queued_) {
+    kick_queued_ = false;  // (write_queued() may close)
+    write_queued();
+  }
   closed_ = true;
   stream_.close();
   outq_.clear();
@@ -732,7 +747,7 @@ void Msgr2Conn::handle_message(RxFrame& f) {
   t0 = std::chrono::steady_clock::now();
   if (stall_us) c0 = cpu_now();
   auto m = ceph::ref_t<Message>(raw, false);
-  if (m && f.share) hold_share(*m, std::move(f.share));
+  if (m && f.share) hold_share(*m, std::move(f.share), type == CEPH_MSG_OSD_OP ? std::make_shared<OpUnderWay>(ops_) : nullptr);
   if (!m && !in_) protocol_error("cannot decode message type " + std::to_string(h2.type));
   if (h2.seq <= in_seq_) return;  // old message, drop
   // A session: held until the handler has it, so that a later connection's
@@ -820,12 +835,19 @@ rt::Task<void> Msgr2Conn::run() {
   close();
 }
 
-void Msgr2Conn::send(ceph::ref_t<Message> m) {
+void Msgr2Conn::send(ceph::ref_t<Message> m, std::shared_ptr<OpUnderWay> op) {
   if (closed_) return;
   if (auto* cur = rt::Reactor::current_or_null(); cur && cur != r_) {
-    r_->post([self = shared_from_this(), m = std::move(m)]() mutable { self->send(std::move(m)); });
+    // The answer to a client's only op does not wait for a batch: nothing else comes for it.
+    const bool now = at_once_.load(std::memory_order_relaxed) || (op && op->alone());
+    auto send = [self = shared_from_this(), m = std::move(m), op = std::move(op)]() mutable {
+      self->send(std::move(m), std::move(op));
+    };
+    if (now) r_->post(std::move(send));  // (after what was batched before)
+    else r_->post_batched(std::move(send));
     return;
   }
+  op.reset();  // now, and not where it was answered: see OpUnderWay
   transmit(m.get(), ++out_seq_);
 }
 
@@ -859,17 +881,51 @@ void Msgr2Conn::transmit(Message* m, uint64_t seq) {
     notifies_.push_back({stream_.sent() + outq_.length(), outq_.length() - before});
     notify_bytes_ += notifies_.back().bytes;
   }
-  if (g_send_stats_on) {
-    g_send_stats.frame_us += us_since(t0);
-    t0 = std::chrono::steady_clock::now();
-  }
-  kick();
-  if (g_send_stats_on) g_send_stats.write_us += us_since(t0);
+  if (g_send_stats_on) g_send_stats.frame_us += us_since(t0);
+  kick(m->get_type() == CEPH_MSG_OSD_OPREPLY && !more_to_answer());
 }
 
-// Send queued frames: straight from the caller while the socket takes them
-// (the usual case), else by the flush task once it is writable again.
-void Msgr2Conn::kick() {
+// Is there an op of this client that we have yet to answer, or one that is here and
+// not read yet? If not, nothing will come soon that could go with a reply.
+bool Msgr2Conn::more_to_answer() const {
+  return ops_->load(std::memory_order_relaxed) > 0 || more_received();
+}
+
+// Send queued frames once the tasks ready in this pass of the reactor have
+// run (or after ReactorOptions::defer_us): what they queue for this connection
+// goes out in one write. now: at once, as to other OSDs (write_at_once()), and
+// on another thread, as at exit.
+void Msgr2Conn::kick(bool now) {
+  if (closed_) return;
+  // Counted now, not when written: the limits on what clients have queued
+  // look at it before the next message is read, in this round.
+  queue_changed();
+  if (writing_) return;
+  if (now || at_once_.load(std::memory_order_relaxed) || rt::Reactor::current_or_null() != r_) {
+    write_queued();
+    return;
+  }
+  if (std::exchange(kick_queued_, true)) return;
+  r_->defer([self = shared_from_this()] {
+    self->kick_queued_ = false;
+    if (self->outq_.length()) self->write_queued();  // (else written meanwhile)
+  });
+}
+
+// What the socket takes of them now. True: all of it.
+bool Msgr2Conn::write_some() {
+  ++writes_;
+  if (!g_send_stats_on) return stream_.try_write(outq_);
+  g_send_stats.writes++;
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool all = stream_.try_write(outq_);
+  g_send_stats.write_us += us_since(t0);
+  return all;
+}
+
+// Straight from here while the socket takes them (the usual case), else by
+// the flush task once it is writable again.
+void Msgr2Conn::write_queued() {
   if (closed_) return;
   if (writing_) {
     queue_changed();
@@ -880,9 +936,9 @@ void Msgr2Conn::kick() {
     return;
   }
   try {
-    if (g_send_stats_on) g_send_stats.writes++;
-    if (stream_.try_write(outq_)) return;
+    const bool all = write_some();
     queue_changed();
+    if (all) return;
   } catch (const std::exception& e) {
     ldout(srv_.cct_, 1) << "write failed: " << e.what() << dendl;
     close();
@@ -904,8 +960,7 @@ rt::Task<void> Msgr2Conn::flush() {
       // once.)
       co_await stream_.wait_writable();
       if (closed_) break;
-      if (g_send_stats_on) g_send_stats.writes++;
-      stream_.try_write(outq_);
+      write_some();
       queue_changed();
     }
   } catch (const std::exception& e) {

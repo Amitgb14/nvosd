@@ -10,6 +10,7 @@
 #include "include/Context.h"
 #include "include/rados/rados_types.h"
 #include "include/stringify.h"
+#include "messages/MMonGetOSDMap.h"
 #include "messages/MOSDAlive.h"
 #include "messages/MOSDFull.h"
 #include "messages/MOSDBeacon.h"
@@ -60,18 +61,6 @@ const bool trace_ops = getenv("NVOSD_TRACE_OPS") != nullptr;
                                 << what << std::endl; } while (0)
 
 
-// Our recent OSDMaps, in the store: the omap of one meta object, one key
-// per epoch. PGs advance from their epoch on disk through these at startup.
-hobject_t maps_oid() { return hobject_t(object_t("nvosd_osdmaps"), "", CEPH_NOSNAP, 0, -1, ""); }
-std::string map_key(epoch_t e) {
-  char b[16];
-  snprintf(b, sizeof b, "%010u", e);
-  return b;
-}
-// PeeringState persists a PG's epoch at least every
-// osd_pg_epoch_persisted_max_stale (40) epochs; keep well beyond that.
-constexpr size_t kMapsKept = 200;
-
 bool is_pgmeta(const hobject_t& o) { return o.pool >= 0 && o.oid.name.empty(); }
 }  // namespace
 
@@ -84,7 +73,7 @@ OsdStats& OsdStats::operator+=(const OsdStats& o) {
 }
 
 OsdShared::OsdShared(CephContext* cct, OsdConfig c, unsigned n)
-    : cct(cct), cfg(std::move(c)), nshards(n), client_budget(n), shards(n, nullptr), reports(n) {
+    : cct(cct), cfg(std::move(c)), nshards(n), client_budget(n), shards(n, nullptr), reports(n), helper(cfg.cpus) {
   perf_osd = build_osd_logger(cct);
   perf_rs = build_recoverystate_perf(cct);
   // Ceph's class plugins: osd_class_dir, else the Ceph build tree we
@@ -99,6 +88,7 @@ OsdShared::OsdShared(CephContext* cct, OsdConfig c, unsigned n)
 }
 
 OsdShared::~OsdShared() {
+  health.reset();
   if (mon) mon->shutdown();
   delete perf_osd;
   delete perf_rs;
@@ -109,7 +99,14 @@ int OsdShared::start_mon(rt::Reactor& core0, std::string* err) {
                                      [this](ceph::ref_t<Message> m) {
                                        shards[0]->handle_mon_message(std::move(m));
                                      });
+  mon->on_session = [this] {
+    if (!shards.empty() && shards[0]) shards[0]->on_mon_session();
+  };
   if (int r = mon->start(30, err); r < 0) return r;
+  {
+    std::lock_guard l(mon_lock);
+    mon_up = mon.get();
+  }
 
   // As classic OSDs: to crush_location, unless osd_crush_update_on_start
   // is off (an OSD placed in a root of its own stays there).
@@ -122,6 +119,64 @@ int OsdShared::start_mon(rt::Reactor& core0, std::string* err) {
     return r;
   }
   return 0;
+}
+
+void OsdShared::end_mon() {
+  {
+    std::lock_guard l(mon_lock);
+    mon_up = nullptr;
+  }
+  mon->shutdown();
+}
+
+HealthWatch::Env OsdShared::watch_alone(CephContext* cct, int whoami) {
+  return HealthWatch::alone("osd." + std::to_string(whoami) + ": ", [cct] {
+    return Health::Limits::seconds(cct->_conf.get_val<int64_t>("osd_op_thread_timeout"),
+                                   cct->_conf.get_val<int64_t>("osd_op_thread_suicide_timeout"));
+  });
+}
+
+void OsdShared::watch(std::vector<const rt::IoSign*> cores) {
+  const std::string osd = "osd." + std::to_string(cfg.whoami) + ": ";
+  auto env = watch_alone(cct, cfg.whoami);
+  // The log last, and not waited for: it may be on the same disk.
+  env.tell = [this, osd](const std::string& what, bool bad) {
+    clog(bad ? CLOG_ERROR : CLOG_INFO, osd + what);
+    say(osd + what, std::chrono::seconds(0));
+  };
+  env.end = [this, osd](const std::string& what) {
+    const std::string why = osd + what + HealthWatch::kStopping;
+    end_hung(
+        [&] {
+          // Whatever we think: a map that says something else may wait for the
+          // disk. And now, not when we are gone: the kernel keeps the process,
+          // and its connections, until the I/O under way is over.
+          bool down = true;
+          {
+            std::lock_guard l(mon_lock);
+            if (mon_up) down = mon_up->mark_down_now(epoch, std::chrono::seconds(2));
+          }
+          clog(CLOG_ERROR, why);
+          if (!down) say(osd + "the monitors did not mark us down in time");
+        },
+        why);
+  };
+  health = std::make_unique<HealthWatch>(std::move(cores), std::move(env));
+}
+
+void OsdShared::clog(clog_type prio, const std::string& text) {
+  std::lock_guard l(mon_lock);
+  if (!mon_up) return;
+  LogEntry e;
+  e.name = cct->_conf->name;
+  e.rank = entity_name_t::OSD(cfg.whoami);
+  e.addrs = cfg.public_addrs;
+  e.stamp = ceph_clock_now();
+  e.seq = ++clog_seq;
+  e.prio = prio;
+  e.msg = text;
+  e.channel = CLOG_CHANNEL_CLUSTER;
+  mon_up->send(new MLog(mon_up->fsid(), std::deque<LogEntry>{std::move(e)}));
 }
 
 Osd::Osd(OsdShared& sh, unsigned shard, rt::Reactor& reactor)
@@ -156,23 +211,19 @@ rt::Task<int> Osd::mount(std::string* err) {
     }
   }
   if (shard_ == 0) {
-    std::map<std::string, ceph::bufferlist> stored;
-    co_await store_->read_index([&] {
-      stored.clear();
-      if (auto on = store_->lookup(maps_oid())) stored = store_->omap_all(*on);
-    });
-    if (!stored.empty()) {
-      try {
-        for (auto& [k, bl] : stored) {
-          auto m = std::make_shared<OSDMap>();
-          m->decode(bl);
-          maps_[m->get_epoch()] = m;
-        }
-      } catch (const ceph::buffer::error& e) {
-        *err = std::string("corrupt stored osdmap: ") + e.what();
-        co_return -EIO;
-      }
-      if (!maps_.empty()) map_ = maps_.rbegin()->second;
+    map_store_ = std::make_unique<MapStore>(*store_);
+    MapStore::Loaded l;
+    if (int r = co_await map_store_->load(&l); r < 0) {
+      *err = "cannot read the stored osdmaps: " + cpp_strerror(r);
+      co_return r;
+    }
+    maps_ = std::move(l.maps);
+    if (!maps_.empty()) map_ = maps_.rbegin()->second;
+    if (l.damaged) {
+      refetch_from_ = *l.damaged;
+      refetch_to_ = l.newest;
+      std::cerr << "osd." << cfg_.whoami << ": the stored osdmap of epoch " << refetch_from_ << " is damaged ("
+                << l.why << ")" << std::endl;
     }
   }
   if (co_await noted_short(*store_)) {
@@ -215,6 +266,7 @@ void Osd::start() {
   update_client_limits();
   peers_ = std::make_unique<Peers>(cct_, cfg_.whoami, *server_, reactor_, *mon_, sh_.hb);
   peers_->set_core(shard_, sh_.nshards);
+  peers_->healthy = [this] { return sh_.healthy(); };
   // Repops to that OSD may be lost (it is of an older build, without sessions):
   // send them again (replicas recognise the ones they already have by version).
   peers_->on_reset = [this](int osd) {
@@ -263,11 +315,11 @@ void Osd::run(net::TcpListener* listener) {
     }));
 }
 
-// A socket is served by the core its peer's port names: our peers' cores
-// connect from a port that names the same core here (Peers::set_core);
-// for clients, the port is as good a spread as any.
+// A socket is served by the core its peer's port names (net::port_core):
+// our peers' cores connect from a port that names the same core here
+// (Peers::set_core); for clients, the port is as good a spread as any.
 void Osd::place_conn(int fd, const entity_addr_t& peer) {
-  unsigned c = peer.get_port() % sh_.nshards;
+  unsigned c = net::port_core(peer.get_port(), sh_.nshards);
   if (c == shard_) {
     server_->adopt(fd, peer);
     return;
@@ -291,6 +343,7 @@ rt::Task<void> Osd::mark_down() {
 rt::Task<void> Osd::stop() {
   if (stopping_) co_return;
   stopping_ = true;
+  while (map_helping_) co_await reactor_.sleep_for(std::chrono::milliseconds(1));
   if (peers_) peers_->shutdown();
   for (auto& [id, pg] : pgs_) {
     pg->ps().shutdown();
@@ -350,16 +403,7 @@ void Osd::report_mixed(pg_t pgid, int peer) {
     << " (not nvosd), which is not supported: it waits, with its data untouched, until its "
     << "pool's CRUSH rule takes OSDs of one kind only (the kind that has the data)";
   std::cerr << s.str() << std::endl;
-  LogEntry e;
-  e.name = cct_->_conf->name;
-  e.rank = entity_name_t::OSD(cfg_.whoami);
-  e.addrs = cfg_.public_addrs;
-  e.stamp = ceph_clock_now();
-  e.seq = ++sh_.clog_seq;
-  e.prio = CLOG_ERROR;
-  e.msg = s.str();
-  e.channel = CLOG_CHANNEL_CLUSTER;
-  send_to_mon(new MLog(mon_->fsid(), std::deque<LogEntry>{std::move(e)}));
+  sh_.clog(CLOG_ERROR, s.str());
 }
 
 void Osd::send_to_mon(Message* m) { mon_->send(m); }
@@ -376,6 +420,17 @@ void Osd::set_hb_peers(uint64_t owner, std::set<int> peers) {
 }
 
 // ------------------------------------------------------------------- maps
+
+// As ceph-osd's ms_handle_connect(). (MonClient does it for subscriptions, and
+// boot_loop(), ask_full() and catch_up() ask again by themselves.)
+void Osd::on_mon_session() {
+  if (stopping_ || !mon_ || !map_) return;
+  pg_temp_dirty_ = true;
+  send_pg_temp();
+  if (up_ && map_->get_up_thru(cfg_.whoami) < up_thru_wanted_)
+    mon_->send(new MOSDAlive(map_->get_epoch(), up_thru_wanted_));
+  if (peers_) peers_->report_again();
+}
 
 void Osd::handle_mon_message(ceph::ref_t<Message> m) {
   if (stopping_ || !mon_) return;
@@ -411,81 +466,203 @@ OSDMapRef Osd::get_map(epoch_t e) const {
   return it == maps_.end() ? nullptr : it->second;
 }
 
-rt::Task<int> Osd::store_map(const OSDMap& m) {
-  ceph::bufferlist bl;
-  m.encode(bl, CEPH_FEATURES_ALL | CEPH_FEATURE_RESERVED);
-  store::Txn t;
-  t.touch(maps_oid());
-  t.omap_setkeys(maps_oid(), {{map_key(m.get_epoch()), std::move(bl)}});
-  if (m.get_epoch() > kMapsKept)
-    t.omap_rmkeyrange(maps_oid(), map_key(0), map_key(m.get_epoch() - kMapsKept + 1));
-  co_return co_await store_->commit(std::move(t));
-}
-
-// Core 0. Maps are applied one epoch at a time, each persisted (in core
-// 0's store) before any PG sees it: a PG's epoch on disk must never be
-// newer than our stored maps. Then every core gets the new maps, in
-// order (posts from one thread keep their order).
+// Core 0. The helper makes the maps of a message, which are then persisted (in
+// core 0's store) before any PG sees them: a PG's epoch on disk must never be
+// newer than our stored maps. Then every core gets the new maps, in order (posts
+// from one thread keep their order). One message after the other: what comes
+// meanwhile waits in map_queue_.
 rt::Task<void> Osd::process_maps() {
   while (!map_queue_.empty() && !stopping_) {
     auto m = std::move(map_queue_.front());
     map_queue_.pop_front();
-    trim_lower_bound_ = std::max(trim_lower_bound_, m->cluster_osdmap_trim_lower_bound);
-    epoch_t first = m->get_first(), last = m->get_last();
+    const epoch_t last = m->get_last(), oldest = m->cluster_osdmap_trim_lower_bound;
+    trim_lower_bound_ = std::max(trim_lower_bound_, oldest);
+    maps_needed_ = std::max(maps_needed_, last);
+    if (their_full_ && m->maps.contains(their_full_)) {
+      if (int r = co_await store_full(m, 0, {}); r < 0 && !stopping_) no_map_stored(their_full_, their_full_, r);
+      if (stopping_) break;
+    }
+    if (want_full_ && !m->maps.contains(want_full_) && (oldest <= want_full_ || m->maps.empty())) {
+      hold_maps(m);
+      if (oldest > want_full_) ask_full(oldest);  // the monitors no longer have it
+      continue;
+    }
     if (!map_ && m->maps.empty()) {
-      mon_->subscribe_osdmap(0);
+      maps_lost_ = true;
       continue;
     }
-    std::vector<OSDMapRef> fresh;
-    OSDMapRef prev = map_;
-    for (epoch_t e = prev ? prev->get_epoch() + 1 : m->maps.rbegin()->first; e <= last;) {
-      auto next = std::make_shared<OSDMap>();
-      if (auto inc = m->incremental_maps.find(e); inc != m->incremental_maps.end() && prev) {
-        OSDMap::Incremental i;
-        auto p = inc->second.cbegin();
-        i.decode(p);
-        next->deepish_copy_from(*prev);
-        next->apply_incremental(i);
-      } else if (auto full = m->maps.find(e); full != m->maps.end()) {
-        next->decode(full->second);
-      } else if (e < first && !m->maps.empty()) {
-        // The monitor no longer has the maps we miss: jump to its oldest.
-        std::cerr << "osd." << cfg_.whoami << ": osdmap gap " << e << ".."
-                  << m->maps.begin()->first - 1 << " (trimmed by the monitors)" << std::endl;
-        e = m->maps.begin()->first;
-        continue;
-      } else {
-        break;
+    MapBuilder::Built b;
+    map_helping_ = true;
+    co_await sh_.helper.run([&, prev = map_, want = want_full_] {
+      b = builder_.build(prev, m->maps, m->incremental_maps, want);
+    });
+    map_helping_ = false;
+    if (stopping_) break;
+    for (auto& l : b.log) std::cerr << "osd." << cfg_.whoami << ": " << l << std::endl;
+    if (!b.maps.empty()) {
+      const epoch_t first = b.maps.front()->get_epoch(), newest = b.maps.back()->get_epoch();
+      if (int r = co_await map_store_->put(std::move(b.items)); r < 0) {
+        if (stopping_) break;
+        no_map_stored(first, newest, r);
       }
-      if (int r = co_await store_map(*next); r < 0) {
-        std::cerr << "osd." << cfg_.whoami << ": cannot store osdmap " << e << ": "
-                  << cpp_strerror(r) << std::endl;
-        if (stopping_) co_return;
-        // As for a PG's commit: the store has failed. Going on would leave
-        // the OSD up on an old map, with no later one ever processed.
-        ceph_abort_msg("cannot store osdmap");
+      if (stopping_) break;
+      if (want_full_ && newest >= want_full_) {
+        want_full_ = 0;
+        map_queue_.insert(map_queue_.begin(), maps_held_.begin(), maps_held_.end());
+        maps_held_.clear();
+        maps_held_bytes_ = 0;
       }
-      if (stopping_) co_return;
-      fresh.push_back(next);
-      prev = next;
-      ++e;
+      update_up(*b.maps.back());
+      UpState st{up_, up_epoch_, trim_lower_bound_};
+      for (unsigned c = 1; c < sh_.nshards; ++c) {
+        Osd* o = &core(c);
+        o->post([o, fresh = b.maps, st] { o->apply_maps(fresh, st); });
+      }
+      apply_maps(b.maps, st);
+      after_map_core0();
+      mon_->got_osdmap(map_->get_epoch());
+      if (map_store_->full_due())
+        if (int r = co_await store_full(nullptr, newest, std::move(b.newest_full)); r < 0 && !stopping_)
+          no_map_stored(newest, newest, r);
+      if (stopping_) break;
     }
-    if (fresh.empty()) {
-      if (map_ && map_->get_epoch() < last) mon_->subscribe_osdmap(map_->get_epoch() + 1);
-      continue;
+    if (b.need_full) {
+      hold_maps(m);
+      // (If it is the one we wait for that is damaged, ask_full() asks again in a while.)
+      if (b.need_full != want_full_) ask_full(b.need_full);
+    } else if (epoch() < last) {
+      maps_lost_ = true;  // there is a gap before them
     }
-    update_up(*fresh.back());
-    UpState st{up_, up_epoch_, trim_lower_bound_};
-    for (unsigned c = 1; c < sh_.nshards; ++c) {
-      Osd* o = &core(c);
-      o->post([o, fresh, st] { o->apply_maps(fresh, st); });
-    }
-    apply_maps(fresh, st);
-    after_map_core0();
-    mon_->got_osdmap(map_->get_epoch());
-    if (map_->get_epoch() < last) mon_->subscribe_osdmap(map_->get_epoch() + 1);
   }
   map_busy_ = false;
+  if (maps_lost_ || epoch() < maps_needed_) catch_up();
+}
+
+// As for a PG's commit: the store has failed. Going on would leave the OSD up on an old
+// map, with no later one ever processed.
+void Osd::no_map_stored(epoch_t first, epoch_t last, int r) {
+  std::cerr << "osd." << cfg_.whoami << ": cannot store osdmaps " << first << ".." << last << ": " << cpp_strerror(r);
+  if (r == -ENOSPC)
+    std::cerr << " (the store of core 0 is full to the brim, " << map_store_->chain() << " maps since the last full one)";
+  std::cerr << std::endl;
+  ceph_abort_msg("cannot store osdmap");
+}
+
+// A full map is due. While maps are not compared with the monitors' CRC, ours may lack
+// what we cannot decode, and later builds would start from it: then theirs is asked
+// for, and stored when it comes (in m). Ours only if theirs does not come for long.
+rt::Task<int> Osd::store_full(ceph::ref_t<MOSDMap> m, epoch_t newest, ceph::bufferlist ours) {
+  if (m) {
+    const epoch_t e = their_full_;
+    bool good = false;
+    map_helping_ = true;
+    co_await sh_.helper.run([&] { good = MapBuilder::good(m->maps.at(e), e); });
+    map_helping_ = false;
+    if (stopping_ || !good || e > epoch() || !map_store_->full_due()) co_return 0;
+    co_return co_await map_store_->put_full(e, m->maps.at(e));
+  }
+  if (builder_.checking() || map_store_->chain() >= MapStore::kOverdue) {
+    their_full_ = 0;
+    co_return co_await map_store_->put_full(newest, std::move(ours));
+  }
+  if (!their_full_ || newest >= their_full_ + MapStore::kAgain) {  // (else it is asked for, or was put off)
+    their_full_ = newest;
+    auto* req = new MMonGetOSDMap;
+    req->request_full(newest, newest);
+    mon_->send(req);
+  }
+  co_return 0;
+}
+
+void Osd::hold_maps(ceph::ref_t<MOSDMap> m) {
+  if (m->get_last() <= std::max(epoch(), want_full_)) return;
+  uint64_t bytes = 0;
+  for (auto* maps : {&m->maps, &m->incremental_maps})
+    for (auto& [e, bl] : *maps) bytes += bl.length();
+  if (maps_held_bytes_ + bytes > maps_held_max_) {
+    maps_lost_ = true;
+    return;
+  }
+  maps_held_bytes_ += bytes;
+  maps_held_.push_back(std::move(m));
+}
+
+void Osd::need_maps(epoch_t e) {
+  maps_needed_ = std::max(maps_needed_, e);
+  if (!map_busy_) catch_up();
+}
+
+// Core 0, no message at hand. Everything that leaves us without a map we know of ends here:
+// a message dropped, a gap, an op that waits for an epoch, a question to
+// the monitors for their newest one.
+void Osd::catch_up() {
+  if (stopping_ || !mon_ || want_full_) return;  // (after that one, process_maps() comes here)
+  const epoch_t have = epoch();
+  if (have && have >= maps_needed_) {
+    maps_lost_ = false;
+    return;
+  }
+  if (maps_lost_ && maps_asked_from_ != have) {
+    maps_lost_ = false;
+    maps_asked_from_ = have;
+    mon_->resubscribe_osdmap(have);
+  } else {
+    mon_->subscribe_osdmap(have ? have + 1 : 0);  // (nothing, if they are on their way)
+  }
+  if (maps_timer_) return;
+  // No new map by then: what was sent is lost.
+  maps_timer_ = true;
+  const auto wait = std::chrono::duration<float>(map_retry_).count() * float(1 << std::min(maps_tries_, 4));
+  after(wait, [this, have] {
+    maps_timer_ = false;
+    if (epoch() != have) {
+      maps_tries_ = 0;
+    } else if (!map_busy_) {
+      ++maps_tries_;
+      maps_lost_ = true;
+      maps_asked_from_.reset();
+    }
+    if (!map_busy_) catch_up();
+  });
+}
+
+// Core 0. The full map of e from the monitors, again every few seconds until it is here:
+// the request or the answer goes with a lost session.
+void Osd::ask_full(epoch_t e) {
+  want_full_ = e;
+  auto* req = new MMonGetOSDMap;
+  req->request_full(e, e);
+  mon_->send(req);
+  after(std::chrono::duration<float>(map_retry_).count(), [this, e, n = ++full_asked_] {
+    if (want_full_ == e && n == full_asked_) ask_full(e);
+  });
+}
+
+rt::Task<int> Osd::refetch_maps(std::string* err) {
+  if (!refetch_to_) co_return 0;
+  std::cerr << "osd." << cfg_.whoami << ": asking the monitors for osdmaps " << refetch_from_ << ".." << refetch_to_
+            << std::endl;
+  maps_needed_ = refetch_to_;
+  maps_lost_ = true;
+  if (map_) catch_up();
+  else ask_full(refetch_from_);
+  epoch_t had = 0;
+  for (auto since = rt::Clock::now(); !map_ || map_->get_epoch() < refetch_to_;) {
+    if (const epoch_t e = map_ ? map_->get_epoch() : 0; e != had) {
+      had = e;
+      since = rt::Clock::now();
+    }
+    if (rt::Clock::now() - since > refetch_timeout_) {
+      *err = "the stored osdmap of epoch " + std::to_string(std::max(refetch_from_, had + 1)) +
+             " is damaged, and the monitors did not send it";
+      co_return -EIO;
+    }
+    co_await reactor_.sleep_for(std::chrono::milliseconds(10));
+  }
+  std::cerr << "osd." << cfg_.whoami << ": has osdmaps " << refetch_from_ << ".." << map_->get_epoch()
+            << " from the monitors" << std::endl;
+  refetch_to_ = 0;
+  co_return 0;
 }
 
 namespace {
@@ -504,6 +681,7 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
   up_epoch_ = st.up_epoch;
   trim_lower_bound_ = st.trim_lower_bound;
   std::map<spg_t, PeeringCtx> ctxs;
+  std::vector<OSDMapRef> old;
   for (auto& next : maps) {
     const epoch_t prev = map_ ? map_->get_epoch() : 0;
     map_ = next;
@@ -514,7 +692,7 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
       it->second.remove_closed();
       it = it->second.empty() ? dropped_.erase(it) : std::next(it);
     }
-    while (maps_.size() > kMapsKept) maps_.erase(maps_.begin());
+    while (maps_.size() > MapStore::kKept) old.push_back(std::move(maps_.extract(maps_.begin()).mapped()));
     for (auto& [id, pg] : pgs_) pg->advance_map(next, ctxs[id]);
   }
   peers_->on_map(map_, up_ ? up_epoch_ : 0);
@@ -538,6 +716,8 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
   }
   for (auto& fn : ready) fn();
   for (auto& pgid : backoffs_.pgs()) release_backoffs_soon(pgid);
+  // A large map takes milliseconds to free.
+  if (!old.empty()) sh_.helper.post([old = std::move(old)] {});
 }
 
 // Core 0: are we up in this map?
@@ -554,13 +734,16 @@ void Osd::update_up(const OSDMap& m) {
   } else if (change == BootState::Change::kDown) {
     up_ = false;
     std::cout << "osd." << cfg_.whoami << " marked down in epoch " << e
-              << (boot_.leaving() ? "" : ", booting again") << std::endl;
+              << (boot_.leaving() ? "" : sh_.may_boot() ? ", booting again" : ", booting again once the disk has answered for a while")
+              << std::endl;
   }
 }
 
 // Core 0, after its PGs saw the new maps.
 void Osd::after_map_core0() {
+  if (refetch_to_) return;  // not started yet
   epoch_t e = map_->get_epoch();
+  sh_.epoch = e;
   sh_.sessions.trim([this](int osd, const entity_addr_t& a) {
     return map_->is_up(osd) && map_->get_cluster_addrs(osd).contains(a);
   });
@@ -586,12 +769,14 @@ void Osd::send_alive(epoch_t want) {
 void Osd::wait_for_map(epoch_t e, std::function<void()> fn, ceph::ref_t<MOSDOp> op,
                        std::shared_ptr<net::Msgr2Conn> conn) {
   waiting_for_map_.emplace(e, MapWait{std::move(fn), std::move(op), std::move(conn)});
-  // Core 0 asks the monitors, unless it has the map (on its way to us) or
-  // is busy with maps.
+  want_map(e);
+}
+
+// Core 0 asks the monitors, unless it has the map (on its way to us).
+void Osd::want_map(epoch_t e) {
   Osd* c0 = &core0();
   auto ask = [c0, e] {
-    if (c0->map_ && c0->map_->get_epoch() < e && !c0->map_busy_)
-      c0->mon_->subscribe_osdmap(c0->map_->get_epoch() + 1);
+    if (c0->epoch() < e) c0->need_maps(e);
   };
   if (c0 == this) ask();
   else c0->post(ask);
@@ -636,11 +821,14 @@ rt::Task<void> Osd::boot_loop() {
                             .may_boot = map_ && map_->exists(cfg_.whoami) && !map_->is_noup(cfg_.whoami) && may_boot()};
   };
   while (!stopping_) {
+    // While we wait to boot, nobody else may ask the disk for anything.
+    if (!up_ && !sh_.may_boot()) co_await store_->probe();
+    if (stopping_) break;
     if (boot_retry_.ask(state(), rt::Clock::now()))
       mon_->newest_osdmap([this, state](std::optional<uint64_t> newest) {
         switch (boot_retry_.answered(state(), newest)) {
           case BootRetry::Next::kNothing: break;
-          case BootRetry::Next::kGetMaps: mon_->subscribe_osdmap(map_ ? map_->get_epoch() + 1 : 0); break;
+          case BootRetry::Next::kGetMaps: need_maps(newest.value_or(0)); break;
           case BootRetry::Next::kBoot: send_boot(); break;
         }
       });
@@ -952,14 +1140,19 @@ rt::Task<void> Osd::pg_summary_loop() {
                 << epoch() << " primary PGs:" << line << std::endl;
       last = line;
     }
-    if (g_lat_enabled && (g_write_lat.total.count || g_write_lat.replica.count) &&
+    if (g_lat_enabled && (g_write_lat.total.count || g_write_lat.replica.count || g_read_lat.total.count) &&
         ++lat_ticks % 3 == 0) {
       auto line = [](const char* name, const LatHist& h) {
+        if (!h.count) return;
         std::cerr << "  " << name << ": n=" << h.count << " avg=" << int(h.sum_us / h.count)
                   << " p50<" << int(h.pct(0.5)) << " p99<" << int(h.pct(0.99))
                   << " p99.9<" << int(h.pct(0.999)) << " us\n";
       };
-      std::cerr << "osd." << cfg_.whoami << " write latency (primary):\n";
+      std::cerr << "osd." << cfg_.whoami << (sh_.nshards > 1 ? "/" + std::to_string(shard_) : std::string())
+                << " timing at " << ceph_clock_now() << "\n";
+      if (g_write_lat.total.count || g_write_lat.replica.count)
+        std::cerr << "osd." << cfg_.whoami << " write latency (primary):\n";
+      line("received->arrival (hop to the PG's core)", g_write_lat.hop);
       line("arrival->submit", g_write_lat.queue);
       line("submit->local commit", g_write_lat.local);
       line("submit->last replica", g_write_lat.replicas);
@@ -995,11 +1188,31 @@ rt::Task<void> Osd::pg_summary_loop() {
                   << " us each\n";
         as = rt::AioStats();
         auto& cp = store::g_commit_prof;
+        auto per = [](uint64_t ns, uint64_t n) { return n ? double(ns) / n / 1000.0 : 0.0; };
         if (cp.n)
           std::cerr << "  commit cpu: ops " << cp.ops_ns / cp.n / 1000.0 << " record "
                     << cp.rec_ns / cp.n / 1000.0 << " apply " << cp.apply_ns / cp.n / 1000.0
-                    << " us\n";
+                    << " us; applied->durable " << per(cp.durable_ns, cp.n) << " us; "
+                    << cp.groups << " log writes, " << per(cp.group_write_ns, cp.groups) << " us each; "
+                    << cp.flushes << " flushes, " << per(cp.flush_ns, cp.flushes) << " us each\n";
         cp = store::CommitProf();
+        if (g_read_lat.total.count) {
+          std::cerr << "osd." << cfg_.whoami << " read latency:\n";
+          line("received->arrival (hop to the PG's core)", g_read_lat.hop);
+          line("arrival->reply", g_read_lat.total);
+          line("store reads in it", g_read_lat.store);
+        }
+        g_read_lat = ReadLat();
+        auto& rp = store::g_read_prof;
+        if (rp.n)
+          std::cerr << "  store read: " << rp.n << " reads, " << per(rp.total_ns, rp.n) << " us each; "
+                    << rp.hits << " units from the cache, " << rp.misses << " from the disk, "
+                    << per(rp.disk_ns, rp.n) << " us per read waiting for it; checksums "
+                    << per(rp.check_ns, rp.n) << " us per read; " << rp.index_reads
+                    << " waited for index pages (" << per(rp.index_ns, rp.index_reads) << " us each), "
+                    << rp.unwritten_waits << " for data being written (" << per(rp.unwritten_ns, rp.unwritten_waits)
+                    << " us each)\n";
+        rp = store::ReadProf();
         auto st = store_->stats();
         std::cerr << "  store: " << st.checkpoints << " checkpoints, last " << st.last_ckpt_bytes / 1024
                   << " KiB in " << st.last_ckpt_us / 1000 << " ms; log " << st.log_used / 1048576
@@ -1100,10 +1313,9 @@ void Osd::load_pgs() {
       decode(pe, p);
     }
     OSDMapRef pmap = get_map(pe);
-    if (!pmap && !maps_.empty() && pe < maps_.begin()->first) {
-      std::cerr << "pg " << pgid << ": its epoch " << pe << " is older than our maps; using "
-                << maps_.begin()->first << std::endl;
-      pmap = maps_.begin()->second;
+    if (auto next = maps_.lower_bound(pe); !pmap && next != maps_.end()) {
+      std::cerr << "pg " << pgid << ": the map of its epoch " << pe << " is gone; using " << next->first << std::endl;
+      pmap = next->second;
     }
     if (pmap && !pmap->have_pg_pool(pgid.pool()) && map_ && !map_->have_pg_pool(pgid.pool())) {
       // Its pool was deleted while the PG was being removed: finish that
@@ -1491,6 +1703,7 @@ rt::Task<void> Osd::room_loop() {
 }
 
 bool Osd::may_boot() const {
+  if (!sh_.may_boot()) return false;  // the disk has not answered for long enough
   const int me = cfg_.whoami;
   return map_ && osd::may_boot(sh_.short_cores > 0, cfg_.boot_without_room, map_->is_out(me), map_->get_state(me) & CEPH_OSD_AUTOOUT,
                                map_->is_noin(me));
@@ -1734,7 +1947,8 @@ void Osd::refuse_op(net::Msgr2Conn& c, MOSDOp& op, int r, const char* why) {
   ++stats_.errors;
   OPTRACE(&op, "refused: " << why);
   ldout(cct_, 10) << "refused " << op << " from " << c.peer_entity() << ": " << why << dendl;
-  c.send(ceph::make_message<MOSDOpReply>(&op, r, epoch(), CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, true));
+  c.send(ceph::make_message<MOSDOpReply>(&op, r, epoch(), CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, true),
+         net::answered(op));
 }
 
 void Osd::handle_backoff_ack(const std::shared_ptr<net::Msgr2Conn>& c, const MOSDBackoff& m) {
@@ -1920,6 +2134,9 @@ void Osd::handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message>
         for (Osd* o : sh_.shards) o->post([o, c] { o->client_closed(c); });
       });
   }
+  // Its answer measures how long we take. Set here, on the connection's core.
+  const bool ping = m->get_type() == MSG_OSD_PING, is_op = m->get_type() == CEPH_MSG_OSD_OP;
+  if (ping && from_peer_osd(*c, *m)) c->write_at_once();
   int t = target_core(*m);
   if (t == int(shard_)) {
     handle_local(std::move(c), std::move(m));
@@ -1935,15 +2152,19 @@ void Osd::handle_message(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message>
       };
       // (Posted to ourselves, it would come after the next message.)
       if (o == this) remove();
-      else o->post(remove);
+      else o->post_at_once(remove);  // a peer's: see below
     }
     return;
   }
   ++stats_.forwarded;
   Osd* o = &core(t);
-  o->post([o, c = std::move(c), m = std::move(m)]() mutable {
-    o->handle_local(std::move(c), std::move(m));
-  });
+  auto run = [o, c, m = std::move(m)]() mutable { o->handle_local(std::move(c), std::move(m)); };
+  // A session's message is in o's queue before its lock goes (docs/DESIGN.md,
+  // "Connections between OSDs"). A ping does not wait, nor does the only op that a
+  // client has under way. Else a client's goes at the end of this round, with the
+  // others to o.
+  if (c->lossless() || ping || (is_op && c->one_op())) o->post_at_once(std::move(run));
+  else o->post(std::move(run));
 }
 
 void Osd::handle_local(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
@@ -2091,11 +2312,16 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
       (!backoffs_.empty() && backoffs_.blocks(c.get(), op->get_spg(), op->get_hobj().get_head()))) {
     if (accepted->fenced) return refuse(-EBLOCKLISTED, "blocklisted");  // (see hand_back())
     OPTRACE(op, "dropped: the client was told to keep it");
+    // The PG may need that map to serve again, and nothing else may tell of it.
+    if (op->get_map_epoch() > epoch()) want_map(op->get_map_epoch());
     return;
   }
   if (!map_ || op->get_map_epoch() > map_->get_epoch()) {
     ++stats_.waited_for_map;
-    if (back_off(c, *op, nullptr, op->get_map_epoch())) return;
+    if (back_off(c, *op, nullptr, op->get_map_epoch())) {
+      want_map(op->get_map_epoch());  // the client goes on once we have it
+      return;
+    }
     wait_for_map(op->get_map_epoch(), [this, c, op, accepted] { dispatch_op(c, op, accepted); }, op, c);
     return;
   }
@@ -2143,6 +2369,8 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
                             std::shared_ptr<AcceptedOp> accepted, uint64_t seq) {
   auto arrived = ceph::mono_clock::now();
   const auto came = rt::Clock::now();
+  // (The receive stamp is the real clock's, taken on the connection's core.)
+  const double hop_us = g_lat_enabled ? double(ceph_clock_now() - op->get_recv_stamp()) * 1e6 : 0;
   spg_t spg = op->get_spg();
   PG* pg = find_pg(spg);
   if (!pg) {
@@ -2158,7 +2386,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
                                             CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, r < 0);
     m->set_reply_versions(v, uv);
     answered = answered || !c->closed();
-    c->send(std::move(m));
+    c->send(std::move(m), net::answered(*op));
   };
   if (!op_in_pg(*map_, *op)) {
     ++stats_.misdirected;
@@ -2495,7 +2723,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
         m->set_reply_versions(v, uv);
         ++stats_.fanout_replies;
         answered = !c->closed();
-        c->send(std::move(m));
+        c->send(std::move(m), net::answered(*op));
         early = true;
       };
     }
@@ -2539,13 +2767,21 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     // Fenced off while its write committed: its watches are gone already.
     if (!accepted->stopped()) watches_->apply(*w.ctx, op->get_source(), c, answered);
   }
-  if (g_lat_enabled && w.writes)
-    g_write_lat.total.add(
-        std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - arrived).count());
+  if (g_lat_enabled && w.ctx) {
+    const double us = std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - arrived).count();
+    if (w.writes) {
+      g_write_lat.total.add(us);
+      g_write_lat.hop.add(hop_us);
+    } else {
+      g_read_lat.total.add(us);
+      g_read_lat.hop.add(hop_us);
+      g_read_lat.store.add(w.ctx->store_read_us);
+    }
+  }
 }
 
 void Osd::drop_write(spg_t pgid, const hobject_t& oid, const std::shared_ptr<net::Msgr2Conn>& c, const MOSDOp& op) {
-  // (Of a map older than the last kMapsKept we cannot tell, and take it for one without
+  // (Of a map older than the last MapStore::kKept we cannot tell, and take it for one without
   // the flag. If it had it, and the client gives this write up, its later ones wait for
   // the next flag. The other way they could pass this one.)
   const OSDMapRef sent = get_map(op.get_map_epoch());
@@ -2718,7 +2954,10 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
           ceph::bufferlist d;
           if (on) {
             uint64_t len = x.length ? x.length : UINT64_MAX;
+            const auto s0 = ceph::mono_clock::now();
             r = co_await store_->read(oid, x.offset, len, &d);
+            if (g_lat_enabled)
+              ctx.store_read_us += std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - s0).count();
             ctx.read_error |= r == -EIO;
             if (r < 0) break;
           }

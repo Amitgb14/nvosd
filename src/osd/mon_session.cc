@@ -3,6 +3,7 @@
 #include "auth/RotatingKeyRing.h"
 #include "common/Cond.h"
 #include "common/errno.h"
+#include "messages/MOSDMarkMeDown.h"
 #include "messages/MOSDPGCreate2.h"
 #include "msg/async/AsyncMessenger.h"
 
@@ -31,7 +32,9 @@ MonSession::MonSession(CephContext* cct, int whoami, entity_addrvec_t public_add
       msgr_(new AnnouncingMessenger(cct, entity_name_t::OSD(whoami),
                                     public_addrs.front().get_nonce(), public_addrs)),
       monc_(cct, poolctx_),
-      mgrc_(cct, msgr_.get(), &monc_.monmap) {}
+      mgrc_(cct, msgr_.get(), &monc_.monmap),
+      whoami_(whoami),
+      public_addrs_(public_addrs) {}
 
 MonSession::~MonSession() { shutdown(); }
 
@@ -91,7 +94,15 @@ int MonSession::command(const std::string& json, ceph::bufferlist* out, std::str
 }
 
 void MonSession::subscribe_osdmap(epoch_t from) {
+  if (!started_) return;  // (tests: no monitors)
   if (monc_.sub_want("osdmap", from, 0)) monc_.renew_subs();
+}
+
+void MonSession::resubscribe_osdmap(epoch_t have) {
+  if (!started_) return;
+  monc_.sub_unwant("osdmap");
+  monc_.sub_want("osdmap", have, 0);
+  monc_.renew_subs();
 }
 
 void MonSession::got_osdmap(epoch_t e) { monc_.sub_got("osdmap", e); }
@@ -109,12 +120,23 @@ void MonSession::subscribe_pg_creates(epoch_t from) {
 
 void MonSession::send(Message* m) { monc_.send_mon_message(m); }
 
+bool MonSession::mark_down_now(epoch_t e, std::chrono::milliseconds timeout) {
+  std::unique_lock l(down_lock_);
+  down_answered_ = false;
+  send(new MOSDMarkMeDown(fsid(), whoami_, public_addrs_, e, true /* answer */));
+  return down_cv_.wait_for(l, timeout, [this] { return down_answered_; });
+}
+
 void MonSession::set_stats(ceph::ref_t<MPGStats> snapshot) {
   std::lock_guard l(stats_lock_);
   stats_ = std::move(snapshot);
 }
 
 const KeyStore* MonSession::service_keys() const { return monc_.rotating_secrets.get(); }
+
+void MonSession::ms_handle_connect(Connection* c) {
+  if (c->get_peer_type() == CEPH_ENTITY_TYPE_MON && on_session) reactor_.post([this] { on_session(); });
+}
 
 bool MonSession::ms_dispatch(Message* m) {
   switch (m->get_type()) {
@@ -125,6 +147,11 @@ bool MonSession::ms_dispatch(Message* m) {
       break;
     default:
       return false;
+  }
+  if (m->get_type() == MSG_OSD_MARK_ME_DOWN) {
+    std::lock_guard l(down_lock_);
+    down_answered_ = true;
+    down_cv_.notify_all();
   }
   auto ref = ceph::ref_t<Message>(m, false);
   reactor_.post([this, ref = std::move(ref)]() mutable { on_msg_(std::move(ref)); });

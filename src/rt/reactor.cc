@@ -12,6 +12,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace nvosd::rt {
 
@@ -122,10 +123,27 @@ void Reactor::unwatch(int fd) {
   fds_.erase(it);
 }
 
+namespace {
+IoKind kind_of(const iocb& cb) {
+  switch (cb.aio_lio_opcode) {
+    case IO_CMD_PREAD: case IO_CMD_PREADV: return IoKind::kRead;
+    case IO_CMD_FDSYNC: case IO_CMD_FSYNC: return IoKind::kFlush;
+    default: return IoKind::kWrite;
+  }
+}
+uint64_t length(const iocb& cb) {
+  if (cb.aio_lio_opcode != IO_CMD_PWRITEV) return cb.u.c.nbytes;
+  uint64_t n = 0;
+  for (size_t i = 0; i < cb.u.c.nbytes; ++i) n += static_cast<const iovec*>(cb.u.c.buf)[i].iov_len;
+  return n;
+}
+}  // namespace
+
 bool Reactor::AioOp::await_suspend(std::coroutine_handle<> handle) {
   h = handle;
   cb.data = this;
   io_set_eventfd(&cb, r.aio_efd_);
+  if (auto f = g_io_faults.take(kind_of(cb))) fault = new IoFaults::Fault(*f);
   // Submitted in a batch once the ready tasks have run (one io_submit for
   // every I/O started in this pass, e.g. a commit's log record and data).
   r.aio_pending_.push_back(this);
@@ -134,19 +152,119 @@ bool Reactor::AioOp::await_suspend(std::coroutine_handle<> handle) {
 
 thread_local AioStats g_aio_stats;
 
+void Reactor::show(const Sent& l, IoSign::Oldest& o) {
+  constexpr auto relaxed = std::memory_order_relaxed;
+  if (l.first) {
+    const iocb& cb = l.first->cb;
+    o.kind.store(kind_of(cb), relaxed);
+    o.off.store(uint64_t(cb.u.c.offset), relaxed);
+    o.len.store(length(cb), relaxed);
+  }
+  o.sent.store(l.first ? l.first->sent : 0, relaxed);
+}
+
+void Reactor::link(AioOp* op, int64_t begun, int64_t now) {
+  Sent& l = sent_list(*op);
+  op->begun = begun;
+  op->sent = now;
+  op->prev = l.last;
+  op->next = nullptr;
+  (l.last ? l.last->next : l.first) = op;
+  l.last = op;
+  if (l.first == op) show(l, &l == &sent_ios_ ? sign_.io : sign_.flush);
+}
+
+void Reactor::unlink(AioOp* op) {
+  Sent& l = sent_list(*op);
+  const bool first = l.first == op;
+  (op->prev ? op->prev->next : l.first) = op->next;
+  (op->next ? op->next->prev : l.last) = op->prev;
+  if (first) show(l, &l == &sent_ios_ ? sign_.io : sign_.flush);
+}
+
+// It goes on, with its op->res.
+void Reactor::answered(AioOp* op, int64_t now) {
+  constexpr auto relaxed = std::memory_order_relaxed;
+  if (op->begun > sign_.newest_answered.load(relaxed)) sign_.newest_answered.store(op->begun, relaxed);
+  sign_.last_answer.store(now, relaxed);
+  unlink(op);
+  ready_.push_back(op->h);
+}
+
+namespace {
+// Tests: a call that does not come back.
+void wait_for_fault(IoKind k, const IoFaults::Fault& f) {
+  const auto until = Clock::now() + f.delay;
+  while (f.what == IoFaults::Fault::kDelay ? Clock::now() < until : !g_io_faults.over(k, f.gen))
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+}
+}  // namespace
+
+Reactor::Blocking::Blocking(IoKind k) : r_(Reactor::current_or_null()) {
+  if (!r_) return;
+  r_->sign_.blocked_kind.store(k, std::memory_order_relaxed);
+  r_->sign_.blocked.store(IoSign::ns(Clock::now()), std::memory_order_relaxed);
+  if (auto f = g_io_faults.take(k)) wait_for_fault(k, *f);
+}
+Reactor::Blocking::~Blocking() {
+  if (!r_) return;
+  constexpr auto relaxed = std::memory_order_relaxed;
+  IoSign& s = r_->sign_;
+  // An answer as any other: also to what was sent before it, and has none.
+  if (const int64_t begun = s.blocked.load(relaxed); begun > s.newest_answered.load(relaxed))
+    s.newest_answered.store(begun, relaxed);
+  s.last_answer.store(IoSign::ns(Clock::now()), relaxed);
+  s.blocked.store(0, relaxed);
+}
+
+// Tests: op is one that the disk does not get, or whose answer nobody gets, until
+// that is over.
+Task<void> Reactor::hold(Reactor& r, AioOp* op) {
+  const std::unique_ptr<IoFaults::Fault> f(std::exchange(op->fault, nullptr));
+  const IoKind k = kind_of(op->cb);
+  const auto until = Clock::now() + f->delay;
+  while (f->what == IoFaults::Fault::kDelay ? Clock::now() < until : !g_io_faults.over(k, f->gen))
+    co_await r.sleep_for(std::chrono::milliseconds(2));
+  if (f->what == IoFaults::Fault::kHold) {
+    r.unlink(op);
+    r.aio_pending_.push_back(op);
+  } else {
+    r.answered(op, IoSign::ns(Clock::now()));
+  }
+}
+
 // Submit queued ops, FIFO, as many as the context has room for, in as few
 // io_submit calls as possible. An op the kernel rejects resumes with the
 // error; on EAGAIN the rest wait for completions.
 void Reactor::submit_pending_aio() {
+  constexpr auto relaxed = std::memory_order_relaxed;
   while (!aio_pending_.empty() && aio_inflight_ < opts_.aio_depth) {
+    if (AioOp* op = aio_pending_.front(); op->fault && op->fault->what == IoFaults::Fault::kHold) {
+      aio_pending_.pop_front();
+      const int64_t now = IoSign::ns(Clock::now());
+      link(op, now, now);
+      spawn(hold(*this, op));
+      continue;
+    }
     iocb* cbs[64];
     size_t k = std::min<size_t>({aio_pending_.size(), opts_.aio_depth - aio_inflight_, 64});
-    for (size_t i = 0; i < k; ++i) cbs[i] = &aio_pending_[i]->cb;
+    uint64_t bytes = 0;
+    for (size_t i = 0; i < k; ++i) {
+      bytes += length(aio_pending_[i]->cb);
+      if (i && bytes > kMaxSubmitBytes) k = i;
+      else if (aio_pending_[i]->fault && aio_pending_[i]->fault->what == IoFaults::Fault::kHold) k = i;  // (next pass)
+      else cbs[i] = &aio_pending_[i]->cb;
+    }
     auto t0 = std::chrono::steady_clock::now();
+    const int64_t now = IoSign::ns(t0);
+    sign_.blocked_kind.store(IoKind::kSubmit, relaxed);
+    sign_.blocked.store(now, relaxed);
+    if (auto f = g_io_faults.take(IoKind::kSubmit)) wait_for_fault(IoKind::kSubmit, *f);
     int n = io_submit(aio_, long(k), cbs);
+    const int64_t sent = IoSign::ns(std::chrono::steady_clock::now());
+    sign_.blocked.store(0, relaxed);
     g_aio_stats.calls++;
-    uint64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                      std::chrono::steady_clock::now() - t0).count();
+    const uint64_t ns = uint64_t(sent - now);
     g_aio_stats.submit_ns += ns;
     if (ns > 20000) {
       g_aio_stats.slow++;
@@ -155,7 +273,9 @@ void Reactor::submit_pending_aio() {
     if (n > 0) {
       g_aio_stats.n += n;
       aio_inflight_ += n;
+      for (int i = 0; i < n; ++i) link(aio_pending_[i], now, sent);
       aio_pending_.erase(aio_pending_.begin(), aio_pending_.begin() + n);
+      if (!aio_pending_.empty()) reap_aio();
       continue;
     }
     if (n == -EAGAIN || n == 0) break;  // kernel queue full: retry on completion
@@ -188,21 +308,65 @@ Reactor::AioOp Reactor::fdatasync(int fd) {
 }
 
 bool Reactor::post(std::function<void()> fn) {
+  // What this thread's reactor handed us in post_batched() comes first.
+  if (Reactor* cur = tls_reactor; cur && cur != this && !cur->outbox_.empty()) cur->flush_outbox(this);
   bool taken;
+  post_now(std::move(fn), &taken);
+  return taken;
+}
+
+void Reactor::post_batched(std::function<void()> fn) {
+  Reactor* cur = tls_reactor;
+  if (!cur || cur == this || !cur->running_) {
+    post(std::move(fn));
+    return;
+  }
+  auto it = std::find_if(cur->outbox_.begin(), cur->outbox_.end(), [this](const Outbox& b) { return b.to == this; });
+  if (it == cur->outbox_.end()) it = cur->outbox_.insert(it, Outbox{this, {}});
+  it->fns.push_back(std::move(fn));
+  if (!std::exchange(cur->outbox_waits_, true)) cur->outbox_since_ = Clock::now();
+}
+
+void Reactor::flush_outbox(Reactor* to) {
+  bool taken;
+  if (!to) outbox_waits_ = false;
+  for (auto& b : outbox_) {
+    if ((to && b.to != to) || b.fns.empty()) continue;
+    auto fns = std::move(b.fns);
+    b.fns.clear();
+    if (fns.size() == 1) {
+      b.to->post_now(std::move(fns[0]), &taken);
+    } else {
+      b.to->post_now([to = b.to, fns = std::move(fns)]() mutable {
+        for (auto& fn : fns) {
+          fn();
+          to->run_deferred_if_late();
+        }
+      }, &taken);
+    }
+  }
+}
+
+uint64_t Reactor::posts() {
+  std::lock_guard l(post_lock_);
+  return posts_;
+}
+
+void Reactor::post_now(std::function<void()> fn, bool* taken) {
   {
     std::lock_guard l(post_lock_);
     posted_.push_back(std::move(fn));
-    taken = in_run_;
+    ++posts_;
+    *taken = in_run_;
   }
   // seq_cst: pairs with run()'s sleeping_ store then have_posted_ load.
   have_posted_.store(true, std::memory_order_seq_cst);
   // A polling reactor checks have_posted_ on every loop: no wakeup needed
   // (the write is a syscall on another core's hot path), unless it went
   // to sleep after being idle.
-  if (opts_.poll && !sleeping_.load(std::memory_order_seq_cst)) return taken;
+  if (opts_.poll && !sleeping_.load(std::memory_order_seq_cst)) return;
   uint64_t one = 1;
   [[maybe_unused]] auto r = ::write(post_efd_, &one, sizeof one);
-  return taken;
 }
 
 // run() has nothing left to do: end it, unless a post() got in first (it may
@@ -227,6 +391,7 @@ void Reactor::run_posted() {
     auto t0 = Clock::now();
     fn();
     if (stall_us_) note_stall(t0, nullptr, "posted");
+    run_deferred_if_late();
   }
 }
 
@@ -245,11 +410,13 @@ void Reactor::reap_aio() {
   for (;;) {
     int n = io_getevents(aio_, 0, 64, evs, &zero);
     if (n <= 0) break;
+    const int64_t now = IoSign::ns(Clock::now());
     for (int i = 0; i < n; ++i) {
       auto* op = static_cast<AioOp*>(evs[i].data);
       op->res = static_cast<long>(evs[i].res);
       --aio_inflight_;
-      ready_.push_back(op->h);
+      if (op->fault) spawn(hold(*this, op));
+      else answered(op, now);
     }
     if (n < 64) break;
   }
@@ -269,7 +436,9 @@ void Reactor::poll_events(bool block) {
       ts.tv_nsec = ns % 1'000'000'000;
     }
   }
+  if (block) sign_.asleep.store(true, std::memory_order_release);
   int n = epoll_pwait2(epfd_, evs, 64, tp, nullptr);
+  if (block) sign_.asleep.store(false, std::memory_order_relaxed);
   if (n < 0) {
     if (errno == EINTR) return;
     fail("epoll_pwait2", errno);
@@ -298,6 +467,15 @@ void Reactor::poll_events(bool block) {
   }
 }
 
+void Reactor::run_deferred() {
+  while (!deferred_.empty()) {
+    deferred_now_.swap(deferred_);  // (both keep their capacity)
+    for (auto& fn : deferred_now_) fn();
+    deferred_now_.clear();
+  }
+  if (outbox_waits_) flush_outbox(nullptr);  // (defers nothing)
+}
+
 void Reactor::run() {
   // A stop() requested before run() (e.g. by a coroutine that failed
   // before its first suspension) makes run() return at once.
@@ -306,25 +484,34 @@ void Reactor::run() {
     explicit InRun(Reactor& re) : r(re) { set(true); }
     ~InRun() { set(false); }
     void set(bool on) {
+      r.running_ = on;
       std::lock_guard l(r.post_lock_);
       r.in_run_ = on;
+      r.sign_.asleep.store(!on, std::memory_order_release);
     }
   } in_run(*this);
   auto last_work = Clock::now();
+  run_deferred();  // from before run()
   for (;;) {
-    ++loops_;
+    sign_.loops.store(++loops_, std::memory_order_release);
     bool worked = !ready_.empty();
     while (!ready_.empty()) {
-      auto h = ready_.front();
-      ready_.pop_front();
-      if (stall_us_) {
-        auto t0 = Clock::now();
-        void* fn = *static_cast<void**>(h.address());  // the frame's resume function
-        h.resume();
-        note_stall(t0, fn, "resume");
-      } else {
-        h.resume();
+      // Those ready now, then what they deferred (or before, if that takes long: a
+      // reply does not wait for all the writes behind it); then those they made ready.
+      for (size_t n = ready_.size(); n > 0; --n) {
+        auto h = ready_.front();
+        ready_.pop_front();
+        if (stall_us_) {
+          auto t0 = Clock::now();
+          void* fn = *static_cast<void**>(h.address());  // the frame's resume function
+          h.resume();
+          note_stall(t0, fn, "resume");
+        } else {
+          h.resume();
+        }
+        run_deferred_if_late();
       }
+      run_deferred();
     }
     submit_pending_aio();  // the I/O those tasks started, in one batch
     // (ready_ has the tasks whose I/O was refused just now.)
@@ -362,6 +549,7 @@ void Reactor::run() {
     run_timers();
     run_posted();
     if (!idle_.empty()) resume_idle();
+    run_deferred();  // what posted functions and idle tasks deferred
   }
   stopping_ = false;  // the reactor may run again
 }

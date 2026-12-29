@@ -2,13 +2,19 @@
 // for a PG while its removal ends, and whom a clean PG tells to remove a copy. And
 // PG logs that find no room, as far as it takes an Osd (staged_test has the rest).
 #include <gtest/gtest.h>
+#include <poll.h>
 
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
+#include <thread>
 
+#include "auth/KeyRing.h"
+#include "auth/none/AuthNoneProtocol.h"
 #include "cls/lock/cls_lock_ops.h"
 #include "global/global_init.h"
+#include "messages/MOSDPing.h"
 #include "messages/MOSDPGCreate2.h"
 #include "messages/MOSDPGLog.h"
 #include "messages/MOSDRepOpReply.h"
@@ -25,6 +31,15 @@ using namespace std::chrono_literals;
 namespace {
 boost::intrusive_ptr<CephContext> g_ctx;
 }
+
+namespace nvosd::net {
+struct Msgr2ConnTest {
+  static int fd(Msgr2Conn& c) { return c.stream_.fd(); }
+  static const std::shared_ptr<std::atomic<int>>& ops(Msgr2Conn& c) { return c.ops_; }
+  static bool at_once(Msgr2Conn& c) { return c.at_once_; }
+  static void set_lossless(Msgr2Conn& c) { c.lossless_ = true; }
+};
+}  // namespace nvosd::net
 
 namespace nvosd::osd {
 
@@ -74,6 +89,9 @@ struct OsdTest {
   static size_t tries(Osd& o) { return o.recovery_turns_.tries(); }
   static size_t turns_waiting(Osd& o) { return o.recovery_turns_.waiting(); }
   static net::Msgr2Server& server(Osd& o) { return *o.server_; }
+  static void message(Osd& o, std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
+    o.handle_message(std::move(c), std::move(m));
+  }
 };
 
 namespace {
@@ -275,6 +293,277 @@ class RemovalTest : public ::testing::Test {
   spg_t pg;
   Osd* osd = nullptr;
 };
+
+// ---- when messages leave
+
+// A write's copies are on their sockets before the primary's own commit begins: the
+// replicas work while it does. osd.1 is a server that takes all and answers nothing.
+TEST_F(RemovalTest, TheReplicasHaveAWriteBeforeWeCommitIt) {
+  net::TcpListener listener(r, "127.0.0.1", 0);
+  entity_addr_t a;
+  a.parse(("v2:127.0.0.1:" + std::to_string(listener.port()) + "/7").c_str());
+  KeyRing keys;
+  std::shared_ptr<net::Msgr2Conn> theirs;
+  int repops = 0;
+  net::Msgr2Server replica(g_ctx.get(), &keys, entity_name_t::OSD(1), entity_addrvec_t(a),
+                           [&](std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
+                             if (m->get_type() != MSG_OSD_PING) theirs = c;
+                             repops += m->get_type() == MSG_OSD_REPOP;
+                           });
+  rt::spawn(replica.serve(listener));
+  run([&]() -> rt::Task<void> {
+    change_and_apply({0}, 0, [&](OSDMap::Incremental& i) {
+      i.new_up_client[1] = i.new_up_cluster[1] = i.new_hb_back_up[1] = i.new_hb_front_up[1] = entity_addrvec_t(a);
+    });
+    create();
+    EXPECT_TRUE(co_await until([&] { return clean(); })) << state();
+    OsdTest::server(*osd).set_authorizer_fn([](int) -> AuthAuthorizer* {  // (there is no monitor to give one)
+      auto auth = new AuthNoneAuthorizer;
+      EntityName n;
+      n.from_str("osd.0");
+      auth->build_authorizer(n, 0);
+      return auth;
+    });
+    change_and_apply({0, 1}, 0, [&](OSDMap::Incremental& i) {
+      pg_pool_t p = *map->get_pg_pool(pg.pool());
+      p.size = 2;
+      p.last_change = i.epoch;
+      i.new_pools[pg.pool()] = p;
+    });
+    // osd.1 has nothing, then has made its copy.
+    pg_info_t info(pg);
+    info.history = history(now());
+    pg_notify_t n(shard_id_t::NO_SHARD, shard_id_t::NO_SHARD, now(), now(), info, PastIntervals(), PG_FEATURE_CLASSIC_ALL);
+    OsdTest::event(*osd, pg, std::make_shared<PGPeeringEvent>(now(), now(), MNotifyRec(pg, pg_shard_t(1), n, CEPH_FEATURES_ALL)));
+    EXPECT_TRUE(co_await until([&] { return state().find("Started/Primary/Active") != std::string::npos; })) << state();
+    co_await r.sleep_for(50ms);
+    OsdTest::event(*osd, pg, std::make_shared<PGPeeringEvent>(now(), now(), MInfoRec(pg_shard_t(1), info, now())));
+    EXPECT_TRUE(co_await until([&] { return osd->find_pg(pg)->ps().is_active() && theirs; })) << state();
+    if (!theirs || !osd->find_pg(pg)->ps().is_active()) co_return;
+    co_await r.sleep_for(200ms);  // all that was on the way is read
+    const int fd = net::Msgr2ConnTest::fd(*theirs);
+    auto waiting = [fd](int ms) {
+      pollfd p{fd, POLLIN, 0};
+      return ::poll(&p, 1, ms) == 1;
+    };
+    EXPECT_FALSE(waiting(0));
+
+    const hobject_t o(object_t("o"), "", CEPH_NOSNAP, 0, pg.pool(), "");
+    bool began = false, there = false;
+    ObjectStore::Transaction t;
+    ceph::bufferlist data;
+    data.append(std::string(4096, 'x'));
+    t.write(coll_t(pg), ghobject_t(o), 0, data.length(), data);
+    // In the store's commit, before anything that waits.
+    t.register_on_applied_sync(new LambdaContext([&](int) {
+      began = true;
+      there = waiting(1000);
+    }));
+    PG::WriteInfo w;
+    w.exists = true;
+    w.new_size = w.bytes_written = data.length();
+    store::Need need;
+    need.blocks = 1;
+    need.keys = 1;
+    bool ended = false;
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      eversion_t v;
+      version_t uv = 0;
+      co_await osd->find_pg(pg)->submit_write(o, osd_reqid_t(), utime_t(), std::move(t), w, &v, &uv, need);
+      ended = true;
+    });
+    EXPECT_TRUE(co_await until([&] { return began && repops == 1; }));
+    EXPECT_TRUE(there) << "the store committed the write before osd.1's copy was sent";
+    EXPECT_FALSE(ended);  // osd.1 has not answered
+    change_and_apply({0}, 0);
+    EXPECT_TRUE(co_await until([&] { return ended; }));
+    theirs.reset();
+  });
+}
+
+// A message for a PG of another core is in that core's queue at once if it came through a
+// session (its lock goes then), and with the others of the round if it is a client's.
+TEST_F(RemovalTest, SessionsMessagesGoToTheOtherCoreAtOnce) {
+  run([&]() -> rt::Task<void> {
+    std::promise<rt::Reactor*> made;
+    std::promise<void> end;
+    std::thread thread([&] {
+      rt::Reactor other;  // does not run: it only counts what comes
+      made.set_value(&other);
+      end.get_future().wait();
+    });
+    rt::Reactor& other = *made.get_future().get();
+    {
+      OsdConfig cfg;
+      cfg.public_addrs = address(0);
+      OsdShared two(g_ctx.get(), cfg, 2);
+      two.mon = std::make_unique<MonSession>(g_ctx.get(), 0, cfg.public_addrs, r, [](ceph::ref_t<Message>) {});
+      Osd o0(two, 0, r), o1(two, 1, other), o1_here(two, 1, r), o0_there(two, 0, other);
+      two.shards = {&o0, &o1};
+      pg_t to(0, pg.pool());
+      while (two.shard_of(to) != 1) to.set_ps(to.ps() + 1);
+      spg_t spg(to);
+      auto op = [&](int tid) {
+        return ceph::make_message<MOSDOp>(0, tid, hobject_t(object_t("o"), "", CEPH_NOSNAP, to.ps(), to.pool(), ""),
+                                          spg, now(), 0, 0);
+      };
+      auto session = client(), theirs = client();
+      net::Msgr2ConnTest::set_lossless(*session);
+      session->fanout_registered = theirs->fanout_registered = true;
+      const uint64_t before = other.posts();
+      OsdTest::message(o0, theirs, op(1));
+      OsdTest::message(o0, theirs, op(2));
+      EXPECT_EQ(other.posts(), before);
+      OsdTest::message(o0, session, op(3));
+      EXPECT_EQ(other.posts(), before + 2);  // the client's two in one, as they came first
+      OsdTest::message(o0, session, op(4));
+      EXPECT_EQ(other.posts(), before + 3);
+      OsdTest::message(o0, theirs, op(5));
+      EXPECT_EQ(other.posts(), before + 3);
+      co_await r.yield();
+      EXPECT_EQ(other.posts(), before + 4);
+
+      // A ping for core 0 goes at once, too, and its answer will; not what a client
+      // calls a ping.
+      two.shards = {&o0_there, &o1_here};
+      auto ping = [&](entity_name_t from) {
+        auto m = ceph::make_message<MOSDPing>(uuid_d(), now(), MOSDPing::PING, utime_t(), ceph::signedspan::zero(),
+                                              ceph::signedspan::zero(), now(), 0);
+        m->set_src(from);
+        return m;
+      };
+      auto hb = client();
+      OsdTest::message(o1_here, hb, ping(entity_name_t::CLIENT(7)));
+      EXPECT_FALSE(net::Msgr2ConnTest::at_once(*hb));
+      const uint64_t then = other.posts();
+      OsdTest::message(o1_here, hb, ping(entity_name_t::OSD(1)));
+      EXPECT_TRUE(net::Msgr2ConnTest::at_once(*hb));
+      EXPECT_EQ(other.posts(), then + 1);
+      EXPECT_FALSE(net::Msgr2ConnTest::at_once(*theirs));
+    }
+    end.set_value();
+    thread.join();
+  });
+}
+
+// The only op that a client has under way goes to its PG's core at once, behind what
+// this core had batched for that one; with a second one it waits for the round's end.
+TEST_F(RemovalTest, AClientsOnlyOpGoesToTheOtherCoreAtOnce) {
+  run([&]() -> rt::Task<void> {
+    std::promise<rt::Reactor*> made;
+    std::promise<void> start;
+    std::thread thread([&] {
+      rt::Reactor other;
+      other.keep_alive(true);
+      made.set_value(&other);
+      start.get_future().wait();
+      other.run();
+    });
+    rt::Reactor& other = *made.get_future().get();
+    std::string order;
+    {
+      OsdConfig cfg;
+      cfg.public_addrs = address(0);
+      OsdShared two(g_ctx.get(), cfg, 2);
+      two.mon = std::make_unique<MonSession>(g_ctx.get(), 0, cfg.public_addrs, r, [](ceph::ref_t<Message>) {});
+      Osd o0(two, 0, r), o1(two, 1, other);
+      two.shards = {&o0, &o1};
+      pg_t to(0, pg.pool());
+      while (two.shard_of(to) != 1) to.set_ps(to.ps() + 1);
+      spg_t spg(to);
+      auto c = client();
+      c->fanout_registered = true;
+      auto op = [&](int tid) {
+        auto m = ceph::make_message<MOSDOp>(0, tid, hobject_t(object_t("o"), "", CEPH_NOSNAP, to.ps(), to.pool(), ""),
+                                            spg, now(), 0, 0);
+        net::hold_share(*m, budget.try_take(4096), std::make_shared<net::OpUnderWay>(net::Msgr2ConnTest::ops(*c)));
+        return m;
+      };
+      auto seen = [&](char t) {  // what o1 has got by then: (it has no map)
+        return [&, t] { order += t + std::to_string(o1.stats().waited_for_map); };
+      };
+      const uint64_t before = other.posts();
+      other.post_batched(seen('a'));
+      EXPECT_EQ(other.posts(), before);
+      auto one = op(1);
+      OsdTest::message(o0, c, one);
+      EXPECT_EQ(other.posts(), before + 2);  // the batch, and the op
+      other.post_batched(seen('b'));
+      auto two_ops = op(2);
+      OsdTest::message(o0, c, two_ops);
+      EXPECT_EQ(other.posts(), before + 2);
+      co_await r.yield();
+      EXPECT_EQ(other.posts(), before + 3);
+      std::atomic<bool> done{false};
+      other.post(seen('c'));
+      other.post([&] {
+        done = true;
+        other.stop();
+      });
+      start.set_value();
+      EXPECT_TRUE(co_await until([&] { return done.load(); }));
+      thread.join();
+    }
+    EXPECT_EQ(order, "a0b1c2");
+  });
+}
+
+// An op counts as under way on its connection until its answer goes, also if its
+// message stays; one that gets no answer, until its message is freed.
+TEST_F(RemovalTest, AnOpIsUnderWayUntilItIsAnswered) {
+  run([&]() -> rt::Task<void> {
+    change_and_apply({0}, 0);
+    create();
+    EXPECT_TRUE(co_await until([&] { return clean(); })) << state();
+    auto c = client();
+    auto& ops = *net::Msgr2ConnTest::ops(*c);
+    auto op = [&](int tid) {
+      auto m = client_op(tid);
+      auto share = budget.try_take(4096);
+      net::hold_share(*m, std::move(share), std::make_shared<net::OpUnderWay>(net::Msgr2ConnTest::ops(*c)));
+      return m;
+    };
+    // The PG runs it.
+    auto m = op(1), other = op(2);
+    EXPECT_EQ(ops, 2);
+    uint64_t w = c->writes();
+    OsdTest::op(*osd, c, m);
+    EXPECT_TRUE(co_await until([&] { return c->writes() == w + 1; }));
+    EXPECT_EQ(ops, 1);
+    // The only one now: written before anything else runs.
+    w = c->writes();
+    bool answered = false;
+    for (int i = 0; i < 200 && !answered; ++i) {
+      if (!i) OsdTest::op(*osd, c, other);
+      answered = ops == 0;
+      EXPECT_EQ(c->writes(), w + answered);
+      if (!answered) co_await r.yield();
+    }
+    EXPECT_TRUE(answered);
+    // Refused.
+    auto none = client();
+    none->osd_caps = nullptr;
+    auto refused = client_op(3);
+    net::hold_share(*refused, budget.try_take(4096),
+                    std::make_shared<net::OpUnderWay>(net::Msgr2ConnTest::ops(*none)));
+    OsdTest::op(*osd, none, refused);
+    EXPECT_EQ(*net::Msgr2ConnTest::ops(*none), 0);
+    EXPECT_EQ(none->writes(), 1u);
+    // Dropped: this OSD is not the primary any more.
+    change_and_apply({1}, 1);
+    auto dropped = op(4);
+    OsdTest::op(*osd, c, dropped);
+    co_await r.sleep_for(5ms);
+    EXPECT_EQ(ops, 1);
+    dropped = nullptr;
+    EXPECT_EQ(ops, 0);
+    // The connection may go before the message.
+    auto last = op(5);
+    c->close();
+    c = nullptr;
+    last = nullptr;
+  });
+}
 
 // ---- what comes while the removal ends
 
@@ -1586,6 +1875,7 @@ int main(int argc, char** argv) {
   ::testing::InitGoogleTest(&argc, argv);
   std::vector<const char*> args;
   std::map<std::string, std::string> defaults{
+      {"auth_cluster_required", "none"}, {"auth_service_required", "none"}, {"auth_client_required", "none"},
       {"mon_host", "127.0.0.1:1"}, {"log_file", ""}, {"admin_socket", ""}};
   g_ctx = global_init(&defaults, args, CEPH_ENTITY_TYPE_OSD, CODE_ENVIRONMENT_UTILITY,
                       CINIT_FLAG_NO_DEFAULT_CONFIG_FILE | CINIT_FLAG_NO_MON_CONFIG |
