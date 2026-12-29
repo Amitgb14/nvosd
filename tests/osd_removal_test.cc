@@ -528,6 +528,22 @@ TEST_F(ResentTest, Limits) {
     });
   }
 }
+// At the limit those go that are held only as their second answer can be lost.
+TEST_F(ResentTest, TheLimitAfterAllCame) {
+  configure = [&](OsdConfig& cfg) { cfg.resent_entries = 5; };
+  run([&]() -> rt::Task<void> {
+    co_await begin();
+    auto c = client(), d = client();
+    co_await appends(c, 100, 100);
+    co_await new_interval();
+    co_await appends(c, 100, 100);
+    co_await appends(d, 1, 2 * kLog, "o", 8);
+    EXPECT_LE(log_length(), kLog + 1u);
+    EXPECT_EQ(OsdTest::held_entries(*osd), 0u);
+    // (Not given up: one that is told to keep a write is still waited for.)
+    EXPECT_EQ(size(), 2u * kLog + 1);
+  });
+}
 // It waits for a client of which nothing comes as long as it is told to.
 TEST_F(ResentTest, AClientThatDoesNotCome) {
   configure = [&](OsdConfig& cfg) { cfg.resent_wait = 1s; };

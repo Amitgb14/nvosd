@@ -67,7 +67,7 @@ TEST_F(ResentUnit, TheSecondAnswerIsLost) {
   comes(1, 10, true);
   EXPECT_EQ(r.hold_from(), at(1));
   comes(1, 11);
-  later(29s);
+  later(1s);
   EXPECT_EQ(r.hold_from(), at(1));
   later(1s);
   EXPECT_FALSE(r.holds());
@@ -179,6 +179,19 @@ TEST_F(ResentUnit, GivenUpUntilTheNextInterval) {
   EXPECT_FALSE(r.holds());
   begin();
   EXPECT_TRUE(r.holds());
+}
+// Too many are held: those of clients that have sent all again go first.
+TEST_F(ResentUnit, AnsweredOnesGoFirst) {
+  add(1, req(1, 10)), add(2, req(2, 10)), add(3, req(3, 10));
+  begin();
+  comes(1, 10, true);
+  comes(3, 10, true);
+  r.dropped(req(3, 10), at(3), a, now);
+  EXPECT_EQ(r.waits_for(), std::pair(size_t(3), size_t(1)));
+  r.let_answered_go();
+  EXPECT_EQ(r.hold_from(), at(2));
+  comes(2, 11);
+  EXPECT_EQ(r.hold_from(), at(3));  // told to wait again
 }
 TEST_F(ResentUnit, EntriesBefore) {
   for (int i = 1; i <= 5; ++i) add(i, req(1, i));

@@ -34,8 +34,12 @@ class Resent {
   using Duration = std::chrono::steady_clock::duration;
   using ConnRef = std::shared_ptr<Conn>;
   // An answer that was sent so long ago has arrived, if the connection is still open;
-  // and one that was lost has led to the next question.
+  // surely so for a client that has nothing under way.
   static constexpr auto kArrived = std::chrono::seconds(30);
+  // The answer to a write that was found in the log can be lost, too. It is known for so
+  // long. (No longer: after each change a busy client has such writes, and all that come
+  // meanwhile are held with them.)
+  static constexpr auto kFound = std::chrono::seconds(2);
 
   // The PG is active, with this log (a list of pg_log_entry_t). wait: how long a client
   // is waited for of which nothing comes.
@@ -84,8 +88,7 @@ class Resent {
     Open& o = it->second;
     o.owed.erase(r.tid);
     o.until = std::max(o.until, now + wait_);
-    // Its answer can be lost, too. (Rare: it was not answered before.)
-    if (there) o.keep = now + kArrived;
+    if (there) o.keep = now + kFound;
     if (r.tid >= o.last && !o.came && sent_all()) o.came = true;
     if (o.came && o.owed.empty() && now >= o.keep) close(it);
   }
@@ -134,6 +137,20 @@ class Resent {
       if (o.owed.empty() && now >= o.keep && (o.came || now >= o.until)) close(it);
       it = next;
     }
+  }
+  // Too many: first those that have sent all again go.
+  void let_answered_go() {
+    for (auto it = open_.begin(); it != open_.end();) {
+      auto next = std::next(it);
+      if (it->second.came && it->second.owed.empty()) close(it);
+      it = next;
+    }
+  }
+  // How many clients are waited for, and how many writes that were dropped.
+  std::pair<size_t, size_t> waits_for() const {
+    size_t n = 0;
+    for (auto& [c, o] : open_) n += o.owed.size();
+    return {open_.size(), n};
   }
   // Too many, or no room for them: as without all this, until the next interval.
   void give_up() {

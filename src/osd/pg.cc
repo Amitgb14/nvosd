@@ -816,18 +816,27 @@ void PG::let_go_if_short() {
   if (!osd_.logs_may_grow()) let_go("the store here is short of room");
   else if (peer && peer->second < kPeerWrite) let_go("a replica's store is short of room");
 }
-void PG::count_held() {
+// Everywhere the same: what we hold now, by which it changes for the OSD.
+bool PG::count_held_now() {
   const uint64_t n = ps_.get_pg_log().get_log().log.size(), usual = get_target_pg_log_entries();
   const uint64_t held = resent_.holds() && n > usual ? n - usual : 0;
-  if (held == held_entries_) return;
+  if (held == held_entries_) return true;
   const int64_t by = int64_t(held) - int64_t(held_entries_);
   held_entries_ = held;
-  if (!osd_.holds_entries(by) && by > 0) let_go("the OSD holds too many");
+  return osd_.holds_entries(by) || by < 0;
+}
+void PG::count_held() {
+  if (count_held_now()) return;
+  resent_.let_answered_go();
+  if (resent_.holds()) let_go("the OSD holds too many");
+  else count_held_now();
 }
 void PG::let_go(const char* why) {
+  const auto [clients, writes] = resent_.waits_for();
   if (held_entries_)
     std::cerr << "pg " << pgid_ << ": trims its log again, though clients may still send writes in it again, which "
-              << "could then be applied twice: " << why << " (" << held_entries_ << " more entries than usual)"
+              << "could then be applied twice: " << why << " (" << held_entries_ << " more entries than usual, for " << clients
+              << " clients and " << writes << " writes that they were told to keep)"
               << std::endl;
   resent_.give_up();
   osd_.holds_entries(-int64_t(std::exchange(held_entries_, 0)));

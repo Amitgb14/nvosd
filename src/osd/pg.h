@@ -517,6 +517,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   Resent<net::Msgr2Conn> resent_;
   uint64_t held_entries_ = 0;  // of our log, beyond the usual length
   void count_held();
+  bool count_held_now();  // false: too many
   void let_go(const char* why);
   std::shared_ptr<rt::Event> repop_acked_;  // or a place in the line is free
   void ask_for_room(pg_shard_t peer);
