@@ -797,7 +797,8 @@ TEST(AboveTheEnd, PushesWaitUntilSomethingIsDeleted) {
 
 // A replica has told its PGs their shares. Its own clients then write as fast as
 // they are let in, and just before the shares are 2 s old all PGs send at once what
-// they may. Every commit must do, also with 180 PGs on this 1 GiB (of which some 900 MiB are for data). Then the promises run out: the
+// they may. Every commit must do, also with 180 PGs on this 1 GiB (of which some 900 MiB are for data), and with 200, where
+// it is above its end from the start and all shares are 0: writes sent before that was so still come. Then the promises run out: the
 // own clients go on. The same with what recovery brings in place of own clients.
 struct PromiseCase {
   int pgs;
@@ -815,7 +816,8 @@ INSTANTIATE_TEST_SUITE_P(Room, PromiseTest,
                                            PromiseCase{40, 0.7, true, true}, PromiseCase{50, 0.7, true, true},
                                            PromiseCase{8, 0.3, false, true}, PromiseCase{50, 0.3, false, true},
                                            PromiseCase{100, 0.3}, PromiseCase{100, 0.3, true, true}, PromiseCase{180, 0.02},
-                                           PromiseCase{180, 0.02, true, true}),
+                                           PromiseCase{180, 0.02, true, true}, PromiseCase{200, 0.01},
+                                           PromiseCase{200, 0.01, true, true}),
                          [](auto& i) { return std::to_string(i.param.pgs) + "from" + std::to_string(int(i.param.from * 100)) + (i.param.come ? "" : "idle") + (i.param.pushes ? "pushes" : ""); });
 TEST_P(PromiseTest, OwnClientsLeaveTheRoom) {
   const auto c = GetParam();
@@ -910,7 +912,7 @@ TEST_P(PromiseTest, OwnClientsLeaveTheRoom) {
       auto may = [&] { return p.check(0, (mib * 256 + 32) * 4096, false, true, now) == Go::kYes; };
       while (mib > 4 && !may()) --mib;
       if (!mib) continue;
-      EXPECT_TRUE(may());
+      EXPECT_EQ(may(), share > 0);
       ++writes;
       sent.add();
       rt::spawn_fn([&, t = write(mib * kMiB)]() mutable -> rt::Task<void> {
