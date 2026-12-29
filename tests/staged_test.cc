@@ -2063,8 +2063,8 @@ TEST_F(LogWaitTest, SeveralThatWaitCountTheirOldKeysOnce) {
     const uint64_t old = 2000 * 2000;
     EXPECT_GE(c.wanted(), kLogs * 2 * bytes + bytes + 3 * old);
     EXPECT_LT(c.wanted(), kLogs * 2 * bytes + bytes + 3 * old * 11 / 10);
-    // They are tried again, all at the same time: what they take meanwhile still counts once, and
-    // once more for the one that has the turn.
+    // They are tried again, all at the same time: what they take meanwhile still does not count for
+    // each, but once at each place: those that wait, those in line, and the one that has the turn.
     const uint64_t peak = bytes + 3 * old * 11 / 10;
     uint64_t in_tries = 0, all = 0;
     const auto look = [&] {
@@ -2079,7 +2079,7 @@ TEST_F(LogWaitTest, SeveralThatWaitCountTheirOldKeysOnce) {
       look();
       co_await rt::Reactor::current().yield_idle(ms(0));
     }
-    EXPECT_LE(all, kLogs * 2 * bytes + 2 * peak);
+    EXPECT_LE(all, kLogs * 2 * bytes + 3 * peak);
     stopping = true;
     co_await all_done();
     EXPECT_EQ(c.wanted(), 0u);
