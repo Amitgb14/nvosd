@@ -460,3 +460,10 @@ ceph-fuse as it is, mount's read-ahead 128 KiB, vllm-eager: "s": 2.929 "GBps": 1
 ceph-fuse as it is, mount's read-ahead 128 KiB, vllm: "s": 2.934 "GBps": 1.052 
 ceph-fuse as it is, mount's read-ahead 128 KiB, vllm-prefetch: "s": 8.067 "GBps": 0.383 
 ceph-fuse as it is, mount's read-ahead 128 KiB, vllm-eager: "s": 4.809 "GBps": 0.642 
+## #188, 2026-12-29: hint.sh, nvosd at 98fed6d, a cache of 384 MB in all, with other work on the machine
+H {"store": "nvosd", "round": 1, "hint": false, "before": {"reads": 584, "p50_ms": 0.51, "p99_ms": 2.51, "hits": 100.0}, "during": {"reads": 79, "p50_ms": 7.11, "p99_ms": 17.68, "hits": 42.9}, "after": {"reads": 574, "p50_ms": 0.52, "p99_ms": 2.86, "hits": 69.9}, "model_GBps": 3.02}
+H {"store": "nvosd", "round": 1, "hint": true, "before": {"reads": 591, "p50_ms": 0.5, "p99_ms": 4.4, "hits": 100.0}, "during": {"reads": 59, "p50_ms": 3.24, "p99_ms": 12.78, "hits": 100.0}, "after": {"reads": 602, "p50_ms": 0.53, "p99_ms": 2.66, "hits": 100.0}, "model_GBps": 3.32}
+H {"store": "nvosd", "round": 2, "hint": true, "before": {"reads": 618, "p50_ms": 0.48, "p99_ms": 1.02, "hits": 100.0}, "during": {"reads": 57, "p50_ms": 3.59, "p99_ms": 10.5, "hits": 100.0}, "after": {"reads": 621, "p50_ms": 0.54, "p99_ms": 2.35, "hits": 100.0}, "model_GBps": 3.62}
+H {"store": "nvosd", "round": 2, "hint": false, "before": {"reads": 578, "p50_ms": 0.55, "p99_ms": 4.99, "hits": 100.0}, "during": {"reads": 66, "p50_ms": 6.92, "p99_ms": 13.86, "hits": 42.4}, "after": {"reads": 643, "p50_ms": 0.54, "p99_ms": 3.46, "hits": 73.6}, "model_GBps": 3.35}
+H {"store": "nvosd", "round": 3, "hint": false, "before": {"reads": 574, "p50_ms": 0.46, "p99_ms": 2.44, "hits": 100.0}, "during": {"reads": 63, "p50_ms": 5.27, "p99_ms": 15.33, "hits": 46.0}, "after": {"reads": 593, "p50_ms": 0.58, "p99_ms": 4.66, "hits": 70.7}, "model_GBps": 3.55}
+H {"store": "nvosd", "round": 3, "hint": true, "before": {"reads": 638, "p50_ms": 0.48, "p99_ms": 4.56, "hits": 100.0}, "during": {"reads": 51, "p50_ms": 2.65, "p99_ms": 7.14, "hits": 100.0}, "after": {"reads": 601, "p50_ms": 0.48, "p99_ms": 5.5, "hits": 100.0}, "model_GBps": 3.63}

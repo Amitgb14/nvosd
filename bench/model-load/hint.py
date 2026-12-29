@@ -86,14 +86,15 @@ def turn(kv, vol, flags):
     for _ in range(10):
         was = disk()
         threads(4, lambda k: [kv.read(f"kv{i}", MiB) for i in range(k, HOT, 4)])
-        if disk() - was < MiB: break
+        missed = disk() - was
+        if missed < MiB: break
     else:
-        raise RuntimeError("the hot objects do not fit into the cache")
+        raise RuntimeError(f"the hot objects do not fit into the cache: {missed / MiB:.0f} of {HOT} MiB missed the tenth time")
     out, speed = {}, []
     for phase, until in (("before", lambda: time.sleep(3)), ("during", lambda: speed.append(load(vol, flags))), ("after", lambda: time.sleep(3))):
         r, read = hot_reads(kv, until)
         missed = read - (MODEL * MiB if phase == "during" else 0)
-        if missed < 0: raise RuntimeError("a part of the image was cached")
+        if missed < 0: raise RuntimeError(f"a part of the image was cached: {-missed / MiB:.0f} MiB")
         out[phase] = {**r, "hits": round(100 * (1 - missed / MiB / r["reads"]), 1)}
     return {**out, "model_GBps": round(speed[0], 2)}
 
