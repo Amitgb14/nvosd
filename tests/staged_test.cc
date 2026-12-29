@@ -2571,7 +2571,9 @@ TEST_F(LogWaitTest, TheNextLogHasItsOwnClock) {
     EXPECT_TRUE(c.short_of_room());
     co_await until([&] { return b.r != 1; });
     EXPECT_EQ(b.r, -ENOSPC);
-    EXPECT_GE(b.after - a.after, 2.9);
+    // Its clock began after the first one went in, so after the deletes began. (Not by a.after: that
+    // is once the first one is on the disk, some time later.)
+    EXPECT_GE(b.after, 1.5 + 3);
   });
 }
 
