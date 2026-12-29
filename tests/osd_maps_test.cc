@@ -18,6 +18,7 @@
 #include "messages/MOSDBoot.h"
 #include "messages/MOSDOp.h"
 #include "messages/MOSDMap.h"
+#include "messages/MOSDPGLog.h"
 #include "messages/MOSDPGTemp.h"
 #include "mon/MonSub.h"
 #include "osd/helper.h"
@@ -79,6 +80,7 @@ struct OsdTest {
   static void stay(Osd& o, rt::Clock::duration d) { o.maps_stay_ = d; }
   static void reports(Osd& o) { rt::spawn(o.report_loop()); }
   static size_t may_ask(Osd& o) { return o.may_ask_.size(); }
+  static rt::Clock::duration stay(Osd& o) { return o.maps_stay_; }
   // The PG was here, and its removal has not ended: what comes meanwhile waits.
   static void after_removal(Osd& o, spg_t pg, PGPeeringEventRef e) { o.after_removal_[pg].push_back(std::move(e)); }
   static void removed(Osd& o, spg_t pg) {
@@ -2083,12 +2085,41 @@ class OldMapsTest : public OsdMapsTest {
                                             new PGCreateInfo(pg, e, h, PastIntervals(), false));
   }
   // Its primary asks about it, in the interval that began in `since`.
-  PGPeeringEventRef asks(spg_t pg, epoch_t since) {
+  PGPeeringEventRef asks(spg_t pg, epoch_t since, int primary = 0) {
     pg_history_t h;
     h.same_interval_since = since;
     const epoch_t e = osd->epoch();
     return std::make_shared<PGPeeringEvent>(
-        e, e, MQuery(pg, pg_shard_t(1), pg_query_t(pg_query_t::INFO, shard_id_t::NO_SHARD, shard_id_t::NO_SHARD, h, e), e));
+        e, e, MQuery(pg, pg_shard_t(primary), pg_query_t(pg_query_t::INFO, shard_id_t::NO_SHARD, shard_id_t::NO_SHARD, h, e), e));
+  }
+  // osd.`from` has it made from epoch e, in the interval that began in `since`.
+  PGPeeringEventRef log(spg_t pg, epoch_t e, epoch_t since, int from = 1) {
+    pg_info_t info(pg);
+    info.history = pg_history_t(1, utime_t());
+    info.history.same_interval_since = info.history.same_up_since = info.history.same_primary_since = since;
+    auto m = ceph::make_message<MOSDPGLog>(shard_id_t::NO_SHARD, shard_id_t::NO_SHARD, osd->epoch(), info, e);
+    m->set_src(entity_name_t::OSD(from));
+    return PGPeeringEventRef(m->get_event());
+  }
+  // As plain(): every PG on both OSDs, with osd.1 as its primary, always in one interval.
+  static void on_both(Mon& mon, int k, std::function<void(OSDMap::Incremental&)> more = {}) {
+    plain(mon, k, [&, more](OSDMap::Incremental& i) {
+      const int64_t pool = mon.now->get_pools().begin()->first;
+      if (i.epoch == 2) {
+        i.get_new_pool(pool, mon.now->get_pg_pool(pool))->size = 2;
+        for (unsigned p = 0; p < mon.now->get_pg_num(pool); ++p)
+          i.new_pg_upmap[pg_t(p, pool)] = mempool::osdmap::vector<int32_t>{1, 0};
+      }
+      i.new_up_thru[1] = i.epoch;
+      if (i.epoch % 30 == 0) i.get_new_pool(pool, mon.now->get_pg_pool(pool))->size = 2;
+      if (more) more(i);
+    });
+  }
+  std::vector<std::string> not_made() {
+    std::vector<std::string> v;
+    for (auto& e : shared->cluster_log.take(rt::Clock::now(), true))
+      if (e.msg.find("cannot be made here") != std::string::npos) v.push_back(e.msg);
+    return v;
   }
   rt::Task<void> event(spg_t pg, PGPeeringEventRef e) {
     OsdTest::event(*osd, pg, std::move(e));
@@ -2183,7 +2214,10 @@ TEST_F(OldMapsTest, NotKeptForOthers) {
     const spg_t gone(pg_t(0, 99));
     co_await event(gone, asks(gone, 111));
     EXPECT_EQ(OsdTest::may_ask(*osd), 0u);
-    co_await event(pg(mon, 3), asks(pg(mon, 3), 0));  // a history that says nothing: all
+    co_await event(pg(mon, 3), asks(pg(mon, 3), 110));  // gone already
+    EXPECT_EQ(OsdTest::may_ask(*osd), 0u);
+    co_await event(pg(mon, 3), asks(pg(mon, 3), 0));  // a history that says nothing: from now on
+    EXPECT_EQ(OsdTest::may_ask(*osd), 1u);
     plain(mon, 200);
     co_await gets(mon, 121);
     EXPECT_EQ(OsdTest::decoded(*osd), 200u);  // no more than that for anybody
@@ -2201,23 +2235,105 @@ TEST_F(OldMapsTest, NotKeptForOthers) {
 }
 
 // An OSD that hung gets many maps at once, and then what was sent to it meanwhile: the maps
-// stay a while. With no new map after that they go all the same.
+// stay a while, also the one that was the newest until then. With no new map after that they go
+// all the same.
 TEST_F(OldMapsTest, StayAWhile) {
   go([&]() -> rt::Task<void> {
     Mon mon(2, 1, 2);
     plain(mon, 119);
     co_await start_with(mon, 10);
+    EXPECT_EQ(OsdTest::stay(*osd), 0s);
     OsdTest::stay(*osd, 1500ms);
+    co_await r.sleep_for(1600ms);
     plain(mon, 100);
     co_await gets(mon, 121);
-    EXPECT_EQ(OsdTest::oldest_decoded(*osd), 111u);
-    co_await event(pg(mon, 0), creates(pg(mon, 0), 121));
+    EXPECT_EQ(OsdTest::oldest_decoded(*osd), 120u);
+    co_await event(pg(mon, 0), creates(pg(mon, 0), 120));
+    co_await event(pg(mon, 1), creates(pg(mon, 1), 121));
     EXPECT_NE(look(pg(mon, 0)), "none");
-    EXPECT_EQ(OsdTest::decoded(*osd), 110u);
+    EXPECT_NE(look(pg(mon, 1)), "none");
     OsdTest::reports(*osd);
     EXPECT_TRUE(co_await until([&] { return OsdTest::decoded(*osd) == 10; }));
     co_await stop();
     co_await r.sleep_for(1100ms);  // (the loop ends)
+  });
+}
+
+// The primary itself hung, and asks when the maps of its interval may have gone. By the time they
+// have, it is not to be there any more; if it is, the operator hears which PG hangs, and what
+// helps. Once for each PG and interval, and not of a log that is not its primary's.
+TEST_F(OldMapsTest, ALatePrimary) {
+  go([&]() -> rt::Task<void> {
+    Mon mon(2, 1, 2);
+    on_both(mon, 179);
+    set("osd_map_cache_size", "50");
+    std::string err;
+    EXPECT_EQ(co_await start(&err), 0) << err;
+    EXPECT_GT(OsdTest::stay(*osd), std::chrono::seconds(g_ctx->_conf.get_val<int64_t>("mon_osd_report_timeout")));
+    OsdTest::message(*osd, mon.message(1, 1, 2, 40));
+    co_await gets(mon, 41);
+    OsdTest::pgs_loaded(*osd);
+    const auto a = pg(mon, 0), b = pg(mon, 1), c = pg(mon, 2);
+    auto comes = [&](PGPeeringEventRef e, spg_t to) -> rt::Task<void> {
+      OsdTest::event(*osd, to, std::move(e));
+      co_await r.sleep_for(2ms);
+    };
+    co_await comes(asks(c, 101, 1), c);
+    co_await comes(log(c, 101, 101), c);
+    EXPECT_NE(look(c), "none");
+    EXPECT_EQ(not_made().size(), 0u);
+
+    OsdTest::stay(*osd, 0s);
+    OsdTest::pgs_loaded(*osd);
+    co_await comes(asks(a, 101, 1), a);
+    co_await comes(log(a, 101, 101), a);
+    EXPECT_EQ(look(a), "none");
+    EXPECT_EQ(OsdTest::may_ask(*osd), 0u);
+    EXPECT_EQ(OsdTest::decoded(*osd), 50u);
+    const auto said = not_made();
+    EXPECT_EQ(said.size(), 1u);
+    std::ostringstream id;
+    id << a.pgid;
+    if (!said.empty()) {
+      EXPECT_NE(said[0].find("pg " + id.str() + " cannot"), std::string::npos) << said[0];
+      EXPECT_NE(said[0].find("osd.1, its primary, wants it from epoch 101, and the oldest osdmap here is 131"), std::string::npos) << said[0];
+      EXPECT_TRUE(said[0].ends_with("ceph pg repeer " + id.str())) << said[0];
+    }
+    co_await comes(log(a, 101, 101), a);     // the same
+    co_await comes(log(b, 101, 101, 0), b);  // not its primary
+    co_await comes(creates(b, 101), b);      // no log
+    EXPECT_EQ(not_made().size(), 0u);
+    co_await comes(log(a, 120, 120), a);  // another interval
+    co_await comes(log(b, 130, 101), b);  // another PG, and the last epoch that is not here
+    EXPECT_EQ(not_made().size(), 2u);
+    // They peer anew.
+    co_await comes(asks(a, 180, 1), a);
+    co_await comes(log(a, 180, 180), a);
+    co_await comes(log(b, 131, 131), b);
+    EXPECT_NE(look(a), "none");
+    EXPECT_NE(look(b), "none");
+    EXPECT_EQ(not_made().size(), 0u);
+    co_await stop();
+  });
+}
+
+// The primary that asked is down, and no other asks: nothing is kept for it any more.
+TEST_F(OldMapsTest, ThePrimaryThatAskedIsGone) {
+  go([&]() -> rt::Task<void> {
+    Mon mon(2, 1, 2);
+    on_both(mon, 119);
+    co_await start_with(mon, 10);
+    co_await event(pg(mon, 0), asks(pg(mon, 0), 115, 1));
+    on_both(mon, 5);
+    co_await gets(mon, 121);
+    EXPECT_EQ(OsdTest::oldest_decoded(*osd), 115u);
+    on_both(mon, 1, [](OSDMap::Incremental& i) { i.new_state[1] = CEPH_OSD_UP; });
+    on_both(mon, 100);
+    co_await gets(mon, 126);
+    EXPECT_FALSE(mon.now->is_up(1));
+    EXPECT_EQ(OsdTest::may_ask(*osd), 0u);
+    EXPECT_EQ(OsdTest::decoded(*osd), 10u);
+    co_await stop();
   });
 }
 

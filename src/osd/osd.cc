@@ -395,6 +395,7 @@ rt::Task<void> Osd::stop() {
   }
   after_removal_.clear();
   may_ask_.clear();
+  said_not_made_.clear();
   if (store_) co_await store_->close();
 }
 
@@ -519,17 +520,28 @@ void Osd::note_epoch(const OSDMap& m) {
   while (epochs_.size() > MapStore::kKept) epochs_.erase(epochs_.begin());
 }
 
+int Osd::primary_of(spg_t pgid) const {
+  int primary = -1;
+  if (map_->have_pg_pool(pgid.pool())) map_->pg_to_acting_osds(pgid.pgid, nullptr, &primary);
+  return primary;
+}
+
 void Osd::may_ask(const MQuery& q) {
   const spg_t pgid(q.pgid.pgid, q.query.to);
-  if (map_->is_up_acting_osd_shard(pgid, cfg_.whoami))
-    may_ask_[pgid] = std::min(q.query.epoch_sent, q.query.history.same_interval_since);
+  if (!map_->is_up_acting_osd_shard(pgid, cfg_.whoami)) return;
+  const epoch_t interval = q.query.history.same_interval_since;
+  const epoch_t from = interval ? std::min(q.query.epoch_sent, interval) : q.query.epoch_sent;
+  // (Gone already: what is still here is not kept for that.)
+  if (from < maps_.begin()->first) may_ask_.erase(pgid);
+  else may_ask_[pgid] = {from, q.from.osd};
 }
 
 epoch_t Osd::oldest_asked_for() {
   epoch_t e = map_->get_epoch();
   std::erase_if(may_ask_, [&](auto& a) {
-    if (find_pg(a.first) || !map_->is_up_acting_osd_shard(a.first, cfg_.whoami)) return true;
-    e = std::min(e, a.second);
+    auto& [pgid, by] = a;
+    if (find_pg(pgid) || !map_->is_up_acting_osd_shard(pgid, cfg_.whoami) || primary_of(pgid) != by.osd) return true;
+    e = std::min(e, by.from);
     return false;
   });
   for (auto& [pgid, events] : after_removal_)
@@ -550,12 +562,32 @@ void Osd::let_maps_go() {
   std::vector<OSDMapRef> old;
   while (maps_.size() > keep) {
     const epoch_t e = maps_.begin()->first;
-    auto it = epochs_.find(e);  // (not there: older than all that we store)
-    if (it != epochs_.end() && (e >= asked || now - it->second.came < maps_stay_)) break;
+    // Its age counts from when the next one came: until then it was the newest. (Not among the
+    // epochs: older than all that we store.)
+    if (epochs_.contains(e) &&
+        (e >= asked || now - epochs_.at(std::next(maps_.begin())->first).came < maps_stay_))
+      break;
     old.push_back(std::move(maps_.extract(maps_.begin()).mapped()));
   }
   // A large map takes milliseconds to free.
   if (!old.empty()) sh_.helper.post([old = std::move(old)] {});
+}
+
+void Osd::say_not_made(spg_t pgid, const PGPeeringEvent& evt) {
+  auto* log = dynamic_cast<const MLogRec*>(evt.evt.get());
+  if (!log || !evt.create_info || evt.create_info->epoch >= maps_.begin()->first ||
+      !map_->is_up_acting_osd_shard(pgid, cfg_.whoami) || primary_of(pgid) != log->from.osd)
+    return;
+  std::erase_if(said_not_made_, [&](auto& a) {
+    return find_pg(a.first) || !map_->is_up_acting_osd_shard(a.first, cfg_.whoami);
+  });
+  const epoch_t interval = evt.create_info->history.same_interval_since;
+  if (auto [it, first] = said_not_made_.try_emplace(pgid, interval); !first && std::exchange(it->second, interval) == interval)
+    return;
+  OstreamTemp(CLOG_ERROR, &clog_sink())
+      << "pg " << pgid.pgid << " cannot be made here: osd." << log->from.osd << ", its primary, wants it from epoch "
+      << evt.create_info->epoch << ", and the oldest osdmap here is " << maps_.begin()->first
+      << ". It hangs until it peers anew: ceph pg repeer " << pgid.pgid;
 }
 
 // Core 0. The helper makes the maps of a message, which are then persisted (in
@@ -1611,6 +1643,7 @@ void Osd::run_pg_event(spg_t pgid, PGPeeringEventRef evt) {
     }
   } else if (evt->create_info) {
     pg = create_pg(*evt->create_info);
+    if (!pg) say_not_made(pgid, *evt);
   }
   if (!pg) {
     // A query for a PG we do not have: answer with an empty info, as

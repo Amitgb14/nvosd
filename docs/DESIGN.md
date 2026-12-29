@@ -680,14 +680,20 @@ from the epoch each had when it stopped. A map is stored before any PG sees it.
   it. Notifies and the monitors name a new one, but a primary's log the one in which it began to
   peer, which is old if another OSD did not answer for long. Two rules cover it:
   - That primary has asked us about the PG before, and said since when its interval
-    is. The maps from there on stay until the PG is here or is no longer to be.
-  - Every map stays for five minutes: an OSD that hung gets many at once, and only then
-    what was sent to it meanwhile.
+    is. The maps from there on stay until the PG is here, is no longer to be, or has
+    another primary.
+  - Every map stays for 20 minutes after the next one came: an OSD that hung gets many at once,
+    and only then what was sent to it meanwhile. And a primary that hung itself asks late; after
+    `mon_osd_report_timeout` (15 minutes) it is marked down, which is a new interval.
 
-  So many new maps within five minutes, or a PG that peers for long, cost the memory of up to 200.
+  So many new maps within 20 minutes, or a PG that peers for long, cost the memory of up to 200.
   A PG that asks for a map that is not there is not made, nor one with a hole in the
   maps after its epoch: a change of its OSDs in there would be missing in its history. The log says
   so. No stored map is read again while the OSD runs.
+- **Not covered**: a primary that hung for more than 20 minutes and 50 epochs, and was not marked down
+  (`nodown`). It asks too late, and then wants its PG made from an epoch whose map has gone (with
+  all 200 maps in memory, after 200 epochs). The PG is not made, and its primary waits for that until a new interval. The
+  cluster log names the PG, once for each interval, and the way out: `ceph pg repeer PGID`.
 - **Upgrade**: maps that older builds stored (full ones, omap of `nvosd_osdmaps`) are read
   and age out. The commit of the first new map also puts a value there that
   is no map: `nvosd-osd` of older builds decodes all of them when it starts,
@@ -701,7 +707,7 @@ from the epoch each had when it stopped. A map is stored before any PG sees it.
   changed, if core 0's store has no room for them (200 full maps; 100 MB with
   1,000 OSDs), if one is too large for a log record, or if one is damaged.
 
-Not solved: a start decodes all 200 maps, and has them in memory for its first five
+Not solved: a start decodes all 200 maps, and has them in memory for its first 20
 minutes: about 190 MiB with 1,000 OSDs and 750 MiB with 4,000. And each core
 still works out the placement of its PGs for every new map.
 
