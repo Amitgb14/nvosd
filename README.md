@@ -39,6 +39,20 @@ scripts/m0-check.sh                       # compare with osdmaptool and `ceph os
 | Cores | one reactor thread per core, PGs split between cores, one store region per core | `tests/store_test`, `m4-check.sh` on multi-core OSDs |
 | M5 | client fan-out: replicas ack our client directly (no RDMA: not on this host) | `nvosd-bench` |
 
+### S3
+
+Ceph's gateway (`radosgw`, from Ceph's own image, unchanged) runs with all its pools on nvosd.
+The object classes that it calls are built with nvosd, into `build/nvosd/classes`
+(`cmake/classes.cmake`; the class `otp` needs `liboath-devel`).
+`scripts/s3-check.sh` checks it on a test cluster of three OSDs (`scripts/quickstart.sh`), in about a minute:
+
+- **Tested**: one realm, zone and gateway; objects from 0 bytes to 21 MiB, ranges, overwrites, copies, metadata;
+  8 requests at a time; listings in pages and by directories; uploads in parts, finished and given up; deletes, one by
+  one and many at once; an OSD killed and started again; the counts of bucket and user; the garbage collection;
+  multi-factor codes (`radosgw-admin mfa`).
+- **Not tested**: several gateways at once, resharding, versioned buckets, lifecycle rules, multisite,
+  notifications, Swift, and any load over a long time.
+
 ### Upgrades: pool quotas
 
 Builds since #146 count snapshots' clones, and the bytes that a clone does not share,
@@ -104,7 +118,6 @@ may behave differently:
 - **One read at once is enough from S3** (`RUNAI_STREAMER_CONCURRENCY=1`): 2.86 GB/s,
   and 2.10 GB/s with 32, always measured in the order 1, 8, 32. From `ceph-fuse` and
   `rbd-fuse`, 1, 8 and 32 gave about the same.
-  (S3 does not work on nvosd as it is yet: #169.)
 - **`--no-poll` saves CPU, not time.** `nvosd-osd --no-poll` took 25 to 30 % less CPU per
   GB through S3, and less than half of it through `ceph-fuse` and `rbd-fuse`. The loads took
   as long, or up to 3 % longer. Small single requests get slower with it (see Cores).

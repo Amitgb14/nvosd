@@ -83,15 +83,13 @@ OsdShared::OsdShared(CephContext* cct, OsdConfig c, unsigned n)
       cluster_log(cct->_conf->name, cfg.whoami, cfg.public_addrs), helper(cfg.cpus) {
   perf_osd = build_osd_logger(cct);
   perf_rs = build_recoverystate_perf(cct);
-  // Ceph's class plugins: osd_class_dir, else the Ceph build tree we
-  // were built against.
-  std::string dir = cct->_conf->osd_class_dir;
-  if (::access((dir + "/libcls_rbd.so").c_str(), R_OK) != 0) dir = NVOSD_CLASS_DIR;
+  // Ceph's class plugins: each from osd_class_dir, else the one built with us.
   ClsEnv env;
   env.list_watchers = [](const OpCtx& c, obj_list_watch_response_t* out) {
     Osd::current().watches().list(c.oid, out);  // the object's PG is on the calling core
   };
-  classes = std::make_unique<ClassHost>(cct, dir, std::move(env));
+  classes = std::make_unique<ClassHost>(cct, std::vector<std::string>{cct->_conf->osd_class_dir, NVOSD_CLASS_DIR},
+                                        std::move(env));
 }
 
 OsdShared::~OsdShared() {
@@ -3004,7 +3002,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
       o.outdata.clear();
       o.rval = 0;
     }
-    const int res = co_await do_ops(*pg, *op, c, &w);
+    const int res = co_await do_ops(*pg, *op, c, is_write, &w);
     *unreadable = w.ctx && w.ctx->read_error;
     co_return res;
   };
@@ -3315,10 +3313,12 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
 }
 
 rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> conn,
-                          WriteOut* out) {
+                          bool may_write, WriteOut* out) {
   out->map = map_;
   out->ctx = std::make_unique<OpCtx>(*store_, cct_, *out->map, pg.pgid(), m, conn, out->t, out->info);
   OpCtx& ctx = *out->ctx;
+  ctx.may_write = may_write;
+  ctx.pg_user_version = pg.ps().get_info().last_user_version;  // (now: the PG can go while an op waits)
   const hobject_t& oid = ctx.oid;
   const store::OnodeRef& on = ctx.on;
   bool& exists = ctx.exists;
@@ -3326,7 +3326,7 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
   out->user_version = ctx.user_version;
   auto own_lock_addr = [&] {
     int refused = 0;  // over a limit: the lock stays as it is, and is not broken
-    ClsObject co = cls_object(ctx, &refused);
+    ClsObject co = cls_object_now(ctx, &refused);
     if (cls_lock_own_addr(co) && !refused)
       ldout(cct_, 1) << "lock of " << co.client << " on " << oid << ": address of an older build replaced by "
                      << co.client_addr << dendl;
@@ -3401,23 +3401,23 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
         case CEPH_OSD_OP_GETXATTR: {
           std::string name;
           in.copy(o.op.xattr.name_len, name);
-          if (!exists) { r = -ENOENT; break; }
-          auto v = ctx.getattr(user_attr(name));
-          if (!v) { r = -ENODATA; break; }
-          o.outdata = std::move(*v);
+          r = ctx.read_attr(user_attr(name), &o.outdata);
+          if (r < 0) break;
           o.op.xattr.value_len = o.outdata.length();  // the result stays 0, as Ceph
           break;
         }
         case CEPH_OSD_OP_GETXATTRS: {
-          if (!exists) { r = -ENOENT; break; }
-          ceph::encode(ctx.user_attrs(), o.outdata);
+          std::map<std::string, ceph::bufferlist> attrs;
+          r = ctx.read_attrs(&attrs);
+          if (r == 0) ceph::encode(attrs, o.outdata);
           break;
         }
         case CEPH_OSD_OP_CMPXATTR: {
           std::string name;
           in.copy(o.op.xattr.name_len, name);
-          if (!exists) { r = -ENOENT; break; }
-          ceph::bufferlist cur = ctx.getattr(user_attr(name)).value_or(ceph::bufferlist());
+          ceph::bufferlist cur;  // (one that is not there compares as empty)
+          r = ctx.read_attr(user_attr(name), &cur);
+          if (r < 0 && r != -ENODATA) break;
           auto cmp = [&](const auto& a, const auto& b) -> int {
             switch (o.op.xattr.cmp_op) {
               case CEPH_OSD_CMPXATTR_OP_EQ: return a == b;
@@ -3810,6 +3810,7 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
                 << m.get_source() << ": " << cpp_strerror(r) << std::endl;
     if (r < 0 && !(o.op.flags & CEPH_OSD_OP_FLAG_FAILOK)) co_return r;
     if (r >= 0) result = r;
+    ++ctx.subops;  // (also a failed one that may fail)
   }
 
   ctx.finish_snaps(snapc);
