@@ -8,6 +8,7 @@
 #include "osd/commands.h"
 #include "osd/log_handler.h"
 #include "osd/unfound.h"
+#include "rt/reactor.h"
 
 using namespace nvosd;
 using namespace nvosd::osd;
@@ -305,39 +306,62 @@ TEST(MarkUnfound, RevertSourceThatWentDown) {
   r.drop_sources(pg.loc, down);
   EXPECT_TRUE(pg.loc.is_unfound(o));
 }
-// Another command gives up what is left while the first waits for its first batch: the
-// first must not name the version from before that.
-TEST(MarkUnfound, TwoCommandsAtOnce) {
-  Pg pg;
-  std::vector<hobject_t> all;
-  for (unsigned i = 0; i < kLostAtOnce + 2; ++i) {
-    all.push_back(obj(std::to_string(i)));
-    pg.lose(all.back(), at(5, 11), {}, {});
+// All batches of a command, on a reactor. commit() ends well; `over`: with that of batch
+// `at`, a new interval begins before the command goes on: nothing is unfound then.
+struct GiveUp {
+  std::optional<size_t> answer;
+  std::vector<size_t> batches;
+  size_t done = 0;
+};
+GiveUp give_up(size_t n, size_t over = 0, bool cancelled = false) {
+  GiveUp g;
+  std::map<hobject_t, eversion_t> lost;
+  for (size_t i = 0; i < n; ++i) lost[obj(std::to_string(i))] = at(6, i + 1);
+  bool live = true;
+  rt::Reactor r(rt::ReactorOptions{});
+  rt::spawn_fn([&]() -> rt::Task<void> {
+    auto unfound = [&] { return std::vector<std::pair<hobject_t, eversion_t>>(lost.begin(), lost.end()); };
+    auto commit = [&](const auto& batch) -> rt::Task<bool> {
+      g.batches.push_back(batch.size());
+      for (auto& [o, need] : batch) {
+        EXPECT_EQ(need, lost.at(o));
+        lost.erase(o);
+      }
+      // Others are given up anew meanwhile, at another version.
+      for (auto& [o, need] : lost) need = at(9, need.version + 1000 * g.batches.size());
+      co_await r.sleep_for(std::chrono::milliseconds(1));
+      if (g.batches.size() == over) live = false, lost.clear();
+      co_return !(cancelled && !live);
+    };
+    g.answer = co_await give_up_all(unfound, commit, [&] { return live; }, [&](const auto& b) {
+      EXPECT_TRUE(live);
+      g.done += b.size();
+    });
+  });
+  r.run();
+  return g;
+}
+TEST(MarkUnfound, AllBatches) {
+  EXPECT_EQ(give_up(0).answer, 0u);
+  EXPECT_TRUE(give_up(0).batches.empty());
+  EXPECT_EQ(give_up(1).batches, std::vector<size_t>({1}));
+  EXPECT_EQ(give_up(kLostAtOnce).batches, std::vector<size_t>({kLostAtOnce}));
+  auto g = give_up(2 * kLostAtOnce + 1);
+  EXPECT_EQ(g.answer, 2 * kLostAtOnce + 1);
+  EXPECT_EQ(g.done, 2 * kLostAtOnce + 1);
+  EXPECT_EQ(g.batches, std::vector<size_t>({kLostAtOnce, kLostAtOnce, 1}));
+}
+// It says that all is done only if it is: not after a new interval, though its batch was
+// on every OSD, and not if that was the last.
+TEST(MarkUnfound, NewIntervalBetweenBatches) {
+  for (bool cancelled : {false, true}) {
+    for (size_t over : {1, 2}) {
+      auto g = give_up(kLostAtOnce + 1, over, cancelled);
+      EXPECT_FALSE(g.answer) << over;
+      EXPECT_EQ(g.batches.size(), over);
+      EXPECT_EQ(g.done, over == 1 ? 0 : kLostAtOnce);
+    }
   }
-  LogEntries flying;
-  auto unfound = [&] {  // PG::unfound_objects()
-    std::vector<std::pair<hobject_t, eversion_t>> v;
-    for (auto& [o, item] : pg.loc.get_needs_recovery())
-      if (pg.loc.is_unfound(o) && !gives_up(flying, item.need)) v.emplace_back(o, item.need);
-    return v;
-  };
-  auto objects = [](auto& batch) {
-    std::vector<hobject_t> v;
-    for (auto& [o, need] : batch) v.push_back(o);
-    return v;
-  };
-  std::set<hobject_t> a(all.begin(), all.end()), b;
-  auto first = next_batch(&a, unfound());
-  EXPECT_EQ(first.size(), kLostAtOnce);
-  flying = pg.give_up(true, objects(first));
-  for (auto& [o, need] : unfound()) b.insert(o);
-  auto second = next_batch(&b, unfound());
-  EXPECT_EQ(second.size(), 2u);
-  EXPECT_TRUE(b.empty());
-  pg.give_up(true, objects(second));
-  flying.clear();
-  for (auto& [o, need] : next_batch(&a, unfound())) EXPECT_EQ(need, pg.mine.get_items().at(o).need) << o;
-  EXPECT_TRUE(next_batch(&a, unfound()).empty());  // never one twice
 }
 // Two batches, of which one is on its way.
 TEST(MarkUnfound, NothingIsRevertedBeforeAllHaveTheEntry) {

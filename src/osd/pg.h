@@ -209,7 +209,8 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
 
   // `ceph pg <id> mark_unfound_lost revert|delete`: give up the objects that no OSD
   // has, as Ceph does. The answer comes once every OSD of the PG has it on disk.
-  // -EAGAIN: the PG changed meanwhile, ask its primary (again).
+  // -EAGAIN: the PG changed meanwhile, or another such command runs: ask (again). (One
+  // at a time: else one could answer that all is done while the other waits for it.)
   rt::Task<CommandAnswer> mark_unfound_lost(std::string mode);
   void handle_update_log_missing(ceph::ref_t<MOSDPGUpdateLogMissing> m);
   void handle_update_log_missing_reply(ceph::ref_t<MOSDPGUpdateLogMissingReply> m);
@@ -359,6 +360,8 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   ceph::ref_t<MOSDRepOp> make_repop(const Repop& r, pg_shard_t to);
   ceph::ref_t<MOSDPGUpdateLogMissing> make_give_up(const Repop& r, pg_shard_t to) const;
   std::shared_ptr<Repop> submit_lost(LogEntries entries);
+  rt::Task<CommandAnswer> give_up_unfound(std::string mode);
+  bool giving_up_ = false;  // it runs
   // (PeeringState has the log, and shows it; ps_ is ours.)
   void lost_entries_added() { point_at_missing(const_cast<PGLog&>(ps_.get_pg_log())); }
   // A backfill target gets a write's transaction only for objects backfill

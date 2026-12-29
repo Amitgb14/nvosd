@@ -499,19 +499,16 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
     ObjectStore::Transaction t;
     bool here = false;
     if (back_to && have == *back_to) {
-      co_await osd->store().warm(oid);
+      // (Read, with its clones: nobody asks the others for it once it has the new version.)
+      auto own = co_await build_pushes(oid, need, true);
       if (!live()) co_return kCancelled;
-      const auto on = osd->store().lookup(oid);
-      const ceph::bufferlist* mtime = nullptr;
-      if (on)
-        if (auto a = on->xattrs.find(kMtimeAttr); a != on->xattrs.end()) mtime = &a->second;
-      if (is_copy_at(mtime, on ? on->version : 0, *back_to, Known::kYes)) {
-        auto attr = reverted(*mtime, need);
+      if (carries_object(own) && is_copy_at(own.back(), *back_to, Known::kYes)) {
+        auto attr = reverted(own.back().attrset[kMtimeAttr], need);
         t.setattr(coll_t(pgid_), ghobject_t(oid, ghobject_t::NO_GEN, pgid_.shard), kMtimeAttr, attr);
         here = true;
       } else {
         std::cerr << "pg " << pgid_ << ": " << oid << " is to go back to " << *back_to
-                  << ", but ours is another: asking the others" << std::endl;
+                  << ", but ours is another, or cannot be read: asking the others" << std::endl;
         ps_.force_object_missing(whoami_, oid, need);
         find_reverted(oid);
       }
@@ -781,7 +778,21 @@ std::shared_ptr<PG::Repop> PG::submit_lost(LogEntries entries) {
 }
 
 rt::Task<CommandAnswer> PG::mark_unfound_lost(std::string mode) {
+  if (giving_up_) co_return CommandAnswer{-EAGAIN, "another mark_unfound_lost runs in this pg: try again"};
+  auto alive = alive_;
+  giving_up_ = true;
+  auto a = co_await give_up_unfound(std::move(mode));
+  if (*alive) giving_up_ = false;
+  co_return a;
+}
+
+rt::Task<CommandAnswer> PG::give_up_unfound(std::string mode) {
   const CommandAnswer changed{-EAGAIN, "the pg changed meanwhile"};
+  auto alive = alive_;
+  const epoch_t interval = ps_.get_info().history.same_interval_since;
+  auto live = [this, alive, interval] {
+    return *alive && !deleted_ && ps_.get_info().history.same_interval_since == interval;
+  };
   auto refuse = [&] {
     MarkState s;
     s.primary = !deleted_ && ps_.is_primary();
@@ -800,11 +811,10 @@ rt::Task<CommandAnswer> PG::mark_unfound_lost(std::string mode) {
   if (auto a = refuse()) co_return *a;
   // A build from before this command drops the message without a word. The OSD
   // would then lack these log entries, and take the next write's.
-  auto alive = alive_;
   auto ask = submit_lost({});
   for (int i = 0; i < 100 && !ask->waiting.empty() && ask->result == 0; ++i) {
     co_await osd_.reactor().sleep_for(std::chrono::milliseconds(50));
-    if (!*alive) co_return changed;
+    if (!live()) co_return changed;
   }
   if (ask->result < 0) co_return changed;
   if (!ask->waiting.empty()) {
@@ -820,14 +830,8 @@ rt::Task<CommandAnswer> PG::mark_unfound_lost(std::string mode) {
   }
   if (auto a = refuse()) co_return *a;  // (they may have been found)
 
-  // What the revert of one batch leaves unfound is for the next command, not for this.
-  std::set<hobject_t> todo;
-  for (auto& [oid, need] : unfound_objects()) todo.insert(oid);
-  const std::string n = std::to_string(todo.size());
-  for (;;) {
-    const auto now = next_batch(&todo, unfound_objects());
-    if (now.empty()) break;
-    auto entries = lost_entries(mode == "revert", now, ps_.get_info().last_update, get_osdmap_epoch(),
+  auto commit = [&](const auto& batch) -> rt::Task<bool> {
+    auto entries = lost_entries(mode == "revert", batch, ps_.get_info().last_update, get_osdmap_epoch(),
                                 ceph_clock_now(), [&](const hobject_t& oid) {
                                   return newest_available(oid, whoami_, ps_.get_pg_log().get_missing(),
                                                           ps_.get_acting_recovery_backfill(), ps_.get_peer_missing());
@@ -837,15 +841,19 @@ rt::Task<CommandAnswer> PG::mark_unfound_lost(std::string mode) {
                 << (e.is_lost_revert() ? "back to " + stringify(e.reverting_to) : std::string("deleted")) << std::endl;
     auto r = submit_lost(std::move(entries));
     co_await r->done.wait();
-    if (!*alive || r->result < 0) co_return changed;
-    for (auto& [oid, need] : now) find_reverted(oid);
+    co_return r->result == 0;
+  };
+  auto recover = [&](const auto& batch) {
+    for (auto& [oid, need] : batch) find_reverted(oid);
     publish_stats_to_osd();
     if (ps_.is_recovery_unfound()) {
       const epoch_t e = get_osdmap_epoch();
       queue_event(std::make_shared<PGPeeringEvent>(e, e, PeeringState::DoRecovery()));
     }
-  }
-  const std::string text = "pg has " + n + " objects unfound and apparently lost marking";
+  };
+  const auto n = co_await give_up_all([this] { return unfound_objects(); }, commit, live, recover);
+  if (!n) co_return changed;
+  const std::string text = "pg has " + std::to_string(*n) + " objects unfound and apparently lost marking";
   get_clog_info() << pgid_ << " " << text;
   co_return CommandAnswer{0, text};
 }

@@ -19,6 +19,7 @@
 #include "osd/PGLog.h"
 #include "osd/prior_version.h"
 #include "osd/osd_types.h"
+#include "rt/task.h"
 #include "store/ceph_txn.h"
 
 namespace nvosd::osd {
@@ -156,6 +157,27 @@ inline std::vector<std::pair<hobject_t, eversion_t>> next_batch(
     if (todo->erase(o.first)) v.push_back(o);
   }
   return v;
+}
+
+// Gives up all that is unfound at the start, batch after batch. How many; none: the PG
+// changed meanwhile, and nobody knows how many.
+//   unfound()       those that are unfound now, and at which version
+//   commit(batch)   Task<bool>: once it is on every OSD of the PG; false: cancelled
+//   live()          false: a new interval. commit() can have ended well and the interval
+//                   be over before we go on: then nothing is unfound, and not all is done
+//   done(batch)     recovery may take them now
+template <typename Unfound, typename Commit, typename Live, typename Done>
+rt::Task<std::optional<size_t>> give_up_all(Unfound unfound, Commit commit, Live live, Done done) {
+  // What the revert of one batch leaves unfound is for the next command, not for this.
+  std::set<hobject_t> todo;
+  for (auto& [oid, need] : unfound()) todo.insert(oid);
+  const size_t n = todo.size();
+  for (;;) {
+    const auto batch = next_batch(&todo, unfound());
+    if (batch.empty()) co_return n;
+    if (!co_await commit(batch) || !live()) co_return std::nullopt;
+    done(batch);
+  }
 }
 
 // Who has the copy that a revert goes back to.
