@@ -66,7 +66,7 @@ stamps() { pgs "' '.join(sorted(x['pgid'] + '=' + x['$1'] for x in p))"; }
 until_true() { local _; for _ in $(seq "$1"); do "${@:2}" && return; sleep 1; done; return 1; }
 degraded() { count num_objects_degraded; }
 misplaced() { count num_objects_misplaced; }
-clones() {  # of t1 to t30 (the PGs' stats do not count clones)
+clones() {  # of t1 to t30, as the objects have them (not the PGs' stats)
   timeout 60 podman exec nvosd-mon sh -c 'for i in $(seq 30); do rados -p flags listsnaps t$i || exit 1; done' |
     awk '$1 ~ /^[0-9]+$/ {n++} END {print n + 0}'
 }

@@ -696,18 +696,15 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   std::vector<pg_log_entry_t> log;
   log.push_back(log_entry(ps_.get_pg_log().get_log(), oid, modify, r->v, w.old_version, *uv, reqid, mtime));
 
-  object_stat_sum_t d;
-  d.num_objects = int(w.exists) - int(w.existed);
-  d.num_bytes = int64_t(w.new_size) - int64_t(w.old_size);
-  d.num_wr = 1;
-  d.num_wr_kb = (w.bytes_written + 1023) >> 10;
   using SC = std::chrono::steady_clock;
   SC::time_point tp[8];
   int ntp = 0;
   auto mark = [&] { if (g_lat_enabled) tp[ntp++] = SC::now(); };
   mark();
-  ps_.apply_op_stats(oid, d);
-  if (scrub_counts_) scrub_counts_->written(oid, d.num_objects, d.num_bytes);
+  if (info.last_update == eversion_t())  // the PG's first write: there is nothing that was not counted
+    ps_.update_stats([](pg_history_t&, pg_stat_t& s) { set_counts_clones(&s); return false; });
+  ps_.apply_op_stats(oid, never_counted(w.stats(counts_clones(info.stats)), info.stats.stats.sum));
+  if (scrub_counts_) scrub_counts_->written(oid, w.stats());  // (it counts them all)
   mark();
 
   r->trim_to = calc_trim_to();
