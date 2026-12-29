@@ -1,0 +1,462 @@
+# #155, 2026-12-28: raw output of bench/model-load (nvosd-osd of main be76207). R: a load, for sum.py. X: extra.sh, the OSD's CPU
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 1, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 0.83, "GBps": 7.433, "bytes": 6171877376, "first_s": 0.005, "client_cpu_s": 0.44, "disk_MB": 6171.93}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 1, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 1.039, "GBps": 5.942, "bytes": 6171877376, "first_s": 0.125, "client_cpu_s": 1.27, "disk_MB": 6171.93}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 1, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 1.033, "GBps": 5.977, "bytes": 6171877376, "first_s": 0.114, "client_cpu_s": 1.26, "disk_MB": 6171.93}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 1, "loader": "runai", "threads": 16, "device": "cuda:0", "s": 1.017, "GBps": 6.068, "bytes": 6171877376, "first_s": 0.127, "client_cpu_s": 1.28, "disk_MB": 6171.93}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 1, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 0.992, "GBps": 6.22, "bytes": 6171877376, "first_s": 0.134, "client_cpu_s": 1.28, "disk_MB": 6171.93}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 1, "loader": "fast", "threads": 8, "device": "cuda:0", "s": 0.874, "GBps": 7.065, "bytes": 6171877376, "first_s": 0.855, "client_cpu_s": 0.26, "disk_MB": 6196.68}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 1, "loader": "read", "threads": 1, "device": "cuda:0", "s": 0.834, "GBps": 7.397, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 0.29, "disk_MB": 6171.93}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 1, "loader": "read", "threads": 32, "device": "cuda:0", "s": 1.089, "GBps": 5.668, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 1.34, "disk_MB": 6171.93}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 2, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 0.834, "GBps": 7.401, "bytes": 6171877376, "first_s": 0.005, "client_cpu_s": 0.45, "disk_MB": 6171.93}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 2, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 0.997, "GBps": 6.193, "bytes": 6171877376, "first_s": 0.111, "client_cpu_s": 1.26, "disk_MB": 6171.93}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 2, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 0.981, "GBps": 6.293, "bytes": 6171877376, "first_s": 0.109, "client_cpu_s": 1.27, "disk_MB": 6171.93}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 2, "loader": "runai", "threads": 16, "device": "cuda:0", "s": 1.053, "GBps": 5.859, "bytes": 6171877376, "first_s": 0.131, "client_cpu_s": 1.32, "disk_MB": 6171.93}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 2, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 1.062, "GBps": 5.809, "bytes": 6171877376, "first_s": 0.12, "client_cpu_s": 1.3, "disk_MB": 6171.93}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 2, "loader": "fast", "threads": 8, "device": "cuda:0", "s": 0.869, "GBps": 7.102, "bytes": 6171877376, "first_s": 0.851, "client_cpu_s": 0.3, "disk_MB": 6196.68}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 2, "loader": "read", "threads": 1, "device": "cuda:0", "s": 0.833, "GBps": 7.408, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 0.3, "disk_MB": 6171.93}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 2, "loader": "read", "threads": 32, "device": "cuda:0", "s": 1.086, "GBps": 5.683, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 1.21, "disk_MB": 6171.93}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 3, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 0.832, "GBps": 7.414, "bytes": 6171877376, "first_s": 0.002, "client_cpu_s": 0.44, "disk_MB": 6171.93}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 3, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 1.009, "GBps": 6.118, "bytes": 6171877376, "first_s": 0.108, "client_cpu_s": 1.26, "disk_MB": 6171.93}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 3, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 0.996, "GBps": 6.197, "bytes": 6171877376, "first_s": 0.107, "client_cpu_s": 1.27, "disk_MB": 6171.93}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 3, "loader": "runai", "threads": 16, "device": "cuda:0", "s": 1.002, "GBps": 6.162, "bytes": 6171877376, "first_s": 0.132, "client_cpu_s": 1.27, "disk_MB": 6171.93}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 3, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 1.04, "GBps": 5.933, "bytes": 6171877376, "first_s": 0.131, "client_cpu_s": 1.27, "disk_MB": 6171.93}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 3, "loader": "fast", "threads": 8, "device": "cuda:0", "s": 0.873, "GBps": 7.07, "bytes": 6171877376, "first_s": 0.855, "client_cpu_s": 0.26, "disk_MB": 6196.68}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 3, "loader": "read", "threads": 1, "device": "cuda:0", "s": 0.849, "GBps": 7.27, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 0.32, "disk_MB": 6171.93}
+R {"store": "local", "model": "3B", "path": "xfs", "turn": 3, "loader": "read", "threads": 32, "device": "cuda:0", "s": 1.079, "GBps": 5.722, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 1.27, "disk_MB": 6171.93}
+R {"store": "local", "model": "7B", "path": "xfs", "turn": 1, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 2.049, "GBps": 7.433, "bytes": 15231233024, "first_s": 0.002, "client_cpu_s": 1.11, "disk_MB": 15231.28}
+R {"store": "local", "model": "7B", "path": "xfs", "turn": 1, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.538, "GBps": 6.002, "bytes": 15231233024, "first_s": 0.177, "client_cpu_s": 3.04, "disk_MB": 15231.28}
+R {"store": "local", "model": "7B", "path": "xfs", "turn": 1, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.366, "GBps": 6.436, "bytes": 15231233024, "first_s": 0.196, "client_cpu_s": 3.06, "disk_MB": 15231.28}
+R {"store": "local", "model": "7B", "path": "xfs", "turn": 1, "loader": "runai", "threads": 16, "device": "cuda:0", "s": 2.399, "GBps": 6.348, "bytes": 15231233024, "first_s": 0.2, "client_cpu_s": 3.09, "disk_MB": 15234.26}
+R {"store": "local", "model": "7B", "path": "xfs", "turn": 1, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.409, "GBps": 6.324, "bytes": 15231233024, "first_s": 0.246, "client_cpu_s": 3.02, "disk_MB": 15231.28}
+R {"store": "local", "model": "7B", "path": "xfs", "turn": 1, "loader": "read", "threads": 1, "device": "cuda:0", "s": 2.087, "GBps": 7.3, "bytes": 15231271888, "first_s": 0, "client_cpu_s": 0.79, "disk_MB": 15231.28}
+R {"store": "local", "model": "7B", "path": "xfs", "turn": 1, "loader": "read", "threads": 32, "device": "cuda:0", "s": 2.665, "GBps": 5.715, "bytes": 15231271888, "first_s": 0, "client_cpu_s": 2.94, "disk_MB": 15231.28}
+R {"store": "local", "model": "7B", "path": "xfs", "turn": 2, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 2.043, "GBps": 7.454, "bytes": 15231233024, "first_s": 0.005, "client_cpu_s": 1.06, "disk_MB": 15231.28}
+R {"store": "local", "model": "7B", "path": "xfs", "turn": 2, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 3.251, "GBps": 4.685, "bytes": 15231233024, "first_s": 0.174, "client_cpu_s": 3.07, "disk_MB": 15231.28}
+R {"store": "local", "model": "7B", "path": "xfs", "turn": 2, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.424, "GBps": 6.282, "bytes": 15231233024, "first_s": 0.184, "client_cpu_s": 3.09, "disk_MB": 15231.28}
+R {"store": "local", "model": "7B", "path": "xfs", "turn": 2, "loader": "runai", "threads": 16, "device": "cuda:0", "s": 2.369, "GBps": 6.429, "bytes": 15231233024, "first_s": 0.197, "client_cpu_s": 3.05, "disk_MB": 15231.28}
+R {"store": "local", "model": "7B", "path": "xfs", "turn": 2, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.308, "GBps": 6.599, "bytes": 15231233024, "first_s": 0.204, "client_cpu_s": 2.98, "disk_MB": 15231.28}
+R {"store": "local", "model": "7B", "path": "xfs", "turn": 2, "loader": "read", "threads": 1, "device": "cuda:0", "s": 2.082, "GBps": 7.317, "bytes": 15231271888, "first_s": 0, "client_cpu_s": 0.79, "disk_MB": 15231.28}
+R {"store": "local", "model": "7B", "path": "xfs", "turn": 2, "loader": "read", "threads": 32, "device": "cuda:0", "s": 2.668, "GBps": 5.709, "bytes": 15231271888, "first_s": 0, "client_cpu_s": 2.74, "disk_MB": 15231.28}
+R {"store": "local", "model": "7B", "path": "xfs", "turn": 3, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 2.046, "GBps": 7.445, "bytes": 15231233024, "first_s": 0.005, "client_cpu_s": 1.08, "disk_MB": 15231.28}
+R {"store": "local", "model": "7B", "path": "xfs", "turn": 3, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.872, "GBps": 5.303, "bytes": 15231233024, "first_s": 0.189, "client_cpu_s": 3.11, "disk_MB": 15231.28}
+R {"store": "local", "model": "7B", "path": "xfs", "turn": 3, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.447, "GBps": 6.225, "bytes": 15231233024, "first_s": 0.183, "client_cpu_s": 3.1, "disk_MB": 15231.28}
+R {"store": "local", "model": "7B", "path": "xfs", "turn": 3, "loader": "runai", "threads": 16, "device": "cuda:0", "s": 2.32, "GBps": 6.566, "bytes": 15231233024, "first_s": 0.191, "client_cpu_s": 2.99, "disk_MB": 15231.28}
+R {"store": "local", "model": "7B", "path": "xfs", "turn": 3, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.33, "GBps": 6.538, "bytes": 15231233024, "first_s": 0.221, "client_cpu_s": 2.99, "disk_MB": 15231.28}
+R {"store": "local", "model": "7B", "path": "xfs", "turn": 3, "loader": "read", "threads": 1, "device": "cuda:0", "s": 2.083, "GBps": 7.314, "bytes": 15231271888, "first_s": 0, "client_cpu_s": 0.76, "disk_MB": 15231.28}
+R {"store": "local", "model": "7B", "path": "xfs", "turn": 3, "loader": "read", "threads": 32, "device": "cuda:0", "s": 2.661, "GBps": 5.723, "bytes": 15231271888, "first_s": 0, "client_cpu_s": 2.78, "disk_MB": 15231.28}
+R {"store": "bluestore", "model": "3B", "path": "s3", "turn": 1, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.165, "GBps": 2.851, "bytes": 6171877376, "first_s": 0.262, "client_cpu_s": 4.28, "osd_cpu_s": 4.96, "rgw_cpu_s": 4.21, "disk_MB": 6171.98}
+R {"store": "bluestore", "model": "3B", "path": "s3", "turn": 1, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.484, "GBps": 2.485, "bytes": 6171877376, "first_s": 0.701, "client_cpu_s": 7.94, "osd_cpu_s": 5.31, "rgw_cpu_s": 6.15, "disk_MB": 6172.27}
+R {"store": "bluestore", "model": "3B", "path": "s3", "turn": 1, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.949, "GBps": 2.093, "bytes": 6171877376, "first_s": 2.57, "client_cpu_s": 7.95, "osd_cpu_s": 4.77, "rgw_cpu_s": 6.44, "disk_MB": 6173.25}
+R {"store": "bluestore", "model": "3B", "path": "cephfs", "turn": 1, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 4.638, "GBps": 1.331, "bytes": 6171877376, "first_s": 0.007, "client_cpu_s": 1.59, "osd_cpu_s": 2.69, "fuse_cpu_s": 4.74, "disk_MB": 6171.93}
+R {"store": "bluestore", "model": "3B", "path": "cephfs", "turn": 1, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.363, "GBps": 2.612, "bytes": 6171877376, "first_s": 0.268, "client_cpu_s": 1.2, "osd_cpu_s": 2.67, "fuse_cpu_s": 3.26, "disk_MB": 6196.07}
+R {"store": "bluestore", "model": "3B", "path": "cephfs", "turn": 1, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.401, "GBps": 2.57, "bytes": 6171877376, "first_s": 0.277, "client_cpu_s": 1.2, "osd_cpu_s": 2.66, "fuse_cpu_s": 3.35, "disk_MB": 6196.07}
+R {"store": "bluestore", "model": "3B", "path": "cephfs", "turn": 1, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.285, "GBps": 2.701, "bytes": 6171877376, "first_s": 0.296, "client_cpu_s": 1.2, "osd_cpu_s": 2.7, "fuse_cpu_s": 3.14, "disk_MB": 6196.08}
+R {"store": "bluestore", "model": "3B", "path": "cephfs", "turn": 1, "loader": "read", "threads": 32, "device": "cuda:0", "s": 2.11, "GBps": 2.925, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 2.43, "osd_cpu_s": 3.39, "fuse_cpu_s": 5.47, "disk_MB": 6189.36}
+R {"store": "bluestore", "model": "3B", "path": "rbd", "turn": 1, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 5.273, "GBps": 1.171, "bytes": 6171877376, "first_s": 0.012, "client_cpu_s": 1.37, "osd_cpu_s": 3.43, "fuse_cpu_s": 2.26, "disk_MB": 6171.94}
+R {"store": "bluestore", "model": "3B", "path": "rbd", "turn": 1, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.377, "GBps": 2.597, "bytes": 6171877376, "first_s": 0.259, "client_cpu_s": 1.35, "osd_cpu_s": 3.13, "fuse_cpu_s": 3.63, "disk_MB": 6196.08}
+R {"store": "bluestore", "model": "3B", "path": "rbd", "turn": 1, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.414, "GBps": 2.557, "bytes": 6171877376, "first_s": 0.27, "client_cpu_s": 1.36, "osd_cpu_s": 3.13, "fuse_cpu_s": 3.73, "disk_MB": 6196.08}
+R {"store": "bluestore", "model": "3B", "path": "rbd", "turn": 1, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.247, "GBps": 2.746, "bytes": 6171877376, "first_s": 0.309, "client_cpu_s": 1.33, "osd_cpu_s": 3.04, "fuse_cpu_s": 3.43, "disk_MB": 6196.08}
+R {"store": "bluestore", "model": "3B", "path": "rbd", "turn": 1, "loader": "read", "threads": 32, "device": "cuda:0", "s": 2.052, "GBps": 3.008, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 3.98, "osd_cpu_s": 4.01, "fuse_cpu_s": 3.39, "disk_MB": 6175.95}
+R {"store": "bluestore", "model": "3B", "path": "librbd", "turn": 1, "loader": "fio", "threads": 1, "s": 1.63, "GBps": 2.123, "bytes": 3460300800, "osd_cpu_s": 1.11}
+R {"store": "bluestore", "model": "3B", "path": "librbd", "turn": 1, "loader": "fio", "threads": 8, "s": 0.923, "GBps": 3.749, "bytes": 3460300800, "osd_cpu_s": 1.55}
+R {"store": "bluestore", "model": "3B", "path": "librbd", "turn": 1, "loader": "fio", "threads": 32, "s": 0.827, "GBps": 4.184, "bytes": 3460300800, "osd_cpu_s": 1.85}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "s3", "turn": 1, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.109, "GBps": 2.927, "bytes": 6171877376, "first_s": 0.281, "client_cpu_s": 4.16, "osd_cpu_s": 3.19, "rgw_cpu_s": 3.83, "disk_MB": 6194.88}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "s3", "turn": 1, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.599, "GBps": 2.375, "bytes": 6171877376, "first_s": 0.731, "client_cpu_s": 7.49, "osd_cpu_s": 3.6, "rgw_cpu_s": 5.85, "disk_MB": 6189.49}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "s3", "turn": 1, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 3.128, "GBps": 1.973, "bytes": 6171877376, "first_s": 2.745, "client_cpu_s": 9.42, "osd_cpu_s": 3.1, "rgw_cpu_s": 6.71, "disk_MB": 6187.42}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "cephfs", "turn": 1, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 4.198, "GBps": 1.47, "bytes": 6171877376, "first_s": 0.007, "client_cpu_s": 1.57, "osd_cpu_s": 2.11, "fuse_cpu_s": 4.64, "disk_MB": 6186.98}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "cephfs", "turn": 1, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.357, "GBps": 2.619, "bytes": 6171877376, "first_s": 0.256, "client_cpu_s": 1.22, "osd_cpu_s": 2.01, "fuse_cpu_s": 3.23, "disk_MB": 6202.52}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "cephfs", "turn": 1, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.312, "GBps": 2.67, "bytes": 6171877376, "first_s": 0.274, "client_cpu_s": 1.23, "osd_cpu_s": 1.98, "fuse_cpu_s": 3.22, "disk_MB": 6203.22}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "cephfs", "turn": 1, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.31, "GBps": 2.672, "bytes": 6171877376, "first_s": 0.31, "client_cpu_s": 1.16, "osd_cpu_s": 1.97, "fuse_cpu_s": 3.14, "disk_MB": 6202.7}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "cephfs", "turn": 1, "loader": "read", "threads": 32, "device": "cuda:0", "s": 2.24, "GBps": 2.756, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 2.38, "osd_cpu_s": 2.66, "fuse_cpu_s": 5.39, "disk_MB": 6253.2}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "rbd", "turn": 1, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 5.277, "GBps": 1.17, "bytes": 6171877376, "first_s": 0.01, "client_cpu_s": 1.34, "osd_cpu_s": 2.36, "fuse_cpu_s": 2.17, "disk_MB": 6184.3}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "rbd", "turn": 1, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.392, "GBps": 2.58, "bytes": 6171877376, "first_s": 0.262, "client_cpu_s": 1.3, "osd_cpu_s": 2.23, "fuse_cpu_s": 3.47, "disk_MB": 6202.86}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "rbd", "turn": 1, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.393, "GBps": 2.579, "bytes": 6171877376, "first_s": 0.275, "client_cpu_s": 1.34, "osd_cpu_s": 2.34, "fuse_cpu_s": 3.51, "disk_MB": 6203.19}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "rbd", "turn": 1, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.448, "GBps": 2.521, "bytes": 6171877376, "first_s": 0.308, "client_cpu_s": 1.27, "osd_cpu_s": 2.32, "fuse_cpu_s": 3.64, "disk_MB": 6202.88}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "rbd", "turn": 1, "loader": "read", "threads": 32, "device": "cuda:0", "s": 2.057, "GBps": 3.0, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 3.81, "osd_cpu_s": 3.0, "fuse_cpu_s": 3.2, "disk_MB": 6210.56}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "librbd", "turn": 1, "loader": "fio", "threads": 1, "s": 1.804, "GBps": 1.918, "bytes": 3460300800, "osd_cpu_s": 1.14}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "librbd", "turn": 1, "loader": "fio", "threads": 8, "s": 0.837, "GBps": 4.134, "bytes": 3460300800, "osd_cpu_s": 1.34}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "librbd", "turn": 1, "loader": "fio", "threads": 32, "s": 0.944, "GBps": 3.666, "bytes": 3460300800, "osd_cpu_s": 1.56}
+R {"store": "nvosd", "model": "3B", "path": "s3", "turn": 1, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.159, "GBps": 2.859, "bytes": 6171877376, "first_s": 0.313, "client_cpu_s": 4.2, "osd_cpu_s": 4.34, "rgw_cpu_s": 3.92, "disk_MB": 6192.74}
+R {"store": "nvosd", "model": "3B", "path": "s3", "turn": 1, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.604, "GBps": 2.37, "bytes": 6171877376, "first_s": 0.721, "client_cpu_s": 7.08, "osd_cpu_s": 4.83, "rgw_cpu_s": 5.56, "disk_MB": 6188.89}
+R {"store": "nvosd", "model": "3B", "path": "s3", "turn": 1, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.941, "GBps": 2.099, "bytes": 6171877376, "first_s": 2.549, "client_cpu_s": 7.97, "osd_cpu_s": 4.54, "rgw_cpu_s": 6.06, "disk_MB": 6188.51}
+R {"store": "nvosd", "model": "3B", "path": "cephfs", "turn": 1, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 4.281, "GBps": 1.442, "bytes": 6171877376, "first_s": 0.004, "client_cpu_s": 1.62, "osd_cpu_s": 6.29, "fuse_cpu_s": 4.76, "disk_MB": 6186.28}
+R {"store": "nvosd", "model": "3B", "path": "cephfs", "turn": 1, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.523, "GBps": 2.446, "bytes": 6171877376, "first_s": 0.318, "client_cpu_s": 1.26, "osd_cpu_s": 6.02, "fuse_cpu_s": 3.36, "disk_MB": 6202.58}
+R {"store": "nvosd", "model": "3B", "path": "cephfs", "turn": 1, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.31, "GBps": 2.672, "bytes": 6171877376, "first_s": 0.255, "client_cpu_s": 1.23, "osd_cpu_s": 5.6, "fuse_cpu_s": 3.27, "disk_MB": 6202.79}
+R {"store": "nvosd", "model": "3B", "path": "cephfs", "turn": 1, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.358, "GBps": 2.618, "bytes": 6171877376, "first_s": 0.315, "client_cpu_s": 1.16, "osd_cpu_s": 5.56, "fuse_cpu_s": 3.29, "disk_MB": 6202.7}
+R {"store": "nvosd", "model": "3B", "path": "cephfs", "turn": 1, "loader": "read", "threads": 32, "device": "cuda:0", "s": 2.276, "GBps": 2.712, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 2.39, "osd_cpu_s": 6.16, "fuse_cpu_s": 5.49, "disk_MB": 6276.55}
+R {"store": "nvosd", "model": "3B", "path": "rbd", "turn": 1, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 5.113, "GBps": 1.207, "bytes": 6171877376, "first_s": 0.009, "client_cpu_s": 1.4, "osd_cpu_s": 9.8, "fuse_cpu_s": 2.25, "disk_MB": 6184.31}
+R {"store": "nvosd", "model": "3B", "path": "rbd", "turn": 1, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.306, "GBps": 2.677, "bytes": 6171877376, "first_s": 0.296, "client_cpu_s": 1.35, "osd_cpu_s": 5.54, "fuse_cpu_s": 3.41, "disk_MB": 6203.26}
+R {"store": "nvosd", "model": "3B", "path": "rbd", "turn": 1, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.442, "GBps": 2.528, "bytes": 6171877376, "first_s": 0.268, "client_cpu_s": 1.27, "osd_cpu_s": 5.76, "fuse_cpu_s": 3.71, "disk_MB": 6202.97}
+R {"store": "nvosd", "model": "3B", "path": "rbd", "turn": 1, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.385, "GBps": 2.588, "bytes": 6171877376, "first_s": 0.295, "client_cpu_s": 1.28, "osd_cpu_s": 5.68, "fuse_cpu_s": 3.5, "disk_MB": 6203.3}
+R {"store": "nvosd", "model": "3B", "path": "rbd", "turn": 1, "loader": "read", "threads": 32, "device": "cuda:0", "s": 2.082, "GBps": 2.965, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 4.2, "osd_cpu_s": 7.64, "fuse_cpu_s": 3.34, "disk_MB": 6208.47}
+R {"store": "nvosd", "model": "3B", "path": "librbd", "turn": 1, "loader": "fio", "threads": 1, "s": 1.863, "GBps": 1.857, "bytes": 3460300800, "osd_cpu_s": 3.68}
+R {"store": "nvosd", "model": "3B", "path": "librbd", "turn": 1, "loader": "fio", "threads": 8, "s": 0.867, "GBps": 3.991, "bytes": 3460300800, "osd_cpu_s": 2.3}
+R {"store": "nvosd", "model": "3B", "path": "librbd", "turn": 1, "loader": "fio", "threads": 32, "s": 0.916, "GBps": 3.778, "bytes": 3460300800, "osd_cpu_s": 2.23}
+R {"store": "bluestore", "model": "3B", "path": "s3", "turn": 2, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.154, "GBps": 2.866, "bytes": 6171877376, "first_s": 0.299, "client_cpu_s": 4.24, "osd_cpu_s": 4.99, "rgw_cpu_s": 4.18, "disk_MB": 6171.98}
+R {"store": "bluestore", "model": "3B", "path": "s3", "turn": 2, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.51, "GBps": 2.459, "bytes": 6171877376, "first_s": 0.728, "client_cpu_s": 7.39, "osd_cpu_s": 5.4, "rgw_cpu_s": 5.91, "disk_MB": 6172.27}
+R {"store": "bluestore", "model": "3B", "path": "s3", "turn": 2, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.839, "GBps": 2.174, "bytes": 6171877376, "first_s": 2.433, "client_cpu_s": 8.36, "osd_cpu_s": 4.93, "rgw_cpu_s": 6.37, "disk_MB": 6173.25}
+R {"store": "bluestore", "model": "3B", "path": "cephfs", "turn": 2, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 4.558, "GBps": 1.354, "bytes": 6171877376, "first_s": 0.006, "client_cpu_s": 1.6, "osd_cpu_s": 2.7, "fuse_cpu_s": 4.71, "disk_MB": 6171.93}
+R {"store": "bluestore", "model": "3B", "path": "cephfs", "turn": 2, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.201, "GBps": 2.804, "bytes": 6171877376, "first_s": 0.249, "client_cpu_s": 1.23, "osd_cpu_s": 2.66, "fuse_cpu_s": 3.07, "disk_MB": 6196.07}
+R {"store": "bluestore", "model": "3B", "path": "cephfs", "turn": 2, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.356, "GBps": 2.619, "bytes": 6171877376, "first_s": 0.292, "client_cpu_s": 1.23, "osd_cpu_s": 2.71, "fuse_cpu_s": 3.16, "disk_MB": 6196.07}
+R {"store": "bluestore", "model": "3B", "path": "cephfs", "turn": 2, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.161, "GBps": 2.856, "bytes": 6171877376, "first_s": 0.296, "client_cpu_s": 1.19, "osd_cpu_s": 2.66, "fuse_cpu_s": 2.98, "disk_MB": 6196.08}
+R {"store": "bluestore", "model": "3B", "path": "cephfs", "turn": 2, "loader": "read", "threads": 32, "device": "cuda:0", "s": 2.081, "GBps": 2.966, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 2.41, "osd_cpu_s": 3.31, "fuse_cpu_s": 5.43, "disk_MB": 6201.03}
+R {"store": "bluestore", "model": "3B", "path": "rbd", "turn": 2, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 5.218, "GBps": 1.183, "bytes": 6171877376, "first_s": 0.013, "client_cpu_s": 1.35, "osd_cpu_s": 3.36, "fuse_cpu_s": 2.24, "disk_MB": 6171.94}
+R {"store": "bluestore", "model": "3B", "path": "rbd", "turn": 2, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.317, "GBps": 2.664, "bytes": 6171877376, "first_s": 0.276, "client_cpu_s": 1.35, "osd_cpu_s": 3.06, "fuse_cpu_s": 3.5, "disk_MB": 6196.08}
+R {"store": "bluestore", "model": "3B", "path": "rbd", "turn": 2, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.416, "GBps": 2.555, "bytes": 6171877376, "first_s": 0.295, "client_cpu_s": 1.35, "osd_cpu_s": 3.05, "fuse_cpu_s": 3.59, "disk_MB": 6196.08}
+R {"store": "bluestore", "model": "3B", "path": "rbd", "turn": 2, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.366, "GBps": 2.608, "bytes": 6171877376, "first_s": 0.335, "client_cpu_s": 1.27, "osd_cpu_s": 2.98, "fuse_cpu_s": 3.59, "disk_MB": 6196.09}
+R {"store": "bluestore", "model": "3B", "path": "rbd", "turn": 2, "loader": "read", "threads": 32, "device": "cuda:0", "s": 2.051, "GBps": 3.009, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 3.93, "osd_cpu_s": 4.02, "fuse_cpu_s": 3.38, "disk_MB": 6175.61}
+R {"store": "bluestore", "model": "3B", "path": "librbd", "turn": 2, "loader": "fio", "threads": 1, "s": 1.536, "GBps": 2.253, "bytes": 3460300800, "osd_cpu_s": 1.03}
+R {"store": "bluestore", "model": "3B", "path": "librbd", "turn": 2, "loader": "fio", "threads": 8, "s": 0.92, "GBps": 3.761, "bytes": 3460300800, "osd_cpu_s": 1.54}
+R {"store": "bluestore", "model": "3B", "path": "librbd", "turn": 2, "loader": "fio", "threads": 32, "s": 0.831, "GBps": 4.164, "bytes": 3460300800, "osd_cpu_s": 1.88}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "s3", "turn": 2, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.195, "GBps": 2.812, "bytes": 6171877376, "first_s": 0.331, "client_cpu_s": 4.12, "osd_cpu_s": 3.26, "rgw_cpu_s": 3.9, "disk_MB": 6193.6}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "s3", "turn": 2, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.598, "GBps": 2.376, "bytes": 6171877376, "first_s": 0.728, "client_cpu_s": 7.57, "osd_cpu_s": 3.57, "rgw_cpu_s": 5.88, "disk_MB": 6187.94}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "s3", "turn": 2, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 3.034, "GBps": 2.034, "bytes": 6171877376, "first_s": 2.655, "client_cpu_s": 8.48, "osd_cpu_s": 3.23, "rgw_cpu_s": 6.3, "disk_MB": 6188.0}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "cephfs", "turn": 2, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 4.116, "GBps": 1.5, "bytes": 6171877376, "first_s": 0.004, "client_cpu_s": 1.55, "osd_cpu_s": 2.1, "fuse_cpu_s": 4.63, "disk_MB": 6185.35}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "cephfs", "turn": 2, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.276, "GBps": 2.711, "bytes": 6171877376, "first_s": 0.246, "client_cpu_s": 1.23, "osd_cpu_s": 2.02, "fuse_cpu_s": 3.19, "disk_MB": 6202.93}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "cephfs", "turn": 2, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.394, "GBps": 2.578, "bytes": 6171877376, "first_s": 0.287, "client_cpu_s": 1.24, "osd_cpu_s": 2.05, "fuse_cpu_s": 3.3, "disk_MB": 6202.46}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "cephfs", "turn": 2, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.354, "GBps": 2.622, "bytes": 6171877376, "first_s": 0.29, "client_cpu_s": 1.17, "osd_cpu_s": 2.03, "fuse_cpu_s": 3.23, "disk_MB": 6202.44}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "cephfs", "turn": 2, "loader": "read", "threads": 32, "device": "cuda:0", "s": 2.181, "GBps": 2.83, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 2.35, "osd_cpu_s": 2.6, "fuse_cpu_s": 5.36, "disk_MB": 6245.6}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "rbd", "turn": 2, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 5.279, "GBps": 1.169, "bytes": 6171877376, "first_s": 0.012, "client_cpu_s": 1.33, "osd_cpu_s": 2.33, "fuse_cpu_s": 2.16, "disk_MB": 6184.31}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "rbd", "turn": 2, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.445, "GBps": 2.524, "bytes": 6171877376, "first_s": 0.275, "client_cpu_s": 1.3, "osd_cpu_s": 2.25, "fuse_cpu_s": 3.59, "disk_MB": 6203.17}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "rbd", "turn": 2, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.434, "GBps": 2.536, "bytes": 6171877376, "first_s": 0.348, "client_cpu_s": 1.29, "osd_cpu_s": 2.23, "fuse_cpu_s": 3.44, "disk_MB": 6202.63}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "rbd", "turn": 2, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.431, "GBps": 2.539, "bytes": 6171877376, "first_s": 0.316, "client_cpu_s": 1.23, "osd_cpu_s": 2.23, "fuse_cpu_s": 3.64, "disk_MB": 6203.22}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "rbd", "turn": 2, "loader": "read", "threads": 32, "device": "cuda:0", "s": 2.074, "GBps": 2.975, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 3.27, "osd_cpu_s": 3.06, "fuse_cpu_s": 3.2, "disk_MB": 6202.8}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "librbd", "turn": 2, "loader": "fio", "threads": 1, "s": 1.816, "GBps": 1.905, "bytes": 3460300800, "osd_cpu_s": 1.15}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "librbd", "turn": 2, "loader": "fio", "threads": 8, "s": 0.881, "GBps": 3.928, "bytes": 3460300800, "osd_cpu_s": 1.42}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "librbd", "turn": 2, "loader": "fio", "threads": 32, "s": 0.929, "GBps": 3.725, "bytes": 3460300800, "osd_cpu_s": 1.56}
+R {"store": "nvosd", "model": "3B", "path": "s3", "turn": 2, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.195, "GBps": 2.812, "bytes": 6171877376, "first_s": 0.306, "client_cpu_s": 4.13, "osd_cpu_s": 4.39, "rgw_cpu_s": 3.84, "disk_MB": 6193.36}
+R {"store": "nvosd", "model": "3B", "path": "s3", "turn": 2, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.615, "GBps": 2.36, "bytes": 6171877376, "first_s": 0.752, "client_cpu_s": 7.41, "osd_cpu_s": 4.77, "rgw_cpu_s": 5.84, "disk_MB": 6189.04}
+R {"store": "nvosd", "model": "3B", "path": "s3", "turn": 2, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 3.017, "GBps": 2.046, "bytes": 6171877376, "first_s": 2.639, "client_cpu_s": 8.84, "osd_cpu_s": 4.64, "rgw_cpu_s": 6.5, "disk_MB": 6187.5}
+R {"store": "nvosd", "model": "3B", "path": "cephfs", "turn": 2, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 4.237, "GBps": 1.457, "bytes": 6171877376, "first_s": 0.004, "client_cpu_s": 1.59, "osd_cpu_s": 6.15, "fuse_cpu_s": 4.72, "disk_MB": 6186.66}
+R {"store": "nvosd", "model": "3B", "path": "cephfs", "turn": 2, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.369, "GBps": 2.605, "bytes": 6171877376, "first_s": 0.225, "client_cpu_s": 1.25, "osd_cpu_s": 5.62, "fuse_cpu_s": 3.27, "disk_MB": 6202.91}
+R {"store": "nvosd", "model": "3B", "path": "cephfs", "turn": 2, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.384, "GBps": 2.588, "bytes": 6171877376, "first_s": 0.271, "client_cpu_s": 1.25, "osd_cpu_s": 5.67, "fuse_cpu_s": 3.26, "disk_MB": 6203.04}
+R {"store": "nvosd", "model": "3B", "path": "cephfs", "turn": 2, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.444, "GBps": 2.525, "bytes": 6171877376, "first_s": 0.308, "client_cpu_s": 1.16, "osd_cpu_s": 5.75, "fuse_cpu_s": 3.35, "disk_MB": 6203.02}
+R {"store": "nvosd", "model": "3B", "path": "cephfs", "turn": 2, "loader": "read", "threads": 32, "device": "cuda:0", "s": 2.234, "GBps": 2.763, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 2.32, "osd_cpu_s": 6.08, "fuse_cpu_s": 5.42, "disk_MB": 6262.36}
+R {"store": "nvosd", "model": "3B", "path": "rbd", "turn": 2, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 5.108, "GBps": 1.208, "bytes": 6171877376, "first_s": 0.009, "client_cpu_s": 1.39, "osd_cpu_s": 10.09, "fuse_cpu_s": 2.23, "disk_MB": 6184.3}
+R {"store": "nvosd", "model": "3B", "path": "rbd", "turn": 2, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.309, "GBps": 2.673, "bytes": 6171877376, "first_s": 0.24, "client_cpu_s": 1.36, "osd_cpu_s": 5.55, "fuse_cpu_s": 3.51, "disk_MB": 6202.88}
+R {"store": "nvosd", "model": "3B", "path": "rbd", "turn": 2, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.211, "GBps": 2.792, "bytes": 6171877376, "first_s": 0.251, "client_cpu_s": 1.41, "osd_cpu_s": 5.4, "fuse_cpu_s": 3.42, "disk_MB": 6202.72}
+R {"store": "nvosd", "model": "3B", "path": "rbd", "turn": 2, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 1.954, "GBps": 3.158, "bytes": 6171877376, "first_s": 0.274, "client_cpu_s": 1.39, "osd_cpu_s": 4.96, "fuse_cpu_s": 3.15, "disk_MB": 6202.5}
+R {"store": "nvosd", "model": "3B", "path": "rbd", "turn": 2, "loader": "read", "threads": 32, "device": "cuda:0", "s": 2.1, "GBps": 2.939, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 4.21, "osd_cpu_s": 7.7, "fuse_cpu_s": 3.38, "disk_MB": 6208.66}
+R {"store": "nvosd", "model": "3B", "path": "librbd", "turn": 2, "loader": "fio", "threads": 1, "s": 1.79, "GBps": 1.933, "bytes": 3460300800, "osd_cpu_s": 3.52}
+R {"store": "nvosd", "model": "3B", "path": "librbd", "turn": 2, "loader": "fio", "threads": 8, "s": 0.85, "GBps": 4.071, "bytes": 3460300800, "osd_cpu_s": 2.23}
+R {"store": "nvosd", "model": "3B", "path": "librbd", "turn": 2, "loader": "fio", "threads": 32, "s": 0.922, "GBps": 3.753, "bytes": 3460300800, "osd_cpu_s": 2.19}
+R {"store": "bluestore", "model": "3B", "path": "s3", "turn": 3, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.043, "GBps": 3.02, "bytes": 6171877376, "first_s": 0.257, "client_cpu_s": 4.15, "osd_cpu_s": 4.76, "rgw_cpu_s": 4.02, "disk_MB": 6171.98}
+R {"store": "bluestore", "model": "3B", "path": "s3", "turn": 3, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.51, "GBps": 2.459, "bytes": 6171877376, "first_s": 0.662, "client_cpu_s": 7.83, "osd_cpu_s": 5.39, "rgw_cpu_s": 6.19, "disk_MB": 6172.27}
+R {"store": "bluestore", "model": "3B", "path": "s3", "turn": 3, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.949, "GBps": 2.093, "bytes": 6171877376, "first_s": 2.542, "client_cpu_s": 8.65, "osd_cpu_s": 4.87, "rgw_cpu_s": 6.57, "disk_MB": 6173.25}
+R {"store": "bluestore", "model": "3B", "path": "cephfs", "turn": 3, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 4.584, "GBps": 1.347, "bytes": 6171877376, "first_s": 0.007, "client_cpu_s": 1.59, "osd_cpu_s": 2.74, "fuse_cpu_s": 4.7, "disk_MB": 6171.93}
+R {"store": "bluestore", "model": "3B", "path": "cephfs", "turn": 3, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.231, "GBps": 2.767, "bytes": 6171877376, "first_s": 0.257, "client_cpu_s": 1.27, "osd_cpu_s": 2.75, "fuse_cpu_s": 3.09, "disk_MB": 6196.07}
+R {"store": "bluestore", "model": "3B", "path": "cephfs", "turn": 3, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.164, "GBps": 2.852, "bytes": 6171877376, "first_s": 0.258, "client_cpu_s": 1.24, "osd_cpu_s": 2.66, "fuse_cpu_s": 3.05, "disk_MB": 6196.07}
+R {"store": "bluestore", "model": "3B", "path": "cephfs", "turn": 3, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 1.755, "GBps": 3.517, "bytes": 6171877376, "first_s": 0.261, "client_cpu_s": 1.26, "osd_cpu_s": 2.66, "fuse_cpu_s": 2.37, "disk_MB": 6196.08}
+R {"store": "bluestore", "model": "3B", "path": "cephfs", "turn": 3, "loader": "read", "threads": 32, "device": "cuda:0", "s": 2.049, "GBps": 3.013, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 2.4, "osd_cpu_s": 3.34, "fuse_cpu_s": 5.39, "disk_MB": 6192.9}
+R {"store": "bluestore", "model": "3B", "path": "rbd", "turn": 3, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 5.219, "GBps": 1.182, "bytes": 6171877376, "first_s": 0.012, "client_cpu_s": 1.35, "osd_cpu_s": 3.35, "fuse_cpu_s": 2.25, "disk_MB": 6171.94}
+R {"store": "bluestore", "model": "3B", "path": "rbd", "turn": 3, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.411, "GBps": 2.56, "bytes": 6171877376, "first_s": 0.292, "client_cpu_s": 1.33, "osd_cpu_s": 3.1, "fuse_cpu_s": 3.55, "disk_MB": 6196.08}
+R {"store": "bluestore", "model": "3B", "path": "rbd", "turn": 3, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.338, "GBps": 2.64, "bytes": 6171877376, "first_s": 0.291, "client_cpu_s": 1.33, "osd_cpu_s": 3.13, "fuse_cpu_s": 3.5, "disk_MB": 6196.08}
+R {"store": "bluestore", "model": "3B", "path": "rbd", "turn": 3, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.305, "GBps": 2.678, "bytes": 6171877376, "first_s": 0.327, "client_cpu_s": 1.3, "osd_cpu_s": 2.99, "fuse_cpu_s": 3.49, "disk_MB": 6196.08}
+R {"store": "bluestore", "model": "3B", "path": "rbd", "turn": 3, "loader": "read", "threads": 32, "device": "cuda:0", "s": 2.083, "GBps": 2.963, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 3.31, "osd_cpu_s": 4.07, "fuse_cpu_s": 3.38, "disk_MB": 6175.01}
+R {"store": "bluestore", "model": "3B", "path": "librbd", "turn": 3, "loader": "fio", "threads": 1, "s": 1.679, "GBps": 2.061, "bytes": 3460300800, "osd_cpu_s": 1.13}
+R {"store": "bluestore", "model": "3B", "path": "librbd", "turn": 3, "loader": "fio", "threads": 8, "s": 0.898, "GBps": 3.853, "bytes": 3460300800, "osd_cpu_s": 1.53}
+R {"store": "bluestore", "model": "3B", "path": "librbd", "turn": 3, "loader": "fio", "threads": 32, "s": 0.824, "GBps": 4.199, "bytes": 3460300800, "osd_cpu_s": 1.84}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "s3", "turn": 3, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.126, "GBps": 2.903, "bytes": 6171877376, "first_s": 0.314, "client_cpu_s": 4.05, "osd_cpu_s": 3.17, "rgw_cpu_s": 3.81, "disk_MB": 6192.25}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "s3", "turn": 3, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.588, "GBps": 2.385, "bytes": 6171877376, "first_s": 0.752, "client_cpu_s": 7.64, "osd_cpu_s": 3.61, "rgw_cpu_s": 5.89, "disk_MB": 6189.33}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "s3", "turn": 3, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 3.028, "GBps": 2.038, "bytes": 6171877376, "first_s": 2.646, "client_cpu_s": 8.9, "osd_cpu_s": 3.25, "rgw_cpu_s": 6.33, "disk_MB": 6188.01}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "cephfs", "turn": 3, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 4.105, "GBps": 1.503, "bytes": 6171877376, "first_s": 0.004, "client_cpu_s": 1.54, "osd_cpu_s": 2.07, "fuse_cpu_s": 4.59, "disk_MB": 6185.51}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "cephfs", "turn": 3, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.326, "GBps": 2.654, "bytes": 6171877376, "first_s": 0.254, "client_cpu_s": 1.26, "osd_cpu_s": 2.05, "fuse_cpu_s": 3.18, "disk_MB": 6202.52}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "cephfs", "turn": 3, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.137, "GBps": 2.888, "bytes": 6171877376, "first_s": 0.243, "client_cpu_s": 1.28, "osd_cpu_s": 2.07, "fuse_cpu_s": 2.95, "disk_MB": 6202.93}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "cephfs", "turn": 3, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.291, "GBps": 2.694, "bytes": 6171877376, "first_s": 0.298, "client_cpu_s": 1.2, "osd_cpu_s": 2.06, "fuse_cpu_s": 3.17, "disk_MB": 6202.43}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "cephfs", "turn": 3, "loader": "read", "threads": 32, "device": "cuda:0", "s": 2.166, "GBps": 2.85, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 2.36, "osd_cpu_s": 2.6, "fuse_cpu_s": 5.29, "disk_MB": 6291.32}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "rbd", "turn": 3, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 5.276, "GBps": 1.17, "bytes": 6171877376, "first_s": 0.012, "client_cpu_s": 1.34, "osd_cpu_s": 2.33, "fuse_cpu_s": 2.15, "disk_MB": 6184.3}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "rbd", "turn": 3, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.351, "GBps": 2.626, "bytes": 6171877376, "first_s": 0.258, "client_cpu_s": 1.32, "osd_cpu_s": 2.3, "fuse_cpu_s": 3.52, "disk_MB": 6202.65}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "rbd", "turn": 3, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.166, "GBps": 2.85, "bytes": 6171877376, "first_s": 0.241, "client_cpu_s": 1.35, "osd_cpu_s": 2.28, "fuse_cpu_s": 3.43, "disk_MB": 6202.66}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "rbd", "turn": 3, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.063, "GBps": 2.992, "bytes": 6171877376, "first_s": 0.296, "client_cpu_s": 1.33, "osd_cpu_s": 2.27, "fuse_cpu_s": 3.24, "disk_MB": 6202.5}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "rbd", "turn": 3, "loader": "read", "threads": 32, "device": "cuda:0", "s": 2.086, "GBps": 2.959, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 3.19, "osd_cpu_s": 3.11, "fuse_cpu_s": 3.22, "disk_MB": 6210.26}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "librbd", "turn": 3, "loader": "fio", "threads": 1, "s": 1.81, "GBps": 1.912, "bytes": 3460300800, "osd_cpu_s": 1.15}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "librbd", "turn": 3, "loader": "fio", "threads": 8, "s": 0.878, "GBps": 3.941, "bytes": 3460300800, "osd_cpu_s": 1.45}
+R {"store": "nvosd-no-poll", "model": "3B", "path": "librbd", "turn": 3, "loader": "fio", "threads": 32, "s": 0.959, "GBps": 3.608, "bytes": 3460300800, "osd_cpu_s": 1.67}
+R {"store": "nvosd", "model": "3B", "path": "s3", "turn": 3, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.133, "GBps": 2.894, "bytes": 6171877376, "first_s": 0.347, "client_cpu_s": 4.12, "osd_cpu_s": 4.38, "rgw_cpu_s": 3.83, "disk_MB": 6192.46}
+R {"store": "nvosd", "model": "3B", "path": "s3", "turn": 3, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.613, "GBps": 2.362, "bytes": 6171877376, "first_s": 0.754, "client_cpu_s": 7.87, "osd_cpu_s": 4.78, "rgw_cpu_s": 6.05, "disk_MB": 6188.73}
+R {"store": "nvosd", "model": "3B", "path": "s3", "turn": 3, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.936, "GBps": 2.102, "bytes": 6171877376, "first_s": 2.557, "client_cpu_s": 8.39, "osd_cpu_s": 4.68, "rgw_cpu_s": 6.18, "disk_MB": 6188.23}
+R {"store": "nvosd", "model": "3B", "path": "cephfs", "turn": 3, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 4.19, "GBps": 1.473, "bytes": 6171877376, "first_s": 0.007, "client_cpu_s": 1.59, "osd_cpu_s": 6.14, "fuse_cpu_s": 4.67, "disk_MB": 6186.71}
+R {"store": "nvosd", "model": "3B", "path": "cephfs", "turn": 3, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.28, "GBps": 2.707, "bytes": 6171877376, "first_s": 0.27, "client_cpu_s": 1.25, "osd_cpu_s": 5.56, "fuse_cpu_s": 3.24, "disk_MB": 6203.24}
+R {"store": "nvosd", "model": "3B", "path": "cephfs", "turn": 3, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.299, "GBps": 2.685, "bytes": 6171877376, "first_s": 0.256, "client_cpu_s": 1.26, "osd_cpu_s": 5.46, "fuse_cpu_s": 3.21, "disk_MB": 6203.45}
+R {"store": "nvosd", "model": "3B", "path": "cephfs", "turn": 3, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.378, "GBps": 2.595, "bytes": 6171877376, "first_s": 0.303, "client_cpu_s": 1.17, "osd_cpu_s": 5.64, "fuse_cpu_s": 3.32, "disk_MB": 6202.99}
+R {"store": "nvosd", "model": "3B", "path": "cephfs", "turn": 3, "loader": "read", "threads": 32, "device": "cuda:0", "s": 2.179, "GBps": 2.832, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 2.38, "osd_cpu_s": 5.99, "fuse_cpu_s": 5.41, "disk_MB": 6240.99}
+R {"store": "nvosd", "model": "3B", "path": "rbd", "turn": 3, "loader": "vllm", "threads": 1, "device": "cuda:0", "s": 5.076, "GBps": 1.216, "bytes": 6171877376, "first_s": 0.012, "client_cpu_s": 1.4, "osd_cpu_s": 10.03, "fuse_cpu_s": 2.23, "disk_MB": 6184.3}
+R {"store": "nvosd", "model": "3B", "path": "rbd", "turn": 3, "loader": "runai", "threads": 1, "device": "cuda:0", "s": 2.449, "GBps": 2.52, "bytes": 6171877376, "first_s": 0.315, "client_cpu_s": 1.32, "osd_cpu_s": 6.0, "fuse_cpu_s": 3.58, "disk_MB": 6202.84}
+R {"store": "nvosd", "model": "3B", "path": "rbd", "turn": 3, "loader": "runai", "threads": 8, "device": "cuda:0", "s": 2.345, "GBps": 2.632, "bytes": 6171877376, "first_s": 0.274, "client_cpu_s": 1.35, "osd_cpu_s": 5.58, "fuse_cpu_s": 3.58, "disk_MB": 6202.7}
+R {"store": "nvosd", "model": "3B", "path": "rbd", "turn": 3, "loader": "runai", "threads": 32, "device": "cuda:0", "s": 2.356, "GBps": 2.62, "bytes": 6171877376, "first_s": 0.311, "client_cpu_s": 1.28, "osd_cpu_s": 5.73, "fuse_cpu_s": 3.49, "disk_MB": 6203.06}
+R {"store": "nvosd", "model": "3B", "path": "rbd", "turn": 3, "loader": "read", "threads": 32, "device": "cuda:0", "s": 2.091, "GBps": 2.952, "bytes": 6171926992, "first_s": 0, "client_cpu_s": 4.07, "osd_cpu_s": 7.68, "fuse_cpu_s": 3.33, "disk_MB": 6210.15}
+R {"store": "nvosd", "model": "3B", "path": "librbd", "turn": 3, "loader": "fio", "threads": 1, "s": 1.753, "GBps": 1.974, "bytes": 3460300800, "osd_cpu_s": 3.46}
+R {"store": "nvosd", "model": "3B", "path": "librbd", "turn": 3, "loader": "fio", "threads": 8, "s": 0.884, "GBps": 3.914, "bytes": 3460300800, "osd_cpu_s": 2.37}
+R {"store": "nvosd", "model": "3B", "path": "librbd", "turn": 3, "loader": "fio", "threads": 32, "s": 0.909, "GBps": 3.807, "bytes": 3460300800, "osd_cpu_s": 2.16}
+## extra.sh, nvosd
+19:24:01 cluster is up: nvosd osd.1, helper osd.0
+19:24:06 written
+idle default: 5 ticks of 10 ms in 3 s
+X {"store": "nvosd", "mode": "default", "qd": 1, "s": 1.907, "GBps": 2.081, "osd_cpu_s_per_GB": 0.95}
+X {"store": "nvosd", "mode": "default", "qd": 8, "s": 0.976, "GBps": 4.065, "osd_cpu_s_per_GB": 0.653}
+idle no-poll: 0 ticks of 10 ms in 3 s
+X {"store": "nvosd", "mode": "no-poll", "qd": 1, "s": 2.039, "GBps": 1.946, "osd_cpu_s_per_GB": 0.313}
+X {"store": "nvosd", "mode": "no-poll", "qd": 8, "s": 0.968, "GBps": 4.099, "osd_cpu_s_per_GB": 0.388}
+idle no-poll: 0 ticks of 10 ms in 3 s
+X {"store": "nvosd", "mode": "no-poll", "qd": 1, "s": 2.049, "GBps": 1.936, "osd_cpu_s_per_GB": 0.318}
+X {"store": "nvosd", "mode": "no-poll", "qd": 8, "s": 0.955, "GBps": 4.155, "osd_cpu_s_per_GB": 0.388}
+idle default: 2 ticks of 10 ms in 3 s
+X {"store": "nvosd", "mode": "default", "qd": 1, "s": 1.996, "GBps": 1.988, "osd_cpu_s_per_GB": 0.985}
+X {"store": "nvosd", "mode": "default", "qd": 8, "s": 0.939, "GBps": 4.226, "osd_cpu_s_per_GB": 0.617}
+idle default: 5 ticks of 10 ms in 3 s
+X {"store": "nvosd", "mode": "default", "qd": 1, "s": 1.908, "GBps": 2.08, "osd_cpu_s_per_GB": 0.953}
+X {"store": "nvosd", "mode": "default", "qd": 8, "s": 0.999, "GBps": 3.972, "osd_cpu_s_per_GB": 0.658}
+idle no-poll: 0 ticks of 10 ms in 3 s
+X {"store": "nvosd", "mode": "no-poll", "qd": 1, "s": 2.026, "GBps": 1.958, "osd_cpu_s_per_GB": 0.31}
+X {"store": "nvosd", "mode": "no-poll", "qd": 8, "s": 0.961, "GBps": 4.129, "osd_cpu_s_per_GB": 0.391}
+first read of the image:
+where: 1.59 s, 3033 looks a second at each thread
+  nvosd-core0 2134033: user 0.28 s, system 0.32 s, 149270 page faults; 57.7% waits in epoll_pwait2: ep_poll; 40.6% on a CPU (or ready); 0.9% waits in 12: __do_sys_brk; 0.4% waits in io_submit: __gup_longterm_locked; 0.2% waits in futex: futex_do_wait; 0.1% waits in epoll_pwait2: 0; 0.1% waits in 12: 0
+  nvosd-core1 2134034: user 0.27 s, system 0.31 s, 142769 page faults; 58.7% waits in epoll_pwait2: ep_poll; 39.7% on a CPU (or ready); 1.0% waits in 12: __do_sys_brk; 0.3% waits in futex: futex_do_wait; 0.2% waits in io_submit: __gup_longterm_locked; 0.1% waits in 12: 0; 0.1% waits in epoll_pwait2: 0
+  nvosd-core2 2134035: user 0.28 s, system 0.30 s, 139699 page faults; 59.1% waits in epoll_pwait2: ep_poll; 39.5% on a CPU (or ready); 0.8% waits in 12: __do_sys_brk; 0.3% waits in io_submit: __gup_longterm_locked; 0.1% waits in futex: futex_do_wait; 0.1% waits in epoll_pwait2: 0; 0.0% waits in 12: 0
+  nvosd-core3 2134036: user 0.08 s, system 0.68 s, 146868 page faults; 61.9% on a CPU (or ready); 37.0% waits in epoll_pwait2: ep_poll; 0.5% waits in 12: __do_sys_brk; 0.3% waits in io_submit: __gup_longterm_locked; 0.1% waits in 17: __iomap_dio_rw; 0.1% waits in 12: 0; 0.0% waits in futex: futex_do_wait
+  GB/s 4.163
+second read of the image:
+where: 1.45 s, 2893 looks a second at each thread
+  nvosd-core0 2134033: user 0.08 s, system 0.56 s, 18 page faults; 58.9% on a CPU (or ready); 41.1% waits in epoll_pwait2: ep_poll
+  nvosd-core1 2134034: user 0.32 s, system 0.20 s, 19481 page faults; 61.3% waits in epoll_pwait2: ep_poll; 38.5% on a CPU (or ready); 0.2% waits in epoll_pwait2: 0
+  nvosd-core2 2134035: user 0.33 s, system 0.22 s, 4126 page faults; 60.3% waits in epoll_pwait2: ep_poll; 39.6% on a CPU (or ready); 0.1% waits in epoll_pwait2: 0
+  nvosd-core3 2134036: user 0.32 s, system 0.20 s, 33 page faults; 61.3% waits in epoll_pwait2: ep_poll; 38.4% on a CPU (or ready); 0.2% waits in epoll_pwait2: 0; 0.2% waits in 17: __iomap_dio_rw
+  GB/s 4.78
+LAT run: GB/s 4.78 client mean ms 7.01
+osd.1/1 timing at 2026-12-28T19:26:32.873441-0800
+  translate: n=40 avg=2 p50<1osd.1/3 timing at  p99<19 p99.9<19 us
+  msgr: sent 3 encode : n=40 avg=10.82 frame 1.93333 write 22.5233 us/msg (3 writes); received 3 decode 4.12 handle 1.66 us/msg
+  aio: 557 I/Os in 299 io_submit, 695.849 us per call; 272 over 20 us, 764.3 us each
+  msgr: sent 973 encode  apply 0.779 us; applied->durable 905.059 us; 5 log writes, 752.76 us each; 0 flushes, 0 us each
+osd.1 read latency:
+  0.751258 frame 0.962462 write 668.741 us/msg (558 writes); received 969received->arrival (hop to the PG's core): n=241 avg=171 p50<45 p99<2896 p99.9<3444 us
+  arrival->reply: n=241 avg=3002 p50<2896 p99<8192 p99.9<11585 us
+  store reads in it: n=241 avg=2738 p50<2896 p99<6888 p99.9<6888 us
+  store read: 241 reads, 2737.79 us each; 0 units from the cache, 241 from the disk, 2652.48 us per read waiting for it; checksums 176.561 us per read; 0 waited for index pages (0 us each), 0 for data being written (0 us each)
+ decode 0.799533 handle   store: 1 checkpoints, last 8 KiB in 1 ms; log 0 of 256 MiB; 0 commits waited for log space, 0 ms in all
+  index: 1 MiB on disk, 2 in memory (0 of it changes), 407 pages read, 0 commits waited for memory
+  aio: 540 I/Os in 287 io_submit, 680.566 us per call; 248 over 20 us, 786.294 us each
+osd.1 read latency:
+  received->arrival (hop to the PG's core): n=227 avg=5 p50<5 p99<19 p99.9<38 us
+  arrival->reply: n=227 avg=6432 p50<6888osd.1/2 timing at 2026-12-28T19:26:32.873973-0800
+  store reads in it: n= write latency (primary):
+  store read: 225 reads, 5745.72 us each; 0 units from the cache, 225received->arrival (hop to the PG's core): n=2 avg=7 p50<16 p99<16 from the disk, 5701.65 us per read waiting for it; checksums 173.33 us per read; 0 waited for index pages (0 us each), 0 for 
+ p99.9<16  store: 1 checkpoints, last 8 KiB in  us
+  index: 1 MiB on disk, 2 in memory (0 of it changes), 415 pages read, 0 commits waited for memory
+  arrival->reply: n=2 avg=1022 p50<2048 p99<2048 p99.9<2048 us
+  msgr: sent 0 encode 0 frame 0 write 0 us/msg (0 writes); received 0 decode 0 handle 0 us/msg
+  aio: 538 I/Os in 297 io_submit, 693.148 us per call; 266 over 20 us, 773.072 us each
+osd.1 read latency:
+  received->arrival (hop to the PG's core): n=254 avg=177 p50<38 p99<2896 p99.9<3444 us
+  arrival->reply: n=254 avg=2843 p50<2896 p99<9741 p99.9<11585 us
+  store reads in it: n=254 avg=2654 p50<2896 p99<6888 p99.9<8192 us
+  store read: 239 reads, 2820.02 us each; 0 units from the cache, 239 from the disk, 2743.75 us per read waiting for it; checksums 174.475 us per read; 0 waited for index pages (0 us each), 0 for data being written (0 us each)
+  store: 1 checkpoints, last 8 KiB in 2 ms; log 0 of 256 MiB; 0 commits waited for log space, 0 ms in all
+  index: 2 MiB on disk, 2 in memory (0 of it changes), 386 pages read, 0 commits waited for memory
+osd.1/0 timing at 2026-12-28T19:26:32.875956-0800
+  received->arrival (hop to the PG's core): n=2 avg=7 p50<11 p99<11 p99.9<11 us
+  arrival->reply: n=2 avg=1063 p50<2048 p99<2048 p99.9<2048 us
+  msgr: sent 5 encode 1.6 frame 1.71 write 18.622 us/msg (5 writes); received 5 decode 3.752 handle 20.066 us/msg
+  aio: 596 I/Os in 313 io_submit, 687.443 us per call; 272 over 20 us, 789.878 us each
+osd.1 read latency:
+  received->arrival (hop to the PG's core): n=243 avg=165 p50<45 p99<2048 p99.9<4870 us
+  arrival->reply: n=243 avg=3101 p50<2896 p99<8192 p99.9<9741 us
+  store reads in it: n=243 avg=2804 p50<2896 p99<6888 p99.9<8192 us
+  store read: 241 reads, 2826.81 us each; 0 units from the cache, 241 from the disk, 2744.6 us per read waiting for it; checksums 182.696 us per read; 0 waited for index pages (0 us each), 0 for data being written (0 us each)
+  store: 1 checkpoints, last 8 KiB in 0 ms; log 0 of 256 MiB; 0 commits waited for log space, 0 ms in all
+  index: 2 MiB on disk, 2 in memory (0 of it changes), 508 pages read, 0 commits waited for memory
+osd.1/1 timing at 2026-12-28T19:26:41.875499-0800
+  msgr: sent 4 encode 5.505 frame 1.9175 write 17.8773 us/msg (4 writes); received 4 decode 2.4075 handle 3.98725 us/msg
+  aio: 241 I/Os in 241 io_submit, 327.801 us per call; 241 over 20 us, 327.801 us each
+osd.1 read latency:
+  received->arrival (hop to the PG's core): n=241 avg=47 p50<26 p99<608 p99.9<2435 us
+  arrival->reply: n=241 avg=2427 p50<2435 p99<4870 p99.9<5792 us
+  store reads in it: n=241 avg=2417 p50<2435 p99<4870 p99.9<5792 us
+  store read: 241 reads, 2416.64osd.1/3 timing at 2026-12-28 us each; 0 units from the cache, 241 from the disk, 2412.09 us per read waiting for it; checksums 192.56 us per read; 0 waited for index pages (T19:26:41.8756300 us each), -0800
+0  msgr: sent 0 encode 0 frame 0 write 0 us/msg (0 writes); received 0 decode 0 handle 0 us/msg
+  aio: 225 I/Os in 225 io_submit, 258.163 for data being written (0 us each)
+ us per call; 225 over 20 us, 258.163  store: 1 checkpoints, last 8 KiB in osd.1/2 timing at 2026-12-28 us each
+  received->arrival (hop to the PG's core): n=2 avg=osd.256 MiB; 1 read latency:
+018   commits waited for log space,  p50<received->arrival (hop to the PG's core): n=38 p99<228 avg=38037 p99.9< ms in all
+  index: 1 MiB on disk, 256 us
+  arrival->reply: n=228 avg=2322 p50<2435 p99<5792 p99.9<5792 us
+  store reads in it: n=228 avg=2300 p50<2435 p99<5792 p99.9<5792 us
+  store read: 225 reads, 2330.18 us each; 0 units from the cache, 225 from the disk, 2325.56 us per read waiting for it; checksums 198.99 us per read; 0 waited for index pages (0 us each), 0 for data being written (0 us each)
+: n=2 avg=110  store: 1 checkpoints, last 8 KiB in 0 ms; log 0 of 256 MiB; 0 commits waited for log space, 0 ms in all
+  index: 1 MiB on disk, 2 in memory (0 of it changes), 415 pages read, 0 commits waited for memory
+  arrival->reply: n=2 avg=136 p50<181 p99<181 p99.9<181 us
+  msgr: sent 0 encode 0 frame 0 write 0 us/msg (0 writes); received 0 decode 0 handle 0 us/msg
+  aio: 241 I/Os in 241 io_submit, 270.777 us per call; 240 over 20 us, 271.841 us each
+osd.1 read latency:
+  received->arrival (hop to the PG's core): n=254 avg=45 p50<22 p99<608 p99.9<2435 us
+  arrival->reply: n=254 avg=2163 p50<2048 p99<4870 p99.9<6888 us
+  store reads in it: n=254 avg=2152 p50<2048 p99<4870 p99.9<6888 us
+  store read: 239 reads, 2287.18 us each; 0 units from the cache, 239 from the disk, 2282.91 us per read waiting for it; checksums 191.401 us per read; 0 waited for index pages (0 us each), 0 for data being written (0 us each)
+  store: 1 checkpoints, last 8 KiB in 2 ms; log 0 of 256 MiB; 0 commits waited for log space, 0 ms in all
+  index: 2 MiB on disk, 2 in memory (0 of it changes), 386 pages read, 0 commits waited for memory
+osd.1/0 timing at 2026-12-28T19:26:41.877376-0800
+  received->arrival (hop to the PG's core): n=2 avg=7 p50<13 p99<13 p99.9<13 us
+  arrival->reply: n=2 avg=156 p50<215 p99<215 p99.9<215 us
+  msgr: sent 977 encode 0.721983 frame 0.613499 write 690.536 us/msg (559 writes); received 973 decode 0.656976 handle 4.04847 us/msg
+  aio: 243 I/Os in 243 io_submit, 234.472 us per call; 242 over 20 us, 235.386 us each
+osd.1 read latency:
+  received->arrival (hop to the PG's core): n=244 avg=5 p50<4 p99<19 p99.9<32 us
+  arrival->reply: n=244 avg=4961 p50<5792 p99<9741 p99.9<9741 us
+  store reads in it: n=244 avg=4946 p50<5792 p99<8192 p99.9<9741 us
+19:26:42 rc 0
+## extra.sh, bluestore
+19:27:16 cluster is up: bluestore osd.1, helper osd.0
+19:27:23 written
+idle default: 0 ticks of 10 ms in 3 s
+X {"store": "bluestore", "mode": "default", "qd": 1, "s": 1.848, "GBps": 2.147, "osd_cpu_s_per_GB": 0.307}
+X {"store": "bluestore", "mode": "default", "qd": 8, "s": 1.036, "GBps": 3.83, "osd_cpu_s_per_GB": 0.451}
+idle default: 0 ticks of 10 ms in 3 s
+X {"store": "bluestore", "mode": "default", "qd": 1, "s": 1.855, "GBps": 2.139, "osd_cpu_s_per_GB": 0.307}
+X {"store": "bluestore", "mode": "default", "qd": 8, "s": 1.02, "GBps": 3.89, "osd_cpu_s_per_GB": 0.441}
+idle default: 1 ticks of 10 ms in 3 s
+X {"store": "bluestore", "mode": "default", "qd": 1, "s": 1.781, "GBps": 2.228, "osd_cpu_s_per_GB": 0.287}
+X {"store": "bluestore", "mode": "default", "qd": 8, "s": 1.058, "GBps": 3.75, "osd_cpu_s_per_GB": 0.464}
+19:28:34 rc 0
+## first read of the image, OSD's data cache on (default) and off (--cache-mb 0); 1.5B, with other work on the machine
+   READ: bw=2810MiB/s (2947MB/s), 2810Mi
+OSD default:
+nvosd-core0	user 0.29 s, system 0.34 s, 153029 page faults
+nvosd-core1	user 0.15 s, system 0.78 s, 159306 page faults
+nvosd-core2	user 0.28 s, system 0.39 s, 157386 page faults
+nvosd-core3	user 0.30 s, system 0.38 s, 156252 page faults
+   READ: bw=3846MiB/s (4033MB/s), 3846Mi
+OSD --cache-mb 0:
+nvosd-core0	user 0.26 s, system 0.15 s, 4497 page faults
+nvosd-core1	user 0.30 s, system 0.22 s, 5628 page faults
+nvosd-core2	user 0.07 s, system 0.52 s, 7570 page faults
+nvosd-core3	user 0.32 s, system 0.19 s, 5610 page faults
+   READ: bw=3639MiB/s (3815MB/s), 3639Mi
+OSD default:
+nvosd-core0	user 0.19 s, system 0.25 s, 143770 page faults
+nvosd-core1	user 0.08 s, system 0.57 s, 122327 page faults
+nvosd-core2	user 0.21 s, system 0.27 s, 135798 page faults
+nvosd-core3	user 0.23 s, system 0.32 s, 161320 page faults
+   READ: bw=4073MiB/s (4271MB/s), 4073Mi
+OSD --cache-mb 0:
+nvosd-core0	user 0.24 s, system 0.14 s, 4483 page faults
+nvosd-core1	user 0.08 s, system 0.49 s, 6606 page faults
+nvosd-core2	user 0.26 s, system 0.16 s, 5574 page faults
+nvosd-core3	user 0.33 s, system 0.17 s, 5633 page faults
+## traces while a model loads (where.py), nvosd, 1.5B, with other work on the machine. c: the FUSE program or radosgw, l: the loader, o: the OSD
+== rbd-fuse vllm 1: "s": 6.194 "GBps": 0.498  OSD reads, bytes each: 0 0
+ [c]
+where: 6.17 s, 1691 looks a second at each thread
+  rbd-fuse 2679720: user 0.01 s, system 0.12 s, 11 page faults; 60.0% waits in read: fuse_dev_do_read; 34.0% waits in futex: futex_do_wait; 4.6% on a CPU (or ready); 0.8% waits in futex: 0; 0.6% waits in read: 0; 0.1% waits in read: futex_do_wait; 0.0% waits i
+  rbd-fuse 2679721: user 0.02 s, system 0.12 s, 5 page faults; 60.0% waits in read: fuse_dev_do_read; 33.7% waits in futex: futex_do_wait; 4.8% on a CPU (or ready); 0.8% waits in futex: 0; 0.7% waits in read: 0; 0.0% waits in read: futex_do_wait; 0.0% waits in
+  msgr-worker-0 2679724: user 0.24 s, system 0.46 s, 176 page faults; 55.7% waits in epoll_wait: ep_poll; 37.6% on a CPU (or ready); 6.3% waits in epoll_wait: 0; 0.4% waits in futex: futex_do_wait; 0.0% waits in epoll_wait: futex_do_wait; 0.0% waits in futex: 
+  io_context_pool 2679732: user 0.17 s, system 0.04 s, 344 page faults; 86.4% waits in futex: futex_do_wait; 10.7% on a CPU (or ready); 2.9% waits in futex: 0
+  io_context_pool 2679733: user 0.16 s, system 0.05 s, 195 page faults; 86.8% waits in futex: futex_do_wait; 10.2% on a CPU (or ready); 3.0% waits in futex: 0
+ [l]
+where: 6.17 s, 846 looks a second at each thread
+  python 2681012: user 0.30 s, system 0.65 s, 47279 page faults; 73.4% waits in -1: folio_wait_bit_common; 23.8% on a CPU (or ready); 2.8% waits in -1: 0; 0.0% waits in 5: request_wait_answer
+ [o]
+where: 6.17 s, 1955 looks a second at each thread
+  nvosd-core0 2679371: user 0.83 s, system 0.65 s, 155930 page faults; 70.5% waits in epoll_pwait2: ep_poll; 29.4% on a CPU (or ready); 0.1% waits in epoll_pwait2: 0
+  nvosd-core1 2679372: user 0.86 s, system 0.62 s, 152932 page faults; 70.2% waits in epoll_pwait2: ep_poll; 29.8% on a CPU (or ready); 0.1% waits in epoll_pwait2: 0
+  nvosd-core2 2679373: user 2.72 s, system 2.12 s, 152670 page faults; 96.5% on a CPU (or ready); 3.3% waits in epoll_pwait2: ep_poll; 0.2% waits in epoll_pwait2: 0
+  nvosd-core3 2679374: user 0.97 s, system 0.68 s, 148372 page faults; 67.1% waits in epoll_pwait2: ep_poll; 32.8% on a CPU (or ready); 0.1% waits in epoll_pwait2: 0
+== rbd-fuse runai 8: "s": 1.965 "GBps": 1.571  OSD reads, bytes each: 0 0
+ [c]
+where: 1.96 s, 1776 looks a second at each thread
+  rbd-fuse 2691087: user 0.00 s, system 0.05 s, 10 page faults; 87.3% waits in futex: futex_do_wait; 7.8% on a CPU (or ready); 4.7% waits in read: fuse_dev_do_read; 0.2% waits in futex: 0; 0.0% waits in read: 0
+  rbd-fuse 2691088: user 0.00 s, system 0.05 s, 3 page faults; 86.1% waits in futex: futex_do_wait; 8.5% on a CPU (or ready); 5.2% waits in read: fuse_dev_do_read; 0.2% waits in futex: 0; 0.1% waits in read: 0
+  msgr-worker-0 2691092: user 0.13 s, system 0.60 s, 207939 page faults; 72.2% on a CPU (or ready); 24.7% waits in epoll_wait: ep_poll; 2.9% waits in epoll_wait: 0; 0.1% waits in futex: futex_do_wait; 0.1% waits in read: lock_mm_and_find_vma; 0.1% waits in 9: 
+  io_context_pool 2691099: user 0.16 s, system 0.03 s, 4328 page faults; 63.8% waits in futex: futex_do_wait; 33.7% on a CPU (or ready); 2.4% waits in futex: 0; 0.1% waits in 11: __vm_munmap
+  io_context_pool 2691100: user 0.13 s, system 0.06 s, 2558 page faults; 63.1% waits in futex: futex_do_wait; 34.5% on a CPU (or ready); 2.1% waits in futex: 0; 0.3% waits in 11: __vm_munmap; 0.0% waits in 11: 0
+ [l]
+where: 1.96 s, 881 looks a second at each thread
+  python 2692824: user 0.32 s, system 0.02 s, 188 page faults; 74.2% waits in futex: futex_do_wait; 23.7% on a CPU (or ready); 2.0% waits in 207: __x64_sys_io_destroy; 0.1% waits in 9: 0; 0.1% waits in futex: 0; 0.1% waits in 11: __vm_munmap
+ [o]
+where: 1.95 s, 1975 looks a second at each thread
+  nvosd-core0 2688148: user 0.38 s, system 0.25 s, 47163 page faults; 55.7% waits in epoll_pwait2: ep_poll; 44.1% on a CPU (or ready); 0.1% waits in epoll_pwait2: 0; 0.1% waits in 12: __do_sys_brk; 0.0% waits in futex: futex_do_wait
+  nvosd-core1 2688149: user 0.56 s, system 0.77 s, 49242 page faults; 91.3% on a CPU (or ready); 8.2% waits in epoll_pwait2: ep_poll; 0.3% waits in 12: __do_sys_brk; 0.1% waits in epoll_pwait2: 0; 0.1% waits in futex: futex_do_wait; 0.0% waits in 12: 0
+  nvosd-core2 2688150: user 0.39 s, system 0.29 s, 49850 page faults; 52.0% waits in epoll_pwait2: ep_poll; 47.7% on a CPU (or ready); 0.2% waits in 12: __do_sys_brk; 0.1% waits in epoll_pwait2: 0
+  nvosd-core3 2688152: user 0.38 s, system 0.32 s, 55635 page faults; 53.6% waits in epoll_pwait2: ep_poll; 46.1% on a CPU (or ready); 0.2% waits in 12: __do_sys_brk; 0.1% waits in epoll_pwait2: 0
+== ceph-fuse vllm 1: "s": 3.009 "GBps": 1.026  OSD reads, bytes each: 0 0
+ [c]
+where: 3.00 s, 1563 looks a second at each thread
+  log 2705401: user 0.06 s, system 0.08 s, 2563 page faults; 80.4% waits in futex: futex_do_wait; 12.2% on a CPU (or ready); 7.4% waits in futex: 0
+  msgr-worker-0 2705406: user 0.11 s, system 1.31 s, 747449 page faults; 51.8% on a CPU (or ready); 48.1% waits in epoll_wait: ep_poll; 0.2% waits in epoll_wait: 0; 0.0% waits in 9: vm_mmap_pgoff
+  fn_anonymous 2705416: user 0.00 s, system 0.09 s, 0 page faults; 95.0% waits in futex: futex_do_wait; 4.7% on a CPU (or ready); 0.4% waits in futex: 0
+  ceph-fuse 2705424: user 0.06 s, system 0.35 s, 63 page faults; 77.0% waits in read: fuse_dev_do_read; 17.2% on a CPU (or ready); 3.1% waits in read: 0; 2.7% waits in futex: futex_do_wait; 0.0% waits in futex: 0
+  ceph-fuse 2705425: user 0.07 s, system 0.35 s, 52 page faults; 77.6% waits in read: fuse_dev_do_read; 16.5% on a CPU (or ready); 3.7% waits in futex: futex_do_wait; 2.2% waits in read: 0; 0.0% waits in futex: 0
+ [l]
+where: 3.00 s, 1017 looks a second at each thread
+  python 2707170: user 0.28 s, system 0.74 s, 23532 page faults; 47.0% waits in -1: folio_wait_bit_common; 38.9% on a CPU (or ready); 14.1% waits in -1: 0
+ [o]
+where: 2.99 s, 2408 looks a second at each thread
+  nvosd-core0 2703395: user 0.24 s, system 0.33 s, 148881 page faults; 78.7% waits in epoll_pwait2: ep_poll; 20.2% on a CPU (or ready); 0.7% waits in 12: __do_sys_brk; 0.3% waits in futex: futex_do_wait; 0.1% waits in io_submit: __gup_longterm_locked; 0.1% wai
+  nvosd-core1 2703396: user 0.29 s, system 0.36 s, 133054 page faults; 74.8% waits in epoll_pwait2: ep_poll; 24.0% on a CPU (or ready); 0.7% waits in 12: __do_sys_brk; 0.3% waits in futex: futex_do_wait; 0.1% waits in io_submit: __gup_longterm_locked; 0.1% wai
+  nvosd-core2 2703397: user 0.28 s, system 0.35 s, 154016 page faults; 76.1% waits in epoll_pwait2: ep_poll; 22.8% on a CPU (or ready); 0.6% waits in 12: __do_sys_brk; 0.3% waits in futex: futex_do_wait; 0.1% waits in io_submit: __gup_longterm_locked; 0.1% wai
+  nvosd-core3 2703398: user 0.75 s, system 1.04 s, 138676 page faults; 67.1% on a CPU (or ready); 32.3% waits in epoll_pwait2: ep_poll; 0.3% waits in io_submit: __gup_longterm_locked; 0.1% waits in epoll_pwait2: 0; 0.1% waits in 12: __do_sys_brk; 0.0% waits in
+== ceph-fuse runai 8: "s": 1.36 "GBps": 2.27  OSD reads, bytes each: 0 0
+ [c]
+where: 1.35 s, 1590 looks a second at each thread
+  msgr-worker-0 2714420: user 0.12 s, system 0.69 s, 276462 page faults; 69.4% on a CPU (or ready); 27.3% waits in epoll_wait: ep_poll; 2.7% waits in epoll_wait: 0; 0.2% waits in 9: vm_mmap_pgoff; 0.2% waits in futex: futex_do_wait; 0.1% waits in read: lock_mm
+  ceph-fuse 2714446: user 0.01 s, system 0.07 s, 7456 page faults; 84.3% waits in futex: futex_do_wait; 7.7% waits in read: fuse_dev_do_read; 7.5% on a CPU (or ready); 0.4% waits in futex: 0; 0.0% waits in read: futex_do_wait
+  ceph-fuse 2714447: user 0.01 s, system 0.07 s, 10035 page faults; 83.8% waits in futex: futex_do_wait; 7.9% waits in read: fuse_dev_do_read; 7.8% on a CPU (or ready); 0.4% waits in futex: 0; 0.1% waits in read: 0; 0.0% waits in -1: 0
+ [l]
+where: 1.35 s, 1083 looks a second at each thread
+  python 2715637: user 0.33 s, system 0.02 s, 184 page faults; 67.8% waits in futex: futex_do_wait; 27.8% on a CPU (or ready); 4.1% waits in 207: __x64_sys_io_destroy; 0.1% waits in 11: __vm_munmap; 0.1% waits in 4: request_wait_answer; 0.1% waits in futex: 0
+ [o]
+where: 1.35 s, 2559 looks a second at each thread
+  nvosd-core0 2711745: user 0.39 s, system 0.29 s, 47324 page faults; 51.9% on a CPU (or ready); 47.6% waits in epoll_pwait2: ep_poll; 0.3% waits in 12: __do_sys_brk; 0.1% waits in 12: 0; 0.0% waits in epoll_pwait2: 0
+  nvosd-core1 2711746: user 0.40 s, system 0.28 s, 50914 page faults; 52.8% on a CPU (or ready); 46.9% waits in epoll_pwait2: ep_poll; 0.2% waits in 12: __do_sys_brk; 0.1% waits in epoll_pwait2: 0; 0.0% waits in 12: 0
+  nvosd-core2 2711747: user 0.39 s, system 0.62 s, 52222 page faults; 88.6% on a CPU (or ready); 11.2% waits in epoll_pwait2: ep_poll; 0.1% waits in 12: __do_sys_brk; 0.1% waits in epoll_pwait2: 0
+  nvosd-core3 2711748: user 0.38 s, system 0.29 s, 50096 page faults; 50.2% on a CPU (or ready); 49.2% waits in epoll_pwait2: ep_poll; 0.3% waits in 12: __do_sys_brk; 0.2% waits in epoll_pwait2: 0; 0.1% waits in 12: 0
+== rgw runai 1: "s": 1.59 "GBps": 1.942  OSD reads, bytes each: 0 0
+ [c]
+where: 1.58 s, 119 looks a second at each thread
+  log 3255083: user 0.02 s, system 0.03 s, 2358 page faults; 85.1% waits in futex: futex_do_wait; 13.8% on a CPU (or ready); 1.1% waits in futex: 0
+  msgr-worker-0 3255085: user 0.30 s, system 0.64 s, 4275 page faults; 69.7% on a CPU (or ready); 29.3% waits in epoll_wait: ep_poll; 1.1% waits in epoll_wait: 0
+ [l]
+where: 1.58 s, 471 looks a second at each thread
+  python 3262603: user 0.47 s, system 0.05 s, 202 page faults; 63.5% waits in futex: futex_do_wait; 36.3% on a CPU (or ready); 0.1% waits in futex: 0
+  AwsEventLoop1 3263349: user 0.11 s, system 0.10 s, 36 page faults; 74.5% waits in epoll_wait: ep_poll; 24.8% on a CPU (or ready); 0.7% waits in epoll_wait: 0
+  AwsEventLoop2 3263350: user 0.03 s, system 0.02 s, 15 page faults; 92.8% waits in epoll_wait: ep_poll; 7.1% on a CPU (or ready); 0.1% waits in epoll_wait: 0
+  AwsEventLoop3 3263351: user 0.03 s, system 0.02 s, 14 page faults; 93.2% waits in epoll_wait: ep_poll; 6.8% on a CPU (or ready)
+  AwsEventLoop4 3263352: user 0.18 s, system 0.16 s, 185 page faults; 57.0% waits in epoll_wait: ep_poll; 38.7% on a CPU (or ready); 2.5% waits in epoll_wait: 0; 1.7% waits in futex: futex_do_wait
+ [o]
+where: 1.59 s, 2242 looks a second at each thread
+  nvosd-core0 3257446: user 0.26 s, system 0.37 s, 128481 page faults; 48.6% on a CPU (or ready); 47.8% waits in epoll_pwait2: ep_poll; 1.3% waits in io_submit: __gup_longterm_locked; 1.2% waits in 12: __do_sys_brk; 0.7% waits in futex: futex_do_wait; 0.2% wai
+  nvosd-core1 3257447: user 0.28 s, system 0.37 s, 132591 page faults; 50.2% on a CPU (or ready); 46.0% waits in epoll_pwait2: ep_poll; 1.6% waits in 12: __do_sys_brk; 1.2% waits in futex: futex_do_wait; 0.6% waits in io_submit: __gup_longterm_locked; 0.1% wai
+  nvosd-core2 3257448: user 0.26 s, system 0.38 s, 142849 page faults; 50.2% on a CPU (or ready); 47.1% waits in epoll_pwait2: ep_poll; 1.2% waits in 12: __do_sys_brk; 0.7% waits in futex: futex_do_wait; 0.6% waits in io_submit: __gup_longterm_locked; 0.2% wai
+  nvosd-core3 3257449: user 0.16 s, system 1.10 s, 152217 page faults; 95.1% on a CPU (or ready); 3.0% waits in epoll_pwait2: ep_poll; 0.9% waits in 12: __do_sys_brk; 0.8% waits in io_submit: __gup_longterm_locked; 0.1% waits in futex: futex_do_wait; 0.0% wait
+== rgw runai 32: "s": 2.254 "GBps": 1.37  OSD reads, bytes each: 0 0
+ [c]
+where: 2.25 s, 128 looks a second at each thread
+  msgr-worker-0 3255085: user 0.19 s, system 1.00 s, 454529 page faults; 64.2% on a CPU (or ready); 34.4% waits in epoll_wait: ep_poll; 1.0% waits in epoll_wait: 0; 0.3% waits in futex: futex_do_wait
+  io_context_pool 3255160: user 0.01 s, system 0.04 s, 86 page faults; 97.2% waits in futex: futex_do_wait; 2.8% on a CPU (or ready)
+  io_context_pool 3255163: user 0.01 s, system 0.04 s, 17 page faults; 96.9% waits in futex: futex_do_wait; 3.1% on a CPU (or ready)
+  io_context_pool 3255174: user 0.01 s, system 0.05 s, 52 page faults; 95.8% waits in futex: futex_do_wait; 3.8% on a CPU (or ready); 0.3% waits in futex: 0
+ [l]
+where: 2.25 s, 386 looks a second at each thread
+  python 3277529: user 0.23 s, system 0.02 s, 304 page faults; 83.0% waits in futex: futex_do_wait; 14.8% on a CPU (or ready); 1.6% waits in 9: vm_mmap_pgoff; 0.3% waits in futex: 0; 0.2% waits in 257: expand_files
+ [o]
+where: 2.26 s, 2199 looks a second at each thread
+  nvosd-core0 3266719: user 0.18 s, system 0.30 s, 154568 page faults; 65.8% waits in epoll_pwait2: ep_poll; 30.6% on a CPU (or ready); 1.5% waits in io_submit: __gup_longterm_locked; 1.3% waits in 12: __do_sys_brk; 0.6% waits in futex: futex_do_wait; 0.1% wai
+  nvosd-core1 3266720: user 0.18 s, system 0.33 s, 149611 page faults; 63.4% waits in epoll_pwait2: ep_poll; 32.9% on a CPU (or ready); 1.5% waits in futex: futex_do_wait; 1.4% waits in 12: __do_sys_brk; 0.6% waits in io_submit: __gup_longterm_locked; 0.1% wai
+  nvosd-core2 3266721: user 0.19 s, system 0.30 s, 143278 page faults; 67.0% waits in epoll_pwait2: ep_poll; 29.7% on a CPU (or ready); 1.5% waits in 12: __do_sys_brk; 0.9% waits in io_submit: __gup_longterm_locked; 0.6% waits in futex: futex_do_wait; 0.1% wai
+  nvosd-core3 3266722: user 0.50 s, system 0.98 s, 155519 page faults; 82.2% on a CPU (or ready); 14.7% waits in epoll_pwait2: ep_poll; 1.8% waits in io_submit: __gup_longterm_locked; 0.7% waits in futex: futex_do_wait; 0.5% waits in 12: __do_sys_brk; 0.1% wai
+## vLLM's own loader with other settings, nvosd, 1.5B, with other work on the machine
+rbd-fuse as it is, mount's read-ahead 128 KiB, vllm: "s": 2.778 "GBps": 1.112 
+rbd-fuse -o max_readahead=4194304: no mount
+fuse: unknown option(s): `-o max_readahead=4194304'
+rbd-fuse as it is, mount's read-ahead 128 KiB, vllm-prefetch: "s": 4.527 "GBps": 0.682 
+rbd-fuse as it is, mount's read-ahead 128 KiB, vllm-eager: "s": 6.319 "GBps": 0.489 
+rbd-fuse as it is, mount's read-ahead 128 KiB, vllm: "s": 3.298 "GBps": 0.936 
+rbd-fuse as it is, mount's read-ahead 128 KiB, vllm-prefetch: "s": 5.197 "GBps": 0.594 
+rbd-fuse as it is, mount's read-ahead 128 KiB, vllm-eager: "s": 5.677 "GBps": 0.544 
+ceph-fuse as it is, mount's read-ahead 128 KiB, vllm: "s": 2.166 "GBps": 1.425 
+ceph-fuse -o max_readahead=4194304, mount's read-ahead 128 KiB, vllm: "s": 2.32 "GBps": 1.331 
+ceph-fuse as it is, mount's read-ahead 128 KiB, vllm-prefetch: "s": 7.16 "GBps": 0.431 
+ceph-fuse as it is, mount's read-ahead 128 KiB, vllm-eager: "s": 2.929 "GBps": 1.054 
+ceph-fuse as it is, mount's read-ahead 128 KiB, vllm: "s": 2.934 "GBps": 1.052 
+ceph-fuse as it is, mount's read-ahead 128 KiB, vllm-prefetch: "s": 8.067 "GBps": 0.383 
+ceph-fuse as it is, mount's read-ahead 128 KiB, vllm-eager: "s": 4.809 "GBps": 0.642 
