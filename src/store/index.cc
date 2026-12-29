@@ -115,14 +115,15 @@ void Index::OnodeCache::set_limit(uint64_t bytes) {
 }
 std::shared_ptr<Onode> Index::OnodeCache::get(const ghobject_t& o) {
   auto l = lock();
-  auto it = onodes_.find(o);
-  if (it == onodes_.end()) return nullptr;
+  auto& m = map_of(o);
+  auto it = m.find(o);
+  if (it == m.end()) return nullptr;
   lru_.splice(lru_.end(), lru_, it->second.lru);
   return it->second.on;
 }
 void Index::OnodeCache::put(const ghobject_t& o, std::shared_ptr<Onode> on) {
   auto l = lock();
-  auto [it, fresh] = onodes_.try_emplace(o);
+  auto [it, fresh] = map_of(o).try_emplace(o);
   if (fresh) {
     lru_.push_back(&it->first);
     it->second.lru = std::prev(lru_.end());
@@ -137,15 +138,19 @@ void Index::OnodeCache::put(const ghobject_t& o, std::shared_ptr<Onode> on) {
 }
 void Index::OnodeCache::erase(const ghobject_t& o) {
   auto l = lock();
-  if (auto it = onodes_.find(o); it != onodes_.end()) drop(it);
+  auto& m = map_of(o);
+  if (auto it = m.find(o); it != m.end()) drop(m, it);
 }
-void Index::OnodeCache::drop(Map::iterator it) {
+void Index::OnodeCache::drop(Map& m, Map::iterator it) {
   bytes_ -= it->second.bytes;
   lru_.erase(it->second.lru);
-  onodes_.erase(it);
+  m.erase(it);
 }
 void Index::OnodeCache::trim() {
-  while (bytes_ > limit_ && lru_.size() > 1) drop(onodes_.find(*lru_.front()));  // the newest stays
+  while (bytes_ > limit_ && lru_.size() > 1) {  // the newest stays
+    auto& m = map_of(*lru_.front());
+    drop(m, m.find(*lru_.front()));
+  }
 }
 uint64_t Index::OnodeCache::bytes() const {
   auto l = lock();

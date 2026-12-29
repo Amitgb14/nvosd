@@ -292,14 +292,18 @@ class Index : public PageFetcher {
       uint64_t bytes = 0;
       std::list<const ghobject_t*>::iterator lru;
     };
+    // Many small tables: one for all moves every entry when it grows, and with
+    // a hundred thousand of them the core stood still for up to 16 ms, as a
+    // checkpoint puts all it saves in here (#116).
     using Map = std::unordered_map<ghobject_t, Slot>;
-    void drop(Map::iterator it);
+    Map& map_of(const ghobject_t& o) { return onodes_[(o.hobj.get_hash() * 2654435761u) >> 24]; }
+    void drop(Map& m, Map::iterator it);
     void trim();
     bool shared_ = false;
     mutable std::mutex m_;
     uint64_t limit_ = 0, bytes_ = 0;
-    Map onodes_;
-    std::list<const ghobject_t*> lru_;
+    std::array<Map, 256> onodes_;
+    std::list<const ghobject_t*> lru_;  // of them all
   };
 
   uint64_t merge_done_ = 0;  // changes merge() has gone through
