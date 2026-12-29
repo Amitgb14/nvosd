@@ -2290,16 +2290,19 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
           // it, so reads go on failing, and a repair can write it again. The
           // store, which needs this checkpoint, goes on.
           int rc = co_await s->read_blocks(o, x, {0, x.alloc_blocks}, b.data(), true);
-          const bool good = rc == 0;
+          bool good = rc == 0;
           // An error of the disk, maybe of one sector: what else can be read is
           // kept. (Zeros for the rest: its checksum says that they are wrong.)
-          if (rc < 0 && rc != -EILSEQ && rc != -EBADF && s->opts.verify_reads && x.alloc_blocks > 1)
+          if (rc < 0 && rc != -EILSEQ && rc != -EBADF && s->opts.verify_reads && x.alloc_blocks > 1) {
             for (uint32_t k = 0; k < x.alloc_blocks; ++k) {
               char* p = b.data() + uint64_t(k) * kBlock;
               const int one = co_await s->read_blocks(o, x, {k, 1}, p, true);
               if (one == -EBADF) rc = one;
               else if (one < 0 && one != -EILSEQ) std::memset(p, 0, kBlock);
             }
+            // All there after all? Without csums only the whole can tell.
+            good = blocks_good(x, 0, x.alloc_blocks, b.data());
+          }
           // (With no check on reads nobody would see it: then an error of the disk
           // ends the checkpoint.)
           if (rc == -EILSEQ || (rc < 0 && rc != -EBADF && s->opts.verify_reads)) rc = 0;

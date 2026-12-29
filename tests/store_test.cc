@@ -5314,6 +5314,56 @@ TEST_F(StoreTest, UnreadableBlockOfInlineDataLosesNoOther) {
   }
 }
 
+// The read of a whole inline write fails, and those of its blocks do not: all of
+// it is kept, also without checksums by block (from before format 5). There, if one
+// block cannot be read, nothing tells which others are good: all are errors.
+TEST_F(StoreTest, ReadErrorOfInlineDataThatPasses) {
+  opts.inline_max = 16 << 10;
+  opts.verify_reads = true;
+  opts.cache_bytes = 0;
+  const std::string v = mixed(16 << 10, 7);
+  for (const bool parts : {true, false})
+    for (const bool csums : {true, false})
+      for (const bool passes : {true, false}) {
+        if (csums && !passes) continue;  // (UnreadableBlockOfInlineDataLosesNoOther)
+        SCOPED_TRACE((parts ? "in parts" : "whole") + std::string(csums ? ", csums" : ", no csums") +
+                     (passes ? ", passes" : ", stays"));
+        run([&]() -> rt::Task<void> {
+          EXPECT_EQ(co_await Store::mkfs(path, 24 << 20, opts), 0);
+          auto s = co_await open();
+          if (parts) {
+            co_await inline_into_single_blocks(*s, [&](Txn& t, int i) {
+              for (int k = 0; k < 4; ++k) t.write(obj("i" + std::to_string(i) + "." + std::to_string(k)), 0, bl(v));
+            });
+          } else {
+            Txn t;
+            t.write(obj("i0.0"), 0, bl(v));
+            EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+          }
+          if (!csums) s->forget_csums(ghobject_t(obj("i0.0")));
+          s->inject_data_error(obj("i0.0"), Store::ReadFault::kError, (passes ? 1 : 2) * (opts.read_retries + 1));
+          co_await s->checkpoint();
+          EXPECT_EQ(s->failure(), "");
+          EXPECT_EQ(s->stats().split_moves > 0, parts);
+          // crash: no close
+        });
+        run([&]() -> rt::Task<void> {
+          auto s = co_await open();
+          if (!s) co_return;
+          if (passes) {
+            EXPECT_TRUE(co_await read_all(*s, obj("i0.0")) == v);
+            co_await fsck_clean(*s);
+          } else {
+            for (int k = 0; k < 4; ++k) {
+              ceph::bufferlist b;
+              EXPECT_EQ(co_await s->read(obj("i0.0"), k * 4096, 4096, &b), -EIO) << k;
+            }
+          }
+          co_await s->close();
+        });
+      }
+}
+
 // Inline writes from before format 5 have no checksums by block, and a piece of
 // one uses all its blocks. Moved in parts it uses its own only: the others are
 // free again, and stay so when the pieces go.
