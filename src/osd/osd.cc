@@ -71,7 +71,7 @@ OsdStats& OsdStats::operator+=(const OsdStats& o) {
   ops += o.ops; writes += o.writes; reads += o.reads; errors += o.errors; not_found += o.not_found;
   misdirected += o.misdirected; waited_for_map += o.waited_for_map;
   waited_for_pg += o.waited_for_pg; dup_ops += o.dup_ops; fanout_replies += o.fanout_replies; fanout_acks += o.fanout_acks; pipelined += o.pipelined; unpipelined_writes += o.unpipelined_writes; last_unpipelined_flags |= o.last_unpipelined_flags; snaps_trimmed += o.snaps_trimmed;
-  recovery_waits += o.recovery_waits; forwarded += o.forwarded; failsafe_drops += o.failsafe_drops;
+  recovery_waits += o.recovery_waits; forwarded += o.forwarded; failsafe_drops += o.failsafe_drops; maps_shared += o.maps_shared;
   return *this;
 }
 
@@ -504,6 +504,9 @@ rt::Task<void> Osd::process_maps() {
     for (auto& l : b.log) std::cerr << "osd." << cfg_.whoami << ": " << l << std::endl;
     if (!b.maps.empty()) {
       const epoch_t first = b.maps.front()->get_epoch(), newest = b.maps.back()->get_epoch();
+      for (auto& i : b.items)
+        if (!i.full) newest_incs_[i.epoch] = i.bytes;
+      while (newest_incs_.size() > kNewestIncs) newest_incs_.erase(newest_incs_.begin());
       if (int r = co_await map_store_->put(std::move(b.items)); r < 0) {
         if (stopping_) break;
         no_map_stored(first, newest, r);
@@ -539,6 +542,59 @@ rt::Task<void> Osd::process_maps() {
   }
   map_busy_ = false;
   if (maps_lost_ || epoch() < maps_needed_) catch_up();
+}
+
+void Osd::share_maps(const std::shared_ptr<net::Msgr2Conn>& c, epoch_t sent) {
+  if (!map_ || c->peer_entity().is_osd()) return;
+  const auto since = maps_to_share(c->map_sent, sent, map_->get_epoch());
+  if (!since) return;
+  Osd* c0 = &core0();
+  auto send = [c0, c, e = *since] {
+    if (!c0->stopping_) rt::spawn(c0->send_maps(c, e));
+  };
+  if (c0 == this) send();
+  else c0->post(send);
+}
+rt::Task<void> Osd::send_maps(std::shared_ptr<net::Msgr2Conn> c, epoch_t since) {
+  auto m = co_await maps_after(since);
+  if (!m || stopping_ || c->closed()) co_return;
+  ++stats_.maps_shared;
+  ldout(cct_, 10) << "maps " << m->get_first() << ".." << m->get_last() << " to " << c->peer_entity() << " at "
+                  << c->peer_addr() << dendl;
+  c->send(std::move(m));
+}
+// As OSDService::send_incremental_map() and build_incremental_map_msg(). If the client lacks
+// more than a message takes, or than we have, it asks the monitors for the rest: it hears of
+// newer maps by this one.
+rt::Task<ceph::ref_t<MOSDMap>> Osd::maps_after(epoch_t since) {
+  const epoch_t newest = map_->get_epoch(), oldest = trim_lower_bound_;
+  auto m = ceph::make_message<MOSDMap>(map_->get_fsid(), map_->get_encoding_features());
+  m->cluster_osdmap_trim_lower_bound = oldest;
+  m->newest_map = newest;
+  const auto& conf = cct_->_conf;
+  since = std::max(since, newest - std::min<epoch_t>(newest, conf->osd_map_share_max_epochs));
+  int64_t most = std::max<int64_t>(1, conf->osd_map_message_max), bytes = conf->osd_map_message_max_bytes;
+  auto add = [&](epoch_t e, bool only_full) -> rt::Task<bool> {
+    for (bool full : {false, true}) {
+      if (only_full && !full) continue;
+      ceph::bufferlist bl;
+      if (auto i = newest_incs_.find(e); !full && i != newest_incs_.end()) bl = i->second;
+      else if (co_await map_store_->get(full, e, &bl) < 0) continue;
+      bytes -= bl.length();
+      --most;
+      (full ? m->maps : m->incremental_maps)[e] = std::move(bl);
+      co_return true;
+    }
+    co_return false;
+  };
+  epoch_t e = since + 1;
+  // (The monitors no longer have the next one: a client goes on from a full map.)
+  if (e < oldest) e = oldest + (co_await add(oldest, true));
+  for (; e <= newest && most > 0 && bytes > 0 && !stopping_; ++e)
+    if (!co_await add(e, false)) break;
+  if (stopping_) co_return nullptr;
+  if (m->maps.empty() && m->incremental_maps.empty() && !co_await add(newest, false)) co_return nullptr;
+  co_return m;
 }
 
 // As for a PG's commit: the store has failed. Going on would leave the OSD up on an old
@@ -2386,6 +2442,7 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
   auto refuse = [&](int r, const char* why) { refuse_op(*c, *op, r, why); };
   // A client that may do nothing is told so now: none of its ops are held.
   if (!c->osd_caps || c->osd_caps->grants.empty()) return refuse(-EPERM, "no caps");
+  share_maps(c, op->get_map_epoch());
   if (!accepted) accepted = accepted_.add(c->fence, op->get_map_epoch(), op);
   OPTRACE(op, "dispatch (our e" << epoch() << ")");
   net::charge_more(*op, expected_reply(op->ops));

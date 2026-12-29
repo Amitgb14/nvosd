@@ -144,6 +144,8 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   std::shared_ptr<const OSDCap> osd_caps;
   // The OSD's too, and set like osd_caps: is the client blocklisted?
   std::shared_ptr<const osd::ClientFence> fence;
+  // The OSD's, any core: the newest map that it sent the client here (osd/map_share.h).
+  std::atomic<uint32_t> map_sent{0};
   rt::Reactor& reactor() const { return *r_; }
   const entity_name_t& peer_name() const { return peer_name_; }
   const EntityName& peer_entity() const { return peer_entity_; }

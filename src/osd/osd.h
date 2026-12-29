@@ -42,6 +42,7 @@
 #include "osd/held.h"
 #include "osd/helper.h"
 #include "osd/map_builder.h"
+#include "osd/map_share.h"
 #include "osd/map_store.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/mon_session.h"
@@ -89,6 +90,7 @@ struct OsdStats {
   uint64_t ops = 0, writes = 0, reads = 0, errors = 0, not_found = 0, misdirected = 0, waited_for_map = 0;
   uint64_t waited_for_pg = 0, dup_ops = 0, fanout_replies = 0, fanout_acks = 0, pipelined = 0, unpipelined_writes = 0, last_unpipelined_flags = 0, snaps_trimmed = 0, recovery_waits = 0;
   uint64_t forwarded = 0;  // messages posted to another core
+  uint64_t maps_shared = 0;     // messages with maps to clients whose map was older
   uint64_t failsafe_drops = 0;  // writes dropped: this core's store past the failsafe full ratio
   OsdStats& operator+=(const OsdStats& o);
 };
@@ -340,6 +342,10 @@ class Osd {
   void ask_full(epoch_t e);
   [[noreturn]] void no_map_stored(epoch_t first, epoch_t last, int r);
   void hold_maps(ceph::ref_t<MOSDMap> m);
+  // An op came with an older map (map_share.h); core 0 sends the maps after `since`.
+  void share_maps(const std::shared_ptr<net::Msgr2Conn>& c, epoch_t sent);
+  rt::Task<void> send_maps(std::shared_ptr<net::Msgr2Conn> c, epoch_t since);
+  rt::Task<ceph::ref_t<MOSDMap>> maps_after(epoch_t since);
   rt::Task<int> store_full(ceph::ref_t<MOSDMap> m, epoch_t newest, ceph::bufferlist ours);
   // Core 0: there are maps up to e that we need. They are asked for until they are here.
   void need_maps(epoch_t e);
@@ -471,6 +477,9 @@ class Osd {
   bool map_busy_ = false;
   bool map_helping_ = false;      // the helper has a message of ours
   std::unique_ptr<MapStore> map_store_;  // core 0
+  // The newest incrementals: after each map all clients ask for the same ones. Core 0.
+  static constexpr size_t kNewestIncs = 40;  // as osd_map_message_max
+  std::map<epoch_t, ceph::bufferlist> newest_incs_;
   MapBuilder builder_;            // core 0; used on the helper
   epoch_t want_full_ = 0;         // asked for: no incremental is used for it
   uint64_t full_asked_ = 0;
