@@ -123,6 +123,36 @@ TEST_F(ResentUnit, AnOlderCopyComesAfterANewerOne) {
     EXPECT_FALSE(r.holds());
   }
 }
+// Dropped, and not in the log at the next change: kept if a copy is here that may get an entry then.
+TEST_F(ResentUnit, DroppedWithoutAnEntryAtAChange) {
+  for (bool copy : {false, true}) {
+    for (bool others : {false, true}) {  // (what the log has then)
+      SCOPED_TRACE(testing::Message() << copy << others);
+      log.clear(), r.clear();
+      add(1, req(1, 10));
+      begin();
+      comes(1, 12), answer(1, 12);
+      if (copy) r.dropped(req(1, 11), at(1), "o", 1, conn(1), now);
+      else drop(1, 11);
+      log.clear();
+      if (others) add(5, req(2, 1)), add(6, req(2, 2));
+      begin();
+      comes(2, 3);
+      EXPECT_EQ(r.hold_from(), !copy ? kNone : others ? at(6) : eversion_t());
+      if (!copy) continue;
+      add(7, req(1, 11));
+      comes_with(epoch, 1, 11, true, 0), answer(1, 11, 0);  // the first copy
+      later(3s);
+      EXPECT_TRUE(r.holds());
+      begin();  // (once more, with the entry)
+      EXPECT_EQ(r.hold_from(), others ? at(5) : at(7));
+      comes(2, 4);
+      comes(1, 11), answer(1, 11);
+      later(3s);
+      EXPECT_FALSE(r.holds());
+    }
+  }
+}
 // The time for the second answer begins when it is sent, not when the write is looked up.
 TEST_F(ResentUnit, TheAnswerTakesLong) {
   add(1, req(1, 10));

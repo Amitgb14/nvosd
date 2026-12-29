@@ -2572,6 +2572,18 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   }
   bool is_write = false;  // by the ops, not the message's flags
   bool answered = false;  // the connection was open when the answer went to it
+  // The answer to a write is sent. If its client was told to keep it while it ran, and let go on before
+  // this, it has sent it again and ignores the answer: its entry stays for the later copy, unless that
+  // has found it. (Not let go on yet: the answer comes before the word that it may.)
+  auto note_answered = [&](int r, bool by_us) {
+    PG* now = find_pg(spg);
+    if (!now) return;
+    if (r >= 0 && accepted->sent_again && !accepted->later_looked_up &&
+        !backoffs_.blocks(c.get(), spg, op->get_hobj().get_head()))
+      now->write_dropped(*op, c);
+    else
+      now->write_answered(*op, c, by_us);
+  };
   auto reply = [&](int r, eversion_t v, version_t uv) {
     ++stats_.ops;
     if (r == -ENOENT) ++stats_.not_found;  // an answer, not a fault
@@ -2581,14 +2593,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     m->set_reply_versions(v, uv);
     answered = answered || !c->closed();
     c->send(std::move(m), net::answered(*op));
-    PG* now = is_write ? find_pg(spg) : nullptr;
-    if (!now) return;
-    // Told to keep it while it ran, and let go on before this answer: the client has sent it again,
-    // and ignores the answer. (Else the answer comes before the word that it may go on.)
-    if (accepted->sent_again && r >= 0 && !backoffs_.blocks(c.get(), spg, op->get_hobj().get_head()))
-      now->write_dropped(*op, c);
-    else
-      now->write_answered(*op, c, true);
+    if (is_write) note_answered(r, true);
   };
   if (!op_in_pg(*map_, *op)) {
     ++stats_.misdirected;
@@ -2701,7 +2706,10 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   const epoch_t interval = pg->ps().get_info().history.same_interval_since;
   auto& held = held_[spg];  // only until the first wait: the PG may go
   const auto logged = find_logged(pg);
-  if (is_write) pg->write_looked_up(*op, c, logged ? &logged->v : nullptr);
+  if (is_write) {
+    pg->write_looked_up(*op, c, logged ? &logged->v : nullptr);
+    if (op->get_retry_attempt() > 0) accepted_.looked_up(*op);
+  }
   if (auto d = logged) {
     held.begin(began.r);
     co_await answer_logged(pg, *d);
@@ -2966,8 +2974,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   if (l) unlock_obj(oid, l);
   if (!fanout) reply(r, v, uv);
   else ++stats_.ops;
-  if (fanout)
-    if (PG* now = find_pg(spg)) now->write_answered(*op, c, false);
+  if (fanout) note_answered(r, false);
   if (r >= 0 && w.ctx) {  // watch effects, after the reply (as Ceph orders them)
     if (w.info.existed && !w.ctx->exists) watches_->object_removed(oid);
     // Fenced off while its write committed: its watches are gone already.

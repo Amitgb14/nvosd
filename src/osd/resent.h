@@ -71,6 +71,12 @@ class Resent {
       if (!gone(o))
         for (auto& [tid, w] : o.owed)
           if (w.state == Write::kDropped) kept.emplace(ClientTid{c, tid}, &w);
+    auto keep = [&](Open& o, const ClientTid& id, const Write& w) {
+      const Open& was = were.at(id.first);
+      o.conn = was.conn;
+      o.number = was.number;
+      o.owed[id.second] = {w.object, Write::kDropped, now, w.attempt, w.has_entry};
+    };
     for (auto& e : log) {
       if (!of_client(e.reqid)) continue;
       const Client c = client(e.reqid);
@@ -80,11 +86,18 @@ class Resent {
       o.last = std::max(o.last, e.reqid.tid);
       if (kept.empty()) continue;
       if (auto k = kept.find({c, e.reqid.tid}); k != kept.end()) {
-        const Open& was = were.at(c);
-        o.conn = was.conn;
-        o.number = was.number;
-        o.owed[e.reqid.tid] = {k->second->object, Write::kDropped, now, k->second->attempt};
+        keep(o, k->first, *k->second);
+        kept.erase(k);
       }
+    }
+    // Not in the log yet, but an earlier copy is here that runs now.
+    for (auto& [id, w] : kept) {
+      if (!w->has_entry) continue;
+      auto [it, first] = open_.try_emplace(id.first);
+      Open& o = it->second;
+      if (first) o.oldest = log.empty() ? eversion_t() : log.back().version, o.until = now + wait;
+      o.last = std::max(o.last, id.second);
+      keep(o, id, *w);
     }
     // One that was idle: the last answer of this OSD, the primary before, has arrived. (If a write
     // of its was under way, that runs again now, with its older map, and opens it. Only ops that
@@ -141,7 +154,7 @@ class Resent {
     Open& o = it->second;
     if (!over(o, conn, now)) return;
     o.last = std::max(o.last, r.tid);
-    owes(o, r.tid, {object, Write::kDropped, now, attempt});
+    owes(o, r.tid, {object, Write::kDropped, now, attempt, at.has_value()});
   }
 
   // The answer to a client's write is sent, by us alone. Or by the replicas: over connections
@@ -202,7 +215,8 @@ class Resent {
     Object object;
     enum State { kDropped, kRuns, kAnswered } state = kDropped;
     Time since{};
-    int attempt = 0;  // of the copy that was sent last
+    int attempt = 0;        // of the copy that was sent last
+    bool has_entry = true;  // in the log, or it may get one: another copy is here
   };
   struct Open {
     ceph_tid_t last = 0;
