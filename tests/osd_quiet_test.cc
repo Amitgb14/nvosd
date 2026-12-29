@@ -1,6 +1,6 @@
 // The cluster flags (osd/map_flags.h) in an Osd of its own (one core, no monitors): scrub and
 // snapshot trimming, and recovery and backfill to an OSD that only this test plays. And what
-// a client says about its use of the data (osd/cache_hint.h).
+// a client says about its use of the data (osd/cache_hint.h), and class calls in one message.
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -9,6 +9,7 @@
 #include <memory>
 #include <random>
 
+#include "cls/log/cls_log_ops.h"
 #include "global/global_init.h"
 #include "messages/MLog.h"
 #include "messages/MOSDOp.h"
@@ -1567,6 +1568,50 @@ TEST_F(QuietTest, ReadsThatAreNotToBeCached) {
     EXPECT_EQ(cached(), was);
     co_await ask(i, {extent(CEPH_OSD_OP_CMPEXT, 0, same.size(), 0, same)});
     EXPECT_GT(cached(), was);
+  });
+}
+
+// Several class calls in one message: cls_log makes the keys of its entries of the number of
+// the op, which goes on from call to call as in ceph-osd, also past one that fails and may.
+TEST_F(QuietTest, ClassCallsInOneMessage) {
+  run(1, [&]() -> rt::Task<void> {
+    auto call = [](const std::string& cls, const std::string& method, ceph::bufferlist in, uint32_t flags = 0) {
+      OSDOp o;
+      o.op.op = CEPH_OSD_OP_CALL;
+      o.op.flags = flags;
+      o.op.cls.class_len = cls.size();
+      o.op.cls.method_len = method.size();
+      o.op.cls.indata_len = in.length();
+      o.indata.append(cls + method);
+      o.indata.append(in);
+      o.op.payload_len = o.indata.length();
+      return o;
+    };
+    ceph::bufferlist two, junk;
+    cls::log::ops::add_op op;
+    for (int i = 0; i < 2; ++i)
+      op.entries.emplace_back(ceph::real_time(std::chrono::seconds(1000)), "s", "n", ceph::bufferlist());
+    encode(op, two);
+    junk.append("junk");
+    for (int i = 0; i < 5; ++i) co_await write(i);  // the PG's version, not the object's
+    const std::string v = std::to_string(the_pg()->ps().get_info().last_user_version) + ".";
+    EXPECT_NE(v, "0.");
+    const int log = 9;
+    std::vector<OSDOp> ops{extent(CEPH_OSD_OP_CREATE, 0, 0, 0), call("log", "add", two),
+                           call("log", "add", junk, CEPH_OSD_OP_FLAG_FAILOK), call("log", "add", two)};
+    co_await ask(log, std::move(ops), true);
+    std::set<std::string> ids;
+    co_await osd->store().read_index([&] {
+      ids.clear();
+      if (const auto on = osd->store().lookup(name(log)))
+        osd->store().omap_scan(*on, "", false, [&](std::string_view k, std::string_view) {
+          ids.insert(std::string(k.substr(k.rfind('_') + 1)));
+          return true;
+        });
+    });
+    // The create is 0; the first call reads the header (1), writes two entries (2, 3) and the
+    // header (4), and is one itself (5); the failed one (6); the header again (7), and the entries.
+    EXPECT_EQ(ids, (std::set<std::string>{v + "2", v + "3", v + "8", v + "9"}));
   });
 }
 

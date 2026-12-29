@@ -3553,6 +3553,7 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
               int n = 0;
               store_->omap_scan(*on, "", false, [&](std::string_view, std::string_view) { return ++n < 64; });
             });
+          ctx.pg_user_version = pg.ps().get_info().last_user_version;
           bool unmarked_write = false;
           r = run_method(ctx, [&](bool* is_write) {
             int cr = sh_.classes->call(ctx, cls, method, cin, &o.outdata, is_write);
@@ -3592,6 +3593,7 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
                 << m.get_source() << ": " << cpp_strerror(r) << std::endl;
     if (r < 0 && !(o.op.flags & CEPH_OSD_OP_FLAG_FAILOK)) co_return r;
     if (r >= 0) result = r;
+    ++ctx.subops;  // (also a failed one that may fail)
   }
 
   ctx.finish_snaps(snapc);

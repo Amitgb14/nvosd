@@ -153,6 +153,37 @@ class OpCtx {
   std::vector<NotifyReq> notifies;
   std::vector<NotifyAck> notify_acks;
 
+  // ---- what class methods ask for, as ceph-osd has it
+  // The ops of the message done so far, and with them those that class methods made: every
+  // cls_cxx_* call that did not fail is one. Classes make keys of it (cls_log, the
+  // gateway's bucket index), so two calls that change the object must not see the same number.
+  int subops = 0;
+  // The user version of the PG's last write, as the op loop set it before the method.
+  uint64_t pg_user_version = 0;
+  uint64_t current_version() const { return std::max(pg_user_version, user_version); }
+  // The object before the message, with what nvosd knows of it: its name, size, versions,
+  // time, and whether it is there. An object that is not has size and versions 0 (one of
+  // which only clones are left keeps its versions). Not in it: watchers, digests, the
+  // last request and the truncate sequence.
+  const object_info_t& object_info() {
+    if (info_) return *info_;
+    object_info_t& oi = info_.emplace(oid);
+    if (!on) return oi;
+    oi.user_version = on->version;
+    oi.version = wi.old_version;
+    if (!wi.damaged) {
+      auto p = on->xattrs.find(kMtimeAttr)->second.cbegin();
+      oi.mtime.decode(p);
+    }
+    if (is_whiteout(on)) {
+      oi.set_flag(object_info_t::FLAG_WHITEOUT);
+    } else {
+      oi.size = on->size;
+      if (on->has_omap) oi.set_flag(object_info_t::FLAG_OMAP);
+    }
+    return oi;
+  }
+
   // ---- metadata
   std::optional<ceph::bufferlist> getattr(const std::string& n) const {  // store name
     if (auto it = attr_changes_.find(n); it != attr_changes_.end()) return it->second;
@@ -476,6 +507,7 @@ class OpCtx {
   bool whiteout_ = false;
   bool snapset_dirty_ = false;
   interval_set<uint64_t> modified_;
+  std::optional<object_info_t> info_;
   uint64_t made_ = 0;  // data written that the client did not send
   ObjectStore::Transaction& t_;
   coll_t c_;

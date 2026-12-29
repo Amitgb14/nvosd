@@ -118,6 +118,12 @@ using nvosd::osd::OpCtx;
 
 namespace {
 OpCtx& ctx_of(cls_method_context_t h) { return *static_cast<OpCtx*>(h); }
+// In ceph-osd each of the calls below is an op of its own, and counts if it did not fail
+// (cls_current_subop_num()). r: its result.
+int counted(OpCtx& c, int r) {
+  if (r >= 0) ++c.subops;
+  return r;
+}
 }  // namespace
 
 // ---- registration
@@ -177,13 +183,16 @@ int cls_get_request_origin(cls_method_context_t h, entity_inst_t* origin) {
   return 0;
 }
 
-int cls_cxx_create(cls_method_context_t h, bool exclusive) { return ctx_of(h).create(exclusive); }
+int cls_cxx_create(cls_method_context_t h, bool exclusive) {
+  OpCtx& c = ctx_of(h);
+  return counted(c, c.create(exclusive));
+}
 
 int cls_cxx_remove(cls_method_context_t h) {
   OpCtx& c = ctx_of(h);
   if (!c.exists) return -ENOENT;
   c.remove();
-  return 0;
+  return counted(c, 0);
 }
 
 int cls_cxx_stat2(cls_method_context_t h, uint64_t* size, ceph::real_time* mtime) {
@@ -191,7 +200,7 @@ int cls_cxx_stat2(cls_method_context_t h, uint64_t* size, ceph::real_time* mtime
   if (!c.exists) return -ENOENT;
   if (size) *size = c.size;
   if (mtime) *mtime = c.mtime().to_real_time();
-  return 0;
+  return counted(c, 0);
 }
 
 int cls_cxx_stat(cls_method_context_t h, uint64_t* size, time_t* mtime) {
@@ -199,14 +208,14 @@ int cls_cxx_stat(cls_method_context_t h, uint64_t* size, time_t* mtime) {
   if (!c.exists) return -ENOENT;
   if (size) *size = c.size;
   if (mtime) *mtime = c.mtime().sec();
-  return 0;
+  return counted(c, 0);
 }
 
 int cls_cxx_read2(cls_method_context_t h, int ofs, int len, ceph::bufferlist* outbl, uint32_t) {
   OpCtx& c = ctx_of(h);
   outbl->clear();
   int r = c.read_now(ofs, len ? uint64_t(len) : UINT64_MAX, outbl);
-  return r < 0 ? r : int(outbl->length());
+  return counted(c, r < 0 ? r : int(outbl->length()));
 }
 int cls_cxx_read(cls_method_context_t h, int ofs, int len, ceph::bufferlist* outbl) {
   return cls_cxx_read2(h, ofs, len, outbl, 0);
@@ -226,33 +235,35 @@ int cls_cxx_write2(cls_method_context_t h, int ofs, int len, ceph::bufferlist* i
   if (inbl->length() < unsigned(len)) return -EINVAL;
   ceph::bufferlist d;
   d.substr_of(*inbl, 0, len);
-  return ctx_of(h).write(ofs, std::move(d));
+  OpCtx& c = ctx_of(h);
+  return counted(c, c.write(ofs, std::move(d)));
 }
 int cls_cxx_write(cls_method_context_t h, int ofs, int len, ceph::bufferlist* inbl) {
   return cls_cxx_write2(h, ofs, len, inbl, 0);
 }
 
 int cls_cxx_write_full(cls_method_context_t h, ceph::bufferlist* inbl) {
-  return ctx_of(h).write_full(*inbl);
+  OpCtx& c = ctx_of(h);
+  return counted(c, c.write_full(*inbl));
 }
 
 int cls_cxx_replace(cls_method_context_t h, int ofs, int len, ceph::bufferlist* inbl) {
   OpCtx& c = ctx_of(h);
   c.touch();
-  c.truncate(0);
+  counted(c, c.truncate(0));
   return cls_cxx_write(h, ofs, len, inbl);
 }
 
 int cls_cxx_truncate(cls_method_context_t h, int ofs) {
   OpCtx& c = ctx_of(h);
   c.touch();
-  return c.truncate(ofs);
+  return counted(c, c.truncate(ofs));
 }
 
 int cls_cxx_write_zero(cls_method_context_t h, int ofs, int len) {
   OpCtx& c = ctx_of(h);
   if (!c.exists) return -ENOENT;
-  return c.zero(ofs, len);
+  return counted(c, c.zero(ofs, len));
 }
 
 int cls_cxx_getxattr(cls_method_context_t h, const char* name, ceph::bufferlist* outbl) {
@@ -261,7 +272,7 @@ int cls_cxx_getxattr(cls_method_context_t h, const char* name, ceph::bufferlist*
   auto v = c.getattr(nvosd::osd::user_attr(name));
   if (!v) return -ENODATA;
   *outbl = std::move(*v);
-  return outbl->length();
+  return counted(c, outbl->length());
 }
 
 int cls_getxattr(cls_method_context_t h, const char* name, char** outdata, int* outdatalen) {
@@ -278,11 +289,12 @@ int cls_cxx_getxattrs(cls_method_context_t h, std::map<std::string, ceph::buffer
   OpCtx& c = ctx_of(h);
   if (!c.exists) return -ENOENT;
   *attrset = c.user_attrs();
-  return 0;
+  return counted(c, 0);
 }
 
 int cls_cxx_setxattr(cls_method_context_t h, const char* name, ceph::bufferlist* inbl) {
-  return ctx_of(h).setattr(nvosd::osd::user_attr(name), *inbl);
+  OpCtx& c = ctx_of(h);
+  return counted(c, c.setattr(nvosd::osd::user_attr(name), *inbl));
 }
 
 int cls_setxattr(cls_method_context_t h, const char* name, const char* value, int val_len) {
@@ -296,68 +308,78 @@ int cls_cxx_snap_revert(cls_method_context_t, snapid_t) { return -EOPNOTSUPP; }
 // ---- omap
 int cls_cxx_map_get_all_vals(cls_method_context_t h, std::map<std::string, ceph::bufferlist>* vals,
                              bool* more) {
+  OpCtx& c = ctx_of(h);
   bool m;
-  ctx_of(h).omap_range("", "", UINT64_MAX, vals, nullptr, &m);
+  c.omap_range("", "", UINT64_MAX, vals, nullptr, &m);
   if (more) *more = m;
-  return vals->size();
+  return counted(c, vals->size());
 }
 
 int cls_cxx_map_get_keys(cls_method_context_t h, const std::string& start_obj,
                          uint64_t max_to_get, std::set<std::string>* keys, bool* more) {
+  OpCtx& c = ctx_of(h);
   keys->clear();
-  ctx_of(h).omap_range(start_obj, "", max_to_get, nullptr, keys, more);
-  return keys->size();
+  c.omap_range(start_obj, "", max_to_get, nullptr, keys, more);
+  return counted(c, keys->size());
 }
 
 int cls_cxx_map_get_vals(cls_method_context_t h, const std::string& start_obj,
                          const std::string& filter_prefix, uint64_t max_to_get,
                          std::map<std::string, ceph::bufferlist>* vals, bool* more) {
+  OpCtx& c = ctx_of(h);
   vals->clear();
-  ctx_of(h).omap_range(start_obj, filter_prefix, max_to_get, vals, nullptr, more);
-  return vals->size();
+  c.omap_range(start_obj, filter_prefix, max_to_get, vals, nullptr, more);
+  return counted(c, vals->size());
 }
 
 int cls_cxx_map_read_header(cls_method_context_t h, ceph::bufferlist* outbl) {
-  *outbl = ctx_of(h).omap_header();
-  return 0;
+  OpCtx& c = ctx_of(h);
+  *outbl = c.omap_header();
+  return counted(c, 0);
 }
 
 int cls_cxx_map_get_val(cls_method_context_t h, const std::string& key, ceph::bufferlist* outbl) {
+  OpCtx& c = ctx_of(h);
   ceph::bufferlist v;
-  if (!ctx_of(h).omap_get(key, &v)) return -ENOENT;
+  counted(c, 0);  // (in ceph-osd the op does not fail without the key)
+  if (!c.omap_get(key, &v)) return -ENOENT;
   *outbl = std::move(v);
   return 0;
 }
 
 int cls_cxx_map_get_vals_by_keys(cls_method_context_t h, const std::set<std::string>& keys,
                                  std::map<std::string, ceph::bufferlist>* map) {
+  OpCtx& c = ctx_of(h);
   ceph::bufferlist v;
   for (auto& k : keys)
-    if (ctx_of(h).omap_get(k, &v)) (*map)[k] = v;
-  return 0;
+    if (c.omap_get(k, &v)) (*map)[k] = v;
+  return counted(c, 0);
 }
 
 int cls_cxx_map_set_val(cls_method_context_t h, const std::string& key, ceph::bufferlist* inbl) {
-  ctx_of(h).omap_set({{key, *inbl}});
-  return 0;
+  OpCtx& c = ctx_of(h);
+  c.omap_set({{key, *inbl}});
+  return counted(c, 0);
 }
 
 int cls_cxx_map_set_vals(cls_method_context_t h,
                          const std::map<std::string, ceph::bufferlist>* map) {
-  ctx_of(h).omap_set(*map);
-  return 0;
+  OpCtx& c = ctx_of(h);
+  c.omap_set(*map);
+  return counted(c, 0);
 }
 
 int cls_cxx_map_clear(cls_method_context_t h) {
   OpCtx& c = ctx_of(h);
   if (!c.exists) return -ENOENT;
   c.omap_clear();
-  return 0;
+  return counted(c, 0);
 }
 
 int cls_cxx_map_write_header(cls_method_context_t h, ceph::bufferlist* inbl) {
-  ctx_of(h).omap_set_header(*inbl);
-  return 0;
+  OpCtx& c = ctx_of(h);
+  c.omap_set_header(*inbl);
+  return counted(c, 0);
 }
 
 int cls_cxx_map_remove_range(cls_method_context_t h, const std::string& key_begin,
@@ -365,14 +387,14 @@ int cls_cxx_map_remove_range(cls_method_context_t h, const std::string& key_begi
   OpCtx& c = ctx_of(h);
   if (!c.exists) return -ENOENT;
   c.omap_rm_range(key_begin, key_end);
-  return 0;
+  return counted(c, 0);
 }
 
 int cls_cxx_map_remove_key(cls_method_context_t h, const std::string& key) {
   OpCtx& c = ctx_of(h);
   if (!c.exists) return -ENOENT;
   c.omap_rm({key});
-  return 0;
+  return counted(c, 0);
 }
 
 int cls_cxx_map_update(cls_method_context_t, ceph::bufferlist*) { return -EOPNOTSUPP; }
@@ -380,15 +402,17 @@ int cls_cxx_map_update(cls_method_context_t, ceph::bufferlist*) { return -EOPNOT
 // ---- context
 int cls_cxx_list_watchers(cls_method_context_t h, obj_list_watch_response_t* watchers) {
   if (!g_class_host || !g_class_host->env.list_watchers) return -EOPNOTSUPP;
-  g_class_host->env.list_watchers(ctx_of(h), watchers);
-  return 0;
+  OpCtx& c = ctx_of(h);
+  g_class_host->env.list_watchers(c, watchers);
+  return counted(c, 0);
 }
 
-uint64_t cls_current_version(cls_method_context_t h) { return ctx_of(h).user_version; }
-int cls_current_subop_num(cls_method_context_t) { return 0; }
+uint64_t cls_current_version(cls_method_context_t h) { return ctx_of(h).current_version(); }
+int cls_current_subop_num(cls_method_context_t h) { return ctx_of(h).subops; }
 void cls_cxx_subop_version(cls_method_context_t h, std::string* s) {
-  if (s) *s = std::to_string(ctx_of(h).user_version) + ".0";
+  if (s) *s = std::to_string(cls_current_version(h)) + "." + std::to_string(cls_current_subop_num(h));
 }
+const object_info_t& cls_get_object_info(cls_method_context_t h) { return ctx_of(h).object_info(); }
 uint64_t cls_get_features(cls_method_context_t h) { return ctx_of(h).map.get_up_osd_features(); }
 uint64_t cls_get_client_features(cls_method_context_t h) {
   OpCtx& c = ctx_of(h);
