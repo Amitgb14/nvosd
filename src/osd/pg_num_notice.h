@@ -23,7 +23,7 @@ inline constexpr const char* kPgNumChange = "NVOSD_PG_NUM";  // the health check
 // A PG that was made when its pool had fewer PGs, and has not been split. bits: of its
 // collection in the store, or -ENOENT.
 inline bool is_unsplit(pg_t pgid, int bits, unsigned pg_num) {
-  return bits >= 0 && pgid.ps() < pg_num && unsigned(bits) < pgid.get_split_bits(pg_num);
+  return bits >= 0 && unsigned(bits) < pgid.get_split_bits(pg_num);
 }
 
 // What there is to say of a pool's pg_num. grew: it did, with PGs in it.
