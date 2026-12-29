@@ -42,6 +42,7 @@
 #include "osd/osd_perf_counters.h"
 #include "osd/mixed_pg.h"
 #include "osd/pg.h"
+#include "osd/purge.h"
 #include "osd/push.h"
 #include "osd/reply_size.h"
 #include "osd/short_note.h"
@@ -554,6 +555,8 @@ void Osd::no_map_stored(epoch_t first, epoch_t last, int r) {
 // A full map is due. While maps are not compared with the monitors' CRC, ours may lack
 // what we cannot decode, and later builds would start from it: then theirs is asked
 // for, and stored when it comes (in m). Ours only if theirs does not come for long.
+// Put off while a PG log needs this core's room: the log has 2 minutes for it, and then
+// the OSD stops. The next map comes here again.
 rt::Task<int> Osd::store_full(ceph::ref_t<MOSDMap> m, epoch_t newest, ceph::bufferlist ours) {
   if (m) {
     const epoch_t e = their_full_;
@@ -562,8 +565,10 @@ rt::Task<int> Osd::store_full(ceph::ref_t<MOSDMap> m, epoch_t newest, ceph::buff
     co_await sh_.helper.run([&] { good = MapBuilder::good(m->maps.at(e), e); });
     map_helping_ = false;
     if (stopping_ || !good || e > epoch() || !map_store_->full_due()) co_return 0;
+    if (log_needs_room()) co_return 0;  // asked for again kAgain epochs after the last time
     co_return co_await map_store_->put_full(e, m->maps.at(e));
   }
+  if (log_needs_room()) co_return 0;
   if (builder_.checking() || map_store_->chain() >= MapStore::kOverdue) {
     their_full_ = 0;
     co_return co_await map_store_->put_full(newest, std::move(ours));
@@ -1404,21 +1409,20 @@ void Osd::load_pgs() {
 rt::Task<void> Osd::purge_pool(int64_t pool) {
   hobject_t begin(object_t(), "", 0, 0, pool, "");
   hobject_t end(object_t(), "", 0, 0, pool + 1, "");
-  uint32_t batch = std::clamp<uint32_t>(cct_->_conf->osd_target_transaction_size, 256, kMaxRemovals);
+  const std::string what = "purging pool " + std::to_string(pool) + ": ";
+  Purge how;
+  how.most = std::clamp<uint32_t>(cct_->_conf->osd_target_transaction_size, 256, kMaxRemovals);
+  how.stopping = [this] { return stopping_; };
+  how.sleep = [this](std::chrono::milliseconds d) -> rt::Task<void> { co_await reactor_.sleep_for(d); };
+  how.say = [what](const std::string& m) { std::cerr << what + m + "\n" << std::flush; };
   uint64_t removed = 0;
-  while (!stopping_) {
-    hobject_t next;
-    auto objs = co_await store_->list(begin, end, batch, &next);
-    if (objs.empty()) break;
-    store::Txn t;
-    for (auto& o : objs) t.remove(o);
-    if (int r = co_await store_->commit(std::move(t)); r < 0) {
-      std::cerr << "purging pool " << pool << ": " << cpp_strerror(r) << std::endl;
-      co_return;
-    }
-    removed += objs.size();
+  const int r = co_await purge(*store_, begin, end, how, &removed);
+  if (r < 0) {
+    how.say(cpp_strerror(r));
+    co_return;
   }
-  if (removed && !stopping_) co_await store_->checkpoint();  // releases their blocks
+  if (stopping_) co_return;  // the next start goes on
+  if (removed) co_await store_->checkpoint();  // releases their blocks
   std::cout << "purged deleted pool " << pool << ": " << removed << " objects" << std::endl;
 }
 
