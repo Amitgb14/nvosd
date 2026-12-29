@@ -680,18 +680,14 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   std::vector<pg_log_entry_t> log;
   log.push_back(log_entry(ps_.get_pg_log().get_log(), oid, modify, r->v, w.old_version, *uv, reqid, mtime));
 
-  object_stat_sum_t d;
-  d.num_objects = int(w.exists) - int(w.existed);
-  d.num_bytes = int64_t(w.new_size) - int64_t(w.old_size);
-  d.num_wr = 1;
-  d.num_wr_kb = (w.bytes_written + 1023) >> 10;
+  const object_stat_sum_t d = w.stats();
   using SC = std::chrono::steady_clock;
   SC::time_point tp[8];
   int ntp = 0;
   auto mark = [&] { if (g_lat_enabled) tp[ntp++] = SC::now(); };
   mark();
-  ps_.apply_op_stats(oid, d);
-  if (scrub_counts_) scrub_counts_->written(oid, d.num_objects, d.num_bytes);
+  ps_.apply_op_stats(oid, never_counted(d, info.stats.stats.sum));
+  if (scrub_counts_) scrub_counts_->written(oid, d);
   mark();
 
   r->trim_to = calc_trim_to();

@@ -34,6 +34,7 @@
 #include "osd/PGPeeringEvent.h"
 #include "osd/map_flags.h"
 #include "osd/peer_room.h"
+#include "osd/pg_stats.h"
 #include "store/store.h"
 #include "osd/PeeringState.h"
 #include "osd/strays.h"
@@ -139,13 +140,26 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
     // The object stays in the store though not visible (a whiteout head
     // keeping its clones): logged as MODIFY, so recovery copies it.
     bool stored = false;
+    bool whiteout = false;  // it was one before
     uint64_t old_size = 0, new_size = 0;
+    int64_t clones = 0, clone_bytes = 0;  // more (or less) than before
     uint64_t bytes_written = 0;
     version_t old_user_version = 0;
     // The object's version before (stored_version()), 0 if there was none, visible
     // or not. Damaged: it cannot be read, so there is to be no write.
     eversion_t old_version;
     bool damaged = false;
+    // The change of the PG's statistics (pg_stats.h: what they count).
+    object_stat_sum_t stats() const {
+      object_stat_sum_t d;
+      d.num_object_clones = clones;
+      d.num_whiteouts = int(stored) - int(whiteout);
+      d.num_objects = int(exists) - int(existed) + d.num_whiteouts + d.num_object_clones;
+      d.num_bytes = int64_t(new_size) - int64_t(old_size) + clone_bytes;
+      d.num_wr = 1;
+      d.num_wr_kb = (bytes_written + 1023) >> 10;
+      return d;
+    }
   };
   // Returned when the write was dropped by an interval change: no reply,
   // the client resends it.

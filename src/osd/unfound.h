@@ -282,18 +282,4 @@ inline std::map<pg_shard_t, LateOsd> late_osds(const std::map<pg_shard_t, pg_inf
   return late;
 }
 
-// A PG's objects as its stats count them, heads that clients see: counted by a
-// scrub, chunk by chunk, while writes go on.
-struct ObjectCount {
-  int64_t objects = 0, bytes = 0;
-  hobject_t to;  // counted up to here
-  void add(const hobject_t& o, uint64_t size, bool whiteout) {
-    if (o.is_head() && !whiteout) ++objects, bytes += size;
-  }
-  // (Those to the chunk that is being scrubbed wait.)
-  void written(const hobject_t& o, int64_t n, int64_t b) {
-    if (o < to) objects += n, bytes += b;
-  }
-};
-
 }  // namespace nvosd::osd

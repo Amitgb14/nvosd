@@ -133,12 +133,15 @@ rt::Task<ScrubMap> PG::build_scrub_map(hobject_t start, hobject_t end, bool deep
       // A part of the omap at a time: it can be larger than memory. (Writes
       // to the chunk wait, so it stays as it is meanwhile.)
       uint32_t oc = on->omap_header.crc32c(-1);
+      uint64_t keys = 0, value_bytes = 0;  // (the values only, as Ceph)
       std::string at;
       for (bool first = true, more = true; more; first = false) {
         uint32_t c = oc;
+        uint64_t nk = 0, nb = 0;
         std::string last;
         co_await store.read_index([&] {
           c = oc;
+          nk = nb = 0;
           more = false;
           uint32_t n = 0;
           store.omap_scan(*on, at, !first, [&](std::string_view k, std::string_view v) {
@@ -148,14 +151,20 @@ rt::Task<ScrubMap> PG::build_scrub_map(hobject_t start, hobject_t end, bool deep
             }
             c = ceph_crc32c(c, (const unsigned char*)k.data(), k.size());
             c = ceph_crc32c(c, (const unsigned char*)v.data(), v.size());
+            ++nk;
+            nb += v.size();
             last = k;
             return true;
           });
         });
         if (!*alive) co_return map;
         oc = c;
+        keys += nk;
+        value_bytes += nb;
         at = std::move(last);
       }
+      so.object_omap_keys = keys;
+      so.object_omap_bytes = value_bytes;
       so.omap_digest = oc;
       so.omap_digest_present = true;
       ceph::bufferlist data;
@@ -222,9 +231,9 @@ rt::Task<void> PG::scrub_loop(ScrubTurn turn) {
   std::vector<pg_shard_t> shards(ps_.get_acting_recovery_backfill().begin(),
                                  ps_.get_acting_recovery_backfill().end());
   uint64_t shallow_errors = 0, deep_errors = 0, fixed = 0, later = 0, objects = 0;
-  // Nobody knows how large the objects were that mark_unfound_lost gave up. So
-  // count them all, as Ceph's scrub does.
-  scrub_counts_ = ps_.get_info().stats.stats_invalid ? std::optional(ObjectCount()) : std::nullopt;
+  // As Ceph's scrub: older builds counted no clones, and nobody knows how large the
+  // objects were that mark_unfound_lost gave up.
+  scrub_counts_.emplace();
   for (hobject_t start = pg_begin; start < pg_end;) {
     // Given up, not paused, as in ceph-osd: it is still due, and begins anew later.
     if (!asked && !may_scrub_now(deep)) {
@@ -291,7 +300,7 @@ rt::Task<void> PG::scrub_loop(ScrubTurn turn) {
     std::set<hobject_t> all;
     for (auto& [s, m] : maps)
       for (auto& [o, so] : m.objects) all.insert(o);
-    if (scrub_counts_) scrub_counts_->to = end;
+    scrub_counts_->to = end;
     for (auto& o : all) {
       ++objects;
       std::map<pg_shard_t, Signature> sigs;
@@ -299,9 +308,11 @@ rt::Task<void> PG::scrub_loop(ScrubTurn turn) {
       const std::optional<pg_shard_t> good = authoritative(sigs, whoami_);
       const pg_shard_t auth = good.value_or(whoami_);
       // (Not ours: we may be the one that lost it.)
-      if (scrub_counts_)
-        if (auto it = maps[auth].objects.find(o); it != maps[auth].objects.end())
-          scrub_counts_->add(o, it->second.size, it->second.attrs.count(kWhiteoutAttr));
+      if (auto it = maps[auth].objects.find(o); it != maps[auth].objects.end()) {
+        const auto& so = it->second;
+        scrub_counts_->add(o, so.size, so.attrs.count(kWhiteoutAttr), snapset_of(so.attrs));
+        if (deep) scrub_counts_->add_omap(so.object_omap_keys, so.object_omap_bytes);
+      }
       for (auto& [s, sig] : sigs) {
         if (good && sig == sigs[auth]) continue;
         bool deep_only = sig.read_error ||
@@ -347,6 +358,13 @@ rt::Task<void> PG::scrub_loop(ScrubTurn turn) {
   uint64_t left = errors - std::min(errors, fixed);
   utime_t now = ceph_clock_now();
   ObjectStore::Transaction t;
+  // Counted wrong, with no object at fault: put right without an alarm, as Ceph. Else
+  // it can come from what is damaged, and is for the repair.
+  const pg_stat_t& had = ps_.get_info().stats;
+  const bool differs = !had.stats_invalid && !scrub_counts_->matches(had.stats.sum);
+  const bool correct = !differs || !errors || repair;
+  const std::string mismatch =
+      differs ? scrub_counts_->text(had.stats.sum) + (correct ? ": corrected" : ": a repair corrects it") : "";
   ps_.update_stats(
       [&](pg_history_t& h, pg_stat_t& st) {
         h.last_scrub = ps_.get_info().last_update;
@@ -365,11 +383,11 @@ rt::Task<void> PG::scrub_loop(ScrubTurn turn) {
         }
         st.last_scrub_duration = std::max<double>(1, double(now - t0));
         auto& sum = st.stats.sum;
-        if (scrub_counts_) {
-          sum.num_objects = scrub_counts_->objects;
-          sum.num_bytes = scrub_counts_->bytes;
+        if (correct) {
+          scrub_counts_->correct(&sum);
           st.stats_invalid = false;
         }
+        if (deep) scrub_counts_->set_omap(&sum);
         sum.num_shallow_scrub_errors = repair ? 0 : shallow_errors;
         sum.num_deep_scrub_errors = repair ? 0 : deep_errors;
         if (repair && left) sum.num_shallow_scrub_errors = left;
@@ -386,6 +404,10 @@ rt::Task<void> PG::scrub_loop(ScrubTurn turn) {
   std::cerr << "pg " << pgid_ << (deep ? " deep-scrub" : " scrub") << (repair ? " (repair)" : "")
             << ": " << objects << " objects, " << errors << " errors"
             << (repair ? repair_result(fixed, later) : "") << std::endl;
+  if (differs) {
+    std::cerr << "pg " << pgid_ << " scrub: " << mismatch << std::endl;
+    if (errors) OstreamTemp(CLOG_ERROR, &osd_.clog_sink(true)) << pgid_ << " scrub : " << mismatch;
+  }
   if (errors)
     OstreamTemp(CLOG_ERROR, &osd_.clog_sink(true)) << pgid_ << (deep ? " deep-scrub " : " scrub ") << errors << " errors"
                      << (repair ? repair_result(fixed, later) : "");

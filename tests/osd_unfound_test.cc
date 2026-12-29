@@ -7,6 +7,7 @@
 #include "osd/MissingLoc.h"
 #include "osd/commands.h"
 #include "osd/log_handler.h"
+#include "osd/pg_stats.h"
 #include "osd/unfound.h"
 #include "rt/reactor.h"
 
@@ -494,22 +495,123 @@ TEST(LateOsd, LineHasBothBounds) {
 
 // ---- the stats after it
 
-TEST(ObjectCount, HeadsThatClientsSeeAndWritesMeanwhile) {
+object_stat_sum_t change(int64_t objects, int64_t clones, int64_t whiteouts, int64_t bytes) {
+  object_stat_sum_t d;
+  d.num_objects = objects;
+  d.num_object_clones = clones;
+  d.num_whiteouts = whiteouts;
+  d.num_bytes = bytes;
+  return d;
+}
+SnapSet clones(std::vector<std::pair<uint64_t, uint64_t>> size_and_shared) {
+  SnapSet ss;
+  for (auto [size, shared] : size_and_shared) {
+    const snapid_t id = ss.clones.empty() ? snapid_t(1) : snapid_t(ss.clones.back() + 1);
+    ss.clones.push_back(id);
+    ss.clone_size[id] = size;
+    ss.clone_snaps[id] = {id};
+    if (shared) ss.clone_overlap[id].insert(0, shared);
+  }
+  return ss;
+}
+
+TEST(ObjectCount, AllThatIsStoredAndWritesMeanwhile) {
   ObjectCount n;
   std::vector<hobject_t> o{obj("a", 1), obj("b", 2), obj("c", 3)};
   std::sort(o.begin(), o.end());
   auto clone = o[0];
   clone.snap = 4;
-  n.written(o[0], 1, 5);  // nothing is counted yet: it will be
-  n.add(o[0], 100, false);
-  n.add(clone, 50, false);
-  n.add(o[1], 0, true);  // a whiteout
+  n.written(o[0], change(1, 1, 1, 5));  // nothing is counted yet: it will be
+  n.add(clone, 50, false, SnapSet());   // its bytes come with the head
+  n.add(o[0], 100, false, clones({{50, 20}}));
+  n.add(o[1], 0, true, clones({{7, 0}}));  // a whiteout
   n.to = o[2];
-  n.written(o[1], 1, 10);
-  n.written(o[2], 1, 1000);
-  n.written(o[0], -1, -100);
-  EXPECT_EQ(n.objects, 1);
-  EXPECT_EQ(n.bytes, 10);
+  EXPECT_TRUE(n.matches(change(3, 1, 1, 137))) << n.text({});
+  n.written(o[1], change(1, 1, -1, 10));
+  n.written(o[2], change(1, 1, 1, 1000));
+  n.written(o[0], change(-1, 0, 1, -100));
+  EXPECT_TRUE(n.matches(change(3, 2, 1, 47))) << n.text({});
+}
+
+TEST(ObjectCount, EachNumberMattersAndIsCorrected) {
+  ObjectCount n;
+  n.sum = change(4, 2, 1, 100);
+  for (auto had : {change(3, 2, 1, 100), change(4, 0, 1, 100), change(4, 2, 0, 100), change(4, 2, 1, 99)}) {
+    had.num_wr = 7;
+    had.num_omap_keys = 5;
+    EXPECT_FALSE(n.matches(had));
+    n.correct(&had);
+    EXPECT_TRUE(n.matches(had));
+    EXPECT_EQ(had.num_wr, 7);
+    EXPECT_EQ(had.num_omap_keys, 5);  // (a scrub that is not deep does not know)
+  }
+  EXPECT_EQ(n.text(change(3, 0, 0, 90)),
+            "stat mismatch, got 4/3 objects, 2/0 clones, 1/0 whiteouts, 100/90 bytes");
+}
+
+TEST(ObjectCount, OmapOfADeepScrub) {
+  ObjectCount n;
+  n.add_omap(0, 0);
+  n.add_omap(3, 0);  // empty values
+  n.add_omap(2, 9);
+  object_stat_sum_t s = change(1, 0, 0, 1);
+  s.num_omap_keys = 1000;
+  EXPECT_TRUE((n.set_omap(&s), s.num_objects == 1));
+  EXPECT_EQ(s.num_objects_omap, 2);
+  EXPECT_EQ(s.num_omap_keys, 5);
+  EXPECT_EQ(s.num_omap_bytes, 9);
+}
+
+TEST(CloneBytes, WhatIsNotShared) {
+  EXPECT_EQ(clone_bytes(SnapSet()), 0);
+  EXPECT_EQ(clone_bytes(clones({{0, 0}})), 0);
+  EXPECT_EQ(clone_bytes(clones({{10, 10}})), 0);
+  EXPECT_EQ(clone_bytes(clones({{10, 4}, {20, 0}})), 26);
+  auto damaged = clones({{10, 4}, {20, 30}, {5, 1}});  // more shared than there is
+  damaged.clone_size.erase(3);
+  EXPECT_EQ(clone_bytes(damaged), 6);
+}
+
+TEST(TrimClones, OnlyThoseNobodyNeeds) {
+  auto gone = [](std::set<snapid_t> s) { return [s](snapid_t x) { return s.count(x) > 0; }; };
+  std::vector<snapid_t> removed;
+  SnapSet none;
+  EXPECT_FALSE(trim_clones(none, gone({1}), &removed));
+  auto ss = clones({{10, 8}, {10, 5}, {10, 10}});
+  ss.clone_snaps[2] = {2, 7};
+  EXPECT_FALSE(trim_clones(ss, gone({9}), &removed));
+  EXPECT_TRUE(trim_clones(ss, gone({7}), &removed));  // another snapshot needs it
+  EXPECT_TRUE(removed.empty());
+  EXPECT_TRUE(trim_clones(ss, gone({2, 7}), &removed));
+  EXPECT_EQ(removed, std::vector<snapid_t>{2});
+  EXPECT_EQ(ss.clones, (std::vector<snapid_t>{1, 3}));
+  EXPECT_EQ(ss.clone_overlap[1].size(), 5);  // what both shared
+  EXPECT_EQ(clone_bytes(ss), 5);
+  removed.clear();
+  EXPECT_TRUE(trim_clones(ss, gone({1, 3}), &removed));
+  EXPECT_EQ(removed, (std::vector<snapid_t>{1, 3}));
+  EXPECT_TRUE(ss.clones.empty() && ss.clone_size.empty() && ss.clone_overlap.empty() && ss.clone_snaps.empty());
+}
+
+// The statistics of an older build: 5 heads that clients see, and no word of the rest.
+TEST(NeverCounted, NothingGoesThatWasNotThere) {
+  const auto old = change(5, 0, 0, 500);
+  auto after = [](object_stat_sum_t have, object_stat_sum_t d) {
+    have.add(never_counted(d, have));
+    return have;
+  };
+  ObjectCount n;
+  auto is = [&](object_stat_sum_t want, object_stat_sum_t got) { return n.sum = want, n.matches(got); };
+  EXPECT_TRUE(is(old, after(old, change(-2, -2, 0, -80))));       // two clones trimmed
+  EXPECT_TRUE(is(old, after(old, change(-1, 0, -1, 0))));         // a whiteout
+  EXPECT_TRUE(is(old, after(old, change(-2, -1, -1, -80))));      // the last clone, and its whiteout
+  EXPECT_TRUE(is(change(6, 0, 0, 520), after(old, change(0, 0, -1, 20))));  // written again
+  EXPECT_TRUE(is(change(6, 1, 0, 510), after(old, change(1, 1, 0, 10))));   // a new clone counts
+  EXPECT_TRUE(is(change(5, 0, 1, 400), after(old, change(0, 0, 1, -100)))); // deleted, with a clone
+  EXPECT_TRUE(is(change(5, 0, 0, 510), after(change(6, 1, 0, 510), change(-2, -2, 0, -80))));  // one of two
+  EXPECT_TRUE(is(change(5, 0, 0, 0), after(old, change(0, 0, 0, -900))));
+  const auto now = change(9, 3, 1, 700);  // all counted: as it is
+  EXPECT_TRUE(is(change(6, 1, 0, 600), after(now, change(-3, -2, -1, -100))));
 }
 
 // ---- commands

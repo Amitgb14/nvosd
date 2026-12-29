@@ -23,6 +23,7 @@
 #include "osd/OSDMap.h"
 #include "osd/osd_types.h"
 #include "osd/pg.h"
+#include "osd/pg_stats.h"
 #include "osd/prior_version.h"
 #include "osd/write_limits.h"
 #include "store/ceph_txn.h"
@@ -49,6 +50,18 @@ inline SnapSet load_snapset(const store::OnodeRef& on) {
     }
   return ss;
 }
+// Of a copy that a scrub looks at: none if it cannot be read.
+template <typename Attrs>
+SnapSet snapset_of(const Attrs& attrs) {
+  SnapSet ss;
+  if (auto it = attrs.find(kSnapsetAttr); it != attrs.end()) try {
+      auto p = it->second.cbegin();
+      ss.decode(p);
+    } catch (const ceph::buffer::error&) {
+      return SnapSet();
+    }
+  return ss;
+}
 inline bool is_whiteout(const store::OnodeRef& on) {
   return on && on->xattrs.count(kWhiteoutAttr);
 }
@@ -56,7 +69,8 @@ inline bool is_whiteout(const store::OnodeRef& on) {
 inline PG::WriteInfo before_write(const store::OnodeRef& on) {
   PG::WriteInfo w;
   if (!on) return w;
-  w.existed = !is_whiteout(on);
+  w.whiteout = is_whiteout(on);
+  w.existed = !w.whiteout;
   w.old_size = w.existed ? on->size : 0;
   w.old_user_version = on->version;
   const auto it = on->xattrs.find(kMtimeAttr);
@@ -366,6 +380,7 @@ class OpCtx {
   // head's SnapSet. As Ceph's make_writeable and finish_ctx.
   void finish_snaps(const SnapContext& snapc) {
     if (!writes) return;
+    const int64_t clones = snapset.clones.size(), bytes = clone_bytes(snapset);
     bool head_existed = wi.existed && !is_whiteout(on);
     if (head_existed && !snapc.snaps.empty() && snapc.snaps[0] > snapset.seq) {
       std::vector<snapid_t> snaps;  // newest first, as in the snap context
@@ -401,6 +416,8 @@ class OpCtx {
         snapset_dirty_ = true;
       }
     }
+    wi.clones = int64_t(snapset.clones.size()) - clones;
+    wi.clone_bytes = clone_bytes(snapset) - bytes;
     if (!exists && !snapset.clones.empty()) {
       // Deleted, but its clones remain: a whiteout head keeps the SnapSet.
       t_.touch(c_, g_);
@@ -414,6 +431,13 @@ class OpCtx {
       snapset.encode(bl);
       t_.setattr(c_, g_, kSnapsetAttr, bl);
     }
+  }
+
+  // After finish_snaps: what became of the object.
+  void finish_info() {
+    wi.exists = exists;
+    wi.stored = !exists && !snapset.clones.empty();
+    wi.new_size = size;
   }
 
   // The object's own version cannot be read: a log entry must not guess it.

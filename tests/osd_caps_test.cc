@@ -5,6 +5,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <random>
 #include <thread>
 
 #include "common/ceph_argparse.h"
@@ -876,6 +877,143 @@ TEST_F(OpTest, DeleteWithAndWithoutClones) {
     EXPECT_EQ(co_await read("none"), "again");
     EXPECT_TRUE(load_snapset(head("none")).clones.empty());
   });
+}
+
+// The PG's statistics against what the store has: random writes, deletes, rollbacks,
+// snapshots and trims, while a scrub counts, too.
+TEST_F(OpTest, StatsMatchModel) {
+  run([&]() -> rt::Task<void> {
+    co_await make_pg();
+    const coll_t coll(spg_t(pg_t(0, 1)));
+    auto name = [](int i) { return "o" + std::to_string(i); };
+    auto head = [&](int i) { return hobject_t(object_t(name(i)), "", CEPH_NOSNAP, 0, 1, ""); };
+    constexpr int kObjects = 6;
+    auto count = [&](ObjectCount& n, int i) {
+      const auto on = st->lookup(head(i));
+      if (!on) return;
+      const SnapSet ss = load_snapset(on);
+      for (snapid_t s = 1; s < 400; ++s) {  // those that are there, not those it lists
+        auto c = head(i);
+        c.snap = s;
+        if (const auto clone = st->lookup(c)) n.add(c, clone->size, false, SnapSet());
+      }
+      n.add(head(i), on->size, is_whiteout(on), ss);
+    };
+    std::mt19937 rng(146);
+    auto rnd = [&](uint32_t n) { return uint32_t(rng() % n); };
+    object_stat_sum_t stats, old;  // old: of a build that counted heads only, until halfway
+    ObjectCount scrub;
+    int scrubbed = 0, clones_seen = 0, whiteouts_seen = 0, scrubs = 0;
+    std::vector<snapid_t> snaps;  // newest first
+    snapid_t last = 0;
+    for (int step = 0; step < 3000; ++step) {
+      const int i = rnd(kObjects);
+      object_stat_sum_t d;
+      if (const uint32_t what = rnd(20); what == 0 && last < 390) {
+        snaps.insert(snaps.begin(), ++last);
+      } else if (what <= 2 && !snaps.empty()) {  // trimmed, on every object
+        const auto at = snaps.begin() + rnd(snaps.size());
+        const snapid_t gone = *at;
+        snaps.erase(at);
+        for (int k = 0; k < kObjects; ++k) {
+          const auto on = st->lookup(head(k));
+          SnapSet ss = load_snapset(on);
+          std::vector<snapid_t> removed;
+          const int64_t n = ss.clones.size(), bytes = clone_bytes(ss);
+          if (!on || !trim_clones(ss, [&](snapid_t s) { return s == gone; }, &removed)) continue;
+          ObjectStore::Transaction t;
+          for (auto s : removed) {
+            auto c = head(k);
+            c.snap = s;
+            t.remove(coll, ghobject_t(c));
+          }
+          PG::WriteInfo w = before_write(on);
+          w.exists = w.existed;
+          w.new_size = w.old_size;
+          w.stored = w.whiteout && !ss.clones.empty();
+          w.clones = int64_t(ss.clones.size()) - n;
+          w.clone_bytes = clone_bytes(ss) - bytes;
+          if (w.whiteout && !w.stored) {
+            t.remove(coll, ghobject_t(head(k)));
+          } else {
+            ceph::bufferlist bl;
+            ss.encode(bl);
+            t.setattr(coll, ghobject_t(head(k)), kSnapsetAttr, bl);
+          }
+          co_await commit(std::move(t));
+          stats.add(w.stats());
+          if (step >= 1500) old.add(never_counted(w.stats(), old));
+          scrub.written(head(k), w.stats());
+        }
+      } else {
+        auto x = msg(name(i));
+        OpCtx& c = *x->ctx;
+        for (int ops = 1 + rnd(3); ops > 0; --ops) {
+          switch (rnd(7)) {
+            case 0: c.remove(); break;
+            case 1: c.write_full(data(std::string(rnd(9000), 'f'))); break;
+            case 2: if (c.exists) c.truncate(rnd(9000)); break;
+            case 3: if (!snaps.empty()) c.rollback(snaps[rnd(snaps.size())]); ops = 1; break;
+            case 4: c.create(false); break;
+            default: c.write(rnd(9000), data(std::string(rnd(5000), 'w')));
+          }
+        }
+        if (!c.writes) continue;
+        c.finish_snaps(SnapContext(last, snaps));
+        c.finish_info();
+        d = x->wi.stats();
+        co_await commit(std::move(x->t));
+        stats.add(d);
+        if (step >= 1500) old.add(never_counted(d, old));
+        scrub.written(head(i), d);
+      }
+      ObjectCount all;
+      for (int k = 0; k < kObjects; ++k) count(all, k);
+      EXPECT_TRUE(all.matches(stats)) << "step " << step << ": " << all.text(stats);
+      if (!all.matches(stats)) co_return;
+      clones_seen += stats.num_object_clones > 0;
+      whiteouts_seen += stats.num_whiteouts > 0;
+      const int64_t visible = stats.num_objects - stats.num_object_clones - stats.num_whiteouts;
+      if (step < 1500) {
+        old = object_stat_sum_t();
+        old.num_objects = visible;
+        old.num_bytes = stats.num_bytes;
+      }
+      // Never less than there is of heads, whatever goes.
+      EXPECT_EQ(old.num_objects - old.num_object_clones - old.num_whiteouts, visible) << "step " << step;
+      EXPECT_GE(std::min({old.num_object_clones, old.num_whiteouts, old.num_bytes}), 0);
+      if (rnd(4) == 0) {  // the scrub's next chunk
+        count(scrub, scrubbed++);
+        scrub.to = head(scrubbed - 1).get_max_object_boundary();
+        if (scrubbed == kObjects) {
+          EXPECT_TRUE(scrub.matches(stats)) << "step " << step << ": " << scrub.text(stats);
+          scrub = ObjectCount();
+          scrubbed = 0;
+          ++scrubs;
+        }
+      }
+    }
+    EXPECT_GT(clones_seen, 1000);
+    EXPECT_GT(whiteouts_seen, 100);
+    EXPECT_GT(scrubs, 50);
+  });
+}
+
+// A damaged SnapSet in one copy must not end the scrub.
+TEST(SnapsetOf, NoneOrDamaged) {
+  std::map<std::string, ceph::bufferlist> attrs;
+  EXPECT_TRUE(snapset_of(attrs).clones.empty());
+  SnapSet ss;
+  ss.clones = {3};
+  ss.clone_size[3] = 10;
+  ss.clone_snaps[3] = {3};
+  ss.clone_overlap[3];
+  ss.encode(attrs[kSnapsetAttr]);
+  EXPECT_EQ(clone_bytes(snapset_of(attrs)), 10);
+  ceph::bufferlist part;
+  part.substr_of(attrs[kSnapsetAttr], 0, attrs[kSnapsetAttr].length() - 3);
+  attrs[kSnapsetAttr] = part;
+  EXPECT_TRUE(snapset_of(attrs).clones.empty());
 }
 
 // An ack for a notify, sent to another object (in a pool the client may

@@ -972,30 +972,10 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
         return ghobject_t(o, ghobject_t::NO_GEN, pgid.shard);
       };
       ObjectStore::Transaction t;
-      bool changed = false;
-      for (size_t i = 0; i < ss.clones.size();) {
-        snapid_t cid = ss.clones[i];
-        auto& snaps = ss.clone_snaps[cid];
-        std::vector<snapid_t> keep;
-        for (auto s : snaps)
-          if (!to_trim.contains(s)) keep.push_back(s);
-        if (keep.size() == snaps.size()) { ++i; continue; }
-        changed = true;
-        if (!keep.empty()) { snaps = std::move(keep); ++i; continue; }
-        // No snapshot needs this clone: remove it. The next older clone's
-        // overlap with its newer neighbour shrinks to what both shared.
-        t.remove(c, g(cid));
-        if (i > 0) {
-          auto& prev = ss.clone_overlap[ss.clones[i - 1]];
-          interval_set<uint64_t> both;
-          both.intersection_of(prev, ss.clone_overlap[cid]);
-          prev = std::move(both);
-        }
-        ss.clone_overlap.erase(cid);
-        ss.clone_size.erase(cid);
-        ss.clone_snaps.erase(cid);
-        ss.clones.erase(ss.clones.begin() + i);
-      }
+      const int64_t clones = ss.clones.size(), bytes = clone_bytes(ss);
+      std::vector<snapid_t> removed;
+      const bool changed = trim_clones(ss, [&](snapid_t s) { return to_trim.contains(s); }, &removed);
+      for (auto cid : removed) t.remove(c, g(cid));
       PG::WriteInfo w = before_write(on);
       if (changed && w.damaged) {
         pg->report_damaged(head);
@@ -1004,6 +984,8 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
         w.exists = w.existed;
         w.stored = whiteout && !ss.clones.empty();
         w.new_size = w.old_size;
+        w.clones = int64_t(ss.clones.size()) - clones;
+        w.clone_bytes = clone_bytes(ss) - bytes;
         if (whiteout && ss.clones.empty()) {
           t.remove(c, g(CEPH_NOSNAP));  // nothing left to keep
         } else {
@@ -3596,9 +3578,7 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
   }
   out->writes = ctx.writes;
   stats_.writes += ctx.data_writes;
-  out->info.exists = exists;
-  out->info.stored = !exists && !ctx.snapset.clones.empty();
-  out->info.new_size = size;
+  ctx.finish_info();
   co_return result;
 }
 
