@@ -992,9 +992,9 @@ fit.
   - Every scrub counts again, and corrects them. That is a line in the OSD's log. Only if the
     scrub also found damaged objects is it an error in the cluster log, and left to a repair.
   - Builds before this counted only the objects that clients see and their bytes. After an upgrade the
-    clones that are there are missing until each PG's next scrub, once a day by default. Until then no trim
-    takes any bytes, as nobody can tell which clones were counted: those of clones made and trimmed
-    meanwhile stay in it. A PG's statistics have a mark once all is counted (`dirty_stats_invalid`, which
+    clones that are there are missing until each PG's next scrub, once a day by default. Until then
+    its writes and trims go on counting as before, only what clients see, as nobody can tell which clones
+    were counted. A PG's statistics have a mark once all is counted (`dirty_stats_invalid`, which
     is true here: nothing counts `num_objects_dirty`). No format changes; older builds hand it on. From
     then on a pool with snapshots shows more objects and bytes than before, which can reach a quota that
     it did not reach.

@@ -532,9 +532,12 @@ TEST_F(QuietTest, WrongCountsAndDamage) {
       s.dirty_stats_invalid = false;
       return false;
     });
-    EXPECT_NE(counts(sum()), right);
+    const auto heads = counts(sum());
+    EXPECT_EQ(heads, (std::vector<int64_t>{3, 0, 0, 400}));
+    co_await write(2, {2, 1});  // (a clone more, which waits for the scrub, too)
+    EXPECT_EQ(counts(sum()), heads);
     co_await scrub(true, false);
-    EXPECT_EQ(counts(sum()), right);
+    EXPECT_EQ(counts(sum()), (std::vector<int64_t>{5, 2, 0, 500}));
     EXPECT_TRUE(counts_clones(the_pg()->ps().get_info().stats));
     EXPECT_TRUE(co_await told("deep-scrub 1 errors", 4));
     EXPECT_EQ(mon->count("stat mismatch", CLOG_ERROR), 2);

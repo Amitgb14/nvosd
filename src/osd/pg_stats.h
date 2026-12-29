@@ -53,19 +53,18 @@ bool trim_clones(SnapSet& ss, Gone gone, std::vector<snapid_t>* removed) {
 }
 
 // Whether the statistics have all clones in them: the PG was made, or scrubbed since, by a
-// build that counts them. Older ones leave the mark as it is (false), and hand it on. It is
-// one that Ceph has and is true here: nothing counts num_objects_dirty (of cache tiers).
+// build that counts them. Until then this one counts as the older ones did, only what clients
+// see: nobody can tell which clones were counted. Older builds leave the mark as it is (false),
+// and hand it on. It is one that Ceph has and is true here: nothing counts num_objects_dirty (of
+// cache tiers). (A merge of PGs, if there ever is one, must join it by "and".)
 inline bool counts_clones(const pg_stat_t& s) { return s.dirty_stats_invalid; }
 inline void set_counts_clones(pg_stat_t* s) { s->dirty_stats_invalid = true; }
 
-// The change d, where `have` may be of an older build, which counted neither clones
-// nor whiteouts: when one goes that was never counted, it was not among the objects
-// either. Nor were its bytes, and nobody can tell which clones are new: until a scrub
-// has counted them all no trim takes any (it leaves the head's data as it is).
-inline object_stat_sum_t never_counted(object_stat_sum_t d, const pg_stat_t& stats) {
-  const object_stat_sum_t& have = stats.stats.sum;
-  if (d.num_object_clones < 0 && (!counts_clones(stats) || have.num_object_clones + d.num_object_clones < 0))
-    d.num_bytes = std::max<int64_t>(0, d.num_bytes);
+// The change d of statistics that may lack some clones all the same: an older build was primary
+// meanwhile. What was never counted was not among the objects either, nor were its bytes (a trim
+// leaves the head's data as it is).
+inline object_stat_sum_t never_counted(object_stat_sum_t d, const object_stat_sum_t& have) {
+  if (have.num_object_clones + d.num_object_clones < 0) d.num_bytes = std::max<int64_t>(0, d.num_bytes);
   for (auto n : {&object_stat_sum_t::num_object_clones, &object_stat_sum_t::num_whiteouts}) {
     const int64_t less = std::max<int64_t>(0, -(have.*n + d.*n));
     d.*n += less;

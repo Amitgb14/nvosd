@@ -633,15 +633,12 @@ TEST(CountsClones, IsKeptAndNotThereAtFirst) {
   EXPECT_FALSE(t.stats_invalid);
 }
 
-// The statistics of an older build: 5 heads that clients see, and no word of the rest.
+// Statistics without the clones, though the mark says so (an older build was primary meanwhile): 5
+// heads that clients see, and no word of the rest.
 TEST(NeverCounted, NothingGoesThatWasNotThere) {
   const auto old = change(5, 0, 0, 500);
-  bool scrubbed = false;
-  auto after = [&](object_stat_sum_t have, object_stat_sum_t d) {
-    pg_stat_t s;
-    s.stats.sum = have;
-    if (scrubbed) set_counts_clones(&s);
-    have.add(never_counted(d, s));
+  auto after = [](object_stat_sum_t have, object_stat_sum_t d) {
+    have.add(never_counted(d, have));
     return have;
   };
   ObjectCount n;
@@ -654,12 +651,6 @@ TEST(NeverCounted, NothingGoesThatWasNotThere) {
   EXPECT_TRUE(is(change(5, 0, 1, 400), after(old, change(0, 0, 1, -100)))); // deleted, with a clone
   EXPECT_TRUE(is(change(5, 0, 0, 510), after(change(6, 1, 0, 510), change(-2, -2, 0, -80))));  // one of two
   EXPECT_TRUE(is(change(5, 0, 0, 0), after(old, change(0, 0, 0, -900))));
-  // A new clone is counted, and an old one goes: it takes none of the heads' bytes.
-  EXPECT_TRUE(is(change(5, 0, 0, 510), after(change(6, 1, 0, 510), change(-1, -1, 0, -80))));
-  EXPECT_TRUE(is(change(6, 1, 0, 400), after(change(6, 1, 0, 510), change(0, 0, 0, -110))));  // a head's do go
-  scrubbed = true;
-  EXPECT_TRUE(is(change(5, 0, 0, 430), after(change(6, 1, 0, 510), change(-1, -1, 0, -80))));
-  EXPECT_TRUE(is(old, after(old, change(-1, -1, 0, -80))));  // (an older build was primary meanwhile)
   const auto now = change(9, 3, 1, 700);  // all counted: as it is
   EXPECT_TRUE(is(change(6, 1, 0, 600), after(now, change(-3, -2, -1, -100))));
 }

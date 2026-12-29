@@ -149,13 +149,17 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
     // or not. Damaged: it cannot be read, so there is to be no write.
     eversion_t old_version;
     bool damaged = false;
-    // The change of the PG's statistics (pg_stats.h: what they count).
-    object_stat_sum_t stats() const {
+    // The change of the PG's statistics (pg_stats.h: what they count). all: with clones
+    // and whiteouts. Else what clients see, as older builds counted.
+    object_stat_sum_t stats(bool all = true) const {
       object_stat_sum_t d;
-      d.num_object_clones = clones;
-      d.num_whiteouts = int(stored) - int(whiteout);
+      if (all) {
+        d.num_object_clones = clones;
+        d.num_whiteouts = int(stored) - int(whiteout);
+        d.num_bytes = clone_bytes;
+      }
       d.num_objects = int(exists) - int(existed) + d.num_whiteouts + d.num_object_clones;
-      d.num_bytes = int64_t(new_size) - int64_t(old_size) + clone_bytes;
+      d.num_bytes += int64_t(new_size) - int64_t(old_size);
       d.num_wr = 1;
       d.num_wr_kb = (bytes_written + 1023) >> 10;
       return d;

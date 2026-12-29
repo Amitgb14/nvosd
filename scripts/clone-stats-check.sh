@@ -9,8 +9,8 @@
 #   backfill   the same with more writes than the PG logs hold
 #   scrub      a deep scrub finds nothing to correct; and it counts the omap
 #   trim       the snapshots go, one by one
-#   upgrade    (only with OLD_NVOSD_OSD, a build that counts no clones) clones of the older
-#              build go and never take visible objects from the count; a scrub counts the rest
+#   upgrade    (only with OLD_NVOSD_OSD, a build that counts no clones) until a scrub
+#              only what clients see is counted, whatever clones come and go; the scrub counts all
 #   scripts/clone-stats-check.sh [OLD_NVOSD_OSD]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -50,29 +50,30 @@ is_down() { c osd dump | grep -qE "^osd\.$1 +down"; }
 is_clean() { [[ $(pgs "len(p) == $PGS and all(x['state'] == 'active+clean' for x in p)") == True ]]; }
 wait_clean() { until_ 120 "$1: clean" is_clean; }
 # What is stored: "objects clones bytes", by each object's snapshots. A deleted object with
-# clones is an object, too.
+# clones is an object, too. stored heads: only what clients see, as older builds count.
 stored() {
   timeout 100 podman exec nvosd-mon sh -c "for i in \$(seq $N); do rados -p $POOL listsnaps o\$i --format json 2>/dev/null; echo; done" |
     python3 -I -c '
 import json, sys
 objects = clones = size = 0
+only = sys.argv[1:] == ["heads"]
 for line in sys.stdin:
     if not line.strip(): continue
     of = json.loads(line)["clones"]
-    here = [x for x in of if x["id"] != "head"]
+    here = [x for x in of if x["id"] != "head" and not only]
     clones += len(here)
-    objects += len(here) + 1
+    objects += len([x for x in of if x["id"] == "head"]) if only else len(here) + 1
     size += sum(x["size"] - sum(o["length"] for o in x.get("overlaps", [])) for x in here)
     size += sum(x["size"] for x in of if x["id"] == "head")
-print(objects, clones, size)'
+print(objects, clones, size)' "$@"
 }
 told() { R df --format json | python3 -I -c '
 import json, sys
 p = [x for x in json.load(sys.stdin)["pools"] if x["name"] == sys.argv[1]][0]
 print(p["num_objects"], p["num_object_clones"], sys.argv[2])' $POOL "$(pgs "sum(x['stat_sum']['num_bytes'] for x in p)")"; }
-same() {  # same WHAT: the OSDs report every few seconds
+same() {  # same WHAT [heads]: the OSDs report every few seconds
   local want got end=$((SECONDS + 40))
-  want=$(stored) || fail "$1: listsnaps"
+  want=$(stored "${@:2}") || fail "$1: listsnaps"
   until got=$(told) && [[ $got == "$want" ]]; do
     ((SECONDS < end)) || fail "$1: objects, clones, bytes: stored $want, told $got"
     sleep 1
@@ -191,23 +192,20 @@ if [[ $OLD ]]; then
   unset NVOSD_OSD
   for o in "${OSDS[@]}"; do stop "$o"; start "$o"; done
   wait_clean upgrade
-  # A new clone is counted; the trim of an old one takes nothing of the visible objects then, either.
+  # Until a scrub it goes on counting what clients see: no new clone, and no trim of an old or a new one.
   snap 3; change s3
   sleep 12
-  seen() { pgs "' '.join(str(sum(f(x['stat_sum']) for x in p)) for f in (lambda s: s['num_objects'] - s['num_object_clones'] - s['num_whiteouts'], lambda s: s['num_bytes'], lambda s: s['num_object_clones']))"; }
-  read -r heads bytes clones <<<"$(seen)"
-  ((clones > 0)) || fail "upgrade: no new clone is counted"
-  R rmsnap s1 >/dev/null
-  until_ 60 "upgrade: trim" eval '[[ $(R listsnaps o1 | grep -c "^1") == 0 ]]'
+  same "upgrade, new clones, no scrub yet" heads
+  [[ $(stored) != "$(stored heads)" ]] || fail "upgrade: there are no clones"
+  R rmsnap s1 >/dev/null; R rmsnap s3 >/dev/null
+  until_ 60 "upgrade: trim" eval '[[ $(for i in $(seq $N); do R listsnaps o$i 2>/dev/null; done | awk "\$2 ~ /(^|,)[13](,|\$)/" | wc -l) == 0 ]]'
   sleep 12
-  read -r now left _ <<<"$(seen)"
-  [[ "$now $left" == "$heads $bytes" ]] || fail "upgrade: $heads visible objects and $bytes bytes, and $now and $left after a trim"
-  ok "upgrade: $heads visible objects and $bytes bytes before and after a trim, $clones new clones"
+  same "upgrade, trimmed, no scrub yet" heads
   scrub
   same "upgrade, scrubbed"
   (($(mismatches) > 0)) || fail "upgrade: the scrubs corrected nothing"
   ! c log last 200 | grep -q "stat mismatch" || fail "upgrade: an alarm in the cluster log"
-  R rmsnap s2 >/dev/null; R rmsnap s3 >/dev/null
+  R rmsnap s2 >/dev/null
   until_ 60 "upgrade: the last clones" eval '[[ $(stored) =~ ^[0-9]+\ 0\  ]]'
   same "upgrade, trimmed"
 fi
