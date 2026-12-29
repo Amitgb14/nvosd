@@ -1356,11 +1356,14 @@ TEST_P(QuietPeerTest, IntervalChange) {
     on({0});
     EXPECT_FALSE(the_pg()->held_back());  // at once, not with the next map in which it is active
     says_what_it_has(true);  // (all but nothing: it is not asked for)
-    EXPECT_TRUE(co_await until([&] { return state().find("Active/") != std::string::npos; })) << state();
-    const size_t before = sent();
+    // All that osd.1 is sent is the query of the new interval: no push and no scan, neither at the change
+    // nor when the flag goes. (The query waits until the writes before are committed, and the PG can be
+    // active by then: we answer it before it is sent. Once the PG is clean it is on its way.)
+    EXPECT_TRUE(co_await until([&] { return state().find("Active/Clean") != std::string::npos; })) << state();
+    EXPECT_EQ(sent(), at_start + 1);
     flags(0);
     co_await r.sleep_for(20ms);
-    EXPECT_EQ(sent(), before);
+    EXPECT_EQ(sent(), at_start + 1);
     co_await write(1);
   });
 }

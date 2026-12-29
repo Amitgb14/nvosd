@@ -61,14 +61,17 @@ inline bool room_from_result(int32_t result, uint64_t* bytes) {
 inline constexpr uint64_t kPeerWrite = (4 << 20) + (512 << 10);
 // How full a store of `size` bytes with `pgs` PGs may get, by Store::fullness():
 // past it there is no more than one write from every PG, less the `slack` that
-// it has for commits that nobody can refuse.
+// it has for commits that nobody can refuse. 0: a small store with so many PGs that they
+// need all of it (some 230 for each GiB). It takes no data then, but deletes, peering and
+// what a primary has logged.
 inline double room_end(double failsafe, uint64_t size, uint64_t slack, size_t pgs) {
   double end = std::min(failsafe, 1.0);
   const double most = double(std::max<size_t>(1, pgs) * kPeerWrite), kept = (1 - end) * double(size) + double(slack);
-  // (Not much earlier on a small store with very many PGs: it would hold nothing.)
-  if (most > kept) end -= std::min((most - kept) / double(size), end / 5);
-  return end;
+  if (most > kept) end -= (most - kept) / double(std::max<uint64_t>(1, size));
+  return std::max(end, 0.0);
 }
+// Do its PGs take more than a fifth of the store? Then the OSD says so.
+inline bool room_lost(double end, double failsafe) { return end < 0.8 * std::min(failsafe, 1.0); }
 // The share of one PG. All shares are a quarter of what is left: a PG goes by
 // what it heard last, when there was more, and the others have used theirs since.
 inline uint64_t room_share(double fullness, double failsafe, uint64_t size, uint64_t slack, size_t pgs) {
@@ -120,6 +123,10 @@ class Promises {
   void told_full(const Pg& pg, Time now) {
     if (auto it = told_.find(pg); it != told_.end()) it->second.count(0, now);
   }
+  // The same for all of them.
+  void told_full(Time now) {
+    for (auto& [pg, t] : told_) t.count(0, now);
+  }
   void drop(const Pg& pg) {
     if (auto it = told_.find(pg); it != told_.end()) {
       sum_ -= it->second.bytes;
@@ -141,9 +148,9 @@ class Promises {
   // send one usual write (PeerRoom::check()). By the largest of the last 4 s (5 at most):
   // writes sent by that can still be on their way when a smaller one is told.
   // And one that heard a share long ago and has written nothing since may still send that one
-  // write, until it is told "full". idle_most: so much for all of these at most (as room_end():
-  // or no log would go into a small store with many PGs that is half empty).
-  uint64_t may_come(Time now, uint64_t idle_most) {
+  // write, until it is told "full". idle_most: so much for all of these at most. (Only for
+  // tests: with less a log could take the room of writes that come yet.)
+  uint64_t may_come(Time now, uint64_t idle_most = std::numeric_limits<uint64_t>::max()) {
     sum(now);
     uint64_t n = 0, idle = 0;
     for (auto& [pg, t] : told_) {
