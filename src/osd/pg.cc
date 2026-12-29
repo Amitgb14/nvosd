@@ -554,8 +554,7 @@ std::pair<ghobject_t, bool> PG::do_delete_work(ObjectStore::Transaction& t, ghob
   const auto& pool = ps_.get_pgpool().info;
   hobject_t start = next.hobj.is_min() ? pgid_.pgid.get_hobj_start() : next.hobj;
   hobject_t end = pg_objects_end(pgid_.pgid, pool.get_pg_num());
-  const uint32_t batch = removals_at_once(
-      osd_.store(), std::clamp<uint32_t>(osd_.cct()->_conf->osd_target_transaction_size, 1, kMaxRemovals));
+  const uint32_t batch = std::clamp<uint32_t>(osd_.cct()->_conf->osd_target_transaction_size, 1, kMaxRemovals);
   hobject_t after;
   auto objs = osd_.store().list_range(start, end, batch + 1, &after);
   // A pool's last PG ends at the global maximum: stop at the pool's end.
@@ -579,8 +578,9 @@ std::pair<ghobject_t, bool> PG::do_delete_work(ObjectStore::Transaction& t, ghob
     t.register_on_commit(new LambdaContext([osd, pgid](int) { osd->remove_pg(pgid); }));
     return {ghobject_t(end), false};
   }
-  for (auto& o : objs)
-    if (o != pgmeta_oid_.hobj) t.remove(cid, ghobject_t(o));
+  std::erase(objs, pgmeta_oid_.hobj);
+  objs.resize(osd_.store().removals_that_fit(objs.size()));
+  for (auto& o : objs) t.remove(cid, ghobject_t(o));
   t.register_on_commit(new LambdaContext([osd, pgid, e](int) {
     osd->queue_pg_event(pgid, std::make_shared<PGPeeringEvent>(e, e, PeeringState::DeleteSome()));
   }));
