@@ -1,7 +1,7 @@
 # For cluster.sh: one store, every way to it, every loader, once. Lines "R {json}" are the results (sum.py).
 # A way that fails is named, and the others still run.
 ok=0; : ${THREADS:=1 8 32} ${DEV:=cuda:0} ${MODEL:=$(basename $MODEL_DIR)}
-export AWS_ACCESS_KEY_ID=testkey AWS_SECRET_ACCESS_KEY=testsecret AWS_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true AWS_ENDPOINT_URL=http://127.0.0.1:$RGWPORT RUNAI_STREAMER_S3_ENDPOINT=http://127.0.0.1:$RGWPORT RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING=0
+export AWS_ACCESS_KEY_ID=$S3KEY AWS_SECRET_ACCESS_KEY=testsecret AWS_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true AWS_ENDPOINT_URL=http://127.0.0.1:$RGWPORT RUNAI_STREAMER_S3_ENDPOINT=http://127.0.0.1:$RGWPORT RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING=0
 SRC=($MODEL_DIR/*.safetensors); N=(); for f in "${SRC[@]}"; do N+=($(basename $f)); done
 L() { WATCH="osd:$(osd_pid) $W" bg timeout -k 10 200 $PY $H/load.py "$@" 2>$B/err >$B/out || { ok=1; say "FAILED: $STORE $MODEL $path $*"; grep -E "Error|error" $B/err | tail -3 | cut -c1-300; return; }
   echo "R $(tail -1 $B/out | sed "s/^{/{\"store\": \"$LABEL\", \"model\": \"$MODEL\", \"path\": \"$path\", \"turn\": ${TURN:-0}, /")"; }
@@ -12,7 +12,7 @@ fsrun() { end_fuse && restart && $1 || return 1; W="fuse:$(fuse_pid $2)"; L $3 $
 s3_way() { rgw_up >$B/rgw_up.log 2>&1 || { tail -2 $B/rgw_up.log; return 1; }; W="rgw:$(podman inspect -f '{{.State.Pid}}' $n-rgw)"
   s3_put m "${SRC[@]}" && src_cold || return 1; say "s3: written"
   local t; for t in $THREADS; do restart || return 1; L runai $t $DEV "${N[@]/#/s3://model-m/}"; done; }
-s3_off() { local f; for f in "${N[@]}"; do s3 -X DELETE http://127.0.0.1:$RGWPORT/model-m/$f; done; A gc process --include-all; rm_ours $n-rgw; [[ $1 == 0 ]] && empty m.data || c osd pool rm m.data m.data --yes-i-really-really-mean-it; } >/dev/null 2>&1
+s3_off() { local f; ! rgw_runs || for f in "${N[@]}"; do s3 -X DELETE http://127.0.0.1:$RGWPORT/model-m/$f; done; A gc process --include-all; rm_ours $n-rgw; [[ $1 == 0 ]] && empty m.data || c osd pool rm m.data m.data --yes-i-really-really-mean-it; } >/dev/null 2>&1
 cephfs_way() { fs_up && fs_mount || return 1
   local i t; for i in "${!SRC[@]}"; do dd if="${SRC[i]}" of=$B/mnt/${N[i]} bs=8M status=none conv=fsync || return 1; done; src_cold || return 1; say "cephfs: written"
   fsrun fs_mount ceph-fuse vllm 1 || return 1; for t in $THREADS; do fsrun fs_mount ceph-fuse runai $t || return 1; done; fsrun fs_mount ceph-fuse read 32; }

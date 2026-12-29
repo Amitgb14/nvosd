@@ -33,12 +33,15 @@ end_fuse() { local s i p m ms=($B/mnt); for p in $(fuse_pids); do ms+=($(tr '\0'
   for s in 0 TERM KILL; do p=$(fuse_pids); [[ $p ]] || break; kill -$s $p 2>/dev/null; for i in $(seq 50); do [[ $(fuse_pids) ]] || break; sleep 0.2; done; done
   for m in "${ms[@]}"; do ! mounted $m || fusermount3 -uz $m; done; [[ -z $(fuse_pids) ]]; }
 ct() { local name=$1; shift; rm_ours $n-$name; podman run -d --name $n-$name --label $n=1 --net=host -v $D/etc:/etc/ceph:z --entrypoint "$1" $IMG "${@:2}" >/dev/null; }
-down() { local p i; end_fuse || echo "a FUSE program does not end: $(fuse_pids)"
+down() { local p i; rm_client; end_fuse || echo "a FUSE program does not end: $(fuse_pids)"
   for p in build/osd*.pid; do [[ -f $p ]] || continue; i=${p#build/osd} i=${i%.pid}; if our_osd $(<$p) $i; then $tc nvosd-stop $i; else rm -f $p; fi; done
   rm_ours $n-rgw $n-mds; $tc down; $tc purge; }
-# bg CMD...: runs it so that a signal is acted on at once, and not when it has ended; cleanup ends it.
-bg() { "$@" & wait $!; }
-end_jobs() { local j; j=$(jobs -p); [[ -z $j ]] || { kill $j; wait $j; } 2>/dev/null; }
+# bg PROGRAM...: runs it so that a signal is acted on at once, and not when it has ended; cleanup ends it.
+bg() { ( close_fds; exec "$@" ) & wait $!; }
+# rbd and fio in a container (rbd_c). As its process 1 rbd ignores TERM, and without its OSD it waits for ever: removed by
+# name, before the OSDs stop. Twice, as podman may just be about to make it.
+rm_client() { ! ours $n-client || podman rm -f -t 0 $n-client >/dev/null; }
+end_jobs() { local j; j=$(jobs -p); [[ -z $j ]] || kill $j; rm_client; [[ -z $j ]] || wait $j; rm_client; } 2>/dev/null
 cleanup() { trap '' INT TERM HUP; trap - EXIT; end_jobs; mkdir -p $B/logs; for x in rgw mds osd${id:-9}; do podman logs --tail 3000 $n-$x >$B/logs/$x.log 2>&1; done; cp build/osd*.log $B/logs/; [[ $rc == 0 ]] || c -s >$B/logs/status 2>&1; down >$B/logs/down 2>&1; }
 # What a run before this one left, after a crash.
 mkdir -p $B/logs; [[ ! -e build/cluster && -z $(fuse_pids) ]] || down >$B/logs/down-before 2>&1; [[ ! -e build/cluster ]] || { echo "cannot take away the cluster in $D: $(tail -3 $B/logs/down-before)"; exit 1; }
@@ -59,6 +62,8 @@ pool() { c osd pool create $1 ${4:-32} ${4:-32} replicated $2 --autoscale-mode=o
 restart() { if [[ $STORE == nvosd ]]; then $tc nvosd-stop $id; $tc nvosd-start $id ${OSDARGS:-}; else podman stop -t 60 $n-osd$id; $tc bluestore-start $id nosync; fi >/dev/null 2>&1 || return 1
   for _ in $(seq 60); do c pg stat 2>/dev/null | grep -qE '^([0-9]+) pgs: \1 active\+clean;' && return 0; sleep 0.3; done; return 1; }
 osd_pid() { [[ $STORE == nvosd ]] && cat build/osd$id.pid || podman inspect -f '{{.State.Pid}}' $n-osd$id; }
+S3KEY=$n-$RANDOM$RANDOM$RANDOM   # of this run only: no other gateway takes it
+rgw_runs() { [[ $(podman container inspect -f '{{.State.Running}}' $n-rgw 2>/dev/null) == true ]]; }
 A() { podman exec -i $n-mon radosgw-admin "$@"; }
 rgw_up() { pool .rgw.root ${RGWMETA:-meta} rgw 8; pool m.index meta rgw 8; pool m.data data rgw; pool m.extra meta rgw 8; pool all.index data rgw 8; pool all.data data rgw; pool all.extra data rgw 8
   c auth get-or-create client.rgw.a mon 'allow rw' osd 'allow rwx' >$D/etc/ceph.client.rgw.a.keyring; chmod 644 $D/etc/ceph.client.rgw.a.keyring
@@ -66,10 +71,11 @@ rgw_up() { pool .rgw.root ${RGWMETA:-meta} rgw 8; pool m.index meta rgw 8; pool 
   for r in m all; do A zonegroup placement add --rgw-zonegroup=m --placement-id=$r
     A zone placement add --rgw-zone=m --placement-id=$r --data-pool=$r.data --index-pool=$r.index --data-extra-pool=$r.extra || return 1; done
   A period update --commit || return 1
-  A user create --uid=u --display-name=u --access-key=testkey --secret-key=testsecret || return 1
+  A user create --uid=u --display-name=u --access-key=$S3KEY --secret-key=testsecret || return 1
+  ! curl -s -o /dev/null http://127.0.0.1:$RGWPORT || { echo "port $RGWPORT is in use: set RGWPORT"; return 1; }
   ct rgw radosgw -f -n client.rgw.a --rgw-realm=m --rgw-zonegroup=m --rgw-zone=m --keyring=/etc/ceph/ceph.client.rgw.a.keyring --rgw-max-put-size=$((100 << 30)) --rgw-frontends="beast endpoint=127.0.0.1:$RGWPORT" --default-log-to-stderr=true --default-log-to-file=false || return 1
-  for _ in $(seq 40); do curl -s -o /dev/null http://127.0.0.1:$RGWPORT && return 0; sleep 1; done; return 1; }
-s3() { curl -sS --fail-with-body --aws-sigv4 aws:amz:us-east-1:s3 --user testkey:testsecret "$@"; }
+  for _ in $(seq 40); do rgw_runs || { echo "radosgw has ended"; return 1; }; curl -s -o /dev/null http://127.0.0.1:$RGWPORT && { rgw_runs; return; }; sleep 1; done; return 1; }
+s3() { curl -sS --fail-with-body --aws-sigv4 aws:amz:us-east-1:s3 --user $S3KEY:testsecret "$@"; }
 s3_put() { # s3_put m|all FILE... (all: the index is on the measured store too)
   local r=$1 f; shift; s3 -X PUT http://127.0.0.1:$RGWPORT/model-$r -d "<CreateBucketConfiguration><LocationConstraint>m:$r</LocationConstraint></CreateBucketConfiguration>" || return 1
   for f; do s3 -T $(readlink -f $f) -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" http://127.0.0.1:$RGWPORT/model-$r/$(basename $f) || return 1; done; }
@@ -81,7 +87,7 @@ F() { ( close_fds; unset PYTHONPATH; export LD_LIBRARY_PATH=$B/fuse; exec timeou
 fs_mount() { mkdir -p $B/mnt; F ceph-fuse -n client.admin --fuse_allow_other=false >$B/fuse.log 2>&1; mountpoint -q $B/mnt || { say "ceph-fuse FAILED"; tail -5 $B/fuse.log; return 1; }; }
 rbd_mount() { mkdir -p $B/mnt; F rbd-fuse >$B/fuse.log 2>&1; mountpoint -q $B/mnt || { say "rbd-fuse FAILED"; tail -5 $B/fuse.log; return 1; }; }
 fuse_pid() { pgrep -f "^$B/fuse/$1 .*$B/mnt" | tail -1; }
-rbd_c() { podman run --rm --net=host --security-opt label=disable -v $D/etc:/etc/ceph -v $(dirname $1):/m:ro --entrypoint "$2" ${IMG2:-$IMG} "${@:3}"; }
+rbd_c() { rm_client; bg podman run --rm --name $n-client --label $n=1 --net=host --security-opt label=disable -v $D/etc:/etc/ceph -v $(dirname $1):/m:ro --entrypoint "$2" ${IMG2:-$IMG} "${@:3}"; }
 # fio_read IMAGE DEPTH SIZE: reads it from the start, 4 MiB each; fio's JSON is in $B/fio.json.
 fio_read() { IMG2=$FIO_IMG rbd_c $B/x fio --name=r --ioengine=rbd --clientname=admin --pool=rbd --rbdname=$1 --rw=read --bs=4M --iodepth=$2 --size=$3 --output-format=json >$B/fio.json 2>$B/fio.err &&
   python3 -I -c 'import json,sys; s=sys.stdin.read(); j=json.loads(s[s.index("{"):])["jobs"][0]; sys.exit(j["error"] or not j["read"]["io_bytes"])' <$B/fio.json 2>/dev/null && return 0

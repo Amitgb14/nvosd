@@ -14,6 +14,7 @@ H=$(cd "$(dirname "$0")" && pwd); . $H/env.sh; export PY=${PY:-python3} DEV=${DE
 [[ $PY != */* || $PY == /* ]] || PY=$PWD/$PY   # (the link itself: a venv's Python is one)
 read -ra S <<<"${STORES:-nvosd nvosd-no-poll bluestore}"; read -ra T <<<"${THREADS:-1 8 32}"
 no() { echo "$*" >&2; exit 2; }
+lock_work run.lock   # for the whole run: between two clusters, too
 # All that can be seen before the first turn.
 command -v $PY >/dev/null || no "no Python $PY"
 for m in "$1" ${LOCAL:-}; do compgen -G "$m/*.safetensors" >/dev/null || no "no safetensors in $m"; done

@@ -49,7 +49,7 @@ them can be the order. (`run.sh` changes it with each turn now.)
 
 "Plain reads" go to memory and not to the GPU. librbd reads the first 3.5 GB of the first file, 4 MiB each.
 
-- Behind BlueStore: librbd with 1 and 32 reads at once, CephFS with 32. The ticket for it is named in #155.
+- Behind BlueStore: librbd with 1 and 32 reads at once, CephFS with 32. See #181.
 - Ahead: librbd with 8, and vLLM's own loader through CephFS.
 - `--no-poll` against nvosd as it is: no difference shown, but for S3 with 8 (+1 %), S3 with 32 (-3 %), CephFS with 32 (+3 %), RBD, `rbd-fuse` with 1 (-3 %), RBD, librbd with 32 (-3 %).
 
@@ -176,8 +176,9 @@ write. It was not tried here.
   which the kernel zeroes. The first read of the image gave 4.16 GB/s, the second 4.78 (one run). Shown, by hand: with the cache
   off, 4,500 to 7,600 page faults for each core instead of 122,000 to 161,000. Not known well: how much speed that costs.
 - **Polling**: CPU, not time (above).
-- **librbd with 1 and 32 reads at once**, 9 to 12 % behind BlueStore, and **CephFS with 32**, 5 to 9 %: the core that
-  has the client's connection is the limit with 32; first results are in the ticket for it, named in #155.
+- **librbd with 1 and 32 reads at once**, 9 to 12 % behind BlueStore, and **CephFS with 32**, 5 to 9 %
+  (#181). For librbd with 32, trials on a busy machine point to the core that has the client's connection. With 1 the cause is
+  not known, and CephFS was not looked at.
 
 ## What was not possible, and what this does not show
 

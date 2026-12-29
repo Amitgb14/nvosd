@@ -35,7 +35,7 @@ case $cmd in
       case $1 in
         -d) detach=1 ;;
         --name) name=$2; shift ;;
-        -v) [[ $2 == *:/etc/ceph:z ]] && etc=${2%:/etc/ceph:z}; shift ;;
+        -v) [[ $2 =~ ^(.*):/etc/ceph(:z)?$ ]] && etc=${BASH_REMATCH[1]}; shift ;;
         --entrypoint) entry=$2; shift ;;
         --create-keyring) echo "key" >"$NVOSD_CLUSTER/etc/$(basename "$2")"; shift ;;
       esac
@@ -44,6 +44,13 @@ case $cmd in
     if [[ $entry == fio ]]; then
       [[ -f $ST/fio_fails ]] && { echo "fio: engine rbd not loadable" >&2; exit 1; }
       echo '{"jobs": [{"error": 0, "read": {"io_bytes": 4096, "bw_bytes": 1e9, "runtime": 1000, "clat_ns": {"mean": 1}}}]}'
+    fi
+    if [[ $entry == rbd && -f $ST/import_hangs ]]; then  # its OSD is gone, and it ignores signals, as process 1 does
+      trap '' TERM INT HUP
+      [[ $name ]] && { echo "$etc" >"$ST/etc/$name"; echo running >"$ST/ctr/$name"; }
+      touch "$ST/importing"
+      for _ in $(seq 2000); do [[ $name && ! -f $ST/ctr/$name ]] && break; /usr/bin/sleep 0.02; done
+      exit 137
     fi
     [[ $detach ]] || exit 0
     [[ -f $ST/ctr/$name ]] && { echo "name in use" >&2; exit 125; }
@@ -177,6 +184,9 @@ while True:
 STUB
 cat >"$top/bin/curl" <<'STUB'
 #!/bin/bash
+# ST/port_taken: someone else's gateway answers. After ours was started something answers, too, if it runs or not.
+echo "curl $*" >>"$ST/curls"
+[[ $* == "-s -o /dev/null "* ]] && { [[ -f $ST/port_taken || -f $ST/ctr/nvload-rgw ]]; exit; }
 [[ ! -f $ST/curl_fails ]]
 STUB
 cat >"$top/bin/fuse" <<'STUB'
@@ -832,6 +842,12 @@ t_model_load_same_checkout_twice() {
   exec 7>"$W/lock"; flock 7; ml "$C/cluster.sh" nvosd "$ST/file"; exec 7>&-
   expect 97 "while a run goes on"; says "another run"
   [[ -e $W/lane/build/cluster && ! -s $ST/calls ]] || no "touched the run that goes on"
+  local s
+  for s in run.sh prepare.sh; do
+    exec 7>"$W/run.lock"; flock 7; ml "$C/$s" "$ST/3B"; exec 7>&-
+    expect 97 "$s while a run goes on"; says "another run"
+    [[ ! -e $W/results && -e $W/fuse/rbd-fuse ]] || no "$s did something"
+  done
 }
 t_model_load_after_a_crash() {  # old pid files: one of someone else's process, one of our OSD
   ml_setup; local D=$W/lane/build/cluster mine other
@@ -921,6 +937,24 @@ t_model_load_a_way_fails() {  # the others go on, each failure is named
   ml "$C/cluster.sh" nvosd "$C/turn.sh"; expect 1 "S3 and FUSE fail"; ml_clean "S3 and FUSE fail"
   for l in "FAILED: nvosd 3B s3" "FAILED: nvosd 3B cephfs" "FAILED: nvosd 3B rbd" '"path": "librbd"'; do says "$l"; done
   touch "$ST/fio_fails"; ml "$C/cluster.sh" nvosd "$C/turn.sh"; expect 1 "fio fails"; says "FAILED: fio.*engine rbd not loadable"
+}
+t_model_load_stopped_in_an_import() {  # in the turn and in extra.sh; a signal to the script alone, or to all
+  local f to
+  ml_setup; sed -i -E 's/^way (s3|cephfs) .*//' "$C/turn.sh"; touch "$ST/import_hangs"
+  for f in turn.sh extra.sh; do for to in "" -; do
+    rm -f "$ST/importing"; ml "$C/cluster.sh" nvosd "$C/$f" & ml_signalled TERM "$to" "$ST/importing" 10; ml_clean "$f, TERM $to"
+  done; done
+  rm -f "$ST/importing"; EXTRA=0 LIMIT=3 STORES=nvosd TURNS=1 ml "$C/run.sh" "$ST/3B"; ml_clean "the time limit"
+  [[ -e $ST/importing ]] || no "the time limit did not come in the import"
+}
+t_model_load_another_gateway() {  # answers at our port: nothing may be written to it, or deleted there
+  ml_setup; touch "$ST/port_taken"; sed -i -E '/^way cephfs |^if way rbd /d' "$C/turn.sh"
+  ml "$C/cluster.sh" nvosd "$C/turn.sh"; says "port 23180 is in use"; says "FAILED: nvosd 3B s3"
+  rm "$ST/port_taken"; echo nvload-rgw >"$ST/dies"  # ours cannot bind and exits
+  ml "$C/cluster.sh" nvosd "$C/turn.sh"; says "radosgw has ended"
+  ! grep -E -- "PUT|DELETE|-T " "$ST/curls" || no "wrote to another gateway: $(grep -cE -- "PUT|DELETE|-T " "$ST/curls") calls"
+  rm "$ST/dies"; ml "$C/cluster.sh" nvosd "$C/turn.sh"; grep -q -- "-X DELETE" "$ST/curls" || no "ours: nothing written"
+  ! grep -q testkey "$ST/curls" || no "a key that every run has"
 }
 t_model_load_librbd_size() {  # whole 4 MiB, 3300 MiB at most, and not past the end of the file
   ml_setup; local z; sed -i -E 's/^way (s3|cephfs) .*//; s/way rbd rbd_way;//' "$C/turn.sh"

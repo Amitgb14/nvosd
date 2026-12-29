@@ -5,10 +5,9 @@
 # Needs podman, fuse3 with its headers, and Ceph as scripts/build-ceph.sh builds it (CEPH_BUILD, by default build/ceph).
 # The loaders are not installed here. $PY must have vllm, runai-model-streamer with its s3 part, and fastsafetensors.
 set -euo pipefail
-H=$(cd "$(dirname "$0")" && pwd); . "$H/env.sh"
+H=$(cd "$(dirname "$0")" && pwd); . "$H/env.sh"; lock_work run.lock; lock_work
 CB=$(readlink -f "${CEPH_BUILD:-$R/build/ceph}") L=$WORK/fuse
 C=$(sed -n "s/^CMAKE_HOME_DIRECTORY:INTERNAL=//p" $CB/CMakeCache.txt)   # its source
-lock_work
 # From another IMG, nothing of the one before may stay. (But it must be ours: $WORK can be any directory.)
 for d in "fuse ceph-fuse" "classes libcls_rbd.so"; do read -r d f <<<"$d"
   [[ ! -e $WORK/$d || -e $WORK/$d/$f || -z $(ls -A $WORK/$d) ]] || { echo "$WORK/$d is not from prepare.sh: nothing done"; exit 2; }; done
