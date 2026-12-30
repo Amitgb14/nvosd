@@ -486,7 +486,8 @@ thousand.
   transactions, so such an OSD starts again, reports itself full and can be
   emptied.
 - **No way back** to a build from before format 8 once a newer one has opened
-  the store.
+  the store. From format 9 to 8 there is one: `nvosd-store DIR/block to-format-8`
+  with the OSD stopped, as the last command (`docs/DESIGN.md`, "The index as built").
 - **One shard per OSD in a cluster** (step 3): an OSD uses one core for
   its store; several need cross-shard commits.
 - **EC overwrites** are refused by the monitor for any store but

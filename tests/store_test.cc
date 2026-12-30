@@ -4275,7 +4275,7 @@ TEST_F(StoreCopiesTest, OlderStoresHaveNoCopies) {
     std::string name;
     unsigned shards;
   };
-  for (auto& o : {Old{"store-v1", 1}, Old{"store-v4", 1}, Old{"store-v5", 1}, Old{"store-v7", 1},
+  for (auto& o : {Old{"store-v1", 1}, Old{"store-v4", 1}, Old{"store-v5", 1}, Old{"store-v6", 1}, Old{"store-v7", 1},
                   Old{"store-v8", 1}, Old{"store-v8-shards", 2}}) {
     SCOPED_TRACE(o.name);
     ASSERT_EQ(system(("xz -dc " NVOSD_TEST_DATA "/" + o.name + ".img.xz > " + path).c_str()), 0);
