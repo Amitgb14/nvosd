@@ -1850,7 +1850,7 @@ void Osd::txn_done(PgTxn& t, int r) {
   finished();
 }
 
-LogWait Osd::log_wait(spg_t pgid, std::optional<store::Need>* need) {
+LogWait Osd::log_wait(spg_t pgid, std::optional<LogNeed>* need) {
   LogWait w;
   w.limit = cfg_.log_wait;
   w.need = need;
@@ -1884,11 +1884,12 @@ LogWait Osd::log_wait(spg_t pgid, std::optional<store::Need>* need) {
 }
 
 // need: of the log. None: that is in, and removals that belong to it are left.
-rt::Task<void> Osd::stop_short(spg_t pgid, std::optional<store::Need> need) {
+rt::Task<void> Osd::stop_short(spg_t pgid, std::optional<LogNeed> need) {
   std::cerr << "pg " + stringify(pgid) + (need ? ": still no room for its PG log" : ": still no room to remove what its PG log has as removed") +
                    ": this OSD stops, so that the PG's others go on without it" +
                    (need ? ". It does not boot again before there is room\n" : ". The next start goes on with that\n") << std::flush;
   int r = 0;
+  if (auto it = had_room_.find(pgid); need && it != had_room_.end()) need->more_than(it->second);
   if (need) r = co_await note_short(*store_, pgid, *need);
   if (r < 0)
     std::cerr << "pg " + stringify(pgid) + ": cannot note that in the store: " + cpp_strerror(r) + "\n" << std::flush;
@@ -1962,7 +1963,7 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
   const bool large = bound > store_->max_record(), log = is_log(bound, peering);
   if (large) job->bytes = bound;
   const bool removal = txn.only_removes() && pg.ps().is_deleting();
-  auto commit = [this, pgid, large, log, removal, meta = pg.pgmeta_oid(), job]() -> rt::Task<void> {
+  auto commit = [this, pgid, bound, large, log, removal, meta = pg.pgmeta_oid(), job]() -> rt::Task<void> {
     auto t0 = ceph::mono_clock::now();
     int r;
     if (large || log) {
@@ -1974,7 +1975,7 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
                            " MiB, written in several transactions\n" << std::flush;
       };
       if (log) {
-        std::optional<store::Need> takes;
+        std::optional<LogNeed> takes;
         r = co_await pg_commits_.commit_log(*store_, pgid, std::move(job->txn), how, log_wait(pgid, &takes));
         if (r == -ENOSPC) {
           co_await stop_short(pgid, takes);
@@ -1984,6 +1985,7 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
       } else {
         r = co_await pg_commits_.commit_large(*store_, pgid, std::move(job->txn), how);
       }
+      if (r == 0 && log && bound >= kLargeLog) had_room_.erase(pgid);  // it is in: a later one goes by its own size
       if (r == 0 && several) std::cout << "pg " + stringify(pgid) + ": the PG log in several transactions: done\n" << std::flush;
     } else if (removal) {
       r = co_await remove_from_full(pgid, std::move(job->txn));
@@ -2016,11 +2018,12 @@ rt::Task<void> Osd::room_loop() {
     std::cerr << "osd." + me + " stays down: it stopped as its store had no room for the PG log of " + pgs +
                      ", and has none yet. It boots once there is, or if it is out and noin is set for it (ceph osd add-noin " +
                      me + "): then its PGs are removed; or, for one start, with --boot-without-room\n" << std::flush;
-  while (!stopping_ && need && !store_->has_room(*need)) {
+  while (!stopping_ && need && !need->fits(*store_)) {
     co_await reactor_.sleep_for(std::chrono::seconds(1));
     if (!stopping_) need = co_await noted_short(*store_, &now);
   }
   if (stopping_) co_return;
+  if (need) had_room_ = std::move(need->logs);
   if (store_->lookup(short_note_oid()))
     if (int r = co_await forget_short(*store_); r < 0 && r != -ESHUTDOWN)
       std::cerr << "cannot remove the note that there was no room: " + cpp_strerror(r) + "\n" << std::flush;
@@ -2164,6 +2167,9 @@ void Osd::update_client_limits() {
   if (shard_ == 0) sh_.client_budget.set_caps(messages, bytes);
   net::ClientLimits l;
   l.budget = &sh_.client_budget;
+  l.say_too_long = &sh_.say_too_long;
+  l.say_peer_too_long = &sh_.say_peer_too_long;
+  l.message = longest_message(WriteLimits(cct_->_conf).message, bytes);
   l.all_queued = bytes ? std::max<uint64_t>(1, bytes / sh_.nshards) : 0;
   server_->set_client_limits(l);
 }
