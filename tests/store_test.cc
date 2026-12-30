@@ -24,9 +24,11 @@
 #include <thread>
 #include <vector>
 
+#include "common/deleter.h"
 #include "rt/aligned.h"
 #include "rt/reactor.h"
 #include "store/btree.h"
+#include "store/ceph_txn.h"
 #include "store/store.h"
 
 using namespace nvosd;
@@ -52,6 +54,23 @@ ceph::bufferlist bl(const std::string& s) {
   return b;
 }
 std::string str(const ceph::bufferlist& b) { return b.to_str(); }
+// In one buffer, `skew` bytes after the start of a page.
+ceph::bufferlist paged(const std::string& s, size_t skew = 0) {
+  ceph::bufferptr p = ceph::buffer::create_page_aligned(skew + s.size());
+  std::memcpy(p.c_str() + skew, s.data(), s.size());
+  p.set_offset(skew);
+  p.set_length(s.size());
+  ceph::bufferlist b;
+  b.push_back(std::move(p));
+  return b;
+}
+// Bytes that differ from block to block.
+std::string pattern(size_t n, uint32_t seed) {
+  std::mt19937 rng(seed);
+  std::string s(n, '\0');
+  for (auto& c : s) c = char(rng());
+  return s;
+}
 
 class StoreTest : public ::testing::Test {
  protected:
@@ -593,11 +612,20 @@ TEST_F(StoreTest, LargeWriteIntoFragmentedSpace) {
       EXPECT_EQ(co_await s->commit(std::move(w)), 0);
       EXPECT_GE(s->stats().split_writes, 1u);
       EXPECT_EQ(co_await read_all(*s, obj("big")), big);
+      // Each piece from the caller's buffer.
+      const uint64_t split = s->stats().split_writes, direct = store::g_commit_prof.direct_bytes;
+      Txn p;
+      p.write(obj("paged"), 0, paged(big));
+      EXPECT_EQ(co_await s->commit(std::move(p)), 0);
+      EXPECT_GT(s->stats().split_writes, split);
+      EXPECT_EQ(store::g_commit_prof.direct_bytes - direct, big.size());
+      EXPECT_EQ(co_await read_all(*s, obj("paged")), big);
       // crash: no close
     }
     {
       auto s = co_await open();  // replays the pieces
       EXPECT_EQ(co_await read_all(*s, obj("big")), big);
+      EXPECT_EQ(co_await read_all(*s, obj("paged")), big);
       EXPECT_EQ(co_await read_all(*s, obj("f1")), std::string(4096, 'x'));
       co_await s->close();
     }
@@ -883,6 +911,330 @@ TEST_F(StoreTest, AnyPartOfASharedRecordIsAllOrNothing) {
       co_await fsck_clean(*s);
     });
   }
+}
+
+// Whole blocks that lie aligned in one buffer go to the disk from there (#105);
+// everything else from a copy. Either way the same is read back.
+TEST_F(StoreTest, WholeAlignedBlocksAreNotCopied) {
+  constexpr size_t kB = 4096;
+  struct Case {
+    std::string name;
+    std::string want;
+    ceph::bufferlist data;
+    bool direct;
+  };
+  std::vector<Case> cases;
+  auto add = [&](std::string name, size_t n, auto make, bool direct) {
+    auto d = pattern(n, cases.size());
+    cases.push_back({std::move(name), d, make(d), direct});
+  };
+  auto at = [](size_t skew) { return [skew](const std::string& d) { return paged(d, skew); }; };
+  auto parts = [](size_t first) {
+    return [first](const std::string& d) {
+      auto b = paged(d.substr(0, first));
+      b.claim_append(*std::make_unique<ceph::bufferlist>(paged(d.substr(first))));
+      return b;
+    };
+  };
+  add("a block", kB, at(0), true);
+  add("one byte less", kB - 1, at(0), false);
+  add("one byte more", kB + 1, at(0), false);
+  add("three blocks", 3 * kB, at(0), true);
+  add("1 MiB", 1 << 20, at(0), true);
+  add("1 MiB and a byte", (1 << 20) + 1, at(0), false);
+  add("a byte off", 2 * kB, at(1), false);
+  add("a sector off", 2 * kB, at(512), false);
+  add("a page off", 2 * kB, at(kB), true);
+  add("two buffers", 4 * kB, parts(2 * kB), false);
+  add("two buffers, cut inside a block", 2 * kB, parts(100), false);
+  add("in the middle of a larger buffer", 2 * kB, [](const std::string& d) {
+    ceph::bufferlist b;
+    b.substr_of(paged(std::string(kB, 'x') + d + std::string(kB, 'y')), kB, d.size());
+    return b;
+  }, true);
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    for (auto& c : cases) {
+      store::g_commit_prof = store::CommitProf();
+      Txn t;
+      t.write(obj(c.name), 0, c.data);
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0) << c.name;
+      EXPECT_EQ(store::g_commit_prof.direct_bytes, c.direct ? c.want.size() : 0) << c.name;
+      EXPECT_EQ(store::g_commit_prof.copied_bytes, c.direct ? 0 : c.want.size()) << c.name;
+      EXPECT_TRUE(co_await read_all(*s, obj(c.name)) == c.want) << c.name;
+    }
+    // At an offset that is no block's, one buffer for two objects, a clone.
+    store::g_commit_prof = store::CommitProf();
+    const auto d = pattern(8 * kB, 77);
+    auto shared = paged(d);
+    Txn t;
+    t.write(obj("off"), 10, shared);
+    t.write(obj("same"), 0, shared);
+    t.clone(obj("same"), obj("clone"));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    EXPECT_EQ(store::g_commit_prof.direct_bytes, 2 * d.size());
+    // crash: no close
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    for (auto& c : cases) EXPECT_TRUE(co_await read_all(*s, obj(c.name)) == c.want) << c.name;
+    const auto d = pattern(8 * kB, 77);
+    EXPECT_TRUE(co_await read_all(*s, obj("off")) == std::string(10, '\0') + d);
+    EXPECT_TRUE(co_await read_all(*s, obj("same")) == d);
+    EXPECT_TRUE(co_await read_all(*s, obj("clone")) == d);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// Small writes that go in the log record are part of one buffer there.
+TEST_F(StoreTest, InlineWritesAreCopiedThoughAligned) {
+  opts.inline_max = 8192;
+  const auto d = pattern(8192, 1), e = pattern(12288, 2);
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    store::g_commit_prof = store::CommitProf();
+    Txn t;
+    t.write(obj("inline"), 0, paged(d));
+    t.write(obj("blocks"), 0, paged(e));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    EXPECT_EQ(store::g_commit_prof.copied_bytes, d.size());
+    EXPECT_EQ(store::g_commit_prof.direct_bytes, e.size());
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_TRUE(co_await read_all(*s, obj("inline")) == d);
+    EXPECT_TRUE(co_await read_all(*s, obj("blocks")) == e);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// The caller may drop its buffer at once (a client that disconnects, a PG that
+// goes): the store keeps it until the write has ended, well or not, and no longer.
+TEST_F(StoreTest, CallersBufferIsKeptUntilItIsWritten) {
+  for (bool fails : {false, true}) {
+    const auto d = pattern(256 << 10, 5);
+    bool held = false;
+    int writes = 0, freed = 0;
+    auto mem = std::make_unique<rt::AlignedBuf>(d.size());
+    std::memcpy(mem->data(), d.data(), d.size());
+    opts.cut_write = nullptr;
+    run([&]() -> rt::Task<void> {
+      EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+      opts.cut_write = [&](StoreOptions::Write what, uint64_t len) -> uint64_t {
+        if (what != StoreOptions::Write::kCommit) return StoreOptions::kInFlight - 1;
+        if (len) ++writes;
+        return held ? StoreOptions::kInFlight : StoreOptions::kInFlight - 1;
+      };
+      auto s = co_await open();
+      held = true;
+      int rc = 1;
+      rt::spawn_fn([&]() -> rt::Task<void> {
+        Txn t;
+        {
+          ceph::bufferlist b;
+          b.push_back(ceph::bufferptr(ceph::buffer::claim_buffer(d.size(), mem->data(), make_deleter([&] {
+            ++freed;
+            std::memset(mem->data(), 0xdb, mem->size());  // as if it were used again
+          }))));
+          t.write(obj("a"), 0, std::move(b));
+        }
+        rc = co_await s->commit(std::move(t));
+      });
+      auto& r = rt::Reactor::current();
+      while (!writes) co_await r.sleep_for(std::chrono::milliseconds(1));
+      co_await r.sleep_for(std::chrono::milliseconds(20));
+      EXPECT_EQ(freed, 0);
+      EXPECT_EQ(rc, 1);
+      rlimit old;
+      getrlimit(RLIMIT_FSIZE, &old);
+      auto sig = signal(SIGXFSZ, SIG_IGN);
+      if (fails) {
+        rlimit none{0, old.rlim_max};
+        setrlimit(RLIMIT_FSIZE, &none);
+      }
+      held = false;
+      while (rc == 1 || !freed) co_await r.sleep_for(std::chrono::milliseconds(1));
+      setrlimit(RLIMIT_FSIZE, &old);
+      signal(SIGXFSZ, sig);
+      EXPECT_EQ(rc, fails ? -EIO : 0);
+      EXPECT_EQ(freed, 1);
+      if (!fails) EXPECT_TRUE(co_await read_all(*s, obj("a")) == d);
+      co_await s->close();
+    });
+    opts.cut_write = nullptr;
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      if (fails) EXPECT_EQ(s->lookup(obj("a")), nullptr);
+      else EXPECT_TRUE(co_await read_all(*s, obj("a")) == d);
+      co_await fsck_clean(*s);
+      co_await s->close();
+    });
+  }
+}
+
+// When another commit's write fails, all that wait return at once, though their own
+// data may be on its way still: the buffer stays until that has ended.
+TEST_F(StoreTest, CallersBufferOutlivesACommitThatFailedEarly) {
+  const auto d = pattern(256 << 10, 6);
+  rt::AlignedBuf mem(d.size());
+  std::memcpy(mem.data(), d.data(), d.size());
+  bool held = true, seen = false;
+  int freed = 0;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    opts.cut_write = [&](StoreOptions::Write what, uint64_t len) -> uint64_t {
+      constexpr uint64_t kAll = StoreOptions::kInFlight - 1;
+      if (what != StoreOptions::Write::kCommit) return kAll;
+      if (len == d.size()) seen = true;
+      else if (len) return kAll;  // (0: the one that is held is asked for again)
+      return held ? StoreOptions::kInFlight : kAll;
+    };
+    auto s = co_await open();
+    auto& r = rt::Reactor::current();
+    int rc = 1;
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      ceph::bufferlist b;
+      b.push_back(ceph::bufferptr(ceph::buffer::claim_buffer(d.size(), mem.data(), make_deleter([&] { ++freed; }))));
+      Txn t;
+      t.write(obj("a"), 0, std::move(b));
+      rc = co_await s->commit(std::move(t));
+    });
+    while (!seen) co_await r.sleep_for(std::chrono::milliseconds(1));
+    rlimit old;
+    getrlimit(RLIMIT_FSIZE, &old);
+    auto sig = signal(SIGXFSZ, SIG_IGN);
+    rlimit none{0, old.rlim_max};
+    setrlimit(RLIMIT_FSIZE, &none);
+    Txn t;
+    t.write(obj("b"), 0, bl("lost"));
+    EXPECT_EQ(co_await s->commit(std::move(t)), -EIO);
+    setrlimit(RLIMIT_FSIZE, &old);
+    signal(SIGXFSZ, sig);
+    for (int i = 0; i < 1000 && rc == 1; ++i) co_await r.sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(rc, -EIO);
+    EXPECT_EQ(freed, 0);  // its write is not over
+    held = false;
+    for (int i = 0; i < 1000 && !freed; ++i) co_await r.sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(freed, 1);
+    co_await s->close();
+  });
+}
+
+// A store that closes waits for a write from the caller's buffer, too.
+TEST_F(StoreTest, CloseWaitsForAWriteFromTheCallersBuffer) {
+  const auto d = pattern(256 << 10, 7);
+  bool held = true, seen = false, closed = false;
+  int freed = 0, rc = 1;
+  rt::AlignedBuf mem(d.size());
+  std::memcpy(mem.data(), d.data(), d.size());
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    opts.cut_write = [&](StoreOptions::Write what, uint64_t len) -> uint64_t {
+      constexpr uint64_t kAll = StoreOptions::kInFlight - 1;
+      if (what != StoreOptions::Write::kCommit) return kAll;
+      if (len == d.size()) seen = true;
+      else if (len) return kAll;
+      return held ? StoreOptions::kInFlight : kAll;
+    };
+    auto s = co_await open();
+    auto& r = rt::Reactor::current();
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      ceph::bufferlist b;
+      b.push_back(ceph::bufferptr(ceph::buffer::claim_buffer(d.size(), mem.data(), make_deleter([&] { ++freed; }))));
+      Txn t;
+      t.write(obj("a"), 0, std::move(b));
+      rc = co_await s->commit(std::move(t));
+    });
+    while (!seen) co_await r.sleep_for(std::chrono::milliseconds(1));
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      co_await s->close();
+      closed = true;
+    });
+    co_await r.sleep_for(std::chrono::milliseconds(20));
+    EXPECT_FALSE(closed);
+    EXPECT_EQ(freed, 0);
+    held = false;
+    for (int i = 0; i < 1000 && !(closed && freed); ++i) co_await r.sleep_for(std::chrono::milliseconds(1));
+    EXPECT_TRUE(closed);
+    EXPECT_EQ(freed, 1);
+    EXPECT_EQ(rc, 0);
+  });
+  opts.cut_write = nullptr;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_TRUE(co_await read_all(*s, obj("a")) == d);
+    co_await s->close();
+  });
+}
+
+// A transaction that is refused lets go of the buffer, and takes no space.
+TEST_F(StoreTest, RefusedTransactionLetsGoOfTheCallersBuffer) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    const auto used = s->stats().data_bytes_used;
+    rt::AlignedBuf mem(64 << 10);
+    int freed = 0;
+    {
+      ceph::bufferlist b;
+      b.push_back(ceph::bufferptr(ceph::buffer::claim_buffer(mem.size(), mem.data(), make_deleter([&] { ++freed; }))));
+      Txn t;
+      t.write(obj("a"), 0, std::move(b));
+      t.setattr(obj("a"), "large", bl(std::string(2 << 20, 'v')));  // more than a record holds
+      EXPECT_EQ(co_await s->commit(std::move(t)), -E2BIG);
+    }
+    EXPECT_EQ(freed, 1);
+    EXPECT_EQ(s->stats().data_bytes_used, used);
+    co_await s->close();
+  });
+}
+
+// What a replica gets of the primary's transaction, as Msgr2Conn::read_frame()
+// lays it out: with the length of the first write just before a page. Also Ceph's
+// layouts with whole pages first, and with everything in one buffer.
+TEST_F(StoreTest, ReplicatedWholeBlocksAreNotCopied) {
+  const auto d = pattern(1 << 20, 9);
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    coll_t cid(spg_t(pg_t(3, 1)));
+    Txn c;
+    c.create_collection(cid, 4);
+    EXPECT_EQ(co_await s->commit(std::move(c)), 0);
+    struct Layout {
+      uint64_t made, sent;  // features: of the transaction, of the encoding
+      size_t skew;          // where its data begins in a page
+      bool direct;
+    };
+    for (auto l : {Layout{0, CEPH_FEATURES_ALL, 4096 - 4, true}, Layout{0, CEPH_FEATURES_ALL, 0, false},
+                   Layout{CEPH_FEATURES_ALL, CEPH_FEATURES_ALL, 0, true}, Layout{0, 0, 0, false}}) {
+      ceph::os::Transaction t(l.made);
+      t.write(cid, ghobject_t(obj("x")), 0, d.size(), paged(d));
+      auto attr = bl("attr");
+      t.setattr(cid, ghobject_t(obj("x")), "_u", attr);
+      ceph::bufferlist p, data;
+      t.encode(p, data, l.sent);
+      EXPECT_EQ(data.length() != 0, l.sent != 0);
+      p = bl(str(p));
+      if (data.length()) data = paged(str(data), l.skew);
+      ceph::os::Transaction got;
+      auto pi = p.cbegin(), di = data.cbegin();
+      got.decode(pi, di);
+      Txn out;
+      std::string err;
+      EXPECT_EQ(store::from_ceph(got, &out, &err), 0) << err;
+      store::g_commit_prof = store::CommitProf();
+      EXPECT_EQ(co_await s->commit(std::move(out)), 0);
+      if (l.sent) EXPECT_EQ(store::g_commit_prof.direct_bytes, l.direct ? d.size() : 0) << l.made << " " << l.skew;
+      EXPECT_EQ(store::g_commit_prof.direct_bytes + store::g_commit_prof.copied_bytes, d.size());
+      EXPECT_TRUE(co_await read_all(*s, obj("x")) == d);
+    }
+    co_await s->close();
+  });
 }
 
 // A write that fails: every commit that shared it says so, as do later ones,
@@ -1632,9 +1984,10 @@ TEST_F(StoreTest, MatchesModelAcrossReopens) {
           case 0:
           case 1: {
             uint64_t off = rng() % 9000, len = 1 + rng() % 9000;
+            if (rng() % 2) len = 4096 * (1 + rng() % 4);  // whole blocks
             std::string d(len, char('A' + rng() % 26));
             for (auto& c : d) c = char(c + rng() % 3);
-            t.write(obj(k), off, bl(d));
+            t.write(obj(k), off, rng() % 2 ? paged(d) : bl(d));
             if (v.size() < off + len) v.resize(off + len, '\0');
             v.replace(off, len, d);
             break;
@@ -1754,7 +2107,6 @@ TEST_F(StoreTest, OmapAndAttrsMatchModelAcrossReopens) {
 
 }  // namespace
 
-#include "store/ceph_txn.h"
 
 namespace {
 
@@ -6809,7 +7161,8 @@ TEST_F(StoreTest, SmallOverwritesOnAHalfFullStoreDoNotWait) {
       const auto st = s->stats();
       std::cout << "full " << fullest << ", " << st.room_waits - before.room_waits << " waits for room" << std::endl;
       EXPECT_EQ(st.checkpoints, before.checkpoints) << "the checkpoint is over";
-      EXPECT_EQ(st.room_waits, 0u);
+      // (Since the checkpoint began: 60000 writes at once can wait, if the drive is slow with one then.)
+      EXPECT_EQ(st.room_waits, before.room_waits);
       hold = held = false;
       co_await ck.wait();
     }

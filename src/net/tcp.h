@@ -32,8 +32,9 @@ class TcpStream {
   // Read exactly n bytes into p. Small reads are served from a receive
   // buffer, so one frame usually costs one recv() call.
   rt::Task<void> read_exact(char* p, size_t n);
-  // Read exactly n bytes into a new aligned buffer.
-  rt::Task<ceph::bufferptr> read_ptr(size_t n, unsigned align = 8);
+  // Read exactly n bytes into a new aligned buffer: byte `skew` (less than
+  // align) of what is read lies aligned.
+  rt::Task<ceph::bufferptr> read_ptr(size_t n, unsigned align = 8, unsigned skew = 0);
   // Write every byte of bl (writev, no copy).
   rt::Task<void> write_all(const ceph::bufferlist& bl);
   // Write what the socket takes now (no waiting); the written bytes leave
