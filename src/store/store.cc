@@ -2988,7 +2988,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   struct Behind {
     uint64_t records = 0;  // but for those that only mark the log's end
     uint64_t safe = 0;     // the highest that one of them gives
-    std::vector<uint64_t> marks;  // the numbers of those others
+    std::vector<uint64_t> marks;  // the numbers of those others, and of one that may have been such
   };
   // The next one is where this one ends, if its header is whole; else not far: so much is read,
   // from here and from where the log starts again. (A larger record hides those behind it.)
@@ -3000,6 +3000,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     rt::AlignedBuf buf(kPiece, rt::AlignedBuf::Uninit{});
     uint64_t have = 0, have_n = 0;  // what of the log is in buf
     bool lap = false;               // looked at where the log starts again, since the last one found
+    uint64_t want = lsn, at = v;    // the number behind the last whole header, and its place
     for (uint64_t from = v; v < end;) {
       const uint64_t lap_end = (v / sb.log_size + 1) * sb.log_size;
       if (v < have || v >= have + have_n) {
@@ -3012,17 +3013,19 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       const bool ours = h.magic == kRecMagic && h.store_id == sb.store_id && h.gen == gen && h.lsn >= lsn && h.vpos == v &&
                         crc(reinterpret_cast<const char*>(&h), offsetof(RecHdr, hdr_crc)) == h.hdr_crc;
       if (ours) {
+        // Some are gone, and the log went round there: one of them may have marked its end. (If
+        // its header is whole, that says whether it did.)
+        if (h.lsn > want && v / sb.log_size > at / sb.log_size) b.marks.push_back(want);
         auto rec = co_await read_record(v, h.lsn);
         if (rec && h.lsn > lsn) {
           if (h.flags & kRecWrap) b.marks.push_back(h.lsn);
           else ++b.records;
-          // (One right where the log starts again: the one that is not there may have marked its end.)
-          if (h.lsn == lsn + 1 && v % sb.log_size == 0) b.marks.push_back(lsn);
           b.safe = std::max(b.safe, rec->safe);
         }
         if (h.flags & kRecWrap) v = lap_end;
         else v += h.total_len >= kBlock && h.total_len % kBlock == 0 && h.total_len <= lap_end - v ? h.total_len : kBlock;
-        from = v;
+        from = at = v;
+        want = h.lsn + 1;
         lap = false;
         continue;
       }
