@@ -6,7 +6,8 @@
 # A turn starts the OSDs with NVOSD_LAT=1, writes new objects and then overwrites (bench/lat.py) for SECS each, and does
 # the same for a half of SECS without NVOSD_LAT: what a client sees, and what the measuring costs. Every other turn
 # begins without. An OSD reports every 9 s; only reports that lie wholly in the writing count. Prints the tables
-# (write-time.py). A turn takes some 2 minutes with SECS=20.
+# (write-time.py). A turn takes some 2 minutes with SECS=20. If the first turn fails, or has no number for a step, it
+# stops there: the others would do the same.
 # On a test cluster of its own: scripts/quickstart.sh --osds 3 --cores 1 --size 4. Makes a pool and removes it, and
 # starts the OSDs at its end as they were. Nothing else should run on the machine.
 # From the environment: NVOSD_OSD (the build to measure; default: what each OSD runs), COMMIT (its name in the
@@ -82,6 +83,11 @@ for ((t = 1; t <= TURNS; t++)); do
     s=$SECS; [[ $k == lat ]] || s=$((SECS / 2))
     lat write "$s" "$k"; lat overwrite "$s" "$k"
   done
+  if ((t == 1)); then  # does it work at all? (a "-" is a cell without a number; what is only listed at the end may have one)
+    first=$(python3 -I bench/write-time.py table "$RAW" 2>&1) || bad=1
+    [[ ${first%%### All that*} != *"| - |"* ]] || bad=1
+    ((!bad)) || { echo "$first"; fail "the first turn did not measure all: stopped"; }
+  fi
   raw "# turn $t: load $(cut -d' ' -f1-3 /proc/loadavg)"; echo "$(date +%T) turn $t of $TURNS, $SECONDS s so far, load $(cut -d' ' -f1 /proc/loadavg)"
 done
 python3 -I bench/write-time.py table "$RAW" || bad=1

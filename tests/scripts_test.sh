@@ -205,7 +205,8 @@ STUB
 cat >"$top/bin/lat-py" <<'STUB'
 #!/usr/bin/python3 -I
 # lat.py POOL SECONDS BS MODE: says that it wrote for SECONDS, and the OSDs with NVOSD_LAT=1 report as they do: some of
-# the warm-up, two in the writing (30 us and 3 x 50 us), one of the clean-up. ST/lat_fails; ST/no_report: only the others.
+# the warm-up, two in the writing (30 us and 3 x 50 us), one of the clean-up. ST/lat_fails; ST/no_report: only the others;
+# ST/no_aio: without that line.
 import datetime, os, signal, sys, time
 st, (pool, secs, _, mode) = os.environ["ST"], sys.argv[1:]
 open(st + "/lat", "a").write("%s %s\n" % (mode, secs))
@@ -231,7 +232,8 @@ for i in "012":
             for name, x in (("arrival->submit", 4), ("primary: submit->repops sent", 6), ("submit->last replica", us + 20), ("arrival->reply", us + 30),
                             ("replica: received->queued", 5), ("replica: committed->reply sent", 3), ("replica: received->reply sent", us)):
                 f.write(line(name, x))
-            f.write("  aio: 12 I/Os in %d io_submit, 7.5 us per call; 0 over 20 us, 0 us each\n" % n)
+            if not os.path.exists(st + "/no_aio"):
+                f.write("  aio: 12 I/Os in %d io_submit, 7.5 us per call; 0 over 20 us, 0 us each\n" % n)
             f.write("osd.%s read latency:\n" % i + line("arrival->reply", 7777))
 print("%s %s bs=4096 ops=1000 iops=100 avg=100.0us p50=90.0us p99=150.0us p99.9=300.0us max=900us from=%.3f to=%.3f" % (pool, mode, begin, end))
 STUB
@@ -666,10 +668,14 @@ t_write_time() {
   osds_as_before "another build"
 }
 t_write_time_fails() {  # nothing to count, no writing, a signal: it says so, and all is as before
-  wt_setup; touch "$ST/no_report"; TURNS=1 wt; expect 1 "no whole report"; says "osd.0 has no whole report"; osds_as_before "no report"; rm "$ST/no_report"
+  wt_setup; local v; touch "$ST/no_report"; TURNS=1 wt; expect 1 "no whole report"; says "osd.0 has no whole report"; osds_as_before "no report"; rm "$ST/no_report"
+  for v in no_report no_aio; do  # it does not go on to a second turn
+    : >"$ST/lat"; touch "$ST/$v"; TURNS=3 wt; expect 1 "$v, three turns"; says "the first turn did not measure all: stopped"; osds_as_before "$v"; rm "$ST/$v"
+    [[ $(wc -l <"$ST/lat") == 5 ]] || no "$v: $(wc -l <"$ST/lat") writings, not those of one turn"
+  done
   touch "$ST/lat_fails"; TURNS=1 wt; expect 1 "no writing"; says "cannot write"; osds_as_before "no writing"; rm "$ST/lat_fails"
   touch "$ST/lat_signal"; TURNS=1 wt; expect 130 "a signal"; osds_as_before "a signal"
-  [[ $(grep -c "osd pool rm writetime-" "$ST/calls") == 3 ]] || no "it left a pool"
+  [[ $(grep -c "osd pool rm writetime-" "$ST/calls") == 5 ]] || no "it left a pool"
 }
 
 # ---- write-cost ----
