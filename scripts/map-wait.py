@@ -25,7 +25,7 @@ def client(i):
             time.sleep(0.01)
     except Exception as e:
         bad.append("client %d: %r" % (i, e))
-threads = [threading.Thread(target=client, args=(i,)) for i in range(n)]
+threads = [threading.Thread(target=client, args=(i,), daemon=True) for i in range(n)]
 for t in threads: t.start()
 time.sleep(5)
 moves, picks = [], {}
