@@ -10,6 +10,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "include/buffer.h"
 #include "include/rados/objclass.h"
@@ -27,7 +28,10 @@ struct ClsEnv {
 
 class ClassHost {
  public:
-  ClassHost(CephContext* cct, std::string dir, ClsEnv env);
+  // dirs: where a class is looked for, one after the other, until one loads.
+  ClassHost(CephContext* cct, std::vector<std::string> dirs, ClsEnv env);
+  ClassHost(CephContext* cct, const char* dir, ClsEnv env)
+      : ClassHost(cct, std::vector<std::string>{dir}, std::move(env)) {}
   ~ClassHost();
 
   // Runs cls.method on ctx. -EOPNOTSUPP: no such class (or it does not
@@ -62,7 +66,8 @@ class ClassHost {
 
  private:
   Class* load(const std::string& name);
-  std::string dir_;
+  Class* load_from(const std::string& name, const std::string& path, std::string* why);
+  std::vector<std::string> dirs_;
   // Every core calls methods: loading (and the map) under a lock; a
   // loaded class never changes.
   mutable std::mutex lock_;

@@ -16,7 +16,7 @@ set -uo pipefail
 [[ $# -le 1 && ${1:-} != -* ]] || { sed -n 2,14p "$0"; exit 2; }
 H=$(cd "$(dirname "$0")" && pwd); export WORK=${WORK:-$H/../../build/key-length}; . "$H/../model-load/env.sh"
 no() { echo "$*" >&2; exit 2; }
-export PREFIX=${PREFIX:-nvkeys} MON_PORT=${MON_PORT:-23150} SHIM=0 CLASSES=0 CORES=2 SIZE=${SIZE:-5}
+export PREFIX=${PREFIX:-nvkeys} MON_PORT=${MON_PORT:-23150} CORES=2 SIZE=${SIZE:-5}
 export SECS=${SECS:-1} SMALL=${SMALL:-5000} LARGE=${LARGE:-100000} CLIENTS=${CLIENTS:-4} TURNS=${TURNS:-3}
 for v in SMALL LARGE CLIENTS TURNS; do [[ ${!v} =~ ^[1-9][0-9]{0,8}$ ]] || no "$v is a whole number from 1 on: '${!v}'"; done
 [[ ! ${BELOW:-} || $BELOW =~ ^[1-9][0-9]{0,3}$ ]] || no "BELOW is a load, a whole number from 1 on: '$BELOW'"

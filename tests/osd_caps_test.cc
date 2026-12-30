@@ -1517,7 +1517,7 @@ TEST_F(OpTest, LocksOfAnOlderBuild) {
     // out, or the primary restarts: watches are in memory only).
     {
       auto x = from("a", me, "v2:10.1.2.3:0/77");
-      ClsObject co = cls_object(*x->ctx);
+      ClsObject co = cls_object_now(*x->ctx);
       EXPECT_TRUE(cls_lock_own_addr(co));
       EXPECT_TRUE(x->ctx->writes);
       EXPECT_EQ(info("a", "l"), untouched);  // not before it is committed
@@ -1535,13 +1535,13 @@ TEST_F(OpTest, LocksOfAnOlderBuild) {
       decode(l, p);
       EXPECT_EQ(l.lockers.begin()->second.addr.get_port(), 40001);
       // Again: nothing left to do, so the watch writes nothing.
-      ClsObject co = cls_object(*x->ctx);
+      ClsObject co = cls_object_now(*x->ctx);
       EXPECT_FALSE(cls_lock_own_addr(co));
       EXPECT_FALSE(x->ctx->writes);
     }
     {  // The second owner comes later.
       auto x = from("a", other, "v2:10.1.2.4:0/88");
-      ClsObject co = cls_object(*x->ctx);
+      ClsObject co = cls_object_now(*x->ctx);
       EXPECT_TRUE(cls_lock_own_addr(co));
       co_await commit(std::move(x->t));
     }
@@ -1561,7 +1561,7 @@ TEST_F(OpTest, LocksOfAnOlderBuild) {
       op.tag = "t";
       ceph::bufferlist out;
       EXPECT_EQ(call(*x, "set_cookie", op, &out), 0);
-      ClsObject co = cls_object(*x->ctx);
+      ClsObject co = cls_object_now(*x->ctx);
       EXPECT_TRUE(cls_lock_own_addr(co));
       auto bl = *x->ctx->getattr(user_attr("lock.l"));
       lock_info_t l;
@@ -1579,7 +1579,7 @@ TEST_F(OpTest, LocksOfAnOlderBuild) {
       g_ctx->_conf.set_val_or_die("osd_max_attr_size", "10");
       auto x = from("c", me, "v2:10.1.2.3:0/77");
       int refused = 0;
-      ClsObject co = cls_object(*x->ctx, &refused);
+      ClsObject co = cls_object_now(*x->ctx, &refused);
       cls_lock_own_addr(co);
       EXPECT_LT(refused, 0);
       EXPECT_FALSE(x->ctx->writes);
@@ -1590,12 +1590,12 @@ TEST_F(OpTest, LocksOfAnOlderBuild) {
     // Clients that cannot say an address, and an object that is not there.
     for (const char* own : {"-", "", "v2:10.1.2.3:50000/0"}) {
       auto x = from("c", me, own);
-      ClsObject co = cls_object(*x->ctx);
+      ClsObject co = cls_object_now(*x->ctx);
       EXPECT_FALSE(cls_lock_own_addr(co)) << own;
       EXPECT_FALSE(x->ctx->writes);
     }
     auto x = from("none", me, "v2:10.1.2.3:0/77");
-    ClsObject co = cls_object(*x->ctx);
+    ClsObject co = cls_object_now(*x->ctx);
     EXPECT_FALSE(cls_lock_own_addr(co));
     EXPECT_FALSE(x->ctx->exists || x->ctx->writes);
     co_return;

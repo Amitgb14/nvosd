@@ -1,7 +1,7 @@
 # For cluster.sh: what the load of a model does to the hits of a KV cache on the same OSD, without and with the hint
 # that the model's data is not to be cached (hint.py). A cache of CACHE_MB (384) in all. For nvosd only: BlueStore's cache does
 # not come to hold all of the hot data in this way. Two minutes. Needs the image IMG only:
-#   SHIM=0 CLASSES=0 SIZE=4 bench/model-load/cluster.sh nvosd bench/model-load/hint.sh
+#   SIZE=4 bench/model-load/cluster.sh nvosd bench/model-load/hint.sh
 : ${CACHE_MB:=384}; [[ $STORE == nvosd ]] || { say "hint.sh is for nvosd only"; exit 2; }
 pool kv data rados; pool rbd data rbd
 OSDARGS="${OSDARGS:-} --cache-mb $((CACHE_MB / CORES))"   # (it is for each core)
