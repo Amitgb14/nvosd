@@ -18,7 +18,7 @@ fail() { echo "FAIL $*"; exit 1; }
 ok() { echo "ok   $*"; }
 read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
 [[ ${#OSDS[@]} == 3 ]] || fail "need exactly 3 nvosd OSDs (found: ${OSDS[*]:-none})"
-clean_up() { for p in $A $B $M; do c osd pool rm $p $p --yes-i-really-really-mean-it; done; } >/dev/null 2>&1
+clean_up() { podman unpause nvosd-mgr; for p in $A $B $M; do c osd pool rm $p $p --yes-i-really-really-mean-it; done; } >/dev/null 2>&1
 trap clean_up EXIT
 until_() {  # until_ SECONDS WHAT COMMAND...
   local end=$((SECONDS + $1)) what=$2
@@ -59,9 +59,13 @@ for i in 1 2 3; do
   [[ $(all put $A 30) == 64 && $(all get $A 30) == 64 ]] || fail "shrink: ops hang while the manager tries to merge"
 done
 [[ $(told "pool .$A. is to go from pg_num 8 to 4") == 1 ]] || fail "shrink: not once in the cluster log"
-# Both at once, too early: pgp_num is still low. (It goes up by one at a time, so 6 or less gives the time.)
-until_ 150 "pgp_num goes down" eval '(($(of_pool $A pg_placement_num) <= 6))'
-timeout 60 podman exec nvosd-mon sh -c "ceph osd pool set $A pg_num 8 && ceph osd pool set $A nopgchange true" >/dev/null 2>&1 || fail "pg_num 8, nopgchange"
+# nopgchange too early: pgp_num is still low. Whether it goes below 7 is chance: the manager leaves out that step in each
+# round in which it tries the merge, and while PGs peer after it. From 7 it is back at 8 in one round, so the manager
+# stands still meanwhile.
+until_ 60 "pgp_num goes down" eval '(($(of_pool $A pg_placement_num) <= 7))'
+podman pause nvosd-mgr >/dev/null || fail "the manager cannot be paused"
+timeout 20 podman exec nvosd-mon sh -c "ceph osd pool set $A pg_num 8 && ceph osd pool set $A nopgchange true" >/dev/null 2>&1 || fail "pg_num 8, nopgchange"
+podman unpause nvosd-mgr >/dev/null || fail "the manager does not go on"
 pgp=$(of_pool $A pg_placement_num)
 ((pgp < 8)) || fail "shrink: pgp_num was back at once, so this shows nothing"
 until_ 40 "the warning of pgp_num" warned "pgp_num of pool '$A' is $pgp and was to be 8, but nopgchange"
