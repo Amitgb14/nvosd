@@ -6809,7 +6809,8 @@ TEST_F(StoreTest, SmallOverwritesOnAHalfFullStoreDoNotWait) {
       const auto st = s->stats();
       std::cout << "full " << fullest << ", " << st.room_waits - before.room_waits << " waits for room" << std::endl;
       EXPECT_EQ(st.checkpoints, before.checkpoints) << "the checkpoint is over";
-      EXPECT_EQ(st.room_waits, 0u);
+      // (Since the checkpoint began: 60000 writes at once can wait, if the drive is slow with one then.)
+      EXPECT_EQ(st.room_waits, before.room_waits);
       hold = held = false;
       co_await ck.wait();
     }
