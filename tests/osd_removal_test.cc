@@ -3535,10 +3535,11 @@ TEST_P(StopsShortTest, AndTheNextStart) {
 }
 
 // An OSD that stopped for want of room does not boot, until there is some: by itself (what
-// others left goes), as its pool is deleted, or as its PG is removed.
-enum { kItself, kPool, kPg };
+// others left goes), as its pool is deleted, or as its PG is removed. kInSeveral: by itself, for a
+// log that needs more than the store has in one transaction, but goes in in several (#213).
+enum { kItself, kPool, kPg, kInSeveral };
 class NotedShortTest : public LogRoomTest, public ::testing::WithParamInterface<int> {};
-INSTANTIATE_TEST_SUITE_P(RoomBy, NotedShortTest, ::testing::Values(kItself, kPool, kPg));
+INSTANTIATE_TEST_SUITE_P(RoomBy, NotedShortTest, ::testing::Values(kItself, kPool, kPg, kInSeveral));
 TEST_P(NotedShortTest, BootsOnceThereIsRoom) {
   const int by = GetParam();
   store::Need need;
@@ -3566,7 +3567,7 @@ TEST_P(NotedShortTest, BootsOnceThereIsRoom) {
       i.new_state[0] = CEPH_OSD_NOIN;
     });
     EXPECT_FALSE(OsdTest::may_boot(*osd));
-    if (by == kItself) {
+    if (by == kItself || by == kInSeveral) {
       for (int i = 0; i < n; ++i) {
         store::Txn t;
         t.remove(ghobject_t(mine(i)));
@@ -3582,16 +3583,21 @@ TEST_P(NotedShortTest, BootsOnceThereIsRoom) {
     EXPECT_TRUE(co_await until([&] { return !OsdTest::is_short(*osd); })) << osd->store().fullness();
     EXPECT_TRUE(OsdTest::may_boot(*osd));
     EXPECT_FALSE(co_await noted_short(osd->store()));
-    if (by != kItself) EXPECT_TRUE(co_await until([&] { return !osd->find_pg(pg); })) << state();
+    if (by == kPool || by == kPg) EXPECT_TRUE(co_await until([&] { return !osd->find_pg(pg); })) << state();
   }, [&](store::Store& s) -> rt::Task<void> {
     // Of a PG that stays, or (kPg, kPool) of the one that goes.
-    const spg_t noted = by == kItself ? spg_t(pg_t(1, 77)) : pg;
+    const spg_t noted = by == kItself || by == kInSeveral ? spg_t(pg_t(1, 77)) : pg;
     ceph::bufferlist b;
     encode(pg_info_t(noted), b);
     store::Txn t;
     t.omap_setkeys(ghobject_t(noted.make_pgmeta_oid()), {{std::string(info_key), b}});
     EXPECT_EQ(co_await s.commit(std::move(t)), 0);
-    EXPECT_EQ(co_await note_short(s, noted, need), 0);
+    if (by == kInSeveral) {
+      need.bytes = 2 * s.data_size();
+      EXPECT_EQ(co_await note_short(s, noted, {need, 10 << 20, {}}), 0);
+    } else {
+      EXPECT_EQ(co_await note_short(s, noted, need), 0);
+    }
   });
 }
 

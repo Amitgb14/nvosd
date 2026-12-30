@@ -11,6 +11,7 @@
 #include <string>
 
 #include "osd/osd_types.h"
+#include "osd/pg_commits.h"
 #include "rt/task.h"
 #include "store/store.h"
 
@@ -42,7 +43,7 @@ inline std::optional<std::pair<eversion_t, eversion_t>> stored_log(store::Store&
 }
 
 // The PG's log takes so much.
-inline rt::Task<int> note_short(store::Store& s, spg_t pg, store::Need need) {
+inline rt::Task<int> note_short(store::Store& s, spg_t pg, LogNeed need) {
   std::optional<std::pair<eversion_t, eversion_t>> log;
   co_await s.read_index([&] { log = stored_log(s, pg); });
   if (!log) co_return -ENOENT;
@@ -60,21 +61,49 @@ inline rt::Task<int> note_short(store::Store& s, spg_t pg, store::Need need) {
   encode(need.longest, b);  // (from here on: since #182)
   encode(need.longs, b);
   encode(need.long_bytes, b);
+  encode(need.bytes_in_several, b);  // (from here on: since #213)
+  encode(need.old.all, b);
+  encode(need.old.stay, b);
   store::Txn t;
   t.omap_setkeys(short_note_oid(), {{stringify(pg), std::move(b)}});
   co_return co_await s.commit(std::move(t));
 }
 
+// What the logs of all noted PGs need: if each goes in one transaction, and if the large ones go
+// in several. The first can be more than the store has, also for a log that would go in: it is a
+// bound, and with long names (Need::longs) six times the log. The second is what they take then,
+// one after the other, with the checkpoints meanwhile.
+struct NotedNeed : store::Need {
+  store::Need in_several;
+  // The logs are tried in both ways, so either will do. What has_room() keeps back is free besides.
+  bool fits(const store::Store& s) const { return s.has_room(*this) || s.has_room(in_several); }
+};
+
+inline void add_need(store::Need* all, const store::Need& n) {
+  all->blocks += n.blocks;
+  all->keys += n.keys;
+  all->bytes += n.bytes;
+  all->pairs += n.pairs;
+  all->large += n.large;
+  all->held += n.held;
+  all->counts += n.counts;
+  all->largest = std::max(all->largest, n.largest);
+  all->longest = std::max(all->longest, n.longest);
+  all->longs += n.longs;
+  all->long_bytes += n.long_bytes;
+}
+
 // What the note asks for, of all PGs together: none, if nothing. pgs: their names.
-inline rt::Task<std::optional<store::Need>> noted_short(store::Store& s, std::string* pgs = nullptr) {
-  std::optional<store::Need> all;
+inline rt::Task<std::optional<NotedNeed>> noted_short(store::Store& s, std::string* pgs = nullptr) {
+  std::optional<NotedNeed> all;
   co_await s.read_index([&] {
     all.reset();
     if (pgs) pgs->clear();
     const store::OnodeRef on = s.lookup(short_note_oid());
     if (!on) return;
+    LogTakes takes;
     for (auto& [pg, b] : s.omap_all(*on)) {
-      store::Need n;
+      LogNeed n;
       try {
         spg_t id;
         std::pair<eversion_t, eversion_t> log;
@@ -97,23 +126,30 @@ inline rt::Task<std::optional<store::Need>> noted_short(store::Store& s, std::st
           decode(n.longs, p);
           decode(n.long_bytes, p);
         }
+        if (!p.end()) {
+          decode(n.bytes_in_several, p);
+          decode(n.old.all, p);
+          decode(n.old.stay, p);
+        } else if (const uint64_t bytes = store::Txn::kRecordBase + n.bytes + n.pairs * store::Txn::kPairBytes; bytes >= kLargeLog) {
+          // An older build did not say what old keys stay. If they are many the OSD can boot too
+          // early, once: it stops again, and notes them.
+          n.bytes_in_several = bytes;
+        }
       } catch (const ceph::buffer::error&) {
         continue;  // (not one we know: does not keep the OSD down)
       }
       if (!all) all.emplace();
       if (pgs) *pgs += (pgs->empty() ? "" : ", ") + pg;
-      all->blocks += n.blocks;
-      all->keys += n.keys;
-      all->bytes += n.bytes;
-      all->pairs += n.pairs;
-      all->large += n.large;
-      all->held += n.held;
-      all->counts += n.counts;
-      all->largest = std::max(all->largest, n.largest);
-      all->longest = std::max(all->longest, n.longest);
-      all->longs += n.longs;
-      all->long_bytes += n.long_bytes;
+      add_need(&*all, n);
+      if (n.bytes_in_several) {
+        const LogTakes t(n.bytes_in_several, n.old);
+        takes.adds += t.adds;
+        takes.peak = std::max(takes.peak, t.peak);
+      } else {
+        add_need(&all->in_several, n);
+      }
     }
+    if (all) all->in_several.blocks += (takes.adds + takes.peak + 4095) / 4096;
   });
   co_return all;
 }

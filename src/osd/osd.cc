@@ -1795,7 +1795,7 @@ void Osd::txn_done(PgTxn& t, int r) {
   finished();
 }
 
-LogWait Osd::log_wait(spg_t pgid, std::optional<store::Need>* need) {
+LogWait Osd::log_wait(spg_t pgid, std::optional<LogNeed>* need) {
   LogWait w;
   w.limit = cfg_.log_wait;
   w.need = need;
@@ -1829,7 +1829,7 @@ LogWait Osd::log_wait(spg_t pgid, std::optional<store::Need>* need) {
 }
 
 // need: of the log. None: that is in, and removals that belong to it are left.
-rt::Task<void> Osd::stop_short(spg_t pgid, std::optional<store::Need> need) {
+rt::Task<void> Osd::stop_short(spg_t pgid, std::optional<LogNeed> need) {
   std::cerr << "pg " + stringify(pgid) + (need ? ": still no room for its PG log" : ": still no room to remove what its PG log has as removed") +
                    ": this OSD stops, so that the PG's others go on without it" +
                    (need ? ". It does not boot again before there is room\n" : ". The next start goes on with that\n") << std::flush;
@@ -1919,7 +1919,7 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
                            " MiB, written in several transactions\n" << std::flush;
       };
       if (log) {
-        std::optional<store::Need> takes;
+        std::optional<LogNeed> takes;
         r = co_await pg_commits_.commit_log(*store_, pgid, std::move(job->txn), how, log_wait(pgid, &takes));
         if (r == -ENOSPC) {
           co_await stop_short(pgid, takes);
@@ -1961,7 +1961,7 @@ rt::Task<void> Osd::room_loop() {
     std::cerr << "osd." + me + " stays down: it stopped as its store had no room for the PG log of " + pgs +
                      ", and has none yet. It boots once there is, or if it is out and noin is set for it (ceph osd add-noin " +
                      me + "): then its PGs are removed; or, for one start, with --boot-without-room\n" << std::flush;
-  while (!stopping_ && need && !store_->has_room(*need)) {
+  while (!stopping_ && need && !need->fits(*store_)) {
     co_await reactor_.sleep_for(std::chrono::seconds(1));
     if (!stopping_) need = co_await noted_short(*store_, &now);
   }

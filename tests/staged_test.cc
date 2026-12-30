@@ -1836,7 +1836,7 @@ class LogWaitTest : public StagedTest {
                     .stopping = [this] { return stopping; }, .removing = [this] { return removing; },
                     .dropped = [this] { ++dropped; }, .say = [this](const std::string& l) { said.push_back(l); },
                     .need = &need};
-  std::optional<store::Need> need;
+  std::optional<osd::LogNeed> need;
   std::string applied;
   std::vector<std::string> said;
   int running = 0, dropped = 0;
@@ -3075,6 +3075,208 @@ TEST_F(LogWaitTest, TheNoteHoldsUntilThereIsRoom) {
     EXPECT_FALSE(co_await osd::noted_short(*s));
     EXPECT_EQ(leftovers(*s), 0);
     co_await sound(*s);
+    co_await s->close();
+  });
+}
+
+// The next start boots once the logs fit in the way they are written, not only once they would in
+// one transaction: with long names that asks for six times the log, here for more than the store
+// has (#213). And then they do go in, also beside each other, while checkpoints run, and with old
+// keys that are copied: or the OSD would boot, stop after 2 minutes, and boot again, without end.
+struct FitsCase {
+  const char* name;
+  int logs, entries;
+  int old_pairs;  // of 2000 bytes, that the log does not change
+  bool checkpoints;
+};
+class NoteFitsTest : public LogWaitTest, public ::testing::WithParamInterface<FitsCase> {};
+INSTANTIATE_TEST_SUITE_P(Logs, NoteFitsTest,
+                         ::testing::Values(FitsCase{"One", 1, 5000, 0, false}, FitsCase{"OneAndCheckpoints", 1, 5000, 0, true},
+                                           FitsCase{"TwoAndCheckpoints", 2, 3500, 0, true},
+                                           FitsCase{"OldKeysThatStay", 1, 4000, 10000, true},
+                                           FitsCase{"TwoWithOldKeys", 2, 2000, 5000, true}),
+                         [](auto& i) { return std::string(i.param.name); });
+TEST_P(NoteFitsTest, AndThenTheyGoIn) {
+  const FitsCase k = GetParam();
+  std::vector<spg_t> pgs{kPg, other};
+  pgs.resize(k.logs);
+  auto log_of = [&](const spg_t& pg) { return log_txn(k.entries, 0, k.entries, "new", 1000, pg.make_pgmeta_oid()); };
+  int n = 0;
+  wait.limit = ms(300);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    for (auto& pg : pgs) {
+      EXPECT_EQ(co_await s->commit(info_txn(pg, 10)), 0);
+      for (int i = 0; i < k.old_pairs; i += 200) {
+        std::map<std::string, ceph::bufferlist> kv;
+        for (int j = i; j < i + 200; ++j) kv["zz" + std::to_string(100000 + j)] = bl(std::string(2000, 'x'));
+        Txn t;
+        t.omap_setkeys(ghobject_t(pg.make_pgmeta_oid()), std::move(kv));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+    }
+    n = co_await fill(*s, 8 << 20);
+    for (auto& pg : pgs) {
+      osd::PgCommits c;
+      Result a;
+      need.reset();
+      start(c, *s, pg, 'a', log_of(pg), true, &a);
+      co_await until([&] { return a.r != 1; });
+      EXPECT_EQ(a.r, -ENOSPC) << "this tests nothing";
+      EXPECT_TRUE(need);
+      if (!need) co_return;
+      EXPECT_GT(need->bytes_in_several, osd::kLargeLog);
+      EXPECT_GE(need->old.stay, uint64_t(k.old_pairs) * 2000);
+      EXPECT_GE(need->old.all, need->old.stay);
+      EXPECT_EQ(co_await osd::note_short(*s, pg, *need), 0);
+    }
+    co_await s->close();
+  });
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    auto noted = co_await osd::noted_short(*s);
+    EXPECT_TRUE(noted);
+    if (!noted) co_return;
+    EXPECT_FALSE(noted->fits(*s));
+    int gone = 0;
+    while (!noted->fits(*s) && gone < n) {
+      co_await unfill(*s, gone, gone + 1);
+      ++gone;
+      if (gone % 8 == 0) co_await s->checkpoint();
+    }
+    co_await s->checkpoint();
+    EXPECT_TRUE(noted->fits(*s)) << "stays down on a store with " << (room(*s) >> 20) << " MiB free";
+    EXPECT_FALSE(s->has_room(*noted)) << "this tests nothing: they fit in one";
+    if (!noted->fits(*s)) co_return;
+    // As little as that lets it boot with.
+    for (; gone > 0; --gone) {
+      Txn t;
+      t.write(fill_name(gone - 1), 0, bl(std::string(1 << 20, 'f')));
+      EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      if (noted->fits(*s)) continue;
+      co_await unfill(*s, gone - 1, gone);
+      co_await s->checkpoint();
+      break;
+    }
+    EXPECT_TRUE(noted->fits(*s));
+    wait.limit = std::chrono::seconds(4);
+    osd::PgCommits c;
+    std::vector<Result> res(pgs.size());
+    for (size_t i = 0; i < pgs.size(); ++i) start(c, *s, pgs[i], char('a' + i), log_of(pgs[i]), true, &res[i]);
+    bool ended = !k.checkpoints;
+    int checkpoints = 0;
+    if (k.checkpoints) rt::spawn_fn([&]() -> rt::Task<void> {
+      for (int i = 0; running; ++i) {
+        Txn t;
+        t.omap_setkeys(ghobject_t(fill_name(n)), {{"c" + std::to_string(i % 500), bl(std::string(300, 'c'))}});
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        co_await s->checkpoint();
+        ++checkpoints;
+        co_await pass(ms(1));
+      }
+      ended = true;
+    });
+    co_await all_done();
+    co_await until([&] { return ended; });
+    for (auto& r : res) EXPECT_EQ(r.r, 0) << "it would boot, and stop again";
+    if (k.checkpoints) EXPECT_GT(checkpoints, 3);
+    EXPECT_EQ(co_await osd::forget_short(*s), 0);
+    co_await sound(*s);
+    co_await s->close();
+  });
+}
+
+// What the logs of a note need together: small ones as before, each in one transaction; of large ones
+// what each adds, and once what the largest takes meanwhile. And notes of builds that did not
+// say how a log goes in: by its size, a byte below and at that of a large one.
+TEST_F(LogWaitTest, WhatNotedLogsNeedInSeveral) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    const spg_t third(pg_t(9, 1));
+    for (auto& pg : {kPg, other, third}) EXPECT_EQ(co_await s->commit(info_txn(pg, 10)), 0);
+    store::Need whole;
+    whole.keys = 5;
+    whole.pairs = 100;
+    whole.bytes = 4 << 20;
+    // One that goes in one, or not at all.
+    EXPECT_EQ(co_await osd::note_short(*s, kPg, whole), 0);
+    auto got = co_await osd::noted_short(*s);
+    EXPECT_TRUE(got);
+    if (!got) co_return;
+    EXPECT_EQ(got->in_several.blocks, 0u);
+    EXPECT_EQ(got->in_several.bytes, whole.bytes);
+    EXPECT_EQ(got->in_several.pairs, whole.pairs);
+    // And two large ones.
+    constexpr uint64_t kMiB = 1 << 20;
+    EXPECT_EQ(co_await osd::note_short(*s, other, {whole, 10 * kMiB, {.all = 6 * kMiB, .stay = 2 * kMiB}}), 0);
+    EXPECT_EQ(co_await osd::note_short(*s, third, {whole, 5 * kMiB, {.all = 50 * kMiB, .stay = 0}}), 0);
+    got = co_await osd::noted_short(*s);
+    EXPECT_TRUE(got);
+    if (!got) co_return;
+    EXPECT_EQ(got->bytes, 3 * whole.bytes);
+    EXPECT_EQ(got->in_several.bytes, whole.bytes) << "of the small one only";
+    // They add 2 * (12 - 6) and nothing; the peaks are 36 - 12 and 15.
+    EXPECT_EQ(got->in_several.blocks, 36 * kMiB / 4096);
+
+    // Of an older build.
+    const auto log = osd::stored_log(*s, kPg);
+    EXPECT_TRUE(log);
+    if (!log) co_return;
+    const uint64_t least = osd::kLargeLog - Txn::kRecordBase;  // with no pairs
+    for (const uint64_t bytes : {least - 1, least}) {
+      for (const bool all : {false, true}) {  // with all that main 5d0d2af wrote, or before #167
+        ceph::bufferlist b;
+        encode(log->first, b);
+        encode(log->second, b);
+        encode(uint64_t(0), b);
+        encode(uint64_t(5), b);
+        encode(bytes, b);
+        if (all) for (int i = 0; i < 8; ++i) encode(uint64_t(0), b);
+        Txn t;
+        t.omap_rmkeys(osd::short_note_oid(), {stringify(other), stringify(third)});
+        t.omap_setkeys(osd::short_note_oid(), {{stringify(kPg), std::move(b)}});
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        got = co_await osd::noted_short(*s);
+        EXPECT_TRUE(got);
+        if (!got) co_return;
+        EXPECT_EQ(got->bytes, bytes);
+        EXPECT_EQ(got->in_several.blocks, bytes < least ? 0 : 3 * osd::kLargeLog / 4096);
+        EXPECT_EQ(got->in_several.bytes, bytes < least ? bytes : 0);
+      }
+    }
+    co_await s->close();
+  });
+}
+
+// A log just below 1 MiB goes in one, or not at all: the note says so.
+TEST_F(LogWaitTest, TheNoteOfASmallLog) {
+  wait.limit = ms(200);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    EXPECT_EQ(co_await s->commit(info_txn(kPg, 10)), 0);
+    int n = co_await fill(*s, 0);
+    for (int turn = 0; turn < 4; ++turn) {  // also what checkpoints give back
+      for (int r = 0; r == 0; ++n) {
+        Txn t;
+        t.write(fill_name(n), 0, bl(std::string(16 << 10, 'f')));
+        r = co_await s->commit(std::move(t));
+      }
+      co_await s->checkpoint();
+    }
+    for (const bool large : {false, true}) {
+      int entries = 200;
+      while (log_txn(entries + 1, 0, 0, "new", 1000).record_bound() < osd::kLargeLog) ++entries;
+      Txn t = log_txn(entries + large, 0, 0, "new", 1000);
+      const uint64_t bound = t.record_bound();
+      osd::PgCommits c;
+      Result a;
+      need.reset();
+      start(c, *s, kPg, 'a', std::move(t), true, &a);
+      co_await until([&] { return a.r != 1; });
+      EXPECT_EQ(a.r, -ENOSPC) << "this tests nothing";
+      EXPECT_TRUE(need);
+      if (need) EXPECT_EQ(need->bytes_in_several, large ? bound : 0);
+    }
     co_await s->close();
   });
 }

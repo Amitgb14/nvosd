@@ -37,6 +37,27 @@ inline constexpr uint64_t kSmallLog = store::Txn::kRecordBase + (16 << 10);
 // bound: Txn::record_bound(). peering: it is from there, not a write or a push.
 inline bool is_log(uint64_t bound, bool peering) { return peering && bound >= kSmallLog; }
 
+// What a PG log takes that goes in several transactions (commit_staged()), in bytes: what it adds in
+// the end, and so much more until it is in. Of many that is needed once, as they take turns.
+struct LogTakes {
+  uint64_t adds = 0, peak = 0;
+  LogTakes() = default;
+  // bytes: Txn::record_bound() of the log. What is there and stays is written again.
+  LogTakes(uint64_t bytes, const store::OldKeys& old) {
+    const uint64_t all = bytes + old.stay;
+    adds = store::kOmapKeeps * (all - std::min(all, old.all));
+    peak = store::kOmapTakes * all - adds;
+  }
+};
+
+// What a PG log needs that found no room: in one transaction, and in several.
+struct LogNeed : store::Need {
+  uint64_t bytes_in_several = 0;  // its Txn::record_bound(). 0: it goes in one, or not at all
+  store::OldKeys old;
+  LogNeed(store::Need whole = {}, uint64_t several = 0, store::OldKeys o = {})
+      : store::Need(whole), bytes_in_several(several), old(o) {}
+};
+
 // How long a PG log waits for room. Its PG serves nobody meanwhile, on no OSD: a
 // PG is active once all its OSDs have the log. So the wait has an end, and then
 // the OSD stops: the others go on without it.
@@ -58,7 +79,7 @@ struct LogWait {
   std::function<void()> first = {};
   // Set when it gives up: what the log takes. Not if that is in, and only removals
   // that belong to it found no space.
-  std::optional<store::Need>* need = nullptr;
+  std::optional<LogNeed>* need = nullptr;
 };
 
 // The PG's info, once the disk has nothing of its log: as if all were trimmed.
@@ -183,7 +204,7 @@ class PgCommits {
       }
       if (then == Then::kGiveUp) {
         const store::Need need = co_await s.need(txn);
-        if (w.need && !switched) *w.need = need;
+        if (w.need && !switched) *w.need = LogNeed(need, how.small ? 0 : bytes, old_keys.value_or(store::OldKeys()));
         co_return r;  // (and those joined with it stay, too)
       }
       if (then == Then::kDrop) {
@@ -317,14 +338,11 @@ class PgCommits {
 
   std::map<spg_t, std::deque<Waiting>> running_;  // PGs with a large one running: those after it
   std::set<spg_t> logs_;  // PGs with a log running, see log_runs()
-  struct Wants {
-    uint64_t adds = 0, peak = 0;
+  struct Wants : LogTakes {
     Wants() = default;
-    Wants(uint64_t bytes, const store::OldKeys& old, bool small) {
-      const uint64_t all = bytes + old.stay;
+    Wants(uint64_t bytes, const store::OldKeys& old, bool small) : LogTakes(bytes, old) {
       // (Small ones have no turns: they go in one, and many at once.)
-      adds = small ? store::kOmapTakes * all : store::kOmapKeeps * (all - std::min(all, old.all));
-      peak = store::kOmapTakes * all - adds;
+      if (small) adds += std::exchange(peak, 0);
     }
   };
   std::map<spg_t, Wants> wants_;  // of those: what they will take, but not while one is written
