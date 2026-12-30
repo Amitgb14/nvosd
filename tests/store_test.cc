@@ -1959,7 +1959,7 @@ TEST_F(StoreTest, SpaceFreedDuringTheIdleCheckpointReturnsToo) {
     co_await until([&] { return held; });  // the waiter's
     EXPECT_EQ(s->stats().checkpoints, x.checkpoints + 1);
     co_await x.remove(*s, 2, 4);
-    EXPECT_EQ(x.used(*s), 4u << 20);
+    EXPECT_GE(x.used(*s), 4u << 20);  // (and the blocks it holds ready for pages of the index)
     x.hold = false;
     co_await until([&] { return s->stats().checkpoints == x.checkpoints + 2; });
     EXPECT_EQ(x.used(*s), 2u << 20);  // the second removal was too new for it
