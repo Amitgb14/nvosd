@@ -27,7 +27,7 @@ ceph::bufferlist marker() {
   ceph::bufferlist bl;
   bl.append("\xff\xff\0\0\0\0", 6);
   bl.append("the OSD's maps are in nvosd_osdmap_dir, written by a newer nvosd-osd "
-            "(nvosd-store PATH maps-to-old-form)");
+            "(nvosd-store PATH maps-to-old-form, then to-format-8)");
   return bl;
 }
 

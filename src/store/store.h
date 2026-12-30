@@ -22,8 +22,8 @@
 //   in memory (index.h). A checkpoint writes the tree's changed pages, and
 //   in a slot the changed parts of the allocation bitmap and a header that
 //   names the tree's root. A mount reads the newest valid slot and replays
-//   the log from there; it stops at the first record that is torn or whose
-//   data checksum does not match.
+//   the log from there; it stops at the first record that is torn, or whose
+//   data checksum does not match if no later record says that it was durable.
 // - What it takes in memory follows StoreOptions (and set_memory()), not the
 //   number of objects.
 // - Durability: kPlp and kLab issue no flushes (power-loss-protected NVMe,
@@ -110,6 +110,7 @@ struct StoreOptions {
   // waits as long as this is true. So a test does not depend on the disk's speed.
   bool keep_own = true;  // for tests: false fills it as builds before #167 do, which kept nothing for removals
   std::function<bool()> hold_ckpt = {};
+  std::function<void()> on_flush = {};  // for tests: called before each flush of the disk
   // Let other threads read the index while holding Store::share_index():
   // the store's thread then takes it exclusively whenever it changes the
   // index (applying a commit, moving inline data at a checkpoint). Off:
@@ -456,6 +457,7 @@ struct StoreStats {
   uint64_t checkpoints = 0;
   uint64_t last_ckpt_bytes = 0, last_ckpt_us = 0;  // written, start to done
   uint64_t replayed_records = 0;
+  uint64_t replayed_unchecked = 0;  // of these, with data that the mount did not look at: see Store::open()
   uint64_t flushes = 0;
   uint64_t split_writes = 0;  // writes put in pieces: no free run was long enough
   uint64_t split_moves = 0;   // and inline writes, when a checkpoint moved them
@@ -502,9 +504,19 @@ class Store {
                            std::string* err);
   // Mount one shard: load its checkpoint, replay its log. Shards are
   // independent stores; each is used from one thread. *err explains failures.
+  // The data of records that were durable for sure before the stop is not
+  // checked: if it is damaged, reads of the object say so. The log ends at the
+  // first record that may not have been, and is not whole: see mount_notes().
   static rt::Task<std::unique_ptr<Store>> open(const std::string& path, StoreOptions opts,
                                                std::string* err, unsigned shard = 0);
   ~Store();
+  // For people, from open(): where the log ended if that was not its usual end, with
+  // the object if it is one's data. Empty after a clean stop.
+  const std::vector<std::string>& mount_notes() const;
+  // Write the store as builds before format 9 read it (0 or -errno), then close() it: the
+  // next open() by this build converts it again. No commit is taken after this (-ESHUTDOWN). A crash
+  // leaves a store that this build opens, and older ones if it was far enough.
+  rt::Task<int> to_format_8();
 
   // Apply and make durable. Returns 0 or -errno (-ENOSPC, -E2BIG, -EIO, and
   // -ESHUTDOWN once close() was called). All but -EIO leave the store as it was.
