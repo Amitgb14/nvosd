@@ -499,8 +499,8 @@ step_old() {
   lose
   give_up_l
   stop "$R"
-  # (A build from before the maps' new form refuses them.)
-  "$STORE" "$D/osd/$R/block" maps-to-old-form >/dev/null || fail "osd.$R: maps-to-old-form"
+  # (It refuses the maps' new form and the new format: that one last.)
+  for way in maps-to-old-form to-format-8; do "$STORE" "$D/osd/$R/block" $way >/dev/null || fail "osd.$R: $way"; done
   NVOSD_OSD=$OLD_OSD start "$R"
   until_ 60 "unfound objects with the old build" is "$P,$R" ".*active.*recovery_unfound.*" $((N + 1))
   ! mark revert || fail "revert with an old build: $(<"$T/mark")"

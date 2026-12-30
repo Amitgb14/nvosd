@@ -283,8 +283,10 @@ nobody has yet run them from scratch on another machine.
 | Stored maps | `osd_maps_test`; `scripts/old-maps-check.sh`; `scripts/maps-check.sh OLD_NVOSD_OSD` | maps against those of simulated monitors, with crashes, damage, wrong CRCs, no room and maps larger than a log record; what clients with an older map are sent; on the cluster, with a build from before maps were stored as incrementals: upgrade, refusal by the old build, a damaged map, the way back and up again, with data |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
 | Cost of a change | `bench/write-cost.sh cpu\|iops BEFORE AFTER` | 4 KiB overwrites at QD1, 16 and 64 with two builds of `nvosd-osd` in turn: CPU time per write or IOPS, and how far off the difference can be. For single steps of a write without a cluster: `build/nvosd/tools/bench/nvosd-op-cost` |
+| Where a write's time goes | `bench/write-time.sh` (`quickstart.sh --osds 3 --cores 1 --size 4`) | a 4 KiB write of three copies at QD1, stage by stage, next to 17 December (`bench/results/latency-1.md`); the result is `bench/results/write-time.md` |
 | Checkpoints | `build/nvosd/tools/bench/nvosd-ckpt-stall FILE --size-gb 3` | no cluster: commits per second, the longest commit while new objects are written, and what commits waited for; `--overwrites N` after them, `--full PERCENT`, `--omap 1`, `--qd`, `--log-mb`, `--index-mb` |
 | Loading a model | `bench/model-load/prepare.sh` once, then `bench/model-load/run.sh MODEL_DIR` | seconds, GB/s and CPU to load safetensors through S3, CephFS and RBD, from nvosd, nvosd `--no-poll`, BlueStore and a local file |
+| First reads after a start | `MODEL_DIR=... bench/model-load/cluster.sh nvosd bench/model-load/cold.sh`; without a cluster `bench/read-buffers/run.sh build/nvosd/read-buffers FILE` | GB/s, page faults and CPU for a GB of 4 MiB reads that find an empty data cache, a full one, their data in it, or no cache; and what new memory costs a read: the page faults apart from the zeroing |
 | Short and long keys | `bench/key-length/prepare.sh` once, then `bench/key-length/run.sh` | requests a second, latency, size of the index and bytes written, with object names and omap keys of 16, 128 and 512 bytes; `FILE=bench/key-length/limit.sh`: whether the client limits it; results in `bench/results/key-length.md` |
 | Fan-out | `build/nvosd/tools/bench/nvosd-bench --pool nv3 --qd 1 --mode both` | with and without client fan-out |
 | Load | `rados bench`, `rbd bench` | throughput; deep-scrub the pool afterwards |
@@ -505,7 +507,7 @@ from the hot path.
 
 ### The index as built
 
-(`src/store/btree.h`, `src/store/index.h`; store format 8.)
+(`src/store/btree.h`, `src/store/index.h`; store format 9.)
 
 - **Tree**: one per shard, in the data region next to the data. Pages are
   4 KiB (more when one entry is larger), written once to fresh blocks, each
@@ -538,7 +540,7 @@ from the hot path.
 - **Mount** reads the header, the bitmap and the tree's root, then replays
   the log. At its end the header has the blocks of the pages above the leaves, what
   of them is beyond a block each, the longest key and how many are long: the room for a
-  checkpoint is reckoned with them. Older builds of format 8 skip them, and write none.
+  checkpoint is reckoned with them. Older builds, of format 8, skip them, and write none.
   After one of those the pages above the leaves are read at the mount, before the log is
   replayed; the longest key counts as half a page then, until the tree has been empty once, or fsck with repair
   has counted all. Do not go back to a build from before #182 while the store has keys of more
@@ -558,6 +560,40 @@ from the hot path.
 - **Older stores** (formats 3 to 6) are converted at the first mount: that
   one loads the old index in memory as before, and needs free space for the
   tree. After it, older builds cannot open the store.
+
+- **Format 9** (#167) differs from 8 in two things. A log record says up to which number all
+  records before it were durable, with their data, when it was made; and the header has a list of
+  the index's parts, one so far. A store of format 8 is converted at its first mount, with one
+  checkpoint; nothing else is rewritten.
+- **Replay** walks the log twice. The first walk reads the records alone and finds the highest number
+  that one of them gives as safe. What is behind a record that is not whole does not count, nor does
+  one of an older mount. The second walk applies them. It reads and checks the data of a record only
+  if that may not have been durable: that of the others may have been freed and written again since
+  (which the store does not do yet). Data in the log itself (`inline_max`) is always checked.
+- **What a mount says** about the log, for each core (nvosd-osd on stderr, nvstore in the OSD's log):
+  - *Nothing* after a clean stop, or if the log had its usual end. Data below the safe number that is
+    damaged does not show here, but at the first read or deep scrub, as an error of that object, which
+    a repair mends from another copy. Before format 9 it ended the replay without a word, and
+    all writes after it were lost.
+  - `the log ends at record L: the data of OBJECT at OFFSET is not whole; N later records skipped`, or
+    `... it is not whole itself`. After a power cut that is usual, for writes that nobody was told are
+    done, and the line says so. (The last record acknowledged has none behind it that calls it safe: if
+    that one is damaged, the line is the same.)
+  - `... It was on the disk once, so this is damage ... at least K records are lost, though they were
+    acknowledged`: a later record says that this one was safe. So also with `it is not there`, if the header
+    is gone. For that the mount looks on behind the end of the log, for 8 MiB, and as much from where the log
+    starts again; damage in front of a record larger than that shows as the usual end.
+  - A power cut with durability `lab` on a disk with a volatile cache may lose data that was called safe.
+    Then those objects' reads fail, where before the store went back to the last whole write.
+- **Way back** to a build that knows format 8: stop the OSD, `nvosd-store PATH to-format-8` (for
+  nvstore PATH is `DIR/block`), and start the older build. No command of this build but `restore` may
+  touch the store in between, not even `list`: each opens the store and converts it again. For
+  nvosd-osd from before the maps were stored as incrementals (#134) `maps-to-old-form` is needed too, and
+  comes first: `to-format-8` is always the last.
+- **An older build refuses a store of format 9** with `no valid checkpoint` (nvstore: `start_shards shard
+  0: no valid checkpoint`, and the mount fails with EIO). That is no damage. Do not format the device:
+  start the newer build, or use the way back. From format 9 on a build that meets a newer format
+  says `written by a newer build (format N)`.
 
 ### Copies of the superblock and the shard table
 
@@ -725,10 +761,11 @@ from the epoch each had when it stopped. A map is stored before any PG sees it.
   and age out. The commit of the first new map also puts a value there that
   is no map: `nvosd-osd` of older builds decodes all of them when it starts,
   and refuses the store ("corrupt stored osdmap: ... cannot decode v=255")
-  before it changes anything. The store's format is the same, so older builds of
-  `nvosd-store` still open it.
+  before it changes anything. (Builds from before format 9 refuse the store before
+  they come to the maps, with "no valid checkpoint".)
 - **The way back**: with the OSD stopped, `nvosd-store PATH maps-to-old-form` of
-  this version, then start the older build. It writes the last 200 maps in full
+  this version, then `nvosd-store PATH to-format-8`, then start the older build. In this
+  order: every command but `restore` makes the store format 9 again. The first one writes the last 200 maps in full
   beside the others and exchanges them in one commit, so a crash leaves a store
   that this build or the older one starts on. It is refused, and nothing
   changed, if core 0's store has no room for them (200 full maps; 100 MB with
@@ -1539,7 +1576,8 @@ they change nothing:
 
 *Going back*: an older build reads and writes such objects and logs, and this one can
 take over again, any number of times (`pg-log-check.sh back`). Its maps must have the
-old form each time (`nvosd-store PATH maps-to-old-form`, "Stored maps"). The logs it finds are
+old form each time, and its store format 8 (`nvosd-store PATH maps-to-old-form`, then
+`to-format-8`, "Stored maps"). The logs it finds are
 right where this build wrote them.
 
 *OSDs of both builds in a PG* can be written to and recover. What an older build

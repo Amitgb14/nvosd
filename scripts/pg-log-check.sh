@@ -72,17 +72,20 @@ ok() { echo "ok   $*"; }
 py() { timeout 280 podman exec nvosd-mon python3 -I /tmp/pg-log-check.py $POOL "$@"; }
 read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
 [[ ${#OSDS[@]} == 3 ]] || fail "need exactly 3 nvosd OSDs (found: ${OSDS[*]:-none})"
-# Before an older build starts (NVOSD_OSD): it refuses the maps as this one stores them.
-old_maps() {
-  [[ -z ${NVOSD_OSD:-} ]] || build/nvosd/tools/store/nvosd-store "$D/osd/$1/block" maps-to-old-form >/dev/null ||
-    fail "osd.$1: maps-to-old-form"
+# Before an older build starts (NVOSD_OSD): it refuses the maps as this one stores them, and the
+# format: that one last, as each command brings it back.
+for_older() {
+  local way
+  [[ -z ${NVOSD_OSD:-} ]] || for way in maps-to-old-form to-format-8; do
+    build/nvosd/tools/store/nvosd-store "$D/osd/$1/block" $way >/dev/null || fail "osd.$1: $way"
+  done
 }
-start() { old_maps "$1"; scripts/test-cluster.sh nvosd-start "$1" "${FAST[@]}" "${EXTRA[@]}" >/dev/null || fail "osd.$1 did not start"; }
+start() { for_older "$1"; scripts/test-cluster.sh nvosd-start "$1" "${FAST[@]}" "${EXTRA[@]}" >/dev/null || fail "osd.$1 did not start"; }
 stop() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; }
 # Starts osd.$1 and returns as soon as its process runs, before it is up: peering
 # writes a log within some tenths of a second from then. Then: kill_it.
 launch() {
-  old_maps "$1"
+  for_older "$1"
   scripts/no-crash.sh --put-away "$1"; rm -f "build/osd$1.pid"
   scripts/test-cluster.sh nvosd-start "$1" "${FAST[@]}" "${EXTRA[@]}" >/dev/null 2>&1 &
   starter=$!
