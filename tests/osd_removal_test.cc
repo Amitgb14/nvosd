@@ -3441,11 +3441,13 @@ class RevertTest : public TurnsTest {
     ceph::bufferlist bl;
     ss.encode(bl);
     t.setattr(c, head, kSnapsetAttr, bl);
-    PG::WriteInfo w;
+    co_await osd->store().warm(named(name));
+    const auto on = osd->store().lookup(head);
+    PG::WriteInfo w = before_write(on);
     w.exists = !whiteout;
     w.stored = whiteout;
     w.new_size = w.exists ? data.length() : 0;
-    w.clones = snaps.size();
+    w.clones = int64_t(snaps.size()) - (on ? int64_t(snapset_of(on->xattrs).clones.size()) : 0);
     const store::Need need = store::need_at_most(t);
     eversion_t v;
     version_t uv = 0;
@@ -3770,6 +3772,43 @@ TEST_F(RevertTest, AWhiteoutThatWasLeftGoesWithTheNextTrim) {
     EXPECT_TRUE(co_await until([&] { return !there("left"); }, 5s));
     EXPECT_TRUE(there("stays") && there("usual"));
     EXPECT_EQ(clones("stays"), kOne);
+  });
+}
+
+// Nor need another snapshot be removed: a scrub finds it, too. Not one that has a clone again by the
+// time that its turn comes.
+TEST_F(RevertTest, AWhiteoutThatWasLeftGoesAfterAScrub) {
+  run([&]() -> rt::Task<void> {
+    co_await alone();
+    co_await put("a-left", {}, true);
+    co_await put("b-again", {}, true);
+    co_await put("z-left", {}, true);
+    co_await put("stays", {kKept}, true);
+    co_await put("usual", {});
+    for (auto name : {"damaged", "says nothing"}) {  // (nobody knows of their clones)
+      co_await put(name, {kKept}, true);
+      const coll_t c(pg);
+      ObjectStore::Transaction t;
+      ceph::bufferlist bad;
+      bad.append("bad");
+      if (name == std::string("damaged")) t.setattr(c, ghobject_t(named(name)), kSnapsetAttr, bad);
+      else t.rmattr(c, ghobject_t(named(name)), kSnapsetAttr);
+      osd->queue_transaction(*osd->find_pg(pg), std::move(t));
+    }
+    OsdTest::take_object(*osd, named("b-again"));
+    PG* p = osd->find_pg(pg);
+    p->start_scrub(ScrubTurn{}, ceph_clock_now());
+    EXPECT_TRUE(co_await until([&] { return !there("a-left"); }));
+    EXPECT_TRUE(there("b-again") && there("z-left"));
+    const auto& last = p->ps().get_pg_log().get_log().log.back();
+    EXPECT_TRUE(last.is_delete() && last.soid == named("a-left")) << last;
+    co_await put("b-again", {kKept}, true);
+    OsdTest::free_object(*osd, named("b-again"));
+    EXPECT_TRUE(co_await until([&] { return !there("z-left"); }));
+    EXPECT_TRUE(there("b-again") && there("stays") && there("usual"));
+    EXPECT_EQ(clones("b-again"), kOne);
+    EXPECT_TRUE(there("damaged") && there("says nothing"));
+    EXPECT_EQ(p->ps().get_info().stats.stats.sum.num_whiteouts, 4);
   });
 }
 

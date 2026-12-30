@@ -1216,6 +1216,10 @@ rt::Task<void> Osd::remove_whiteout(spg_t pgid, hobject_t oid) {
     co_await reactor_.sleep_for(std::chrono::seconds(1));
 }
 
+rt::Task<void> Osd::remove_whiteouts(spg_t pgid, std::vector<hobject_t> oids) {
+  for (auto& oid : oids) co_await remove_whiteout(pgid, oid);
+}
+
 // The mgr takes the PG's primary from its map, which can be newer than ours.
 void Osd::handle_scrub_request(spg_t pgid, epoch_t e, bool deep, bool repair) {
   if (stopping_) return;
