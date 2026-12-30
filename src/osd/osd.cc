@@ -1477,7 +1477,8 @@ rt::Task<void> Osd::pg_summary_loop() {
                     << cp.rec_ns / cp.n / 1000.0 << " apply " << cp.apply_ns / cp.n / 1000.0
                     << " us; applied->durable " << per(cp.durable_ns, cp.n) << " us; "
                     << cp.groups << " log writes, " << per(cp.group_write_ns, cp.groups) << " us each; "
-                    << cp.flushes << " flushes, " << per(cp.flush_ns, cp.flushes) << " us each\n";
+                    << cp.flushes << " flushes, " << per(cp.flush_ns, cp.flushes) << " us each; data "
+                    << cp.direct_bytes / 1048576 << " MiB as it came, " << cp.copied_bytes / 1048576 << " MiB copied\n";
         cp = store::CommitProf();
         if (g_read_lat.total.count) {
           std::cerr << "osd." << cfg_.whoami << " read latency:\n";

@@ -173,7 +173,7 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
     ClientBudget::Share share;  // a client's message
   };
 
-  rt::Task<ceph::bufferptr> read_bytes(size_t n, unsigned align = 8);
+  rt::Task<ceph::bufferptr> read_bytes(size_t n, unsigned align = 8, unsigned skew = 0);
   rt::Task<void> write_bl(ceph::bufferlist bl);
   template <class F>
   rt::Task<void> write_frame(F& frame);
