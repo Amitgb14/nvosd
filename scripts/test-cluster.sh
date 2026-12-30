@@ -218,7 +218,9 @@ nvosd_start() {
   # This start writes a new log: what a crash left in the old one is kept (no-crash.sh).
   [[ ! -f $log ]] || grep -aE 'ceph_abort_msg\(|FAILED ceph_assert|\*\*\* Caught signal|terminate called|Segmentation fault|AddressSanitizer' \
     "$log" | sed "s/^/osd$id: /" >>"$root/build/osd-crashes.log" || true
-  nohup "${NVOSD_OSD:-$root/build/nvosd/tools/osd/nvosd-osd}" --osd-data "$D/osd/$id" -c "$D/etc/ceph.conf" "$@" \
+  # In a session of its own: a stop signal to the script that starts it (no-crash.sh, timeout, a terminal) goes to
+  # that one's process group, and must not stop the OSD. (No job control here, so setsid keeps the pid.)
+  setsid nohup "${NVOSD_OSD:-$root/build/nvosd/tools/osd/nvosd-osd}" --osd-data "$D/osd/$id" -c "$D/etc/ceph.conf" "$@" \
     >"$log" 2>&1 &
   echo $! >"$pidf"
   for _ in $(seq 60); do

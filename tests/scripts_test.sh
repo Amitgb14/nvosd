@@ -623,6 +623,25 @@ t_no_crash_stopped() {  # to the guard alone, and as from timeout: to it, then t
     ((SECONDS - t0 <= 10)) || no "$sig, $how: ended after $((SECONDS - t0)) s"
   done; done
 }
+t_no_crash_leaves_osds() {  # one that the check started goes on, whoever gets the signal, and stops when it is told to
+  nc_setup; tc up; stores 0
+  # shellcheck disable=SC2016
+  echo 'scripts/test-cluster.sh nvosd-start 0 >/dev/null && touch "$ST/started"; /usr/bin/sleep 20; exit 0' >"$ST/does"
+  local sig how pid osd
+  for sig in TERM INT HUP; do for how in alone group; do
+    rm -f "$ST/started"
+    # shellcheck disable=SC2016
+    setsid -w env --default-signal=INT,TERM,HUP bash -c 'echo $$ >"$ST/nc.pid"; exec "$R/scripts/some-check.sh"' >"$ST/out" 2>&1 &
+    soon test -e "$ST/started"; pid=$(<"$ST/nc.pid") osd=$(<"$R/build/osd0.pid")
+    kill -$sig "$pid"; [[ $how == alone ]] || kill -$sig -- "-$pid"
+    wait $!; rc=$?
+    [[ $rc != 0 ]] || no "$sig, $how: it says that all is well"
+    grep -q "nvosd-osd" "/proc/$osd/cmdline" 2>/dev/null || no "$sig, $how: osd.0 does not run any more"
+    ! grep -q "not running any more" "$ST/out" || no "$sig, $how: $(tail -1 "$ST/out")"
+    tc nvosd-stop 0; expect 0 "$sig, $how: stop"
+    ! kill -0 "$osd" 2>/dev/null || no "$sig, $how: osd.0 did not stop"
+  done; done
+}
 t_no_crash_in_every_check() {  # m0 and the one of NvStore have no nvosd OSDs
   local f
   for f in "$SCRIPTS"/*-check.sh; do
