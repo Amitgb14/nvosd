@@ -2032,6 +2032,59 @@ TEST_F(SharedMapsTest, OnceForEachConnectionAndEpoch) {
     EXPECT_LE(OsdTest::maps_shared(*osd), 7u);
   });
 }
+// Ops wait here for a PG that we have not made yet, and then it is another OSD's: their clients
+// get that map, though they send nothing more.
+TEST_F(SharedMapsTest, WhoseOpWaitsForAPgThatMoves) {
+  with([&]() -> rt::Task<void> {
+    auto we_are = [&](bool up) -> rt::Task<bool> {
+      sim->mon.step(0, [&](OSDMap::Incremental& i) {
+        entity_addr_t a;
+        a.parse("v2:10.9.0.1:6800/1");
+        i.new_state.clear();
+        i.new_up_client.clear(), i.new_up_cluster.clear(), i.new_hb_back_up.clear(), i.new_hb_front_up.clear();
+        i.new_weight[0] = CEPH_OSD_IN;
+        if (up) i.new_up_client[0] = i.new_up_cluster[0] = i.new_hb_back_up[0] = i.new_hb_front_up[0] = entity_addrvec_t(a);
+        else i.new_state[0] = CEPH_OSD_UP;
+      });
+      sim->check();
+      co_return co_await reaches(mon.newest());
+    };
+    if (mon.now->is_up(0)) EXPECT_TRUE(co_await we_are(false));
+    EXPECT_TRUE(co_await we_are(true));
+    const auto& [pool, info] = *mon.now->get_pools().begin();
+    spg_t pg;
+    for (unsigned p = 0; p < info.get_pg_num(); ++p)
+      if (mon.now->get_pg_acting_primary(pg_t(p, pool)) == 0) pg = spg_t(pg_t(p, pool));
+    EXPECT_EQ(mon.now->get_pg_acting_primary(pg.pgid), 0);
+    auto waits = [&](Client& c) {
+      OsdTest::op(*osd, c.conn, ceph::make_message<MOSDOp>(0, ++tid, hobject_t(object_t("o"), "", CEPH_NOSNAP, pg.pgid.ps(), pool, ""),
+                                                           pg, osd->epoch(), 0, 0));
+    };
+    auto c = connect(), d = connect(), gone = connect(), idle = connect();
+    for (int i = 0; i < 3; ++i) waits(c);
+    waits(d);
+    waits(gone);
+    gone.conn->close();
+    EXPECT_EQ(co_await gets(c), "");
+    // Still ours: they wait on, and need no map for that.
+    sim->mon.step(0, [](OSDMap::Incremental& i) {
+      i.new_state.clear();
+      i.new_up_client.clear(), i.new_up_cluster.clear(), i.new_hb_back_up.clear(), i.new_hb_front_up.clear();
+    });
+    sim->check();
+    EXPECT_TRUE(co_await reaches(mon.newest()));
+    EXPECT_EQ(mon.now->get_pg_acting_primary(pg.pgid), 0);
+    EXPECT_EQ(co_await gets(c), "");
+    const uint64_t before = OsdTest::maps_shared(*osd);
+    EXPECT_TRUE(co_await we_are(false));
+    EXPECT_NE(mon.now->get_pg_acting_primary(pg.pgid), 0);
+    const std::string both = "i" + std::to_string(mon.newest() - 1) + " i" + std::to_string(mon.newest());
+    EXPECT_EQ(co_await gets(c), both);  // (once for its three ops)
+    EXPECT_EQ(co_await gets(d), both);
+    EXPECT_EQ(co_await gets(idle), "");
+    EXPECT_EQ(OsdTest::maps_shared(*osd), before + 2);
+  });
+}
 // What it lacks is only on disk: small ones, large ones, and in pieces.
 TEST_F(SharedMapsTest, FromTheStore) {
   mon.steps(3);

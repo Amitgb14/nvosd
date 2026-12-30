@@ -1136,6 +1136,28 @@ TEST_F(ResentTest, DroppedWhileItWaitsForThePg) {
     co_await others_write_and_it_comes(c, d);
   });
 }
+// Ops that wait for a PG of ours, which peers, when it goes to another OSD, or its pool is deleted: nobody
+// answers them here, and a client that waits for its only op sends nothing more. So it is sent the map.
+class MovedPgTest : public ResentTest, public ::testing::WithParamInterface<bool> {};
+INSTANTIATE_TEST_SUITE_P(PoolDeleted, MovedPgTest, ::testing::Bool());
+TEST_P(MovedPgTest, ClientsOfHeldOpsGetTheMap) {
+  run([&]() -> rt::Task<void> {
+    co_await begin();
+    auto c = client(), d = client(), gone = client(), idle = client();
+    change_and_apply({0}, 0, [&](OSDMap::Incremental& i) { resize(i); });
+    for (int i = 1; i <= 3; ++i) OsdTest::op(*osd, c, append(i));
+    OsdTest::op(*osd, d, append(1, "p", 8));
+    OsdTest::op(*osd, gone, append(1, "q", 9));
+    gone->close();
+    EXPECT_EQ(OsdTest::ops_held(*osd, pg), 5u);
+    for (auto& x : {c, d, idle}) EXPECT_EQ(x->map_sent, 0u);
+    if (GetParam()) change_and_apply({}, 0, [&](OSDMap::Incremental& i) { i.old_pools.insert(pg.pool()); });
+    else change_and_apply({1}, 1);
+    EXPECT_EQ(OsdTest::ops_held(*osd, pg), 0u);
+    for (auto& x : {c, d}) EXPECT_EQ(x->map_sent, now());
+    EXPECT_EQ(idle->map_sent, 0u);  // (it asked for nothing)
+  });
+}
 // Its client was told before: it had sent it already.
 TEST_F(ResentTest, DroppedAsItsClientIsToWait) {
   run([&]() -> rt::Task<void> {

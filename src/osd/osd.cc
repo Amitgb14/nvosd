@@ -894,7 +894,9 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
   // another OSD's now: no PG is here to drop them, as pg_interval_change() does.
   std::erase_if(held_, [&](auto& h) {
     spg_t spg;
-    return !find_pg(h.first) && !is_primary_of(h.first.pgid, &spg);
+    if (find_pg(h.first) || is_primary_of(h.first.pgid, &spg)) return false;
+    tell_held_of_map(h.second);
+    return true;
   });
   // Whatever waited for these maps.
   epoch_t now = map_->get_epoch();
@@ -2074,15 +2076,24 @@ void Osd::pg_interval_change(spg_t pgid) {
     }
     return;
   }
-  if (trace_ops)
-    if (auto it = held_.find(pgid); it != held_.end())
-      it->second.for_each([](const HeldOp& h) { OPTRACE(h.op, "dropped: no longer primary"); });
-  if (auto it = held_.find(pgid); it != held_.end()) it->second.clear();
+  if (auto it = held_.find(pgid); it != held_.end()) {
+    tell_held_of_map(it->second);
+    it->second.clear();
+  }
   dropped_.erase(pgid);
   // The clients watch at the new primary. What is left here would hold up
   // notifies, should the PG come back to us.
   if (pg && WatchRegistry::moved_away(pg->ps().get_primary().osd, cfg_.whoami))
     watches_->discard(objects_of(*pg));
+}
+
+// These ops are dropped, as the PG is another OSD's now. Their clients send them there once they
+// have this map. One that waits for its only op sends us nothing more, so dispatch_op() does not tell it.
+void Osd::tell_held_of_map(const HeldOps<hobject_t, HeldOp>& held) {
+  held.for_each([this](const HeldOp& h) {
+    OPTRACE(h.op, "dropped: no longer primary");
+    share_maps(h.conn, h.op->get_map_epoch());
+  });
 }
 
 void Osd::drop_blocklisted_watchers(const PG& pg) {
