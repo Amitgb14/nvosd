@@ -1,5 +1,6 @@
 #include "net/tcp.h"
 
+#include <cstdint>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -122,6 +123,8 @@ rt::Task<void> TcpStream::read_exact(char* p, size_t n) {
 rt::Task<ceph::bufferptr> TcpStream::read_ptr(size_t n, unsigned align, unsigned skew) {
   align = std::max(align, 8u);
   const unsigned before = skew ? align - skew : 0;
+  // (A buffer's length has 32 bits. What the peer says is n's can be anything.)
+  if (n > UINT32_MAX - before) throw NetError("too much data for one buffer");
   ceph::bufferptr bp = ceph::buffer::create_aligned(before + n, align);
   bp.set_offset(before);
   bp.set_length(n);

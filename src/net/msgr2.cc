@@ -271,10 +271,12 @@ rt::Task<void> Msgr2Conn::write_frame(F& frame) {
   co_await write_bl(frame.get_buffer(tx_asm_));
 }
 
-// How far into segment i of a message what should lie aligned begins. The data
-// of a replicated write starts with the length of its first write: what follows
-// it goes to the disk from here, if it lies aligned (Store::commit()). In an
-// encrypted frame the type cannot be read yet, and the data is copied.
+// How far into segment i of another OSD's message what should lie aligned begins.
+// The data of a replicated write usually starts with the length of its first
+// write: what follows it goes to the disk from here, if it lies aligned
+// (Store::commit()). It is copied if something else comes first (the name of an
+// xattr that the same transaction sets or removes before), and in an encrypted
+// frame, whose type cannot be read yet.
 static unsigned data_skew(const ceph::msgr::v2::segment_bls_t& segments, size_t i, uint32_t len) {
   constexpr size_t kData = 3;  // (after the header, front and middle)
   constexpr unsigned kLength = sizeof(ceph_le32);
@@ -311,7 +313,7 @@ rt::Task<Msgr2Conn::RxFrame> Msgr2Conn::read_frame() {
       if (uint32_t len = rx_asm_.get_segment_onwire_len(i); len > 0)
         f.segments.back().push_back(
             co_await read_bytes(len, rx_asm_.get_segment_align(i),
-                                tag == Tag::MESSAGE ? data_skew(f.segments, i, len) : 0));
+                                tag == Tag::MESSAGE && peer_entity_.is_osd() ? data_skew(f.segments, i, len) : 0));
     }
     ceph::bufferlist epilogue;
     if (uint32_t len = rx_asm_.get_epilogue_onwire_len(); len > 0)

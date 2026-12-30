@@ -1124,6 +1124,53 @@ TEST_F(StoreTest, CallersBufferOutlivesACommitThatFailedEarly) {
   });
 }
 
+// A store that closes waits for a write from the caller's buffer, too.
+TEST_F(StoreTest, CloseWaitsForAWriteFromTheCallersBuffer) {
+  const auto d = pattern(256 << 10, 7);
+  bool held = true, seen = false, closed = false;
+  int freed = 0, rc = 1;
+  rt::AlignedBuf mem(d.size());
+  std::memcpy(mem.data(), d.data(), d.size());
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    opts.cut_write = [&](StoreOptions::Write what, uint64_t len) -> uint64_t {
+      constexpr uint64_t kAll = StoreOptions::kInFlight - 1;
+      if (what != StoreOptions::Write::kCommit) return kAll;
+      if (len == d.size()) seen = true;
+      else if (len) return kAll;
+      return held ? StoreOptions::kInFlight : kAll;
+    };
+    auto s = co_await open();
+    auto& r = rt::Reactor::current();
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      ceph::bufferlist b;
+      b.push_back(ceph::bufferptr(ceph::buffer::claim_buffer(d.size(), mem.data(), make_deleter([&] { ++freed; }))));
+      Txn t;
+      t.write(obj("a"), 0, std::move(b));
+      rc = co_await s->commit(std::move(t));
+    });
+    while (!seen) co_await r.sleep_for(std::chrono::milliseconds(1));
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      co_await s->close();
+      closed = true;
+    });
+    co_await r.sleep_for(std::chrono::milliseconds(20));
+    EXPECT_FALSE(closed);
+    EXPECT_EQ(freed, 0);
+    held = false;
+    for (int i = 0; i < 1000 && !(closed && freed); ++i) co_await r.sleep_for(std::chrono::milliseconds(1));
+    EXPECT_TRUE(closed);
+    EXPECT_EQ(freed, 1);
+    EXPECT_EQ(rc, 0);
+  });
+  opts.cut_write = nullptr;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    EXPECT_TRUE(co_await read_all(*s, obj("a")) == d);
+    co_await s->close();
+  });
+}
+
 // A transaction that is refused lets go of the buffer, and takes no space.
 TEST_F(StoreTest, RefusedTransactionLetsGoOfTheCallersBuffer) {
   run([&]() -> rt::Task<void> {
