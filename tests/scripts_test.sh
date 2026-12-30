@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/test-cluster.sh, scripts/m4-check.sh, bench/write-cost.sh,
+# scripts/test-cluster.sh, scripts/m4-check.sh, bench/write-cost.sh, bench/write-time.sh,
 # bench/model-load, bench/key-length and some
 # functions of scripts/flags-check.sh and scripts/stray-check.sh against
 # stubs of podman, of the ceph and rados commands, of nvosd-osd and of
@@ -88,7 +88,7 @@ case $cmd in
     prog=$1; shift
     case $prog in
       ceph) [[ $1 == --connect-timeout ]] && shift 2; exec "$STUBS/ceph" "$@" ;;
-      python3) exec "$STUBS/m4-data" "$@" ;;
+      python3) [[ $1 != /tmp/lat.py ]] || exec "$STUBS/lat-py" "${@:2}"; exec "$STUBS/m4-data" "$@" ;;
       rados) exec "$STUBS/rados" "$@" ;;
     esac ;;
 esac
@@ -201,6 +201,39 @@ cat >"$top/bin/load-python" <<'STUB'
 # The Python with the loaders. ST/hang: a load that does not end.
 [[ -f $ST/hang ]] && { touch "$ST/hanging"; exec /usr/bin/sleep 60; }
 echo "{\"loader\": \"$2\", \"threads\": $3, \"s\": 1, \"GBps\": 1, \"bytes\": 1000000000}"
+STUB
+cat >"$top/bin/lat-py" <<'STUB'
+#!/usr/bin/python3 -I
+# lat.py POOL SECONDS BS MODE: says that it wrote for SECONDS, and the OSDs with NVOSD_LAT=1 report as they do: some of
+# the warm-up, two in the writing (30 us and 3 x 50 us), one of the clean-up. ST/lat_fails; ST/no_report: only the others.
+import datetime, os, signal, sys, time
+st, (pool, secs, _, mode) = os.environ["ST"], sys.argv[1:]
+open(st + "/lat", "a").write("%s %s\n" % (mode, secs))
+if os.path.exists(st + "/lat_signal"):
+    os.unlink(st + "/lat_signal"); os.kill(int(open(st + "/wt.pid").read()), signal.SIGTERM); time.sleep(0.2)
+if os.path.exists(st + "/lat_fails"):
+    sys.exit("no pool")
+begin = time.time()
+end = begin + float(secs)
+for i in "012":
+    pid = open("build/osd%s.pid" % i).read().strip()
+    env = open("/proc/%s/environ" % pid, "rb").read().split(b"\0")
+    open(st + "/started", "a").write("osd.%s lat=%d\n" % (i, b"NVOSD_LAT=1" in env))
+    if b"NVOSD_LAT=1" not in env:
+        continue
+    with open("build/osd%s.log" % i, "w") as f:  # (no time passes here: the next writing must not find these)
+        for at, n, us in (begin + 5, 9, 900), (begin + 10, 100, 30), (begin + 19, 300, 50), (end + 3, 9, 900):
+            if os.path.exists(st + "/no_report") and us < 900:
+                continue
+            stamp = datetime.datetime.fromtimestamp(at).astimezone().strftime("%Y-%m-%dT%H:%M:%S.%f%z")
+            line = lambda name, x: "  %s: n=%d avg=%d p50<%d p99<%d p99.9<%d us\n" % (name, n, x, x, x, x)
+            f.write("osd.%s timing at %s\nosd.%s write latency (primary):\n" % (i, stamp, i))
+            for name, x in (("arrival->submit", 4), ("primary: submit->repops sent", 6), ("submit->last replica", us + 20), ("arrival->reply", us + 30),
+                            ("replica: received->queued", 5), ("replica: committed->reply sent", 3), ("replica: received->reply sent", us)):
+                f.write(line(name, x))
+            f.write("  aio: 12 I/Os in %d io_submit, 7.5 us per call; 0 over 20 us, 0 us each\n" % n)
+            f.write("osd.%s read latency:\n" % i + line("arrival->reply", 7777))
+print("%s %s bs=4096 ops=1000 iops=100 avg=100.0us p50=90.0us p99=150.0us p99.9=300.0us max=900us from=%.3f to=%.3f" % (pool, mode, begin, end))
 STUB
 cat >"$top/bin/rados" <<'STUB'
 #!/bin/bash
@@ -597,6 +630,46 @@ t_quickstart_size_for_cores() {  # before it makes anything
     "$R/scripts/quickstart.sh" --no-build --size ${s% *} --cores ${s#* } >"$ST/out" 2>&1; rc=$?
     expect 1 "size and cores $s"; says "already exists"
   done
+}
+
+# ---- write-time ----
+wt_setup() { wc_setup; cp "$src"/bench/{write-time.sh,write-time.py,lat.py} "$R/bench/"; }  # its OSDs run different builds, with different options
+wt() { CPUS=${CPUS-0 1 2} timeout 100 bash -c 'echo $$ >"$ST/wt.pid"; exec "$R/bench/write-time.sh" "$@"' wt "$@" >"$ST/out" 2>&1; rc=$?; }
+t_write_time_refuses() {
+  wt_setup; local v
+  for v in --help -x; do wt "$v"; expect 2 "$v"; says "write-time.sh"; done; wt a b; expect 2 "two"
+  for v in 0 -1 x 1.5; do TURNS=$v wt; expect 2 "TURNS=$v"; says "TURNS is"; SECS=$v wt; expect 2 "SECS=$v"; says "SECS is"; done
+  SECS=19 wt; expect 2 "SECS=19"; says "20 or more"
+  for v in "" 1 "0 1" "0 1 1" "0 1 x" "0 1 2 3" "0-1 2 3"; do CPUS=$v wt; expect 2 "CPUS=$v"; says "three CPUs"; done
+  NVOSD_OSD=$ST/nothing wt; expect 2 "a build that is not there"; says "not a program"
+  [[ ! -e $ST/lat ]] || no "it wrote"; osds_as_before "refused"
+  kill -9 "$(<"$R/build/osd1.pid")"; wt; expect 1 "an OSD that does not run"; says "osd.1 does not run"
+}
+t_write_time() {
+  wt_setup; TURNS=2 wt; expect 0 "two turns"; osds_as_before "two turns"
+  # Reports of 100 writes with 30 us and 300 with 50: 45 in the store and on the wire, 75 in all. Those of the warm-up and the clean-up have 900.
+  says "| arrival, checks (arrival -> submit) | 4 to 6 | 4.0 (4.0 to 4.0) | ~ | 4.0 (4.0 to 4.0) |"
+  says "| two repop sends, one after the other | 17.0 | 6.0 (6.0 to 6.0) | better |"
+  says "| replica: io_submit (record + data) | 9.4 | 7.5 (7.5 to 7.5) | better |"
+  says "| device write + completion | 17.0 | 29.5 (29.5 to 29.5) | worse |"
+  says "| replica reply + both network notices | 13.0 | 17.0 (17.0 to 17.0) | worse |"
+  says "| last ack -> client reply sent | 10.0 | 6.0 (6.0 to 6.0) | better |"
+  says "| \\*\\*arrival -> reply sent\\*\\* | 91.0 | 75.0 (75.0 to 75.0) | better |"
+  says "| the client, and both ways to it | 30 | 25.0 (25.0 to 25.0) | better |"
+  says "| new objects, avg | 123 | 100 (100 to 100) | better | 100 (100 to 100) |"
+  ! grep -q "7777 (\|900 (" "$ST/out" || no "it counts reads, or what is not the writing"
+  [[ $(tr '\n' ';' <"$ST/lat") == "overwrite 1;write 20;overwrite 20;write 10;overwrite 10;write 10;overwrite 10;write 20;overwrite 20;" ]] || no "it wrote: $(tr '\n' ';' <"$ST/lat")"
+  [[ $(cut -d= -f2 "$ST/started" | uniq -c | tr -s ' \n' ' ') == " 9 1 12 0 6 1 " ]] || no "NVOSD_LAT: $(uniq -c "$ST/started")"
+  grep -q "osd pool rm writetime-" "$ST/calls" || no "it left its pool"
+  [[ $(grep -c "^S " "$R/build/write-time.raw") == 24 ]] || no "$(grep -c "^S " "$R/build/write-time.raw") reports in the raw output"
+  NVOSD_OSD=$ST/builds/after TURNS=1 wt "$ST/raw"; expect 0 "another build, one turn"; says "one turn"; [[ -s $ST/raw ]] || no "no raw output where it was asked for"
+  osds_as_before "another build"
+}
+t_write_time_fails() {  # nothing to count, no writing, a signal: it says so, and all is as before
+  wt_setup; touch "$ST/no_report"; TURNS=1 wt; expect 1 "no whole report"; says "osd.0 has no whole report"; osds_as_before "no report"; rm "$ST/no_report"
+  touch "$ST/lat_fails"; TURNS=1 wt; expect 1 "no writing"; says "cannot write"; osds_as_before "no writing"; rm "$ST/lat_fails"
+  touch "$ST/lat_signal"; TURNS=1 wt; expect 130 "a signal"; osds_as_before "a signal"
+  [[ $(grep -c "osd pool rm writetime-" "$ST/calls") == 3 ]] || no "it left a pool"
 }
 
 # ---- write-cost ----
