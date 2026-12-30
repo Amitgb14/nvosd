@@ -675,7 +675,9 @@ t_write_time_fails() {  # nothing to count, no writing, a signal: it says so, an
   done
   touch "$ST/lat_fails"; TURNS=1 wt; expect 1 "no writing"; says "cannot write"; osds_as_before "no writing"; rm "$ST/lat_fails"
   touch "$ST/lat_signal"; TURNS=1 wt; expect 130 "a signal"; osds_as_before "a signal"
-  [[ $(grep -c "osd pool rm writetime-" "$ST/calls") == 5 ]] || no "it left a pool"
+  local made gone  # (a call through podman is in ST/calls twice: only the lines of ceph count)
+  made=$(sed -n 's/^ceph osd pool create \(writetime-[0-9]*\) .*/\1/p' "$ST/calls") gone=$(sed -n 's/^ceph osd pool rm \(writetime-[0-9]*\) .*/\1/p' "$ST/calls")
+  [[ $(wc -l <<<"$made") == 5 && $made == "$gone" ]] || no "pools made: $(echo $made); removed: $(echo $gone)"
 }
 
 # ---- write-cost ----
