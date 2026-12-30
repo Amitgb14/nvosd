@@ -1888,6 +1888,138 @@ TEST_F(StoreTest, FreedSpaceReturnsOnAnIdleStore) {
   });
 }
 
+// Four objects of 1 MiB, and their removal while a checkpoint runs that began before it: what
+// it frees is too new for that one, and nothing is written afterwards (#226).
+struct RemovedDuringACheckpoint {
+  bool hold = false;
+  uint64_t empty = 0, checkpoints = 0;  // bytes used before; stats().checkpoints before the one that runs
+  rt::Task<void> make(Store& s) {
+    empty = s.stats().data_bytes_used;
+    Txn t;
+    for (int i = 0; i < 4; ++i) t.write(obj("o" + std::to_string(i)), 0, bl(std::string(1 << 20, 'x')));
+    EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+    checkpoints = s.stats().checkpoints;
+    hold = true;
+    rt::spawn_fn([&s]() -> rt::Task<void> { co_await s.checkpoint(); });
+    co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(50));
+    EXPECT_EQ(s.stats().checkpoints, checkpoints);  // it runs, and is held
+    co_await remove(s, 0, 2);
+    co_await remove(s, 2, 4);
+  }
+  static rt::Task<void> remove(Store& s, int from, int to) {
+    Txn rm;
+    for (int i = from; i < to; ++i) rm.remove(obj("o" + std::to_string(i)));
+    EXPECT_EQ(co_await s.commit(std::move(rm)), 0);
+  }
+  uint64_t used(Store& s) const { return s.stats().data_bytes_used - empty; }
+};
+
+TEST_F(StoreTest, SpaceFreedDuringACheckpointReturnsOnAnIdleStore) {
+  opts.idle_ckpt_ms = 100;
+  RemovedDuringACheckpoint x;
+  opts.hold_ckpt = [&] { return x.hold; };
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    auto& r = rt::Reactor::current();
+    co_await x.make(*s);
+    x.hold = false;
+    for (int i = 0; i < 100 && x.used(*s); ++i) co_await r.sleep_for(std::chrono::milliseconds(20));
+    EXPECT_EQ(x.used(*s), 0u);
+    // Then it rests: one checkpoint more than the one that ran, and no other.
+    co_await r.sleep_for(std::chrono::milliseconds(500));
+    EXPECT_EQ(s->stats().checkpoints, x.checkpoints + 2);
+    co_await s->close();
+    s.reset();
+    s = co_await open();
+    EXPECT_EQ(x.used(*s), 0u);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// Without checkpoints of an idle store (idle_ckpt_ms 0) none starts by itself; the next one asked for frees it.
+TEST_F(StoreTest, SpaceFreedDuringACheckpointWaitsIfIdleOnesAreOff) {
+  opts.idle_ckpt_ms = 0;
+  RemovedDuringACheckpoint x;
+  opts.hold_ckpt = [&] { return x.hold; };
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    co_await x.make(*s);
+    x.hold = false;
+    co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(500));
+    EXPECT_EQ(s->stats().checkpoints, x.checkpoints + 1);
+    EXPECT_EQ(x.used(*s), 4u << 20);
+    co_await s->checkpoint();
+    EXPECT_EQ(x.used(*s), 0u);
+    co_await s->close();
+  });
+}
+
+// The checkpoint fails: the store has failed, none follows it, and close() returns. The removals are there.
+TEST_F(StoreTest, SpaceFreedDuringACheckpointThatFails) {
+  opts.idle_ckpt_ms = 50;
+  RemovedDuringACheckpoint x;
+  opts.hold_ckpt = [&] { return x.hold; };
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    co_await x.make(*s);
+    rlimit old;
+    auto sig = signal(SIGXFSZ, SIG_IGN);
+    getrlimit(RLIMIT_FSIZE, &old);
+    rlimit none{0, old.rlim_max};
+    setrlimit(RLIMIT_FSIZE, &none);
+    x.hold = false;
+    co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(200));
+    setrlimit(RLIMIT_FSIZE, &old);
+    signal(SIGXFSZ, sig);
+    co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(200));
+    EXPECT_EQ(s->stats().checkpoints, x.checkpoints);
+    Txn t;
+    t.touch(obj("late"));
+    EXPECT_EQ(co_await s->commit(std::move(t)), -EIO);
+    co_await s->close();
+    s.reset();
+    s = co_await open();
+    EXPECT_EQ(co_await read_all(*s, obj("o0")), "<-2>");
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// The store goes while that checkpoint runs or right after it, by close() or without: nothing touches it afterwards.
+TEST_F(StoreTest, StoreGoesWithSpaceFreedDuringACheckpoint) {
+  opts.idle_ckpt_ms = 100;
+  for (const bool closed : {true, false})
+    for (const int after_ms : {-1, 0, 50, 100, 105}) {  // -1: while it runs
+      SCOPED_TRACE(std::string(closed ? "closed " : "dropped ") + std::to_string(after_ms));
+      RemovedDuringACheckpoint x;
+      opts.hold_ckpt = [&] { return x.hold; };
+      run([&]() -> rt::Task<void> {
+        EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+        auto s = co_await open();
+        auto& r = rt::Reactor::current();
+        co_await x.make(*s);
+        x.hold = false;
+        if (after_ms >= 0) {
+          while (s->stats().checkpoints == x.checkpoints) co_await r.sleep_for(std::chrono::milliseconds(1));
+          if (after_ms) co_await r.sleep_for(std::chrono::milliseconds(after_ms));
+        }
+        if (closed) co_await s->close();
+        s.reset();
+        co_await r.sleep_for(std::chrono::milliseconds(300));
+        s = co_await open();
+        if (s) {
+          EXPECT_EQ(co_await read_all(*s, obj("o0")), "<-2>");
+          co_await fsck_clean(*s);
+          co_await s->close();
+        }
+      });
+    }
+}
+
 // A store dropped without close() while freed space waits for an idle
 // checkpoint: the waiting task must not touch it afterwards.
 TEST_F(StoreTest, IdleCheckpointWaitOutlivesTheStore) {
