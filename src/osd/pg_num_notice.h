@@ -50,7 +50,8 @@ inline std::optional<PoolNotice::Text> pg_num_text(const std::string& name, cons
 
 class PgNumNotice {
  public:
-  // As PoolNotice::look(). unsplit: pools of which a PG here is_unsplit().
+  // As PoolNotice::look(). unsplit: pools of which a PG here is_unsplit(); this OSD speaks of them
+  // also if it leads none of their PGs.
   PoolNotice::Say look(const OSDMap& map, int whoami, const std::set<int64_t>& here, const std::set<int64_t>& unsplit) {
     std::map<int64_t, PoolNotice::Text> texts;
     for (auto& [id, pool] : map.get_pools()) {
@@ -59,7 +60,9 @@ class PgNumNotice {
         texts[id] = std::move(*t);
     }
     std::erase_if(first_, [&](auto& f) { return !map.have_pg_pool(f.first); });
-    return pools_.look(map, whoami, here, texts);
+    std::set<int64_t> ours = here;
+    ours.insert(unsplit.begin(), unsplit.end());
+    return pools_.look(map, whoami, ours, texts);
   }
 
  private:

@@ -1221,6 +1221,16 @@ rt::Task<void> Osd::watch_sweep_loop() {
   }
 }
 
+// Pools of which a PG here is_unsplit(): also a copy that stays although the PG is on other OSDs now,
+// whose own copies were made with the new pg_num and tell nothing.
+std::set<int64_t> Osd::unsplit_pools() const {
+  std::set<int64_t> all;
+  for (auto& [id, pg] : pgs_)
+    if (map_->have_pg_pool(id.pool()) && is_unsplit(id.pgid, store_->collection_bits(coll_t(id)), map_->get_pg_num(id.pool())))
+      all.insert(id.pool());
+  return all;
+}
+
 // Every core, every second: its primary PGs' stats, last_epoch_clean and
 // store space, for core 0 to send.
 rt::Task<void> Osd::report_loop() {
@@ -1233,15 +1243,13 @@ rt::Task<void> Osd::report_loop() {
     // each PG then persists the whole info. Once per mgr report is enough.
     bool publish = ++seq % std::max<int64_t>(1, cct_->_conf.get_val<int64_t>("mgr_stats_period")) == 1;
     OsdShared::CoreReport r;
+    r.unsplit = unsplit_pools();
     for (auto& [id, pg] : pgs_) {
       if (!pg->ps().is_primary()) continue;
       pg->check_resent();
       if (publish || !pg->stats()) pg->publish_stats_to_osd();
       if (auto s = pg->stats()) r.pg_stat[id.pgid] = *s;
       r.primary_pgs.push_back(id.pgid);
-      if (map_->have_pg_pool(id.pool()) &&
-          is_unsplit(id.pgid, store_->collection_bits(coll_t(id)), map_->get_pg_num(id.pool())))
-        r.unsplit.insert(id.pool());
       epoch_t lec = pg->ps().get_info().history.last_epoch_clean;
       r.min_lec = r.primary_pgs.size() == 1 ? lec : std::min(r.min_lec, lec);
     }

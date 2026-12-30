@@ -118,6 +118,17 @@ TEST_F(PgNumTest, Growing) {
   EXPECT_EQ(look(other, 2), "0/0");  // (its target is 8, but nothing can change)
 }
 
+// Its PGs moved, and their new primaries started anew: only who kept an old copy knows, and leads none.
+TEST_F(PgNumTest, GrewAndMovedAway) {
+  pgs(16);
+  PgNumNotice primary, kept;
+  EXPECT_EQ(look(primary, 0), "0/0");
+  auto say = kept.look(map, 1, {}, {a});
+  EXPECT_EQ(say.log.size(), 1u);
+  EXPECT_NE(say.health.find("pool '" + name + "' grew to pg_num 16"), std::string::npos) << say.health;
+  EXPECT_EQ(kept.look(map, 1, {}, {}).health, "");  // a pool it has nothing of
+}
+
 TEST_F(PgNumTest, OtherPools) {
   PgNumNotice n;
   look(n, 0);

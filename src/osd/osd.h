@@ -414,6 +414,7 @@ class Osd {
   void say_full();  // the clients wait for the map to show it: OsdShared::was_full
   rt::Task<void> memory_loop();
   rt::Task<void> report_loop();     // every core: its CoreReport
+  std::set<int64_t> unsplit_pools() const;
   rt::Task<void> purge_pool(int64_t pool);
 
   // PGs.
