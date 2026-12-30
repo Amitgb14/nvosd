@@ -48,8 +48,19 @@ constexpr auto kAckDelay = std::chrono::milliseconds(100);
 // for the signatures. (Tickets and authorizers are a few KB.)
 constexpr uint64_t kMaxPreAuthBytes = 1 << 20;
 
-// Every frame of a client that is not a message is much smaller.
+// Every frame after authentication that is not a message is much smaller.
 constexpr uint64_t kMaxControlFrame = 4096;
+
+// The most in all segments of a message together, whoever sends it. An OSD's push has
+// an object whole, with its omap and all its clones, so this is what the length of one
+// segment can say, less what is added to it on the wire (that sum has 32 bits, too).
+constexpr uint64_t kMaxMessage = UINT32_MAX - 4096;
+// In secure mode, the most in one segment on the wire. It is read into one buffer, and
+// decrypted by one call of OpenSSL, whose length is an int. (What it does with a
+// negative one depends on the CPU: some of its AES-GCM routines refuse it, others write
+// past the end of the buffer. So whoever reads a segment into several buffers must keep
+// this limit for each of them.)
+constexpr uint32_t kMaxSecureSegment = INT32_MAX;
 
 // A client's message holds its share until it is freed, wherever that is.
 struct ShareHook final : Message::CompletionHook {
@@ -293,18 +304,12 @@ rt::Task<Msgr2Conn::RxFrame> Msgr2Conn::read_frame() {
     preamble.push_back(co_await read_bytes(rx_asm_.get_preamble_onwire_len()));
     Tag tag = rx_asm_.disassemble_preamble(preamble);
     RxFrame f{tag, {}, {}};
+    const uint64_t bytes = check_length(tag);  // before there is a buffer for it
     if (limited_) {
       if (tag == Tag::MESSAGE) {
-        // Before there is a buffer for it.
-        uint64_t bytes = 0;
-        for (size_t i = 0; i < rx_asm_.get_num_segments(); ++i) bytes += rx_asm_.get_segment_logical_len(i);
         f.share = srv_.limits_.budget->try_take(bytes);
         if (!f.share) f.share = co_await srv_.limits_.budget->wait(share_wait_, bytes);
         if (closed_) throw NetError("connection closed");
-      } else {
-        for (size_t i = 0; i < rx_asm_.get_num_segments(); ++i)
-          if (rx_asm_.get_segment_logical_len(i) > kMaxControlFrame)
-            protocol_error("a frame of type " + std::to_string(static_cast<int>(tag)) + " that is too large");
       }
       in_message_ = true;
     }
@@ -323,6 +328,44 @@ rt::Task<Msgr2Conn::RxFrame> Msgr2Conn::read_frame() {
       co_return f;
     // The sender aborted this frame (late_flags); read the next one.
   }
+}
+
+uint64_t Msgr2Conn::check_length(Tag tag) {
+  uint64_t bytes = 0, longest = 0;
+  for (size_t i = 0; i < rx_asm_.get_num_segments(); ++i) {
+    const uint64_t n = rx_asm_.get_segment_logical_len(i);
+    bytes += n;
+    longest = std::max(longest, n);
+  }
+  // (Ceph's frame code adds the padding and the crc or tag to a length in 32 bits. For one
+  // close to 4 GiB that is next to nothing: nothing would be read for it, by read_bytes()
+  // neither counted nor refused, and in secure mode an assert ends the process.)
+  if (pre_auth_) {
+    if (bytes > kMaxPreAuthBytes) protocol_error("too much data before authentication");
+    return bytes;
+  }
+  if (tag != Tag::MESSAGE || !ready_) {
+    if (longest > kMaxControlFrame)
+      protocol_error("a frame of type " + std::to_string(static_cast<int>(tag)) + " that is too large");
+    return bytes;
+  }
+  uint64_t most = kMaxMessage;
+  if (limited_ && srv_.limits_.message) most = std::min(most, srv_.limits_.message);
+  std::string why;
+  if (bytes > most) {
+    why = "more than the " + std::to_string(most) + " it may have";
+  } else if (crypto_.rx) {
+    // (No sum wraps around any more.)
+    for (size_t i = 0; i < rx_asm_.get_num_segments(); ++i)
+      if (rx_asm_.get_segment_onwire_len(i) > kMaxSecureSegment)
+        why = "with more in one segment than can be decrypted, " + std::to_string(kMaxSecureSegment);
+  }
+  if (why.empty()) return bytes;
+  const std::string what = "a message of " + std::to_string(bytes) + " bytes from " + stringify(peer_name_) + " (" +
+                           stringify(peer_entity_) + ") at " + stringify(peer_socket_addr_) + ", " + why;
+  if (auto* say = limited_ ? srv_.limits_.say_too_long : srv_.limits_.say_peer_too_long; !say || say->due(rt::Clock::now()))
+    lderr(srv_.cct_) << "closing the connection: " << what << dendl;
+  protocol_error(what);
 }
 
 rt::Task<void> Msgr2Conn::banner_exchange() {
