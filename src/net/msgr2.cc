@@ -52,11 +52,13 @@ constexpr uint64_t kMaxPreAuthBytes = 1 << 20;
 constexpr uint64_t kMaxControlFrame = 4096;
 
 // The most in all segments of a message together, whoever sends it. An OSD's push has
-// an object whole, with its omap and all its clones, so this is what one segment can
-// have, less what is added to it on the wire (that sum has 32 bits, too).
+// an object whole, with its omap and all its clones, so this is what the length of one
+// segment can say, less what is added to it on the wire (that sum has 32 bits, too).
 constexpr uint64_t kMaxMessage = UINT32_MAX - 4096;
-// Refused messages are named in the log once in so long: a client may send its again and again.
-constexpr auto kSayTooLarge = std::chrono::seconds(10);
+// In secure mode, the most in one segment on the wire. It is read into one buffer, and
+// decrypted by one call of OpenSSL, whose length is an int. (OpenSSL 3.5 refuses a
+// negative one, and the connection closes; but by then all of the segment has been read.)
+constexpr uint32_t kMaxSecureSegment = INT32_MAX;
 
 // A client's message holds its share until it is freed, wherever that is.
 struct ShareHook final : Message::CompletionHook {
@@ -347,14 +349,20 @@ uint64_t Msgr2Conn::check_length(Tag tag) {
   }
   uint64_t most = kMaxMessage;
   if (limited_ && srv_.limits_.message) most = std::min(most, srv_.limits_.message);
-  if (bytes <= most) return bytes;
-  const std::string what = "a message of " + std::to_string(bytes) + " bytes from " + stringify(peer_name_) + " (" +
-                           stringify(peer_entity_) + ") at " + stringify(peer_socket_addr_) + ", more than the " +
-                           std::to_string(most) + " it may have";
-  if (const auto now = rt::Clock::now(); !srv_.said_too_large_ || now - *srv_.said_too_large_ >= kSayTooLarge) {
-    srv_.said_too_large_ = now;
-    lderr(srv_.cct_) << "closing the connection: " << what << dendl;
+  std::string why;
+  if (bytes > most) {
+    why = "more than the " + std::to_string(most) + " it may have";
+  } else if (crypto_.rx) {
+    // (No sum wraps around any more.)
+    for (size_t i = 0; i < rx_asm_.get_num_segments(); ++i)
+      if (rx_asm_.get_segment_onwire_len(i) > kMaxSecureSegment)
+        why = "with more in one segment than can be decrypted, " + std::to_string(kMaxSecureSegment);
   }
+  if (why.empty()) return bytes;
+  const std::string what = "a message of " + std::to_string(bytes) + " bytes from " + stringify(peer_name_) + " (" +
+                           stringify(peer_entity_) + ") at " + stringify(peer_socket_addr_) + ", " + why;
+  if (auto* say = srv_.limits_.say_too_long; !say || say->due(rt::Clock::now()))
+    lderr(srv_.cct_) << "closing the connection: " << what << dendl;
   protocol_error(what);
 }
 

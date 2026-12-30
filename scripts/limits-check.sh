@@ -70,7 +70,8 @@ all_up "refused writes"
 (( bad == 0 )) || fail "limits"
 
 # More than half of osd_client_message_size_cap in one message (docs/DESIGN.md, "Limits for
-# clients"): the OSD closes the connection, says so once in 10 s, takes no memory for it, and serves others.
+# clients"): the OSD closes the connection, says so once in 10 s (all
+# cores together: librados comes back to another core each time), takes no memory for it, and serves others.
 hwm() { awk '/^VmHWM/ {print int($2 / 1024)}' "/proc/$(cat "build/osd$1.pid")/status"; }
 said() { cat build/osd*.log | grep -c "closing the connection: a message of" || true; }
 primary_of() { c osd map $POOL "$1" -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["acting_primary"])'; }

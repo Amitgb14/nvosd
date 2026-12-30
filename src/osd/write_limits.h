@@ -44,9 +44,11 @@ inline uint64_t log_trim(uint64_t entries, uint64_t target, uint64_t trim_min, u
 
 // The longest message that is read from a client, all of it: osd_max_write_size is
 // looked at once it is here, and answered with an error; this is before there is memory
-// for it, and closes the connection. So it is as much as leaves both true: a write that
-// is allowed always gets here, with what the message has besides its data; and one
-// message takes no more than what it counts for, half of the cap (net::ClientBudget).
+// for it, and closes the connection. One message is to take no more than what it counts
+// for, half of the cap (net::ClientBudget); but a write that is allowed always gets here,
+// with what the message has besides its data. Where the two contradict each other (a cap
+// below 212 MiB, with the usual osd_max_write_size), the write wins, and counts for less
+// than it takes.
 // max_write: 0: any, and any message is read, as far as the format goes (0).
 inline constexpr uint64_t kMessageRoom = 16 << 20, kLongestUncapped = 256 << 20;
 inline uint64_t longest_message(uint64_t max_write, uint64_t size_cap) {

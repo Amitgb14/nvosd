@@ -16,7 +16,6 @@
 #include <deque>
 #include <functional>
 #include <memory>
-#include <optional>
 #include <string>
 
 #include "auth/Auth.h"
@@ -287,6 +286,8 @@ struct ClientLimits {
   // The most in one message, all of its segments together (0: what the format can
   // have). A longer one is not read: the connection is closed.
   uint64_t message = 0;
+  // When the log may name a refused message again, whoever sent it (null: it names each).
+  OnceIn* say_too_long = nullptr;
   // Replies a client has not read. Reading from it stops when it has more than
   // `queued`; or more than `small`, and all clients of this core have more than
   // `all_queued` (0: no such limit). It is closed when a notify finds more than
@@ -346,7 +347,7 @@ class Msgr2Server {
   // handshake (as Ceph's ms_inject_socket_failures). 0: never.
   void set_cut_one_in(uint32_t n) { cut_one_in_ = n; }
 
-  // For the connections accepted from now on (all_queued: for all, at once).
+  // For the connections accepted from now on (message, all_queued: for all, at once).
   void set_client_limits(const ClientLimits& l) { limits_ = l; }
   const ClientLimits& client_limits() const { return limits_; }
   // Bytes that the clients of this server have yet to take.
@@ -371,7 +372,6 @@ class Msgr2Server {
   InSessions* sessions_ = nullptr;
   uint32_t cut_one_in_ = 0;
   ClientLimits limits_;
-  std::optional<rt::Clock::time_point> said_too_large_;  // the last time the log named a refused message
   uint64_t queued_ = 0;
 };
 

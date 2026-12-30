@@ -8,10 +8,12 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <future>
 #include <memory>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "auth/KeyRing.h"
@@ -605,14 +607,98 @@ TEST_F(LimitTest, TooLongByThePreamble) {
              {kMost + 1}, {kHeader, rest + 1}, {kHeader, 0, rest + 1}, {kHeader, 0, 0, rest + 1},
              {kHeader, rest - 20, 10, 11}, {kHeader, 0, 0, kAll}, {kAll, kAll, kAll, kAll}, {kHeader, 1u << 31, 1u << 31, 1}})
       EXPECT_TRUE(co_await refused("client.x", lens)) << lens.size() << " segments, the last " << lens.back();
-    // Without a limit for clients, and for an OSD: what the format has room for. (The memory is not touched.)
+    // Without a limit for clients, and for an OSD: what the format has room for. (One that is not
+    // refused waits for the second segment, so that there is never a buffer for the last.)
     limit(1, 0);
     for (auto who : {"client.x", "osd.1"}) {
-      EXPECT_FALSE(co_await refused(who, {kHeader, 0, 0, kAll - 4096 - kHeader})) << who;
-      EXPECT_TRUE(co_await refused(who, {kHeader, 0, 0, kAll - 4096 - kHeader + 1})) << who;
+      EXPECT_FALSE(co_await refused(who, {kHeader, 16, 0, kAll - 4096 - kHeader - 16})) << who;
+      EXPECT_TRUE(co_await refused(who, {kHeader, 16, 0, kAll - 4096 - kHeader - 16 + 1})) << who;
       EXPECT_TRUE(co_await refused(who, {kHeader, 1u << 31, 1u << 31, 1})) << who;
       EXPECT_TRUE(co_await refused(who, {kAll, kAll, kAll, kAll})) << who;
     }
+    co_await expect_serving();
+  });
+}
+
+// In secure mode a segment is decrypted by one call, whose length is an int. By the preamble
+// alone: one that is not refused waits for the segment before, so there is no buffer of 2 GiB.
+TEST_F(LimitTest, LongestSecureSegment) {
+  run([&]() -> rt::Task<void> {
+    constexpr uint32_t kHeader = sizeof(ceph_msg_header2), kMost = 0x7FFFFFF0;  // (a multiple of 16, as on the wire)
+    limit(0, 0);
+    auto refused = [&](const char* who, bool secure, std::vector<uint32_t> lens) -> rt::Task<bool> {
+      auto a = co_await peer(who);
+      if (secure) {
+        on_message = [&](auto& c, auto&) { net::Msgr2ConnTest::encrypt(*a, *c); };
+        const auto before = got;
+        a->send(command());
+        EXPECT_TRUE(co_await until([&] { return got == before + 1; }));
+        on_message = nullptr;
+        net::Msgr2ConnTest::send_secure_preamble(*a, message_preamble(lens));
+      } else {
+        net::Msgr2ConnTest::send_raw(*a, message_preamble(lens));
+      }
+      const bool closed = co_await until([&] { return a->closed(); }, 100ms);
+      a->close();
+      EXPECT_TRUE(co_await until([&] { return all_back(); }));
+      co_return closed;
+    };
+    for (auto who : {"client.x", "osd.1"}) {
+      for (uint32_t n : {kMost - 1, kMost}) {
+        EXPECT_FALSE(co_await refused(who, true, {kHeader, 16, 0, n})) << who << n;
+        EXPECT_FALSE(co_await refused(who, true, {kHeader, 16, n, 0x7FFF0000})) << who << n;  // the sum may be more
+      }
+      for (uint32_t n : {kMost + 1, uint32_t(INT32_MAX), 1u << 31, 3u << 30}) {
+        EXPECT_TRUE(co_await refused(who, true, {kHeader, 16, 0, n})) << who << n;
+        EXPECT_TRUE(co_await refused(who, true, {kHeader, 16, n, 16})) << who << n;
+        EXPECT_TRUE(co_await refused(who, true, {kHeader, n})) << who << n;
+        EXPECT_FALSE(co_await refused(who, false, {kHeader, 16, 0, n})) << who << n;  // plain: nothing to decrypt
+      }
+      EXPECT_TRUE(co_await refused(who, true, {3u << 30, 16})) << who;
+    }
+    co_await expect_serving();
+  });
+}
+
+// The log names one refused message in so long, for all servers (cores) that share the time.
+TEST_F(LimitTest, SaidOnceInAWhile) {
+  const auto t = rt::Clock::now();
+  net::OnceIn say(10s);
+  EXPECT_TRUE(say.due(t));  // the first, at once
+  EXPECT_FALSE(say.due(t));
+  EXPECT_FALSE(say.due(t + 10s - 1ns));
+  EXPECT_TRUE(say.due(t + 10s));
+  EXPECT_FALSE(say.due(t + 20s - 1ns));  // from the last one that was said
+  EXPECT_FALSE(say.due(t));              // a core whose time was read before
+  EXPECT_TRUE(say.due(t + 1h));
+  EXPECT_TRUE(net::OnceIn(10s).due(rt::Clock::time_point{}));  // right after the machine's start
+  // Many at once: one of them, in each interval.
+  std::atomic<int> said = 0;
+  {
+    std::vector<std::jthread> all;
+    for (int i = 0; i < 8; ++i)
+      all.emplace_back([&] { for (int n = 1; n <= 1000; ++n) said += say.due(t + 1h + 10s * n); });
+  }
+  EXPECT_LE(said, 1000);
+  EXPECT_GE(said, 1);
+  for (int n = 1001; n <= 1200; ++n) {
+    said = 0;
+    std::vector<std::jthread> all;
+    for (int i = 0; i < 4; ++i) all.emplace_back([&] { said += say.due(t + 1h + 10s * n); });
+    all.clear();
+    EXPECT_EQ(said, 1);
+  }
+  // A connection asks before it says so, and is closed either way.
+  run([&]() -> rt::Task<void> {
+    net::OnceIn shared(1h);
+    limit(0, 0, [&](auto& l) { l.message = 1000; l.say_too_long = &shared; });
+    for (int i = 0; i < 2; ++i) {
+      auto a = co_await peer("client.x");
+      a->send(command(1000));
+      EXPECT_TRUE(co_await until([&] { return a->closed(); }));
+      EXPECT_FALSE(shared.due(rt::Clock::now()));
+    }
+    limit(0, 0);  // (shared goes)
     co_await expect_serving();
   });
 }

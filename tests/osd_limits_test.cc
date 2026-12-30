@@ -49,7 +49,7 @@ class Conf {  // options for one test
 
 WriteLimits limits() { return WriteLimits(g_ctx->_conf); }
 
-// The longest message that is read: every write that is allowed, and no more than it counts for.
+// The longest message that is read: what it counts for, but always every write that is allowed.
 TEST(WriteLimits, LongestMessage) {
   const uint64_t any = 0, write = 90 * kMiB;
   EXPECT_EQ(longest_message(limits().message, 500'000'000), 250'000'000u);  // as it comes

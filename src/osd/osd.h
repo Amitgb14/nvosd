@@ -141,6 +141,7 @@ struct OsdShared {
   const unsigned nshards;
   // What the messages of clients may take. (Before all that can hold one.)
   net::ClientBudget client_budget;
+  net::OnceIn say_too_long{std::chrono::seconds(10)};  // a message that is not read
   std::vector<Osd*> shards;              // core i's Osd
   std::unique_ptr<MonSession> mon;       // thread-safe
   std::unique_ptr<HealthWatch> health;   // thread-safe; none in tests

@@ -1277,7 +1277,7 @@ monitors and managers never wait for clients (`net/msgr2.h`, `ClientLimits`).
 | What | Limit | At the limit |
 | --- | --- | --- |
 | Messages received, until they are freed | `osd_client_message_cap` (256) and `osd_client_message_size_cap` (500 MB) for the OSD, all cores; 0: none. Read every second | connections are not read from; first come, first served |
-| One message, all of its segments together | half of `osd_client_message_size_cap`, but at least `osd_max_write_size` and 16 MiB: 250 MB as it comes. Without a cap 256 MiB, or that if it is more. Seen in the frame's preamble, before there is memory for it | the connection is closed, with a line in the log (one in 10 s). librados connects again and sends the op again, so that it never ends. A write over `osd_max_write_size` and within this is read, and refused with an error as by `ceph-osd` |
+| One message, all of its segments together | half of `osd_client_message_size_cap`, but at least `osd_max_write_size` and 16 MiB: 250 MB as it comes. Without a cap 256 MiB, or that if it is more. Seen in the frame's preamble, before there is memory for it | the connection is closed, with a line in the log (one in 10 s for the OSD, all cores). librados connects again and sends the op again, so that it never ends; and the client's other ops to that OSD hang with it, as the connection closes before they are read, each time. A write over `osd_max_write_size` and within this is read, and refused with an error as by `ceph-osd` |
 | Replies a client has not read | 64 MiB for each; for all of a core, its part of the size cap, except those with less than 64 KiB | that client is not read from. Notifies come without being asked for: with more than 64 MiB of those queued, it is closed at the next one |
 | A client whose machine takes (acknowledges) no byte of what is sent to it, or that stops in the middle of a message | 60 s | closed |
 | Notifies that wait for watchers | 64 MiB of payloads and answers and 16384 notifies, on each core | the notifier gets EBUSY |
@@ -1293,8 +1293,13 @@ monitors and managers never wait for clients (`net/msgr2.h`, `ClientLimits`).
   when somebody has to wait, all stocks go back.
 - **OSDs, monitors and managers** may send messages of just under 4 GiB, all segments
   together: a push has an object whole, with its omap and all of its clones, so that a
-  smaller limit could keep an object from ever being recovered. Frames that are no
-  messages have at most 4 KiB in a segment, from anybody, from the end of the authentication on.
+  smaller limit could keep an object from ever being recovered. In secure mode one segment
+  has less than 2 GiB, whoever sends it: it is decrypted by one call, whose length is an
+  `int`. So there a push with 2 GiB or more of data does not get through, and the object
+  is not recovered; it needs pushes in parts, or a segment read into several buffers. An
+  OSD's own session with the monitors and the manager is Ceph's messenger, and has none of
+  these limits; nobody can connect to it. Frames that are no messages have at most
+  4 KiB in a segment, from anybody, from the end of the authentication on.
 - **One PG does not use it all** (`osd/backoff.h`). With half of the budget in
   use, or when a message waits for it, a client whose op has to wait (for the PG
   to be active, an object that a shard misses, or a map) is told to keep its ops
