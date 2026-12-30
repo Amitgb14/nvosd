@@ -26,9 +26,14 @@ ok() { echo "ok   $*"; }
 read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
 [[ ${#OSDS[@]} == 3 ]] || fail "need exactly 3 nvosd OSDs (found: ${OSDS[*]:-none})"
 alive() { kill -0 "$(cat "build/osd$1.pid" 2>/dev/null)" 2>/dev/null; }
-# (Short PG logs: for the backfill. No scrub but those asked for.)
-start() { scripts/test-cluster.sh nvosd-start "$1" --osd-heartbeat-interval 1 --osd-heartbeat-grace 6 \
-    --osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1 >/dev/null || fail "osd.$1 did not start"; }
+# (Short PG logs: for the backfill. So nothing is kept in them for clients that send again; older builds do not know
+# that option, nor do it. No scrub but those asked for.)
+start() {
+  local short=(--osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1)
+  [[ ${NVOSD_OSD:-} ]] || short+=(--resent-log-entries 0)
+  scripts/test-cluster.sh nvosd-start "$1" --osd-heartbeat-interval 1 --osd-heartbeat-grace 6 "${short[@]}" >/dev/null ||
+    fail "osd.$1 did not start"
+}
 stop() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; }
 clean_up() {
   unset NVOSD_OSD
