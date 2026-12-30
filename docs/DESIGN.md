@@ -464,6 +464,13 @@ else (B-tree, allocation, extent placement) is kept off this path.
   record and its extents are durable, in log order.
 - **Large writes**: data goes to fresh extents (never overwritten in
   place), so a crash never leaves half-old, half-new data.
+- **No copy of whole blocks**: a write of whole 4K blocks that lies aligned
+  in one buffer goes to the disk from the buffer the message came in, on the
+  primary and on the replicas (`Msgr2Conn::read_frame()` lays the data of an
+  `MOSDRepOp` so). The store keeps the buffer until the write has ended, and
+  nobody may change it before. All else is copied first: data inline in the
+  log, a last block that is not full, data in several buffers or not aligned
+  (several writes in one message, encrypted connections on a replica).
 - **B-tree**: one per shard; holds collections, object metadata (onodes),
   xattrs, omap, extent maps, PG log and info, allocator state. Updated in
   memory, written at checkpoints; the log is replayed after a crash.
