@@ -581,8 +581,19 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
       return now != items.end() && now->second.need == need;
     };
     const auto back_to = del ? std::nullopt : reverts_.to(ps_.get_pg_log().get_log(), oid, need);
-    // (Before anything is read or asked for.)
-    if (back_to && !knows_purged(oid)) co_return -EIO;  // again when we do
+    // (Before anything is read or asked for. If ours is that copy and has no clones, there is
+    // nothing to know. Of another's we cannot tell before it is here.)
+    if (back_to) {
+      bool clones = true;
+      if (have == *back_to) {
+        co_await osd->store().warm(oid);
+        if (!live()) co_return kCancelled;
+        if (!still()) co_return -EAGAIN;
+        if (const auto on = osd->store().lookup(oid))
+          clones = on->xattrs.count(kSnapsetAttr) && !says_no_clones(on->xattrs);
+      }
+      if (clones && !knows_purged(oid)) co_return -EIO;  // again when we do
+    }
     ObjectStore::Transaction t;
     bool here = false;
     if (back_to && have == *back_to) {

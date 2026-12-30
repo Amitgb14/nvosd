@@ -3773,6 +3773,27 @@ TEST_F(RevertTest, AWhiteoutThatWasLeftGoesWithTheNextTrim) {
   });
 }
 
+// Our own copy has no clones: it goes back while the monitors are silent, whatever others wait for.
+TEST_F(RevertTest, OursWithoutClonesNeedsNoAnswer) {
+  run([&]() -> rt::Task<void> {
+    co_await alone();
+    co_await put("plain", {});
+    co_await put("own", {kGone, kKept});
+    co_await given_up();
+    clients_wait_for("plain");
+    EXPECT_TRUE(co_await until([&] { return !missing("plain"); }));
+    EXPECT_TRUE(asked.empty());
+    EXPECT_TRUE(there("plain"));
+    clients_wait_for("own");
+    EXPECT_TRUE(co_await until([&] { return !asked.empty(); }));
+    EXPECT_TRUE(missing("own"));
+    answer({kGone});
+    EXPECT_TRUE(co_await until([&] { return !missing("own"); }));
+    EXPECT_EQ(clones("own"), kOne);
+    co_await end();
+  });
+}
+
 // A pool that never had a snapshot: the monitors are not needed.
 TEST_F(RevertTest, WithoutSnapshotsNobodyIsAsked) {
   run([&]() -> rt::Task<void> {
