@@ -127,6 +127,13 @@ target_compile_definitions(store_test PRIVATE NVOSD_TEST_DATA="${CMAKE_SOURCE_DI
                                               NVOSD_STORE_TOOL="$<TARGET_FILE:nvosd-store>")
 add_dependencies(store_test nvosd-store)
 add_test(NAME store_test COMMAND store_test)
+add_executable(store_format_test tests/store_format_test.cc)
+target_link_libraries(store_format_test PRIVATE nvosd_store GTest::gtest_main)
+target_compile_definitions(store_format_test PRIVATE NVOSD_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data"
+                                                     NVOSD_STORE_TOOL="$<TARGET_FILE:nvosd-store>")
+add_dependencies(store_format_test nvosd-store)
+add_test(NAME store_format_test COMMAND store_format_test)
+set_tests_properties(store_format_test PROPERTIES TIMEOUT 600)
 add_executable(store_read_test tests/store_read_test.cc)
 target_link_libraries(store_read_test PRIVATE nvosd_store GTest::gtest_main)
 target_compile_definitions(store_read_test PRIVATE NVOSD_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data")

@@ -1,0 +1,847 @@
+// Format 9 of the store (#167): log records that say up to where all is safe, a replay that
+// goes by it, the upgrade from the formats before, and the way back to format 8.
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "include/crc32c.h"
+#include "rt/reactor.h"
+#include "rt/sync.h"
+#include "store/store.h"
+
+using namespace nvosd;
+using store::Durability;
+using store::Store;
+using store::StoreOptions;
+using store::Txn;
+using Write = StoreOptions::Write;
+
+namespace {
+
+constexpr uint64_t kB = 4096;
+
+hobject_t obj(const std::string& name) {
+  return hobject_t(object_t(name), "", CEPH_NOSNAP, std::hash<std::string>{}(name) & 0xffffffff, 1, "");
+}
+ceph::bufferlist bl(const std::string& s) {
+  ceph::bufferlist b;
+  b.append(s);
+  return b;
+}
+std::string pattern(int i, size_t n) {
+  std::string v(n, 0);
+  for (size_t k = 0; k < n; ++k) v[k] = char('a' + (k / 512 + k + size_t(i) * 7) % 26);
+  return v;
+}
+uint32_t crc(const std::string& s) { return ceph_crc32c(-1, reinterpret_cast<const unsigned char*>(s.data()), s.size()); }
+
+// A store's file, from outside: its records and its checkpoints' headers, to damage them, or to
+// write such as the store itself would not. (Of a store alone on its device.)
+class Image {
+ public:
+  explicit Image(const std::string& path) : fd_(::open(path.c_str(), O_RDWR | O_CLOEXEC)) {
+    EXPECT_GE(fd_, 0);
+    // [len][crc] magic, id, size, slot A, slot B, their size, log, its size, data, its size
+    const std::string b = read(8, sizeof f_);
+    std::memcpy(f_, b.data(), sizeof f_);
+  }
+  ~Image() { ::close(fd_); }
+  Image(const Image&) = delete;
+
+  std::string read(uint64_t at, size_t n) const {
+    std::string b(n, 0);
+    EXPECT_EQ(::pread(fd_, b.data(), n, off_t(at)), ssize_t(n));
+    return b;
+  }
+  void write(uint64_t at, const std::string& b) const { EXPECT_EQ(::pwrite(fd_, b.data(), b.size(), off_t(at)), ssize_t(b.size())); }
+  void flip(uint64_t at) const {
+    auto b = read(at, 1);
+    b[0] ^= 1;
+    write(at, b);
+  }
+
+  struct Hdr {
+    uint64_t magic, id, gen, lsn, vpos;
+    uint32_t total, payload, payload_crc, flags, crc, pad;
+  } __attribute__((packed));
+  static constexpr uint32_t kWrap = 1, kSafe = 4;
+  struct Rec {
+    uint64_t at = 0;  // where in the file
+    Hdr h{};
+    std::string all;
+    uint64_t safe() const {
+      uint64_t v = 0;
+      if (h.flags & kSafe) std::memcpy(&v, all.data() + sizeof h, 8);
+      return v;
+    }
+    void set_safe(uint64_t v) {
+      EXPECT_TRUE(h.flags & kSafe);
+      std::memcpy(all.data() + sizeof h, &v, 8);
+    }
+    // The checksums again, after a change.
+    void seal() {
+      h.payload_crc = crc(all.substr(sizeof h, h.payload));
+      std::memcpy(all.data(), &h, sizeof h);
+      h.crc = crc(all.substr(0, offsetof(Hdr, crc)));
+      std::memcpy(all.data(), &h, sizeof h);
+    }
+  };
+  // Those of the newest mount, in order.
+  std::vector<Rec> records() const {
+    std::vector<Rec> v;
+    const std::string log = read(f_[6], f_[7]);
+    for (uint64_t at = 0; at < log.size(); at += kB) {
+      Rec r;
+      std::memcpy(&r.h, log.data() + at, sizeof r.h);
+      if (r.h.magic != kRec || r.h.id != f_[1]) continue;
+      if (crc(log.substr(at, offsetof(Hdr, crc))) != r.h.crc) continue;
+      if (!v.empty() && r.h.gen < v[0].h.gen) continue;
+      if (!v.empty() && r.h.gen > v[0].h.gen) v.clear();
+      r.at = f_[6] + at;
+      r.all = log.substr(at, r.h.flags & kWrap ? kB : r.h.total);
+      v.push_back(std::move(r));
+    }
+    std::ranges::sort(v, {}, [](const Rec& r) { return r.h.lsn; });
+    return v;
+  }
+  void write(const Rec& r) const { write(r.at, r.all); }
+  uint64_t place(uint64_t vpos) const { return f_[6] + vpos % f_[7]; }
+
+  // A checkpoint's header: "" if there is none.
+  std::string head(int slot) const {
+    const std::string b = read(f_[3 + slot], kB);
+    uint32_t len, c;
+    std::memcpy(&len, b.data(), 4);
+    std::memcpy(&c, b.data() + 4, 4);
+    if (len == 0 || len > f_[5]) return "";
+    const std::string body = read(f_[3 + slot] + 8, len);
+    return crc(body) == c ? body : "";
+  }
+  void write_head(int slot, const std::string& body) const {
+    const uint32_t len = body.size(), c = crc(body);
+    write(f_[3 + slot], std::string(reinterpret_cast<const char*>(&len), 4) + std::string(reinterpret_cast<const char*>(&c), 4) + body);
+  }
+  // The formats of the two, '0' for none, and which is the newer.
+  std::string formats() const {
+    std::string s;
+    for (int i : {0, 1}) s += head(i).empty() ? '0' : head(i)[7];
+    return s;
+  }
+  static uint64_t seq(const std::string& head) {
+    uint64_t v = 0;
+    if (!head.empty()) std::memcpy(&v, head.data() + 16, 8);
+    return v;
+  }
+  int newer() const { return seq(head(1)) > seq(head(0)); }
+
+ private:
+  static constexpr uint64_t kRec = 0x3143455244564f4eull;  // "NVODREC1"
+  int fd_;
+  uint64_t f_[10];
+};
+
+class StoreFormatTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    char p[] = "/var/tmp/nvosd-format-XXXXXX";
+    const int fd = mkstemp(p);
+    ASSERT_GE(fd, 0);
+    ::close(fd);
+    path = p;
+  }
+  void TearDown() override {
+    for (const char* end : {"", ".saved"}) ::unlink((path + end).c_str());
+  }
+  template <typename F>
+  void run(F&& f) {
+    rt::Reactor r(rt::ReactorOptions{});
+    bool done = false;
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      co_await f();
+      done = true;
+    });
+    r.run();
+    ASSERT_TRUE(done);
+  }
+  rt::Task<std::unique_ptr<Store>> open(unsigned shard = 0) {
+    std::string err;
+    auto s = co_await Store::open(path, opts, &err, shard);
+    EXPECT_TRUE(s) << err;
+    co_return s;
+  }
+  // Why it does not open; "" if it does.
+  std::string refused() {
+    std::string err;
+    run([&]() -> rt::Task<void> {
+      auto s = co_await Store::open(path, opts, &err);
+      if (s) err.clear();
+    });
+    return err;
+  }
+  void save() { copy(path, path + ".saved"); }
+  void restore() { copy(path + ".saved", path); }
+  static void copy(const std::string& from, const std::string& to) {
+    ASSERT_EQ(system(("cp --sparse=always " + from + " " + to).c_str()), 0);
+  }
+  std::string bytes() const {
+    std::string b(std::filesystem::file_size(path), 0);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    EXPECT_EQ(::read(fd, b.data(), b.size()), ssize_t(b.size()));
+    ::close(fd);
+    return b;
+  }
+  void unpack(const std::string& image) {
+    ASSERT_EQ(system(("xz -dc " NVOSD_TEST_DATA "/" + image + ".img.xz > " + path).c_str()), 0);
+  }
+  static rt::Task<std::string> read_all(Store& s, const hobject_t& o) {
+    ceph::bufferlist out;
+    const int r = co_await s.read(o, 0, UINT64_MAX, &out);
+    co_return r < 0 ? "<" + std::to_string(r) + ">" : out.to_str();
+  }
+  static rt::Task<void> put(Store& s, const std::string& name, const std::string& data, size_t omap = 0) {
+    Txn t;
+    t.write(obj(name), 0, bl(data));
+    if (omap) t.omap_setkeys(obj(name), {{"k", bl(std::string(omap, 'o'))}});
+    EXPECT_EQ(co_await s.commit(std::move(t)), 0) << name;
+  }
+  static rt::Task<void> remove(Store& s, const std::string& name) {
+    Txn t;
+    t.remove(obj(name));
+    EXPECT_EQ(co_await s.commit(std::move(t)), 0) << name;
+  }
+  static rt::Task<void> fsck_clean(Store& s) {
+    auto r = co_await s.fsck(true);
+    EXPECT_EQ(r.errors, r.orphans);
+    for (auto& w : r.problems)
+      if (w.find("in no collection") == std::string::npos) ADD_FAILURE() << w;
+  }
+  // All that is in a store: objects, attributes, omaps, data.
+  static rt::Task<std::map<std::string, std::string>> contents(Store& s) {
+    std::map<std::string, std::string> all;
+    hobject_t next;
+    std::vector<hobject_t> names;
+    while (next < hobject_t::get_max()) {
+      auto v = s.list_range(next, hobject_t::get_max(), 1024, &next);
+      names.insert(names.end(), v.begin(), v.end());
+    }
+    for (auto& o : names) {
+      std::string v = co_await read_all(s, o);
+      const auto on = s.lookup(o);
+      for (auto& [k, x] : on->xattrs) v += "|" + k + "=" + x.to_str();
+      for (auto& [k, x] : s.omap_all(*on)) v += "|" + k + ":" + x.to_str();
+      std::ostringstream n;
+      n << o;
+      all[n.str()] = v + "|" + std::to_string(on->version);
+    }
+    co_return all;
+  }
+  int tool(const std::string& args, std::string* out = nullptr) {
+    FILE* f = popen((NVOSD_STORE_TOOL " " + path + " " + args + " 2>&1").c_str(), "r");
+    EXPECT_TRUE(f);
+    char b[4096];
+    std::string all;
+    while (const size_t n = fread(b, 1, sizeof b, f)) all.append(b, n);
+    if (out) *out = all;
+    return WEXITSTATUS(pclose(f));
+  }
+
+  // Objects o0, o1, ... of 9000 bytes, a commit after the other, with nothing saved but in the
+  // log: so each record says that all before it were safe. Where their data is.
+  std::vector<int64_t> write_and_crash(int n, size_t omap = 0) {
+    std::vector<int64_t> at;
+    run([&]() -> rt::Task<void> {
+      EXPECT_EQ(co_await Store::mkfs(path, 40 << 20, opts), 0);
+      auto s = co_await open();
+      for (int i = 0; i < n; ++i) {
+        co_await put(*s, name(i), pattern(i, 9000), omap);
+        at.push_back(s->disk_offset(obj(name(i)), 0));
+      }
+    });
+    return at;
+  }
+  static std::string name(int i) { return "o" + std::to_string(i); }
+  // Opened: the first `in` of n objects are there, but for the data of `bad`. What the mount said.
+  std::string check(int n, int in, int bad = -1, uint64_t* unchecked = nullptr) {
+    std::string notes;
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      if (!s) co_return;
+      EXPECT_EQ(s->stats().replayed_records, uint64_t(in));
+      if (unchecked) *unchecked = s->stats().replayed_unchecked;
+      for (int i = 0; i < n; ++i)
+        EXPECT_EQ(co_await read_all(*s, obj(name(i))), i >= in ? "<-2>" : i == bad ? "<-5>" : pattern(i, 9000)) << i;
+      for (auto& x : s->mount_notes()) notes += x + "\n";
+      auto r = co_await s->fsck(true);
+      EXPECT_EQ(r.errors - r.orphans, bad >= 0 && bad < in ? 1u : 0u);
+      co_await put(*s, "more", "m");  // and it goes on
+      co_await s->close();
+      s = co_await open();
+      EXPECT_TRUE(s->mount_notes().empty());  // a clean stop
+      EXPECT_EQ(co_await read_all(*s, obj("more")), "m");
+      co_await s->close();
+    });
+    return notes;
+  }
+
+  std::string path;
+  StoreOptions opts{.durability = Durability::kLab, .log_size = 4 << 20, .idle_ckpt_ms = 0};
+};
+
+// Damaged data of each record, with the log saying that all below each number was safe: below it
+// the replay goes on and the object's reads fail, from it on the replay ends there and says so.
+TEST_F(StoreFormatTest, SafeRecordsAreNotChecked) {
+  constexpr int n = 6;
+  const auto at = write_and_crash(n);
+  {
+    const Image im(path);
+    const auto recs = im.records();
+    ASSERT_EQ(recs.size(), size_t(n));
+    for (auto& r : recs) EXPECT_EQ(r.safe(), r.h.lsn);  // as the store writes them, one by one
+  }
+  save();
+  for (int safe = 0; safe <= n && !HasFailure(); ++safe)  // so many are; n: as the store wrote it, all but the last
+    for (int bad = 0; bad < n && !HasFailure(); ++bad) {
+      SCOPED_TRACE("safe " + std::to_string(safe) + ", damaged " + std::to_string(bad));
+      restore();
+      {
+        const Image im(path);
+        auto recs = im.records();
+        for (auto& r : recs) {
+          if (safe < n) r.set_safe(std::min(r.h.lsn, recs[0].h.lsn + safe)), r.seal();
+          im.write(r);
+        }
+        im.flip(at[bad] + 5000);
+      }
+      const int below = std::min(safe, n - 1);
+      uint64_t unchecked = 0;
+      const std::string notes = check(n, bad < below ? n : bad, bad, &unchecked);
+      EXPECT_EQ(unchecked, uint64_t(std::min(below, bad < below ? n : bad)));
+      if (bad < below) {
+        EXPECT_EQ(notes, "");
+      } else {
+        std::ostringstream o;
+        o << "the data of " << ghobject_t(obj(name(bad))) << " at 0 is not whole; " << n - bad - 1 << " later records skipped";
+        EXPECT_NE(notes.find(o.str()), std::string::npos) << notes;
+        EXPECT_NE(notes.find("usual after a power cut"), std::string::npos) << notes;
+      }
+    }
+}
+
+// A record that is not whole itself ends the log, and says where. What is behind it does not
+// count, however whole it is and whatever it says is safe.
+TEST_F(StoreFormatTest, NothingBehindATornRecordCounts) {
+  constexpr int n = 6;
+  const auto at = write_and_crash(n, 6000);  // (two blocks and more each)
+  save();
+  enum { kWhole, kHeader, kPayload, kBlocks };
+  for (int how : {kWhole, kHeader, kPayload, kBlocks})
+    for (int torn : {3, 5}) {  // in the middle; the one with the highest `safe`
+      if (how == kWhole && torn == 5) continue;
+      SCOPED_TRACE(std::to_string(how) + " " + std::to_string(torn));
+      restore();
+      {
+        const Image im(path);
+        auto recs = im.records();
+        ASSERT_EQ(recs.size(), size_t(n));
+        for (int i = 0; i < 3; ++i) recs[i].set_safe(0), recs[i].seal(), im.write(recs[i]);
+        ASSERT_GT(recs[torn].h.total, kB);
+        if (how == kHeader) im.flip(recs[torn].at + 30);
+        if (how == kPayload) im.flip(recs[torn].at + 200);
+        if (how == kBlocks) im.write(recs[torn].at + kB, std::string(recs[torn].h.total - kB, 0));
+        im.flip(at[1]);
+      }
+      // Whole, or torn at the end: the others say that record 1 was safe.
+      const bool safe = how == kWhole || torn == 5;
+      const std::string notes = check(n, how == kWhole ? n : safe ? 5 : 1, 1);
+      if (how == kWhole) EXPECT_EQ(notes, "");
+      else if (!safe) EXPECT_NE(notes.find("o1"), std::string::npos) << notes;
+      else if (how == kHeader) EXPECT_EQ(notes, "");  // (not to be told from the usual end)
+      else EXPECT_NE(notes.find("it is not whole itself"), std::string::npos) << notes;
+    }
+}
+
+// Right where the log ends there is a whole record with the number and the place that come next,
+// and a high `safe`: of an older mount it does not count. (Of this one it would.) Nor does
+// one that says it was safe itself.
+TEST_F(StoreFormatTest, WhatMayGiveASafe) {
+  constexpr int n = 4;
+  const auto at = write_and_crash(n);
+  save();
+  enum { kThisMount, kOlderMount, kOtherStore, kAboveItself };
+  for (int how : {kThisMount, kOlderMount, kOtherStore, kAboveItself}) {
+    SCOPED_TRACE(how);
+    restore();
+    {
+      const Image im(path);
+      auto recs = im.records();
+      ASSERT_EQ(recs.size(), size_t(n));
+      for (auto& r : recs) r.set_safe(0), r.seal(), im.write(r);
+      auto next = recs.back();
+      ++next.h.lsn;
+      next.h.vpos += next.h.total;
+      next.at = im.place(next.h.vpos);
+      if (how == kOlderMount) --next.h.gen;
+      if (how == kOtherStore) ++next.h.id;
+      next.set_safe(next.h.lsn + (how == kAboveItself));
+      next.seal();
+      im.write(next);
+      im.flip(at[1]);
+    }
+    if (how == kThisMount) {
+      run([&]() -> rt::Task<void> {  // (the last write twice)
+        auto s = co_await open();
+        EXPECT_EQ(s->stats().replayed_records, uint64_t(n + 1));
+        EXPECT_EQ(co_await read_all(*s, obj(name(1))), "<-5>");
+        EXPECT_EQ(co_await read_all(*s, obj(name(n - 1))), pattern(n - 1, 9000));
+      });
+    } else {
+      check(n, 1, 1);
+    }
+  }
+}
+
+// A log that goes round: the records behind the wrap say what was safe before it.
+TEST_F(StoreFormatTest, SafeAcrossTheEndOfTheLog) {
+  opts.log_size = 1 << 20;
+  opts.ckpt_at = 0.95;
+  int64_t at = -1;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 40 << 20, opts), 0);
+    auto s = co_await open();
+    for (int i = 0; i < 9; ++i) co_await put(*s, "x", "x", 90000);
+    co_await s->checkpoint();
+    for (int i = 0; i < 5; ++i) co_await put(*s, name(i), pattern(i, 9000), 90000);
+    at = s->disk_offset(obj(name(0)), 0);
+  });
+  {
+    const Image im(path);
+    const auto recs = im.records();
+    EXPECT_EQ(std::ranges::count_if(recs, [](auto& r) { return r.h.flags & Image::kWrap; }), 1);
+    im.flip(at);
+  }
+  EXPECT_EQ(check(5, 5, 0), "");
+}
+
+// Data in the log itself is always checked: nobody writes over it, so this is damage. Those lost
+// with it had been acknowledged, and the mount says that.
+TEST_F(StoreFormatTest, DamagedDataInTheLogIsReported) {
+  opts.inline_max = 16 << 10;
+  write_and_crash(4);
+  {
+    const Image im(path);
+    const auto recs = im.records();
+    ASSERT_EQ(recs.size(), 4u);
+    im.flip(recs[1].at + recs[1].h.total - 1);
+  }
+  const std::string notes = check(4, 1);
+  EXPECT_NE(notes.find("o1"), std::string::npos) << notes;
+  EXPECT_NE(notes.find("2 later records skipped"), std::string::npos) << notes;
+  EXPECT_NE(notes.find("they were acknowledged"), std::string::npos) << notes;
+}
+
+// Blocks freed and written again within one log belong to the last who wrote them. (The store
+// does not do that yet: the second write's record is changed to name the first one's blocks.)
+TEST_F(StoreFormatTest, BlocksWrittenAgainInOneLog) {
+  for (const uint64_t first : {0, 1, 2})  // of three blocks one is written again
+    for (const bool goes : {false, true}) {  // the second write is removed as well
+      SCOPED_TRACE(std::to_string(first) + (goes ? " gone" : ""));
+      int64_t a = -1, b = -1;
+      uint64_t empty = 0;
+      run([&]() -> rt::Task<void> {
+        EXPECT_EQ(co_await Store::mkfs(path, 40 << 20, opts), 0);
+        auto s = co_await open();
+        empty = s->stats().data_bytes_used;
+        co_await put(*s, "a", pattern(1, 3 * kB));
+        a = s->disk_offset(obj("a"), 0);
+        co_await remove(*s, "a");
+        co_await put(*s, "b", pattern(2, kB));
+        b = s->disk_offset(obj("b"), 0);
+        if (goes) co_await remove(*s, "b");
+        co_await put(*s, "last", "l");
+      });
+      {
+        const Image im(path);
+        auto recs = im.records();
+        const uint64_t to = uint64_t(a) + first * kB;
+        im.write(to, im.read(b, kB));
+        im.write(b, std::string(kB, 'z'));
+        const std::string old(reinterpret_cast<const char*>(&b), 8), now(reinterpret_cast<const char*>(&to), 8);
+        auto& r = recs.at(2);
+        const size_t p = r.all.find(old);
+        ASSERT_NE(p, std::string::npos);
+        r.all.replace(p, 8, now);
+        r.seal();
+        im.write(r);
+      }
+      run([&]() -> rt::Task<void> {
+        auto s = co_await open();
+        EXPECT_EQ(s->stats().replayed_records, goes ? 5u : 4u);
+        EXPECT_EQ(s->stats().data_bytes_used, empty + (goes ? 1 : 2) * kB);
+        co_await fsck_clean(*s);
+        // All that is free is written: not over b.
+        for (int i = 0, rc = 0; rc == 0; ++i) {
+          Txn t;
+          t.write(obj("f" + std::to_string(i)), 0, bl(std::string(i < 400 ? 64 << 10 : kB, 'f')));
+          rc = co_await s->commit(std::move(t));
+        }
+        EXPECT_EQ(co_await read_all(*s, obj("b")), goes ? "<-2>" : pattern(2, kB));
+        EXPECT_EQ(co_await read_all(*s, obj("last")), "l");
+        co_await fsck_clean(*s);
+        co_await s->close();
+      });
+    }
+}
+
+// While a write is under way none of those that are sealed meanwhile says it was safe, with
+// flushes and without. If it is lost, so is all behind it.
+TEST_F(StoreFormatTest, NothingUnderWayIsSafe) {
+  for (auto d : {Durability::kLab, Durability::kPlp, Durability::kFlush})
+    for (int late : {0, 1}) {  // of the two writes of a commit, its data and its record
+      SCOPED_TRACE(std::to_string(int(d)) + " " + std::to_string(late));
+      opts.durability = d;
+      int writes = 0, acked = 0;
+      bool armed = false, cut = false;
+      uint64_t held = 0;  // the first record that is not all on the disk
+      opts.cut_write = [&](Write what, uint64_t len) -> uint64_t {
+        if (cut) return 0;
+        if (!armed) return len;
+        if (len == 0) return StoreOptions::kInFlight;  // the late one, asked again
+        return what == Write::kCommit && writes++ == late ? StoreOptions::kInFlight : len;
+      };
+      run([&]() -> rt::Task<void> {
+        EXPECT_EQ(co_await Store::mkfs(path, 40 << 20, opts), 0);
+        auto s = co_await open();
+        for (int i = 0; i < 2; ++i) co_await put(*s, name(i), pattern(i, 9000));
+        held = s->stats().next_lsn;
+        armed = true;
+        rt::WaitGroup wg;
+        wg.add(8);
+        for (int i = 2; i < 10; ++i) {
+          rt::spawn_fn([&, i]() -> rt::Task<void> {
+            Txn t;
+            t.write(obj(name(i)), 0, bl(pattern(i, 9000)));
+            acked += co_await s->commit(std::move(t)) == 0 && !cut;
+            wg.done();
+          });
+          co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(2));  // (each a record of its own)
+        }
+        cut = true;  // the power goes
+        co_await wg.wait();
+        co_await s->close();
+      });
+      opts.cut_write = {};
+      EXPECT_EQ(acked, 0);
+      EXPECT_GT(writes, 8);
+      int behind = 0;
+      for (auto& r : Image(path).records()) {
+        EXPECT_LE(r.safe(), held) << r.h.lsn;
+        behind += r.h.lsn > held;
+      }
+      EXPECT_GT(behind, 3);
+      check(10, 2);
+    }
+}
+
+// A header that a build to come has written: refused with the reason, nothing changed. If an
+// older header is there beside it, that is not the store any more; a newer one is.
+TEST_F(StoreFormatTest, NewerBuildsAreRefused) {
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 40 << 20, opts), 0);
+    auto s = co_await open();
+    co_await put(*s, "a", "1");
+    co_await s->checkpoint();
+    co_await put(*s, "a", "2");
+    co_await s->close();
+  });
+  ASSERT_EQ(Image(path).formats(), "99");
+  save();
+  enum { kFormat10, kTwoParts, kNoParts };
+  for (int what : {kFormat10, kTwoParts, kNoParts})
+    for (const bool other : {false, true}) {  // is there still a header beside it
+      SCOPED_TRACE(std::to_string(what) + (other ? " and one before" : ""));
+      restore();
+      {
+        const Image im(path);
+        const int slot = im.newer();
+        std::string h = im.head(slot);
+        uint32_t crcs;  // six numbers, colls_tracked, no collections, the bitmap's checksums, the parts
+        const size_t at = 6 * 8 + 1 + 4;
+        std::memcpy(&crcs, h.data() + at, 4);
+        const uint32_t parts = what == kTwoParts ? 2 : 0;
+        ASSERT_EQ(h[at + 4 + 4 * crcs], 1);
+        if (what == kFormat10) h[7] = '9' + 1;
+        else h.replace(at + 4 + 4 * crcs, 4, reinterpret_cast<const char*>(&parts), 4);
+        im.write_head(slot, h);
+        if (!other) im.write_head(1 - slot, std::string(8, 0));
+      }
+      const std::string was = bytes(), why = refused();
+      EXPECT_NE(why.find("written by a newer build"), std::string::npos) << why;
+      EXPECT_NE(why.find(what == kFormat10 ? "format 10" : what == kTwoParts ? "in 2 parts" : "in 0 parts"), std::string::npos) << why;
+      EXPECT_TRUE(bytes() == was);
+    }
+  // The one that cannot be read is the older of the two.
+  restore();
+  {
+    const Image im(path);
+    std::string h = im.head(1 - im.newer());
+    h[7] = '9' + 1;
+    im.write_head(1 - im.newer(), h);
+  }
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    if (s) EXPECT_EQ(co_await read_all(*s, obj("a")), "2");
+  });
+  // Another byte of the magic number: nobody's.
+  restore();
+  {
+    const Image im(path);
+    for (int slot : {0, 1}) {
+      std::string h = im.head(slot);
+      h[6] = 'X';
+      im.write_head(slot, h);
+    }
+  }
+  EXPECT_EQ(refused(), "no valid checkpoint");
+}
+
+// Back to format 8 and up again, by the tool: after a clean stop and after none, twice in a row,
+// for one core and two. What is written then has the older form.
+TEST_F(StoreFormatTest, ToFormat8AndBack) {
+  for (unsigned shards : {1u, 2u})
+    for (const bool closed : {true, false}) {
+      SCOPED_TRACE(std::to_string(shards) + (closed ? " closed" : ""));
+      ASSERT_EQ(::truncate(path.c_str(), 0), 0);
+      std::vector<std::map<std::string, std::string>> want(shards);
+      run([&]() -> rt::Task<void> {
+        EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts, shards), 0);
+        for (unsigned i = 0; i < shards; ++i) {
+          auto s = co_await open(i);
+          for (int k = 0; k < 20; ++k) co_await put(*s, name(k), pattern(k + int(i), 9000), 300);
+          co_await remove(*s, name(3));
+          want[i] = co_await contents(*s);
+          if (closed) co_await s->close();
+        }
+      });
+      std::string out;
+      for (int turn = 0; turn < 2; ++turn) {
+        EXPECT_EQ(tool("to-format-8", &out), 0) << out;
+        EXPECT_NE(out.find("format 8 now"), std::string::npos) << out;
+        if (shards > 1) continue;
+        const std::string f = Image(path).formats();
+        EXPECT_NE(f.find('8'), std::string::npos) << f;
+        EXPECT_EQ(f.find('9'), std::string::npos) << f;
+      }
+      EXPECT_NE(tool("to-format-8 now"), 0);  // (and does nothing)
+      if (shards == 1) EXPECT_EQ(Image(path).formats().find('9'), std::string::npos);
+      run([&]() -> rt::Task<void> {
+        for (unsigned i = 0; i < shards; ++i) {
+          auto s = co_await open(i);
+          EXPECT_EQ(s->stats().replayed_records, 0u);
+          EXPECT_TRUE(co_await contents(*s) == want[i]);
+          co_await fsck_clean(*s);
+          // As an older build goes on with it: its records do not say what is safe.
+          EXPECT_EQ(co_await s->to_format_8(), 0);
+          co_await put(*s, "more", pattern(5, 9000));
+          want[i] = co_await contents(*s);
+        }
+      });
+      if (shards == 1) {
+        const auto recs = Image(path).records();
+        ASSERT_EQ(recs.size(), 1u);
+        EXPECT_FALSE(recs[0].h.flags & Image::kSafe);
+      }
+      run([&]() -> rt::Task<void> {
+        for (unsigned i = 0; i < shards; ++i) {
+          auto s = co_await open(i);
+          EXPECT_EQ(s->stats().replayed_records, 1u);
+          EXPECT_EQ(s->stats().replayed_unchecked, 0u);
+          EXPECT_TRUE(co_await contents(*s) == want[i]);
+          co_await fsck_clean(*s);
+          co_await s->close();
+        }
+      });
+      if (shards == 1) EXPECT_EQ(Image(path).formats().find('8'), std::string::npos);
+    }
+}
+
+// The same on a store full to the brim: neither way needs room.
+TEST_F(StoreFormatTest, ToFormat8OnAFullStore) {
+  std::map<std::string, std::string> want;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 24 << 20, opts), 0);
+    auto s = co_await open();
+    int n = 0;
+    for (const size_t size : {256 << 10, 4 << 10, 0})
+      for (int rc = 0; rc == 0; ++n) {
+        Txn t;
+        if (size) t.write(obj(name(n)), 0, bl(std::string(size, 'f')));
+        else t.omap_setkeys(obj(name(n)), {{"k", bl(std::string(3000, 'o'))}});
+        rc = co_await s->commit(std::move(t));
+        if (rc) EXPECT_EQ(rc, -ENOSPC);
+      }
+    want = co_await contents(*s);
+  });
+  std::string out;
+  EXPECT_EQ(tool("to-format-8", &out), 0) << out;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    if (!s) co_return;
+    EXPECT_TRUE(co_await contents(*s) == want);
+    co_await fsck_clean(*s);
+    co_await remove(*s, name(0));
+    co_await s->close();
+  });
+}
+
+// The power goes at each write of an upgrade, and of the way back: it is lost, or torn, and all
+// after it is lost. Then the store opens with all that was in it, and works.
+TEST_F(StoreFormatTest, CutAtEachWriteOfAConversion) {
+  int cuts = 0;
+  for (const std::string from : {"store-v1", "store-v4", "store-v5", "store-v7", "store-v8", "8", "9"}) {
+    SCOPED_TRACE(from);
+    const bool back = from == "9";
+    if (from.size() > 1) {
+      unpack(from);
+    } else {
+      run([&]() -> rt::Task<void> {
+        EXPECT_EQ(co_await Store::mkfs(path, 40 << 20, opts), 0);
+        auto s = co_await open();
+        for (int i = 0; i < 6; ++i) co_await put(*s, name(i), pattern(i, 9000), 300);
+        if (!back) EXPECT_EQ(co_await s->to_format_8(), 0);  // with a log to replay, as an older build leaves it
+        else co_await s->checkpoint();
+        for (int i = 3; i < 9; ++i) co_await put(*s, name(i), pattern(i + 1, 5000), 300);
+        co_await remove(*s, name(0));
+      });
+    }
+    save();
+    std::map<std::string, std::string> want;
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      if (s) want = co_await contents(*s);
+    });
+    EXPECT_FALSE(want.empty());
+    for (const bool torn : {false, true}) {
+      bool ended = false;
+      for (int at = 0; !ended && !HasFailure(); ++at) {
+        SCOPED_TRACE((torn ? "torn " : "lost ") + std::to_string(at));
+        restore();
+        bool cut = false;
+        int writes = 0;
+        opts.cut_write = [&](Write, uint64_t len) -> uint64_t {
+          if (cut) return 0;
+          if (writes++ < at) return len;
+          cut = true;
+          return torn ? std::max<uint64_t>(len / 2 / 512, 1) * 512 : 0;
+        };
+        run([&]() -> rt::Task<void> {
+          std::string err;
+          auto s = co_await Store::open(path, opts, &err);
+          if (s && back) co_await s->to_format_8();
+        });
+        opts.cut_write = {};
+        ended = !cut;
+        cuts += cut;
+        const std::string f = Image(path).formats();
+        EXPECT_NE(f, "00");
+        if (ended) {  // all written: one format is left
+          EXPECT_EQ(f.find(back ? '9' : '8'), std::string::npos) << f;
+          EXPECT_NE(f.find(back ? '8' : '9'), std::string::npos) << f;
+        }
+        for (int turn = 0; turn < 2; ++turn)
+          run([&]() -> rt::Task<void> {
+            auto s = co_await open();
+            if (!s) co_return;
+            if (turn == 0) {
+              EXPECT_TRUE(co_await contents(*s) == want);
+              co_await fsck_clean(*s);
+              co_await put(*s, "more", "m");  // and another crash
+            } else {
+              EXPECT_EQ(co_await read_all(*s, obj("more")), "m");
+              co_await s->close();
+            }
+          });
+        EXPECT_EQ(Image(path).formats().find_first_not_of("90"), std::string::npos);
+      }
+    }
+  }
+  std::cout << cuts << " cuts" << std::endl;
+  EXPECT_GT(cuts, 40);
+}
+
+// A store of format 9 as the build that brought it wrote it (tests/data/make_v9_store.cc).
+TEST_F(StoreFormatTest, OpensAStoreOfFormat9) {
+  unpack("store-v9");
+  ASSERT_NE(Image(path).formats().find('9'), std::string::npos);
+  for (int round = 0; round < 3; ++round)
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      if (!s) co_return;
+      EXPECT_EQ(s->stats().replayed_records, round ? 0u : 4u);
+      EXPECT_EQ(s->stats().replayed_unchecked, round ? 0u : 2u);  // (the last may not have been safe)
+      EXPECT_TRUE(s->mount_notes().empty());
+      EXPECT_EQ(s->stats().objects, 4u);
+      std::string a(9000, 'a');
+      EXPECT_TRUE(co_await read_all(*s, obj("c")) == a);
+      EXPECT_TRUE(co_await read_all(*s, obj("a")) == a.replace(4096, 4096, 4096, 'x'));
+      EXPECT_TRUE(co_await read_all(*s, obj("b")) == std::string(9000, 'b'));
+      EXPECT_EQ(co_await read_all(*s, obj("last")), "last\n");
+      EXPECT_EQ(s->omap_all(*s->lookup(obj("a"))).at("k").to_str(), "v");
+      co_await fsck_clean(*s);
+      if (round) co_await s->close();
+    });
+}
+
+// Random work with crashes, clean stops and the way back in between, against a model.
+TEST_F(StoreFormatTest, ConversionsMatchModel) {
+  std::mt19937 rng(9);
+  std::map<std::string, std::string> model;
+  opts.log_size = 1 << 20;
+  run([&]() -> rt::Task<void> { EXPECT_EQ(co_await Store::mkfs(path, 40 << 20, opts), 0); });
+  for (int round = 0; round < 40 && !HasFailure(); ++round)
+    run([&]() -> rt::Task<void> {
+      opts.inline_max = round % 3 ? 0 : 4096;
+      auto s = co_await open();
+      if (!s) co_return;
+      EXPECT_TRUE(s->mount_notes().empty());
+      for (auto& [n, v] : model) EXPECT_TRUE(co_await read_all(*s, obj(n)) == v) << n << " in round " << round;
+      EXPECT_EQ(s->stats().objects, model.size());
+      const int back = rng() % 3 ? -1 : int(rng() % 60);
+      for (int i = 0; i < 60; ++i) {
+        if (i == back) EXPECT_EQ(co_await s->to_format_8(), 0);
+        const std::string n = name(rng() % 25);
+        Txn t;
+        if (rng() % 5 == 0 && model.count(n)) {
+          t.remove(obj(n));
+          model.erase(n);
+        } else if (const std::string to = name(rng() % 25); rng() % 5 == 0 && model.count(n) && to != n) {
+          t.clone(obj(n), obj(to));
+          model[to] = model[n];
+        } else {
+          const size_t at = rng() % 30000;
+          const std::string d = pattern(int(rng() % 1000), 1 + rng() % 20000);
+          t.write(obj(n), at, bl(d));
+          auto& v = model[n];
+          if (v.size() < at + d.size()) v.resize(at + d.size(), 0);
+          v.replace(at, d.size(), d);
+        }
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+        if (rng() % 40 == 0) co_await s->checkpoint();
+      }
+      co_await fsck_clean(*s);
+      if (rng() % 2) co_await s->close();
+    });
+}
+
+}  // namespace
