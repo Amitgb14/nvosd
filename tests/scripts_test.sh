@@ -633,6 +633,20 @@ t_no_crash_put_away() {  # a log that the check takes away: its crashes still co
   nc "$a away 1 full; : >build/osd1.log; away 1; away 1"; expect 0 "no log, an empty one"
   EXPECTED=full nc "$a aborts osd1 full; away 1"; expect 0 "meant in the whole check"
 }
+t_no_crash_expected() {  # what the checks expect, as they say it: an assert in Ceph's sources is never meant
+  nc_setup
+  local f e s n=0
+  for f in "$SCRIPTS"/*-check.sh; do
+    e=$(sed -n "s/^\[\[ .*NO_CRASH.*no-crash.sh\" '\([^']*\)' .*/\1/p" "$f"); [[ $e ]] || continue
+    n=$((n + 1))
+    EXPECTED=$e nc "echo 'ceph_abort_msg(\"$e\")' >>build/osd1.log; echo '*** Caught signal (Aborted) **' >>build/osd1.log"; expect 0 "$(basename "$f"): the abort it wants"
+    for s in PGLog.cc PGLog.h PeeringState.cc; do
+      EXPECTED=$e nc "echo '/ceph/src/osd/$s: 100: FAILED ceph_assert(x)' >>build/osd2.log; echo '*** Caught signal (Aborted) **' >>build/osd2.log"
+      expect 1 "$(basename "$f"): an assert in $s"
+    done
+  done
+  ((n == 2)) || no "$n checks expect an abort, not 2: hung-check.sh and pg-log-check.sh"
+}
 t_no_logs_taken_away() {  # by a check itself: a crash in them would not count
   ! grep -nE '(rm|mv) [^#]*build/osd[^ ]*\.log' "$SCRIPTS"/*-check.sh || no "use no-crash.sh --put-away"
 }

@@ -50,7 +50,7 @@
 # For a cluster of quickstart.sh --size 2 --cores 8: with fewer cores the log is
 # larger, and what is to be too large for a record fits.
 set -euo pipefail
-[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" 'no room for a PG log|PGLog' "$0" "$@"
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" 'no room for a PG log' "$0" "$@"
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
 [[ $WHAT =~ ^(behind|primary|divergent|created|twice|several|killed|strays|full|fullout|small|older|upgrade|back|missed|stray|damaged|all)$ ]] || { sed -n '2,51p' "$0"; exit 2; }
