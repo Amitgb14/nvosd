@@ -1893,7 +1893,7 @@ TEST_F(StoreTest, FreedSpaceReturnsOnAnIdleStore) {
 struct RemovedDuringACheckpoint {
   bool hold = false;
   uint64_t empty = 0, checkpoints = 0;  // bytes used before; stats().checkpoints before the one that runs
-  rt::Task<void> make(Store& s) {
+  rt::Task<void> make(Store& s, int removed = 4) {
     empty = s.stats().data_bytes_used;
     Txn t;
     for (int i = 0; i < 4; ++i) t.write(obj("o" + std::to_string(i)), 0, bl(std::string(1 << 20, 'x')));
@@ -1903,8 +1903,7 @@ struct RemovedDuringACheckpoint {
     rt::spawn_fn([&s]() -> rt::Task<void> { co_await s.checkpoint(); });
     co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(50));
     EXPECT_EQ(s.stats().checkpoints, checkpoints);  // it runs, and is held
-    co_await remove(s, 0, 2);
-    co_await remove(s, 2, 4);
+    for (int i = 0; i < removed; i += 2) co_await remove(s, i, i + 2);
   }
   static rt::Task<void> remove(Store& s, int from, int to) {
     Txn rm;
@@ -1933,6 +1932,40 @@ TEST_F(StoreTest, SpaceFreedDuringACheckpointReturnsOnAnIdleStore) {
     s.reset();
     s = co_await open();
     EXPECT_EQ(x.used(*s), 0u);
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// The same again while the checkpoint runs that the waiter itself started: it goes on waiting, for the next one.
+TEST_F(StoreTest, SpaceFreedDuringTheIdleCheckpointReturnsToo) {
+  opts.idle_ckpt_ms = 100;
+  RemovedDuringACheckpoint x;
+  bool held = false;
+  opts.hold_ckpt = [&] { return held = x.hold; };
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    auto s = co_await open();
+    auto& r = rt::Reactor::current();
+    auto until = [&](auto done) -> rt::Task<void> {
+      for (int i = 0; i < 2000 && !done(); ++i) co_await r.sleep_for(std::chrono::milliseconds(1));
+      EXPECT_TRUE(done());
+    };
+    co_await x.make(*s, 2);
+    x.hold = false;
+    co_await until([&] { return s->stats().checkpoints == x.checkpoints + 1; });
+    held = false;
+    x.hold = true;
+    co_await until([&] { return held; });  // the waiter's
+    EXPECT_EQ(s->stats().checkpoints, x.checkpoints + 1);
+    co_await x.remove(*s, 2, 4);
+    EXPECT_EQ(x.used(*s), 4u << 20);
+    x.hold = false;
+    co_await until([&] { return s->stats().checkpoints == x.checkpoints + 2; });
+    EXPECT_EQ(x.used(*s), 2u << 20);  // the second removal was too new for it
+    co_await until([&] { return !x.used(*s); });
+    co_await r.sleep_for(std::chrono::milliseconds(500));
+    EXPECT_EQ(s->stats().checkpoints, x.checkpoints + 3);
     co_await fsck_clean(*s);
     co_await s->close();
   });
