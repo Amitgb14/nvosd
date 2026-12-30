@@ -21,21 +21,25 @@
 #   again     the OSD that has them came back too late, was marked out and stopped before it
 #             was asked, and comes up again outside the PG, whose OSDs stay the same; one
 #             copy cannot be read, and is good when that OSD comes up once more
+#   trimmed   snapshots were removed and trimmed while the OSD with the older copies was away: a
+#             revert takes these back without the clones of those snapshots, and with that of
+#             another; a deleted object leaves nothing; the copies are the primary's and a
+#             replica's; also with the primary killed after that, and before it has written any
 #   back      the OSD that has them comes back as the command runs: they are all as
 #             they were, or all reverted
 #   commands  what mark_unfound_lost answers without unfound objects, to nonsense, and to a
 #             client that may not
 #   old       a replica is of a build that does not know the command (OLD_OSD=...): refused,
 #             and nothing is changed; not in `all` without OLD_OSD
-# After each: all copies are the same (deep scrub). About fifteen minutes.
+# After each: all copies are the same (deep scrub). About twenty minutes.
 #   scripts/unfound-check.sh [STEP|all]
 set -euo pipefail
 [[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
-STEPS=(commands late revert older twice delete replica primary early again back)
+STEPS=(commands late revert older twice delete replica primary early again trimmed back)
 [[ -z ${OLD_OSD:-} ]] || STEPS+=(old)
-[[ " ${STEPS[*]} all " == *" $WHAT "* ]] || { sed -n '2,31p' "$0"; exit 2; }
+[[ " ${STEPS[*]} all " == *" $WHAT "* ]] || { sed -n '2,34p' "$0"; exit 2; }
 POOL=nvunfound N=6 T=$(mktemp -d)
 STORE=build/nvosd/tools/store/nvosd-store
 D=${NVOSD_CLUSTER:-build/cluster}
@@ -64,9 +68,11 @@ clean_up() {
   set +e  # an OSD that a step stopped has no process to signal
   for o in "${OSDS[@]}"; do kill -CONT "$(pid "$o")"; c osd primary-affinity "$o" 1; done
   c config set mon mon_osd_min_down_reporters "$own_reporters"
+  c config rm mon mon_allow_pool_size_one
   c auth del client.nvunfound
   c osd unset noup
   c osd unset nodown
+  c osd unset nosnaptrim
   for o in "${OSDS[@]}"; do c osd in "$o"; done
   c osd pool rm $POOL $POOL --yes-i-really-really-mean-it
   for o in "${OSDS[@]}"; do alive "$o" || scripts/test-cluster.sh nvosd-start "$o"; done
@@ -90,7 +96,7 @@ f = {"state": p["state"], "acting": ",".join(map(str, p["acting"])), "unfound": 
 print(*[f[x] for x in sys.argv[1:]])' "$@"
 }
 # is ACTING STATE UNFOUND: just now, not from before a restart.
-is() { local s; s=$(pg acting unfound state) || return 1; [[ $s =~ ^$1\ $3\ $2$ ]]; }
+is() { local s; s=$(pg acting unfound state) || return 1; [[ $s =~ ^($1)\ $3\ $2$ ]]; }
 osd_up() { c osd dump | grep -q "^osd.$1 $2 "; }
 clean() { is "[0-9]+,[0-9]+,[0-9]+" "active\+clean" 0; }
 said() { grep -qE -- "$2" "build/osd$1.log"; }
@@ -155,7 +161,7 @@ lose() {
 in_cluster_log() { c log last 1000 error cluster | grep -qE -- "$1"; }
 in_health() { c health detail | grep -qE -- "$1"; }
 give_up_l() { c osd lost "$L" --yes-i-really-mean-it >/dev/null 2>&1 || fail "osd lost"; }
-answered() { grep -q "pg has $((N + 1)) objects unfound and apparently lost marking" "$T/mark" || fail "the answer: $(<"$T/mark")"; }
+answered() { grep -q "pg has ${1:-$((N + 1))} objects unfound and apparently lost marking" "$T/mark" || fail "the answer: $(<"$T/mark")"; }
 waits() {  # waits STATE I: a client in the background, until its ops wait
   py wait "$1" "$2" >"$T/wait" 2>&1 &
   W=$!
@@ -402,6 +408,77 @@ step_again() {
   same
   py see new $N between || fail "the objects with osd.$L"
   ok "an OSD that comes up outside the PG"
+}
+heads_on() { "$STORE" "$D/osd/$1/block" list "$ID" | awk '$2 ~ /^lost/ && $3 == "head"' | wc -l; }
+clones_on() { "$STORE" "$D/osd/$1/block" list "$ID" | awk '$2 ~ /^lost/ && $3 != "head"' | wc -l; }
+no_snaps_queued() {
+  c osd dump -f json | python3 -I -c '
+import json, sys
+sys.exit(any(q["pool"] == int(sys.argv[1]) and q["snaps"] for q in json.load(sys.stdin)["removed_snaps_queue"]))' "$ID"
+}
+rm_all_on() {  # rm_all_on OSD PATTERN: these objects and their clones go from its disk
+  local o s
+  while read -r _ o s _; do
+    [[ ! $o =~ ^$2$ ]] || "$STORE" "$D/osd/$1/block" rm "$ID" "$o" "$s" >/dev/null || fail "rm of $o $s on osd.$1"
+  done <<<"$("$STORE" "$D/osd/$1/block" list "$ID")"
+}
+step_trimmed() {
+  local how o s n
+  c config set mon mon_allow_pool_size_one true
+  for how in "" ", the primary killed" ", the primary killed before it wrote"; do
+    fresh
+    py put layers $N || fail "writes"
+    # (Only a clean PG is trimmed: one copy is all, for now.)
+    for o in "$P" "$R"; do stop "$o"; c osd out "$o" >/dev/null 2>&1; done
+    c osd pool set $POOL size 1 --yes-i-really-mean-it >/dev/null 2>&1 || fail "size 1"
+    until_ 60 "osd.$L alone, clean ($(pg state acting))" is "$L" "active\+clean" 0
+    py put again || fail "a write"  # (before the trim: its older version is the deleted one)
+    # (Both in one pass: a pass for each writes more entries than the log keeps, and the others
+    # would be backfilled.)
+    c osd set nosnaptrim >/dev/null 2>&1 || fail "nosnaptrim"
+    for s in gone1 gone2; do c osd pool rmsnap $POOL $s >/dev/null 2>&1 || fail "rmsnap $s"; done
+    c osd unset nosnaptrim >/dev/null 2>&1 || fail "nosnaptrim"
+    until_ 90 "the snapshots purged" no_snaps_queued
+    py put over $N || fail "writes"
+    stop "$L"
+    n=$(clones_on "$L")
+    ((n == N)) || fail "$n clones on osd.$L after the trim (want $N)"
+    # The new ones are nowhere; osd.P has the older ones of lost0 to lost2, osd.R all.
+    rm_all_on "$L" "lost.*"
+    rm_all_on "$P" "lost[345]"
+    n=$(clones_on "$R")
+    ((n == 2 * N + 2)) || fail "$n clones on osd.$R before (want $((2 * N + 2)))"
+    c osd pool set $POOL size 3 >/dev/null 2>&1
+    for o in "$P" "$R"; do c osd in "$o" >/dev/null 2>&1; done
+    for o in "$L" "$P" "$R"; do start "$o"; done
+    until_ 60 "unfound objects ($(pg state acting unfound))" is "$P,$R,$L" ".*active.*recovery_unfound.*" $((N + 2))
+    if [[ $how == *before* ]]; then
+      hang "$P" "write hold"
+      mark revert &
+      n=$!
+      until_ 10 "the revert to begin" said "$P" "lost1:head at .* is given up"
+      kill9 "$P"
+      start "$P"
+      wait $n || true
+      # (Again, if no other OSD had the log entries.)
+      until_ 60 "the PG active" is "$P,$R,$L" ".*active.*" "[0-9]+"
+      mark revert || fail "revert, again: $(<"$T/mark")"
+    else
+      mark revert || fail "revert: $(<"$T/mark")"
+      [[ -z $how ]] || { kill9 "$P"; start "$P"; }
+      answered $((N + 2))
+    fi
+    same
+    py see layers $N || fail "the objects"
+    for o in "${OSDS[@]}"; do stop "$o"; done
+    for o in "${OSDS[@]}"; do
+      n=$(clones_on "$o")
+      ((n == N)) || fail "$n clones on osd.$o (want $N: those of the snapshot that is still there)"
+      n=$(heads_on "$o")
+      ((n == N)) || fail "$n heads on osd.$o (want $N: nothing of the deleted objects)"
+    done
+    ok "no clones of snapshots that are gone after a revert$how"
+  done
 }
 step_back() {
   lose

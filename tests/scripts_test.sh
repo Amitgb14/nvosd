@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/test-cluster.sh, scripts/m4-check.sh, bench/write-cost.sh,
+# scripts/test-cluster.sh, scripts/m3-check.sh, scripts/m4-check.sh, bench/write-cost.sh,
 # bench/model-load, bench/key-length and some
 # functions of scripts/flags-check.sh and scripts/stray-check.sh against
 # stubs of podman, of the ceph and rados commands, of nvosd-osd and of
@@ -1204,6 +1204,65 @@ t_key_length_tables() {  # no difference is claimed where the turns overlap, nor
   sums 16,100 512,50; says "a second | 100 | 50.0 |"
   sums 512,50 512,60; says "a second | 55.0 (50.0 to 60.0) |"
   sums; [[ $rc == 1 ]] || no "no results, exit $rc"; says "no results"
+}
+
+# ---- m3-check.sh ----
+# With an rbd whose bench writes what the second gives, as Ceph's does, on a
+# clock that only sleep moves. (Its rados knows no snapshots: we look at RBD's part.)
+m3() {
+  mkdir -p "$ST"/{bin,img,tmp}; echo 100 >"$ST/clock"
+  cat >"$ST/bin/date" <<'STUB'
+#!/bin/bash
+cat "$ST/clock"
+STUB
+  cat >"$ST/bin/sleep" <<'STUB'
+#!/bin/bash
+echo $(($(<"$ST/clock") + 1)) >"$ST/clock.$$"; mv "$ST/clock.$$" "$ST/clock"
+exec /usr/bin/sleep 0.005
+STUB
+  cat >"$ST/bin/podman" <<'STUB'
+#!/bin/bash
+shift 2  # exec nvosd-mon
+exec "$@"
+STUB
+  cat >"$ST/bin/rados" <<'STUB'
+#!/bin/bash
+echo "watcher= reply NOTIFY cookie"
+STUB
+  cat >"$ST/bin/rbd" <<'STUB'
+#!/bin/bash
+# An image or a snapshot is a file: what was imported, and a line for each different write.
+# ST/lost: writes are acknowledged and lost.
+f() { echo "$ST/img/${1//\//_}"; }
+a=(); for x in "$@"; do [[ $x == --rbd-cache=* ]] || a+=("$x"); done
+set -- "${a[@]}"; l=$(f "${*: -1}")
+case "$1 $2" in
+  "info "*) echo "features: layering, exclusive-lock, object-map" ;;
+  "create "*) : >"$(f "$2")" ;;
+  "import "*) cp "$2" "$l" ;;
+  "export "*) cat "$(f "$2")" ;;
+  "bench "*)
+    [[ $* == *"--io-type write"* ]] && echo "$(<"$ST/clock") $l" >>"$ST/writes"
+    [[ $* != *"--io-type write"* || -f $ST/lost ]] || grep -aqx "write $(<"$ST/clock")" "$l" || echo "write $(<"$ST/clock")" >>"$l" ;;
+  "diff "*) printf 'Offset Length Type\n0 4096 data\n' ;;
+  "snap create") cp "${l%@*}" "$l" ;;
+  "snap rollback") cp "$l" "${l%@*}" ;;
+  "clone "*) cp "$(f "$2")" "$l" ;;
+esac
+exit 0
+STUB
+  chmod +x "$ST"/bin/*
+  sed -i "s|/tmp|$ST/tmp|g; s/head -c 32M/head -c 32K/" "$R/scripts/m3-check.sh"
+  PATH=$ST/bin:$PATH timeout 60 "$R/scripts/m3-check.sh" >"$ST/out" 2>&1; rc=$?
+}
+t_m3_writes_in_later_seconds() {
+  m3; says "^ok   rbd snapshots"
+  [[ $(grep -c m3snap "$ST/writes") == 2 ]] || no "writes to the image: $(cat "$ST/writes")"
+  [[ -z $(grep -E 'm3snap|m3child' "$ST/writes" | cut -d' ' -f1 | uniq -d) ]] || no "two writes in one second: $(cat "$ST/writes")"
+}
+t_m3_lost_write() {
+  touch "$ST/lost"
+  m3; expect 1 "m3-check with writes that are lost"; says "^head did not change"; says "^FAIL rbd snapshots"
 }
 
 run_case() {
