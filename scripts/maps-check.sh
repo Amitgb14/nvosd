@@ -23,6 +23,7 @@ start() { NVOSD_OSD=$2 scripts/test-cluster.sh nvosd-start "$1" >/dev/null || { 
 store() { "$STORE" "$D/osd/$1/block" "${@:2}"; }
 # The last command of this build before the old one starts: each other makes it format 9 again.
 format_8() { store "$1" to-format-8 >/dev/null || fail "osd.$1: to-format-8"; }
+newest_at_start() { sed -nE 's/^store( shard 0)? mounted:.* maps [0-9]+\.\.([0-9]+).*/\2/p' "build/osd$1.log" | tail -1; }
 epoch() { c osd dump -f json 2>/dev/null | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["epoch"])'; }
 # So many new maps, by a flag that changes nothing here.
 maps() { timeout 100 podman exec nvosd-mon bash -c 'for ((i = 0; i < '"$1"'; i += 2)); do ceph osd set nosnaptrim; ceph osd unset nosnaptrim; done' >/dev/null 2>&1 || fail "new maps"; }
@@ -66,6 +67,7 @@ for o in "${OSDS[@]}"; do
   if [[ $(store "$o" maps-to-old-form) != *"old form"* ]]; then fail "osd.$o: the way back before we begin"; fi
   format_8 "$o"
   start "$o" "$OLD"
+  [[ $o != "${OSDS[0]}" ]] || base=$(newest_at_start "$o")
 done
 c osd pool create $POOL 16 16 replicated nv --autoscale-mode=off >/dev/null 2>&1
 c osd pool set $POOL size 3 >/dev/null 2>&1
@@ -75,7 +77,8 @@ good "the old build, with data"
 
 for o in "${OSDS[@]}"; do
   stop "$o"; start "$o" "$NEW"
-  [[ $o != "${OSDS[0]}" ]] || base=$(sed -nE 's/^store( shard 0)? mounted:.* maps [0-9]+\.\.([0-9]+).*/\2/p' "build/osd$o.log" | tail -1)
+  # The last full map without an incremental: an old build that stores those itself has added no full one.
+  [[ $o != "${OSDS[0]}" ]] || grep -q "nvosd_osdmap_dir" "$OLD" || base=$(newest_at_start "$o")
   [[ $o != "${OSDS[1]}" ]] || { data write $N || fail "writes to a mixed cluster"; }
 done
 [[ -n $base ]] || fail "osd.${OSDS[0]} does not say which maps it has"
@@ -116,7 +119,8 @@ e=$(($(epoch) - 20))
 damaged "$e" nvosd_osdmap_dir "i$(printf %010u "$e")"
 good "a damaged map ($e) comes from the monitors again"
 
-# The full map from before the upgrade: all incrementals since then start from it.
+# The last full map: all incrementals since then start from it. (Not any other: where there is an incremental too, nobody
+# reads the full map, and nobody would miss it.)
 stop "$A"; e=$base
 damaged "$e" nvosd_osdmaps "$(printf %010u "$e")"
 good "the damaged full map that the others need ($e) comes from the monitors again"
