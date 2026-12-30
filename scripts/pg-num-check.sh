@@ -2,9 +2,11 @@
 # What happens when pg_num of a pool on nvosd changes, which nvosd cannot follow yet (#15).
 # Needs a test cluster with 3 nvosd OSDs (scripts/quickstart.sh).
 #   autoscaler  a pool whose autoscaler is on is warned of; nopgchange ends that, and stops changes
-#   shrink      the OSDs refuse to merge: all objects can be read and written; warned until it is ended
+#   shrink      the OSDs refuse to merge: all objects can be read and written; warned until it is ended,
+#               and also if nopgchange comes before pgp_num is back
 #   grow        warned, in the cluster log once, also after a restart; the pool cannot be used after it
-#   move        a PG of such a pool goes to another OSD: the old copy stays, as it has objects of new PGs
+#   move        a PG of such a pool goes to another OSD: the old copy stays, as it has objects of new PGs,
+#               also when its OSD starts anew
 #   delete      such pools can be deleted: no OSD stops, and nothing of them is left
 #   scripts/pg-num-check.sh
 set -euo pipefail
@@ -32,9 +34,11 @@ make() { c osd pool create $1 8 8 replicated nv --size=${2:-3} --autoscale-mode=
 all() {  # all put|get POOL: each of 64 objects, one after the other per worker; prints how many worked
   timeout 100 podman exec -i nvosd-mon bash -c 'echo data >/tmp/d; seq 64 | xargs -P16 -I{} sh -c "timeout '"${3:-15}"' rados -p '$2' '$1' o{} \$([ '$1' = put ] && echo /tmp/d || echo /dev/null) 2>/dev/null && echo y" | grep -c y' || true
 }
-pending() { c osd pool ls detail -f json 2>/dev/null | python3 -I -c '
+of_pool() {  # of_pool POOL FIELD
+  c osd pool ls detail -f json 2>/dev/null | python3 -I -c '
 import json, sys
-print(next(p["pg_num_pending"] for p in json.load(sys.stdin) if p["pool_name"] == sys.argv[1]))' "$1"; }
+print(next(p[sys.argv[2]] for p in json.load(sys.stdin) if p["pool_name"] == sys.argv[1]))' "$1" "$2"
+}
 
 make $A && make $B && make $M 2 || fail "pools"
 [[ $(all put $A) == 64 && $(all put $B) == 64 && $(all put $M) == 64 ]] || fail "64 objects written to each pool"
@@ -55,9 +59,17 @@ for i in 1 2 3; do
   [[ $(all put $A 30) == 64 && $(all get $A 30) == 64 ]] || fail "shrink: ops hang while the manager tries to merge"
 done
 [[ $(told "pool .$A. is to go from pg_num 8 to 4") == 1 ]] || fail "shrink: not once in the cluster log"
-set_ $A pg_num 8 || fail "pg_num 8"
+# Both at once, too early: pgp_num is still low. (It goes up by one at a time, so 6 or less gives the time.)
+until_ 150 "pgp_num goes down" eval '(($(of_pool $A pgp_num) <= 6))'
+timeout 60 podman exec nvosd-mon sh -c "ceph osd pool set $A pg_num 8 && ceph osd pool set $A nopgchange true" >/dev/null 2>&1 || fail "pg_num 8, nopgchange"
+pgp=$(of_pool $A pgp_num)
+((pgp < 8)) || fail "shrink: pgp_num was back at once, so this shows nothing"
+until_ 40 "the warning of pgp_num" warned "pgp_num of pool '$A' is $pgp and was to be 8, but nopgchange"
+set_ $A nopgchange false || fail "nopgchange false"
+until_ 150 "pgp_num is back" eval '[[ $(of_pool $A pgp_num) == 8 ]]'
+set_ $A nopgchange true || fail "nopgchange true"
 until_ 40 "no warning after the way back" silent $A
-until_ 20 "no attempt is left" eval '[[ $(pending $A) == 8 ]]'
+until_ 20 "no attempt is left" eval '[[ $(of_pool $A pg_num_pending) == 8 ]]'
 [[ $(all get $A) == 64 ]] || fail "shrink: objects after the way back"
 ok "shrink: refused, all objects read and written meanwhile, and ended"
 
@@ -84,11 +96,17 @@ c osd set-require-min-compat-client luminous >/dev/null 2>&1
 c osd pg-upmap-items "$pg" "$from" "$to" >/dev/null 2>&1 || fail "move: pg-upmap-items $pg $from $to"
 until_ 60 "the old copy stays" grep -q "pg $pg: our copy stays" "build/osd$from.log"
 running || fail "move: an OSD stopped"
-ok "move: PG $pg from osd.$from to osd.$to, the old copy stays"
+scripts/test-cluster.sh nvosd-stop "$from" >/dev/null; scripts/test-cluster.sh nvosd-start "$from" >/dev/null || fail "move: osd.$from did not start again"
+until_ 60 "the old copy stays after a restart" grep -q "pg $pg: our copy stays" "build/osd$from.log"
+running || fail "move: an OSD stopped after the restart"
+ok "move: PG $pg from osd.$from to osd.$to, the old copy stays, also after a restart"
 
+ids="$(of_pool $B pool_id)|$(of_pool $M pool_id)"
+[[ $ids =~ ^[0-9]+\|[0-9]+$ ]] || fail "delete: the pools' ids: $ids"
 for p in $B $M; do c osd pool rm $p $p --yes-i-really-really-mean-it >/dev/null 2>&1 || fail "delete $p"; done
-collections() { local o n=0; for o in "${OSDS[@]}"; do n=$((n + $(grep -c "our copy is removed" "build/osd$o.log" || true))); done; echo $n; }
-until_ 60 "24 copies of $B and 17 of $M are removed" eval '(($(collections) >= 41))'
+# (Only of these pools: the logs can have those of others, and of an earlier check.)
+collections() { local o n=0; for o in "${OSDS[@]}"; do n=$((n + $(grep -cE "pg ($ids)\.[0-9a-f]+: our copy is removed" "build/osd$o.log" || true))); done; echo $n; }
+until_ 60 "24 copies of $B and 17 of $M are removed" eval '(($(collections) == 41))'
 running || fail "delete: an OSD stopped"
 until_ 40 "no warning after that" silent "pgnum-.*"
 [[ $(all get $A) == 64 ]] || fail "delete: objects of the other pool"
