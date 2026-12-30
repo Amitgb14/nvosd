@@ -69,6 +69,21 @@ older OSDs are still there, they count some clones wrong.
 snapshots are removed, and its scrubs and repairs do not correct it. The data is not affected. If you go back
 to one, raise or remove the quotas of pools with snapshots, or clients can wait though there is space.
 
+### `pg_num` must not change
+
+nvosd does not split or merge PGs yet (#15). If `pg_num` of a pool grows, objects in the new PGs cannot be
+reached any more, and Ceph has no way back. Keep every pool as it was made, also from the autoscaler:
+
+```
+ceph osd pool set POOL nopgchange true                            # a pool that is there
+ceph config set global osd_pool_default_flag_nopgchange true      # all that are made from now on
+```
+
+`ceph health detail` has `NVOSD_PG_NUM` for a pool on nvosd OSDs whose `pg_num` may change, is about to, or
+did. OSDs refuse to merge PGs: a pool that is to shrink goes on working. The manager lowers its `pgp_num`
+meanwhile. So after `pg_num` was set back, set `nopgchange` only once `ceph osd pool ls detail` shows no
+`pgp_num_target` for the pool: the flag stops that, too. `NVOSD_PG_NUM` tells if it came too early.
+
 ### No compression
 
 nvosd stores data as it was written. `ceph osd pool set POOL compression_mode ...` and the other

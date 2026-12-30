@@ -24,6 +24,7 @@
 # the end a deep scrub finds all copies the same. About ten minutes.
 #   scripts/hung-check.sh [STEP|all]
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" 'the disk does not answer, or a core stands still' "$0" "$@"
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
 STEPS=(off replica primary answers reads flushes one turns stop end slow early)
@@ -252,7 +253,7 @@ if want early; then
   told() { grep "osd\.$O: .*$UNFIT" "build/osd$O.log" 2>/dev/null | grep -v "times since the start" || true; }
   in_clog() { c log last 1000 error cluster | grep -c "osd\.$O: .*$UNFIT" || true; }
   before=$(in_clog)
-  stop "$O"; rm -f "build/osd$O.log"
+  stop "$O"; scripts/no-crash.sh --put-away "$O"
   { for _ in $(seq 280); do (($(told | wc -l) > 1)) && break; sleep 0.1; done; : >"$T/hang$O"; } &
   grep -v "^fsid" "${NVOSD_CLUSTER:-build/cluster}/etc/ceph.conf" >"$T/no-fsid.conf"
   EXTRA=(-c "$T/no-fsid.conf"); start "$O" "read delay=$((LIMIT * 1000 + 1000))"; EXTRA=()

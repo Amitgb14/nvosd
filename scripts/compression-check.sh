@@ -8,6 +8,7 @@
 #   own        the OSDs' own: by `ceph config`, and in ceph.conf
 #   scripts/compression-check.sh
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 POOL=squeezed-$$  # another one each time: the cluster log keeps the lines of earlier runs
 CONF=build/cluster/etc/ceph.conf
