@@ -826,8 +826,8 @@ TEST_F(StoreFormatTest, NoCommitsAfterToFormat8) {
         Txn t;
         t.write(obj(name(i)), 0, bl(pattern(i, 9000)));
         const int rc = co_await s->commit(std::move(t));
-        if (i < 10) EXPECT_EQ(rc, 0), ++done;
-        else EXPECT_EQ(rc, -ESHUTDOWN), ++refused;
+        EXPECT_EQ(rc, i < 10 ? 0 : -ESHUTDOWN) << i;
+        ++(rc == 0 ? done : refused);
         wg.done();
       });
     co_await rt::Reactor::current().yield();
