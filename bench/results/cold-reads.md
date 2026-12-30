@@ -5,7 +5,8 @@ file of 3.97 GB, one OSD with 4 cores, 4 MiB reads through librbd, `osd_memory_t
 on and off in turn; and `bench/read-buffers/run.sh`, which reads the same file without an OSD. All lines: `cold-reads.txt`,
 `read-buffers.txt`.
 
-**The machine was not quiet:** five programs that have nothing to do with it used one CPU each of the 16, all the time. What is
+**Beside a load of 5 CPUs, to be repeated on a quiet machine:** five programs that have nothing to do with it used one CPU each of
+the 16, all the time. What is
 compared here ran beside the same load; the speeds themselves may be better on a quiet machine.
 
 ## Answer
