@@ -9,15 +9,26 @@ set -uo pipefail
 B=$(cd "$(dirname "$0")/.." && pwd)/build
 expected=$1
 shift
-CRASH='ceph_abort_msg\(|FAILED ceph_assert|\*\*\* Caught signal|terminate called|Segmentation fault|AddressSanitizer'
-# All crashes in the logs, "osd.N: message" a line. (test-cluster.sh keeps those of a log that a new start
-# writes over, in osd-crashes.log.)
+export CRASH='ceph_abort_msg\(|FAILED ceph_assert|\*\*\* Caught signal|terminate called|Segmentation fault|AddressSanitizer'
+# The crashes in the log of one OSD, "osdN: message" a line, after a line that says that a log begins.
+in_log() { grep -aE "$CRASH" "$B/$1.log" | sed -e "1i $1: (a log)" -e "s/^/$1: /"; }
+# Without those that are meant. Each abort writes its message, and then Ceph's signal handler "*** Caught signal
+# (Aborted) **", both again with the last events: that one goes with the message before it in the same log.
+unmeant() {
+  MEANT=$expected LC_ALL=C awk '
+    $2 == "(a" && $3 == "log)" { meant[$1] = 0; next }
+    ENVIRON["MEANT"] != "" && $0 !~ /Caught signal/ && $0 ~ ENVIRON["MEANT"] { meant[$1] = 1; next }
+    /Caught signal \(Aborted\)/ && meant[$1] { next }
+    !/Caught signal/ { meant[$1] = 0 }
+    { print }'
+}
+# All crashes in the logs. (test-cluster.sh keeps those of a log that a new start writes over, in osd-crashes.log.)
 crashes() {
   local f
-  cat "$B/osd-crashes.log" 2>/dev/null
-  for f in "$B"/osd[0-9]*.log; do
-    [[ -f $f ]] && grep -aE "$CRASH" "$f" | sed "s/^/$(basename "$f" .log): /"
-  done
+  {
+    cat "$B/osd-crashes.log" 2>/dev/null
+    for f in "$B"/osd[0-9]*.log; do [[ -f $f ]] && in_log "$(basename "$f" .log)"; done
+  } | unmeant
 }
 gone() {  # OSDs that were started, not stopped, and do not run
   local f
@@ -43,7 +54,7 @@ while :; do  # (a signal ends "wait", not the script)
 done
 [[ ! $stop || $r != 0 ]] || r=130
 sleep 3  # what the clean-up set off
-new=$(comm -13 <(printf "%s\n" "$before") <(crashes | sort) | { [[ $expected ]] && grep -vE "$expected" || cat; } | sort -u)
+new=$(comm -13 <(printf "%s\n" "$before") <(crashes | sort) | sort -u)
 lost=$(comm -13 <(sort <<<"$gone_before") <(gone | sort))
 [[ -z $new ]] || { echo "FAIL an OSD crashed (build/osd*.log, build/osd-crashes.log):"; cut -c1-250 <<<"$new"; }
 [[ -z $lost ]] || echo "FAIL not running any more: $lost"

@@ -599,14 +599,25 @@ CHECK
 }
 nc() { echo "$1" >"$ST/does"; timeout 60 "$R/scripts/some-check.sh" >"$ST/out" 2>&1; rc=$?; }
 t_no_crash() {
-  nc_setup
+  nc_setup; tc up; stores 1
   nc 'exit 0'; expect 0 "nothing happened"
   nc 'exit 3'; expect 3 "the check's own status"
   nc 'echo "*** Caught signal" >>build/osd1.log'; expect 1 "a crash"; says "FAIL an OSD crashed"; says "osd1: "
   nc 'exit 0'; expect 0 "an old crash"
   nc 'echo "osd2: FAILED ceph_assert" >>build/osd-crashes.log'; expect 1 "a crash before a new start"; says "osd2: "
-  EXPECTED='of the test' nc 'echo "ceph_abort_msg(\"of the test\")" >>build/osd1.log'; expect 0 "one that is meant"
-  EXPECTED='of the test' nc 'echo "ceph_abort_msg(\"another\")" >>build/osd1.log'; expect 1 "another than is meant"
+  # As an OSD that aborts writes it: the message, the signal handler's line, and both again with the last events.
+  # shellcheck disable=SC2016
+  local a='aborts() { local i; for i in 1 2; do echo "osd.cc: 9: ceph_abort_msg(\"$2\")"; echo "-1 *** Caught signal (Aborted) **"; done >>"build/$1.log"; }; '
+  EXPECTED='of the test' nc "$a aborts osd1 'of the test'"; expect 0 "one that is meant"
+  EXPECTED='of the test' nc "$a aborts osd1 'of the test'; scripts/test-cluster.sh nvosd-start 1 >/dev/null; scripts/test-cluster.sh nvosd-stop 1 >/dev/null"
+  expect 0 "one that is meant, before a new start"
+  EXPECTED='of the test' nc "$a aborts osd1 another"; expect 1 "another than is meant"; says "osd1: .*another"
+  EXPECTED='of the test' nc "$a aborts osd1 'of the test'; aborts osd2 another"; expect 1 "another of another OSD"; says "osd2: "
+  ! grep -q "osd1: " "$ST/out" || no "it names the OSD whose abort is meant"
+  EXPECTED='of the test' nc "$a aborts osd1 'of the test'; echo '*** Caught signal (Segmentation fault) **' >>build/osd1.log"
+  expect 1 "another signal after one that is meant"
+  EXPECTED='of the test' nc "$a aborts osd1 'of the test'; scripts/test-cluster.sh nvosd-start 1 >/dev/null; echo '*** Caught signal (Aborted) **' >>build/osd1.log; scripts/test-cluster.sh nvosd-stop 1 >/dev/null"
+  expect 1 "an abort without a message, a start after one that is meant"
   nc 'true & wait $!; echo $! >build/osd0.pid'; expect 1 "an OSD that is gone"; says "not running any more: osd0"
 }
 t_no_crash_stopped() {  # to the guard alone, and as from timeout: to it, then to its group. The check cleans up, once.
