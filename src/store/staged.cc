@@ -33,10 +33,7 @@ std::string object_key(size_t n) {
   return b;
 }
 
-// So many bytes of log at most for one step, unless a single value needs more:
-// others' commits go in between.
-constexpr uint64_t kStep = 2 << 20;
-// And when there is not much space. The store keeps room for a checkpoint after
+// kStagedStep when there is not much space. The store keeps room for a checkpoint after
 // each commit, by the number of entries it changes: up to twice the index.
 constexpr uint64_t kSmallStep = 512 << 10;
 
@@ -48,7 +45,7 @@ uint64_t pair_bytes(std::string_view k, uint64_t v) { return Txn::kPairBytes + k
 class StagedCommit {
  public:
   StagedCommit(Store& s, Staged how)
-      : s_(s), how_(std::move(how)), step_(std::min(kStep, s.max_record())), left_(s) {}
+      : s_(s), how_(std::move(how)), step_(std::min(kStagedStep, s.max_record())), left_(s) {}
 
   static bool changes(const Txn::Op& op, const ghobject_t& o) {
     return !Txn::is_coll_op(op.kind) && (op.oid == o || op.oid2 == o);

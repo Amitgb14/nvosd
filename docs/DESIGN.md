@@ -1200,8 +1200,12 @@ keep that rule, and do it in several (`src/store/staged.h`):
   `src/osd/short_note.h`): each boot would cost the PG 2 minutes more, and have the monitors
   wait `mon_osd_down_out_interval` anew, so that the copies are never made elsewhere. It runs, stays down,
   and boots once there is room. For a log from 1 MiB up that is what it takes in several
-  transactions (three times what it has, with the old keys that stay), if that is less than in
-  one: with long names the bound for one can be more than the store has (#213). To have it give up its PGs, which makes room:
+  transactions, if that is less than in one: with long names the bound for one can be more than the
+  store has (#213). That is three times what it has, with the old keys that stay, and also room for its
+  largest transaction besides what is there by then: each is let in by such a bound, too. Should
+  a log be refused all the same, the next start boots only with an eighth of it more room (at least
+  1 MiB) than it was refused with, so the OSD does not boot and stop without end. To have it give
+  up its PGs, which makes room:
   `ceph osd add-noin N`; once it is out, it boots, and they are removed. Then `ceph osd rm-noin N` and
   `ceph osd in N`. An older build does not know the note, and boots. The note counts no PG
   that is not in the store any more, nor one whose log has changed since. There is

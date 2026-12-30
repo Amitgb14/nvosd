@@ -54,9 +54,18 @@ struct LogTakes {
 struct LogNeed : store::Need {
   uint64_t bytes_in_several = 0;  // its Txn::record_bound(). 0: it goes in one, or not at all
   store::OldKeys old;
-  LogNeed(store::Need whole = {}, uint64_t several = 0, store::OldKeys o = {})
-      : store::Need(whole), bytes_in_several(several), old(o) {}
+  // It was refused with a good part of it (Try::more) less than so many bytes free. So with less it
+  // is refused again, whatever the reckoning says.
+  uint64_t retry_from = 0;
+  LogNeed(store::Need whole = {}, uint64_t several = 0, store::OldKeys o = {}, uint64_t retry = 0)
+      : store::Need(whole), bytes_in_several(several), old(o), retry_from(retry) {}
 };
+
+// What is free in a store, about: also what it keeps back.
+inline uint64_t free_room(const store::Store& s) {
+  const store::StoreStats st = s.stats();
+  return st.data_bytes_total - std::min(st.data_bytes_total, st.data_bytes_used + st.index_bytes);
+}
 
 // How long a PG log waits for room. Its PG serves nobody meanwhile, on no OSD: a
 // PG is active once all its OSDs have the log. So the wait has an end, and then
@@ -167,6 +176,9 @@ class PgCommits {
     std::optional<store::OldKeys> old_keys;  // once a try has read them
     how.old_keys = &old_keys;
     std::optional<rt::Clock::time_point> since;  // it waits
+    // The most that was free at a try: at the next one, what this one has written can still be there.
+    // Less what it left free for others, as that is over by the next start.
+    uint64_t refused_with = 0;
     int r;
     for (;;) {
       // Before the try: what a half made log gives back is no new room.
@@ -195,6 +207,7 @@ class PgCommits {
         break;
       }
       first_refusal(pg, bytes, s, w, &since);
+      refused_with = std::max(refused_with, t.room - std::min(t.room, t.left));
       if (!switched && !dropped) wants_[pg] = Wants(bytes, old_keys.value_or(store::OldKeys()), how.small);
       const Then then = co_await wait(s, pg, w, t, !switched);
       if (then == Then::kStop) {
@@ -204,7 +217,9 @@ class PgCommits {
       }
       if (then == Then::kGiveUp) {
         const store::Need need = co_await s.need(txn);
-        if (w.need && !switched) *w.need = LogNeed(need, how.small ? 0 : bytes, old_keys.value_or(store::OldKeys()));
+        if (w.need && !switched) {
+          *w.need = LogNeed(need, how.small ? 0 : bytes, old_keys.value_or(store::OldKeys()), refused_with + t.more);
+        }
         co_return r;  // (and those joined with it stay, too)
       }
       if (then == Then::kDrop) {
@@ -276,10 +291,7 @@ class PgCommits {
   };
   enum class Then { kAgain, kGiveUp, kStop, kDrop };
 
-  static uint64_t room(const store::Store& s) {
-    const store::StoreStats st = s.stats();
-    return st.data_bytes_total - std::min(st.data_bytes_total, st.data_bytes_used + st.index_bytes);
-  }
+  static uint64_t room(const store::Store& s) { return free_room(s); }
   static std::string seconds(rt::Clock::duration d) {
     return std::to_string(std::chrono::duration_cast<std::chrono::seconds>(d).count()) + " s";
   }

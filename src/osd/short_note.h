@@ -64,19 +64,29 @@ inline rt::Task<int> note_short(store::Store& s, spg_t pg, LogNeed need) {
   encode(need.bytes_in_several, b);  // (from here on: since #213)
   encode(need.old.all, b);
   encode(need.old.stay, b);
+  encode(need.retry_from, b);
   store::Txn t;
   t.omap_setkeys(short_note_oid(), {{stringify(pg), std::move(b)}});
   co_return co_await s.commit(std::move(t));
 }
 
-// What the logs of all noted PGs need: if each goes in one transaction, and if the large ones go
-// in several. The first can be more than the store has, also for a log that would go in: it is a
-// bound, and with long names (Need::longs) six times the log. The second is what they take then,
-// one after the other, with the checkpoints meanwhile.
+// What the logs of all noted PGs need: in one transaction, all together; or one after the other,
+// and the large ones in several.
+// - The first is a bound that can be more than the store has, also for logs that would go in:
+//   with long names (Need::longs) it is six times the log.
+// - The second is what they take, with the checkpoints meanwhile (kOmapTakes). That is not all: each
+//   transaction is let in by a bound of that kind, too. So there must be room for the largest one
+//   besides what is there by then. Of a log of 1 to some 4 MiB with long names that is more.
 struct NotedNeed : store::Need {
-  store::Need in_several;
+  store::Need in_several, step;
+  uint64_t largest_log = 0;  // of those that go in several, Txn::record_bound()
+  uint64_t retry_from = 0;   // LogNeed::retry_from
   // The logs are tried in both ways, so either will do. What has_room() keeps back is free besides.
-  bool fits(const store::Store& s) const { return s.has_room(*this) || s.has_room(in_several); }
+  bool fits(const store::Store& s) const {
+    if (free_room(s) < retry_from) return false;
+    if (largest_log <= s.max_record() && s.has_room(*this)) return true;  // (else no log record takes it)
+    return s.has_room(in_several) && s.has_room(step);
+  }
 };
 
 inline void add_need(store::Need* all, const store::Need& n) {
@@ -93,6 +103,35 @@ inline void add_need(store::Need* all, const store::Need& n) {
   all->long_bytes += n.long_bytes;
 }
 
+inline void max_need(store::Need* most, const store::Need& n) {
+  for (auto f : {&store::Need::keys, &store::Need::bytes, &store::Need::pairs, &store::Need::large, &store::Need::held,
+                 &store::Need::counts, &store::Need::largest, &store::Need::longest, &store::Need::longs, &store::Need::long_bytes})
+    most->*f = std::max(most->*f, n.*f);
+}
+// Txn::record_bound() of a log, about, by its need: that has more for each pair (Store::need()).
+inline uint64_t log_bytes(const store::Need& n) {
+  constexpr uint64_t kPairMore = 48 - store::Txn::kPairBytes;
+  return store::Txn::kRecordBase + n.bytes - std::min(n.bytes, kPairMore * n.pairs);
+}
+// The most that one of the transactions needs in which a log goes in. `bytes`: how large that one is.
+// Its pairs can be shorter than those of the log are on average: entries of the missing set, a name
+// and little else. So twice as many, and any of its bytes in long keys.
+inline store::Need step_need(const LogNeed& n, uint64_t* bytes) {
+  const uint64_t all = n.bytes_in_several + n.old.stay;
+  *bytes = std::min(all, std::max(store::kStagedStep, n.largest));
+  const auto part = [&](uint64_t x) {
+    return *bytes >= n.bytes_in_several ? x : std::min(x, uint64_t(2.0 * double(x) * double(*bytes) / double(n.bytes_in_several)) + 1);
+  };
+  store::Need s = n;
+  s.pairs = part(n.pairs);
+  s.large = part(n.large);
+  s.longs = part(n.longs);
+  // (The old keys that stay are of the PG's objects, too: taken for as long.)
+  s.long_bytes = std::min(n.long_bytes + (n.longs ? n.old.stay : 0), *bytes);
+  s.bytes = std::min(n.bytes + n.old.stay, *bytes + 48 * s.pairs);
+  return s;
+}
+
 // What the note asks for, of all PGs together: none, if nothing. pgs: their names.
 inline rt::Task<std::optional<NotedNeed>> noted_short(store::Store& s, std::string* pgs = nullptr) {
   std::optional<NotedNeed> all;
@@ -102,6 +141,8 @@ inline rt::Task<std::optional<NotedNeed>> noted_short(store::Store& s, std::stri
     const store::OnodeRef on = s.lookup(short_note_oid());
     if (!on) return;
     LogTakes takes;
+    bool after_others = false;
+    uint64_t small = 0, before = 0;  // of the small logs; there before the largest step of a large one, besides `adds`
     for (auto& [pg, b] : s.omap_all(*on)) {
       LogNeed n;
       try {
@@ -130,14 +171,16 @@ inline rt::Task<std::optional<NotedNeed>> noted_short(store::Store& s, std::stri
           decode(n.bytes_in_several, p);
           decode(n.old.all, p);
           decode(n.old.stay, p);
-        } else if (const uint64_t bytes = store::Txn::kRecordBase + n.bytes + n.pairs * store::Txn::kPairBytes; bytes >= kLargeLog) {
+          decode(n.retry_from, p);
+        } else if (log_bytes(n) >= kLargeLog) {
           // An older build did not say what old keys stay. If they are many the OSD can boot too
           // early, once: it stops again, and notes them.
-          n.bytes_in_several = bytes;
+          n.bytes_in_several = log_bytes(n);
         }
       } catch (const ceph::buffer::error&) {
         continue;  // (not one we know: does not keep the OSD down)
       }
+      after_others |= all.has_value();
       if (!all) all.emplace();
       if (pgs) *pgs += (pgs->empty() ? "" : ", ") + pg;
       add_need(&*all, n);
@@ -145,11 +188,27 @@ inline rt::Task<std::optional<NotedNeed>> noted_short(store::Store& s, std::stri
         const LogTakes t(n.bytes_in_several, n.old);
         takes.adds += t.adds;
         takes.peak = std::max(takes.peak, t.peak);
+        uint64_t bytes;
+        max_need(&all->step, step_need(n, &bytes));
+        const uint64_t there = store::kOmapKeeps * (n.bytes_in_several + n.old.stay - bytes);
+        after_others |= there > 0;
+        before = std::max(before, there - std::min(there, t.adds));
+        all->largest_log = std::max(all->largest_log, n.bytes_in_several);
       } else {
-        add_need(&all->in_several, n);
+        small += store::kOmapTakes * log_bytes(n);
+        max_need(&all->step, n);
       }
+      all->retry_from = std::max(all->retry_from, n.retry_from);
     }
-    if (all) all->in_several.blocks += (takes.adds + takes.peak + 4095) / 4096;
+    if (!all) return;
+    // Once there are long keys in the index, the bound has those of a transaction twice
+    // (Index::second()): and there are, from the logs or the steps before it.
+    if (after_others) {
+      all->step.longs *= 2;
+      all->step.long_bytes *= 2;
+    }
+    all->in_several.blocks = (small + takes.adds + takes.peak + 4095) / 4096;
+    all->step.blocks = (small + takes.adds + before + 4095) / 4096;
   });
   co_return all;
 }
