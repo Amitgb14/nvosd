@@ -196,4 +196,6 @@ ceph-objectstore-tool does), for tests.
 ## Licence
 
 LGPL-2.1 or LGPL-3, at your option, as Ceph: see `COPYING`. nvosd links
-Ceph's code, so whoever is given a binary must be able to get its source.
+Ceph's code, so whoever is given a binary or image must be able to get its
+source. Releases: `CHANGELOG.md`. An image, and nvosd OSDs in a cluster that
+already runs: `deploy/README.md`.

@@ -176,7 +176,8 @@ on the same drives.
 ### How it is delivered today
 
 - **Source only**, in the public GitHub repository `Amitgb14/nvosd`. There
-  are no packages or prebuilt binaries yet.
+  are no packages or public prebuilt binaries yet; `deploy/` builds a
+  container image and adds nvosd OSDs to an existing cluster.
 - **License:** nvosd links Ceph's code, so it is LGPL-2.1 or LGPL-3 like
   Ceph (`COPYING`); anyone given a binary must be able to get the source.
 - **Lab use only.** Do not put data you want to keep on it:
