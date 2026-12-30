@@ -568,12 +568,13 @@ class Osd {
   // A transaction of a PG on its way to the store.
   struct PgTxn;
   void txn_done(PgTxn& t, int r);
-  LogWait log_wait(spg_t pgid, std::optional<store::Need>* need);
+  LogWait log_wait(spg_t pgid, std::optional<LogNeed>* need);
   // No room for its log, for too long: stops the OSD.
   rt::Task<int> remove_from_full(spg_t pgid, store::Txn t);
-  rt::Task<void> stop_short(spg_t pgid, std::optional<store::Need> need);
+  rt::Task<void> stop_short(spg_t pgid, std::optional<LogNeed> need);
   rt::Task<void> room_loop();  // while a note of that holds (short_note.h)
   bool short_ = false;         // it did when we started
+  std::map<spg_t, LogNeed> had_room_;  // the logs that it was for, once there was room by it
   bool may_boot() const;       // core 0: the disk answers, and there is room
   epoch_t up_epoch_ = 0;
   std::map<pg_t, rt::Clock::time_point> mixed_reported_;  // when last
