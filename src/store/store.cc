@@ -66,12 +66,17 @@ constexpr uint64_t kCkptMagic4 = 0x3454504b43564f4eull;  // "NVOCKPT4" (3, ghobj
 constexpr uint64_t kCkptMagic5 = 0x3554504b43564f4eull;  // "NVOCKPT5" (4, per-4 KiB csums)
 constexpr uint64_t kCkptMagic6 = 0x3654504b43564f4eull;  // "NVOCKPT6" (5, csums of a piece's blocks only)
 constexpr uint64_t kCkptMagic7 = 0x3754504b43564f4eull;  // "NVOCKPT7" (the index is a tree: a header and the bitmap)
-constexpr uint64_t kCkptMagic = 0x3854504b43564f4eull;   // "NVOCKPT8" (7, references counted by block)
+constexpr uint64_t kCkptMagic8 = 0x3854504b43564f4eull;  // "NVOCKPT8" (7, references counted by block)
+constexpr uint64_t kCkptMagic = 0x3954504b43564f4eull;   // "NVOCKPT9" (8, a list of parts, records with kRecSafe)
+constexpr int kFormat = 9;
 constexpr uint64_t kRecMagic = 0x3143455244564f4eull;   // "NVODREC1"
 constexpr uint32_t kRecWrap = 1;
 // The record names objects by ghobject_t (encode_oid); records without it,
 // from stores made before, by hobject_t.
 constexpr uint32_t kRecGhobj = 2;
+// The payload begins with a u64: all records below this number were durable, with their data,
+// when this one was made (since format 9). See Store::Impl::find_safe().
+constexpr uint32_t kRecSafe = 4;
 
 uint64_t blocks_for(uint64_t bytes) { return (bytes + kBlock - 1) / kBlock; }
 uint32_t crc(const char* p, size_t n) { return ceph_crc32c(-1, reinterpret_cast<const unsigned char*>(p), n); }
@@ -890,6 +895,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // have some of them, so what uses each block is only worked out at the end
   // (finish_conversion()).
   bool converting = false;
+  // What checkpoints and records are written as: 9, or 8 once to_format_8() has begun.
+  int format = kFormat;
 
   // How far the log is past the checkpoint trigger, 0..1 (1 at 90% full).
   // The checkpoint runs in background slices; the fuller the log, the more
@@ -2155,7 +2162,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
 
   struct Head {
     bool valid = false;
-    int format = 8;  // 1: no omap, 2: whole index at once, 3: stream, 4: 3 with ghobject_t, 5 and 6: with csums, 7: a tree
+    int format = kFormat;  // 1: no omap, 2: whole index at once, 3: stream, 4: 3 with ghobject_t, 5 and 6: with csums, 7: a tree
+    std::string refused;  // it is whole and this store's, but from a newer build: why not valid
     uint64_t seq = 0, gen = 0, lsn = 0, tail = 0;
     ceph::bufferlist index;  // the rest of an older one: the whole index
     uint64_t next_nid = 1, objects = 0;
@@ -2169,20 +2177,33 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   rt::Task<int> write_head(int slot, const Head& h) {
     using ceph::encode;
     ceph::bufferlist body;
-    encode(kCkptMagic, body);
+    // The first six are the same in all formats, and stay so: read_head() goes by them with
+    // one it does not know.
+    encode(h.format == 8 ? kCkptMagic8 : kCkptMagic, body);
     encode(sb.store_id, body);
     encode(h.seq, body);
     encode(h.gen, body);
     encode(h.lsn, body);
     encode(h.tail, body);
-    encode(h.next_nid, body);
-    encode(h.objects, body);
-    encode(h.root.blocks, body);
-    encode(h.root.next_page, body);
-    encode(h.root.largest, body);
-    std::string page;
-    if (h.root.page) h.root.page.encode(page);
-    encode(page, body);
+    auto tree = [&] {
+      encode(h.next_nid, body);
+      encode(h.objects, body);
+      encode(h.root.blocks, body);
+      encode(h.root.next_page, body);
+      encode(h.root.largest, body);
+      std::string page;
+      if (h.root.page) h.root.page.encode(page);
+      encode(page, body);
+    };
+    const bool known = h.root.known && opts.index_numbers;
+    auto numbers = [&] {
+      encode(opts.index_number < 0 ? h.root.above : uint64_t(opts.index_number), body);
+      encode(h.root.wide, body);
+      encode(opts.index_number < 0 ? h.root.longest : uint64_t(opts.index_number), body);
+      encode(h.root.long_keys, body);
+      encode(h.root.keys_known, body);
+    };
+    if (h.format == 8) tree();
     encode(h.colls_tracked, body);
     encode(uint32_t(h.colls.size()), body);
     for (auto& [cid, bits] : h.colls) {
@@ -2190,12 +2211,17 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       encode(bits, body);
     }
     encode(h.bits_crc, body);
-    if (h.root.known && opts.index_numbers) {  // (Builds from before these skip what is behind the last they know.)
-      encode(opts.index_number < 0 ? h.root.above : uint64_t(opts.index_number), body);
-      encode(h.root.wide, body);
-      encode(opts.index_number < 0 ? h.root.longest : uint64_t(opts.index_number), body);
-      encode(h.root.long_keys, body);
-      encode(h.root.keys_known, body);
+    if (h.format == 8) {
+      if (known) numbers();  // (Builds from before these skip what is behind the last they know.)
+    } else {
+      // The parts of the index, each a tree with its own place in the log: replay starts at
+      // the lowest, which is the header's. One so far (#167).
+      encode(uint32_t(1), body);
+      encode(h.lsn, body);
+      encode(h.tail, body);
+      tree();
+      encode(known, body);
+      if (known) numbers();
     }
     const uint64_t total = rt::align_up(8 + body.length());
     if (total + bits_pages(nblocks) * kBlock > sb.ckpt_size) co_return -ENOSPC;
@@ -2240,7 +2266,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       decode(id, p);
       if (id != sb.store_id) co_return h;
       switch (magic) {
-        case kCkptMagic: h.format = 8; break;
+        case kCkptMagic: h.format = 9; break;
+        case kCkptMagic8: h.format = 8; break;
         case kCkptMagic7: h.format = 7; break;
         case kCkptMagic6: h.format = 6; break;
         case kCkptMagic5: h.format = 5; break;
@@ -2248,7 +2275,12 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         case kCkptMagic3: h.format = 3; break;
         case kCkptMagic2: h.format = 2; break;
         case kCkptMagic1: h.format = 1; break;
-        default: co_return h;
+        default:
+          if (magic << 8 != kCkptMagic << 8 || magic < kCkptMagic) co_return h;  // (only the last byte is another)
+          decode(h.seq, p);
+          h.refused = "written by a newer build (format " + std::to_string((magic >> 56) - '0') +
+                      "): this one knows formats up to " + std::to_string(kFormat);
+          co_return h;
       }
       decode(h.seq, p);
       decode(h.gen, p);
@@ -2259,15 +2291,18 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         h.valid = true;
         co_return h;
       }
-      decode(h.next_nid, p);
-      decode(h.objects, p);
-      decode(h.root.blocks, p);
-      decode(h.root.next_page, p);
-      decode(h.root.largest, p);
-      std::string page;
-      decode(page, p);
-      const char* q = page.data();
-      if (!page.empty() && !h.root.page.decode(q, q + page.size())) co_return h;
+      auto tree = [&] {
+        decode(h.next_nid, p);
+        decode(h.objects, p);
+        decode(h.root.blocks, p);
+        decode(h.root.next_page, p);
+        decode(h.root.largest, p);
+        std::string page;
+        decode(page, p);
+        const char* q = page.data();
+        return page.empty() || h.root.page.decode(q, q + page.size());
+      };
+      if (h.format < 9 && !tree()) co_return h;
       decode(h.colls_tracked, p);
       uint32_t n;
       decode(n, p);
@@ -2277,7 +2312,23 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         decode(h.colls[cid], p);
       }
       decode(h.bits_crc, p);
-      if (!p.end()) {
+      bool known = false;
+      if (h.format < 9) {
+        known = !p.end();
+      } else {
+        uint32_t parts;
+        decode(parts, p);
+        if (parts != 1) {
+          h.refused = "written by a newer build: its index is in " + std::to_string(parts) + " parts, and this one knows one";
+          co_return h;
+        }
+        uint64_t lsn, tail;
+        decode(lsn, p);
+        decode(tail, p);
+        if (lsn != h.lsn || tail != h.tail || !tree()) co_return h;
+        decode(known, p);
+      }
+      if (known) {
         decode(h.root.above, p);
         decode(h.root.wide, p);
         decode(h.root.longest, p);
@@ -2494,6 +2545,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     std::vector<BitsChange> changes;
     {
       seal();  // its changes are in what is frozen
+      h.format = format;  // (that of the records from here on)
       auto l = lock_index();
       index.freeze();
       removed = false;
@@ -2561,6 +2613,23 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     release_frees();
     co_await index.free_retired();
     co_return 0;
+  }
+
+  // The header of the checkpoint before the last one goes, as it is in another format.
+  rt::Task<void> wipe_other_head() {
+    rt::AlignedBuf zero(kBlock);
+    std::memset(zero.data(), 0, kBlock);
+    int rc = co_await pwrite_all(zero.data(), kBlock, sb.ckpt_off[1 - ckpt_slot], Write::kHead);
+    if (rc == 0 && opts.durability == Durability::kFlush) rc = co_await device_flush();
+    if (rc < 0) fail_store(std::string("the older checkpoint: ") + std::strerror(-rc));
+  }
+  // See Store::to_format_8(). Records from now on are as builds that know format 8 read them,
+  // and the checkpoint that comes starts behind the last that is not.
+  rt::Task<int> to_format_8() {
+    format = 8;
+    co_await checkpoint();
+    if (!failed) co_await wipe_other_head();
+    co_return failed ? -EIO : 0;
   }
 
   // The memory of changes no checkpoint has saved yet.
@@ -2820,36 +2889,133 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // Data blocks the records written before a conversion wrote.
   std::vector<std::pair<uint64_t, uint32_t>> replayed_blocks;
 
+  // A record as it is in the log: header and payload are whole, and it is the one that comes at
+  // this place, with this number, in this generation. Nothing if one of these is not so.
+  struct LogRec {
+    RecHdr h;
+    rt::AlignedBuf buf;  // all of it; of a wrap record its block
+    uint64_t safe = 0;
+    ceph::bufferlist ops;  // the payload, without `safe`
+    uint64_t next(uint64_t v, uint64_t log_size) const {
+      return h.flags & kRecWrap ? (v / log_size + 1) * log_size : v + h.total_len;
+    }
+  };
+  bool torn = false;  // the last one read_record() did not return: its header is whole, and the rest is not
+  rt::Task<std::optional<LogRec>> read_record(uint64_t v, uint64_t lsn) {
+    torn = false;
+    LogRec rec;
+    RecHdr& h = rec.h;
+    rec.buf = rt::AlignedBuf(kBlock);
+    if (co_await pread_all(rec.buf.data(), kBlock, phys(v)) < 0) co_return std::nullopt;
+    std::memcpy(&h, rec.buf.data(), sizeof h);
+    if (h.magic != kRecMagic || h.store_id != sb.store_id || h.gen != gen || h.lsn != lsn || h.vpos != v)
+      co_return std::nullopt;
+    if (crc(reinterpret_cast<const char*>(&h), offsetof(RecHdr, hdr_crc)) != h.hdr_crc) co_return std::nullopt;
+    if (h.flags & kRecWrap) co_return std::move(rec);
+    torn = true;
+    if (h.total_len < kBlock || h.total_len % kBlock || h.total_len > sb.log_size) co_return std::nullopt;
+    if (h.total_len > kBlock) {
+      rt::AlignedBuf all(h.total_len);
+      std::memcpy(all.data(), rec.buf.data(), kBlock);
+      if (co_await pread_all(all.data() + kBlock, h.total_len - kBlock, phys(v) + kBlock) < 0) co_return std::nullopt;
+      rec.buf = std::move(all);
+    }
+    const char* payload = rec.buf.data() + sizeof(RecHdr);
+    if (sizeof(RecHdr) + h.payload_len > h.total_len || crc(payload, h.payload_len) != h.payload_crc) co_return std::nullopt;
+    size_t at = 0;
+    if (h.flags & kRecSafe) {
+      if (h.payload_len < sizeof rec.safe) co_return std::nullopt;
+      std::memcpy(&rec.safe, payload, at = sizeof rec.safe);
+      if (rec.safe > lsn) co_return std::nullopt;  // (nobody wrote that)
+    }
+    rec.ops.append(payload + at, h.payload_len - at);
+    torn = false;
+    co_return std::move(rec);
+  }
+  // Before the replay: which of its records were durable for sure, by what the later ones say. The
+  // blocks these wrote may belong to a later write by now, so a replay does not look at them.
+  // What is behind a record that is not whole says nothing: it may be of any age.
+  uint64_t safe_below = 0;  // records with a lower number
+  uint64_t log_ends = 0;    // the number of the first that is not whole
+  rt::Task<void> find_safe() {
+    uint64_t v = head_v, lsn = next_lsn;
+    for (uint32_t tries = 0; tries <= opts.read_retries && v - tail_v < sb.log_size;) {
+      auto rec = co_await read_record(v, lsn);
+      if (!rec) {
+        ++tries;
+        continue;
+      }
+      tries = 0;
+      safe_below = std::max(safe_below, rec->safe);
+      v = rec->next(v, sb.log_size);
+      ++lsn;
+    }
+    log_ends = lsn;
+  }
+
+  // Blocks a replayed record wrote that had been in use before: by an object that a record
+  // before it removed. The last record that did.
+  std::unordered_map<uint64_t, uint64_t> written_again;
+  // After the replay: what they freed before that is not free.
+  void keep_written_again() {
+    if (written_again.empty()) return;
+    std::deque<Freed> left;
+    pending_free_blocks = 0;
+    for (auto& f : pending_free)
+      for (uint64_t i = f.block, run = 0; i <= f.block + f.n; ++i) {
+        auto w = i < f.block + f.n ? written_again.find(i) : written_again.end();
+        if (i < f.block + f.n && (w == written_again.end() || w->second <= f.lsn)) {
+          ++run;
+        } else if (run) {
+          left.push_back({f.lsn, i - run, uint32_t(run)});
+          pending_free_blocks += std::exchange(run, 0);
+        }
+      }
+    pending_free.swap(left);
+    written_again.clear();
+  }
+
+  // For people: what a mount found that is not as a clean stop leaves it.
+  std::vector<std::string> mount_notes;
+  std::string replay_end;  // why replay_one() did not take a record that is there
+  uint64_t unchecked = 0;  // records whose data the replay did not look at, as they were safe
+  void note_log_end() {
+    const bool there = next_lsn < log_ends;
+    if (!there && !torn) return;  // the usual end
+    std::string s = "the log ends at record " + std::to_string(next_lsn) + ": ";
+    if (!there) s += "it is not whole itself";
+    else s += replay_end.empty() ? "it cannot be read any more" : replay_end;
+    if (there) s += "; " + std::to_string(log_ends - next_lsn - 1) + " later records skipped";
+    s += next_lsn < safe_below
+             ? ". It was on the disk once, so this is damage: these writes are lost, though they were acknowledged"
+             : ". This is usual after a power cut, for writes that nobody was told are done";
+    mount_notes.push_back(std::move(s));
+  }
+
   // Returns false at the end of the valid log.
   rt::Task<bool> replay_one() {
-    rt::AlignedBuf first(kBlock);
-    if (co_await pread_all(first.data(), kBlock, phys(head_v)) < 0) co_return false;
-    RecHdr h;
-    std::memcpy(&h, first.data(), sizeof h);
-    if (h.magic != kRecMagic || h.store_id != sb.store_id || h.gen != gen ||
-        h.lsn != next_lsn || h.vpos != head_v)
-      co_return false;
-    if (crc(reinterpret_cast<const char*>(&h), offsetof(RecHdr, hdr_crc)) != h.hdr_crc) co_return false;
-    const bool ghobj = h.flags & kRecGhobj;
+    replay_end.clear();
+    auto read = co_await read_record(head_v, next_lsn);
+    if (!read) co_return false;
+    const RecHdr& h = read->h;
     if (h.flags & kRecWrap) {
       ++next_lsn;
-      head_v = (head_v / sb.log_size + 1) * sb.log_size;
+      head_v = read->next(head_v, sb.log_size);
       co_return true;
     }
-    if (h.total_len < kBlock || h.total_len % kBlock || h.total_len > sb.log_size) co_return false;
-    rt::AlignedBuf rec(h.total_len);
-    std::memcpy(rec.data(), first.data(), kBlock);
-    if (h.total_len > kBlock &&
-        co_await pread_all(rec.data() + kBlock, h.total_len - kBlock, phys(head_v) + kBlock) < 0)
-      co_return false;
-    const char* payload = rec.data() + sizeof(RecHdr);
-    if (sizeof(RecHdr) + h.payload_len > h.total_len || crc(payload, h.payload_len) != h.payload_crc)
-      co_return false;
-    ceph::bufferlist bl;
-    bl.append(payload, h.payload_len);
+    const rt::AlignedBuf& rec = read->buf;
+    const ceph::bufferlist& bl = read->ops;
+    const bool ghobj = h.flags & kRecGhobj, safe = next_lsn < safe_below;
 
-    // Every data extent must be intact before any op is applied.
+    // Every data extent must be intact before any op is applied: of a record that may not have been
+    // durable. (What is inline is in the log itself, where nobody writes over it.)
     std::vector<RecOp> ops;
+    bool has_data = false;
+    auto data_not_whole = [](const RecOp& op) {
+      std::ostringstream o;
+      o << "the data of " << op.oid << " at " << op.off << " is not whole";
+      return o.str();
+    };
     try {
       using ceph::decode;
       auto p = bl.cbegin();
@@ -2860,24 +3026,38 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
         decode_op(p, op, ghobj);
         if (op.kind == rWrite) {
           if (op.e.alloc < sb.data_off || op.e.alloc_blocks == 0 ||
-              block_of(op.e.alloc) + op.e.alloc_blocks > nblocks)
+              block_of(op.e.alloc) + op.e.alloc_blocks > nblocks) {
+            replay_end = "it names blocks outside the data region";
             co_return false;
+          }
+          has_data = true;
+          if (safe) continue;
           rt::AlignedBuf d(uint64_t(op.e.alloc_blocks) * kBlock);
-          if (co_await pread_all(d.data(), d.size(), op.e.alloc) < 0 || crc(d.data(), d.size()) != op.e.crc)
+          if (co_await pread_all(d.data(), d.size(), op.e.alloc) < 0 || crc(d.data(), d.size()) != op.e.crc) {
+            replay_end = data_not_whole(op);
             co_return false;
+          }
         } else if (op.kind == rWriteInline) {
           uint64_t at = rt::align_up(sizeof(RecHdr) + h.payload_len) + op.e.alloc;
           uint64_t n = uint64_t(op.e.alloc_blocks) * kBlock;
-          if (at + n > h.total_len || crc(rec.data() + at, n) != op.e.crc) co_return false;
+          if (at + n > h.total_len || crc(rec.data() + at, n) != op.e.crc) {
+            replay_end = data_not_whole(op);
+            co_return false;
+          }
         }
       }
     } catch (const ceph::buffer::error&) {
+      replay_end = "it cannot be decoded";
       co_return false;
     }
+    unchecked += safe && has_data;
     inline_base = phys(head_v) + rt::align_up(sizeof(RecHdr) + h.payload_len);
     for (auto& op : ops) {
       if (converting && op.kind == rWrite) replayed_blocks.emplace_back(block_of(op.e.alloc), op.e.alloc_blocks);
       if (op.kind == rWriteInline) inline_blocks += op.e.alloc_blocks;
+      if (!converting && op.kind == rWrite)
+        for (uint64_t b = block_of(op.e.alloc), i = b; i < b + op.e.alloc_blocks; ++i)
+          if (bit(i)) written_again[i] = next_lsn;
       apply(op, next_lsn);
     }
     ++next_lsn;
@@ -3379,7 +3559,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     rt::WaitGroup wg;
     int err = 0;
 
-    static uint64_t payload_at(uint64_t ops_len) { return sizeof(RecHdr) + sizeof(uint32_t) + ops_len; }
+    static uint64_t payload_at(uint64_t ops_len) { return sizeof(RecHdr) + sizeof(uint64_t) + sizeof(uint32_t) + ops_len; }
     bool fits(uint64_t more) const { return payload_at(ops.length() + more) <= room; }
   };
   static constexpr uint64_t kGroupWrite = 256 << 10;  // the most data in one write
@@ -3431,11 +3611,14 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     auto g = std::exchange(open_group, nullptr);
     if (!g) return;
     ceph::bufferlist payload;
+    // (Once the store has failed `durable` lets all go that wait for it: it says nothing then.)
+    const uint64_t safe = failed ? 0 : std::min(durable.value(), g->first_lsn);
+    if (format >= 9) ceph::encode(safe, payload);
     ceph::encode(g->nops, payload);
     payload.claim_append(g->ops);
     uint64_t at = rt::align_up(sizeof(RecHdr) + payload.length()), len = at;
     for (auto& b : g->inline_data) len += b.size();
-    auto rec = make_record(g->lsn, head_v, len, kRecGhobj, payload);
+    auto rec = make_record(g->lsn, head_v, len, kRecGhobj | (format >= 9 ? kRecSafe : 0), payload);
     for (auto& b : g->inline_data) {
       std::memcpy(rec.data() + at, b.data(), b.size());
       at += b.size();
@@ -5004,6 +5187,12 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
     if (!a.valid) a = co_await m.read_head(0);
     if (!bb.valid) bb = co_await m.read_head(1);
   }
+  // (The one before a header that we cannot read is not the store any more.)
+  for (auto* h : {&a, &bb})
+    if (!h->refused.empty() && !(a.valid && a.seq > h->seq) && !(bb.valid && bb.seq > h->seq)) {
+      *err = h->refused;
+      co_return nullptr;
+    }
   if (!a.valid && !bb.valid) {
     *err = "no valid checkpoint";
     co_return nullptr;
@@ -5061,13 +5250,16 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
     }
   // What ends the log is a record that is not whole, however often it is read:
   // those after a read that failed once were acknowledged too.
+  co_await m.find_safe();
   for (uint32_t tries = 0; tries <= opts.read_retries;) {
     if (co_await m.replay_one()) tries = 0;
     else ++tries;
   }
+  m.note_log_end();
+  m.keep_written_again();
   m.written.advance(m.next_lsn);
   m.durable.advance(m.next_lsn);
-  const bool converted = ck.format < 8;
+  const bool converted = ck.format < kFormat;
   if (m.converting)
     if (int rc = m.finish_conversion(); rc < 0) {
       *err = rc == -ENOSPC ? "cannot convert this store to the current format: not enough free space for its index"
@@ -5084,11 +5276,7 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
   if (converted && !m.failed) {
     // The checkpoint in the older format goes: a version that knows only
     // that one would mount the store as it was.
-    rt::AlignedBuf zero(kBlock);
-    std::memset(zero.data(), 0, kBlock);
-    int rc = co_await m.pwrite_all(zero.data(), kBlock, m.sb.ckpt_off[1 - m.ckpt_slot], StoreOptions::Write::kHead);
-    if (rc == 0 && opts.durability == Durability::kFlush) rc = co_await m.device_flush();
-    if (rc < 0) m.fail_store(std::string("the older checkpoint: ") + std::strerror(-rc));
+    co_await m.wipe_other_head();
   }
   if (m.failed) {
     *err = "cannot write a checkpoint: " + m.failure;
@@ -5101,6 +5289,12 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
   m.keep_own();
   co_return store;
 }
+
+rt::Task<int> Store::to_format_8() {
+  auto m = impl_;
+  co_return co_await m->to_format_8();
+}
+const std::vector<std::string>& Store::mount_notes() const { return impl_->mount_notes; }
 
 rt::Task<int> Store::commit(Txn txn) {
   auto m = impl_;
@@ -5500,6 +5694,7 @@ StoreStats Store::stats() const {
   s.last_ckpt_bytes = m.last_ckpt_bytes;
   s.last_ckpt_us = m.last_ckpt_us;
   s.replayed_records = m.replayed;
+  s.replayed_unchecked = m.unchecked;
   s.flushes = m.flushes;
   s.split_writes = m.split_writes;
   s.split_moves = m.split_moves;

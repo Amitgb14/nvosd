@@ -50,6 +50,13 @@
 //                                                without room. A newer nvosd-osd
 //                                                starts on the result too, and changes it
 //                                                again with the first map it gets
+//   nvosd-store PATH to-format-8                 the way back to a build from before
+//                                                format 9 (it refuses the store with
+//                                                "no valid checkpoint", which here does
+//                                                not mean damage: do not format it).
+//                                                For all cores' stores; if it stops
+//                                                between, run it again. Then start the
+//                                                older build, and nothing of this one
 // All but restore open the store, and that writes to it: its log is replayed, and a
 // store of an older format is converted for good, so that an older build refuses it.
 // SNAP: a clone id (default: the head). A store formatted for several OSD
@@ -80,6 +87,7 @@ int usage() {
                "       nvosd-store PATH fsck [deep] [repair]\n"
                "       nvosd-store PATH stats\n"
                "       nvosd-store PATH maps-to-old-form\n"
+               "       nvosd-store PATH to-format-8\n"
                "       nvosd-store PATH corrupt|rot|rm POOL NAME [SNAP]\n"
                "       nvosd-store PATH where POOL NAME [SNAP|head [OFFSET]]\n"
                "       nvosd-store PATH setversion POOL NAME VERSION\n"
@@ -112,7 +120,7 @@ int main(int argc, char** argv) {
       else if (a[i] == "repair") repair = true;
       else return usage();
     }
-  if (cmd == "stats" && a.size() != 2) return usage();
+  if ((cmd == "stats" || cmd == "to-format-8") && a.size() != 2) return usage();
   if (cmd == "restore") {
     if (a.size() > 3 || (a.size() == 3 && a[2].empty())) return usage();
     std::vector<std::string> done;
@@ -144,6 +152,7 @@ int main(int argc, char** argv) {
         for (auto& o : stores) co_await o->close();
         co_return;
       }
+      for (auto& note : s->mount_notes()) std::cerr << "shard " << i << ": " << note << "\n";
       stores.push_back(std::move(s));
     }
     auto close_all = [&]() -> rt::Task<void> {
@@ -182,6 +191,18 @@ int main(int argc, char** argv) {
                   << " errors, " << r.repaired << " repaired; " << r.orphans << " objects in no collection\n";
         if (r.errors - r.orphans > r.repaired) rc = 1;
       }
+      co_await close_all();
+      co_return;
+    }
+    if (cmd == "to-format-8") {
+      for (size_t i = 0; i < stores.size() && rc == 0; ++i)
+        if (co_await stores[i]->to_format_8() < 0) {
+          std::cerr << cmd << ": shard " << i << ": " << stores[i]->failure() << "; run it again\n";
+          rc = 1;
+        }
+      if (rc == 0)
+        std::cout << "the store has format 8 now, for the older build. (Any command of this one but restore, or an "
+                     "OSD of this build, converts it to format 9 again.)\n";
       co_await close_all();
       co_return;
     }
