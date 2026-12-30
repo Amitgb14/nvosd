@@ -335,6 +335,9 @@ class Osd {
   void after(float delay, std::function<void()> fn);
   // A missing object can be tried again: at once, if somebody waits for it.
   void recover_if_waited_for(spg_t pgid, const hobject_t& oid);
+  // The object, which no OSD of the PG misses, is a whiteout without clones: a logged delete.
+  // (If we stop before that, the next trim of the PG does it.)
+  rt::Task<void> remove_whiteout(spg_t pgid, hobject_t oid);
   void pg_interval_change(spg_t pgid);
   // The PG's map has new blocklist entries: their watches go.
   void drop_blocklisted_watchers(const PG& pg);
@@ -604,6 +607,11 @@ class Osd {
   uint64_t scrubs_asked_ = 0;          // so far, for PGs of this core
   uint32_t requests_in_a_row_ = 0;     // that began since the last periodic one
   rt::Task<bool> trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim);
+  // Of one object: its clones that only these snapshots need, and its head if that is a whiteout
+  // with no clone left. 0, or -EAGAIN: not now, as go_on() is false or a scrub reads it; or as
+  // PG::submit_write(). *damaged: nothing was changed, as its version cannot be read.
+  rt::Task<int> trim_object(spg_t pgid, const hobject_t& head, const interval_set<snapid_t>& to_trim,
+                            std::function<bool()> go_on, bool* damaged);
   std::map<spg_t, rt::Clock::time_point> trim_later_;  // held up by damaged objects, until then
   uint64_t trim_tid_ = 0;
 

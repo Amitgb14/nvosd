@@ -753,7 +753,11 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
   if (refused) co_return -EFBIG;  // as with a read error: again later
   object_stat_sum_t st;
   st.num_objects_recovered = 1;
-  if (const auto on = osd->store().lookup(oid)) st.num_bytes_recovered = on->size;
+  const auto on = osd->store().lookup(oid);
+  if (on) st.num_bytes_recovered = on->size;
+  // A whiteout is there for its clones. One that has none any more, as it went back to an
+  // older copy without them, can go now that no OSD misses it.
+  if (is_whiteout(on) && load_snapset(on).clones.empty()) rt::spawn(osd->remove_whiteout(pgid_, oid));
   ps_.object_recovered(oid, st);
   read_errors_.recovered(oid);
   late_asked_.recovered(oid);

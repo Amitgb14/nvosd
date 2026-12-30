@@ -82,7 +82,7 @@ struct OsdTest {
   static net::ClientBudget& budget(Osd& o) { return o.sh_.client_budget; }
   static size_t clients_waiting(Osd& o) { return o.backoffs_.size(); }
   static void room_loop(Osd& o) { rt::spawn(o.room_loop()); }
-
+  static void trim_loop(Osd& o) { rt::spawn(o.snap_trim_loop()); }
   static bool may_boot(Osd& o) { return o.may_boot(); }
   static bool is_short(Osd& o) { return o.sh_.short_cores > 0; }
   static bool log_waits(Osd& o) { return o.pg_commits_.short_of_room(); }
@@ -3482,6 +3482,43 @@ TEST_F(RevertTest, ANewIntervalWhileTheyAreAsked) {
     co_await r.sleep_for(100ms);
     EXPECT_FALSE(there("b"));
     conn.reset();
+  });
+}
+
+// A deleted object goes back to its whiteout. If all of its clones go, so does that, by an entry in
+// the log, once no OSD misses it.
+TEST_F(RevertTest, AWhiteoutWithNoCloneLeftGoes) {
+  run([&]() -> rt::Task<void> {
+    co_await alone();
+    co_await put("goes", {kGone}, true);
+    co_await put("stays", {kGone, kKept}, true);
+    co_await given_up();
+    for (auto name : {"goes", "stays"}) clients_wait_for(name);
+    EXPECT_TRUE(co_await until([&] { return !asked.empty(); }));
+    answer({kGone});
+    EXPECT_TRUE(co_await until([&] { return !missing("goes") && !missing("stays"); }));
+    EXPECT_TRUE(co_await until([&] { return !there("goes"); }, 1s));
+    const auto& last = osd->find_pg(pg)->ps().get_pg_log().get_log().log.back();
+    EXPECT_TRUE(last.is_delete() && last.soid == named("goes")) << last;
+    EXPECT_TRUE(there("stays"));
+    EXPECT_EQ(clones("stays"), kOne);
+    co_await end();
+  });
+}
+
+// The primary went between the two: the next trim of the PG finds such a whiteout.
+TEST_F(RevertTest, AWhiteoutThatWasLeftGoesWithTheNextTrim) {
+  run([&]() -> rt::Task<void> {
+    co_await alone();
+    co_await put("left", {}, true);
+    co_await put("stays", {kKept}, true);
+    co_await put("usual", {});
+    EXPECT_TRUE(there("left"));
+    OsdTest::trim_loop(*osd);  // (every 2 s)
+    change_and_apply({0}, 0, [&](OSDMap::Incremental& i) { i.new_removed_snaps[pg.pool()].insert(kGone); });
+    EXPECT_TRUE(co_await until([&] { return !there("left"); }, 5s));
+    EXPECT_TRUE(there("stays") && there("usual"));
+    EXPECT_EQ(clones("stays"), kOne);
   });
 }
 

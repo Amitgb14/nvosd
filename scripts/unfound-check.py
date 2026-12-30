@@ -8,7 +8,9 @@
 #                    "lost-new" is made, which `old` does not have
 #   put layers N     N objects "lost0", ... with two clones each: the older one for the snapshot
 #                    "gone1", the newer one for "kept" and "gone2"; and "lost-white", deleted, with
-#                    a clone for "gone1" alone. They are in the state `old` then
+#                    a clone for "gone1" alone, and "lost-again", the same. They are in the
+#                    state `old` then
+#   put again        "lost-again" is written again
 #   put over N       all of these are written again, as `new`
 #   fill K           K appends to other objects, one after another: they fill the PG's log
 #   see old|new|gone N [WHAT...]
@@ -63,15 +65,19 @@ if cmd == "put" and args[0] == "layers":
     n = int(args[1])
     for i in range(n):
         write("first", f"lost{i}", i)
-    write("first", "lost-white", 0)
+    for name in ("lost-white", "lost-again"):
+        write("first", name, 0)
     io.create_snap("gone1")
     for i in range(n):
         write("second", f"lost{i}", i)
-    io.remove_object("lost-white")
+    for name in ("lost-white", "lost-again"):
+        io.remove_object(name)
     io.create_snap("kept")
     io.create_snap("gone2")
     for i in range(n):
         write("old", f"lost{i}", i)
+elif cmd == "put" and args[0] == "again":
+    write("new", "lost-again", 0)
 elif cmd == "put" and args[0] == "over":
     for i in range(int(args[1])):
         write("new", f"lost{i}", i)
@@ -80,11 +86,13 @@ elif cmd == "see" and args[0] == "layers":
     n = int(args[1])
     for i in range(n):
         check("old", f"lost{i}", i)
-    check("gone", "lost-white", 0)
+    for name in ("lost-white", "lost-again"):
+        check("gone", name, 0)
     io.set_read(io.lookup_snap("kept").snap_id)
     for i in range(n):
         check("second", f"lost{i}", i)
-    check("gone", "lost-white", 0)
+    for name in ("lost-white", "lost-again"):
+        check("gone", name, 0)
 elif cmd == "put":
     state, n = args[0], int(args[1])
     if state == "new":

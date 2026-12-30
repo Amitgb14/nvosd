@@ -1124,61 +1124,9 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
   size_t damaged = 0;
   for (auto& head : heads) {
     if (!may_trim(map_->get_flags())) co_return false;  // (the rest once it is unset)
-    ObjLock* l = co_await lock_obj(head, true);
-    co_await store_->warm(head);
-    int r = 0;
-    pg = find_pg(pgid);
-    if (!go_on() || pg->scrub_blocks(head)) {  // try again on the next pass
-      unlock_obj(head, l);
-      co_return false;
-    }
-    pg->write_started(head);
-    const store::OnodeRef on = store_->lookup(head);
-    if (on) {
-      SnapSet ss = load_snapset(on);
-      bool whiteout = is_whiteout(on);
-      coll_t c(pgid);
-      auto g = [&](snapid_t s) {
-        hobject_t o = head;
-        o.snap = s;
-        return ghobject_t(o, ghobject_t::NO_GEN, pgid.shard);
-      };
-      ObjectStore::Transaction t;
-      const int64_t clones = ss.clones.size(), bytes = clone_bytes(ss);
-      std::vector<snapid_t> removed;
-      const bool changed = trim_clones(ss, [&](snapid_t s) { return to_trim.contains(s); }, &removed);
-      for (auto cid : removed) t.remove(c, g(cid));
-      PG::WriteInfo w = before_write(on);
-      if (changed && w.damaged) {
-        pg->report_damaged(head);
-        ++damaged;
-      } else if (changed) {
-        w.exists = w.existed;
-        w.stored = whiteout && !ss.clones.empty();
-        w.new_size = w.old_size;
-        w.clones = int64_t(ss.clones.size()) - clones;
-        w.clone_bytes = clone_bytes(ss) - bytes;
-        if (whiteout && ss.clones.empty()) {
-          t.remove(c, g(CEPH_NOSNAP));  // nothing left to keep
-        } else {
-          ceph::bufferlist bl;
-          ss.encode(bl);
-          t.setattr(c, g(CEPH_NOSNAP), kSnapsetAttr, bl);
-        }
-        utime_t mtime = ceph_clock_now();
-        if (auto it = on->xattrs.find(kMtimeAttr); it != on->xattrs.end()) {
-          auto p = it->second.cbegin();
-          mtime.decode(p);
-        }
-        osd_reqid_t reqid(entity_name_t::OSD(cfg_.whoami), 0, ++trim_tid_ * sh_.nshards + shard_);
-        eversion_t v;
-        version_t uv;
-        const store::Need need = store::need_at_most(t);  // (no clone)
-        r = co_await pg->submit_write(head, reqid, mtime, std::move(t), w, &v, &uv, need);
-      }
-    }
-    if (PG* p = find_pg(pgid)) p->write_finished(head);
-    unlock_obj(head, l);
+    bool bad = false;
+    const int r = co_await trim_object(pgid, head, to_trim, go_on, &bad);
+    damaged += bad;
     if (r < 0) co_return false;
   }
   if (!go_on()) co_return false;
@@ -1189,6 +1137,81 @@ rt::Task<bool> Osd::trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim) {
               << " objects with a damaged version; trying again in a minute" << std::endl;
   }
   co_return damaged == 0;  // (the snapshots are marked purged with no wait after this)
+}
+
+rt::Task<int> Osd::trim_object(spg_t pgid, const hobject_t& head, const interval_set<snapid_t>& to_trim,
+                               std::function<bool()> go_on, bool* damaged) {
+  ObjLock* l = co_await lock_obj(head, true);
+  co_await store_->warm(head);
+  int r = 0;
+  PG* pg = find_pg(pgid);
+  if (!go_on() || pg->scrub_blocks(head)) {
+    unlock_obj(head, l);
+    co_return -EAGAIN;
+  }
+  pg->write_started(head);
+  const store::OnodeRef on = store_->lookup(head);
+  if (on) {
+    SnapSet ss = load_snapset(on);
+    const bool whiteout = is_whiteout(on);
+    coll_t c(pgid);
+    auto g = [&](snapid_t s) {
+      hobject_t o = head;
+      o.snap = s;
+      return ghobject_t(o, ghobject_t::NO_GEN, pgid.shard);
+    };
+    ObjectStore::Transaction t;
+    const int64_t clones = ss.clones.size(), bytes = clone_bytes(ss);
+    std::vector<snapid_t> removed;
+    const bool changed = trim_clones(ss, [&](snapid_t s) { return to_trim.contains(s); }, &removed);
+    const bool nothing_left = whiteout && ss.clones.empty();  // (perhaps since before: remove_whiteout())
+    for (auto cid : removed) t.remove(c, g(cid));
+    PG::WriteInfo w = before_write(on);
+    if ((changed || nothing_left) && w.damaged) {
+      pg->report_damaged(head);
+      *damaged = true;
+    } else if (changed || nothing_left) {
+      w.exists = w.existed;
+      w.stored = whiteout && !ss.clones.empty();
+      w.new_size = w.old_size;
+      w.clones = int64_t(ss.clones.size()) - clones;
+      w.clone_bytes = clone_bytes(ss) - bytes;
+      if (nothing_left) {
+        t.remove(c, g(CEPH_NOSNAP));
+      } else {
+        ceph::bufferlist bl;
+        ss.encode(bl);
+        t.setattr(c, g(CEPH_NOSNAP), kSnapsetAttr, bl);
+      }
+      utime_t mtime = ceph_clock_now();
+      if (auto it = on->xattrs.find(kMtimeAttr); it != on->xattrs.end()) {
+        auto p = it->second.cbegin();
+        mtime.decode(p);
+      }
+      osd_reqid_t reqid(entity_name_t::OSD(cfg_.whoami), 0, ++trim_tid_ * sh_.nshards + shard_);
+      eversion_t v;
+      version_t uv;
+      const store::Need need = store::need_at_most(t);  // (no clone)
+      r = co_await pg->submit_write(head, reqid, mtime, std::move(t), w, &v, &uv, need);
+    }
+  }
+  if (PG* p = find_pg(pgid)) p->write_finished(head);
+  unlock_obj(head, l);
+  co_return r;
+}
+
+rt::Task<void> Osd::remove_whiteout(spg_t pgid, hobject_t oid) {
+  PG* pg = find_pg(pgid);
+  if (!pg) co_return;
+  const epoch_t interval = pg->ps().get_info().history.same_interval_since;
+  auto go_on = [&] {
+    PG* p = find_pg(pgid);
+    return !stopping_ && p && p->ps().get_info().history.same_interval_since == interval && p->ps().is_primary() &&
+           p->ps().is_active() && !p->is_missing_anywhere(oid);
+  };
+  const interval_set<snapid_t> none;
+  for (bool damaged = false; co_await trim_object(pgid, oid, none, go_on, &damaged) == -EAGAIN && go_on();)
+    co_await reactor_.sleep_for(std::chrono::seconds(1));
 }
 
 // The mgr takes the PG's primary from its map, which can be newer than ours.
