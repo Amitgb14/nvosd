@@ -96,7 +96,10 @@ std::string object_key(const ghobject_t& o) {
 
 size_t object_key_size(const ghobject_t& o) {
   const hobject_t& h = o.hobj;
-  auto of = [](const std::string& s) { return s.size() + size_t(std::count(s.begin(), s.end(), '\0')) + 2; };
+  auto of = [](const std::string& s) {  // (memchr: hardly any name has a zero byte)
+    const bool zero = !s.empty() && std::memchr(s.data(), 0, s.size());
+    return s.size() + (zero ? size_t(std::count(s.begin(), s.end(), '\0')) : 0) + 2;
+  };
   const std::string& eff = h.get_effective_key();
   return 16 + of(h.nspace) + of(eff) + 1 + (h.oid.name != eff ? of(h.oid.name) : 0) + 16;
 }
