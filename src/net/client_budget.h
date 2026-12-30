@@ -37,6 +37,22 @@
 
 namespace nvosd::net {
 
+// For a line in the log that a client can cause again and again: one in so long, whichever cores ask.
+class OnceIn {
+ public:
+  explicit OnceIn(rt::Clock::duration every) : every_(every.count()) {}
+  // Whether it is to be said now; then not again before the time is over.
+  bool due(rt::Clock::time_point now) {
+    const int64_t t = now.time_since_epoch().count();
+    int64_t next = next_.load(std::memory_order_relaxed);
+    return t >= next && next_.compare_exchange_strong(next, t + every_, std::memory_order_relaxed);
+  }
+
+ private:
+  const int64_t every_;
+  std::atomic<int64_t> next_{INT64_MIN};
+};
+
 class ClientBudget {
  public:
   struct Amount {
