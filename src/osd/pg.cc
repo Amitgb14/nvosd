@@ -508,7 +508,7 @@ void PG::on_change(ObjectStore::Transaction&) {
   written_bytes_.clear();
   late_asked_.clear();
   reverts_.clear();
-  purged_snaps_.reset();
+  forget_purged();
   late_.clear();
   if (!ps_.is_primary()) {
     resent_.clear();

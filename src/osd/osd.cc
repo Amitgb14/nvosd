@@ -2345,6 +2345,10 @@ void Osd::recover_for_clients(spg_t pgid, const hobject_t& oid, bool first) {
   rt::spawn(recover_held(pgid, oid, recovery_loops_.begin(key, interval)));
 }
 
+void Osd::recover_if_waited_for(spg_t pgid, const hobject_t& oid) {
+  if (!stopping_ && waited_for(pgid, oid)) recover_for_clients(pgid, oid, true);
+}
+
 rt::Task<void> Osd::recover_held(spg_t pgid, hobject_t oid, uint64_t loop) {
   const auto key = std::make_pair(pgid, oid);
   PG* pg = find_pg(pgid);

@@ -435,11 +435,22 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   LateAsked late_asked_;
   Reverts reverts_;
   // Of an older copy that is taken back: without the clones whose snapshots were removed and
-  // trimmed since. *removed: those. False: it is not known which, or the PG is gone.
-  rt::Task<bool> drop_purged_clones(std::vector<PushOp>& pushes, std::vector<snapid_t>* removed);
+  // trimmed since. *removed: those. False: it is not known which (as knows_purged()).
+  bool drop_purged_clones(std::vector<PushOp>& pushes, std::vector<snapid_t>* removed);
+  // Whether we know which snapshots are gone, for oid to go back to an older copy. If not,
+  // the monitors are asked, and nothing waits for that: the try is to end, so that others
+  // have its turn, and oid is tried again when they have answered.
+  bool knows_purged(const hobject_t& oid);
+  void ask_purged(const hobject_t& oid);
+  rt::Task<void> purged_question();  // one for the PG, until there is an answer or a new interval
+  void forget_purged();
   // What the monitors said, until the map has more. Null: not asked yet.
   std::shared_ptr<const interval_set<snapid_t>> purged_snaps_;
-  uint64_t snaps_pruned_ = 0;  // how often the map had more
+  uint64_t snaps_pruned_ = 0;          // how often the map had more
+  uint64_t purged_gen_ = 0;            // questions of an earlier interval are dropped
+  bool purged_asked_ = false;          // a question is under way
+  bool purged_missed_ = false;         // a try ended for want of the answer, since recovery looked
+  std::set<hobject_t> purged_waits_;   // the objects that wait for it
   // Recovery stopped with objects unfound, and now there is an OSD to ask.
   void recover_if_found();
   // The log entry that gives oid up, at `need`, is not yet on every OSD of the PG.
@@ -507,6 +518,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   // Until looking again at objects that are left behind: with `toofull` in the
   // PG's state if one of them is for want of room.
   rt::Task<void> pause_recovery(uint64_t toofull);
+  std::shared_ptr<rt::Event> pause_;  // set: look again now
   bool recovery_running_ = false, backfill_running_ = false;
   PendingReplies replies_;
   std::map<hobject_t, std::shared_ptr<rt::Event>> recovering_;

@@ -333,6 +333,8 @@ class Osd {
   void unlock_object(const hobject_t& oid);
   // Run fn on the reactor after delay seconds (unless we stop).
   void after(float delay, std::function<void()> fn);
+  // A missing object can be tried again: at once, if somebody waits for it.
+  void recover_if_waited_for(spg_t pgid, const hobject_t& oid);
   void pg_interval_change(spg_t pgid);
   // The PG's map has new blocklist entries: their watches go.
   void drop_blocklisted_watchers(const PG& pg);

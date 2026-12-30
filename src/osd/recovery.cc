@@ -371,7 +371,12 @@ rt::Task<void> PG::pause_recovery(uint64_t toofull) {
     ps_.state_set(toofull);
     publish_stats_to_osd();
   }
-  co_await osd_.reactor().sleep_for(kReadErrorRetry);
+  auto over = pause_ = std::make_shared<rt::Event>();
+  rt::spawn_fn([&reactor = osd_.reactor(), over]() -> rt::Task<void> {
+    co_await reactor.sleep_for(kReadErrorRetry);
+    over->set();
+  });
+  co_await over->wait();
   if (!full || !*alive || gen != rec_gen_ || deferring_recovery_) co_return;  // (PeeringState clears it)
   ps_.state_clear(toofull);
   publish_stats_to_osd();
@@ -407,10 +412,15 @@ rt::Task<void> PG::recovery_loop() {
   };
   // Every copy of what is left had a read error, which may pass, or an OSD
   // that misses it cannot store it.
+  // Or it is to go back to an older copy, and the monitors have yet to say which
+  // snapshots are gone: their answer ends the pause.
   auto pause = [&]() -> rt::Task<void> {
-    std::cerr << "pg " << pgid_ << ": recovery stalled, " << ps_.get_num_unfound() << " unfound, "
-              << recoverable_objects().size() << " not readable or not storable; looking again in "
-              << kReadErrorRetry.count() << " s" << std::endl;
+    const bool missed = std::exchange(purged_missed_, false);
+    if (missed && purged_snaps_) co_return;  // it came meanwhile
+    if (!missed)
+      std::cerr << "pg " << pgid_ << ": recovery stalled, " << ps_.get_num_unfound() << " unfound, "
+                << recoverable_objects().size() << " not readable or not storable; looking again in "
+                << kReadErrorRetry.count() << " s" << std::endl;
     co_await pause_recovery(PG_STATE_RECOVERY_TOOFULL);
   };
   find_all_reverted();
@@ -469,20 +479,56 @@ rt::Task<int> PG::recover_object(const hobject_t& oid) {
   co_return 0;
 }
 
-rt::Task<bool> PG::drop_purged_clones(std::vector<PushOp>& pushes, std::vector<snapid_t>* removed) {
-  if (snapset_in(pushes.back()).clones.empty()) co_return true;
+bool PG::knows_purged(const hobject_t& oid) {
+  if (purged_snaps_) return true;
+  // (A pool that never had a snapshot has no clones.)
+  const pg_pool_t* pool = ps_.get_osdmap()->get_pg_pool(pgid_.pool());
+  if (!pool || pool->get_snap_seq() == 0) return true;
+  ask_purged(oid);
+  return false;
+}
+
+void PG::ask_purged(const hobject_t& oid) {
+  purged_missed_ = true;
+  purged_waits_.insert(oid);
+  if (!std::exchange(purged_asked_, true)) rt::spawn(purged_question());
+}
+
+void PG::forget_purged() {
+  ++purged_gen_;
+  purged_snaps_.reset();
+  purged_waits_.clear();
+  purged_asked_ = purged_missed_ = false;
+}
+
+rt::Task<void> PG::purged_question() {
   auto alive = alive_;
+  const uint64_t gen = purged_gen_;
   Osd& osd = osd_;
-  while (!purged_snaps_) {
+  for (bool said = false;;) {
     const uint64_t pruned = snaps_pruned_;
     auto s = co_await osd.purged_snaps(pgid_.pool());
-    if (!*alive) co_return false;
-    if (!s) {
-      std::cerr << "pg " << pgid_ << ": " << pushes.back().soid << " cannot go back to its older copy yet: "
-                << "the monitors do not say which of its snapshots are gone" << std::endl;
-      co_return false;
+    if (!*alive || gen != purged_gen_) co_return;
+    if (s && pruned == snaps_pruned_) {  // (else some are missing in it)
+      purged_snaps_ = std::move(s);
+      break;
     }
-    if (pruned == snaps_pruned_) purged_snaps_ = std::move(s);  // else some are missing in it
+    if (!s && !std::exchange(said, true))
+      std::cerr << "pg " << pgid_ << ": " << purged_waits_.size() << " objects cannot go back to an older copy yet: "
+                << "the monitors do not say which snapshots are gone" << std::endl;
+  }
+  purged_asked_ = false;
+  if (pause_) pause_->set();
+  const spg_t pgid = pgid_;
+  for (auto& oid : std::exchange(purged_waits_, {})) osd.recover_if_waited_for(pgid, oid);
+}
+
+bool PG::drop_purged_clones(std::vector<PushOp>& pushes, std::vector<snapid_t>* removed) {
+  const hobject_t oid = pushes.back().soid;
+  if (snapset_in(pushes.back()).clones.empty()) return true;
+  if (!purged_snaps_) {  // (the map had more since the try began)
+    ask_purged(oid);
+    return false;
   }
   const auto& queue = ps_.get_osdmap()->get_removed_snaps_queue();
   const auto q = queue.find(pgid_.pool());
@@ -491,9 +537,9 @@ rt::Task<bool> PG::drop_purged_clones(std::vector<PushOp>& pushes, std::vector<s
   };
   drop_clones(pushes, gone, removed);
   if (!removed->empty())
-    std::cerr << "pg " << pgid_ << ": " << pushes.back().soid << " goes back without " << removed->size()
+    std::cerr << "pg " << pgid_ << ": " << oid << " goes back without " << removed->size()
               << " of its clones: their snapshots are gone" << std::endl;
-  co_return true;
+  return true;
 }
 
 rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
@@ -535,6 +581,8 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
       return now != items.end() && now->second.need == need;
     };
     const auto back_to = del ? std::nullopt : reverts_.to(ps_.get_pg_log().get_log(), oid, need);
+    // (Before anything is read or asked for.)
+    if (back_to && !knows_purged(oid)) co_return -EIO;  // again when we do
     ObjectStore::Transaction t;
     bool here = false;
     if (back_to && have == *back_to) {
@@ -544,10 +592,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
       if (!still()) co_return -EAGAIN;
       if (carries_object(own) && is_copy_at(own.back(), *back_to, Known::kYes)) {
         std::vector<snapid_t> gone;
-        const bool known = co_await drop_purged_clones(own, &gone);
-        if (!live()) co_return kCancelled;
-        if (!still()) co_return -EAGAIN;
-        if (!known) co_return -EIO;  // again later
+        if (!drop_purged_clones(own, &gone)) co_return -EIO;  // again later
         const coll_t c(pgid_);
         const ghobject_t head(oid, ghobject_t::NO_GEN, pgid_.shard);
         auto attr = reverted(own.back().attrset[kMtimeAttr], need);
@@ -605,9 +650,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
           }
           if (back_to) {
             std::vector<snapid_t> gone;  // (apply_pushes() removes ours)
-            const bool known = co_await drop_purged_clones(pushes, &gone);
-            if (!live() || !still()) co_return PullResult::kCancelled;
-            if (!known) co_return PullResult::kNotStored;  // tried again later
+            if (!drop_purged_clones(pushes, &gone)) co_return PullResult::kNotStored;  // tried again later
           }
           const Stored s = co_await apply_pushes(pushes, t);
           if (!live() || !still()) co_return PullResult::kCancelled;
