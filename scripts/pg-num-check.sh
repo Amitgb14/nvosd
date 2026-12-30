@@ -60,13 +60,13 @@ for i in 1 2 3; do
 done
 [[ $(told "pool .$A. is to go from pg_num 8 to 4") == 1 ]] || fail "shrink: not once in the cluster log"
 # Both at once, too early: pgp_num is still low. (It goes up by one at a time, so 6 or less gives the time.)
-until_ 150 "pgp_num goes down" eval '(($(of_pool $A pgp_num) <= 6))'
+until_ 150 "pgp_num goes down" eval '(($(of_pool $A pg_placement_num) <= 6))'
 timeout 60 podman exec nvosd-mon sh -c "ceph osd pool set $A pg_num 8 && ceph osd pool set $A nopgchange true" >/dev/null 2>&1 || fail "pg_num 8, nopgchange"
-pgp=$(of_pool $A pgp_num)
+pgp=$(of_pool $A pg_placement_num)
 ((pgp < 8)) || fail "shrink: pgp_num was back at once, so this shows nothing"
 until_ 40 "the warning of pgp_num" warned "pgp_num of pool '$A' is $pgp and was to be 8, but nopgchange"
 set_ $A nopgchange false || fail "nopgchange false"
-until_ 150 "pgp_num is back" eval '[[ $(of_pool $A pgp_num) == 8 ]]'
+until_ 150 "pgp_num is back" eval '[[ $(of_pool $A pg_placement_num) == 8 ]]'
 set_ $A nopgchange true || fail "nopgchange true"
 until_ 40 "no warning after the way back" silent $A
 until_ 20 "no attempt is left" eval '[[ $(of_pool $A pg_num_pending) == 8 ]]'
