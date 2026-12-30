@@ -173,6 +173,8 @@ if "--mkfs" in sys.argv:
     sys.exit()
 if not os.path.exists(os.environ["ST"] + "/no_open"):
     f = open(data + "/block", "a")
+with open(os.environ["ST"] + "/osd_args", "a") as args:
+    args.write(" ".join(sys.argv[1:]) + "\n")
 print("osd.%s is up in epoch 5" % os.path.basename(data), flush=True)
 again = os.environ["ST"] + "/signal_again"  # to write-cost.sh, while it starts them
 if os.path.exists(again):
@@ -1109,6 +1111,21 @@ t_model_load_librbd_size() {  # whole 4 MiB, 3300 MiB at most, and not past the 
     rm -f "$ST/calls"; truncate -s ${z% *} "$ST/3B/a.safetensors"; ml "$C/cluster.sh" nvosd "$C/turn.sh"; expect 0 "a file of ${z% *}"
     grep -q -- "--size=${z#* } " "$ST/calls" || no "a file of ${z% *}: $(grep -o -- "--size=[^ ]*" "$ST/calls" | head -1)"
   done
+}
+t_model_load_cold() {  # cold.sh: each pass with the cache on and off, a failed one is named, and a signal does not wait for the end
+  ml_setup; THREADS="1 8" RUNS=2 ml "$C/cluster.sh" nvosd "$C/cold.sh"; expect 0 "cold.sh"; ml_clean "cold.sh"
+  [[ $(grep -c '^C {' "$ST/out") == 24 ]] || no "$(grep -c '^C {' "$ST/out") lines, not 24"
+  says "| 8 | full | off | 2 |"; says "| 1 | hit | on | 2 |"; ! grep "| hit | off" "$ST/out" || no "hits without a cache"
+  # Each start: the first one, then on and off for 2 depths, twice. The cache's option comes beside the caller's.
+  local l got want; for l in nvosd nvosd-no-poll; do
+    [[ $l == nvosd ]] || { rm "$ST/osd_args"; THREADS="1 8" RUNS=2 ml "$C/cluster.sh" $l "$C/cold.sh"; expect 0 "cold.sh, $l"; ml_clean "cold.sh, $l"; }
+    want="9 4 $([[ $l == nvosd ]] && echo 0 || echo 9)"
+    got="$(wc -l <"$ST/osd_args") $(grep -c -- "--cache-mb 0" "$ST/osd_args") $(grep -c -- "--no-poll" "$ST/osd_args")"
+    [[ $got == "$want" ]] || no "$l: starts, without a cache, without polling: $got, not $want"
+  done
+  ml "$C/cluster.sh" bluestore "$C/cold.sh"; expect 2 "cold.sh with BlueStore"; ml_clean "cold.sh with BlueStore"
+  touch "$ST/import_hangs"; ml "$C/cluster.sh" nvosd "$C/cold.sh" & ml_signalled TERM "" "$ST/importing" 10; ml_clean "cold.sh, TERM"
+  rm "$ST/import_hangs"; touch "$ST/fio_fails"; RUNS=1 ml "$C/cluster.sh" nvosd "$C/cold.sh"; expect 1 "cold.sh, fio fails"; says "FAILED: cache off, 1 at once, run 1"; says "no results"
 }
 t_model_load_image() {  # IMG is for all of Ceph
   ml_setup; IMG=example/ceph:x ml "$C/cluster.sh" bluestore "$ST/file"; expect 0 "with IMG"
