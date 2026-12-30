@@ -540,7 +540,7 @@ TEST_F(StoreFormatTest, DamageInTheMiddleIsNotTheUsualEnd) {
     }
 }
 
-// The same where the log goes round: the record that marks its end is gone, or the first behind it.
+// The same where the log goes round: the record that marks its end is gone, or its neighbours.
 TEST_F(StoreFormatTest, DamageAtTheEndOfTheLog) {
   opts.log_size = 1 << 20;
   opts.ckpt_at = 2;  // never by itself
@@ -561,10 +561,11 @@ TEST_F(StoreFormatTest, DamageAtTheEndOfTheLog) {
   while (mark < recs.size() && !(recs[mark].h.flags & Image::kWrap)) ++mark;
   ASSERT_LT(mark + 3, recs.size());
   ASSERT_GT(mark, 0u);
-  for (const size_t bad : {mark - 1, mark, mark + 1}) {
-    SCOPED_TRACE(int(bad) - int(mark));
+  using Bad = std::pair<size_t, size_t>;  // the first, and how many
+  for (const auto& [bad, n] : {Bad{mark - 1, 1}, Bad{mark, 1}, Bad{mark + 1, 1}, Bad{mark - 1, 2}, Bad{mark, 2}, Bad{mark - 1, 3}}) {
+    SCOPED_TRACE(std::to_string(int(bad) - int(mark)) + ", " + std::to_string(n));
     restore();
-    Image(path).write(recs[bad].at, std::string(kB, 0));
+    for (size_t i = bad; i < bad + n; ++i) Image(path).write(recs[i].at, std::string(kB, 0));
     run([&]() -> rt::Task<void> {
       auto s = co_await open();
       if (!s) co_return;
@@ -577,6 +578,47 @@ TEST_F(StoreFormatTest, DamageAtTheEndOfTheLog) {
       co_await s->close();
     });
   }
+}
+
+// A record that ends where the log does, so that there is no mark. Its header is whole, and its
+// payload is not: it counts as lost.
+TEST_F(StoreFormatTest, DamageOfTheLastBeforeTheLogGoesRound) {
+  opts.log_size = 1 << 20;
+  opts.ckpt_at = 2;  // never by itself
+  constexpr uint64_t kRoom = 64 << 10;  // with less left there is a mark
+  uint64_t big = 0;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 40 << 20, opts), 0);
+    auto s = co_await open();
+    for (int i = 0; i < 100; ++i) co_await put(*s, name(i), "x", 6000);
+    co_await s->checkpoint();
+    co_await put(*s, "first", "y");
+    const auto last = Image(path).records().back();
+    const uint64_t left = opts.log_size - (last.h.vpos + last.h.total) % opts.log_size;
+    EXPECT_GT(left, kRoom);
+    for (uint64_t n = kRoom; n < left; n += kB) co_await put(*s, "small", "y");
+    big = s->stats().next_lsn;
+    co_await put(*s, "big", "y", 62000);
+    co_await put(*s, "behind", "y");
+  });
+  const auto recs = Image(path).records();
+  ASSERT_GT(recs.size(), 2u);
+  const auto& r = recs[recs.size() - 2];
+  ASSERT_EQ(r.h.lsn, big);
+  ASSERT_EQ(r.h.total, kRoom);
+  ASSERT_EQ((r.h.vpos + r.h.total) % opts.log_size, 0u);
+  ASSERT_FALSE(recs.back().h.flags & Image::kWrap);
+  Image(path).flip(r.at + 2 * kB);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    if (!s) co_return;
+    std::string notes;
+    for (auto& x : s->mount_notes()) notes += x;
+    EXPECT_NE(notes.find("it is not whole itself; 1 later records skipped"), std::string::npos) << notes;
+    EXPECT_NE(notes.find("at least 1 records are lost"), std::string::npos) << notes;
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
 }
 
 // Blocks freed and written again within one log belong to the last who wrote them. (The store
@@ -843,6 +885,46 @@ TEST_F(StoreFormatTest, NoCommitsAfterToFormat8) {
     if (!s) co_return;
     EXPECT_EQ(s->stats().replayed_records, 0u);
     for (int i = 0; i < 20; ++i) EXPECT_EQ(co_await read_all(*s, obj(name(i))), i < 10 ? pattern(i, 9000) : "<-2>") << i;
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
+}
+
+// Also those that wait for room in the log: a checkpoint in between lets them in, and the last
+// one comes behind their records.
+TEST_F(StoreFormatTest, ToFormat8WaitsForCommitsThatWait) {
+  constexpr int kCommits = 150;
+  opts.log_size = 4 << 20;
+  opts.inline_max = 64 << 10;
+  int done = 0;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 128 << 20, opts), 0);
+    auto s = co_await open();
+    rt::WaitGroup wg;
+    wg.add(kCommits);
+    for (int i = 0; i < kCommits; ++i)
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        Txn t;
+        t.write(obj(name(i)), 0, bl(pattern(i, 60000)));
+        const int rc = co_await s->commit(std::move(t));
+        EXPECT_EQ(rc, 0) << i;
+        done += rc == 0;
+        wg.done();
+      });
+    for (int i = 0; i < 1000 && !s->stats().log_waits; ++i) co_await rt::Reactor::current().yield();
+    EXPECT_GT(s->stats().log_waits, 0u);
+    EXPECT_LT(done, kCommits);
+    EXPECT_EQ(co_await s->to_format_8(), 0);
+    EXPECT_EQ(done, kCommits);
+    co_await wg.wait();
+    co_await s->close();
+  });
+  EXPECT_EQ(Image(path).formats().find('9'), std::string::npos);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    if (!s) co_return;
+    EXPECT_EQ(s->stats().replayed_records, 0u);
+    for (int i = 0; i < kCommits; ++i) EXPECT_EQ(co_await read_all(*s, obj(name(i))), pattern(i, 60000)) << i;
     co_await fsck_clean(*s);
     co_await s->close();
   });
