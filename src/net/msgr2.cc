@@ -56,8 +56,10 @@ constexpr uint64_t kMaxControlFrame = 4096;
 // segment can say, less what is added to it on the wire (that sum has 32 bits, too).
 constexpr uint64_t kMaxMessage = UINT32_MAX - 4096;
 // In secure mode, the most in one segment on the wire. It is read into one buffer, and
-// decrypted by one call of OpenSSL, whose length is an int. (OpenSSL 3.5 refuses a
-// negative one, and the connection closes; but by then all of the segment has been read.)
+// decrypted by one call of OpenSSL, whose length is an int. (What it does with a
+// negative one depends on the CPU: some of its AES-GCM routines refuse it, others write
+// past the end of the buffer. So whoever reads a segment into several buffers must keep
+// this limit for each of them.)
 constexpr uint32_t kMaxSecureSegment = INT32_MAX;
 
 // A client's message holds its share until it is freed, wherever that is.
@@ -361,7 +363,7 @@ uint64_t Msgr2Conn::check_length(Tag tag) {
   if (why.empty()) return bytes;
   const std::string what = "a message of " + std::to_string(bytes) + " bytes from " + stringify(peer_name_) + " (" +
                            stringify(peer_entity_) + ") at " + stringify(peer_socket_addr_) + ", " + why;
-  if (auto* say = srv_.limits_.say_too_long; !say || say->due(rt::Clock::now()))
+  if (auto* say = limited_ ? srv_.limits_.say_too_long : srv_.limits_.say_peer_too_long; !say || say->due(rt::Clock::now()))
     lderr(srv_.cct_) << "closing the connection: " << what << dendl;
   protocol_error(what);
 }

@@ -699,6 +699,18 @@ TEST_F(LimitTest, SaidOnceInAWhile) {
       EXPECT_FALSE(shared.due(rt::Clock::now()));
     }
     limit(0, 0);  // (shared goes)
+    // Clients and OSDs apart: neither keeps the other's line out of the log.
+    const uint32_t n = UINT32_MAX;
+    for (const std::string who : {"client.x", "osd.1"}) {
+      net::OnceIn clients(1h), peers(1h);
+      limit(0, 0, [&](auto& l) { l.message = 1000; l.say_too_long = &clients; l.say_peer_too_long = &peers; });
+      auto a = co_await peer(who);
+      net::Msgr2ConnTest::send_raw(*a, message_preamble({sizeof(ceph_msg_header2), 0, 0, n}));
+      EXPECT_TRUE(co_await until([&] { return a->closed(); })) << who;
+      EXPECT_EQ(clients.due(rt::Clock::now()), who == "osd.1") << who;
+      EXPECT_EQ(peers.due(rt::Clock::now()), who != "osd.1") << who;
+      limit(0, 0);
+    }
     co_await expect_serving();
   });
 }

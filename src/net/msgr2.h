@@ -286,8 +286,9 @@ struct ClientLimits {
   // The most in one message, all of its segments together (0: what the format can
   // have). A longer one is not read: the connection is closed.
   uint64_t message = 0;
-  // When the log may name a refused message again, whoever sent it (null: it names each).
-  OnceIn* say_too_long = nullptr;
+  // When the log may name a refused message again (null: it names each): a client's, and
+  // one of anybody else, so that no client keeps the refusal of a push out of the log.
+  OnceIn *say_too_long = nullptr, *say_peer_too_long = nullptr;
   // Replies a client has not read. Reading from it stops when it has more than
   // `queued`; or more than `small`, and all clients of this core have more than
   // `all_queued` (0: no such limit). It is closed when a notify finds more than

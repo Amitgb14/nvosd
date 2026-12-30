@@ -2114,6 +2114,7 @@ void Osd::update_client_limits() {
   net::ClientLimits l;
   l.budget = &sh_.client_budget;
   l.say_too_long = &sh_.say_too_long;
+  l.say_peer_too_long = &sh_.say_peer_too_long;
   l.message = longest_message(WriteLimits(cct_->_conf).message, bytes);
   l.all_queued = bytes ? std::max<uint64_t>(1, bytes / sh_.nshards) : 0;
   server_->set_client_limits(l);
