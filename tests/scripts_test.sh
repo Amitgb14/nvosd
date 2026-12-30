@@ -58,7 +58,7 @@ case $cmd in
     if grep -qx "$name" "$ST/dies" 2>/dev/null; then echo exited >"$ST/ctr/$name"; exit 0; fi
     echo running >"$ST/ctr/$name"
     [[ $name == *-mgr && ! -f $ST/mgr_never ]] && echo $(($(<"$ST/mgr_epoch") + 1)) >"$ST/mgr_epoch" && echo true >"$ST/mgr_available"
-    [[ $name == *-osd* && ! -f $ST/osd_never ]] && echo "$((RANDOM + 100))" >"$ST/up/${name##*-osd}"
+    [[ $name == *-osd* && ! -f $ST/osd_never ]] && date +%s%N >"$ST/up/${name##*-osd}"
     exit 0 ;;
   container)
     [[ $1 == exists ]] && { [[ -f $ST/ctr/$2 ]]; exit; }
