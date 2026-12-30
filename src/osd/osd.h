@@ -646,6 +646,9 @@ class Osd {
   uint64_t last_op_seq_ = 0;
   std::map<spg_t, HeldOps<hobject_t, HeldOp>> held_;
   void tell_held_of_map(const HeldOps<hobject_t, HeldOp>& held);
+  // While apply_maps() goes through them: whom to tell at its end, and the newest map that each has.
+  bool maps_come_ = false;
+  std::map<std::shared_ptr<net::Msgr2Conn>, epoch_t> behind_;
   ClientBackoffs backoffs_;
   RecoveryLoops<std::pair<spg_t, hobject_t>> recovery_loops_;  // recover_held()
   RecoveryTurns recovery_turns_;

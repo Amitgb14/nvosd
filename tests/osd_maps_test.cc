@@ -68,6 +68,10 @@ struct OsdTest {
   }
   static void new_session(Osd& o) { o.on_mon_session(); }
   static uint64_t maps_shared(Osd& o) { return o.stats_.maps_shared; }
+  static size_t ops_held(Osd& o, spg_t pg) {
+    auto it = o.held_.find(pg);
+    return it == o.held_.end() ? 0 : it->second.size();
+  }
   static void forget_newest(Osd& o) { o.newest_incs_.clear(); }
   static MapBuilder& builder(Osd& o) { return o.builder_; }
   static void refetch_timeout(Osd& o, rt::Clock::duration d) { o.refetch_timeout_ = d; }
@@ -2083,6 +2087,101 @@ TEST_F(SharedMapsTest, WhoseOpWaitsForAPgThatMoves) {
     EXPECT_EQ(co_await gets(d), both);
     EXPECT_EQ(co_await gets(idle), "");
     EXPECT_EQ(OsdTest::maps_shared(*osd), before + 2);
+  });
+}
+// Maps come together, and PGs with ops of a client move in different ones: it is sent all of them,
+// once. On core 0, and on another, which asks core 0 to send them. (Both on one thread here.)
+TEST_F(SharedMapsTest, OnceWhenPgsMoveInSeveralMapsOfOneMessage) {
+  go([&]() -> rt::Task<void> {
+    for (unsigned at : {0u, 1u}) {
+      SCOPED_TRACE(at);
+      EXPECT_EQ(co_await store::Store::mkfs(file.path(), size, opts, 2), 0);
+      mon = Mon();
+      auto cfg = config();
+      shared = std::make_unique<OsdShared>(g_ctx.get(), cfg, 2);
+      auto s = std::make_unique<SimMon>(mon, cfg, r);
+      sim = s.get();
+      shared->mon = std::move(s);
+      osd = std::make_unique<Osd>(*shared, 0, r);
+      auto second = std::make_unique<Osd>(*shared, 1, r);
+      shared->shards[0] = osd.get(), shared->shards[1] = second.get();
+      for (Osd* o : {second.get(), osd.get()}) {
+        std::string err;
+        EXPECT_EQ(co_await o->mount(&err), 0) << err;
+        o->start();
+      }
+      sim->osd = osd.get();
+      Osd& core = at ? *second : *osd;
+      std::vector<spg_t> pgs;
+      const int64_t pool = mon.now->get_pools().begin()->first;
+      const unsigned pg_num = mon.now->get_pools().begin()->second.get_pg_num();
+      for (unsigned p = 0; p < pg_num && pgs.size() < 3; ++p)
+        if (shared->shard_of(pg_t(p, pool)) == at) pgs.emplace_back(pg_t(p, pool));
+      EXPECT_EQ(pgs.size(), 3u);
+      // The next map, with only this change: PGs move to an OSD.
+      auto next = [&](std::vector<spg_t> move, int to, bool boot = false) {
+        mon.step(0, [&](OSDMap::Incremental& i) {
+          i.new_state.clear(), i.new_weight.clear(), i.new_up_thru.clear();
+          i.new_up_client.clear(), i.new_up_cluster.clear(), i.new_hb_back_up.clear(), i.new_hb_front_up.clear();
+          for (int o : {0, 1}) {
+            entity_addr_t a;
+            a.parse(("v2:127.0.0.1:" + std::to_string(2 + o) + "/1").c_str());  // (not ours: it would ask the monitors for more)
+            if (!boot) {
+              i.new_up_thru[o] = i.epoch;
+              continue;
+            }
+            i.new_up_client[o] = i.new_up_cluster[o] = i.new_hb_back_up[o] = i.new_hb_front_up[o] = entity_addrvec_t(a);
+            i.new_weight[o] = CEPH_OSD_IN;
+            i.new_xinfo[o].features = CEPH_FEATURES_ALL;
+          }
+          for (auto& pg : move) {
+            i.new_pg_upmap[pg.pgid] = mempool::osdmap::vector<int32_t>{to};
+            i.new_primary_temp[pg.pgid] = to;
+          }
+        });
+      };
+      next({}, 0, true);
+      next(pgs, 0);
+      subscribe();
+      const epoch_t e = mon.newest();
+      EXPECT_TRUE(co_await reaches(e));
+      EXPECT_TRUE(co_await until([&] { return core.epoch() == e; }));
+      for (auto& pg : pgs) {
+        pg_history_t h(e, utime_t());
+        h.same_interval_since = h.same_up_since = h.same_primary_since = e;
+        OsdTest::event(core, pg, std::make_shared<PGPeeringEvent>(e, e, NullEvt(), true, new PGCreateInfo(pg, e, h, PastIntervals(), false)));
+      }
+      EXPECT_TRUE(co_await until([&] { return core.find_pg(pgs[0]) && core.find_pg(pgs[1]) && core.find_pg(pgs[2]); }));
+      auto waits = [&](Client& c, spg_t pg) {  // (one copy of three: the PG does not serve)
+        OsdTest::op(core, c.conn, ceph::make_message<MOSDOp>(0, ++tid, hobject_t(object_t("o"), "", CEPH_NOSNAP, pg.pgid.ps(), pg.pool(), ""),
+                                                             pg, e, 0, 0));
+      };
+      auto c = connect(), d = connect(), idle = connect();
+      for (auto& pg : pgs) waits(c, pg);
+      waits(d, pgs[1]);
+      for (int i : {0, 1, 2}) EXPECT_EQ(OsdTest::ops_held(core, pgs[i]), i == 1 ? 2u : 1u);
+      EXPECT_EQ(co_await gets(c), "");
+      const uint64_t before = OsdTest::maps_shared(*osd);
+      next({}, 0);
+      for (auto& pg : pgs) next({pg}, 1);
+      sim->check();
+      EXPECT_TRUE(co_await reaches(e + 4));
+      std::string all;
+      for (epoch_t x = e + 1; x <= e + 4; ++x) all += (all.empty() ? "i" : " i") + std::to_string(x);
+      EXPECT_EQ(co_await gets(c), all);
+      EXPECT_EQ(co_await gets(d), all);
+      EXPECT_EQ(co_await gets(idle), "");
+      EXPECT_EQ(OsdTest::maps_shared(*osd), before + 2);
+      for (auto& pg : pgs) EXPECT_EQ(OsdTest::ops_held(core, pg), 0u);
+      // Nor once more with a later op that is as old.
+      OsdTest::op(core, c.conn, ceph::make_message<MOSDOp>(0, ++tid, hobject_t(object_t("o"), "", CEPH_NOSNAP, pgs[0].pgid.ps(), pool, ""),
+                                                           pgs[0], e, 0, 0));
+      EXPECT_EQ(co_await gets(c), "");
+      sim->osd = nullptr;
+      co_await second->stop();
+      others.push_back(std::move(second));
+      co_await stop();
+    }
   });
 }
 // What it lacks is only on disk: small ones, large ones, and in pieces.

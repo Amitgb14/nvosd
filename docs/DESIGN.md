@@ -1455,8 +1455,8 @@ primary, they are found in the log and held anew. The store's format does not ch
   write again. So that it learns of the change, a client whose op came with an older map is sent
   the maps it lacks, as by `ceph-osd` (`osd/map_share.h`): once for each connection and
   epoch, at most `osd_map_message_max` maps (40) and `osd_map_message_max_bytes`, and only the
-  newest `osd_map_share_max_epochs` (40). If that is not all, the client asks the monitors. So is one
-  whose op waits here when the PG goes to another OSD: it may send nothing more. One
+  newest `osd_map_share_max_epochs` (40). If that is not all, the client asks the monitors. A
+  client whose op waits here when the PG goes to another OSD is sent them too: it may send nothing more. One
   that never gets the map is not waited for longer than one of which nothing comes. While the client's map pauses writes, or the pool is full, no later write counts.
 - **A client of which nothing comes** is waited for `--resent-wait-s` (120): one with
   unanswered writes sends them as soon as it has the map. The same time holds for a dropped
