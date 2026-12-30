@@ -1,77 +1,77 @@
-03:41:43 cluster is up: nvosd osd.1, helper osd.0
-03:41:49 written
-C {"cache": "on", "pass": "first", "depth": 1, "run": 1, "GBps": 1.944, "faults_per_GB": 137519, "user_s_per_GB": 0.459, "system_s_per_GB": 0.534, "from_drive": 1.002, "peak_rss_mib": 2175}
-C {"cache": "on", "pass": "full", "depth": 1, "run": 1, "GBps": 2.355, "faults_per_GB": 19685, "user_s_per_GB": 0.426, "system_s_per_GB": 0.411, "from_drive": 1.0, "peak_rss_mib": 2480}
-C {"cache": "on", "pass": "warm", "depth": 1, "run": 1, "GBps": 2.391, "faults_per_GB": 0, "user_s_per_GB": 0.475, "system_s_per_GB": 0.373, "from_drive": 1.0, "peak_rss_mib": 2480}
-C {"cache": "on", "pass": "hit", "depth": 1, "run": 1, "GBps": 5.041, "faults_per_GB": 27, "user_s_per_GB": 0.177, "system_s_per_GB": 0.242, "from_drive": 0.0, "peak_rss_mib": 2480}
-C {"cache": "off", "pass": "first", "depth": 1, "run": 1, "GBps": 2.56, "faults_per_GB": 1644, "user_s_per_GB": 0.398, "system_s_per_GB": 0.386, "from_drive": 1.002, "peak_rss_mib": 69}
-C {"cache": "off", "pass": "full", "depth": 1, "run": 1, "GBps": 2.649, "faults_per_GB": 9, "user_s_per_GB": 0.398, "system_s_per_GB": 0.373, "from_drive": 1.0, "peak_rss_mib": 69}
-C {"cache": "on", "pass": "first", "depth": 8, "run": 1, "GBps": 3.772, "faults_per_GB": 138549, "user_s_per_GB": 0.229, "system_s_per_GB": 0.428, "from_drive": 1.002, "peak_rss_mib": 2190}
-C {"cache": "on", "pass": "full", "depth": 8, "run": 1, "GBps": 4.685, "faults_per_GB": 12657, "user_s_per_GB": 0.252, "system_s_per_GB": 0.3, "from_drive": 1.0, "peak_rss_mib": 2386}
-C {"cache": "on", "pass": "warm", "depth": 8, "run": 1, "GBps": 4.455, "faults_per_GB": 23913, "user_s_per_GB": 0.261, "system_s_per_GB": 0.354, "from_drive": 1.0, "peak_rss_mib": 2486}
-C {"cache": "on", "pass": "hit", "depth": 8, "run": 1, "GBps": 6.032, "faults_per_GB": 100, "user_s_per_GB": 0.13, "system_s_per_GB": 0.196, "from_drive": 0.0, "peak_rss_mib": 2487}
-C {"cache": "off", "pass": "first", "depth": 8, "run": 1, "GBps": 4.587, "faults_per_GB": 6314, "user_s_per_GB": 0.262, "system_s_per_GB": 0.31, "from_drive": 1.002, "peak_rss_mib": 144}
-C {"cache": "off", "pass": "full", "depth": 8, "run": 1, "GBps": 4.587, "faults_per_GB": 267, "user_s_per_GB": 0.27, "system_s_per_GB": 0.307, "from_drive": 1.0, "peak_rss_mib": 148}
-C {"cache": "on", "pass": "first", "depth": 32, "run": 1, "GBps": 3.62, "faults_per_GB": 157496, "user_s_per_GB": 0.174, "system_s_per_GB": 0.446, "from_drive": 1.003, "peak_rss_mib": 2485}
-C {"cache": "on", "pass": "full", "depth": 32, "run": 1, "GBps": 4.571, "faults_per_GB": 7, "user_s_per_GB": 0.224, "system_s_per_GB": 0.29, "from_drive": 1.0, "peak_rss_mib": 2485}
-C {"cache": "on", "pass": "warm", "depth": 32, "run": 1, "GBps": 4.55, "faults_per_GB": 48, "user_s_per_GB": 0.261, "system_s_per_GB": 0.307, "from_drive": 1.0, "peak_rss_mib": 2485}
-C {"cache": "on", "pass": "hit", "depth": 32, "run": 1, "GBps": 5.622, "faults_per_GB": 23, "user_s_per_GB": 0.075, "system_s_per_GB": 0.149, "from_drive": 0.0, "peak_rss_mib": 2485}
-C {"cache": "off", "pass": "first", "depth": 32, "run": 1, "GBps": 4.294, "faults_per_GB": 11531, "user_s_per_GB": 0.227, "system_s_per_GB": 0.32, "from_drive": 1.003, "peak_rss_mib": 222}
-C {"cache": "off", "pass": "full", "depth": 32, "run": 1, "GBps": 4.137, "faults_per_GB": 2888, "user_s_per_GB": 0.234, "system_s_per_GB": 0.315, "from_drive": 1.0, "peak_rss_mib": 266}
-C {"cache": "off", "pass": "first", "depth": 1, "run": 2, "GBps": 2.607, "faults_per_GB": 1630, "user_s_per_GB": 0.396, "system_s_per_GB": 0.378, "from_drive": 1.002, "peak_rss_mib": 69}
-C {"cache": "off", "pass": "full", "depth": 1, "run": 2, "GBps": 2.516, "faults_per_GB": 68, "user_s_per_GB": 0.421, "system_s_per_GB": 0.376, "from_drive": 1.0, "peak_rss_mib": 70}
-C {"cache": "on", "pass": "first", "depth": 1, "run": 2, "GBps": 1.909, "faults_per_GB": 146768, "user_s_per_GB": 0.459, "system_s_per_GB": 0.542, "from_drive": 1.002, "peak_rss_mib": 2318}
-C {"cache": "on", "pass": "full", "depth": 1, "run": 2, "GBps": 2.532, "faults_per_GB": 9891, "user_s_per_GB": 0.396, "system_s_per_GB": 0.403, "from_drive": 1.0, "peak_rss_mib": 2471}
-C {"cache": "on", "pass": "warm", "depth": 1, "run": 2, "GBps": 2.486, "faults_per_GB": 16, "user_s_per_GB": 0.447, "system_s_per_GB": 0.373, "from_drive": 1.0, "peak_rss_mib": 2471}
-C {"cache": "on", "pass": "hit", "depth": 1, "run": 2, "GBps": 4.971, "faults_per_GB": 6, "user_s_per_GB": 0.205, "system_s_per_GB": 0.224, "from_drive": 0.0, "peak_rss_mib": 2471}
-C {"cache": "off", "pass": "first", "depth": 8, "run": 2, "GBps": 4.576, "faults_per_GB": 6310, "user_s_per_GB": 0.267, "system_s_per_GB": 0.307, "from_drive": 1.002, "peak_rss_mib": 142}
-C {"cache": "off", "pass": "full", "depth": 8, "run": 2, "GBps": 4.555, "faults_per_GB": 7, "user_s_per_GB": 0.267, "system_s_per_GB": 0.31, "from_drive": 1.0, "peak_rss_mib": 142}
-C {"cache": "on", "pass": "first", "depth": 8, "run": 2, "GBps": 3.863, "faults_per_GB": 139285, "user_s_per_GB": 0.234, "system_s_per_GB": 0.426, "from_drive": 1.002, "peak_rss_mib": 2203}
-C {"cache": "on", "pass": "full", "depth": 8, "run": 2, "GBps": 4.394, "faults_per_GB": 10124, "user_s_per_GB": 0.267, "system_s_per_GB": 0.313, "from_drive": 1.0, "peak_rss_mib": 2360}
-C {"cache": "on", "pass": "warm", "depth": 8, "run": 2, "GBps": 4.261, "faults_per_GB": 34348, "user_s_per_GB": 0.289, "system_s_per_GB": 0.354, "from_drive": 1.0, "peak_rss_mib": 2504}
-C {"cache": "on", "pass": "hit", "depth": 8, "run": 2, "GBps": 5.836, "faults_per_GB": 43, "user_s_per_GB": 0.14, "system_s_per_GB": 0.186, "from_drive": 0.0, "peak_rss_mib": 2504}
-C {"cache": "off", "pass": "first", "depth": 32, "run": 2, "GBps": 4.244, "faults_per_GB": 12018, "user_s_per_GB": 0.224, "system_s_per_GB": 0.328, "from_drive": 1.003, "peak_rss_mib": 230}
-C {"cache": "off", "pass": "full", "depth": 32, "run": 2, "GBps": 4.394, "faults_per_GB": 1870, "user_s_per_GB": 0.219, "system_s_per_GB": 0.307, "from_drive": 1.0, "peak_rss_mib": 259}
-C {"cache": "on", "pass": "first", "depth": 32, "run": 2, "GBps": 3.571, "faults_per_GB": 158647, "user_s_per_GB": 0.174, "system_s_per_GB": 0.449, "from_drive": 1.003, "peak_rss_mib": 2505}
-C {"cache": "on", "pass": "full", "depth": 32, "run": 2, "GBps": 4.423, "faults_per_GB": 38, "user_s_per_GB": 0.237, "system_s_per_GB": 0.287, "from_drive": 1.0, "peak_rss_mib": 2506}
-C {"cache": "on", "pass": "warm", "depth": 32, "run": 2, "GBps": 4.569, "faults_per_GB": 2, "user_s_per_GB": 0.251, "system_s_per_GB": 0.317, "from_drive": 1.0, "peak_rss_mib": 2506}
-C {"cache": "on", "pass": "hit", "depth": 32, "run": 2, "GBps": 5.773, "faults_per_GB": 0, "user_s_per_GB": 0.056, "system_s_per_GB": 0.158, "from_drive": 0.0, "peak_rss_mib": 2506}
-C {"cache": "on", "pass": "first", "depth": 1, "run": 3, "GBps": 1.972, "faults_per_GB": 135137, "user_s_per_GB": 0.451, "system_s_per_GB": 0.524, "from_drive": 1.002, "peak_rss_mib": 2138}
-C {"cache": "on", "pass": "full", "depth": 1, "run": 3, "GBps": 2.311, "faults_per_GB": 21495, "user_s_per_GB": 0.441, "system_s_per_GB": 0.411, "from_drive": 1.0, "peak_rss_mib": 2471}
-C {"cache": "on", "pass": "warm", "depth": 1, "run": 3, "GBps": 2.532, "faults_per_GB": 3852, "user_s_per_GB": 0.438, "system_s_per_GB": 0.4, "from_drive": 1.0, "peak_rss_mib": 2488}
-C {"cache": "on", "pass": "hit", "depth": 1, "run": 3, "GBps": 5.113, "faults_per_GB": 20, "user_s_per_GB": 0.214, "system_s_per_GB": 0.205, "from_drive": 0.0, "peak_rss_mib": 2488}
-C {"cache": "off", "pass": "first", "depth": 1, "run": 3, "GBps": 2.595, "faults_per_GB": 1646, "user_s_per_GB": 0.388, "system_s_per_GB": 0.388, "from_drive": 1.002, "peak_rss_mib": 70}
-C {"cache": "off", "pass": "full", "depth": 1, "run": 3, "GBps": 2.583, "faults_per_GB": 72, "user_s_per_GB": 0.406, "system_s_per_GB": 0.368, "from_drive": 1.0, "peak_rss_mib": 71}
-C {"cache": "on", "pass": "first", "depth": 8, "run": 3, "GBps": 3.657, "faults_per_GB": 144478, "user_s_per_GB": 0.232, "system_s_per_GB": 0.449, "from_drive": 1.002, "peak_rss_mib": 2284}
-C {"cache": "on", "pass": "full", "depth": 8, "run": 3, "GBps": 4.614, "faults_per_GB": 7807, "user_s_per_GB": 0.262, "system_s_per_GB": 0.3, "from_drive": 1.0, "peak_rss_mib": 2405}
-C {"cache": "on", "pass": "warm", "depth": 8, "run": 3, "GBps": 4.668, "faults_per_GB": 26731, "user_s_per_GB": 0.242, "system_s_per_GB": 0.307, "from_drive": 1.0, "peak_rss_mib": 2517}
-C {"cache": "on", "pass": "hit", "depth": 8, "run": 3, "GBps": 5.592, "faults_per_GB": 4, "user_s_per_GB": 0.14, "system_s_per_GB": 0.205, "from_drive": 0.0, "peak_rss_mib": 2517}
-C {"cache": "off", "pass": "first", "depth": 8, "run": 3, "GBps": 4.707, "faults_per_GB": 6315, "user_s_per_GB": 0.247, "system_s_per_GB": 0.31, "from_drive": 1.002, "peak_rss_mib": 141}
-C {"cache": "off", "pass": "full", "depth": 8, "run": 3, "GBps": 4.646, "faults_per_GB": 318, "user_s_per_GB": 0.265, "system_s_per_GB": 0.3, "from_drive": 1.0, "peak_rss_mib": 146}
-C {"cache": "on", "pass": "first", "depth": 32, "run": 3, "GBps": 3.757, "faults_per_GB": 154872, "user_s_per_GB": 0.171, "system_s_per_GB": 0.436, "from_drive": 1.003, "peak_rss_mib": 2444}
-C {"cache": "on", "pass": "full", "depth": 32, "run": 3, "GBps": 4.524, "faults_per_GB": 1833, "user_s_per_GB": 0.237, "system_s_per_GB": 0.3, "from_drive": 1.0, "peak_rss_mib": 2472}
-C {"cache": "on", "pass": "warm", "depth": 32, "run": 3, "GBps": 4.295, "faults_per_GB": 18150, "user_s_per_GB": 0.233, "system_s_per_GB": 0.326, "from_drive": 1.0, "peak_rss_mib": 2548}
-C {"cache": "on", "pass": "hit", "depth": 32, "run": 3, "GBps": 5.535, "faults_per_GB": 63, "user_s_per_GB": 0.075, "system_s_per_GB": 0.149, "from_drive": 0.0, "peak_rss_mib": 2549}
-C {"cache": "off", "pass": "first", "depth": 32, "run": 3, "GBps": 4.177, "faults_per_GB": 12265, "user_s_per_GB": 0.229, "system_s_per_GB": 0.323, "from_drive": 1.003, "peak_rss_mib": 235}
-C {"cache": "off", "pass": "full", "depth": 32, "run": 3, "GBps": 4.299, "faults_per_GB": 1055, "user_s_per_GB": 0.234, "system_s_per_GB": 0.315, "from_drive": 1.0, "peak_rss_mib": 251}
+04:04:56 cluster is up: nvosd osd.1, helper osd.0
+04:05:02 written
+C {"cache": "on", "pass": "first", "depth": 1, "run": 1, "GBps": 1.992, "faults_per_GB": 137177, "user_s_per_GB": 0.512, "system_s_per_GB": 0.456, "from_drive": 1.002, "peak_rss_mib": 2169}
+C {"cache": "on", "pass": "full", "depth": 1, "run": 1, "GBps": 2.461, "faults_per_GB": 18344, "user_s_per_GB": 0.456, "system_s_per_GB": 0.381, "from_drive": 1.0, "peak_rss_mib": 2454}
+C {"cache": "on", "pass": "warm", "depth": 1, "run": 1, "GBps": 2.698, "faults_per_GB": 5724, "user_s_per_GB": 0.494, "system_s_per_GB": 0.326, "from_drive": 1.0, "peak_rss_mib": 2478}
+C {"cache": "on", "pass": "hit", "depth": 1, "run": 1, "GBps": 5.342, "faults_per_GB": 82, "user_s_per_GB": 0.233, "system_s_per_GB": 0.224, "from_drive": 0.0, "peak_rss_mib": 2478}
+C {"cache": "off", "pass": "first", "depth": 1, "run": 1, "GBps": 2.663, "faults_per_GB": 1639, "user_s_per_GB": 0.464, "system_s_per_GB": 0.34, "from_drive": 1.002, "peak_rss_mib": 69}
+C {"cache": "off", "pass": "full", "depth": 1, "run": 1, "GBps": 2.674, "faults_per_GB": 76, "user_s_per_GB": 0.454, "system_s_per_GB": 0.343, "from_drive": 1.0, "peak_rss_mib": 70}
+C {"cache": "on", "pass": "first", "depth": 8, "run": 1, "GBps": 4.112, "faults_per_GB": 162289, "user_s_per_GB": 0.229, "system_s_per_GB": 0.423, "from_drive": 1.002, "peak_rss_mib": 2558}
+C {"cache": "on", "pass": "full", "depth": 8, "run": 1, "GBps": 5.193, "faults_per_GB": 1, "user_s_per_GB": 0.265, "system_s_per_GB": 0.285, "from_drive": 1.0, "peak_rss_mib": 2558}
+C {"cache": "on", "pass": "warm", "depth": 8, "run": 1, "GBps": 4.971, "faults_per_GB": 4, "user_s_per_GB": 0.335, "system_s_per_GB": 0.261, "from_drive": 1.0, "peak_rss_mib": 2558}
+C {"cache": "on", "pass": "hit", "depth": 8, "run": 1, "GBps": 5.9, "faults_per_GB": 0, "user_s_per_GB": 0.168, "system_s_per_GB": 0.196, "from_drive": 0.0, "peak_rss_mib": 2558}
+C {"cache": "off", "pass": "first", "depth": 8, "run": 1, "GBps": 5.173, "faults_per_GB": 6057, "user_s_per_GB": 0.26, "system_s_per_GB": 0.275, "from_drive": 1.002, "peak_rss_mib": 137}
+C {"cache": "off", "pass": "full", "depth": 8, "run": 1, "GBps": 4.978, "faults_per_GB": 815, "user_s_per_GB": 0.262, "system_s_per_GB": 0.31, "from_drive": 1.0, "peak_rss_mib": 149}
+C {"cache": "on", "pass": "first", "depth": 32, "run": 1, "GBps": 4.045, "faults_per_GB": 148697, "user_s_per_GB": 0.189, "system_s_per_GB": 0.403, "from_drive": 1.003, "peak_rss_mib": 2348}
+C {"cache": "on", "pass": "full", "depth": 32, "run": 1, "GBps": 4.88, "faults_per_GB": 15, "user_s_per_GB": 0.247, "system_s_per_GB": 0.295, "from_drive": 1.0, "peak_rss_mib": 2349}
+C {"cache": "on", "pass": "warm", "depth": 32, "run": 1, "GBps": 4.709, "faults_per_GB": 38170, "user_s_per_GB": 0.289, "system_s_per_GB": 0.307, "from_drive": 1.0, "peak_rss_mib": 2509}
+C {"cache": "on", "pass": "hit", "depth": 32, "run": 1, "GBps": 5.773, "faults_per_GB": 30, "user_s_per_GB": 0.102, "system_s_per_GB": 0.177, "from_drive": 0.0, "peak_rss_mib": 2509}
+C {"cache": "off", "pass": "first", "depth": 32, "run": 1, "GBps": 4.657, "faults_per_GB": 12532, "user_s_per_GB": 0.227, "system_s_per_GB": 0.31, "from_drive": 1.003, "peak_rss_mib": 238}
+C {"cache": "off", "pass": "full", "depth": 32, "run": 1, "GBps": 4.55, "faults_per_GB": 275, "user_s_per_GB": 0.239, "system_s_per_GB": 0.313, "from_drive": 1.0, "peak_rss_mib": 242}
+C {"cache": "off", "pass": "first", "depth": 1, "run": 2, "GBps": 2.718, "faults_per_GB": 1634, "user_s_per_GB": 0.449, "system_s_per_GB": 0.345, "from_drive": 1.002, "peak_rss_mib": 69}
+C {"cache": "off", "pass": "full", "depth": 1, "run": 2, "GBps": 2.8, "faults_per_GB": 7, "user_s_per_GB": 0.444, "system_s_per_GB": 0.343, "from_drive": 1.0, "peak_rss_mib": 69}
+C {"cache": "on", "pass": "first", "depth": 1, "run": 2, "GBps": 1.999, "faults_per_GB": 142086, "user_s_per_GB": 0.549, "system_s_per_GB": 0.439, "from_drive": 1.002, "peak_rss_mib": 2246}
+C {"cache": "on", "pass": "full", "depth": 1, "run": 2, "GBps": 2.516, "faults_per_GB": 14267, "user_s_per_GB": 0.459, "system_s_per_GB": 0.391, "from_drive": 1.0, "peak_rss_mib": 2467}
+C {"cache": "on", "pass": "warm", "depth": 1, "run": 2, "GBps": 2.632, "faults_per_GB": 974, "user_s_per_GB": 0.503, "system_s_per_GB": 0.373, "from_drive": 1.0, "peak_rss_mib": 2471}
+C {"cache": "on", "pass": "hit", "depth": 1, "run": 2, "GBps": 5.316, "faults_per_GB": 9, "user_s_per_GB": 0.242, "system_s_per_GB": 0.224, "from_drive": 0.0, "peak_rss_mib": 2471}
+C {"cache": "off", "pass": "first", "depth": 8, "run": 2, "GBps": 5.08, "faults_per_GB": 6565, "user_s_per_GB": 0.252, "system_s_per_GB": 0.307, "from_drive": 1.002, "peak_rss_mib": 145}
+C {"cache": "off", "pass": "full", "depth": 8, "run": 2, "GBps": 4.752, "faults_per_GB": 322, "user_s_per_GB": 0.29, "system_s_per_GB": 0.292, "from_drive": 1.0, "peak_rss_mib": 150}
+C {"cache": "on", "pass": "first", "depth": 8, "run": 2, "GBps": 4.276, "faults_per_GB": 135704, "user_s_per_GB": 0.239, "system_s_per_GB": 0.401, "from_drive": 1.002, "peak_rss_mib": 2147}
+C {"cache": "on", "pass": "full", "depth": 8, "run": 2, "GBps": 4.863, "faults_per_GB": 23524, "user_s_per_GB": 0.277, "system_s_per_GB": 0.295, "from_drive": 1.0, "peak_rss_mib": 2511}
+C {"cache": "on", "pass": "warm", "depth": 8, "run": 2, "GBps": 4.859, "faults_per_GB": 973, "user_s_per_GB": 0.307, "system_s_per_GB": 0.307, "from_drive": 1.0, "peak_rss_mib": 2516}
+C {"cache": "on", "pass": "hit", "depth": 8, "run": 2, "GBps": 6.354, "faults_per_GB": 13, "user_s_per_GB": 0.168, "system_s_per_GB": 0.186, "from_drive": 0.0, "peak_rss_mib": 2516}
+C {"cache": "off", "pass": "first", "depth": 32, "run": 2, "GBps": 4.679, "faults_per_GB": 12807, "user_s_per_GB": 0.222, "system_s_per_GB": 0.313, "from_drive": 1.003, "peak_rss_mib": 242}
+C {"cache": "off", "pass": "full", "depth": 32, "run": 2, "GBps": 4.608, "faults_per_GB": 15, "user_s_per_GB": 0.247, "system_s_per_GB": 0.32, "from_drive": 1.0, "peak_rss_mib": 243}
+C {"cache": "on", "pass": "first", "depth": 32, "run": 2, "GBps": 4.045, "faults_per_GB": 152711, "user_s_per_GB": 0.192, "system_s_per_GB": 0.403, "from_drive": 1.003, "peak_rss_mib": 2413}
+C {"cache": "on", "pass": "full", "depth": 32, "run": 2, "GBps": 4.935, "faults_per_GB": 41, "user_s_per_GB": 0.247, "system_s_per_GB": 0.292, "from_drive": 1.0, "peak_rss_mib": 2414}
+C {"cache": "on", "pass": "warm", "depth": 32, "run": 2, "GBps": 4.709, "faults_per_GB": 14307, "user_s_per_GB": 0.27, "system_s_per_GB": 0.326, "from_drive": 1.0, "peak_rss_mib": 2474}
+C {"cache": "on", "pass": "hit", "depth": 32, "run": 2, "GBps": 5.711, "faults_per_GB": 4, "user_s_per_GB": 0.102, "system_s_per_GB": 0.186, "from_drive": 0.0, "peak_rss_mib": 2474}
+C {"cache": "on", "pass": "first", "depth": 1, "run": 3, "GBps": 1.951, "faults_per_GB": 146318, "user_s_per_GB": 0.512, "system_s_per_GB": 0.507, "from_drive": 1.002, "peak_rss_mib": 2312}
+C {"cache": "on", "pass": "full", "depth": 1, "run": 3, "GBps": 2.667, "faults_per_GB": 10583, "user_s_per_GB": 0.464, "system_s_per_GB": 0.355, "from_drive": 1.0, "peak_rss_mib": 2476}
+C {"cache": "on", "pass": "warm", "depth": 1, "run": 3, "GBps": 2.678, "faults_per_GB": 970, "user_s_per_GB": 0.494, "system_s_per_GB": 0.382, "from_drive": 1.0, "peak_rss_mib": 2480}
+C {"cache": "on", "pass": "hit", "depth": 1, "run": 3, "GBps": 5.238, "faults_per_GB": 3, "user_s_per_GB": 0.224, "system_s_per_GB": 0.224, "from_drive": 0.0, "peak_rss_mib": 2480}
+C {"cache": "off", "pass": "first", "depth": 1, "run": 3, "GBps": 2.654, "faults_per_GB": 1637, "user_s_per_GB": 0.426, "system_s_per_GB": 0.37, "from_drive": 1.002, "peak_rss_mib": 70}
+C {"cache": "off", "pass": "full", "depth": 1, "run": 3, "GBps": 2.752, "faults_per_GB": 78, "user_s_per_GB": 0.431, "system_s_per_GB": 0.333, "from_drive": 1.0, "peak_rss_mib": 71}
+C {"cache": "on", "pass": "first", "depth": 8, "run": 3, "GBps": 4.266, "faults_per_GB": 141337, "user_s_per_GB": 0.244, "system_s_per_GB": 0.391, "from_drive": 1.002, "peak_rss_mib": 2235}
+C {"cache": "on", "pass": "full", "depth": 8, "run": 3, "GBps": 4.96, "faults_per_GB": 5947, "user_s_per_GB": 0.265, "system_s_per_GB": 0.305, "from_drive": 1.0, "peak_rss_mib": 2327}
+C {"cache": "on", "pass": "warm", "depth": 8, "run": 3, "GBps": 4.531, "faults_per_GB": 43954, "user_s_per_GB": 0.307, "system_s_per_GB": 0.335, "from_drive": 1.0, "peak_rss_mib": 2511}
+C {"cache": "on", "pass": "hit", "depth": 8, "run": 3, "GBps": 6.171, "faults_per_GB": 42, "user_s_per_GB": 0.177, "system_s_per_GB": 0.205, "from_drive": 0.0, "peak_rss_mib": 2511}
+C {"cache": "off", "pass": "first", "depth": 8, "run": 3, "GBps": 4.786, "faults_per_GB": 6038, "user_s_per_GB": 0.255, "system_s_per_GB": 0.318, "from_drive": 1.002, "peak_rss_mib": 138}
+C {"cache": "off", "pass": "full", "depth": 8, "run": 3, "GBps": 5.061, "faults_per_GB": 525, "user_s_per_GB": 0.267, "system_s_per_GB": 0.295, "from_drive": 1.0, "peak_rss_mib": 146}
+C {"cache": "on", "pass": "first", "depth": 32, "run": 3, "GBps": 4.004, "faults_per_GB": 158766, "user_s_per_GB": 0.194, "system_s_per_GB": 0.416, "from_drive": 1.003, "peak_rss_mib": 2505}
+C {"cache": "on", "pass": "full", "depth": 32, "run": 3, "GBps": 4.857, "faults_per_GB": 1, "user_s_per_GB": 0.244, "system_s_per_GB": 0.295, "from_drive": 1.0, "peak_rss_mib": 2505}
+C {"cache": "on", "pass": "warm", "depth": 32, "run": 3, "GBps": 4.512, "faults_per_GB": 1, "user_s_per_GB": 0.289, "system_s_per_GB": 0.307, "from_drive": 1.0, "peak_rss_mib": 2505}
+C {"cache": "on", "pass": "hit", "depth": 32, "run": 3, "GBps": 5.681, "faults_per_GB": 2, "user_s_per_GB": 0.112, "system_s_per_GB": 0.168, "from_drive": 0.0, "peak_rss_mib": 2505}
+C {"cache": "off", "pass": "first", "depth": 32, "run": 3, "GBps": 4.674, "faults_per_GB": 12772, "user_s_per_GB": 0.227, "system_s_per_GB": 0.307, "from_drive": 1.003, "peak_rss_mib": 243}
+C {"cache": "off", "pass": "full", "depth": 32, "run": 3, "GBps": 4.668, "faults_per_GB": 1859, "user_s_per_GB": 0.224, "system_s_per_GB": 0.3, "from_drive": 1.0, "peak_rss_mib": 271}
 | At once | Pass | Data cache | Runs | GB/s | Page faults for a GB | System CPU, s for a GB | User CPU, s for a GB | Part from the drive | Most memory, MiB |
 |---|---|---|---|---|---|---|---|---|---|
-| 1 | first | on | 3 | 1.944 (1.909 to 1.972) | 137519 (135137 to 146768) | 0.534 (0.524 to 0.542) | 0.459 (0.451 to 0.459) | 1.002 (1.002 to 1.002) | 2175 (2138 to 2318) |
-| 1 | first | off | 3 | 2.595 (2.56 to 2.607) | 1644 (1630 to 1646) | 0.386 (0.378 to 0.388) | 0.396 (0.388 to 0.398) | 1.002 (1.002 to 1.002) | 69 (69 to 70) |
-| 1 | full | on | 3 | 2.355 (2.311 to 2.532) | 19685 (9891 to 21495) | 0.411 (0.403 to 0.411) | 0.426 (0.396 to 0.441) | 1 (1 to 1) | 2471 (2471 to 2480) |
-| 1 | full | off | 3 | 2.583 (2.516 to 2.649) | 68 (9 to 72) | 0.373 (0.368 to 0.376) | 0.406 (0.398 to 0.421) | 1 (1 to 1) | 70 (69 to 71) |
-| 1 | warm | on | 3 | 2.486 (2.391 to 2.532) | 16 (0 to 3852) | 0.373 (0.373 to 0.4) | 0.447 (0.438 to 0.475) | 1 (1 to 1) | 2480 (2471 to 2488) |
-| 1 | hit | on | 3 | 5.041 (4.971 to 5.113) | 20 (6 to 27) | 0.224 (0.205 to 0.242) | 0.205 (0.177 to 0.214) | 0 (0 to 0) | 2480 (2471 to 2488) |
-| 8 | first | on | 3 | 3.772 (3.657 to 3.863) | 139285 (138549 to 144478) | 0.428 (0.426 to 0.449) | 0.232 (0.229 to 0.234) | 1.002 (1.002 to 1.002) | 2203 (2190 to 2284) |
-| 8 | first | off | 3 | 4.587 (4.576 to 4.707) | 6314 (6310 to 6315) | 0.31 (0.307 to 0.31) | 0.262 (0.247 to 0.267) | 1.002 (1.002 to 1.002) | 142 (141 to 144) |
-| 8 | full | on | 3 | 4.614 (4.394 to 4.685) | 10124 (7807 to 12657) | 0.3 (0.3 to 0.313) | 0.262 (0.252 to 0.267) | 1 (1 to 1) | 2386 (2360 to 2405) |
-| 8 | full | off | 3 | 4.587 (4.555 to 4.646) | 267 (7 to 318) | 0.307 (0.3 to 0.31) | 0.267 (0.265 to 0.27) | 1 (1 to 1) | 146 (142 to 148) |
-| 8 | warm | on | 3 | 4.455 (4.261 to 4.668) | 26731 (23913 to 34348) | 0.354 (0.307 to 0.354) | 0.261 (0.242 to 0.289) | 1 (1 to 1) | 2504 (2486 to 2517) |
-| 8 | hit | on | 3 | 5.836 (5.592 to 6.032) | 43 (4 to 100) | 0.196 (0.186 to 0.205) | 0.14 (0.13 to 0.14) | 0 (0 to 0) | 2504 (2487 to 2517) |
-| 32 | first | on | 3 | 3.62 (3.571 to 3.757) | 157496 (154872 to 158647) | 0.446 (0.436 to 0.449) | 0.174 (0.171 to 0.174) | 1.003 (1.003 to 1.003) | 2485 (2444 to 2505) |
-| 32 | first | off | 3 | 4.244 (4.177 to 4.294) | 12018 (11531 to 12265) | 0.323 (0.32 to 0.328) | 0.227 (0.224 to 0.229) | 1.003 (1.003 to 1.003) | 230 (222 to 235) |
-| 32 | full | on | 3 | 4.524 (4.423 to 4.571) | 38 (7 to 1833) | 0.29 (0.287 to 0.3) | 0.237 (0.224 to 0.237) | 1 (1 to 1) | 2485 (2472 to 2506) |
-| 32 | full | off | 3 | 4.299 (4.137 to 4.394) | 1870 (1055 to 2888) | 0.315 (0.307 to 0.315) | 0.234 (0.219 to 0.234) | 1 (1 to 1) | 259 (251 to 266) |
-| 32 | warm | on | 3 | 4.55 (4.295 to 4.569) | 48 (2 to 18150) | 0.317 (0.307 to 0.326) | 0.251 (0.233 to 0.261) | 1 (1 to 1) | 2506 (2485 to 2548) |
-| 32 | hit | on | 3 | 5.622 (5.535 to 5.773) | 23 (0 to 63) | 0.149 (0.149 to 0.158) | 0.075 (0.056 to 0.075) | 0 (0 to 0) | 2506 (2485 to 2549) |
-03:45:16 rc 0
+| 1 | first | on | 3 | 1.992 (1.951 to 1.999) | 142086 (137177 to 146318) | 0.456 (0.439 to 0.507) | 0.512 (0.512 to 0.549) | 1.002 (1.002 to 1.002) | 2246 (2169 to 2312) |
+| 1 | first | off | 3 | 2.663 (2.654 to 2.718) | 1637 (1634 to 1639) | 0.345 (0.34 to 0.37) | 0.449 (0.426 to 0.464) | 1.002 (1.002 to 1.002) | 69 (69 to 70) |
+| 1 | full | on | 3 | 2.516 (2.461 to 2.667) | 14267 (10583 to 18344) | 0.381 (0.355 to 0.391) | 0.459 (0.456 to 0.464) | 1 (1 to 1) | 2467 (2454 to 2476) |
+| 1 | full | off | 3 | 2.752 (2.674 to 2.8) | 76 (7 to 78) | 0.343 (0.333 to 0.343) | 0.444 (0.431 to 0.454) | 1 (1 to 1) | 70 (69 to 71) |
+| 1 | warm | on | 3 | 2.678 (2.632 to 2.698) | 974 (970 to 5724) | 0.373 (0.326 to 0.382) | 0.494 (0.494 to 0.503) | 1 (1 to 1) | 2478 (2471 to 2480) |
+| 1 | hit | on | 3 | 5.316 (5.238 to 5.342) | 9 (3 to 82) | 0.224 (0.224 to 0.224) | 0.233 (0.224 to 0.242) | 0 (0 to 0) | 2478 (2471 to 2480) |
+| 8 | first | on | 3 | 4.266 (4.112 to 4.276) | 141337 (135704 to 162289) | 0.401 (0.391 to 0.423) | 0.239 (0.229 to 0.244) | 1.002 (1.002 to 1.002) | 2235 (2147 to 2558) |
+| 8 | first | off | 3 | 5.08 (4.786 to 5.173) | 6057 (6038 to 6565) | 0.307 (0.275 to 0.318) | 0.255 (0.252 to 0.26) | 1.002 (1.002 to 1.002) | 138 (137 to 145) |
+| 8 | full | on | 3 | 4.96 (4.863 to 5.193) | 5947 (1 to 23524) | 0.295 (0.285 to 0.305) | 0.265 (0.265 to 0.277) | 1 (1 to 1) | 2511 (2327 to 2558) |
+| 8 | full | off | 3 | 4.978 (4.752 to 5.061) | 525 (322 to 815) | 0.295 (0.292 to 0.31) | 0.267 (0.262 to 0.29) | 1 (1 to 1) | 149 (146 to 150) |
+| 8 | warm | on | 3 | 4.859 (4.531 to 4.971) | 973 (4 to 43954) | 0.307 (0.261 to 0.335) | 0.307 (0.307 to 0.335) | 1 (1 to 1) | 2516 (2511 to 2558) |
+| 8 | hit | on | 3 | 6.171 (5.9 to 6.354) | 13 (0 to 42) | 0.196 (0.186 to 0.205) | 0.168 (0.168 to 0.177) | 0 (0 to 0) | 2516 (2511 to 2558) |
+| 32 | first | on | 3 | 4.045 (4.004 to 4.045) | 152711 (148697 to 158766) | 0.403 (0.403 to 0.416) | 0.192 (0.189 to 0.194) | 1.003 (1.003 to 1.003) | 2413 (2348 to 2505) |
+| 32 | first | off | 3 | 4.674 (4.657 to 4.679) | 12772 (12532 to 12807) | 0.31 (0.307 to 0.313) | 0.227 (0.222 to 0.227) | 1.003 (1.003 to 1.003) | 242 (238 to 243) |
+| 32 | full | on | 3 | 4.88 (4.857 to 4.935) | 15 (1 to 41) | 0.295 (0.292 to 0.295) | 0.247 (0.244 to 0.247) | 1 (1 to 1) | 2414 (2349 to 2505) |
+| 32 | full | off | 3 | 4.608 (4.55 to 4.668) | 275 (15 to 1859) | 0.313 (0.3 to 0.32) | 0.239 (0.224 to 0.247) | 1 (1 to 1) | 243 (242 to 271) |
+| 32 | warm | on | 3 | 4.709 (4.512 to 4.709) | 14307 (1 to 38170) | 0.307 (0.307 to 0.326) | 0.289 (0.27 to 0.289) | 1 (1 to 1) | 2505 (2474 to 2509) |
+| 32 | hit | on | 3 | 5.711 (5.681 to 5.773) | 4 (2 to 30) | 0.177 (0.168 to 0.186) | 0.102 (0.102 to 0.112) | 0 (0 to 0) | 2505 (2474 to 2509) |
+04:08:27 rc 0
