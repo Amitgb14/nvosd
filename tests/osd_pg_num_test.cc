@@ -26,6 +26,7 @@ class PgNumTest : public OsdMapTest {
       p.set_pg_num(n);
       p.set_pgp_num(n);
       p.set_pg_num_target(n);
+      p.set_pgp_num_target(n);
     });
   }
   std::string look(PgNumNotice& n, int osd, std::set<int64_t> unsplit = {}) {
@@ -79,7 +80,8 @@ TEST_F(PgNumTest, Shrinking) {
   pool([](pg_pool_t& p) { p.set_pg_num_target(4); });
   EXPECT_EQ(look(n, 0), "0/1 warns");
   EXPECT_EQ(last.health, "pool '" + name + "' is to go from pg_num 8 to 4, but nvosd does not merge PGs yet: it refuses. To "
-            "end this: ceph osd pool set " + name + " pg_num 8, then ceph osd pool set " + name + " nopgchange true");
+            "end this: ceph osd pool set " + name + " pg_num 8, then ceph osd pool set " + name + " nopgchange true "
+            "once `ceph osd pool ls detail` shows no pgp_num_target for it");
   for (int i = 0; i < 3; ++i) {  // each attempt of the manager, and its end: nothing new
     pool([](pg_pool_t& p) { p.set_pg_num_pending(7); });
     EXPECT_EQ(look(n, 0), "0/0 warns");
@@ -88,6 +90,30 @@ TEST_F(PgNumTest, Shrinking) {
   }
   pool([](pg_pool_t& p) { p.set_pg_num_target(8); });
   EXPECT_EQ(look(n, 0), "0/0");
+}
+
+// Set back, but the flag came before the manager had raised pgp_num again: it cannot any more.
+TEST_F(PgNumTest, PgpNumStaysBehind) {
+  PgNumNotice n;
+  look(n, 0);
+  pool([](pg_pool_t& p) { p.set_pgp_num(4); });
+  EXPECT_EQ(look(n, 0), "0/0");  // on its way
+  pool([](pg_pool_t& p) { p.set_flag(pg_pool_t::FLAG_NOPGCHANGE); });
+  EXPECT_EQ(look(n, 0), "0/1 warns");
+  EXPECT_EQ(last.health, "pgp_num of pool '" + name + "' is 4 and was to be 8, but nopgchange stops the manager: its PGs are "
+            "not spread as they should be. To end this: ceph osd pool set " + name + " nopgchange false, and true again "
+            "once `ceph osd pool ls detail` shows no pgp_num_target for it");
+  EXPECT_EQ(look(n, 0), "0/0 warns");
+  pool([](pg_pool_t& p) { p.unset_flag(pg_pool_t::FLAG_NOPGCHANGE); });
+  EXPECT_EQ(look(n, 0), "0/0");
+  pool([](pg_pool_t& p) { p.set_pgp_num(7); p.set_flag(pg_pool_t::FLAG_NOPGCHANGE); });
+  EXPECT_EQ(look(n, 0), "0/1 warns");
+  pool([](pg_pool_t& p) { p.set_pgp_num(8); });
+  EXPECT_EQ(look(n, 0), "0/0");
+  pool([](pg_pool_t& p) { p.set_pgp_num(4); p.set_pgp_num_target(4); });  // somebody wants it so
+  EXPECT_EQ(look(n, 0), "0/0");
+  pool([](pg_pool_t& p) { p.set_pgp_num(8); });  // to go down, and stopped
+  EXPECT_EQ(look(n, 0), "0/1 warns");
 }
 
 TEST_F(PgNumTest, Growing) {

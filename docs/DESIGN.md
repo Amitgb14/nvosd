@@ -1046,7 +1046,9 @@ fit.
   - **Shrinking is refused.** The monitors announce each merge (`pg_num_pending`), and both PGs take
     no writes until their OSDs are ready. Each nvosd OSD that has one of the two answers "not ready",
     at most a second later, and the monitors drop the attempt. The manager tries again, so ops on
-    these two PGs wait a moment again and again until somebody sets `pg_num` back.
+    these two PGs wait a moment again and again until somebody sets `pg_num` back. Meanwhile the
+    manager lowers `pgp_num`, and raises it again in steps after that. `nopgchange` stops this as
+    well, so a pool with the flag whose `pgp_num` is not at its target is warned of, too.
 - **The cluster log** (`osd/cluster_log.h`): what a PG says of damaged, unreadable and unfound
   objects, and what the OSD says of itself, goes to the monitors as in `ceph-osd` (`ceph -w`,
   `ceph log last`), and warnings and errors also to the OSD's own log. A core only queues its

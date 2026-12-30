@@ -80,7 +80,9 @@ ceph config set global osd_pool_default_flag_nopgchange true      # all that are
 ```
 
 `ceph health detail` has `NVOSD_PG_NUM` for a pool on nvosd OSDs whose `pg_num` may change, is about to, or
-did. OSDs refuse to merge PGs: a pool that is to shrink goes on working.
+did. OSDs refuse to merge PGs: a pool that is to shrink goes on working. The manager lowers its `pgp_num`
+meanwhile. So after `pg_num` was set back, set `nopgchange` only once `ceph osd pool ls detail` shows no
+`pgp_num_target` for the pool: the flag stops that, too. `NVOSD_PG_NUM` tells if it came too early.
 
 ### No compression
 

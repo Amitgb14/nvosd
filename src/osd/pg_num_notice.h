@@ -26,6 +26,8 @@ inline bool is_unsplit(pg_t pgid, int bits, unsigned pg_num) {
   return bits >= 0 && unsigned(bits) < pgid.get_split_bits(pg_num);
 }
 
+inline constexpr const char* kOncePgpIsThere = "once `ceph osd pool ls detail` shows no pgp_num_target for it";
+
 // What there is to say of a pool's pg_num. grew: it did, with PGs in it.
 inline std::optional<PoolNotice::Text> pg_num_text(const std::string& name, const pg_pool_t& pool, bool grew) {
   const unsigned now = pool.get_pg_num(), target = pool.get_pg_num_target();
@@ -36,12 +38,19 @@ inline std::optional<PoolNotice::Text> pg_num_text(const std::string& name, cons
                             "pool '" + name + "' grew to pg_num " + n + ", but nvosd does not split PGs yet: its new PGs " +
                                 "stay unknown, and ops on their objects hang. The objects are still stored. Setting pg_num " +
                                 "back does not help. Do not move its PGs" + (fixed ? "" : "; to keep it as it is: " + fix)};
-  if (fixed) return std::nullopt;  // the monitors take no change, of the manager neither
+  // The monitors take no change now, of the manager neither. It lowers pgp_num before it merges, and
+  // raises it again in steps: a flag that came before the last one keeps PGs together on few OSDs.
+  if (const unsigned at = pool.get_pgp_num(), to = pool.get_pgp_num_target(); fixed && at != to)
+    return PoolNotice::Text{"pgp " + std::to_string(at) + " " + std::to_string(to),
+                            "pgp_num of pool '" + name + "' is " + std::to_string(at) + " and was to be " + std::to_string(to) +
+                                ", but nopgchange stops the manager: its PGs are not spread as they should be. To end this: " +
+                                set + "nopgchange false, and true again " + kOncePgpIsThere};
+  if (fixed) return std::nullopt;
   if (target != now)
     return PoolNotice::Text{"target " + n + " " + std::to_string(target),
                             "pool '" + name + "' is to go from pg_num " + n + " to " + std::to_string(target) +
                                 ", but nvosd does not " + (target < now ? "merge" : "split") + " PGs yet" +
-                                (target < now ? ": it refuses" : "") + ". To end this: " + set + "pg_num " + n + ", then " + fix};
+                                (target < now ? ": it refuses" : "") + ". To end this: " + set + "pg_num " + n + ", then " + fix + " " + kOncePgpIsThere};
   if (pool.pg_autoscale_mode == pg_pool_t::pg_autoscale_mode_t::ON)
     return PoolNotice::Text{"autoscaler", "the autoscaler may change pg_num of pool '" + name + "', but nvosd does not split " +
                                               "or merge PGs yet: objects could not be reached any more. To end this: " + fix};
