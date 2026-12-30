@@ -5,6 +5,7 @@
 # put right. Makes and deletes the pool "mixcheck".
 #   scripts/mixed-check.sh
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 POOL=mixcheck WAIT=${WAIT:-12}
 c() { timeout 120 podman exec nvosd-mon ceph "$@"; }

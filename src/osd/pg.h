@@ -554,6 +554,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   bool flush_waiting_ = false;
   bool log_dropped_ = false;  // the log on the disk went, the one in memory did not
   bool deleted_ = false;
+  bool said_kept_ = false;  // see do_delete_work()
   StrayOrders stray_orders_;
   bool new_blocklist_ = false;  // a map since the last activate_map() had entries
   std::map<ceph_tid_t, std::shared_ptr<Repop>> repops_;

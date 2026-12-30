@@ -54,6 +54,7 @@
 # For a cluster of quickstart.sh --size 2 --cores 8: with fewer cores the log is
 # larger, and what is to be too large for a record fits.
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" 'no room for a PG log' "$0" "$@"
 cd "$(dirname "$0")/.."
 WHAT=${1:-all}
 [[ $WHAT =~ ^(behind|primary|divergent|created|twice|several|killed|strays|full|fullout|fullprimary|small|older|upgrade|back|missed|stray|damaged|all)$ ]] || { sed -n '2,55p' "$0"; exit 2; }
@@ -82,7 +83,7 @@ stop() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; }
 # writes a log within some tenths of a second from then. Then: kill_it.
 launch() {
   old_maps "$1"
-  rm -f "build/osd$1.log" "build/osd$1.pid"
+  scripts/no-crash.sh --put-away "$1"; rm -f "build/osd$1.pid"
   scripts/test-cluster.sh nvosd-start "$1" "${FAST[@]}" "${EXTRA[@]}" >/dev/null 2>&1 &
   starter=$!
   for _ in $(seq 500); do alive "$1" && [[ -f build/osd$1.log ]] && return; sleep 0.01; done
@@ -726,7 +727,7 @@ stops_full() {
 }
 # As start, but it need not come up.
 start_down() {
-  rm -f "build/osd$X.log" "build/osd$X.pid"
+  scripts/no-crash.sh --put-away "$X"; rm -f "build/osd$X.pid"
   scripts/test-cluster.sh nvosd-start "$X" "${FAST[@]}" "${EXTRA[@]}" "$@" >/dev/null 2>&1 &
   within 10 "osd.$X did not start" eval 'alive "$X" && said "store shard 7 mounted"'
 }
@@ -937,6 +938,7 @@ if [[ -n $OLD && ( $WHAT == all || $WHAT == older ) ]]; then
     for _ in $(seq 60); do alive "$X" || break; sleep 1; done
     cp "build/osd$X.log" "build/osd-older${again# }.log"
     ! alive "$X" || fail "older: the older build goes on$again without the PG"
+    scripts/no-crash.sh --put-away "$X" 'store commit failed'  # (as it should: only here, and only this OSD)
   done
   start "$X"
   grep -q "half written when the OSD stopped" "build/osd$X.log" || fail "older: the list was not there any more"

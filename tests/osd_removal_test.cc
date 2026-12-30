@@ -105,6 +105,7 @@ struct OsdTest {
   static uint64_t log_leaves(Osd& o) { return o.log_wait({}, nullptr).leave(); }
   static bool says_full(Osd& o) { return o.pg_commits_.short_of_room(kPromised + 3s); }
   static void load_pgs(Osd& o) { o.load_pgs(); }
+  static std::set<int64_t> unsplit_pools(Osd& o) { return o.unsplit_pools(); }
   static uint64_t held_entries(Osd& o) { return o.sh_.held.all(); }
   static uint64_t may_hold(Osd& o, spg_t pg) { return o.find_pg(pg)->limit_.entries; }
   // Others were promised all the room (for some 4 s), or it is there again.
@@ -2102,6 +2103,149 @@ TEST_F(RemovalTest, TheOsdStops) {
     co_await r.sleep_for(20ms);
     EXPECT_LE(sent_to(1), before);
     EXPECT_TRUE(kept.expired());
+  });
+}
+
+// ---- a pool whose pg_num grew: nvosd did not split the PG, and it still has its children's objects
+
+class GrownPoolTest : public RemovalTest {
+ protected:
+  // osd.0 has the PG with 200 objects, of which most are its children's since pg_num grew.
+  rt::Task<void> grown() {
+    change_and_apply({0}, 0);
+    create();
+    EXPECT_TRUE(co_await until([&] { return clean(); })) << state();
+    co_await r.sleep_for(20ms);
+    const unsigned was = 1 << pg.pgid.get_split_bits(map->get_pg_num(pg.pool()));
+    store::Txn t;
+    for (int n = 0; n < 200; ++n)
+      t.touch(ghobject_t(hobject_t(object_t("o" + std::to_string(n)), "", CEPH_NOSNAP, pg.ps() + n * 7919 * was, pg.pool(), "")));
+    EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+    change_and_apply({}, 0, [&](OSDMap::Incremental& i) {
+      i.new_pools[pg.pool()] = *map->get_pg_pool(pg.pool());
+      i.new_pools[pg.pool()].set_pg_num(was * 8);
+      i.new_pools[pg.pool()].set_pgp_num(was * 8);
+    });
+    EXPECT_EQ(objects(), 200u);
+  }
+  void delete_pool() {
+    change_and_apply({}, 0, [&](OSDMap::Incremental& i) { i.old_pools.insert(pg.pool()); });
+  }
+  size_t objects() {  // of clients
+    hobject_t next;
+    size_t n = 0;
+    for (auto& o : osd->store().list_range(hobject_t(), hobject_t::get_max(), 100000, &next))
+      n += o.pool == int64_t(pg.pool()) && !o.oid.name.empty();
+    return n;
+  }
+  bool has_collection() { return osd->store().collection_exists(coll_t(pg)); }
+  // osd.1 has the PG now, and osd.0's copy stays, whole. It still tells that the pool grew.
+  rt::Task<void> moves_away() {
+    change_and_apply({1}, 1);
+    co_await is_kept();
+  }
+  rt::Task<void> is_kept() {
+    OsdTest::remove(*osd, pg, 1, now());
+    co_await r.sleep_for(200ms);
+    EXPECT_NE(state().find("Deleting"), std::string::npos) << state();
+    EXPECT_EQ(objects(), 200u);
+    EXPECT_TRUE(has_collection());
+    EXPECT_EQ(OsdTest::unsplit_pools(*osd), std::set<int64_t>{int64_t(pg.pool())});
+  }
+  void starts_again() {  // as Osd::run() does
+    EXPECT_EQ(objects(), 200u);
+    OsdTest::load_pgs(*osd);
+    EXPECT_TRUE(osd->find_pg(pg)) << "not loaded: this tests nothing";
+  }
+  rt::Task<void> is_gone() {
+    EXPECT_TRUE(co_await until([&] { return !osd->find_pg(pg) && objects() == 0; })) << state() << " " << objects();
+    EXPECT_FALSE(has_collection());
+    EXPECT_EQ(OsdTest::unsplit_pools(*osd), std::set<int64_t>());
+  }
+};
+
+TEST_F(GrownPoolTest, IsDeleted) {
+  run([&]() -> rt::Task<void> {
+    co_await grown();
+    delete_pool();
+    EXPECT_TRUE(co_await until([&] { return !osd->find_pg(pg); })) << state();
+    EXPECT_EQ(objects(), 0u);
+    EXPECT_FALSE(has_collection());
+  });
+}
+
+// The PG is another OSD's now, which got only what is still the PG's by the new pg_num. The rest is
+// nowhere else: the copy stays whole, until the pool goes.
+TEST_F(GrownPoolTest, ItsPgMovesAway) {
+  configure = [](OsdConfig& c) { c.removal_pause = 10ms; };
+  run([&]() -> rt::Task<void> {
+    co_await grown();
+    co_await moves_away();
+    delete_pool();
+    co_await is_gone();
+  }, {}, [&]() -> rt::Task<void> {
+    EXPECT_EQ(objects(), 0u);
+    co_return;
+  });
+}
+
+// The OSD with the copy that stays starts anew, is told again to remove it, and keeps it again. (It
+// aborted at each start.)
+TEST_F(GrownPoolTest, ItsPgMovesAwayAndTheOsdStartsAgain) {
+  configure = [](OsdConfig& c) { c.removal_pause = 10ms; };
+  run([&]() -> rt::Task<void> {
+    co_await grown();
+    co_await moves_away();
+  }, {}, [&]() -> rt::Task<void> {
+    starts_again();
+    co_await is_kept();
+    delete_pool();
+    co_await is_gone();
+  });
+}
+
+// The pool is deleted while that OSD is down.
+TEST_F(GrownPoolTest, ItsPgMovesAwayAndThePoolGoesMeanwhile) {
+  configure = [](OsdConfig& c) { c.removal_pause = 10ms; };
+  run([&]() -> rt::Task<void> {
+    co_await grown();
+    co_await moves_away();
+  }, {}, [&]() -> rt::Task<void> {
+    starts_again();  // with the map it had
+    delete_pool();
+    co_await is_gone();
+  });
+}
+
+// The OSD stops while it removes the PG of a grown pool that was deleted: the next start removes the rest.
+TEST_F(GrownPoolTest, TheOsdStopsHalfWay) {
+  size_t left = 0;
+  run([&]() -> rt::Task<void> {
+    co_await grown();
+    delete_pool();
+    EXPECT_TRUE(co_await until([&] { return objects() < 200; }));
+  }, {}, [&]() -> rt::Task<void> {
+    left = objects();  // (a step that was under way when it stopped may have come through)
+    OsdTest::load_pgs(*osd);  // (whether it takes the PG or, as the pool is gone, only its objects)
+    EXPECT_TRUE(co_await until([&] { return !osd->find_pg(pg) && objects() == 0; })) << state() << " " << objects();
+    // (purge_pool() leaves the empty collection, as of any pool.)
+  });
+  EXPECT_GT(left, 0u) << "all gone at once: this tests nothing";
+}
+
+// Or the PG comes back meanwhile: it was being deleted, but no object is gone yet.
+TEST_F(GrownPoolTest, ItsPgComesBack) {
+  configure = [](OsdConfig& c) { c.removal_pause = 10ms; };
+  run([&]() -> rt::Task<void> {
+    co_await grown();
+    change_and_apply({1}, 1);
+    OsdTest::remove(*osd, pg, 1, now());
+    co_await r.sleep_for(50ms);
+    EXPECT_NE(state().find("Deleting"), std::string::npos) << state();
+    change_and_apply({0}, 0);
+    co_await r.sleep_for(50ms);
+    EXPECT_EQ(state().find("Delet"), std::string::npos) << state();
+    EXPECT_EQ(objects(), 200u);
   });
 }
 

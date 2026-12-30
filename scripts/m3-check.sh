@@ -8,12 +8,17 @@
 # RBD snapshots (snapshot reads, diff, rollback, protect/clone/flatten, trim),
 # pool snapshots (reads at a snap, delete with clones, rollback, trim).
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 POOL=${1:-nvrbd}
 SNAPPOOL=${2:-nvsnap}
 R() { timeout 300 podman exec nvosd-mon "$@"; }
 ok() { echo "ok   $*"; }
 fail() { echo "FAIL $*"; exit 1; }
 
+for p in "$POOL" "$SNAPPOOL"; do  # (nvosd cannot follow a change of pg_num: ops would hang, #15)
+  m=$(R ceph osd pool get "$p" pg_autoscale_mode) || fail "no pool $p"
+  [[ $m != *": on"* ]] || fail "the autoscaler of pool $p is on: ceph osd pool set $p pg_autoscale_mode off"
+done
 R rbd pool init "$POOL" || fail "rbd pool init"
 R rbd rm "$POOL/m3img" >/dev/null 2>&1 || true
 R rbd create "$POOL/m3img" --size 256M || fail "rbd create"
