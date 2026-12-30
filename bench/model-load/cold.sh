@@ -18,8 +18,8 @@ import json,sys; s=sys.stdin.read(); j=json.loads(s[s.index("{"):])["jobs"][0]["
 f,u,y,r=(int(y)-int(x) for x,y in zip(sys.argv[5].split(),sys.argv[6].split()))
 print("C", json.dumps({"cache":sys.argv[1],"pass":sys.argv[2],"depth":int(sys.argv[3]),"run":int(sys.argv[4]),"GBps":round(j["bw_bytes"]/1e9,3),"faults_per_GB":round(f/g),"user_s_per_GB":round(u/100/g,3),"system_s_per_GB":round(y/100/g,3),"from_drive":round(r/1e9/g,3),"peak_rss_mib":int(sys.argv[7])//1024}))' \
     $cache $1 $2 $r "$a" "$b" $(awk '/^VmHWM/ {print $2}' /proc/$p/status) <$B/fio.json >$B/cold.line && tee -a $B/cold.out <$B/cold.line; }
-D=(${THREADS:-1 8 32}) caches=(on off); : >$B/cold.out
-for r in $(seq ${RUNS:-3}); do for d in "${D[@]}"; do for cache in "${caches[@]}"; do
+depths=(${THREADS:-1 8 32}) caches=(on off); : >$B/cold.out
+for r in $(seq ${RUNS:-3}); do for d in "${depths[@]}"; do for cache in "${caches[@]}"; do
   OSDARGS=; [[ $cache == on ]] || OSDARGS="--cache-mb 0"
   { restart && p=$(osd_pid) && pass first $d $z && pass full $d $z && { [[ $cache == off ]] || { pass warm $d $h && pass hit $d $h; }; }; } || { ok=1; say "FAILED: cache $cache, $d at once, run $r"; }
 done; done; caches=(${caches[1]} ${caches[0]}); done   # (not in a pipe: a signal would wait for its end)
