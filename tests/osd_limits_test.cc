@@ -49,6 +49,27 @@ class Conf {  // options for one test
 
 WriteLimits limits() { return WriteLimits(g_ctx->_conf); }
 
+// The longest message that is read: what it counts for, but always every write that is allowed.
+TEST(WriteLimits, LongestMessage) {
+  const uint64_t any = 0, write = 90 * kMiB;
+  EXPECT_EQ(longest_message(limits().message, 500'000'000), 250'000'000u);  // as it comes
+  EXPECT_EQ(longest_message(write, 0), 256 * kMiB);                        // no cap
+  EXPECT_EQ(longest_message(write, 1), 106 * kMiB);
+  EXPECT_EQ(longest_message(write, 2 * 106 * kMiB), 106 * kMiB);
+  EXPECT_EQ(longest_message(write, 2 * 106 * kMiB + 2), 106 * kMiB + 1);
+  EXPECT_EQ(longest_message(write, UINT64_MAX), UINT64_MAX / 2);
+  EXPECT_EQ(longest_message(1000 * kMiB, 0), 1016 * kMiB);
+  EXPECT_EQ(longest_message(any, 500'000'000), any);
+  EXPECT_EQ(longest_message(any, 0), any);
+  EXPECT_EQ(longest_message(UINT64_MAX, 1000), UINT64_MAX);
+  for (const char* v : {"4", "90", "1000000"}) {  // (4 is the least it can be)
+    Conf c("osd_max_write_size", v);
+    const uint64_t w = limits().message, l = longest_message(w, 1000);
+    EXPECT_EQ(w, std::stoull(v) * kMiB);
+    EXPECT_EQ(l, w + 16 * kMiB) << v;
+  }
+}
+
 TEST(WriteLimits, Extents) {
   const uint64_t max = 128 * kMiB;  // osd_max_object_size's default
   const auto l = limits();
