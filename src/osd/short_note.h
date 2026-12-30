@@ -8,6 +8,7 @@
 // whose log has changed since (an older build, which does not know the note, wrote it).
 #pragma once
 
+#include <map>
 #include <string>
 
 #include "osd/osd_types.h"
@@ -64,7 +65,6 @@ inline rt::Task<int> note_short(store::Store& s, spg_t pg, LogNeed need) {
   encode(need.bytes_in_several, b);  // (from here on: since #213)
   encode(need.old.all, b);
   encode(need.old.stay, b);
-  encode(need.retry_from, b);
   store::Txn t;
   t.omap_setkeys(short_note_oid(), {{stringify(pg), std::move(b)}});
   co_return co_await s.commit(std::move(t));
@@ -80,10 +80,9 @@ inline rt::Task<int> note_short(store::Store& s, spg_t pg, LogNeed need) {
 struct NotedNeed : store::Need {
   store::Need in_several, step;
   uint64_t largest_log = 0;  // of those that go in several, Txn::record_bound()
-  uint64_t retry_from = 0;   // LogNeed::retry_from
+  std::map<spg_t, LogNeed> logs;  // each
   // The logs are tried in both ways, so either will do. What has_room() keeps back is free besides.
   bool fits(const store::Store& s) const {
-    if (free_room(s) < retry_from) return false;
     if (largest_log <= s.max_record() && s.has_room(*this)) return true;  // (else no log record takes it)
     return s.has_room(in_several) && s.has_room(step);
   }
@@ -123,6 +122,9 @@ inline store::Need step_need(const LogNeed& n, uint64_t* bytes) {
     return *bytes >= n.bytes_in_several ? x : std::min(x, uint64_t(2.0 * double(x) * double(*bytes) / double(n.bytes_in_several)) + 1);
   };
   store::Need s = n;
+  // (`keys` are the leaves of the old omap that the log changes. This goes into a new one, in the
+  // order of its keys: into the last leaf, and those that come after it.)
+  s.keys = std::min<uint64_t>(n.keys, 8);
   s.pairs = part(n.pairs);
   s.large = part(n.large);
   s.longs = part(n.longs);
@@ -145,8 +147,8 @@ inline rt::Task<std::optional<NotedNeed>> noted_short(store::Store& s, std::stri
     uint64_t small = 0, before = 0;  // of the small logs; there before the largest step of a large one, besides `adds`
     for (auto& [pg, b] : s.omap_all(*on)) {
       LogNeed n;
+      spg_t id;
       try {
-        spg_t id;
         std::pair<eversion_t, eversion_t> log;
         auto p = b.cbegin();
         decode(log.first, p);
@@ -171,7 +173,6 @@ inline rt::Task<std::optional<NotedNeed>> noted_short(store::Store& s, std::stri
           decode(n.bytes_in_several, p);
           decode(n.old.all, p);
           decode(n.old.stay, p);
-          decode(n.retry_from, p);
         } else if (log_bytes(n) >= kLargeLog) {
           // An older build did not say what old keys stay. If they are many the OSD can boot too
           // early, once: it stops again, and notes them.
@@ -183,6 +184,7 @@ inline rt::Task<std::optional<NotedNeed>> noted_short(store::Store& s, std::stri
       after_others |= all.has_value();
       if (!all) all.emplace();
       if (pgs) *pgs += (pgs->empty() ? "" : ", ") + pg;
+      all->logs.emplace(id, n);
       add_need(&*all, n);
       if (n.bytes_in_several) {
         const LogTakes t(n.bytes_in_several, n.old);
@@ -198,7 +200,6 @@ inline rt::Task<std::optional<NotedNeed>> noted_short(store::Store& s, std::stri
         small += store::kOmapTakes * log_bytes(n);
         max_need(&all->step, n);
       }
-      all->retry_from = std::max(all->retry_from, n.retry_from);
     }
     if (!all) return;
     // Once there are long keys in the index, the bound has those of a transaction twice

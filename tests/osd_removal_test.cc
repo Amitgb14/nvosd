@@ -3601,6 +3601,60 @@ TEST_P(NotedShortTest, BootsOnceThereIsRoom) {
   });
 }
 
+// The OSD booted, as there was room by the note, and the log is refused all the same: the next note
+// asks for more than that one. But not if the log went in, and it is a later one that has no room.
+class ShortAgainTest : public LogRoomTest, public ::testing::WithParamInterface<bool> {};
+INSTANTIATE_TEST_SUITE_P(OneWentIn, ShortAgainTest, ::testing::Bool());
+TEST_P(ShortAgainTest, AsksForMore) {
+  g_ctx->_conf.set_val_or_die("osd_mon_shutdown_timeout", "0.2");
+  store_size = 256 << 20;
+  int stops = 0;
+  configure = [&](OsdConfig& c) {
+    c.log_wait = 700ms;
+    c.on_stop_short = [&] { ++stops; };
+  };
+  const uint64_t was = 20 << 20;  // (more than the log has)
+  run([&]() -> rt::Task<void> {
+    EXPECT_TRUE(OsdTest::is_short(*osd));
+    OsdTest::room_loop(*osd);
+    EXPECT_TRUE(co_await until([&] { return !OsdTest::is_short(*osd); }));
+    change_and_apply({1, 0}, 1);
+    log_from_primary(50);  // (a small one going in says nothing)
+    EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 50; })) << state();
+    if (GetParam()) {
+      change_and_apply({1}, 1);
+      change_and_apply({1, 0}, 1);
+      log_from_primary(1100);
+      EXPECT_TRUE(co_await until([&] { return entries_on_disk() == 1100; })) << entries_on_disk() << " " << state();
+    }
+    co_await fill();
+    change_and_apply({1}, 1);
+    change_and_apply({1, 0}, 1);
+    log_from_primary(1000);
+    EXPECT_TRUE(co_await until([&] { return stops == 1; })) << state();
+    const auto noted = co_await noted_short(osd->store());
+    EXPECT_TRUE(noted);
+    if (!noted) co_return;
+    EXPECT_EQ(noted->logs.count(pg), 1u);
+    if (!noted->logs.count(pg)) co_return;
+    const LogNeed& now = noted->logs.at(pg);
+    EXPECT_GE(now.bytes_in_several, 1u << 20) << "this tests nothing";
+    if (GetParam()) EXPECT_LT(now.bytes_in_several, was);
+    else EXPECT_GT(now.bytes_in_several, was);
+  }, [&](store::Store& s) -> rt::Task<void> {
+    ceph::bufferlist b;
+    encode(pg_info_t(pg), b);
+    store::Txn t;
+    t.omap_setkeys(ghobject_t(pg.make_pgmeta_oid()), {{std::string(info_key), b}});
+    EXPECT_EQ(co_await s.commit(std::move(t)), 0);
+    store::Need need;
+    need.keys = 100;
+    need.bytes = was;
+    EXPECT_EQ(co_await note_short(s, pg, {need, was, {}}), 0);
+  });
+  EXPECT_EQ(stops, 1);
+}
+
 }  // namespace
 }  // namespace nvosd::osd
 

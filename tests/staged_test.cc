@@ -3094,6 +3094,7 @@ struct FitsCase {
   uint64_t store_mib = 256;
   bool tight = true;  // small steps, see StagedCommit::run() (false: there must be none)
   size_t names = 2048;
+  bool same_keys = false;  // the old log has the same keys: all of them are written again
 };
 class NoteFitsTest : public LogWaitTest, public ::testing::WithParamInterface<FitsCase> {};
 INSTANTIATE_TEST_SUITE_P(Logs, NoteFitsTest,
@@ -3114,7 +3115,8 @@ INSTANTIATE_TEST_SUITE_P(Logs, NoteFitsTest,
                                            FitsCase{"TwoOf2MiB", 2, 0, 0, true, 2048},
                                            // No record of the store's log takes it. In one transaction it
                                            // would need less than in several, with the old keys.
-                                           FitsCase{"NotInOneRecord", 1, 20000, 10000, true, 0, 256, true, 60}),
+                                           FitsCase{"NotInOneRecord", 1, 20000, 10000, true, 0, 256, true, 60},
+                                           FitsCase{"OldLogOfTheSameKeys", 1, 3500, 0, true, 0, 256, true, 2048, true}),
                          [](auto& i) { return std::string(i.param.name); });
 TEST_P(NoteFitsTest, AndThenTheyGoIn) {
   const FitsCase k = GetParam();
@@ -3132,6 +3134,10 @@ TEST_P(NoteFitsTest, AndThenTheyGoIn) {
   run([&]() -> rt::Task<void> {
     auto s = co_await make(k.store_mib << 20);
     for (auto& pg : pgs) {
+      if (k.same_keys) {
+        const ghobject_t meta = pg.make_pgmeta_oid();
+        EXPECT_EQ(co_await store::commit_staged(*s, log_txn(entries, 0, entries, info_of(10), 1000, meta), Staged{meta, kGuard}), 0);
+      }
       EXPECT_EQ(co_await s->commit(info_txn(pg, 10)), 0);
       for (int i = 0; i < k.old_pairs; i += 200) {
         std::map<std::string, ceph::bufferlist> kv;
@@ -3163,6 +3169,10 @@ TEST_P(NoteFitsTest, AndThenTheyGoIn) {
     auto noted = co_await osd::noted_short(*s);
     EXPECT_TRUE(noted);
     if (!noted) co_return;
+    if (k.same_keys) {
+      EXPECT_GT(noted->keys, 1000u) << "this tests nothing";
+      EXPECT_LE(noted->step.keys, 8u) << "a step does not change the old leaves";
+    }
     EXPECT_FALSE(noted->fits(*s));
     int gone = 0;
     while (!noted->fits(*s) && gone < n) {
@@ -3293,6 +3303,49 @@ TEST_F(LogWaitTest, WhatNotedLogsNeedInSeveral) {
   });
 }
 
+// Two logs begin at once with room for one. The one that has to wait is noted with what it needs, not
+// with the room that the other one took: once there is so much again, the OSD boots, and it goes in.
+TEST_F(LogWaitTest, TheNoteOfALogBehindAnother) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    for (auto& pg : {kPg, other}) EXPECT_EQ(co_await s->commit(info_txn(pg, 10)), 0);
+    auto log_of = [&](const spg_t& pg) { return log_txn(7200, 0, 7200, "new", 1000, pg.make_pgmeta_oid()); };
+    const uint64_t bytes = log_of(kPg).record_bound();
+    const int n = co_await fill(*s, 15 * bytes / 4);  // (what both had free as they began never comes back)
+    Result a, b;
+    {
+      osd::PgCommits c;
+      wait.limit = ms(1500);
+      start(c, *s, kPg, 'a', log_of(kPg), true, &a);
+      start(c, *s, other, 'b', log_of(other), true, &b);
+      co_await until([&] { return b.r != 1; });
+      EXPECT_EQ(a.r, 0) << "this tests something else";
+      EXPECT_EQ(b.r, -ENOSPC) << "this tests nothing";
+      EXPECT_TRUE(need);
+      if (!need) co_return;
+      EXPECT_EQ(co_await osd::note_short(*s, other, *need), 0);
+    }
+    EXPECT_GE(co_await store::recover_staged(*s), 0);  // (as the next start does)
+    const auto noted = co_await osd::noted_short(*s);
+    EXPECT_TRUE(noted);
+    if (!noted) co_return;
+    EXPECT_FALSE(noted->fits(*s));
+    for (int gone = 0; gone < n && !(s->has_room(noted->in_several) && s->has_room(noted->step)); ++gone) {
+      co_await unfill(*s, gone, gone + 1);
+      if (gone % 4 == 3) co_await s->checkpoint();
+    }
+    co_await s->checkpoint();
+    EXPECT_TRUE(s->has_room(noted->in_several) && s->has_room(noted->step)) << "this tests nothing: " << (room(*s) >> 20);
+    EXPECT_TRUE(noted->fits(*s)) << "stays down with " << (room(*s) >> 20) << " MiB free, for a log of " << (bytes >> 20);
+    osd::PgCommits c;
+    b = {};
+    start(c, *s, other, 'b', log_of(other), true, &b);
+    co_await all_done();
+    EXPECT_EQ(b.r, 0);
+    co_await s->close();
+  });
+}
+
 // Many logs just below 1 MiB with long names: each is a transaction of its own, so the bounds for
 // one are not all needed at once. Together they are more than the store has.
 TEST_F(LogWaitTest, ManySmallNotedLogsGoIn) {
@@ -3331,38 +3384,39 @@ TEST_F(LogWaitTest, ManySmallNotedLogsGoIn) {
   });
 }
 
-// Should the reckoning be wrong all the same, the OSD does not boot and stop without end: where a
-// log was refused, it is not tried again before there is a good part of it more room.
+// Should the reckoning be too low all the same, the OSD does not boot and stop without end: each time
+// that it booted by the note and the log was refused, the next one asks for more of all of it.
 TEST_F(LogWaitTest, WhatWasRefusedNeedsMoreRoom) {
-  wait.limit = ms(300);
   run([&]() -> rt::Task<void> {
     auto s = co_await make(256 << 20);
     EXPECT_EQ(co_await s->commit(info_txn(kPg, 10)), 0);
-    const int n = co_await fill(*s, 12 << 20);
-    EXPECT_GT(n, 20);
-    Txn log = log_txn(2000, 0, 2000, "new", 1000);
-    const uint64_t bytes = log.record_bound();
-    osd::PgCommits c;
-    Result a;
-    start(c, *s, kPg, 'a', std::move(log), true, &a);
-    co_await until([&] { return a.r != 1; });
-    EXPECT_EQ(a.r, -ENOSPC) << "this tests nothing";
-    EXPECT_TRUE(need);
-    if (!need) co_return;
-    // (As the next start does.)
-    EXPECT_GE(co_await store::recover_staged(*s), 0);
-    co_await s->checkpoint();
-    co_await s->checkpoint();
-    // A reckoning that says it needs nothing.
-    EXPECT_EQ(co_await osd::note_short(*s, kPg, {store::Need(), 0, {}, need->retry_from}), 0);
-    const auto noted = co_await osd::noted_short(*s);
-    EXPECT_TRUE(noted);
-    if (!noted) co_return;
-    EXPECT_FALSE(noted->fits(*s)) << "boots, and is refused again: " << osd::free_room(*s) << " free, from " << need->retry_from;
-    co_await unfill(*s, 0, 1 + int(bytes / 8 >> 20) + 2);
-    co_await s->checkpoint();
-    co_await s->checkpoint();
-    EXPECT_TRUE(noted->fits(*s)) << osd::free_room(*s) << " free, from " << need->retry_from;
+    for (const bool large : {false, true}) {
+      store::Need whole;
+      whole.keys = 5;
+      whole.bytes = 900 << 10;
+      const osd::LogNeed first(whole, large ? 2 << 20 : 0);
+      osd::LogNeed now = first;
+      int boots = 0;
+      std::optional<osd::NotedNeed> noted;
+      for (; boots < 100; ++boots) {
+        EXPECT_EQ(co_await osd::note_short(*s, kPg, now), 0);
+        noted = co_await osd::noted_short(*s);
+        EXPECT_TRUE(noted);
+        if (!noted) co_return;
+        EXPECT_EQ(noted->logs.size(), 1u);
+        if (!noted->fits(*s)) break;
+        now = first;  // (the log is the same)
+        now.more_than(noted->logs.at(kPg));
+      }
+      EXPECT_GT(boots, 1);
+      EXPECT_LT(boots, 60) << "an eighth more each time: from 1 MiB to all of the store";
+      // A smaller log than was noted needs no less; a larger one goes by its own size.
+      osd::LogNeed larger(whole, large ? 1 << 30 : 0);
+      larger.bytes = 1 << 30;
+      larger.more_than(noted->logs.at(kPg));
+      EXPECT_EQ(larger.bytes, (uint64_t(1) << 30) / 8 * 9 + 4096);
+      EXPECT_EQ(larger.bytes_in_several, large ? larger.bytes : 0);
+    }
     co_await s->close();
   });
 }

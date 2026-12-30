@@ -1834,6 +1834,7 @@ rt::Task<void> Osd::stop_short(spg_t pgid, std::optional<LogNeed> need) {
                    ": this OSD stops, so that the PG's others go on without it" +
                    (need ? ". It does not boot again before there is room\n" : ". The next start goes on with that\n") << std::flush;
   int r = 0;
+  if (auto it = had_room_.find(pgid); need && it != had_room_.end()) need->more_than(it->second);
   if (need) r = co_await note_short(*store_, pgid, *need);
   if (r < 0)
     std::cerr << "pg " + stringify(pgid) + ": cannot note that in the store: " + cpp_strerror(r) + "\n" << std::flush;
@@ -1907,7 +1908,7 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
   const bool large = bound > store_->max_record(), log = is_log(bound, peering);
   if (large) job->bytes = bound;
   const bool removal = txn.only_removes() && pg.ps().is_deleting();
-  auto commit = [this, pgid, large, log, removal, meta = pg.pgmeta_oid(), job]() -> rt::Task<void> {
+  auto commit = [this, pgid, bound, large, log, removal, meta = pg.pgmeta_oid(), job]() -> rt::Task<void> {
     auto t0 = ceph::mono_clock::now();
     int r;
     if (large || log) {
@@ -1929,6 +1930,7 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
       } else {
         r = co_await pg_commits_.commit_large(*store_, pgid, std::move(job->txn), how);
       }
+      if (r == 0 && log && bound >= kLargeLog) had_room_.erase(pgid);  // it is in: a later one goes by its own size
       if (r == 0 && several) std::cout << "pg " + stringify(pgid) + ": the PG log in several transactions: done\n" << std::flush;
     } else if (removal) {
       r = co_await remove_from_full(pgid, std::move(job->txn));
@@ -1966,6 +1968,7 @@ rt::Task<void> Osd::room_loop() {
     if (!stopping_) need = co_await noted_short(*store_, &now);
   }
   if (stopping_) co_return;
+  if (need) had_room_ = std::move(need->logs);
   if (store_->lookup(short_note_oid()))
     if (int r = co_await forget_short(*store_); r < 0 && r != -ESHUTDOWN)
       std::cerr << "cannot remove the note that there was no room: " + cpp_strerror(r) + "\n" << std::flush;
