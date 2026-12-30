@@ -631,6 +631,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
         po.recovery_progress.first = true;
         m->set_pulls({po});
         auto req = replies_.request({ReplyKind::kPull, from.osd, oid}, m->min_epoch);
+        late_asked_.asking(oid, from);
         osd->send_to_osd(from.osd, m);
         const bool late = !ps_.get_missing_loc().get_locations(oid).count(from);
         auto reply = co_await req.reply();
