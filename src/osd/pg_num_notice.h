@@ -40,7 +40,8 @@ inline std::optional<PoolNotice::Text> pg_num_text(const std::string& name, cons
                                 "back does not help. Do not move its PGs" + (fixed ? "" : "; to keep it as it is: " + fix)};
   // The monitors take no change now, of the manager neither. It lowers pgp_num before it merges, and
   // raises it again in steps: a flag that came before the last one keeps PGs together on few OSDs.
-  if (const unsigned at = pool.get_pgp_num(), to = pool.get_pgp_num_target(); fixed && at != to)
+  // Not while pg_num has a way to go, too: without the flag the manager would change that.
+  if (const unsigned at = pool.get_pgp_num(), to = pool.get_pgp_num_target(); fixed && target == now && at != to)
     return PoolNotice::Text{"pgp " + std::to_string(at) + " " + std::to_string(to),
                             "pgp_num of pool '" + name + "' is " + std::to_string(at) + " and was to be " + std::to_string(to) +
                                 ", but nopgchange stops the manager: its PGs are not spread as they should be. To end this: " +

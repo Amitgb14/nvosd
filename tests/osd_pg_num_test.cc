@@ -116,6 +116,27 @@ TEST_F(PgNumTest, PgpNumStaysBehind) {
   EXPECT_EQ(look(n, 0), "0/1 warns");
 }
 
+// The flag also holds a pg_num that is not at its target, and pgp_num's target went with that one: nobody is
+// told to take the flag away, as the manager would then go on.
+TEST_F(PgNumTest, TheFlagHoldsAnOpenTarget) {
+  for (const unsigned target : {4u, 7u, 9u, 16u, 2048u}) {
+    pgs(8);
+    PgNumNotice n;
+    look(n, 0);
+    pool([&](pg_pool_t& p) { p.set_pg_num_target(target); p.set_pgp_num_target(target); });
+    EXPECT_EQ(look(n, 0), "0/1 warns") << target;
+    EXPECT_FALSE(says("nopgchange false")) << last.health;
+    for (const unsigned pgp : {8u, 6u}) {  // (6: on its way down when the flag came)
+      pool([&](pg_pool_t& p) { p.set_pgp_num(pgp); p.set_flag(pg_pool_t::FLAG_NOPGCHANGE); });
+      EXPECT_EQ(look(n, 0), "0/0") << target << " " << pgp << ": " << last.health;
+    }
+    // As a pool is made with more PGs than the monitors start one with, and the flag from the default.
+    PgNumNotice later;
+    EXPECT_EQ(look(later, 0), "0/0") << target << ": " << last.health;
+    pool([](pg_pool_t& p) { p.unset_flag(pg_pool_t::FLAG_NOPGCHANGE); });
+  }
+}
+
 TEST_F(PgNumTest, Growing) {
   PgNumNotice n;
   look(n, 0);
