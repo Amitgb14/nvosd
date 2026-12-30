@@ -173,8 +173,8 @@ write. It was not tried here.
 ## What nvosd itself loses time on
 
 - **Fresh memory** (#174). After a start, each read's buffer stays in the data cache, so the next read needs new memory,
-  which the kernel zeroes. The first read of the image gave 4.16 GB/s, the second 4.78 (one run). Shown, by hand: with the cache
-  off, 4,500 to 7,600 page faults for each core instead of 122,000 to 161,000. Not known well: how much speed that costs.
+  which the kernel zeroes. The first read of the image gave 4.16 GB/s, the second 4.78 (one run). Measured since
+  (`cold-reads.md`): 0.2 to 0.4 s, once after each start of an OSD, until its cache is full. Not worth a fix.
 - **Polling**: CPU, not time (above).
 - **librbd with 1 and 32 reads at once**, 9 to 12 % behind BlueStore, and **CephFS with 32**, 5 to 9 %
   (#181). For librbd with 32, trials on a busy machine point to the core that has the client's connection. With 1 the cause is
