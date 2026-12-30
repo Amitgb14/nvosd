@@ -15,6 +15,7 @@
 #include "osd/full_state.h"
 #include "osd/osd.h"
 #include "osd/log_handler.h"
+#include "osd/pg_num_notice.h"
 #include "osd/prior_version.h"
 #include "osd/strays.h"
 #include "store/ceph_txn.h"
@@ -243,6 +244,8 @@ void PG::advance_map(OSDMapRef next, PeeringCtx& ctx) {
   // PG::on_new_interval / advance of new_purged_snaps.
   const auto& np = next->get_new_purged_snaps();
   if (auto j = np.find(pgid_.pool()); j != np.end()) {
+    ++snaps_pruned_;
+    purged_snaps_.reset();
     interval_set<snapid_t> rm;
     for (auto k = j->second.begin(); k != j->second.end(); ++k) rm.insert(k.get_start(), k.get_len());
     interval_set<snapid_t> have;
@@ -506,6 +509,7 @@ void PG::on_change(ObjectStore::Transaction&) {
   written_bytes_.clear();
   late_asked_.clear();
   reverts_.clear();
+  forget_purged();
   late_.clear();
   if (!ps_.is_primary()) {
     resent_.clear();
@@ -570,6 +574,19 @@ std::pair<ghobject_t, bool> PG::do_delete_work(ObjectStore::Transaction& t, ghob
   const auto& pool = ps_.get_pgpool().info;
   hobject_t start = next.hobj.is_min() ? pgid_.pgid.get_hobj_start() : next.hobj;
   hobject_t end = pg_objects_end(pgid_.pgid, pool.get_pg_num());
+  if (const int bits = osd_.store().collection_bits(coll_t(pgid_)); is_unsplit(pgid_.pgid, bits, pool.get_pg_num())) {
+    // It has its children's objects, too (#15). While there is the pool, they are nowhere else:
+    // who has the PG now got only those that are the PG's by the new pg_num.
+    if (osd_.has_pool(pgid_.pool())) {
+      if (!std::exchange(said_kept_, true))
+        std::cerr << "pg " + stringify(pgid_) + ": our copy stays: pg_num grew, and it has objects that no other OSD has\n";
+      const epoch_t e = get_osdmap_epoch();
+      osd_.queue_pg_event(pgid_, std::make_shared<PGPeeringEvent>(e, e, PeeringState::DeleteSome()),
+                          std::chrono::duration<float>(osd_.removal_pause()).count());
+      return {ghobject_t(), true};
+    }
+    end = pg_objects_end(pgid_.pgid, 1u << bits);
+  }
   const uint32_t batch = std::clamp<uint32_t>(osd_.cct()->_conf->osd_target_transaction_size, 1, kMaxRemovals);
   hobject_t after;
   auto objs = osd_.store().list_range(start, end, batch + 1, &after);
