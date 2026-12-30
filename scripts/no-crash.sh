@@ -5,11 +5,16 @@
 # EXPECTED: a pattern (grep -E) of messages with which an OSD may end itself here; '' for none. The
 # check scripts call it by themselves:
 #   [[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
+#   scripts/no-crash.sh --put-away ID [MEANT]
+# Removes osd.ID's log, before a new start or because the check wants an empty one, and keeps the crashes in it
+# for the end; not those with the message MEANT, for an OSD that has just ended itself as the step wants it.
 set -uo pipefail
 B=$(cd "$(dirname "$0")/.." && pwd)/build
+put_away=
+[[ ${1:-} != --put-away ]] || { put_away=osd$2; set -- "${3:-}"; }
 expected=$1
 shift
-export CRASH='ceph_abort_msg\(|FAILED ceph_assert|\*\*\* Caught signal|terminate called|Segmentation fault|AddressSanitizer'
+CRASH='ceph_abort_msg\(|FAILED ceph_assert|\*\*\* Caught signal|terminate called|Segmentation fault|AddressSanitizer'
 # The crashes in the log of one OSD, "osdN: message" a line, after a line that says that a log begins.
 in_log() { grep -aE "$CRASH" "$B/$1.log" | sed -e "1i $1: (a log)" -e "s/^/$1: /"; }
 # Without those that are meant. Each abort writes its message, and then Ceph's signal handler "*** Caught signal
@@ -22,6 +27,13 @@ unmeant() {
     !/Caught signal/ { meant[$1] = 0 }
     { print }'
 }
+if [[ $put_away ]]; then
+  [[ -f $B/$put_away.log ]] || exit 0
+  # (The first line again: unmeant() takes it out.)
+  in_log "$put_away" | unmeant | sed "1i $put_away: (a log)" >>"$B/osd-crashes.log"
+  rm -f "$B/$put_away.log"
+  exit
+fi
 # All crashes in the logs. (test-cluster.sh keeps those of a log that a new start writes over, in osd-crashes.log.)
 crashes() {
   local f

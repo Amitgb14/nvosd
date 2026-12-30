@@ -620,6 +620,22 @@ t_no_crash() {
   expect 1 "an abort without a message, a start after one that is meant"
   nc 'true & wait $!; echo $! >build/osd0.pid'; expect 1 "an OSD that is gone"; says "not running any more: osd0"
 }
+t_no_crash_put_away() {  # a log that the check takes away: its crashes still count, but for one that this step wants
+  nc_setup
+  local a='aborts() { local i; for i in 1 2; do echo "osd.cc: 9: ceph_abort_msg(\"$2\")"; echo "*** Caught signal (Aborted) **"; done >>"build/$1.log"; }; away() { scripts/no-crash.sh --put-away "$@" || exit 9; }; '
+  nc "$a aborts osd1 full; away 1 full; [[ ! -e build/osd1.log ]]"; expect 0 "meant in this step"
+  nc "$a aborts osd1 full; away 1"; expect 1 "not said to be meant"; says "osd1: .*full"
+  nc "$a aborts osd1 full; away 1 other"; expect 1 "another is meant"
+  nc "$a aborts osd1 full; aborts osd2 full; away 1 full"; expect 1 "the same of another OSD"; says "osd2: "
+  ! grep -q "osd1: " "$ST/out" || no "it names the OSD whose abort is meant"
+  nc "$a aborts osd1 full; away 1 full; aborts osd1 full"; expect 1 "the same again later"
+  nc "$a aborts osd1 full; echo '*** Caught signal (Segmentation fault) **' >>build/osd1.log; away 1 full"; expect 1 "another crash in the same log"
+  nc "$a away 1 full; : >build/osd1.log; away 1; away 1"; expect 0 "no log, an empty one"
+  EXPECTED=full nc "$a aborts osd1 full; away 1"; expect 0 "meant in the whole check"
+}
+t_no_logs_taken_away() {  # by a check itself: a crash in them would not count
+  ! grep -nE '(rm|mv) [^#]*build/osd[^ ]*\.log' "$SCRIPTS"/*-check.sh || no "use no-crash.sh --put-away"
+}
 t_no_crash_stopped() {  # to the guard alone, and as from timeout: to it, then to its group. The check cleans up, once.
   nc_setup; echo 'touch "$ST/started"; /usr/bin/sleep 20; exit 0' >"$ST/does"
   local sig how pid t0
