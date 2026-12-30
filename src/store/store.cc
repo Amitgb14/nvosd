@@ -2940,6 +2940,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // What is behind a record that is not whole says nothing: it may be of any age.
   uint64_t safe_below = 0;  // records with a lower number
   uint64_t log_ends = 0;    // the number of the first that is not whole
+  bool torn_there = false;  // `torn` of that one
   rt::Task<void> find_safe() {
     uint64_t v = head_v, lsn = next_lsn;
     for (uint32_t tries = 0; tries <= opts.read_retries && v - tail_v < sb.log_size;) {
@@ -2954,6 +2955,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       ++lsn;
     }
     log_ends = lsn;
+    torn_there = torn;
   }
 
   // Blocks a replayed record wrote that had been in use before: by an object that a record
@@ -2996,8 +2998,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   rt::Task<Behind> look_behind(uint64_t v, uint64_t lsn) {
     Behind b;
     const uint64_t end = tail_v + sb.log_size;
-    constexpr uint64_t kPiece = 1 << 20;
-    rt::AlignedBuf buf(kPiece, rt::AlignedBuf::Uninit{});
+    const uint64_t piece = std::min(kLookOn, sb.log_size);  // at once: each mount does this, and a disk may be slow
+    rt::AlignedBuf buf(piece, rt::AlignedBuf::Uninit{});
     uint64_t have = 0, have_n = 0;  // what of the log is in buf
     bool lap = false;               // looked at where the log starts again, since the last one found
     uint64_t want = lsn, at = v;    // the number behind the last whole header, and its place
@@ -3005,7 +3007,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       const uint64_t lap_end = (v / sb.log_size + 1) * sb.log_size;
       if (v < have || v >= have + have_n) {
         have = v;
-        have_n = std::min({kPiece, lap_end - v, end - v});
+        have_n = std::min({piece, lap_end - v, end - v});
         if (co_await pread_all(buf.data(), have_n, phys(v)) < 0) std::memset(buf.data(), 0, have_n);
       }
       RecHdr h;
@@ -3036,7 +3038,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     co_return b;
   }
   rt::Task<void> note_log_end() {
-    const bool there = next_lsn < log_ends, itself = torn;
+    const bool there = next_lsn < log_ends, itself = torn_there;
     const Behind b = co_await look_behind(head_v, next_lsn);
     const uint64_t safe = std::max(b.safe, safe_below);
     const bool was_safe = safe > next_lsn;
@@ -5341,8 +5343,10 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
     }
   // What ends the log is a record that is not whole, however often it is read:
   // those after a read that failed once were acknowledged too.
+  // (Where the first walk found the end it has read so often already: not again, on a slow disk
+  // each read counts.)
   co_await m.find_safe();
-  for (uint32_t tries = 0; tries <= opts.read_retries;) {
+  for (uint32_t tries = 0; m.next_lsn < m.log_ends && tries <= opts.read_retries;) {
     if (co_await m.replay_one()) tries = 0;
     else ++tries;
   }
