@@ -92,6 +92,7 @@ auth_client_required = cephx
 auth_allow_insecure_global_id_reclaim = false
 osd_pool_default_size = 1
 osd_pool_default_min_size = 1
+osd_pool_default_pg_autoscale_mode = off
 mon_allow_pool_size_one = true
 mon_warn_on_pool_no_redundancy = false
 osd_crush_chooseleaf_type = 0
@@ -214,7 +215,11 @@ nvosd_start() {
   if [[ -f $pidf ]] && kill -0 "$(cat "$pidf")" 2>/dev/null; then
     echo "osd.$id already running (pid $(cat "$pidf"))" >&2; return 1
   fi
-  nohup "${NVOSD_OSD:-$root/build/nvosd/tools/osd/nvosd-osd}" --osd-data "$D/osd/$id" -c "$D/etc/ceph.conf" "$@" \
+  # This start writes a new log: what a crash left in the old one is kept (no-crash.sh).
+  "$root/scripts/no-crash.sh" --put-away "$id"
+  # In a session of its own: a stop signal to the script that starts it (no-crash.sh, timeout, a terminal) goes to
+  # that one's process group, and must not stop the OSD. (No job control here, so setsid keeps the pid.)
+  setsid nohup "${NVOSD_OSD:-$root/build/nvosd/tools/osd/nvosd-osd}" --osd-data "$D/osd/$id" -c "$D/etc/ceph.conf" "$@" \
     >"$log" 2>&1 &
   echo $! >"$pidf"
   for _ in $(seq 60); do

@@ -210,8 +210,8 @@ order changed with each. Medians:
 
 ## What was not possible, and what this does not show
 
-- **S3 does not work on nvosd as it is** (#169). Here it ran with the object classes of Ceph's image and one missing
-  function added from outside (`cls_shim.cc`). The gateway's metadata and the bucket index were on a small BlueStore OSD,
+- **S3 did not work on nvosd by itself then** (#169, solved since). Here it ran with the object classes of Ceph's image and
+  one missing function added from outside; the scripts now use nvosd as it is, and these numbers were not measured again. The gateway's metadata and the bucket index were on a small BlueStore OSD,
   for all stores the same.
 - **No kernel RBD and no kernel CephFS**: they need root. `rbd-fuse` and `ceph-fuse` were used instead. The kernel's
   clients may well be faster. Ceph's `rbd-fuse` can miss a file when many threads open it at once: it ran with

@@ -14,6 +14,7 @@
 # ENOSPC, and the check says so. They are tested with 330 MiB free for each PG on an
 # OSD: quickstart.sh --size 16 --cores 1, or --size 5 with pool nv3 made again with 4 PGs.
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 POOL=nvlimits
 # (And nothing held for clients that are gone, or an OSD that comes back needs no backfill.)
@@ -68,6 +69,26 @@ bad=0
 py $POOL refuse "$room" || bad=1
 all_up "refused writes"
 (( bad == 0 )) || fail "limits"
+
+# More than half of osd_client_message_size_cap in one message (docs/DESIGN.md, "Limits for
+# clients"): the OSD closes the connection, says so once in 10 s (all
+# cores together: librados comes back to another core each time), takes no memory for it, and serves others.
+hwm() { awk '/^VmHWM/ {print int($2 / 1024)}' "/proc/$(cat "build/osd$1.pid")/status"; }
+said() { cat build/osd*.log | grep -c "closing the connection: a message of" || true; }
+primary_of() { c osd map $POOL "$1" -f json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["acting_primary"])'; }
+to=$(primary_of toolong)
+for i in $(seq 40) none; do [[ $(primary_of "beside$i") != "$to" ]] || break; done
+[[ $i != none ]] || fail "no object found whose primary is osd.$to"
+echo 5 >"/proc/$(cat "build/osd$to.pid")/clear_refs"; before=$(hwm "$to") lines=$(said)
+py $POOL toolong 700 & long=$!
+sleep 4; py $POOL op "beside$i" 5 || fail "an op beside a message that is too long"
+wait $long || fail "a message of 700 MiB"
+after=$(hwm "$to") lines=$(($(said) - lines))
+((after - before < 300)) || fail "a message of 700 MiB took $((after - before)) MiB of osd.$to's memory"
+((lines >= 1 && lines <= 2)) || fail "$lines lines about a message that is too long, not 1 or 2"
+r stat toolong >/dev/null 2>&1 && fail "the write that is too long is there"
+echo "ok   a message of 700 MiB: $((after - before)) MiB of memory, $lines lines in the log"
+all_up "a message that is too long"
 
 py $POOL grow big || fail "grow"
 r mksnap s1 >/dev/null

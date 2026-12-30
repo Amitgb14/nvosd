@@ -23,6 +23,7 @@
 #             order it sent them
 #   scripts/full-check.sh [KIND... | order | toofull | noroom | above | all]   (default all)
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 KINDS=(tiny mid large data small mix)
 WHAT=("$@")

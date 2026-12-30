@@ -31,6 +31,9 @@ namespace nvosd::store {
 inline constexpr uint64_t kOmapTakes = 3;
 // What of that stays, once the checkpoints are through.
 inline constexpr uint64_t kOmapKeeps = 2;
+// So many bytes of log at most for one of its transactions, unless a single value needs more:
+// others' commits go in between.
+inline constexpr uint64_t kStagedStep = 2 << 20;
 
 // The omap of an object as it is, in bytes: all, and what of it a transaction leaves as it is.
 // That goes into the second copy, too.

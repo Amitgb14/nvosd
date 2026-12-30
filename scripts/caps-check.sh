@@ -10,6 +10,7 @@
 # On OSDs with two or more cores it also covers ops passed between cores
 # (every object of a set that spreads over all PGs).
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 D=${NVOSD_CLUSTER:-build/cluster}
 bad=build/nvosd/tools/msgrtest/nvosd-bad-client

@@ -141,6 +141,8 @@ struct OsdShared {
   const unsigned nshards;
   // What the messages of clients may take. (Before all that can hold one.)
   net::ClientBudget client_budget;
+  // The log's lines about messages that are not read: of clients, and of other OSDs.
+  net::OnceIn say_too_long{std::chrono::seconds(10)}, say_peer_too_long{std::chrono::seconds(10)};
   std::vector<Osd*> shards;              // core i's Osd
   std::unique_ptr<MonSession> mon;       // thread-safe
   std::unique_ptr<HealthWatch> health;   // thread-safe; none in tests
@@ -168,6 +170,7 @@ struct OsdShared {
     epoch_t min_lec = 0;  // 0: no primary PGs
     store::StoreStats store;
     unsigned pgs = 0;
+    std::set<int64_t> unsplit;  // pools, see is_unsplit()
     bool room = true;  // for usual writes, see Osd::has_usual_room()
     bool valid = false;
   };
@@ -292,6 +295,8 @@ class Osd {
   // Run evt on the PG later (after delay seconds); creates the PG if evt
   // carries create info. Waits for our map to reach the event's epoch.
   void queue_pg_event(spg_t pgid, PGPeeringEventRef evt, float delay = 0);
+  bool has_pool(int64_t pool) const { return map_ && map_->have_pg_pool(pool); }  // in the newest map
+  rt::Clock::duration removal_pause() const { return cfg_.removal_pause; }
   PgCommits pg_commits_;
   // Commit a PG's transaction; runs its on-commit callbacks when durable.
   // refused: called, instead of an abort, when the store does not take t for its
@@ -411,6 +416,7 @@ class Osd {
   void say_full();  // the clients wait for the map to show it: OsdShared::was_full
   rt::Task<void> memory_loop();
   rt::Task<void> report_loop();     // every core: its CoreReport
+  std::set<int64_t> unsplit_pools() const;
   rt::Task<void> purge_pool(int64_t pool);
 
   // PGs.
@@ -499,7 +505,9 @@ class Osd {
   NowAndThen no_room_said_;
   rt::Task<Room> room_for_write(spg_t spg, epoch_t interval, hobject_t oid, ObjectStore::Transaction& t,
                                 bool dropped, rt::Clock::time_point came, store::Need* need);
-  rt::Task<int> do_ops(PG& pg, MOSDOp& op, std::shared_ptr<net::Msgr2Conn> conn, WriteOut* out);
+  // pg: only until the first wait. may_write: by its ops and class methods (check_op_caps()).
+  rt::Task<int> do_ops(PG& pg, MOSDOp& op, std::shared_ptr<net::Msgr2Conn> conn, bool may_write,
+                       WriteOut* out);
 
   OsdShared& sh_;
   const unsigned shard_;
@@ -566,12 +574,13 @@ class Osd {
   // A transaction of a PG on its way to the store.
   struct PgTxn;
   void txn_done(PgTxn& t, int r);
-  LogWait log_wait(spg_t pgid, std::optional<store::Need>* need);
+  LogWait log_wait(spg_t pgid, std::optional<LogNeed>* need);
   // No room for its log, for too long: stops the OSD.
   rt::Task<int> remove_from_full(spg_t pgid, store::Txn t);
-  rt::Task<void> stop_short(spg_t pgid, std::optional<store::Need> need);
+  rt::Task<void> stop_short(spg_t pgid, std::optional<LogNeed> need);
   rt::Task<void> room_loop();  // while a note of that holds (short_note.h)
   bool short_ = false;         // it did when we started
+  std::map<spg_t, LogNeed> had_room_;  // the logs that it was for, once there was room by it
   bool may_boot() const;       // core 0: the disk answers, and there is room
   epoch_t up_epoch_ = 0;
   std::map<pg_t, rt::Clock::time_point> mixed_reported_;  // when last

@@ -8,6 +8,7 @@
 # After each: all PGs clean, no object lost or changed. Some three minutes.
 #   scripts/old-maps-check.sh
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 POOL=nvoldmaps LATE=nvlate A=
 c() { timeout 60 podman exec nvosd-mon ceph "$@"; }

@@ -173,10 +173,12 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
     ClientBudget::Share share;  // a client's message
   };
 
-  rt::Task<ceph::bufferptr> read_bytes(size_t n, unsigned align = 8);
+  rt::Task<ceph::bufferptr> read_bytes(size_t n, unsigned align = 8, unsigned skew = 0);
   rt::Task<void> write_bl(ceph::bufferlist bl);
   template <class F>
   rt::Task<void> write_frame(F& frame);
+  // The bytes in all segments of the frame whose preamble is here; throws if they are too many.
+  uint64_t check_length(Tag tag);
   rt::Task<RxFrame> read_frame();
   // Close the connection if its handshake takes too long.
   void limit_handshake_time();
@@ -281,6 +283,12 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
 struct ClientLimits {
   // Messages received, until they are freed. Reading stops when it is used up.
   ClientBudget* budget = nullptr;
+  // The most in one message, all of its segments together (0: what the format can
+  // have). A longer one is not read: the connection is closed.
+  uint64_t message = 0;
+  // When the log may name a refused message again (null: it names each): a client's, and
+  // one of anybody else, so that no client keeps the refusal of a push out of the log.
+  OnceIn *say_too_long = nullptr, *say_peer_too_long = nullptr;
   // Replies a client has not read. Reading from it stops when it has more than
   // `queued`; or more than `small`, and all clients of this core have more than
   // `all_queued` (0: no such limit). It is closed when a notify finds more than
@@ -340,7 +348,7 @@ class Msgr2Server {
   // handshake (as Ceph's ms_inject_socket_failures). 0: never.
   void set_cut_one_in(uint32_t n) { cut_one_in_ = n; }
 
-  // For the connections accepted from now on (all_queued: for all, at once).
+  // For the connections accepted from now on (message, all_queued: for all, at once).
   void set_client_limits(const ClientLimits& l) { limits_ = l; }
   const ClientLimits& client_limits() const { return limits_; }
   // Bytes that the clients of this server have yet to take.

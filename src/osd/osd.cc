@@ -25,6 +25,7 @@
 #include "messages/MOSDPGCreate2.h"
 #include "messages/MOSDPGLog.h"
 #include "messages/MOSDPGNotify2.h"
+#include "messages/MOSDPGReadyToMerge.h"
 #include "messages/MOSDPGRemove.h"
 #include "messages/MOSDPGTemp.h"
 #include "messages/MOSDPeeringOp.h"
@@ -42,7 +43,9 @@
 #include "osd/watch.h"
 #include "osd/osd_perf_counters.h"
 #include "osd/mixed_pg.h"
+#include "osd/no_compression.h"
 #include "osd/pg.h"
+#include "osd/pg_num_notice.h"
 #include "osd/purge.h"
 #include "osd/push.h"
 #include "osd/reply_size.h"
@@ -83,15 +86,13 @@ OsdShared::OsdShared(CephContext* cct, OsdConfig c, unsigned n)
       cluster_log(cct->_conf->name, cfg.whoami, cfg.public_addrs), helper(cfg.cpus) {
   perf_osd = build_osd_logger(cct);
   perf_rs = build_recoverystate_perf(cct);
-  // Ceph's class plugins: osd_class_dir, else the Ceph build tree we
-  // were built against.
-  std::string dir = cct->_conf->osd_class_dir;
-  if (::access((dir + "/libcls_rbd.so").c_str(), R_OK) != 0) dir = NVOSD_CLASS_DIR;
+  // Ceph's class plugins: each from osd_class_dir, else the one built with us.
   ClsEnv env;
   env.list_watchers = [](const OpCtx& c, obj_list_watch_response_t* out) {
     Osd::current().watches().list(c.oid, out);  // the object's PG is on the calling core
   };
-  classes = std::make_unique<ClassHost>(cct, dir, std::move(env));
+  classes = std::make_unique<ClassHost>(cct, std::vector<std::string>{cct->_conf->osd_class_dir, NVOSD_CLASS_DIR},
+                                        std::move(env));
 }
 
 OsdShared::~OsdShared() {
@@ -1220,6 +1221,16 @@ rt::Task<void> Osd::watch_sweep_loop() {
   }
 }
 
+// Pools of which a PG here is_unsplit(): also a copy that stays although the PG is on other OSDs now,
+// whose own copies were made with the new pg_num and tell nothing.
+std::set<int64_t> Osd::unsplit_pools() const {
+  std::set<int64_t> all;
+  for (auto& [id, pg] : pgs_)
+    if (map_->have_pg_pool(id.pool()) && is_unsplit(id.pgid, store_->collection_bits(coll_t(id)), map_->get_pg_num(id.pool())))
+      all.insert(id.pool());
+  return all;
+}
+
 // Every core, every second: its primary PGs' stats, last_epoch_clean and
 // store space, for core 0 to send.
 rt::Task<void> Osd::report_loop() {
@@ -1232,6 +1243,7 @@ rt::Task<void> Osd::report_loop() {
     // each PG then persists the whole info. Once per mgr report is enough.
     bool publish = ++seq % std::max<int64_t>(1, cct_->_conf.get_val<int64_t>("mgr_stats_period")) == 1;
     OsdShared::CoreReport r;
+    r.unsplit = unsplit_pools();
     for (auto& [id, pg] : pgs_) {
       if (!pg->ps().is_primary()) continue;
       pg->check_resent();
@@ -1260,6 +1272,8 @@ rt::Task<void> Osd::stats_loop() {
   bool room = true;
   uint64_t reread_told = 0;
   nvosd::FullReport full_report;
+  CompressionNotice compression;
+  PgNumNotice pg_num;
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(1));
     if (mon_ && !stopping_) sh_.post_clog();
@@ -1267,6 +1281,7 @@ rt::Task<void> Osd::stats_loop() {
     ++seq;
     auto m = ceph::make_message<MPGStats>(mon_->fsid(), map_->get_epoch());
     auto& os = m->osd_stat;
+    std::set<int64_t> pools, unsplit;
     {
       // Each core's PGs live in its own region of the device: the OSD is
       // as full as its fullest core. Report the space that way, so the
@@ -1281,6 +1296,8 @@ rt::Task<void> Osd::stats_loop() {
       for (auto& r : sh_.reports) {
         if (!r.valid) continue;
         for (auto& [pgid, st] : r.pg_stat) m->pg_stat[pgid] = st;
+        for (auto& pgid : r.primary_pgs) pools.insert(pgid.pool());
+        unsplit.insert(r.unsplit.begin(), r.unsplit.end());
         os.statfs.total += r.store.data_bytes_total;
         os.statfs.data_stored += r.store.data_bytes_used;
         os.num_pgs += r.pgs;
@@ -1299,6 +1316,15 @@ rt::Task<void> Osd::stats_loop() {
       }
     }
     send_full_state(used, room, &full_report);
+    auto tell = [&](const char* check, PoolNotice::Say say) {
+      for (auto& l : say.log) std::cerr << "osd." << cfg_.whoami << ": " << l << std::endl;
+      for (auto& l : say.cluster_log) OstreamTemp(CLOG_WARN, &clog_sink()) << l;
+      if (!say.health.empty()) os.os_alerts[cfg_.whoami][check] = std::move(say.health);
+    };
+    tell(kNoCompression, compression.look(*map_, cfg_.whoami, pools, own_compression(cct_)));
+    tell(kPgNumChange, pg_num.look(*map_, cfg_.whoami, pools, unsplit));
+    for (auto& pgid : merges_to_refuse(*map_, cfg_.whoami))
+      mon_->send(new MOSDPGReadyToMerge(pgid, {}, {}, 0, 0, false, map_->get_epoch()));
     os.up_from = up_epoch_;
     os.seq = (uint64_t(up_epoch_) << 32) | seq;
     os.num_osds = 1;
@@ -1417,7 +1443,8 @@ rt::Task<void> Osd::pg_summary_loop() {
                     << cp.rec_ns / cp.n / 1000.0 << " apply " << cp.apply_ns / cp.n / 1000.0
                     << " us; applied->durable " << per(cp.durable_ns, cp.n) << " us; "
                     << cp.groups << " log writes, " << per(cp.group_write_ns, cp.groups) << " us each; "
-                    << cp.flushes << " flushes, " << per(cp.flush_ns, cp.flushes) << " us each\n";
+                    << cp.flushes << " flushes, " << per(cp.flush_ns, cp.flushes) << " us each; data "
+                    << cp.direct_bytes / 1048576 << " MiB as it came, " << cp.copied_bytes / 1048576 << " MiB copied\n";
         cp = store::CommitProf();
         if (g_read_lat.total.count) {
           std::cerr << "osd." << cfg_.whoami << " read latency:\n";
@@ -1789,7 +1816,7 @@ void Osd::txn_done(PgTxn& t, int r) {
   finished();
 }
 
-LogWait Osd::log_wait(spg_t pgid, std::optional<store::Need>* need) {
+LogWait Osd::log_wait(spg_t pgid, std::optional<LogNeed>* need) {
   LogWait w;
   w.limit = cfg_.log_wait;
   w.need = need;
@@ -1823,11 +1850,12 @@ LogWait Osd::log_wait(spg_t pgid, std::optional<store::Need>* need) {
 }
 
 // need: of the log. None: that is in, and removals that belong to it are left.
-rt::Task<void> Osd::stop_short(spg_t pgid, std::optional<store::Need> need) {
+rt::Task<void> Osd::stop_short(spg_t pgid, std::optional<LogNeed> need) {
   std::cerr << "pg " + stringify(pgid) + (need ? ": still no room for its PG log" : ": still no room to remove what its PG log has as removed") +
                    ": this OSD stops, so that the PG's others go on without it" +
                    (need ? ". It does not boot again before there is room\n" : ". The next start goes on with that\n") << std::flush;
   int r = 0;
+  if (auto it = had_room_.find(pgid); need && it != had_room_.end()) need->more_than(it->second);
   if (need) r = co_await note_short(*store_, pgid, *need);
   if (r < 0)
     std::cerr << "pg " + stringify(pgid) + ": cannot note that in the store: " + cpp_strerror(r) + "\n" << std::flush;
@@ -1901,7 +1929,7 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
   const bool large = bound > store_->max_record(), log = is_log(bound, peering);
   if (large) job->bytes = bound;
   const bool removal = txn.only_removes() && pg.ps().is_deleting();
-  auto commit = [this, pgid, large, log, removal, meta = pg.pgmeta_oid(), job]() -> rt::Task<void> {
+  auto commit = [this, pgid, bound, large, log, removal, meta = pg.pgmeta_oid(), job]() -> rt::Task<void> {
     auto t0 = ceph::mono_clock::now();
     int r;
     if (large || log) {
@@ -1913,7 +1941,7 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
                            " MiB, written in several transactions\n" << std::flush;
       };
       if (log) {
-        std::optional<store::Need> takes;
+        std::optional<LogNeed> takes;
         r = co_await pg_commits_.commit_log(*store_, pgid, std::move(job->txn), how, log_wait(pgid, &takes));
         if (r == -ENOSPC) {
           co_await stop_short(pgid, takes);
@@ -1923,6 +1951,7 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
       } else {
         r = co_await pg_commits_.commit_large(*store_, pgid, std::move(job->txn), how);
       }
+      if (r == 0 && log && bound >= kLargeLog) had_room_.erase(pgid);  // it is in: a later one goes by its own size
       if (r == 0 && several) std::cout << "pg " + stringify(pgid) + ": the PG log in several transactions: done\n" << std::flush;
     } else if (removal) {
       r = co_await remove_from_full(pgid, std::move(job->txn));
@@ -1955,11 +1984,12 @@ rt::Task<void> Osd::room_loop() {
     std::cerr << "osd." + me + " stays down: it stopped as its store had no room for the PG log of " + pgs +
                      ", and has none yet. It boots once there is, or if it is out and noin is set for it (ceph osd add-noin " +
                      me + "): then its PGs are removed; or, for one start, with --boot-without-room\n" << std::flush;
-  while (!stopping_ && need && !store_->has_room(*need)) {
+  while (!stopping_ && need && !need->fits(*store_)) {
     co_await reactor_.sleep_for(std::chrono::seconds(1));
     if (!stopping_) need = co_await noted_short(*store_, &now);
   }
   if (stopping_) co_return;
+  if (need) had_room_ = std::move(need->logs);
   if (store_->lookup(short_note_oid()))
     if (int r = co_await forget_short(*store_); r < 0 && r != -ESHUTDOWN)
       std::cerr << "cannot remove the note that there was no room: " + cpp_strerror(r) + "\n" << std::flush;
@@ -2103,6 +2133,9 @@ void Osd::update_client_limits() {
   if (shard_ == 0) sh_.client_budget.set_caps(messages, bytes);
   net::ClientLimits l;
   l.budget = &sh_.client_budget;
+  l.say_too_long = &sh_.say_too_long;
+  l.say_peer_too_long = &sh_.say_peer_too_long;
+  l.message = longest_message(WriteLimits(cct_->_conf).message, bytes);
   l.all_queued = bytes ? std::max<uint64_t>(1, bytes / sh_.nshards) : 0;
   server_->set_client_limits(l);
 }
@@ -3004,7 +3037,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
       o.outdata.clear();
       o.rval = 0;
     }
-    const int res = co_await do_ops(*pg, *op, c, &w);
+    const int res = co_await do_ops(*pg, *op, c, is_write, &w);
     *unreadable = w.ctx && w.ctx->read_error;
     co_return res;
   };
@@ -3315,10 +3348,12 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
 }
 
 rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> conn,
-                          WriteOut* out) {
+                          bool may_write, WriteOut* out) {
   out->map = map_;
   out->ctx = std::make_unique<OpCtx>(*store_, cct_, *out->map, pg.pgid(), m, conn, out->t, out->info);
   OpCtx& ctx = *out->ctx;
+  ctx.may_write = may_write;
+  ctx.pg_user_version = pg.ps().get_info().last_user_version;  // (now: the PG can go while an op waits)
   const hobject_t& oid = ctx.oid;
   const store::OnodeRef& on = ctx.on;
   bool& exists = ctx.exists;
@@ -3326,7 +3361,7 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
   out->user_version = ctx.user_version;
   auto own_lock_addr = [&] {
     int refused = 0;  // over a limit: the lock stays as it is, and is not broken
-    ClsObject co = cls_object(ctx, &refused);
+    ClsObject co = cls_object_now(ctx, &refused);
     if (cls_lock_own_addr(co) && !refused)
       ldout(cct_, 1) << "lock of " << co.client << " on " << oid << ": address of an older build replaced by "
                      << co.client_addr << dendl;
@@ -3401,23 +3436,23 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
         case CEPH_OSD_OP_GETXATTR: {
           std::string name;
           in.copy(o.op.xattr.name_len, name);
-          if (!exists) { r = -ENOENT; break; }
-          auto v = ctx.getattr(user_attr(name));
-          if (!v) { r = -ENODATA; break; }
-          o.outdata = std::move(*v);
+          r = ctx.read_attr(user_attr(name), &o.outdata);
+          if (r < 0) break;
           o.op.xattr.value_len = o.outdata.length();  // the result stays 0, as Ceph
           break;
         }
         case CEPH_OSD_OP_GETXATTRS: {
-          if (!exists) { r = -ENOENT; break; }
-          ceph::encode(ctx.user_attrs(), o.outdata);
+          std::map<std::string, ceph::bufferlist> attrs;
+          r = ctx.read_attrs(&attrs);
+          if (r == 0) ceph::encode(attrs, o.outdata);
           break;
         }
         case CEPH_OSD_OP_CMPXATTR: {
           std::string name;
           in.copy(o.op.xattr.name_len, name);
-          if (!exists) { r = -ENOENT; break; }
-          ceph::bufferlist cur = ctx.getattr(user_attr(name)).value_or(ceph::bufferlist());
+          ceph::bufferlist cur;  // (one that is not there compares as empty)
+          r = ctx.read_attr(user_attr(name), &cur);
+          if (r < 0 && r != -ENODATA) break;
           auto cmp = [&](const auto& a, const auto& b) -> int {
             switch (o.op.xattr.cmp_op) {
               case CEPH_OSD_CMPXATTR_OP_EQ: return a == b;
@@ -3810,6 +3845,7 @@ rt::Task<int> Osd::do_ops(PG& pg, MOSDOp& m, std::shared_ptr<net::Msgr2Conn> con
                 << m.get_source() << ": " << cpp_strerror(r) << std::endl;
     if (r < 0 && !(o.op.flags & CEPH_OSD_OP_FLAG_FAILOK)) co_return r;
     if (r >= 0) result = r;
+    ++ctx.subops;  // (also a failed one that may fail)
   }
 
   ctx.finish_snaps(snapc);

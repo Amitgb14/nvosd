@@ -1,7 +1,8 @@
 // The cluster flags (osd/map_flags.h) in an Osd of its own (one core, no monitors): scrub and
 // snapshot trimming, and recovery and backfill to an OSD that only this test plays. And what
-// a client says about its use of the data (osd/cache_hint.h).
+// a client says about its use of the data (osd/cache_hint.h), and class calls in one message.
 #include <gtest/gtest.h>
+#include <malloc.h>
 
 #include <algorithm>
 #include <functional>
@@ -9,6 +10,8 @@
 #include <memory>
 #include <random>
 
+#include "cls/log/cls_log_ops.h"
+#include "cls/version/cls_version_ops.h"
 #include "global/global_init.h"
 #include "messages/MLog.h"
 #include "messages/MOSDOp.h"
@@ -17,6 +20,7 @@
 #include "messages/MOSDPGCreate2.h"
 #include "messages/MOSDScrub2.h"
 #include "osd/op_caps.h"
+#include "osd/op_ctx.h"
 #include "osd/osd.h"
 #include "rt/reactor.h"
 #include "store/store.h"
@@ -45,6 +49,22 @@ struct OsdTest {
   static void from_mgr(Osd& o, spg_t pg, epoch_t e, bool deep, bool repair) {
     std::vector<spg_t> pgs{pg};
     o.handle_mon_message(ceph::make_message<MOSDScrub2>(uuid_d(), e, pgs, repair, deep));
+  }
+  // The PG goes while a message's op waits: what do_ops() says, and the PG's version it took.
+  static rt::Task<std::pair<int, uint64_t>> ops_while_removed(Osd& o, spg_t pg, std::shared_ptr<net::Msgr2Conn> c,
+                                                              ceph::ref_t<MOSDOp> m) {
+    Osd::WriteOut w;
+    int r = 1;
+    bool done = false;
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      r = co_await o.do_ops(*o.find_pg(pg), *m, c, true, &w);
+      done = true;
+    });
+    EXPECT_FALSE(done) << "it did not wait";
+    EXPECT_EQ(o.pgs_.erase(pg), 1u);
+    --o.sh_.total_pgs;
+    while (!done) co_await o.reactor_.sleep_for(std::chrono::microseconds(100));
+    co_return std::pair(r, w.ctx->pg_user_version);
   }
   static void trim(Osd& o) { rt::spawn(o.snap_trim_loop()); }
 };
@@ -266,7 +286,8 @@ class QuietTest : public ::testing::Test {
     return o;
   }
   // One message with these ops on object i, until it is answered.
-  rt::Task<void> ask(int i, std::vector<OSDOp> ops, bool writes = false) {
+  // (The message comes back: its ops have their results.)
+  rt::Task<ceph::ref_t<MOSDOp>> ask(int i, std::vector<OSDOp> ops, bool writes = false, std::vector<snapid_t> snaps = {}) {
     connect();
     const auto before = osd->stats();
     auto m = ceph::make_message<MOSDOp>(0, ++tid, name(i), pg, now(),
@@ -275,9 +296,14 @@ class QuietTest : public ::testing::Test {
     m->set_src(entity_name_t::CLIENT(1));
     m->set_mtime(ceph::real_clock::now());
     m->ops = std::move(ops);
+    if (!snaps.empty()) {
+      m->set_snap_seq(snaps.front());
+      m->set_snaps(snaps);
+    }
     OsdTest::op(*osd, conn, m);
     EXPECT_TRUE(co_await until([&] { return osd->stats().ops > before.ops; })) << state();
     EXPECT_EQ(osd->stats().errors, before.errors);
+    co_return m;
   }
   void send_write(int i, std::vector<snapid_t> snaps = {}) {
     connect();
@@ -541,6 +567,30 @@ TEST_F(QuietTest, WrongCountsAndDamage) {
     EXPECT_TRUE(counts_clones(the_pg()->ps().get_info().stats));
     EXPECT_TRUE(co_await told("deep-scrub 1 errors", 4));
     EXPECT_EQ(mon->count("stat mismatch", CLOG_ERROR), 2);
+  });
+}
+
+// Clones made while a scrub runs, of an object that it has counted already: it counts them, too.
+TEST_F(QuietTest, ClonesMadeDuringAScrub) {
+  run(1, [&]() -> rt::Task<void> {
+    for (int i = 0; i < 300; ++i) co_await write(i);  // (a chunk is 64)
+    int first = 0;
+    for (int i = 1; i < 300; ++i) if (name(i) < name(first)) first = i;
+    std::vector<snapid_t> snaps;
+    the_pg()->request_scrub(true, false);
+    EXPECT_TRUE(OsdTest::scrub(*osd, ceph_clock_now()));
+    while (the_pg()->scrubbing() && snaps.size() < 200) {
+      snaps.insert(snaps.begin(), snaps.size() + 1);
+      co_await write(first, snaps);  // (it waits while its chunk is scrubbed)
+    }
+    EXPECT_TRUE(co_await scrub_ends());
+    const int64_t made = snaps.size();
+    EXPECT_GT(made, 2);
+    const auto& sum = the_pg()->ps().get_info().stats.stats.sum;
+    EXPECT_EQ(int64_t(clones()), made);
+    EXPECT_EQ(sum.num_object_clones, made);
+    EXPECT_EQ(sum.num_objects, 300 + made);
+    EXPECT_EQ(sum.num_bytes, 100 * (300 + made));
   });
 }
 
@@ -1567,6 +1617,154 @@ TEST_F(QuietTest, ReadsThatAreNotToBeCached) {
     EXPECT_EQ(cached(), was);
     co_await ask(i, {extent(CEPH_OSD_OP_CMPEXT, 0, same.size(), 0, same)});
     EXPECT_GT(cached(), was);
+  });
+}
+
+// Several class calls in one message: cls_log makes the keys of its entries of the number of
+// the op, which goes on from call to call as in ceph-osd, also past one that fails and may.
+TEST_F(QuietTest, ClassCallsInOneMessage) {
+  run(1, [&]() -> rt::Task<void> {
+    auto call = [](const std::string& cls, const std::string& method, ceph::bufferlist in, uint32_t flags = 0) {
+      OSDOp o;
+      o.op.op = CEPH_OSD_OP_CALL;
+      o.op.flags = flags;
+      o.op.cls.class_len = cls.size();
+      o.op.cls.method_len = method.size();
+      o.op.cls.indata_len = in.length();
+      o.indata.append(cls + method);
+      o.indata.append(in);
+      o.op.payload_len = o.indata.length();
+      return o;
+    };
+    ceph::bufferlist two, junk;
+    cls::log::ops::add_op op;
+    for (int i = 0; i < 2; ++i)
+      op.entries.emplace_back(ceph::real_time(std::chrono::seconds(1000)), "s", "n", ceph::bufferlist());
+    encode(op, two);
+    junk.append("junk");
+    for (int i = 0; i < 5; ++i) co_await write(i);  // the PG's version, not the object's
+    const std::string v = std::to_string(the_pg()->ps().get_info().last_user_version) + ".";
+    EXPECT_NE(v, "0.");
+    const int log = 9;
+    std::vector<OSDOp> ops{extent(CEPH_OSD_OP_CREATE, 0, 0, 0), call("log", "add", two),
+                           call("log", "add", junk, CEPH_OSD_OP_FLAG_FAILOK), call("log", "add", two)};
+    co_await ask(log, std::move(ops), true);
+    std::set<std::string> ids;
+    co_await osd->store().read_index([&] {
+      ids.clear();
+      if (const auto on = osd->store().lookup(name(log)))
+        osd->store().omap_scan(*on, "", false, [&](std::string_view k, std::string_view) {
+          ids.insert(std::string(k.substr(k.rfind('_') + 1)));
+          return true;
+        });
+    });
+    // The create is 0; the first call reads the header (1), writes two entries (2, 3) and the
+    // header (4), and is one itself (5); the failed one (6); the header again (7), and the entries.
+    EXPECT_EQ(ids, (std::set<std::string>{v + "2", v + "3", v + "8", v + "9"}));
+  });
+}
+
+// A client's xattr ops read what was before the message, as with ceph-osd. The gateway gives
+// up an upload so: it deletes the object, and then checks its version, in one message.
+TEST_F(QuietTest, XattrsAsBeforeTheMessage) {
+  run(1, [&]() -> rt::Task<void> {
+    auto attr = [](int code, const std::string& name, const std::string& value, uint32_t flags = 0) {
+      OSDOp o;
+      o.op.op = code;
+      o.op.flags = flags;
+      o.op.xattr.name_len = name.size();
+      o.op.xattr.value_len = value.size();
+      o.op.xattr.cmp_op = CEPH_OSD_CMPXATTR_OP_EQ;
+      o.op.xattr.cmp_mode = CEPH_OSD_CMPXATTR_MODE_STRING;
+      o.indata.append(name + value);
+      o.op.payload_len = o.indata.length();
+      return o;
+    };
+    // (A refused one counts as an error of the message, which ask() expects none of.)
+    constexpr uint32_t may = CEPH_OSD_OP_FLAG_FAILOK;
+    const auto write = extent(CEPH_OSD_OP_WRITE, 0, 3, 0, "new");
+    auto size = [&](int i) {
+      const auto on = osd->store().lookup(name(i));
+      return on ? int64_t(on->size) : -1;
+    };
+    co_await ask(0, {attr(CEPH_OSD_OP_SETXATTR, "v", "1"), attr(CEPH_OSD_OP_GETXATTR, "v", "", may)}, true);
+    EXPECT_EQ(size(0), 0);
+    co_await ask(0, {attr(CEPH_OSD_OP_SETXATTR, "v", "2"), attr(CEPH_OSD_OP_CMPXATTR, "v", "1"),
+                     attr(CEPH_OSD_OP_GETXATTR, "v", ""), attr(CEPH_OSD_OP_GETXATTRS, "", ""), write}, true);
+    EXPECT_EQ(size(0), 3);
+    co_await ask(0, {attr(CEPH_OSD_OP_CMPXATTR, "v", "2"), attr(CEPH_OSD_OP_CMPXATTR, "none", "")});
+    co_await ask(0, {extent(CEPH_OSD_OP_DELETE, 0, 0, 0), attr(CEPH_OSD_OP_CMPXATTR, "v", "2"),
+                     attr(CEPH_OSD_OP_GETXATTR, "v", ""), attr(CEPH_OSD_OP_GETXATTRS, "", "")}, true);
+    EXPECT_EQ(size(0), -1);
+
+    // An object that is deleted, with a clone: an object without xattrs for a message that
+    // writes, and none for one that reads.
+    const std::vector<snapid_t> snaps{1};
+    auto results = [](const ceph::ref_t<MOSDOp>& m) {
+      std::vector<int> r;
+      for (auto& o : m->ops) r.push_back(o.rval);
+      return r;
+    };
+    auto whiteout = [&](int i) -> rt::Task<void> {
+      co_await ask(i, {attr(CEPH_OSD_OP_SETXATTR, "a", "1"), write}, true);
+      co_await ask(i, {extent(CEPH_OSD_OP_DELETE, 0, 0, 0)}, true, snaps);
+    };
+    const std::vector<OSDOp> asked{attr(CEPH_OSD_OP_CMPXATTR, "a", "", may), attr(CEPH_OSD_OP_GETXATTR, "a", "", may),
+                                   attr(CEPH_OSD_OP_GETXATTRS, "", "", may)};
+    int i = 0;
+    for (const auto& first : {write, extent(CEPH_OSD_OP_CREATE, 0, 0, 0), attr(CEPH_OSD_OP_SETXATTR, "a", "2"),
+                              extent(CEPH_OSD_OP_WRITEFULL, 0, 3, 0, "all")}) {
+      co_await whiteout(++i);
+      auto m = co_await ask(i, asked);
+      EXPECT_EQ(results(m), (std::vector<int>{-ENOENT, -ENOENT, -ENOENT}));
+      auto ops = asked;
+      ops.insert(ops.begin(), first);
+      m = co_await ask(i, ops, true, snaps);
+      EXPECT_EQ(results(m), (std::vector<int>{0, 1, -ENODATA, 0})) << i;
+      EXPECT_GE(size(i), 0);
+    }
+
+    // New data for all of the object, and a clone's in its place: still what was before.
+    ++i;
+    co_await ask(i, {attr(CEPH_OSD_OP_SETXATTR, "a", "1"), write}, true);
+    co_await ask(i, {attr(CEPH_OSD_OP_SETXATTR, "a", "2")}, true, snaps);
+    OSDOp back;
+    back.op.op = CEPH_OSD_OP_ROLLBACK;
+    back.op.snap.snapid = 1;
+    co_await ask(i, {extent(CEPH_OSD_OP_WRITEFULL, 0, 3, 0, "all"), attr(CEPH_OSD_OP_CMPXATTR, "a", "2"), back,
+                     attr(CEPH_OSD_OP_CMPXATTR, "a", "2")}, true, snaps);
+    co_await ask(i, {attr(CEPH_OSD_OP_CMPXATTR, "a", "1")});
+  });
+}
+
+// A message whose op waits for the disk goes on when its PG is removed meanwhile. (Its caller
+// drops it then.) Nothing of the PG may be used after the wait.
+TEST_F(QuietTest, ClassCallWhosePgIsRemoved) {
+  run(1, [&]() -> rt::Task<void> {
+    for (int i = 0; i < 5; ++i) co_await write(i);
+    co_await ask(9, {extent(CEPH_OSD_OP_WRITE, 0, 65536, 0, std::string(65536, 'd'))}, true);
+    const uint64_t version = the_pg()->ps().get_info().last_user_version;
+    EXPECT_GE(version, 6u);
+    auto m = ceph::make_message<MOSDOp>(0, ++tid, name(9), pg, now(), CEPH_OSD_FLAG_WRITE, CEPH_FEATURES_ALL);
+    m->set_src(entity_name_t::CLIENT(1));
+    OSDOp call;
+    const std::string what = "versioninc";
+    ceph::bufferlist in;
+    encode(cls_version_inc_op(), in);
+    call.op.op = CEPH_OSD_OP_CALL;
+    call.op.cls.class_len = 7;
+    call.op.cls.method_len = 3;
+    call.op.cls.indata_len = in.length();
+    call.indata.append(what);
+    call.indata.append(in);
+    m->ops = {extent(CEPH_OSD_OP_READ, 0, 65536, 0), call};
+    mallopt(M_PERTURB, 0xa5);  // what is freed is overwritten: a use of it shows
+    const auto [r, seen] = co_await OsdTest::ops_while_removed(*osd, pg, conn, m);
+    mallopt(M_PERTURB, 0);
+    EXPECT_EQ(r, 0);
+    EXPECT_EQ(m->ops[1].rval, 0);
+    EXPECT_EQ(seen, version);
+    EXPECT_EQ(the_pg(), nullptr);
   });
 }
 
