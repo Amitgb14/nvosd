@@ -1076,6 +1076,54 @@ TEST_F(StoreTest, CallersBufferIsKeptUntilItIsWritten) {
   }
 }
 
+// When another commit's write fails, all that wait return at once, though their own
+// data may be on its way still: the buffer stays until that has ended.
+TEST_F(StoreTest, CallersBufferOutlivesACommitThatFailedEarly) {
+  const auto d = pattern(256 << 10, 6);
+  rt::AlignedBuf mem(d.size());
+  std::memcpy(mem.data(), d.data(), d.size());
+  bool held = true, seen = false;
+  int freed = 0;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 64 << 20, opts), 0);
+    opts.cut_write = [&](StoreOptions::Write what, uint64_t len) -> uint64_t {
+      constexpr uint64_t kAll = StoreOptions::kInFlight - 1;
+      if (what != StoreOptions::Write::kCommit) return kAll;
+      if (len == d.size()) seen = true;
+      else if (len) return kAll;  // (0: the one that is held is asked for again)
+      return held ? StoreOptions::kInFlight : kAll;
+    };
+    auto s = co_await open();
+    auto& r = rt::Reactor::current();
+    int rc = 1;
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      ceph::bufferlist b;
+      b.push_back(ceph::bufferptr(ceph::buffer::claim_buffer(d.size(), mem.data(), make_deleter([&] { ++freed; }))));
+      Txn t;
+      t.write(obj("a"), 0, std::move(b));
+      rc = co_await s->commit(std::move(t));
+    });
+    while (!seen) co_await r.sleep_for(std::chrono::milliseconds(1));
+    rlimit old;
+    getrlimit(RLIMIT_FSIZE, &old);
+    auto sig = signal(SIGXFSZ, SIG_IGN);
+    rlimit none{0, old.rlim_max};
+    setrlimit(RLIMIT_FSIZE, &none);
+    Txn t;
+    t.write(obj("b"), 0, bl("lost"));
+    EXPECT_EQ(co_await s->commit(std::move(t)), -EIO);
+    setrlimit(RLIMIT_FSIZE, &old);
+    signal(SIGXFSZ, sig);
+    for (int i = 0; i < 1000 && rc == 1; ++i) co_await r.sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(rc, -EIO);
+    EXPECT_EQ(freed, 0);  // its write is not over
+    held = false;
+    for (int i = 0; i < 1000 && !freed; ++i) co_await r.sleep_for(std::chrono::milliseconds(1));
+    EXPECT_EQ(freed, 1);
+    co_await s->close();
+  });
+}
+
 // A transaction that is refused lets go of the buffer, and takes no space.
 TEST_F(StoreTest, RefusedTransactionLetsGoOfTheCallersBuffer) {
   run([&]() -> rt::Task<void> {
