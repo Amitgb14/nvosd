@@ -3604,6 +3604,20 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     Impl* s;
   };
 
+  // What a commit writes: a buffer of its own, or whole blocks where the caller
+  // has them. Those are kept, and nobody may change them, until the write ends.
+  class WriteBuf {
+   public:
+    WriteBuf(rt::AlignedBuf b) : own_(std::move(b)) {}
+    WriteBuf(ceph::bufferptr p) : theirs_(std::move(p)) {}
+    const char* data() const { return theirs_.length() ? theirs_.c_str() : own_.data(); }
+    size_t size() const { return theirs_.length() ? theirs_.length() : own_.size(); }
+
+   private:
+    rt::AlignedBuf own_;
+    ceph::bufferptr theirs_;
+  };
+
   // Commits made in one pass of the reactor share a log record: an I/O costs
   // more CPU than the rest of a small commit. Their ops are one after the
   // other in it, as if they were one transaction, so a crash keeps all of them
@@ -3615,7 +3629,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     uint32_t nops = 0;
     ceph::bufferlist ops;
     std::vector<rt::AlignedBuf> inline_data;                // after the payload, in order
-    std::vector<std::pair<rt::AlignedBuf, uint64_t>> writes;  // buffer, where on the device
+    std::vector<std::pair<WriteBuf, uint64_t>> writes;      // buffer, where on the device
     rt::WaitGroup wg;
     int err = 0;
 
@@ -3701,7 +3715,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     std::sort(w.begin(), w.end(), [](auto& a, auto& b) { return a.second < b.second; });
     auto io = [](Impl* s, Group* g, size_t i, size_t j) -> rt::Task<void> {
       std::vector<iovec> v;
-      for (size_t k = i; k < j; ++k) v.push_back({g->writes[k].first.data(), g->writes[k].first.size()});
+      for (size_t k = i; k < j; ++k) v.push_back({const_cast<char*>(g->writes[k].first.data()), g->writes[k].first.size()});
       if (int rc = co_await s->pwritev_all(v, g->writes[i].second); rc < 0) g->err = rc;
       g->wg.done();
     };
@@ -3835,9 +3849,10 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     }
 
     // The ops as records, to encode into the log record and to apply. Data
-    // is copied into aligned buffers, checksummed, and given its blocks.
+    // is checksummed and given its blocks. It is copied into aligned buffers
+    // first, unless it is whole blocks that lie aligned in one buffer already.
     struct DataIo {
-      rt::AlignedBuf buf;
+      WriteBuf buf;
       uint64_t off;
     };
     std::vector<DataIo> data;
@@ -3862,17 +3877,30 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     };
     // Bytes [from, from + len) of a write, to nb blocks at `at` (0: in the record).
     auto rec_write = [&](const Txn::Op& op, uint64_t from, uint64_t len, uint64_t at, uint64_t nb) {
-      rt::AlignedBuf b(nb * kBlock, rt::AlignedBuf::Uninit{});
-      op.data.begin(from).copy(len, b.data());
-      std::memset(b.data() + len, 0, b.size() - len);
+      auto in = op.data.begin(from);
+      ceph::bufferptr whole;
+      if (at && len == nb * kBlock) {
+        whole = in.get_current_ptr();
+        if (whole.length() < len || !whole.is_aligned(kBlock)) whole = {};
+        else whole.set_length(len);
+      }
+      rt::AlignedBuf b;
+      if (whole.length()) {
+        g_commit_prof.direct_bytes += len;
+      } else {
+        b = rt::AlignedBuf(nb * kBlock, rt::AlignedBuf::Uninit{});
+        in.copy(len, b.data());
+        std::memset(b.data() + len, 0, b.size() - len);
+        g_commit_prof.copied_bytes += len;
+      }
       auto& w = rec(at ? rWrite : rWriteInline, op.oid);
       w.off = op.off + from;
       w.e.alloc = at ? at : inline_bytes;  // inline: from the end of the payload, for now
       w.e.alloc_blocks = uint32_t(nb);
       w.e.len = uint32_t(len);
-      checksum(b.data(), uint32_t(nb), w.e);
+      checksum(whole.length() ? whole.c_str() : b.data(), uint32_t(nb), w.e);
       if (at) {
-        data.push_back({std::move(b), at});
+        data.push_back({whole.length() ? WriteBuf(std::move(whole)) : WriteBuf(std::move(b)), at});
       } else {
         inline_bytes += b.size();
         inline_data.push_back(std::move(b));

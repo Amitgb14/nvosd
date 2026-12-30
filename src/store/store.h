@@ -226,6 +226,8 @@ class Txn {
   // shard id and a generation); the hobject_t forms name the object with no
   // shard and no generation, as replicated pools do.
   void touch(const ghobject_t& o) { ops_.emplace_back(kTouch, o); }
+  // Whole blocks that lie aligned in one buffer are written from there: nobody
+  // may change them until commit() returns (the store holds a reference).
   void write(const ghobject_t& o, uint64_t off, ceph::bufferlist data) {
     Op op(kWrite, o);
     op.off = off;
@@ -403,6 +405,7 @@ class Txn {
 // Commit CPU before the I/O (debugging): ns sums over n commits.
 struct CommitProf {
   uint64_t n = 0, ops_ns = 0, rec_ns = 0, apply_ns = 0;
+  uint64_t direct_bytes = 0, copied_bytes = 0;  // data written from the caller's buffer, and from a copy
   // With g_store_prof_on: applied -> durable, summed over the commits; the
   // log records (each with its group's data) written, and how long each
   // took; device flushes (flush durability) and their time.

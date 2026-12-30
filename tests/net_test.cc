@@ -22,8 +22,10 @@
 #include "messages/MCommand.h"
 #include "messages/MOSDOp.h"
 #include "messages/MOSDOpReply.h"
+#include "messages/MOSDRepOp.h"
 #include "messages/MWatchNotify.h"
 #include "net/msgr2.h"
+#include "os/Transaction.h"
 
 using namespace nvosd;
 using namespace std::chrono_literals;
@@ -760,6 +762,66 @@ TEST_F(NetTest, HugeFrameBeforeAuth) {
   });
 }
 
+// A replicated write whose segments have odd lengths and alignments, of which only
+// the header and `data` are sent. The buffer for the data is made before it comes: a
+// length just below 4 GiB, and the bytes before the page, are more than 32 bits hold.
+TEST_F(NetTest, OddFramesOfAReplicatedWrite) {
+  auto frame = [](std::vector<std::pair<uint32_t, uint16_t>> segments, const std::string& data) {
+    v2::preamble_block_t p{};
+    p.tag = uint8_t(v2::Tag::MESSAGE);
+    p.num_segments = segments.size();
+    for (size_t i = 0; i < segments.size(); ++i) {
+      p.segments[i].length = segments[i].first;
+      p.segments[i].alignment = segments[i].second;
+    }
+    p.crc = ceph_crc32c(0, reinterpret_cast<unsigned char*>(&p), sizeof p - sizeof p.crc);
+    ceph_msg_header2 h{};
+    h.type = MSG_OSD_REPOP;
+    std::string s(reinterpret_cast<char*>(&p), sizeof p), head(reinterpret_cast<char*>(&h), sizeof h);
+    head.resize(segments[0].first);
+    if (!head.empty()) {
+      uint32_t crc = ceph_crc32c(-1, reinterpret_cast<const unsigned char*>(head.data()), head.size());
+      head.append(reinterpret_cast<char*>(&crc), 4);
+    }
+    return s + head + data;
+  };
+  constexpr uint32_t kHeader = sizeof(ceph_msg_header2);
+  run([&]() -> rt::Task<void> {
+    for (std::string who : {"osd.1", "client.x"}) {
+      name = who;
+      auto send = [&](const std::string& bytes) -> rt::Task<std::shared_ptr<net::Msgr2Conn>> {
+        auto c = co_await srv->connect(addr, CEPH_ENTITY_TYPE_OSD);
+        c->start_reading();
+        net::Msgr2ConnTest::send_raw(*c, bytes);
+        co_await r.sleep_for(20ms);
+        co_return c;
+      };
+      for (uint32_t len : {0xffffffffu, 0xfffff005u, 0xfffff004u, 0xfffff003u}) {
+        auto c = co_await send(frame({{kHeader, 8}, {0, 8}, {0, 8}, {len, 4096}}, "abc"));
+        // Too long for one buffer with what comes before the page: closed at once.
+        if (who == "osd.1" && len > UINT32_MAX - 4092) {
+          for (int i = 0; i < 400 && !c->closed(); ++i) co_await r.sleep_for(5ms);
+          EXPECT_TRUE(c->closed()) << len;
+        }
+        c->close();
+      }
+      // Complete frames, with crcs that are wrong: closed, whatever is in them.
+      const std::string junk(3 * 4096, 'j');
+      for (uint16_t align : {0, 1, 3, 8, 512, 4095, 4096, 4097, 8192, 12288, 32768, 65535})
+        for (auto& f : {frame({{kHeader, 8}, {0, 8}, {0, 8}, {8192, align}}, junk),
+                        frame({{kHeader, 8}, {0, 8}, {8192, align}}, junk),       // no data segment
+                        frame({{kHeader - 1, 8}, {0, 8}, {0, 8}, {8192, align}}, junk),
+                        frame({{0, 8}, {0, 8}, {0, 8}, {8192, align}}, junk)}) {
+          auto c = co_await send(f);
+          for (int i = 0; i < 400 && !c->closed(); ++i) co_await r.sleep_for(5ms);
+          EXPECT_TRUE(c->closed()) << align;
+        }
+    }
+    name = "client.x";
+    co_await expect_serving();
+  });
+}
+
 // header() casts the segment whatever its length: a crash if it is empty.
 TEST_F(NetTest, BadMessageHeaderLength) {
   run([&]() -> rt::Task<void> {
@@ -1062,6 +1124,99 @@ TEST_F(NetTest, MessagesToOsdsAreWrittenAtOnce) {
     c->close();
     c->send(command(6));
     EXPECT_EQ(c->writes(), w);
+  });
+}
+
+// The data of a replicated write lies on pages when it is here, so that the store
+// writes it from there; that of other messages lies as it always did.
+TEST_F(NetTest, DataOfAReplicatedWriteLiesAligned) {
+  name = "osd.1";
+  const coll_t cid(spg_t(pg_t(3, 1)));
+  const ghobject_t oid(hobject_t(object_t("x"), "", CEPH_NOSNAP, 3, 1, ""));
+  std::vector<std::string> sent;
+  size_t repops = 0, commands = 0;
+  on_message = [&](auto&, auto& m) {
+    const auto& data = m->get_data();
+    if (m->get_type() == MSG_COMMAND) {
+      EXPECT_EQ(data.to_str(), sent.back());
+      EXPECT_TRUE(data.is_page_aligned());
+      ++commands;
+      return;
+    }
+    auto op = ceph::ref_cast<MOSDRepOp>(m);
+    op->finish_decode();
+    ceph::os::Transaction t;
+    auto p = const_cast<ceph::bufferlist&>(op->get_middle()).cbegin();
+    auto d = data.cbegin();
+    t.decode(op->get_middle().length() ? p : d, d);
+    const auto& want = sent.at(repops++);
+    size_t writes = 0;
+    for (auto i = t.begin(); i.have_op();) {
+      auto* o = i.decode_op();
+      if (o->op != ceph::os::Transaction::OP_WRITE) continue;
+      ceph::bufferlist got;
+      i.decode_bl(got);
+      EXPECT_EQ(got.to_str(), want);
+      EXPECT_EQ(got.get_num_buffers(), want.empty() ? 0u : 1u) << want.size();
+      if (want.size() >= CEPH_PAGE_SIZE) EXPECT_TRUE(got.is_page_aligned()) << want.size();
+      ++writes;
+    }
+    EXPECT_EQ(writes, 1u);
+  };
+  run([&]() -> rt::Task<void> {
+    auto c = co_await srv->connect(addr, CEPH_ENTITY_TYPE_OSD);
+    c->start_reading();
+    for (size_t n : {0, 1, 4091, 4092, 4095, 4096, 4097, 65536, 1 << 20, (4 << 20) + 5}) {
+      std::string s(n, '\0');
+      for (size_t i = 0; i < n; ++i) s[i] = char(i * 31 + i / 4096);
+      sent.push_back(s);
+      ceph::os::Transaction t;
+      ceph::bufferlist bl, p, d;
+      bl.append(s);
+      t.touch(cid, oid);
+      t.write(cid, oid, 0, n, bl);
+      t.encode(p, d, CEPH_FEATURES_ALL);
+      auto m = ceph::make_message<MOSDRepOp>(osd_reqid_t(), pg_shard_t(1), spg_t(pg_t(3, 1)), oid.hobj, 0, 1, 1,
+                                             repops + 1, eversion_t(1, repops + 1));
+      m->set_txn_payload(p);
+      m->set_data(d);
+      const size_t before = repops;
+      c->send(std::move(m));
+      for (int i = 0; i < 400 && repops == before; ++i) co_await r.sleep_for(5ms);
+      EXPECT_EQ(repops, before + 1);
+    }
+    sent.push_back(std::string(3 * CEPH_PAGE_SIZE, 'c'));
+    auto m = ceph::make_message<MCommand>(uuid_d());
+    ceph::bufferlist bl;
+    bl.append(sent.back());
+    m->set_data(bl);
+    c->send(std::move(m));
+    for (int i = 0; i < 400 && !commands; ++i) co_await r.sleep_for(5ms);
+    EXPECT_EQ(commands, 1u);
+    c->close();
+  });
+}
+
+// Only for other OSDs: a client's message of that type is read as any other.
+TEST_F(NetTest, ReplicatedWriteOfAClientIsReadAsAnyOther) {
+  std::string got_data;
+  bool aligned = false;
+  on_message = [&](auto&, auto& m) {
+    got_data = m->get_data().to_str();
+    aligned = m->get_data().is_page_aligned();
+  };
+  run([&]() -> rt::Task<void> {
+    auto c = co_await srv->connect(addr, CEPH_ENTITY_TYPE_OSD);  // client.x
+    c->start_reading();
+    auto m = ceph::make_message<MOSDRepOp>();
+    ceph::bufferlist bl;
+    bl.append(std::string(3 * CEPH_PAGE_SIZE, 'r'));
+    m->set_data(bl);
+    c->send(std::move(m));
+    for (int i = 0; i < 400 && got_data.empty(); ++i) co_await r.sleep_for(5ms);
+    EXPECT_EQ(got_data, bl.to_str());
+    EXPECT_TRUE(aligned);
+    c->close();
   });
 }
 
