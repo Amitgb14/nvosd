@@ -170,6 +170,7 @@ struct OsdShared {
     epoch_t min_lec = 0;  // 0: no primary PGs
     store::StoreStats store;
     unsigned pgs = 0;
+    std::set<int64_t> unsplit;  // pools, see is_unsplit()
     bool room = true;  // for usual writes, see Osd::has_usual_room()
     bool valid = false;
   };
@@ -294,6 +295,8 @@ class Osd {
   // Run evt on the PG later (after delay seconds); creates the PG if evt
   // carries create info. Waits for our map to reach the event's epoch.
   void queue_pg_event(spg_t pgid, PGPeeringEventRef evt, float delay = 0);
+  bool has_pool(int64_t pool) const { return map_ && map_->have_pg_pool(pool); }  // in the newest map
+  rt::Clock::duration removal_pause() const { return cfg_.removal_pause; }
   PgCommits pg_commits_;
   // Commit a PG's transaction; runs its on-commit callbacks when durable.
   // refused: called, instead of an abort, when the store does not take t for its
@@ -413,6 +416,7 @@ class Osd {
   void say_full();  // the clients wait for the map to show it: OsdShared::was_full
   rt::Task<void> memory_loop();
   rt::Task<void> report_loop();     // every core: its CoreReport
+  std::set<int64_t> unsplit_pools() const;
   rt::Task<void> purge_pool(int64_t pool);
 
   // PGs.

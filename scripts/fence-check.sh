@@ -23,6 +23,7 @@
 #   scripts/fence-check.sh [PART...]    (default: all, about three minutes)
 # Makes and deletes the pools fence and fence1 (one PG). Needs three nvosd OSDs.
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 c() { timeout 60 podman exec -i nvosd-mon ceph "$@"; }
 P() { timeout 200 podman exec -i nvosd-mon python3 -I /tmp/fence-check.py "$@"; }

@@ -7,6 +7,7 @@
 #   again. After each: all PGs clean, no object lost or changed. Some two minutes.
 #   scripts/maps-check.sh OLD_NVOSD_OSD
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 [[ -x ${1:-} ]] || { sed -n '2,9p' "$0"; exit 2; }
 OLD=$(realpath "$1") NEW=$(realpath build/nvosd/tools/osd/nvosd-osd) STORE=build/nvosd/tools/store/nvosd-store

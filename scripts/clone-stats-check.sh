@@ -13,6 +13,7 @@
 #              only what clients see is counted, whatever clones come and go; the scrub counts all
 #   scripts/clone-stats-check.sh [OLD_NVOSD_OSD]
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 OLD=${1:-}
 [[ -z $OLD || -x $OLD ]] || { sed -n '2,16p' "$0"; exit 2; }

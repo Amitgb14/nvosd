@@ -25,6 +25,7 @@
 #include "messages/MOSDPGCreate2.h"
 #include "messages/MOSDPGLog.h"
 #include "messages/MOSDPGNotify2.h"
+#include "messages/MOSDPGReadyToMerge.h"
 #include "messages/MOSDPGRemove.h"
 #include "messages/MOSDPGTemp.h"
 #include "messages/MOSDPeeringOp.h"
@@ -44,6 +45,7 @@
 #include "osd/mixed_pg.h"
 #include "osd/no_compression.h"
 #include "osd/pg.h"
+#include "osd/pg_num_notice.h"
 #include "osd/purge.h"
 #include "osd/push.h"
 #include "osd/reply_size.h"
@@ -1219,6 +1221,16 @@ rt::Task<void> Osd::watch_sweep_loop() {
   }
 }
 
+// Pools of which a PG here is_unsplit(): also a copy that stays although the PG is on other OSDs now,
+// whose own copies were made with the new pg_num and tell nothing.
+std::set<int64_t> Osd::unsplit_pools() const {
+  std::set<int64_t> all;
+  for (auto& [id, pg] : pgs_)
+    if (map_->have_pg_pool(id.pool()) && is_unsplit(id.pgid, store_->collection_bits(coll_t(id)), map_->get_pg_num(id.pool())))
+      all.insert(id.pool());
+  return all;
+}
+
 // Every core, every second: its primary PGs' stats, last_epoch_clean and
 // store space, for core 0 to send.
 rt::Task<void> Osd::report_loop() {
@@ -1231,6 +1243,7 @@ rt::Task<void> Osd::report_loop() {
     // each PG then persists the whole info. Once per mgr report is enough.
     bool publish = ++seq % std::max<int64_t>(1, cct_->_conf.get_val<int64_t>("mgr_stats_period")) == 1;
     OsdShared::CoreReport r;
+    r.unsplit = unsplit_pools();
     for (auto& [id, pg] : pgs_) {
       if (!pg->ps().is_primary()) continue;
       pg->check_resent();
@@ -1260,6 +1273,7 @@ rt::Task<void> Osd::stats_loop() {
   uint64_t reread_told = 0;
   nvosd::FullReport full_report;
   CompressionNotice compression;
+  PgNumNotice pg_num;
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(1));
     if (mon_ && !stopping_) sh_.post_clog();
@@ -1267,7 +1281,7 @@ rt::Task<void> Osd::stats_loop() {
     ++seq;
     auto m = ceph::make_message<MPGStats>(mon_->fsid(), map_->get_epoch());
     auto& os = m->osd_stat;
-    std::set<int64_t> pools;
+    std::set<int64_t> pools, unsplit;
     {
       // Each core's PGs live in its own region of the device: the OSD is
       // as full as its fullest core. Report the space that way, so the
@@ -1283,6 +1297,7 @@ rt::Task<void> Osd::stats_loop() {
         if (!r.valid) continue;
         for (auto& [pgid, st] : r.pg_stat) m->pg_stat[pgid] = st;
         for (auto& pgid : r.primary_pgs) pools.insert(pgid.pool());
+        unsplit.insert(r.unsplit.begin(), r.unsplit.end());
         os.statfs.total += r.store.data_bytes_total;
         os.statfs.data_stored += r.store.data_bytes_used;
         os.num_pgs += r.pgs;
@@ -1301,10 +1316,15 @@ rt::Task<void> Osd::stats_loop() {
       }
     }
     send_full_state(used, room, &full_report);
-    auto say = compression.look(*map_, cfg_.whoami, pools, own_compression(cct_));
-    for (auto& l : say.log) std::cerr << "osd." << cfg_.whoami << ": " << l << std::endl;
-    for (auto& l : say.cluster_log) OstreamTemp(CLOG_WARN, &clog_sink()) << l;
-    if (!say.health.empty()) os.os_alerts[cfg_.whoami][kNoCompression] = std::move(say.health);
+    auto tell = [&](const char* check, PoolNotice::Say say) {
+      for (auto& l : say.log) std::cerr << "osd." << cfg_.whoami << ": " << l << std::endl;
+      for (auto& l : say.cluster_log) OstreamTemp(CLOG_WARN, &clog_sink()) << l;
+      if (!say.health.empty()) os.os_alerts[cfg_.whoami][check] = std::move(say.health);
+    };
+    tell(kNoCompression, compression.look(*map_, cfg_.whoami, pools, own_compression(cct_)));
+    tell(kPgNumChange, pg_num.look(*map_, cfg_.whoami, pools, unsplit));
+    for (auto& pgid : merges_to_refuse(*map_, cfg_.whoami))
+      mon_->send(new MOSDPGReadyToMerge(pgid, {}, {}, 0, 0, false, map_->get_epoch()));
     os.up_from = up_epoch_;
     os.seq = (uint64_t(up_epoch_) << 32) | seq;
     os.num_osds = 1;

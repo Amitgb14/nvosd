@@ -277,6 +277,7 @@ nobody has yet run them from scratch on another machine.
 | Old copies | `scripts/stray-check.sh` (`quickstart.sh --size 3`) | copies of a PG on OSDs that no longer serve it go once the PG is clean, and none that is needed: moves; restarts of all OSDs, of the primary and of the OSD with the old copy; an OSD that was away; copies in use again while they are removed; SIGKILL of all OSDs during recovery, backfill and removals. Pools of one, two and three copies: the PGs in the stores compared with the map, every object read, a deep scrub at the end |
 | Flags | `scripts/flags-check.sh` (`quickstart.sh --size 3`), or only some of its steps | `norecover`, `nobackfill`, `norebalance`, `noscrub`, `nodeep-scrub` and `nosnaptrim`: with the flag set the work is there and does not move, unset it ends, with no restart; also set in the middle of a backfill. A read under `norecover`, a degraded PG under `norebalance`, a scrub that is asked for under `noscrub` |
 | Compression options | `osd_compression_test`; `scripts/compression-check.sh` (`quickstart.sh --size 3`) | which options warn, where and how often; on a cluster the warning comes and goes, the cluster log has it once, and data is written and read meanwhile |
+| `pg_num` | `osd_pg_num_test`; `scripts/pg-num-check.sh` (`quickstart.sh --size 3`) | when the OSD warns, and which merges it refuses; on a cluster a pool that is to shrink goes on working, one that grew is warned of, also after a restart |
 | PG log size | `scripts/pg-log-check.sh` (`quickstart.sh --size 2 --cores 8`) | logs of thousands of entries with names of 2 KiB, on the smallest store log: merged by a replica and by a primary, divergent, written while the OSD is killed; objects that only a lost OSD had, also in logs of an older build (`created`, `twice`, `upgrade`), and stores written by both builds in turn (`back`); an OSD that is behind and one with writes of its own, back at once on objects of an older build (`missed`); objects that only an OSD has which no longer serves the PG (`stray`); an object whose version is damaged (`damaged`); and a backfill that removes 9000 objects |
 | Full OSDs | `scripts/full-check.sh`, on a cluster of its own with small stores (`quickstart.sh --osds 3 --size 2 --cores 1`; `toofull` and `noroom` put all their data on one core, and stop at once where it does not fit) | pools filled with omap (small, middle, large values), data, and all of it, until writes are refused: no OSD stops, also when one restarts, what was acked is there, and deletes give the space back; `recovery_toofull` and `backfill_toofull`, by the ratios, half way through a backfill, and for one object that does not fit beside its old copy; writes of one client to one object, some of them without room, arrive in the order it sent them |
 | Stored maps | `osd_maps_test`; `scripts/old-maps-check.sh`; `scripts/maps-check.sh OLD_NVOSD_OSD` | maps against those of simulated monitors, with crashes, damage, wrong CRCs, no room and maps larger than a log record; what clients with an older map are sent; on the cluster, with a build from before maps were stored as incrementals: upgrade, refusal by the old build, a damaged map, the way back and up again, with data |
@@ -361,7 +362,8 @@ only. The order of the work (#80 has the state of each ticket):
    in pieces (#76), stored OSD maps (#11). Done: client messages (#13).
 3. **Running it:** admin commands and slow requests (#75), sharing maps
    (#14), PG split and merge (#15). Until #15 is done `pg_num` must not
-   change, so the autoscaler must be off for every pool on nvosd OSDs.
+   change: the OSDs warn (`NVOSD_PG_NUM`, see "`pg_num`" below), and
+   `nopgchange` on every pool on nvosd OSDs is the protection.
 4. **Trust:** CI with sanitizers (#77), simulation and fuzzing (#78), and
    tests on several hosts with PLP drives (#18). These start as early as
    there is room, not last.
@@ -1034,6 +1036,30 @@ fit.
     that the OSD was given in `ceph.conf` or by `ceph config` and that are not at their default,
     if `bluestore_compression_mode` is one of them. With mode `none`, the default, nobody asks for
     compression, and the others mean nothing.
+- **`pg_num`** (`osd/pg_num_notice.h`) must not change: nvosd does not split or merge PGs yet
+  (#15), and the monitors ask no OSD.
+  - `NVOSD_PG_NUM` in `ceph health detail`, with a line in the cluster log and in the OSD's, as for
+    compression options: for a pool whose autoscaler is on, whose `pg_num` is to change, or grew.
+    The pool flag `nopgchange` ends the first two for good: the monitors then refuse a change, the
+    manager's too.
+  - **Growing cannot be refused.** The new PGs stay `unknown`, ops on their objects hang, and
+    `pg_num` cannot be set back: the manager merges only PGs that are clean. The objects are still
+    in the store, under the PG they came from. An OSD that starts later knows such a PG by the split
+    bits of its collection, which are those of the smaller `pg_num`: any copy it has, also one that
+    stays when the PG has moved, as the copies made after that have the new bits.
+  - A PG of a pool that grew still has its children's objects. If it moves to another OSD, that one
+    gets only what is the PG's by the new `pg_num`; so the old copy is not removed ("our copy
+    stays" in the log) until the pool is deleted. Not so in a store from before collections were
+    kept: it has no split bits for its old PGs. There the copy goes, its children's objects stay in
+    the store without a PG, and after a restart nothing tells that the pool grew.
+  - **Shrinking is refused.** The monitors announce each merge (`pg_num_pending`), and both PGs take
+    no writes until their OSDs are ready. Each nvosd OSD that has one of the two answers "not ready",
+    at most a second later, and the monitors drop the attempt. The manager tries again, so ops on
+    these two PGs wait a moment again and again until somebody sets `pg_num` back. Meanwhile the
+    manager lowers `pgp_num`, and raises it again in steps after that. `nopgchange` stops this as
+    well, so a pool with the flag whose `pgp_num` is not at its target is warned of, too. Not if
+    `pg_num` is not at its target either: the way out is to take the flag away for a while, and the
+    manager would then go on to change `pg_num`.
 - **The cluster log** (`osd/cluster_log.h`): what a PG says of damaged, unreadable and unfound
   objects, and what the OSD says of itself, goes to the monitors as in `ceph-osd` (`ceph -w`,
   `ceph log last`), and warnings and errors also to the OSD's own log. A core only queues its
@@ -1205,6 +1231,12 @@ keep that rule, and do it in several (`src/store/staged.h`):
 - *Why not for ever*: a PG is active once all its OSDs have the log. An OSD that is up and
   waits keeps the PG out of service on all of them; one that is down does not. So at the
   end it says why, has itself marked down, and stops.
+- *How long the PG can be without service for this*: the 2 minutes, and some seconds until the OSD is
+  marked down and the others have peered, 124 s for the slowest client in `pg-log-check.sh fullprimary`. If room
+  comes earlier, until up to 5 s after that. The clients' reads and writes wait and get no error, whether
+  the OSD is the PG's primary or a replica. As the primary it is rare: by default an OSD that is more than 100
+  objects behind is not the primary before it has them (`osd_force_auth_primary_missing_objects`,
+  `osd_async_recovery_min_cost`), and gets its log as a replica.
 - *The next start* on a store still full does not boot (a note in the store,
   `src/osd/short_note.h`): each boot would cost the PG 2 minutes more, and have the monitors
   wait `mon_osd_down_out_interval` anew, so that the copies are never made elsewhere. It runs, stays down,
