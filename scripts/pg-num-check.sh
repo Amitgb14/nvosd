@@ -18,7 +18,7 @@ fail() { echo "FAIL $*"; exit 1; }
 ok() { echo "ok   $*"; }
 read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
 [[ ${#OSDS[@]} == 3 ]] || fail "need exactly 3 nvosd OSDs (found: ${OSDS[*]:-none})"
-clean_up() { podman unpause nvosd-mgr; for p in $A $B $M; do c osd pool rm $p $p --yes-i-really-really-mean-it; done; } >/dev/null 2>&1
+clean_up() { podman unpause nvosd-mgr || true; for p in $A $B $M; do c osd pool rm $p $p --yes-i-really-really-mean-it; done; } >/dev/null 2>&1
 trap clean_up EXIT
 until_() {  # until_ SECONDS WHAT COMMAND...
   local end=$((SECONDS + $1)) what=$2
