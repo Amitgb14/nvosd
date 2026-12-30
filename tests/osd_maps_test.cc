@@ -18,6 +18,7 @@
 #include "messages/MOSDAlive.h"
 #include "messages/MOSDBoot.h"
 #include "messages/MOSDOp.h"
+#include "messages/MOSDOpReply.h"
 #include "messages/MOSDMap.h"
 #include "messages/MOSDPGLog.h"
 #include "messages/MOSDPGTemp.h"
@@ -2007,6 +2008,42 @@ class SharedMapsTest : public MonitoredTest {
   Mon mon;
   int tid = 0;
 };
+// Its data is not there (net::too_long()): answered at once, whatever else would keep an op waiting or drop it.
+TEST_F(SharedMapsTest, TooLongOpIsRefused) {
+  with([&]() -> rt::Task<void> {
+    auto c = connect();
+    const auto pool = mon.now->get_pools().begin()->first;
+    auto ask = [&](bool too_long, bool write, epoch_t e) -> rt::Task<std::vector<int>> {
+      spg_t pg(pg_t(0, pool));
+      auto m = ceph::make_message<MOSDOp>(0, ++tid, hobject_t(object_t("o"), "", CEPH_NOSNAP, 0, pool, ""), pg, e, 0, 0);
+      ceph::bufferlist bl;
+      bl.append("data");
+      if (write) m->write(0, bl.length(), bl);
+      else m->read(0, 4);
+      net::hold_share(*m, shared->client_budget.try_take(1), nullptr, too_long);
+      OsdTest::op(*osd, c.conn, std::move(m));
+      std::vector<int> answers;
+      for (const auto until = rt::Clock::now() + 50ms; rt::Clock::now() < until; co_await r.sleep_for(1ms))
+        for (auto& a : c.end.read(g_ctx.get(), c.fd))
+          if (a->get_type() == CEPH_MSG_OSD_OPREPLY) {
+            EXPECT_EQ(a->get_tid(), ceph_tid_t(tid));
+            answers.push_back(static_cast<MOSDOpReply&>(*a).get_result());
+          }
+      co_return answers;
+    };
+    const std::vector<int> refused{-EMSGSIZE}, none;
+    for (epoch_t e : {epoch_t(1), osd->epoch(), osd->epoch() + 1})
+      for (bool write : {true, false}) EXPECT_EQ(co_await ask(true, write, e), refused) << e << write;
+    EXPECT_EQ(OsdTest::waiting_for_map(*osd), 0u);
+    EXPECT_EQ(co_await ask(false, true, osd->epoch() + 1), none);  // any other waits for the map
+    EXPECT_EQ(OsdTest::waiting_for_map(*osd), 1u);
+    EXPECT_EQ(co_await ask(true, true, osd->epoch()), refused);    // and does not hold it up
+    // Who may do nothing hears that.
+    c.conn->osd_caps = parse_caps(AuthCapsInfo());
+    EXPECT_EQ(co_await ask(true, true, osd->epoch()), std::vector<int>{-EPERM});
+  });
+}
+
 TEST_F(SharedMapsTest, OnceForEachConnectionAndEpoch) {
   with([&]() -> rt::Task<void> {
     auto c = connect(), d = connect();

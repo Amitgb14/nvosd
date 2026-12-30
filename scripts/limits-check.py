@@ -9,7 +9,8 @@
 #   limits-check.py POOL huge OBJECT    one omap value of 20 MiB (an older OSD takes it)
 #   limits-check.py POOL small OBJECT   ... which goes again
 #   limits-check.py POOL op OBJECT [S]  a write and a read of it, done in S seconds (10)
-#   limits-check.py POOL toolong MIB    a write of so much, for 8 s: it is not answered
+#   limits-check.py POOL toolong MIB BESIDE   a write of so much, more than a message may have:
+#                                       refused, and the client's next, to BESIDE, is answered
 #   limits-check.py POOL fill           many small writes (more than a short PG log keeps)
 import os, struct, sys, time
 import rados
@@ -17,7 +18,7 @@ import rados
 MIB = 1 << 20
 EFBIG, ENOSPC, ENAMETOOLONG, EMSGSIZE = 27, 28, 36, 90
 pool, what = sys.argv[1:3]
-c = rados.Rados(conffile="/etc/ceph/ceph.conf", conf={"rados_osd_op_timeout": sys.argv[4] if sys.argv[4:] and what != "snapwrite" else "10" if what == "op" else "60"})
+c = rados.Rados(conffile="/etc/ceph/ceph.conf", conf={"rados_osd_op_timeout": sys.argv[4] if sys.argv[4:] and what not in ("snapwrite", "toolong") else "10" if what == "op" else "60"})
 c.connect()
 io = c.open_ioctx(pool)
 failed = 0
@@ -122,14 +123,18 @@ elif what == "small":
     with rados.WriteOpCtx() as op:
         io.remove_omap_keys(op, ("huge",))
         io.operate_write_op(op, sys.argv[3])
-elif what == "toolong":  # a message that no OSD reads: librados sends it again and again
+elif what == "toolong":  # (both go to one OSD, on one connection)
     done = io.aio_write("toolong", b"d" * (int(sys.argv[3]) * MIB))
-    time.sleep(8)
-    if done.is_complete():
-        print("answered: %d" % done.get_return_value())
-        failed = 1
+    beside = io.aio_write(sys.argv[4], b"d")
+    end = time.time() + 30
+    while time.time() < end and not (done.is_complete() and beside.is_complete()):
+        time.sleep(0.1)
+    for name, op, want in ("a write of %s MiB" % sys.argv[3], done, -EMSGSIZE), ("the client's next one", beside, 0):
+        got = op.get_return_value() if op.is_complete() else "no answer in 30 s"
+        failed += got != want
+        print("%s %s: %s" % ("ok  " if got == want else "FAIL", name, got), flush=True)
     sys.stdout.flush()
-    os._exit(failed)  # (a shutdown would wait for the write)
+    os._exit(failed)  # (a shutdown would wait for a write without an answer)
 elif what == "op":
     try:
         omap(sys.argv[3], {"op": b"1"})

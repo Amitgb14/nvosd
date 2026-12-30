@@ -2726,6 +2726,14 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
   auto refuse = [&](int r, const char* why) { refuse_op(*c, *op, r, why); };
   // A client that may do nothing is told so now: none of its ops are held.
   if (!c->osd_caps || c->osd_caps->grants.empty()) return refuse(-EPERM, "no caps");
+  // Its data is not here, and no OSD takes it: not held, nor looked at any further.
+  if (net::too_long(*op)) {
+    if (sh_.say_too_long.due(rt::Clock::now()))
+      lderr(cct_) << "refused an op of " << op->get_source() << " (" << c->peer_entity() << ") at " << c->peer_addr()
+                  << " on " << op->get_oid().name.substr(0, 100) << ": " << op->get_data_len()
+                  << " bytes of data are more than a message may have" << dendl;
+    return refuse(-OSD_WRITETOOBIG, "too long");
+  }
   share_maps(c, op->get_map_epoch());
   if (!accepted) accepted = accepted_.add(c->fence, op->get_map_epoch(), op);
   OPTRACE(op, "dispatch (our e" << epoch() << ")");
