@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/test-cluster.sh, scripts/m4-check.sh, bench/write-cost.sh, bench/write-time.sh,
+# scripts/test-cluster.sh, scripts/m3-check.sh, scripts/m4-check.sh, bench/write-cost.sh, bench/write-time.sh,
 # bench/model-load, bench/key-length and some
 # functions of scripts/flags-check.sh and scripts/stray-check.sh against
 # stubs of podman, of the ceph and rados commands, of nvosd-osd and of
@@ -58,7 +58,7 @@ case $cmd in
     if grep -qx "$name" "$ST/dies" 2>/dev/null; then echo exited >"$ST/ctr/$name"; exit 0; fi
     echo running >"$ST/ctr/$name"
     [[ $name == *-mgr && ! -f $ST/mgr_never ]] && echo $(($(<"$ST/mgr_epoch") + 1)) >"$ST/mgr_epoch" && echo true >"$ST/mgr_available"
-    [[ $name == *-osd* && ! -f $ST/osd_never ]] && echo "$((RANDOM + 100))" >"$ST/up/${name##*-osd}"
+    [[ $name == *-osd* && ! -f $ST/osd_never ]] && date +%s%N >"$ST/up/${name##*-osd}"
     exit 0 ;;
   container)
     [[ $1 == exists ]] && { [[ -f $ST/ctr/$2 ]]; exit; }
@@ -174,6 +174,8 @@ if "--mkfs" in sys.argv:
     sys.exit()
 if not os.path.exists(os.environ["ST"] + "/no_open"):
     f = open(data + "/block", "a")
+with open(os.environ["ST"] + "/osd_args", "a") as args:
+    args.write(" ".join(sys.argv[1:]) + "\n")
 print("osd.%s is up in epoch 5" % os.path.basename(data), flush=True)
 again = os.environ["ST"] + "/signal_again"  # to write-cost.sh, while it starts them
 if os.path.exists(again):
@@ -626,6 +628,111 @@ t_other_checks_leave_reporters() {
   use_fake_cluster
   m4 recovery; expect 0 recovery
   ! grep -Eq "ceph config (set|rm)" "$ST/calls" || no "touched the configuration"
+}
+
+# ---- no-crash.sh ----
+nc_setup() {  # a check script that does what $ST/does says; it hangs after "started", and cleans up slowly
+  mkdir -p "$R/build"; cat >"$R/scripts/some-check.sh" <<'CHECK'
+#!/usr/bin/env bash
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" "${EXPECTED:-}" "$0" "$@"
+trap 'echo begun >>"$ST/cleaned"; /usr/bin/sleep 0.3; echo done >>"$ST/cleaned"' EXIT
+trap 'exit 7' INT TERM HUP
+cd "$(dirname "$0")/.."
+. "$ST/does"
+CHECK
+  chmod +x "$R/scripts/some-check.sh"
+}
+nc() { echo "$1" >"$ST/does"; timeout 60 "$R/scripts/some-check.sh" >"$ST/out" 2>&1; rc=$?; }
+t_no_crash() {
+  nc_setup; tc up; stores 1
+  nc 'exit 0'; expect 0 "nothing happened"
+  nc 'exit 3'; expect 3 "the check's own status"
+  nc 'echo "*** Caught signal" >>build/osd1.log'; expect 1 "a crash"; says "FAIL an OSD crashed"; says "osd1: "
+  nc 'exit 0'; expect 0 "an old crash"
+  nc 'echo "osd2: FAILED ceph_assert" >>build/osd-crashes.log'; expect 1 "a crash before a new start"; says "osd2: "
+  # As an OSD that aborts writes it: the message, the signal handler's line, and both again with the last events.
+  # shellcheck disable=SC2016
+  local a='aborts() { local i; for i in 1 2; do echo "osd.cc: 9: ceph_abort_msg(\"$2\")"; echo "-1 *** Caught signal (Aborted) **"; done >>"build/$1.log"; }; '
+  EXPECTED='of the test' nc "$a aborts osd1 'of the test'"; expect 0 "one that is meant"
+  EXPECTED='of the test' nc "$a aborts osd1 'of the test'; scripts/test-cluster.sh nvosd-start 1 >/dev/null; scripts/test-cluster.sh nvosd-stop 1 >/dev/null"
+  expect 0 "one that is meant, before a new start"
+  EXPECTED='of the test' nc "$a aborts osd1 another"; expect 1 "another than is meant"; says "osd1: .*another"
+  EXPECTED='of the test' nc "$a aborts osd1 'of the test'; aborts osd2 another"; expect 1 "another of another OSD"; says "osd2: "
+  ! grep -q "osd1: " "$ST/out" || no "it names the OSD whose abort is meant"
+  EXPECTED='of the test' nc "$a aborts osd1 'of the test'; echo '*** Caught signal (Segmentation fault) **' >>build/osd1.log"
+  expect 1 "another signal after one that is meant"
+  EXPECTED='of the test' nc "$a aborts osd1 'of the test'; scripts/test-cluster.sh nvosd-start 1 >/dev/null; echo '*** Caught signal (Aborted) **' >>build/osd1.log; scripts/test-cluster.sh nvosd-stop 1 >/dev/null"
+  expect 1 "an abort without a message, a start after one that is meant"
+  nc 'true & wait $!; echo $! >build/osd0.pid'; expect 1 "an OSD that is gone"; says "not running any more: osd0"
+}
+t_no_crash_put_away() {  # a log that the check takes away: its crashes still count, but for one that this step wants
+  nc_setup
+  local a='aborts() { local i; for i in 1 2; do echo "osd.cc: 9: ceph_abort_msg(\"$2\")"; echo "*** Caught signal (Aborted) **"; done >>"build/$1.log"; }; away() { scripts/no-crash.sh --put-away "$@" || exit 9; }; '
+  nc "$a aborts osd1 full; away 1 full; [[ ! -e build/osd1.log ]]"; expect 0 "meant in this step"
+  nc "$a aborts osd1 full; away 1"; expect 1 "not said to be meant"; says "osd1: .*full"
+  nc "$a aborts osd1 full; away 1 other"; expect 1 "another is meant"
+  nc "$a aborts osd1 full; aborts osd2 full; away 1 full"; expect 1 "the same of another OSD"; says "osd2: "
+  ! grep -q "osd1: " "$ST/out" || no "it names the OSD whose abort is meant"
+  nc "$a aborts osd1 full; away 1 full; aborts osd1 full"; expect 1 "the same again later"
+  nc "$a aborts osd1 full; echo '*** Caught signal (Segmentation fault) **' >>build/osd1.log; away 1 full"; expect 1 "another crash in the same log"
+  nc "$a away 1 full; : >build/osd1.log; away 1; away 1"; expect 0 "no log, an empty one"
+  EXPECTED=full nc "$a aborts osd1 full; away 1"; expect 0 "meant in the whole check"
+}
+t_no_crash_expected() {  # what the checks expect, as they say it: an assert in Ceph's sources is never meant
+  nc_setup
+  local f e s n=0
+  for f in "$SCRIPTS"/*-check.sh; do
+    e=$(sed -n "s/^\[\[ .*NO_CRASH.*no-crash.sh\" '\([^']*\)' .*/\1/p" "$f"); [[ $e ]] || continue
+    n=$((n + 1))
+    EXPECTED=$e nc "echo 'ceph_abort_msg(\"$e\")' >>build/osd1.log; echo '*** Caught signal (Aborted) **' >>build/osd1.log"; expect 0 "$(basename "$f"): the abort it wants"
+    for s in PGLog.cc PGLog.h PeeringState.cc; do
+      EXPECTED=$e nc "echo '/ceph/src/osd/$s: 100: FAILED ceph_assert(x)' >>build/osd2.log; echo '*** Caught signal (Aborted) **' >>build/osd2.log"
+      expect 1 "$(basename "$f"): an assert in $s"
+    done
+  done
+  ((n == 2)) || no "$n checks expect an abort, not 2: hung-check.sh and pg-log-check.sh"
+}
+t_no_logs_taken_away() {  # by a check itself: a crash in them would not count
+  ! grep -nE '(rm|mv) [^#]*build/osd[^ ]*\.log' "$SCRIPTS"/*-check.sh || no "use no-crash.sh --put-away"
+}
+t_no_crash_stopped() {  # to the guard alone, and as from timeout: to it, then to its group. The check cleans up, once.
+  nc_setup; echo 'touch "$ST/started"; /usr/bin/sleep 20; exit 0' >"$ST/does"
+  local sig how pid t0
+  for sig in TERM INT HUP; do for how in alone group; do
+    rm -f "$ST/started" "$ST/cleaned"; t0=$SECONDS
+    # shellcheck disable=SC2016
+    setsid -w env --default-signal=INT,TERM,HUP bash -c 'echo $$ >"$ST/nc.pid"; exec "$R/scripts/some-check.sh"' >"$ST/out" 2>&1 &
+    soon test -e "$ST/started"; pid=$(<"$ST/nc.pid"); kill -$sig "$pid"; [[ $how == alone ]] || kill -$sig -- "-$pid"
+    wait $!; rc=$?
+    [[ $rc != 0 ]] || no "$sig, $how: it says that all is well"
+    [[ $(tr '\n' ' ' <"$ST/cleaned") == "begun done " ]] || no "$sig, $how: cleaned up: $(tr '\n' ' ' <"$ST/cleaned")"
+    ((SECONDS - t0 <= 10)) || no "$sig, $how: ended after $((SECONDS - t0)) s"
+  done; done
+}
+t_no_crash_leaves_osds() {  # one that the check started goes on, whoever gets the signal, and stops when it is told to
+  nc_setup; tc up; stores 0
+  # shellcheck disable=SC2016
+  echo 'scripts/test-cluster.sh nvosd-start 0 >/dev/null && touch "$ST/started"; /usr/bin/sleep 20; exit 0' >"$ST/does"
+  local sig how pid osd
+  for sig in TERM INT HUP; do for how in alone group; do
+    rm -f "$ST/started"
+    # shellcheck disable=SC2016
+    setsid -w env --default-signal=INT,TERM,HUP bash -c 'echo $$ >"$ST/nc.pid"; exec "$R/scripts/some-check.sh"' >"$ST/out" 2>&1 &
+    soon test -e "$ST/started"; pid=$(<"$ST/nc.pid") osd=$(<"$R/build/osd0.pid")
+    kill -$sig "$pid"; [[ $how == alone ]] || kill -$sig -- "-$pid"
+    wait $!; rc=$?
+    [[ $rc != 0 ]] || no "$sig, $how: it says that all is well"
+    grep -q "nvosd-osd" "/proc/$osd/cmdline" 2>/dev/null || no "$sig, $how: osd.0 does not run any more"
+    ! grep -q "not running any more" "$ST/out" || no "$sig, $how: $(tail -1 "$ST/out")"
+    tc nvosd-stop 0; expect 0 "$sig, $how: stop"
+    ! kill -0 "$osd" 2>/dev/null || no "$sig, $how: osd.0 did not stop"
+  done; done
+}
+t_no_crash_in_every_check() {  # m0 and the one of NvStore have no nvosd OSDs
+  local f
+  for f in "$SCRIPTS"/*-check.sh; do
+    [[ $f == */m0-check.sh || $f == */nvstore-cluster-check.sh ]] || grep -q '^\[\[ ${NO_CRASH:-} \]\] || exec .*/no-crash.sh' "$f" || no "$(basename "$f") does not call no-crash.sh"
+  done
 }
 
 # ---- quickstart ----
@@ -1120,6 +1227,21 @@ t_model_load_librbd_size() {  # whole 4 MiB, 3300 MiB at most, and not past the 
     grep -q -- "--size=${z#* } " "$ST/calls" || no "a file of ${z% *}: $(grep -o -- "--size=[^ ]*" "$ST/calls" | head -1)"
   done
 }
+t_model_load_cold() {  # cold.sh: each pass with the cache on and off, a failed one is named, and a signal does not wait for the end
+  ml_setup; THREADS="1 8" RUNS=2 ml "$C/cluster.sh" nvosd "$C/cold.sh"; expect 0 "cold.sh"; ml_clean "cold.sh"
+  [[ $(grep -c '^C {' "$ST/out") == 24 ]] || no "$(grep -c '^C {' "$ST/out") lines, not 24"
+  says "| 8 | full | off | 2 |"; says "| 1 | hit | on | 2 |"; ! grep "| hit | off" "$ST/out" || no "hits without a cache"
+  # Each start: the first one, then on and off for 2 depths, twice. The cache's option comes beside the caller's.
+  local l got want; for l in nvosd nvosd-no-poll; do
+    [[ $l == nvosd ]] || { rm "$ST/osd_args"; THREADS="1 8" RUNS=2 ml "$C/cluster.sh" $l "$C/cold.sh"; expect 0 "cold.sh, $l"; ml_clean "cold.sh, $l"; }
+    want="9 4 $([[ $l == nvosd ]] && echo 0 || echo 9)"
+    got="$(wc -l <"$ST/osd_args") $(grep -c -- "--cache-mb 0" "$ST/osd_args") $(grep -c -- "--no-poll" "$ST/osd_args")"
+    [[ $got == "$want" ]] || no "$l: starts, without a cache, without polling: $got, not $want"
+  done
+  ml "$C/cluster.sh" bluestore "$C/cold.sh"; expect 2 "cold.sh with BlueStore"; ml_clean "cold.sh with BlueStore"
+  touch "$ST/import_hangs"; ml "$C/cluster.sh" nvosd "$C/cold.sh" & ml_signalled TERM "" "$ST/importing" 10; ml_clean "cold.sh, TERM"
+  rm "$ST/import_hangs"; touch "$ST/fio_fails"; RUNS=1 ml "$C/cluster.sh" nvosd "$C/cold.sh"; expect 1 "cold.sh, fio fails"; says "FAILED: cache off, 1 at once, run 1"; says "no results"
+}
 t_model_load_image() {  # IMG is for all of Ceph
   ml_setup; IMG=example/ceph:x ml "$C/cluster.sh" bluestore "$ST/file"; expect 0 "with IMG"
   ! grep "podman run" "$ST/calls" | grep -v example/ceph:x | grep . >&2 || no "runs another image"
@@ -1214,6 +1336,65 @@ t_key_length_tables() {  # no difference is claimed where the turns overlap, nor
   sums 16,100 512,50; says "a second | 100 | 50.0 |"
   sums 512,50 512,60; says "a second | 55.0 (50.0 to 60.0) |"
   sums; [[ $rc == 1 ]] || no "no results, exit $rc"; says "no results"
+}
+
+# ---- m3-check.sh ----
+# With an rbd whose bench writes what the second gives, as Ceph's does, on a
+# clock that only sleep moves. (Its rados knows no snapshots: we look at RBD's part.)
+m3() {
+  mkdir -p "$ST"/{bin,img,tmp}; echo 100 >"$ST/clock"
+  cat >"$ST/bin/date" <<'STUB'
+#!/bin/bash
+cat "$ST/clock"
+STUB
+  cat >"$ST/bin/sleep" <<'STUB'
+#!/bin/bash
+echo $(($(<"$ST/clock") + 1)) >"$ST/clock.$$"; mv "$ST/clock.$$" "$ST/clock"
+exec /usr/bin/sleep 0.005
+STUB
+  cat >"$ST/bin/podman" <<'STUB'
+#!/bin/bash
+shift 2  # exec nvosd-mon
+exec "$@"
+STUB
+  cat >"$ST/bin/rados" <<'STUB'
+#!/bin/bash
+echo "watcher= reply NOTIFY cookie"
+STUB
+  cat >"$ST/bin/rbd" <<'STUB'
+#!/bin/bash
+# An image or a snapshot is a file: what was imported, and a line for each different write.
+# ST/lost: writes are acknowledged and lost.
+f() { echo "$ST/img/${1//\//_}"; }
+a=(); for x in "$@"; do [[ $x == --rbd-cache=* ]] || a+=("$x"); done
+set -- "${a[@]}"; l=$(f "${*: -1}")
+case "$1 $2" in
+  "info "*) echo "features: layering, exclusive-lock, object-map" ;;
+  "create "*) : >"$(f "$2")" ;;
+  "import "*) cp "$2" "$l" ;;
+  "export "*) cat "$(f "$2")" ;;
+  "bench "*)
+    [[ $* == *"--io-type write"* ]] && echo "$(<"$ST/clock") $l" >>"$ST/writes"
+    [[ $* != *"--io-type write"* || -f $ST/lost ]] || grep -aqx "write $(<"$ST/clock")" "$l" || echo "write $(<"$ST/clock")" >>"$l" ;;
+  "diff "*) printf 'Offset Length Type\n0 4096 data\n' ;;
+  "snap create") cp "${l%@*}" "$l" ;;
+  "snap rollback") cp "$l" "${l%@*}" ;;
+  "clone "*) cp "$(f "$2")" "$l" ;;
+esac
+exit 0
+STUB
+  chmod +x "$ST"/bin/*
+  sed -i "s|/tmp|$ST/tmp|g; s/head -c 32M/head -c 32K/" "$R/scripts/m3-check.sh"
+  PATH=$ST/bin:$PATH timeout 60 "$R/scripts/m3-check.sh" >"$ST/out" 2>&1; rc=$?
+}
+t_m3_writes_in_later_seconds() {
+  m3; says "^ok   rbd snapshots"
+  [[ $(grep -c m3snap "$ST/writes") == 2 ]] || no "writes to the image: $(cat "$ST/writes")"
+  [[ -z $(grep -E 'm3snap|m3child' "$ST/writes" | cut -d' ' -f1 | uniq -d) ]] || no "two writes in one second: $(cat "$ST/writes")"
+}
+t_m3_lost_write() {
+  touch "$ST/lost"
+  m3; expect 1 "m3-check with writes that are lost"; says "^head did not change"; says "^FAIL rbd snapshots"
 }
 
 run_case() {

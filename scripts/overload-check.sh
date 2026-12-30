@@ -16,6 +16,7 @@
 #     [resent, or one of its two cases: resent-another, resent-same]
 # Makes and deletes the pools nvheld, nvlive, nvorder and nvresent.
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 MORE=${OVERLOAD_MORE:-1000}  # MiB an OSD may grow by
 c() { timeout 120 podman exec nvosd-mon ceph "$@"; }
