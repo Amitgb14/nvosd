@@ -25,7 +25,10 @@ case "$*" in
   "osd crush add-bucket nvosd root") touch "$T/root" ;;
   "auth get-or-create osd.42"*) printf '[osd.42]\n\tkey = x\n' ;;
   "config generate-minimal-conf") printf '[global]\n\tfsid = f\n\tmon_host = v2:127.0.0.1:3300\n' ;;
-  "osd safe-to-destroy"*) exit 0 ;;
+  "osd safe-to-destroy"*)
+    # $T/unsafe: a reason for each time that it is asked before it says yes
+    [[ -s $T/unsafe ]] || exit 0
+    head -1 "$T/unsafe" >&2; sed -i 1d "$T/unsafe"; exit 11 ;;
   "config get mon public_network") [[ -f $T/pubnet ]] && cat "$T/pubnet" ;;
   "mon dump -f json") echo '{"mons":[{"public_addrs":{"addrvec":[{"type":"v2","addr":"127.0.0.1:3300","nonce":0}]}}]}' ;;
 esac
@@ -202,6 +205,14 @@ mkdir -p "$T/data/42"
 run remove 42 --yes
 if called "osd out 42" && called "osd purge 42" && [[ ! -e $T/data/42 ]]; then
   ok "remove drains and purges"; else bad "remove drains and purges"; fi
+# it says why it waits, once for each reason, and purges only after that
+reset
+mkdir -p "$T/data/42"
+printf '%s\n' "EAGAIN: 2 pgs" "EAGAIN: 2 pgs" "EAGAIN: 1 pgs" >"$T/unsafe"
+NVOSD_POLL_S=0 run remove 42 --yes
+if [[ $(grep -c "not yet: EAGAIN: 2 pgs" "$T/out") == 1 && $(grep -c "not yet: EAGAIN: 1 pgs" "$T/out") == 1 ]] &&
+  [[ $(grep -c safe-to-destroy "$T/calls") == 4 ]] && called "osd purge 42"; then
+  ok "remove says why it waits"; else bad "remove says why it waits"; fi
 
 echo "$fails failed"
 exit $((fails > 0))

@@ -269,7 +269,8 @@ than hosts, for clusters with nvosd on fewer hosts than a pool's size.
 - `deploy/nvosd-deploy.sh status | start ID | stop ID`.
 - `deploy/nvosd-deploy.sh remove ID --yes` marks it out, waits until its
   data has moved (`ceph osd safe-to-destroy`), stops and purges it. The
-  device is not wiped.
+  device is not wiped. While it waits it says why: Ceph calls no OSD safe
+  while any PG is "unknown", such as one of a pool whose rule finds no OSD.
 - cephadm does not manage these OSDs and reports them as stray daemons;
   `ceph config set mgr mgr/cephadm/warn_on_stray_daemons false` silences it.
 - Upgrades: a newer build converts older stores (formats 3 to 7) at its first

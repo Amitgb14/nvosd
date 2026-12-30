@@ -351,7 +351,14 @@ remove() {
   [[ $yes == --yes ]] || die "remove: add --yes (moves osd.$id's data away, then deletes the OSD)"
   ceph_ osd out "$id" >/dev/null
   echo "waiting until osd.$id's data has moved..."
-  until ceph_ osd safe-to-destroy "$id" >/dev/null 2>&1; do sleep 10; done
+  # Why it still waits, each time that changes. (A PG of any pool that is "unknown" is enough,
+  # also one that has nothing to do with this OSD: then it waits until that is mended.)
+  local why= had=
+  until why=$(ceph_ osd safe-to-destroy "$id" 2>&1 >/dev/null); do
+    [[ $why == "$had" ]] || echo "not yet: $why"
+    had=$why
+    sleep "${NVOSD_POLL_S:-10}"
+  done
   stop "$id" || true
   ceph_ osd purge "$id" --yes-i-really-mean-it >/dev/null
   rm -rf "${DATA_ROOT:?}/$id"
