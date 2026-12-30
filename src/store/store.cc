@@ -2472,6 +2472,9 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     }
     ckpt_lock.unlock();
     bump();  // the next one can start
+    // What was freed while it ran waits for another, and the commits that freed it left that to us. (Only when the
+    // store is idle: one that starts at once could follow the last without end, if that did not empty the log enough.)
+    if (*alive) start_idle_wait();
   }
   // Moves inline data out of the log, freezes the changes made so far, merges
   // them into the tree, saves the bitmap's changes, and writes the header
@@ -2587,13 +2590,16 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     const bool soon = opts.idle_ckpt_ms && removed && fullness() > 0.85 &&
                       rt::Clock::now() - last_ckpt >= std::chrono::milliseconds(opts.idle_ckpt_ms);
     if (!log_full && !frees && !soon && changes_bytes() < layer_start()) {
-      if (opts.idle_ckpt_ms && !idle_waiting && space_waits()) {
-        idle_waiting = true;
-        rt::spawn(idle_checkpoint(weak_from_this()));
-      }
+      start_idle_wait();
       return;
     }
     start_checkpoint();
+  }
+
+  void start_idle_wait() {
+    if (failed || closing || !opts.idle_ckpt_ms || idle_waiting || !space_waits()) return;
+    idle_waiting = true;
+    rt::spawn(idle_checkpoint(weak_from_this()));
   }
 
   // Waits for a spell of opts.idle_ckpt_ms with no commit, then checkpoints
