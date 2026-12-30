@@ -1208,7 +1208,12 @@ keep that rule, and do it in several (`src/store/staged.h`):
 - *The next start* on a store still full does not boot (a note in the store,
   `src/osd/short_note.h`): each boot would cost the PG 2 minutes more, and have the monitors
   wait `mon_osd_down_out_interval` anew, so that the copies are never made elsewhere. It runs, stays down,
-  and boots once there is room. To have it give up its PGs, which makes room:
+  and boots once there is room. For a log from 1 MiB up that is what it takes in several
+  transactions, if that is less than in one: with long names the bound for one can be more than the
+  store has (#213). That is three times what it has, with the old keys that stay, and also room for its
+  largest transaction besides what is there by then: each is let in by such a bound, too. Should
+  a log be refused all the same after such a boot, the next note asks for an eighth more than the last
+  one, so the OSD does not boot and stop without end. To have it give up its PGs, which makes room:
   `ceph osd add-noin N`; once it is out, it boots, and they are removed. Then `ceph osd rm-noin N` and
   `ceph osd in N`. An older build does not know the note, and boots. The note counts no PG
   that is not in the store any more, nor one whose log has changed since. There is
@@ -1273,6 +1278,7 @@ monitors and managers never wait for clients (`net/msgr2.h`, `ClientLimits`).
 | What | Limit | At the limit |
 | --- | --- | --- |
 | Messages received, until they are freed | `osd_client_message_cap` (256) and `osd_client_message_size_cap` (500 MB) for the OSD, all cores; 0: none. Read every second | connections are not read from; first come, first served |
+| One message, all of its segments together | half of `osd_client_message_size_cap`, but at least `osd_max_write_size` and 16 MiB: 250 MB as it comes. Without a cap 256 MiB, or that if it is more. Seen in the frame's preamble, before there is memory for it | the connection is closed, with a line in the log (one in 10 s for the OSD, all cores; those of other OSDs are counted apart, so that no client keeps them out of the log). librados connects again and sends the op again, so that it never ends; and the client's other ops to that OSD hang with it, as the connection closes before they are read, each time. A write over `osd_max_write_size` and within this is read, and refused with an error as by `ceph-osd` |
 | Replies a client has not read | 64 MiB for each; for all of a core, its part of the size cap, except those with less than 64 KiB | that client is not read from. Notifies come without being asked for: with more than 64 MiB of those queued, it is closed at the next one |
 | A client whose machine takes (acknowledges) no byte of what is sent to it, or that stops in the middle of a message | 60 s | closed |
 | Notifies that wait for watchers | 64 MiB of payloads and answers and 16384 notifies, on each core | the notifier gets EBUSY |
@@ -1286,6 +1292,15 @@ monitors and managers never wait for clients (`net/msgr2.h`, `ClientLimits`).
   shares, so that cores do not write one counter for every message (from 33
   cores on, with the usual cap of 256 messages, there is too little for that);
   when somebody has to wait, all stocks go back.
+- **OSDs, monitors and managers** may send messages of just under 4 GiB, all segments
+  together: a push has an object whole, with its omap and all of its clones, so that a
+  smaller limit could keep an object from ever being recovered. In secure mode one segment
+  has less than 2 GiB, whoever sends it: it is decrypted by one call, whose length is an
+  `int`. So there a push with 2 GiB or more of data does not get through, and the object
+  is not recovered; it needs pushes in parts, or a segment read into several buffers. An
+  OSD's own session with the monitors and the manager is Ceph's messenger, and has none of
+  these limits; nobody can connect to it. Frames that are no messages have at most
+  4 KiB in a segment, from anybody, from the end of the authentication on.
 - **One PG does not use it all** (`osd/backoff.h`). With half of the budget in
   use, or when a message waits for it, a client whose op has to wait (for the PG
   to be active, an object that a shard misses, or a map) is told to keep its ops
