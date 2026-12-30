@@ -23,9 +23,13 @@ Averages; the median of the five turns, and the lowest to the highest. "Worse": 
 | **arrival to reply sent** | **91** | **117** (112 to 118) | worse | 110 (110 to 111) |
 | the client, and both ways to it | 30 | 34.5 (33.3 to 34.9) | worse | 34.2 (31.7 to 35.5) |
 
-- **Replica, +13 us:** 17.3 us of the 26.3 go into handing the transaction to the store (overwrites: 11.3), 14.3 of them into the store's own part of
-  the commit before the I/O (overwrites: 9.0). `latency-1.md` has 4 to 6 us of commit CPU then. The PG log takes 4 us, as it did.
-- **Reply and notices, +9 us:** of these 9.6 us are on the replica, from the commit to the reply on its way. That part was not listed apart then.
+- **Replica, +13 us:** 17.3 us of the 26.3 go into handing the transaction to the store (overwrites: 11.3), 14.3 of them into what the OSD calls "store commit, sync
+  part" (overwrites: 9.0). What that part took then is not known: the "commit CPU" of 4 to 6 us in `latency-1.md` is probably another, narrower timer ("commit cpu: ops, record, apply",
+  which came with the same commit, 7c3293f), so the two are not to be compared. These runs did not keep that line; `write-time.py` does from now on. The PG log takes 4 us, as it did.
+- **The first turn is a case of its own for new objects:** its replica step took 21.4 us, turns 2 to 5 took 26.3, 26.6, 26.0 and 26.3. The store's part was 11.3, then 14.3 to 14.7; arrival to
+  reply 112.4, then 116.6 to 118.4. Runs 1 and 2 show the same step in the store's part from turn 1 to 2 (12.0 to 15.0, and 12.0 to 14.7); overwrites do not show it in run 3. So a new object seems to cost more
+  once the store has been written to; why was not looked into. By turn 1 alone the replica lost 8 us, not 13, and how much had been written before on 17 December is not known. **Compare only the same turns.**
+- **Reply and notices, +9 us:** 9.6 of the 21.7 us are on the replica, from the commit to the reply on its way. That part was not listed apart then, so where the 9 us come from is not known.
 - The network layer itself takes little: encoding, decoding and framing 0.4 to 0.5 us each for a message, writing to the socket 7.7 us (6.2 to 6.5 then).
 
 ## What the client sees, us (without `NVOSD_LAT`)
@@ -61,8 +65,9 @@ All worse. `NVOSD_LAT=1`, on while the steps are measured, adds 1 to 3 us to the
 | 3 | written through first | all five turns steady: 137 to 153 us |
 
 "Disturbed": a writing of the turn takes 400 us or more on average. In a new file on XFS each block is "unwritten" until its first write. To complete such a write a kernel thread needs
-15 to 28 us on the OSD's CPU, not 1.2, and beside an OSD that polls it waits for the scheduler's tick, 1 ms and more. In run 2 these threads waited for a CPU 0.6 to 0.9 s of
-each second in all but one of the writings; in run 3 at most 1 ms. So runs 1 and 2 measure a new file, not nvosd's write path. That is a fault of its own, with a ticket of its own.
+15 to 28 us on the OSD's CPU, not 1.2, and beside an OSD that polls it waits for the scheduler's tick, 1 ms and more. In run 2 these threads waited for a CPU 0.8 to 0.9 s of
+each second in all but one of the writings (0.3 s in that one); in run 3 at most 1 ms (the lines "W" of the raw output; run 1 has no such record). That the longer work is XFS's change of the block from "unwritten"
+to written fits all of this, but it was not traced. So runs 1 and 2 measure a new file, not nvosd's write path. That is a fault of its own, #227.
 
 Written through, for each OSD while it is stopped, with `f` its store file:
 

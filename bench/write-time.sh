@@ -25,12 +25,15 @@ read -r -a cpus <<<"$CPUS"
 ((${#cpus[@]} == 3 && $(printf '%s\n' "${cpus[@]}" | grep -xE '[0-9]{1,4}' | sort -u | wc -l) == 3)) || no "CPUS are three CPUs, each another: '$CPUS'"
 build=${NVOSD_OSD:-}
 [[ ! $build || (-f $build && -x $build) ]] || no "NVOSD_OSD is not a program: '$build'"
-tc=scripts/test-cluster.sh P=writetime-$$ bad=0 touched=
+P=writetime-$$ bad=0 touched=
+# In a session of its own a second Ctrl-C does not reach what puts the OSDs back, nor the OSDs that it starts. (These take
+# signals as always, also when clean_up ignores them.)
+tc=(setsid -w env --default-signal=INT,TERM,HUP scripts/test-cluster.sh)
 fail() { echo "FAIL $*" >&2; exit 1; }
-c() { "$tc" ceph "$@"; }
+c() { "${tc[@]}" ceph "$@"; }
 read -r -a osds <<<"$(c osd crush class ls-osd nvosd 2>/dev/null | tr '\n' ' ')"
 ((${#osds[@]} == 3)) || fail "needs a test cluster with three nvosd OSDs, it has ${#osds[@]} (scripts/quickstart.sh --osds 3 --cores 1 --size 4)"
-declare -a bins=()
+declare -a bins=() pids=()
 for i in 0 1 2; do
   declare -a "own$i=()"
   mapfile -d '' -t "own$i" 2>/dev/null <"/proc/$(cat "build/osd${osds[i]}.pid" 2>/dev/null)/cmdline"
@@ -48,26 +51,30 @@ done
 clean() { local s; for _ in $(seq 240); do s=$(c pg stat 2>/dev/null); [[ $s =~ ^([0-9]+)\ pgs:\ ([0-9]+)\ active\+clean\; && ${BASH_REMATCH[1]} == "${BASH_REMATCH[2]}" ]] && return 0; sleep 0.5; done; return 1; }
 start() {  # start lat|plain: pinned and polling, with NVOSD_LAT or without; start own: as they were
   local i o t bin; touched=1
-  for i in 0 1 2; do "$tc" nvosd-stop "${osds[i]}" >/dev/null || return 1; done
+  for i in 0 1 2; do "${tc[@]}" nvosd-stop "${osds[i]}" >/dev/null || return 1; done
   for i in 0 1 2; do o=${osds[i]} bin=${build:-${bins[i]}}; local -n mine=own$i
     case $1 in
-      own) NVOSD_OSD=${bins[i]} "$tc" nvosd-start "$o" "${mine[@]}" ;;
-      lat) NVOSD_OSD=$bin NVOSD_LAT=1 taskset -c "${cpus[i]}" "$tc" nvosd-start "$o" --poll ;;
-      plain) NVOSD_OSD=$bin env -u NVOSD_LAT taskset -c "${cpus[i]}" "$tc" nvosd-start "$o" --poll ;;
+      own) NVOSD_OSD=${bins[i]} "${tc[@]}" nvosd-start "$o" "${mine[@]}" ;;
+      lat) NVOSD_OSD=$bin NVOSD_LAT=1 taskset -c "${cpus[i]}" "${tc[@]}" nvosd-start "$o" --poll ;;
+      plain) NVOSD_OSD=$bin env -u NVOSD_LAT taskset -c "${cpus[i]}" "${tc[@]}" nvosd-start "$o" --poll ;;
     esac >/dev/null || return 1
-    unset -n mine
+    unset -n mine; pids[i]=$(<"build/osd$o.pid")
     [[ $1 == own ]] || for t in "/proc/$(<"build/osd$o.pid")"/task/*/status; do
       [[ $(awk '/^Cpus_allowed_list/ {print $2}' "$t" 2>/dev/null) =~ ^(${cpus[i]})?$ ]] || { echo "osd.$o: a thread is not on CPU ${cpus[i]}: $t" >&2; return 1; }
     done
   done
   clean
 }
+alive() {  # the processes that start() left (a dead one has no exe). Without one the pool goes on with two copies, and the next start would write over its log
+  local i o
+  for i in 0 1 2; do o=${osds[i]}; [[ $(readlink "/proc/${pids[i]}/exe" 2>/dev/null) ]] || { cp "build/osd$o.log" "$RAW.osd$o.log"; fail "osd.$o died in turn $t, $1: see $RAW.osd$o.log"; }; done
+}
 clean_up() { trap '' INT TERM HUP; trap - EXIT; c osd pool rm "$P" "$P" --yes-i-really-really-mean-it >/dev/null 2>&1
   [[ ! $touched ]] || start own || echo "the OSDs did not start again as they were" >&2; }
 trap clean_up EXIT; trap 'clean_up; exit 130' INT TERM HUP   # (a second signal at once, as from timeout: it cleans up then)
 raw() { echo "$*" >>"$RAW"; }
 lat() {  # lat WHAT SECS KIND: lat.py, and with KIND lat the reports of the OSDs from it
-  local l from to o; l=$(podman exec nvosd-mon python3 /tmp/lat.py "$P" "$2" 4096 "$1" 2>&1 | grep -E "^$P .* from=[0-9.]+ to=[0-9.]+$") || { echo "FAILED: turn $t, $3: lat.py $1" >&2; bad=1; return; }
+  local l from to o r; l=$(podman exec nvosd-mon python3 /tmp/lat.py "$P" "$2" 4096 "$1" 2>&1 | grep -E "^$P .* from=[0-9.]+ to=[0-9.]+$"); r=$?; alive "$3, $1"; ((r == 0)) || { echo "FAILED: turn $t, $3: lat.py $1" >&2; bad=1; return; }
   raw "L $t $3 $l"; from=$(sed -E 's/.* from=([0-9.]+) .*/\1/' <<<"$l") to=${l##* to=}
   [[ $3 == lat ]] || return 0
   for o in "${osds[@]}"; do python3 -I bench/write-time.py pick "build/osd$o.log" "$from" "$to" | sed "s/^/S $t $1 $o /" >>"$RAW"; [[ ${PIPESTATUS[0]} == 0 ]] || { echo "FAILED: turn $t: osd.$o has no whole report in the writing ($1)" >&2; bad=1; }; done

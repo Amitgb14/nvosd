@@ -59,6 +59,7 @@ L 5 plain writetime-2622178 write bs=4096 ops=67912 iops=6791 avg=146.8us p50=14
 L 5 plain writetime-2622178 overwrite bs=4096 ops=70793 iops=7079 avg=140.9us p50=136.3us p99=188.8us p99.9=830.1us max=2745us from=1798633091.691 to=1798633101.691
 # turn 5: load 3.60 3.67 3.97
 # ---- run 2: new store files, stopped after two disturbed turns
+# (W: a record every 5 s of the kernel threads kworker/N:M-dio/dm-2 on CPUs 2 to 4 and 10 to 12, all together, from /proc/*/schedstat: for how long they waited for a CPU and ran. Only samples that lie wholly in a writing; for each copy: by the writing's average IOPS. Run 1 has none.)
 # 2026-12-30 04:23:04, commit 5b3759d (main with #215; script 6f29d71), nvosd-osd 167340dcd9c2, kernel 6.12.0-211.43.1.el10_2.x86_64
 # AMD Ryzen 7 7700X 8-Core Processor, governor performance, CPUs 2 3 4, turns 5, 20 s
 L 1 lat writetime-2821864 write bs=4096 ops=22809 iops=1140 avg=876.3us p50=216.2us p99=3009.5us p99.9=3574.3us max=4945us from=1798633403.866 to=1798633423.866
@@ -85,6 +86,14 @@ S 2 overwrite 1 {"received->arrival (hop to the PG's core)": [1544, 3.0], "arriv
 S 2 overwrite 2 {"received->arrival (hop to the PG's core)": [916, 4.0], "arrival->submit": [916, 8.0], "submit->local commit": [916, 1642.0], "submit->last replica": [916, 2245.0], "arrival->reply": [916, 2336.0], "replica: received->committed": [2855, 2173.0], "primary: submit->repops sent": [916, 20.0], "store commit (all PG txns)": [3771, 2035.0], "append_log": [916, 4.0], "translate": [3771, 2.0], "primary: repop sent->reply received": [1832, 1298.0], "primary: reply received->handled": [1832, 1.0], "replica: received->queued": [2855, 25.0], "replica: committed->reply sent": [2855, 12.0], "replica: received->reply sent": [2855, 2196.0], "replica: decode": [2855, 2.0], "replica: update_stats": [2855, 0.0], "replica: append_log": [2855, 5.0], "replica: queue_transaction": [2855, 14.0], "store commit, sync part": [3771, 11.0], "msgr: encode": [5775, 0.493919], "msgr: frame": [5775, 0.536862], "msgr: write": [5775, 9.40471], "msgr: decode": [5775, 0.67375], "aio: io_submit": [3771, 11.2399]}
 S 2 overwrite 2 {"received->arrival (hop to the PG's core)": [865, 4.0], "arrival->submit": [866, 8.0], "submit->local commit": [865, 1646.0], "submit->last replica": [865, 2217.0], "arrival->reply": [865, 2311.0], "replica: received->committed": [2972, 2143.0], "primary: submit->repops sent": [866, 21.0], "store commit (all PG txns)": [3838, 2022.0], "append_log": [866, 4.0], "translate": [3837, 2.0], "primary: repop sent->reply received": [1731, 1293.0], "primary: reply received->handled": [1731, 1.0], "replica: received->queued": [2971, 24.0], "replica: committed->reply sent": [2972, 12.0], "replica: received->reply sent": [2972, 2166.0], "replica: decode": [2971, 2.0], "replica: update_stats": [2971, 0.0], "replica: append_log": [2971, 4.0], "replica: queue_transaction": [2971, 14.0], "store commit, sync part": [3837, 11.0], "msgr: encode": [5655, 0.486172], "msgr: frame": [5655, 0.544747], "msgr: write": [5655, 9.55885], "msgr: decode": [5654, 0.688319], "aio: io_submit": [3837, 11.0481]}
 # turn 2: load 4.50 3.32 3.51
+W 1 lat write dio threads, 3 samples: waited 790 ms/s, ran 95.3 ms/s, ran 27.9 us for each copy written
+W 1 lat overwrite dio threads, 3 samples: waited 797 ms/s, ran 95.1 ms/s, ran 28.3 us for each copy written
+W 1 plain write dio threads, 1 samples: waited 883 ms/s, ran 32.0 ms/s, ran 15.0 us for each copy written
+W 1 plain overwrite dio threads, 1 samples: waited 886 ms/s, ran 30.0 ms/s, ran 15.5 us for each copy written
+W 2 plain write dio threads, 1 samples: waited 289 ms/s, ran 213.0 ms/s, ran 16.4 us for each copy written
+W 2 plain overwrite dio threads, 1 samples: waited 832 ms/s, ran 81.0 ms/s, ran 23.8 us for each copy written
+W 2 lat write dio threads, 3 samples: waited 867 ms/s, ran 33.7 ms/s, ran 16.3 us for each copy written
+W 2 lat overwrite dio threads, 3 samples: waited 917 ms/s, ran 21.8 ms/s, ran 16.8 us for each copy written
 # ---- run 3: store files written through before; the tables of write-time.md
 # 2026-12-30 04:30:00, commit 5b3759d (main with #215; script 6f29d71), nvosd-osd 167340dcd9c2, kernel 6.12.0-211.43.1.el10_2.x86_64
 # AMD Ryzen 7 7700X 8-Core Processor, governor performance, CPUs 2 3 4, turns 5, 20 s
@@ -143,3 +152,23 @@ S 5 overwrite 2 {"received->arrival (hop to the PG's core)": [14601, 3.0], "arri
 L 5 plain writetime-2913362 write bs=4096 ops=66992 iops=6699 avg=148.8us p50=145.1us p99=191.5us p99.9=852.3us max=3130us from=1798634368.792 to=1798634378.792
 L 5 plain writetime-2913362 overwrite bs=4096 ops=69591 iops=6959 avg=143.2us p50=140.7us p99=187.5us p99.9=856.4us max=3190us from=1798634387.680 to=1798634397.680
 # turn 5: load 3.27 3.39 3.43
+W 1 lat write dio threads, 3 samples: waited 1 ms/s, ran 25.3 ms/s, ran 1.2 us for each copy written
+W 1 lat overwrite dio threads, 3 samples: waited 1 ms/s, ran 24.1 ms/s, ran 1.2 us for each copy written
+W 1 plain write dio threads, 1 samples: waited 1 ms/s, ran 24.8 ms/s, ran 1.2 us for each copy written
+W 1 plain overwrite dio threads, 1 samples: waited 1 ms/s, ran 25.4 ms/s, ran 1.2 us for each copy written
+W 2 plain write dio threads, 1 samples: waited 1 ms/s, ran 23.4 ms/s, ran 1.2 us for each copy written
+W 2 plain overwrite dio threads, 0 samples: -
+W 2 lat write dio threads, 3 samples: waited 0 ms/s, ran 24.2 ms/s, ran 1.2 us for each copy written
+W 2 lat overwrite dio threads, 3 samples: waited 0 ms/s, ran 24.9 ms/s, ran 1.2 us for each copy written
+W 3 lat write dio threads, 3 samples: waited 1 ms/s, ran 23.1 ms/s, ran 1.2 us for each copy written
+W 3 lat overwrite dio threads, 3 samples: waited 1 ms/s, ran 24.6 ms/s, ran 1.2 us for each copy written
+W 3 plain write dio threads, 1 samples: waited 0 ms/s, ran 24.0 ms/s, ran 1.2 us for each copy written
+W 3 plain overwrite dio threads, 1 samples: waited 0 ms/s, ran 25.2 ms/s, ran 1.2 us for each copy written
+W 4 plain write dio threads, 1 samples: waited 1 ms/s, ran 23.8 ms/s, ran 1.2 us for each copy written
+W 4 plain overwrite dio threads, 1 samples: waited 1 ms/s, ran 25.0 ms/s, ran 1.2 us for each copy written
+W 4 lat write dio threads, 3 samples: waited 1 ms/s, ran 24.3 ms/s, ran 1.2 us for each copy written
+W 4 lat overwrite dio threads, 3 samples: waited 0 ms/s, ran 24.9 ms/s, ran 1.2 us for each copy written
+W 5 lat write dio threads, 3 samples: waited 0 ms/s, ran 24.1 ms/s, ran 1.2 us for each copy written
+W 5 lat overwrite dio threads, 3 samples: waited 0 ms/s, ran 24.5 ms/s, ran 1.2 us for each copy written
+W 5 plain write dio threads, 1 samples: waited 0 ms/s, ran 23.6 ms/s, ran 1.2 us for each copy written
+W 5 plain overwrite dio threads, 1 samples: waited 0 ms/s, ran 24.8 ms/s, ran 1.2 us for each copy written

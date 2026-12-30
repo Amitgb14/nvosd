@@ -2,7 +2,8 @@
 # For write-time.sh.
 #   write-time.py pick LOG FROM TO   the reports of an OSD (NVOSD_LAT=1) that lie wholly between two times (seconds since
 #                                    1970): a line for each, as JSON. Exit status 1: there is none
-#   write-time.py table RAW          the tables, from the raw output of write-time.sh
+#   write-time.py table RAW          the tables, from the raw output of write-time.sh. A file of several runs has a line
+#                                    "# ---- NAME" before each: each gets its own tables
 import datetime, json, re, statistics, sys
 from collections import defaultdict
 
@@ -15,6 +16,9 @@ MORE = [  # a line, and (name, weight, value) of the numbers in it
     (re.compile(rf"^  msgr: sent (\d+) encode {NUM} frame {NUM} write {NUM} us/msg \((\d+) writes\); received (\d+) decode {NUM} handle {NUM} us/msg"),
      [("msgr: encode", 0, 1), ("msgr: frame", 0, 2), ("msgr: write", 0, 3), ("msgr: decode", 5, 6)]),
     (re.compile(rf"^  aio: (\d+) I/Os in (\d+) io_submit, {NUM} us per call"), [("aio: io_submit", 1, 2)]),
+    # (The weight is the number of log writes: with one write at a time each commit has one.)
+    (re.compile(rf"^  commit cpu: ops {NUM} record {NUM} apply {NUM} us; applied->durable {NUM} us; (\d+) log writes"),
+     [("commit cpu: ops", 4, 0), ("commit cpu: record", 4, 1), ("commit cpu: apply", 4, 2)]),
 ]
 
 
@@ -91,15 +95,30 @@ def verdict(a, old):
     return "worse" if min(a) > old[1] + 1 else "better" if max(a) < old[0] - 1 else "~"
 
 
-def table(raw):
+def runs(raw):
+    "(name, lines) of each run in the file; the only run of a file has no name"
+    name, lines = None, []
+    for l in open(raw):
+        if l.startswith("# ---- "):
+            if lines:
+                yield name, lines
+            name, lines = l[7:].strip(), []
+        else:
+            lines.append(l)
+    yield name, lines
+
+
+def table(raw, text):
     sums = defaultdict(lambda: [0, 0.0])  # (what, turn, name): weight, sum
     lat = defaultdict(list)
     turn_lat = {}
-    for l in open(raw):
+    for l in text:
         if l.startswith("#"):
             print(l[2:].rstrip() + "  ")
         elif l.startswith("L "):
             _, turn, kind, _, what, rest = l.split(" ", 5)
+            if (what, kind, "avg", turn) in turn_lat:
+                sys.exit("%s has turn %s twice: of several runs each needs a line '# ---- NAME' before it" % (raw, turn))
             for k, x in re.findall(r"(\S+)=([0-9.]+)us", rest):
                 lat[what, kind, k].append(float(x))
                 turn_lat[what, kind, k, turn] = float(x)
@@ -146,6 +165,9 @@ def table(raw):
 if len(sys.argv) == 5 and sys.argv[1] == "pick":
     sys.exit(0 if pick(sys.argv[2], float(sys.argv[3]), float(sys.argv[4])) else 1)
 elif len(sys.argv) == 3 and sys.argv[1] == "table":
-    table(sys.argv[2])
+    for name, text in runs(sys.argv[2]):
+        if name:
+            print("\n## %s\n" % name)
+        table(sys.argv[2], text)
 else:
     sys.exit("write-time.py pick LOG FROM TO | table RAW")

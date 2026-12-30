@@ -168,6 +168,7 @@ STUB
 cat >"$top/bin/nvosd-osd" <<'STUB'
 #!/usr/bin/python3 -I
 import os, signal, sys, time
+signal.signal(signal.SIGINT, signal.SIG_DFL); signal.signal(signal.SIGTERM, signal.SIG_DFL)  # it takes them also if whoever started it ignores them
 data = sys.argv[sys.argv.index("--osd-data") + 1]
 if "--mkfs" in sys.argv:
     sys.exit()
@@ -206,12 +207,16 @@ cat >"$top/bin/lat-py" <<'STUB'
 #!/usr/bin/python3 -I
 # lat.py POOL SECONDS BS MODE: says that it wrote for SECONDS, and the OSDs with NVOSD_LAT=1 report as they do: some of
 # the warm-up, two in the writing (30 us and 3 x 50 us), one of the clean-up. ST/lat_fails; ST/no_report: only the others;
-# ST/no_aio: without that line.
+# ST/no_aio: without that line. ST/lat_signal: a signal to the script; ST/lat_group "SIG": to its group, and once more while
+# the OSDs start again. ST/lat_kills SECONDS: osd.1 dies during a writing that long.
 import datetime, os, signal, sys, time
 st, (pool, secs, _, mode) = os.environ["ST"], sys.argv[1:]
 open(st + "/lat", "a").write("%s %s\n" % (mode, secs))
 if os.path.exists(st + "/lat_signal"):
     os.unlink(st + "/lat_signal"); os.kill(int(open(st + "/wt.pid").read()), signal.SIGTERM); time.sleep(0.2)
+if os.path.exists(st + "/lat_group"):
+    sig = open(st + "/lat_group").read().strip(); os.unlink(st + "/lat_group")
+    open(st + "/signal_again", "w").write(sig); os.killpg(int(open(st + "/wc.pid").read()), int(sig)); time.sleep(0.2)
 if os.path.exists(st + "/lat_fails"):
     sys.exit("no pool")
 begin = time.time()
@@ -234,7 +239,10 @@ for i in "012":
                 f.write(line(name, x))
             if not os.path.exists(st + "/no_aio"):
                 f.write("  aio: 12 I/Os in %d io_submit, 7.5 us per call; 0 over 20 us, 0 us each\n" % n)
+                f.write("  commit cpu: ops 2.5 record 1 apply 3.25 us; applied->durable 20 us; %d log writes, 15 us each; 0 flushes, 0 us each; data 1 MiB as it came, 0 MiB copied\n" % n)
             f.write("osd.%s read latency:\n" % i + line("arrival->reply", 7777))
+if os.path.exists(st + "/lat_kills") and secs == open(st + "/lat_kills").read().strip():
+    open("build/osd1.log", "a").write("the reason\n"); os.kill(int(open("build/osd1.pid").read()), signal.SIGKILL); time.sleep(0.05)
 print("%s %s bs=4096 ops=1000 iops=100 avg=100.0us p50=90.0us p99=150.0us p99.9=300.0us max=900us from=%.3f to=%.3f" % (pool, mode, begin, end))
 STUB
 cat >"$top/bin/rados" <<'STUB'
@@ -659,6 +667,7 @@ t_write_time() {
   says "| \\*\\*arrival -> reply sent\\*\\* | 91.0 | 75.0 (75.0 to 75.0) | better |"
   says "| the client, and both ways to it | 30 | 25.0 (25.0 to 25.0) | better |"
   says "| new objects, avg | 123 | 100 (100 to 100) | better | 100 (100 to 100) |"
+  says "| commit cpu: apply | 3.2 (3.2 to 3.2) |"
   ! grep -q "7777 (\|900 (" "$ST/out" || no "it counts reads, or what is not the writing"
   [[ $(tr '\n' ';' <"$ST/lat") == "overwrite 1;write 20;overwrite 20;write 10;overwrite 10;write 10;overwrite 10;write 20;overwrite 20;" ]] || no "it wrote: $(tr '\n' ';' <"$ST/lat")"
   [[ $(cut -d= -f2 "$ST/started" | uniq -c | tr -s ' \n' ' ') == " 9 1 12 0 6 1 " ]] || no "NVOSD_LAT: $(uniq -c "$ST/started")"
@@ -675,9 +684,34 @@ t_write_time_fails() {  # nothing to count, no writing, a signal: it says so, an
   done
   touch "$ST/lat_fails"; TURNS=1 wt; expect 1 "no writing"; says "cannot write"; osds_as_before "no writing"; rm "$ST/lat_fails"
   touch "$ST/lat_signal"; TURNS=1 wt; expect 130 "a signal"; osds_as_before "a signal"
+  for v in 20 10; do  # an OSD dies: with NVOSD_LAT, after its reports; and without
+    echo "$v" >"$ST/lat_kills"; TURNS=1 wt; rm "$ST/lat_kills"; expect 1 "an OSD dies ($v s)"; says "osd.1 died in turn 1"; osds_as_before "an OSD dies ($v s)"
+    grep -q "the reason" "$R/build/write-time.raw.osd1.log" || no "its log is gone ($v s)"; rm -f "$R/build/write-time.raw.osd1.log"
+  done
   local made gone  # (a call through podman is in ST/calls twice: only the lines of ceph count)
   made=$(sed -n 's/^ceph osd pool create \(writetime-[0-9]*\) .*/\1/p' "$ST/calls") gone=$(sed -n 's/^ceph osd pool rm \(writetime-[0-9]*\) .*/\1/p' "$ST/calls")
-  [[ $(wc -l <<<"$made") == 5 && $made == "$gone" ]] || no "pools made: $(echo $made); removed: $(echo $gone)"
+  [[ $(wc -l <<<"$made") == 7 && $made == "$gone" ]] || no "pools made: $(echo $made); removed: $(echo $gone)"
+}
+
+t_write_time_interrupted() {  # as Ctrl-C does, to the whole group; and once more while it starts the OSDs as they were
+  wt_setup; local sig
+  for sig in 2 15 1; do
+    echo "$sig" >"$ST/lat_group"
+    # shellcheck disable=SC2016
+    TURNS=1 CPUS="0 1 2" timeout 100 setsid -w env --default-signal=INT,TERM,HUP bash -c 'echo $$ >"$ST/wc.pid"; exec "$R/bench/write-time.sh"' >"$ST/out" 2>&1; rc=$?
+    expect 130 "signal $sig twice"; [[ ! -e $ST/signal_again ]] || no "signal $sig: the second was not sent"
+    osds_as_before "signal $sig twice"
+  done
+}
+t_write_time_table() {  # the tables from files alone: of each run by itself, and what was checked in
+  wt_setup; local x=$ST/x
+  one() { printf 'L 1 %s p %s bs=4096 ops=9 iops=9 avg=%s.0us p50=1us p99=1us p99.9=1us max=1us from=1 to=2\n' lat write "$1" plain write "$1"; printf 'S 1 write 0 {"arrival->reply": [9, %s]}\n' "$1"; }
+  tab() { python3 -I "$R/bench/write-time.py" table "$1" >"$ST/out" 2>&1; rc=$?; }
+  { echo "# ---- run 1: a"; one 100; echo "# ---- run 2: b"; one 300; } >"$x"; tab "$x"; expect 0 "two runs"
+  [[ $(grep -c "^## run" "$ST/out") == 2 ]] || no "not two runs"; says "^| new objects, avg | 123 | 100 "; says "^| new objects, avg | 123 | 300 "
+  { one 100; one 300; } >"$x"; tab "$x"; expect 1 "two runs without a line between them"; says "turn 1 twice"
+  tab "$src/bench/results/write-time.txt"; expect 0 "the results"; [[ $(grep -c "^## run" "$ST/out") == 3 ]] || no "not three runs"
+  says "| \\*\\*arrival -> reply sent\\*\\* | 91.0 | 117 (112 to 118) | worse | 110 (110 to 111) |"
 }
 
 # ---- write-cost ----
