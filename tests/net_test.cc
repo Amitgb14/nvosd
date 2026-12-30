@@ -22,8 +22,10 @@
 #include "messages/MCommand.h"
 #include "messages/MOSDOp.h"
 #include "messages/MOSDOpReply.h"
+#include "messages/MOSDRepOp.h"
 #include "messages/MWatchNotify.h"
 #include "net/msgr2.h"
+#include "os/Transaction.h"
 
 using namespace nvosd;
 using namespace std::chrono_literals;
@@ -1062,6 +1064,75 @@ TEST_F(NetTest, MessagesToOsdsAreWrittenAtOnce) {
     c->close();
     c->send(command(6));
     EXPECT_EQ(c->writes(), w);
+  });
+}
+
+// The data of a replicated write lies on pages when it is here, so that the store
+// writes it from there; that of other messages lies as it always did.
+TEST_F(NetTest, DataOfAReplicatedWriteLiesAligned) {
+  const coll_t cid(spg_t(pg_t(3, 1)));
+  const ghobject_t oid(hobject_t(object_t("x"), "", CEPH_NOSNAP, 3, 1, ""));
+  std::vector<std::string> sent;
+  size_t repops = 0, commands = 0;
+  on_message = [&](auto&, auto& m) {
+    const auto& data = m->get_data();
+    if (m->get_type() == MSG_COMMAND) {
+      EXPECT_EQ(data.to_str(), sent.back());
+      EXPECT_TRUE(data.is_page_aligned());
+      ++commands;
+      return;
+    }
+    auto op = ceph::ref_cast<MOSDRepOp>(m);
+    op->finish_decode();
+    ceph::os::Transaction t;
+    auto p = const_cast<ceph::bufferlist&>(op->get_middle()).cbegin();
+    auto d = data.cbegin();
+    t.decode(op->get_middle().length() ? p : d, d);
+    const auto& want = sent.at(repops++);
+    size_t writes = 0;
+    for (auto i = t.begin(); i.have_op();) {
+      auto* o = i.decode_op();
+      if (o->op != ceph::os::Transaction::OP_WRITE) continue;
+      ceph::bufferlist got;
+      i.decode_bl(got);
+      EXPECT_EQ(got.to_str(), want);
+      EXPECT_EQ(got.get_num_buffers(), want.empty() ? 0u : 1u) << want.size();
+      if (want.size() >= CEPH_PAGE_SIZE) EXPECT_TRUE(got.is_page_aligned()) << want.size();
+      ++writes;
+    }
+    EXPECT_EQ(writes, 1u);
+  };
+  run([&]() -> rt::Task<void> {
+    auto c = co_await srv->connect(addr, CEPH_ENTITY_TYPE_OSD);
+    c->start_reading();
+    for (size_t n : {0, 1, 4091, 4092, 4095, 4096, 4097, 65536, 1 << 20, (4 << 20) + 5}) {
+      std::string s(n, '\0');
+      for (size_t i = 0; i < n; ++i) s[i] = char(i * 31 + i / 4096);
+      sent.push_back(s);
+      ceph::os::Transaction t;
+      ceph::bufferlist bl, p, d;
+      bl.append(s);
+      t.touch(cid, oid);
+      t.write(cid, oid, 0, n, bl);
+      t.encode(p, d, CEPH_FEATURES_ALL);
+      auto m = ceph::make_message<MOSDRepOp>(osd_reqid_t(), pg_shard_t(1), spg_t(pg_t(3, 1)), oid.hobj, 0, 1, 1,
+                                             repops + 1, eversion_t(1, repops + 1));
+      m->set_txn_payload(p);
+      m->set_data(d);
+      const size_t before = repops;
+      c->send(std::move(m));
+      for (int i = 0; i < 400 && repops == before; ++i) co_await r.sleep_for(5ms);
+      EXPECT_EQ(repops, before + 1);
+    }
+    sent.push_back(std::string(3 * CEPH_PAGE_SIZE, 'c'));
+    auto m = ceph::make_message<MCommand>(uuid_d());
+    ceph::bufferlist bl;
+    bl.append(sent.back());
+    m->set_data(bl);
+    c->send(std::move(m));
+    for (int i = 0; i < 400 && !commands; ++i) co_await r.sleep_for(5ms);
+    EXPECT_EQ(commands, 1u);
+    c->close();
   });
 }
 

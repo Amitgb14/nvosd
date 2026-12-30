@@ -252,10 +252,10 @@ void Msgr2Conn::close() {
   if (auto f = std::move(on_close_)) f();
 }
 
-rt::Task<ceph::bufferptr> Msgr2Conn::read_bytes(size_t n, unsigned align) {
+rt::Task<ceph::bufferptr> Msgr2Conn::read_bytes(size_t n, unsigned align, unsigned skew) {
   if (pre_auth_ && pre_auth_rx_.length() + n > kMaxPreAuthBytes)
     protocol_error("too much data before authentication");
-  auto bp = co_await stream_.read_ptr(n, align);
+  auto bp = co_await stream_.read_ptr(n, align, skew);
   if (pre_auth_) pre_auth_rx_.append(bp);
   co_return bp;
 }
@@ -269,6 +269,19 @@ rt::Task<void> Msgr2Conn::write_bl(ceph::bufferlist bl) {
 template <class F>
 rt::Task<void> Msgr2Conn::write_frame(F& frame) {
   co_await write_bl(frame.get_buffer(tx_asm_));
+}
+
+// How far into segment i of a message what should lie aligned begins. The data
+// of a replicated write starts with the length of its first write: what follows
+// it goes to the disk from here, if it lies aligned (Store::commit()). In an
+// encrypted frame the type cannot be read yet, and the data is copied.
+static unsigned data_skew(const ceph::msgr::v2::segment_bls_t& segments, size_t i, uint32_t len) {
+  constexpr size_t kData = 3;  // (after the header, front and middle)
+  constexpr unsigned kLength = sizeof(ceph_le32);
+  if (i != kData || len < kLength + CEPH_PAGE_SIZE || segments[0].length() < sizeof(ceph_msg_header2)) return 0;
+  ceph_msg_header2 h;
+  segments[0].begin().copy(sizeof h, reinterpret_cast<char*>(&h));
+  return h.type == MSG_OSD_REPOP ? kLength : 0;
 }
 
 rt::Task<Msgr2Conn::RxFrame> Msgr2Conn::read_frame() {
@@ -297,7 +310,8 @@ rt::Task<Msgr2Conn::RxFrame> Msgr2Conn::read_frame() {
       f.segments.emplace_back();
       if (uint32_t len = rx_asm_.get_segment_onwire_len(i); len > 0)
         f.segments.back().push_back(
-            co_await read_bytes(len, rx_asm_.get_segment_align(i)));
+            co_await read_bytes(len, rx_asm_.get_segment_align(i),
+                                tag == Tag::MESSAGE ? data_skew(f.segments, i, len) : 0));
     }
     ceph::bufferlist epilogue;
     if (uint32_t len = rx_asm_.get_epilogue_onwire_len(); len > 0)
