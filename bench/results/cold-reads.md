@@ -22,8 +22,9 @@ then on the buffers are used again, for data that was never read before, too.
 
 - **The first read is 14 to 21 % slower**, more than from run to run. But this ends with the cache's size, not with the model's: here after
   about 2.4 GB. That is 0.05 to 0.2 s for each GB of cache, so more with a larger `osd_memory_target`, and still once.
-- **It is mostly the page faults.** The first read has 141,000 to 153,000 for a GB, with the cache full 15 to 14,000. All of them
-  together are 2.3 to 2.5 GB in pages of 4 KiB: as much as the OSD's memory grew. So it gets no huge pages, though the host gives them to all.
+- **It is mostly the page faults.** The first read has 136,000 to 162,000 for a GB (all runs), with the cache full 1 to 24,000. By the
+  medians, 141,000 to 153,000, all of them together are 2.3 to 2.5 GB in pages of 4 KiB: as much as the OSD's memory grew. So it gets
+  no huge pages, though the host gives them to all.
 - **Reads that hit the cache** (5.3 to 6.2 GB/s) are not concerned.
 
 ## What a fix could save
