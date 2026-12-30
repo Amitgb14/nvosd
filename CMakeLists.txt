@@ -285,3 +285,6 @@ add_test(NAME client_test COMMAND client_test)
 add_executable(key_length_test tests/key_length_test.cc)  # bench/key-length
 target_link_libraries(key_length_test PRIVATE GTest::gtest_main)
 add_test(NAME key_length_test COMMAND key_length_test)
+add_executable(read-buffers bench/read-buffers/buffers.cc)
+target_link_libraries(read-buffers PRIVATE aio pthread)
+add_test(NAME read_buffers_test COMMAND ${CMAKE_SOURCE_DIR}/tests/read_buffers_test.sh $<TARGET_FILE:read-buffers> ${CMAKE_BINARY_DIR})
