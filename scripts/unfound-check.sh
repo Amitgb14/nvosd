@@ -71,6 +71,7 @@ clean_up() {
   c auth del client.nvunfound
   c osd unset noup
   c osd unset nodown
+  c osd unset nosnaptrim
   for o in "${OSDS[@]}"; do c osd in "$o"; done
   c osd pool rm $POOL $POOL --yes-i-really-really-mean-it
   for o in "${OSDS[@]}"; do alive "$o" || scripts/test-cluster.sh nvosd-start "$o"; done
@@ -431,7 +432,11 @@ step_trimmed() {
     c osd pool set $POOL size 1 --yes-i-really-mean-it >/dev/null 2>&1 || fail "size 1"
     until_ 60 "osd.$L alone, clean ($(pg state acting))" is "$L" "active\+clean" 0
     py put again || fail "a write"  # (before the trim: its older version is the deleted one)
+    # (Both in one pass: a pass for each writes more entries than the log keeps, and the others
+    # would be backfilled.)
+    c osd set nosnaptrim >/dev/null 2>&1 || fail "nosnaptrim"
     for s in gone1 gone2; do c osd pool rmsnap $POOL $s >/dev/null 2>&1 || fail "rmsnap $s"; done
+    c osd unset nosnaptrim >/dev/null 2>&1 || fail "nosnaptrim"
     until_ 90 "the snapshots purged" no_snaps_queued
     py put over $N || fail "writes"
     stop "$L"
