@@ -9,8 +9,9 @@
 #   limits-check.py POOL huge OBJECT    one omap value of 20 MiB (an older OSD takes it)
 #   limits-check.py POOL small OBJECT   ... which goes again
 #   limits-check.py POOL op OBJECT [S]  a write and a read of it, done in S seconds (10)
+#   limits-check.py POOL toolong MIB    a write of so much, for 8 s: it is not answered
 #   limits-check.py POOL fill           many small writes (more than a short PG log keeps)
-import struct, sys
+import os, struct, sys, time
 import rados
 
 MIB = 1 << 20
@@ -89,6 +90,7 @@ if what == "refuse":
     check("an xattr name of 101 bytes", ENAMETOOLONG, lambda: io.set_xattr("o", "n" * 101, b"x"))
     check("an object name of 2049 bytes", ENAMETOOLONG, lambda: io.write("n" * 2049, b"x"))
     check("data, 91 MiB", EMSGSIZE, lambda: io.write("o", b"d" * (91 * MIB)))
+    check("data, 200 MiB", EMSGSIZE, lambda: io.write("o", b"d" * (200 * MIB)))  # (read, and refused)
     check("data, 4 MiB", 0, lambda: io.write("o", b"d" * (4 * MIB)))
     large("data, 64 MiB", 65, lambda: io.write("o", b"d" * (64 * MIB)))
     check("a write past the largest object", EFBIG, lambda: io.write("o", b"d", 128 * MIB))
@@ -120,6 +122,14 @@ elif what == "small":
     with rados.WriteOpCtx() as op:
         io.remove_omap_keys(op, ("huge",))
         io.operate_write_op(op, sys.argv[3])
+elif what == "toolong":  # a message that no OSD reads: librados sends it again and again
+    done = io.aio_write("toolong", b"d" * (int(sys.argv[3]) * MIB))
+    time.sleep(8)
+    if done.is_complete():
+        print("answered: %d" % done.get_return_value())
+        failed = 1
+    sys.stdout.flush()
+    os._exit(failed)  # (a shutdown would wait for the write)
 elif what == "op":
     try:
         omap(sys.argv[3], {"op": b"1"})
