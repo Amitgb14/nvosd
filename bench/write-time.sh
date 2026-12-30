@@ -8,6 +8,8 @@
 # begins without. An OSD reports every 9 s; only reports that lie wholly in the writing count. Prints the tables
 # (write-time.py). A turn takes some 2 minutes with SECS=20. If the first turn fails, or has no number for a step, it
 # stops there: the others would do the same.
+# With stores in new files on XFS it measures XFS's first write to each block, in whole milliseconds: write the files
+# through first (bench/results/write-time.md has how).
 # On a test cluster of its own: scripts/quickstart.sh --osds 3 --cores 1 --size 4. Makes a pool and removes it, and
 # starts the OSDs at its end as they were. Nothing else should run on the machine.
 # From the environment: NVOSD_OSD (the build to measure; default: what each OSD runs), COMMIT (its name in the
