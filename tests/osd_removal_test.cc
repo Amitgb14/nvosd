@@ -2152,6 +2152,11 @@ class GrownPoolTest : public RemovalTest {
     EXPECT_TRUE(has_collection());
     EXPECT_EQ(OsdTest::unsplit_pools(*osd), std::set<int64_t>{int64_t(pg.pool())});
   }
+  void starts_again() {  // as Osd::run() does
+    EXPECT_EQ(objects(), 200u);
+    OsdTest::load_pgs(*osd);
+    EXPECT_TRUE(osd->find_pg(pg)) << "not loaded: this tests nothing";
+  }
   rt::Task<void> is_gone() {
     EXPECT_TRUE(co_await until([&] { return !osd->find_pg(pg) && objects() == 0; })) << state() << " " << objects();
     EXPECT_FALSE(has_collection());
@@ -2192,6 +2197,7 @@ TEST_F(GrownPoolTest, ItsPgMovesAwayAndTheOsdStartsAgain) {
     co_await grown();
     co_await moves_away();
   }, {}, [&]() -> rt::Task<void> {
+    starts_again();
     co_await is_kept();
     delete_pool();
     co_await is_gone();
@@ -2204,8 +2210,11 @@ TEST_F(GrownPoolTest, ItsPgMovesAwayAndThePoolGoesMeanwhile) {
   run([&]() -> rt::Task<void> {
     co_await grown();
     co_await moves_away();
-    change({}, 0, [&](OSDMap::Incremental& i) { i.old_pools.insert(pg.pool()); });  // (the OSD does not see it)
-  }, {}, [&]() -> rt::Task<void> { co_await is_gone(); });
+  }, {}, [&]() -> rt::Task<void> {
+    starts_again();  // with the map it had
+    delete_pool();
+    co_await is_gone();
+  });
 }
 
 // The OSD stops while it removes the PG of a grown pool that was deleted: the next start removes the rest.
@@ -2215,8 +2224,12 @@ TEST_F(GrownPoolTest, TheOsdStopsHalfWay) {
     co_await grown();
     delete_pool();
     EXPECT_TRUE(co_await until([&] { return objects() < 200; }));
-    left = objects();
-  }, {}, [&]() -> rt::Task<void> { co_await is_gone(); });
+  }, {}, [&]() -> rt::Task<void> {
+    left = objects();  // (a step that was under way when it stopped may have come through)
+    OsdTest::load_pgs(*osd);  // (whether it takes the PG or, as the pool is gone, only its objects)
+    EXPECT_TRUE(co_await until([&] { return !osd->find_pg(pg) && objects() == 0; })) << state() << " " << objects();
+    // (purge_pool() leaves the empty collection, as of any pool.)
+  });
   EXPECT_GT(left, 0u) << "all gone at once: this tests nothing";
 }
 
