@@ -214,6 +214,7 @@ int NvStore::start_shards(unsigned n) {
           reactor.stop();
           reactor.keep_alive(false);
         } else {
+          for (auto& note : sp->store->mount_notes()) derr << "start_shards shard " << sp->id << ": " << note << dendl;
           started.set_value("");
         }
       });

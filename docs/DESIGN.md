@@ -507,7 +507,7 @@ from the hot path.
 
 ### The index as built
 
-(`src/store/btree.h`, `src/store/index.h`; store format 8.)
+(`src/store/btree.h`, `src/store/index.h`; store format 9.)
 
 - **Tree**: one per shard, in the data region next to the data. Pages are
   4 KiB (more when one entry is larger), written once to fresh blocks, each
@@ -540,7 +540,7 @@ from the hot path.
 - **Mount** reads the header, the bitmap and the tree's root, then replays
   the log. At its end the header has the blocks of the pages above the leaves, what
   of them is beyond a block each, the longest key and how many are long: the room for a
-  checkpoint is reckoned with them. Older builds of format 8 skip them, and write none.
+  checkpoint is reckoned with them. Older builds, of format 8, skip them, and write none.
   After one of those the pages above the leaves are read at the mount, before the log is
   replayed; the longest key counts as half a page then, until the tree has been empty once, or fsck with repair
   has counted all. Do not go back to a build from before #182 while the store has keys of more
@@ -560,6 +560,40 @@ from the hot path.
 - **Older stores** (formats 3 to 6) are converted at the first mount: that
   one loads the old index in memory as before, and needs free space for the
   tree. After it, older builds cannot open the store.
+
+- **Format 9** (#167) differs from 8 in two things. A log record says up to which number all
+  records before it were durable, with their data, when it was made; and the header has a list of
+  the index's parts, one so far. A store of format 8 is converted at its first mount, with one
+  checkpoint; nothing else is rewritten.
+- **Replay** walks the log twice. The first walk reads the records alone and finds the highest number
+  that one of them gives as safe. What is behind a record that is not whole does not count, nor does
+  one of an older mount. The second walk applies them. It reads and checks the data of a record only
+  if that may not have been durable: that of the others may have been freed and written again since
+  (which the store does not do yet). Data in the log itself (`inline_max`) is always checked.
+- **What a mount says** about the log, for each core (nvosd-osd on stderr, nvstore in the OSD's log):
+  - *Nothing* after a clean stop, or if the log had its usual end. Data below the safe number that is
+    damaged does not show here, but at the first read or deep scrub, as an error of that object, which
+    a repair mends from another copy. Before format 9 it ended the replay without a word, and
+    all writes after it were lost.
+  - `the log ends at record L: the data of OBJECT at OFFSET is not whole; N later records skipped`, or
+    `... it is not whole itself`. After a power cut that is usual, for writes that nobody was told are
+    done, and the line says so. (The last record acknowledged has none behind it that calls it safe: if
+    that one is damaged, the line is the same.)
+  - `... It was on the disk once, so this is damage ... at least K records are lost, though they were
+    acknowledged`: a later record says that this one was safe. So also with `it is not there`, if the header
+    is gone. For that the mount looks on behind the end of the log, for 8 MiB, and as much from where the log
+    starts again; damage in front of a record larger than that shows as the usual end.
+  - A power cut with durability `lab` on a disk with a volatile cache may lose data that was called safe.
+    Then those objects' reads fail, where before the store went back to the last whole write.
+- **Way back** to a build that knows format 8: stop the OSD, `nvosd-store PATH to-format-8` (for
+  nvstore PATH is `DIR/block`), and start the older build. No command of this build but `restore` may
+  touch the store in between, not even `list`: each opens the store and converts it again. For
+  nvosd-osd from before the maps were stored as incrementals (#134) `maps-to-old-form` is needed too, and
+  comes first: `to-format-8` is always the last.
+- **An older build refuses a store of format 9** with `no valid checkpoint` (nvstore: `start_shards shard
+  0: no valid checkpoint`, and the mount fails with EIO). That is no damage. Do not format the device:
+  start the newer build, or use the way back. From format 9 on a build that meets a newer format
+  says `written by a newer build (format N)`.
 
 ### Copies of the superblock and the shard table
 
@@ -727,10 +761,11 @@ from the epoch each had when it stopped. A map is stored before any PG sees it.
   and age out. The commit of the first new map also puts a value there that
   is no map: `nvosd-osd` of older builds decodes all of them when it starts,
   and refuses the store ("corrupt stored osdmap: ... cannot decode v=255")
-  before it changes anything. The store's format is the same, so older builds of
-  `nvosd-store` still open it.
+  before it changes anything. (Builds from before format 9 refuse the store before
+  they come to the maps, with "no valid checkpoint".)
 - **The way back**: with the OSD stopped, `nvosd-store PATH maps-to-old-form` of
-  this version, then start the older build. It writes the last 200 maps in full
+  this version, then `nvosd-store PATH to-format-8`, then start the older build. In this
+  order: every command but `restore` makes the store format 9 again. The first one writes the last 200 maps in full
   beside the others and exchanges them in one commit, so a crash leaves a store
   that this build or the older one starts on. It is refused, and nothing
   changed, if core 0's store has no room for them (200 full maps; 100 MB with
@@ -1541,7 +1576,8 @@ they change nothing:
 
 *Going back*: an older build reads and writes such objects and logs, and this one can
 take over again, any number of times (`pg-log-check.sh back`). Its maps must have the
-old form each time (`nvosd-store PATH maps-to-old-form`, "Stored maps"). The logs it finds are
+old form each time, and its store format 8 (`nvosd-store PATH maps-to-old-form`, then
+`to-format-8`, "Stored maps"). The logs it finds are
 right where this build wrote them.
 
 *OSDs of both builds in a PG* can be written to and recover. What an older build

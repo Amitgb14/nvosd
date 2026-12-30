@@ -235,6 +235,8 @@ Osd::~Osd() {
 rt::Task<int> Osd::mount(std::string* err) {
   store_ = co_await store::Store::open(cfg_.store_path, cfg_.store_opts, err, shard_);
   if (!store_) co_return -EIO;
+  for (auto& note : store_->mount_notes())
+    std::cerr << "store" + (sh_.nshards > 1 ? " shard " + std::to_string(shard_) : std::string()) + ": " + note + "\n" << std::flush;
   if (int r = co_await remove_recovery_temps(*store_); r != 0) {
     std::cerr << "objects half recovered when the OSD stopped: "
               << (r < 0 ? "cannot remove them: " + cpp_strerror(r) : std::to_string(r) + " removed") << std::endl;
@@ -277,6 +279,7 @@ rt::Task<int> Osd::mount(std::string* err) {
   line << "store" << (sh_.nshards > 1 ? " shard " + std::to_string(shard_) : std::string())
        << " mounted: " << st.objects << " objects, replayed " << st.replayed_records
        << " log records";
+  if (st.replayed_unchecked) line << " (data of " << st.replayed_unchecked << " not read: it was safe before)";
   if (!maps_.empty()) line << ", maps " << maps_.begin()->first << ".." << maps_.rbegin()->first;
   line << "\n";
   std::cout << line.str() << std::flush;
