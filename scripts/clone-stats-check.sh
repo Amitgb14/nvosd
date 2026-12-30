@@ -181,6 +181,7 @@ if [[ $OLD ]]; then
   for o in "${OSDS[@]}"; do
     stop "$o"
     build/nvosd/tools/store/nvosd-store "build/cluster/osd/$o/block" maps-to-old-form >/dev/null 2>&1 || true
+    build/nvosd/tools/store/nvosd-store "build/cluster/osd/$o/block" to-format-8 >/dev/null || fail "osd.$o: to-format-8"  # (last)
     start "$o"
   done
   make_pool

@@ -49,14 +49,18 @@
 //                                                decode v=255"). All or nothing; refused
 //                                                without room. A newer nvosd-osd
 //                                                starts on the result too, and changes it
-//                                                again with the first map it gets
+//                                                again with the first map it gets.
+//                                                Then to-format-8, which that build
+//                                                needs as well: in this order
 //   nvosd-store PATH to-format-8                 the way back to a build from before
 //                                                format 9 (it refuses the store with
 //                                                "no valid checkpoint", which here does
 //                                                not mean damage: do not format it).
 //                                                For all cores' stores; if it stops
-//                                                between, run it again. Then start the
-//                                                older build, and nothing of this one
+//                                                between, run it again. The last command
+//                                                (after maps-to-old-form, if that is
+//                                                needed): then start the older build, and
+//                                                nothing of this one
 // All but restore open the store, and that writes to it: its log is replayed, and a
 // store of an older format is converted for good, so that an older build refuses it.
 // SNAP: a clone id (default: the head). A store formatted for several OSD
@@ -87,7 +91,7 @@ int usage() {
                "       nvosd-store PATH fsck [deep] [repair]\n"
                "       nvosd-store PATH stats\n"
                "       nvosd-store PATH maps-to-old-form\n"
-               "       nvosd-store PATH to-format-8\n"
+               "       nvosd-store PATH to-format-8    (for an older build; after maps-to-old-form, as the last)\n"
                "       nvosd-store PATH corrupt|rot|rm POOL NAME [SNAP]\n"
                "       nvosd-store PATH where POOL NAME [SNAP|head [OFFSET]]\n"
                "       nvosd-store PATH setversion POOL NAME VERSION\n"
@@ -212,9 +216,9 @@ int main(int argc, char** argv) {
         std::cerr << cmd << ": " << err << "\n";
         rc = 1;
       } else if (maps == 0) {
-        std::cout << "the maps have the old form already\n";
+        std::cout << "the maps have the old form already; now to-format-8, then the older build\n";
       } else {
-        std::cout << maps << " maps written in the old form\n";
+        std::cout << maps << " maps written in the old form; now to-format-8, then the older build\n";
       }
       co_await close_all();
       co_return;

@@ -51,8 +51,16 @@ uint32_t crc(const std::string& s) { return ceph_crc32c(-1, reinterpret_cast<con
 // write such as the store itself would not. (Of a store alone on its device.)
 class Image {
  public:
-  explicit Image(const std::string& path) : fd_(::open(path.c_str(), O_RDWR | O_CLOEXEC)) {
+  explicit Image(const std::string& path, unsigned shard = 0) : fd_(::open(path.c_str(), O_RDWR | O_CLOEXEC)) {
     EXPECT_GE(fd_, 0);
+    // A store for several cores: magic, shards, the size of each one's region.
+    if (const std::string t = read(0, 20); t.substr(0, 8) == "DVSHARD1") {
+      uint64_t region;
+      std::memcpy(&region, t.data() + 12, 8);
+      base_ = (1 << 20) + shard * region;
+    } else {
+      EXPECT_EQ(shard, 0u);
+    }
     // [len][crc] magic, id, size, slot A, slot B, their size, log, its size, data, its size
     const std::string b = read(8, sizeof f_);
     std::memcpy(f_, b.data(), sizeof f_);
@@ -62,10 +70,10 @@ class Image {
 
   std::string read(uint64_t at, size_t n) const {
     std::string b(n, 0);
-    EXPECT_EQ(::pread(fd_, b.data(), n, off_t(at)), ssize_t(n));
+    EXPECT_EQ(::pread(fd_, b.data(), n, off_t(base_ + at)), ssize_t(n));
     return b;
   }
-  void write(uint64_t at, const std::string& b) const { EXPECT_EQ(::pwrite(fd_, b.data(), b.size(), off_t(at)), ssize_t(b.size())); }
+  void write(uint64_t at, const std::string& b) const { EXPECT_EQ(::pwrite(fd_, b.data(), b.size(), off_t(base_ + at)), ssize_t(b.size())); }
   void flip(uint64_t at) const {
     auto b = read(at, 1);
     b[0] ^= 1;
@@ -146,9 +154,48 @@ class Image {
   }
   int newer() const { return seq(head(1)) > seq(head(0)); }
 
+  // The store as a build that knows format 8 would have written it, with its log: a header has the
+  // tree before the collections (none here) and no list of parts, and the records no `safe`.
+  void as_format_8() const {
+    for (auto& r : records()) {
+      if (r.h.flags & kWrap) continue;
+      ASSERT_TRUE(r.h.flags & kSafe);
+      auto data_at = [&] { return (sizeof r.h + r.h.payload + kB - 1) / kB * kB; };
+      const std::string data = r.all.substr(data_at()), payload = r.all.substr(sizeof r.h + 8, r.h.payload - 8);
+      Rec to = r;
+      to.h.payload = payload.size();
+      to.h.flags &= ~kSafe;
+      to.all.replace(sizeof r.h, payload.size(), payload);
+      const size_t at = (sizeof r.h + payload.size() + kB - 1) / kB * kB;
+      std::fill(to.all.begin() + sizeof r.h + payload.size(), to.all.begin() + at, 0);
+      to.all.replace(at, data.size(), data);  // (what is behind the payload begins at a block)
+      to.seal();
+      write(to);
+    }
+    for (int slot : {0, 1}) {
+      const std::string h = head(slot);
+      if (h.empty() || h[7] != '9') continue;
+      auto u32 = [&](size_t at) {
+        uint32_t v;
+        std::memcpy(&v, h.data() + at, 4);
+        return v;
+      };
+      ASSERT_EQ(u32(49), 0u);  // no collections
+      const size_t parts = 53 + 4 + 4 * u32(53);
+      ASSERT_EQ(u32(parts), 1u);
+      const size_t tree = parts + 4 + 16;  // next id, objects, blocks, next page, largest; the root page
+      const size_t page = tree + 4 * 8 + 4, known = page + 4 + u32(page);
+      ASSERT_LT(known, h.size());
+      std::string to = h.substr(0, 48) + h.substr(tree, known - tree) + h.substr(48, parts - 48) + h.substr(known + 1);
+      to[7] = '8';
+      write_head(slot, to);
+    }
+  }
+
  private:
   static constexpr uint64_t kRec = 0x3143455244564f4eull;  // "NVODREC1"
   int fd_;
+  uint64_t base_ = 0;  // of the shard
   uint64_t f_[10];
 };
 
@@ -366,7 +413,12 @@ TEST_F(StoreFormatTest, NothingBehindATornRecordCounts) {
       const bool safe = how == kWhole || torn == 5;
       const std::string notes = check(n, how == kWhole ? n : safe ? 5 : 1, 1);
       if (how == kWhole) EXPECT_EQ(notes, "");
-      else if (!safe) EXPECT_NE(notes.find("o1"), std::string::npos) << notes;
+      else if (!safe) {
+        // What is behind the torn one proves that the one that ended the log was safe.
+        EXPECT_NE(notes.find("o1"), std::string::npos) << notes;
+        EXPECT_NE(notes.find("3 later records skipped"), std::string::npos) << notes;
+        EXPECT_NE(notes.find("at least 4 records are lost"), std::string::npos) << notes;
+      }
       else if (how == kHeader) EXPECT_EQ(notes, "");  // (not to be told from the usual end)
       else EXPECT_NE(notes.find("it is not whole itself"), std::string::npos) << notes;
     }
@@ -449,6 +501,82 @@ TEST_F(StoreFormatTest, DamagedDataInTheLogIsReported) {
   EXPECT_NE(notes.find("o1"), std::string::npos) << notes;
   EXPECT_NE(notes.find("2 later records skipped"), std::string::npos) << notes;
   EXPECT_NE(notes.find("they were acknowledged"), std::string::npos) << notes;
+}
+
+// Damage in the middle of the log, with the numbers as the store writes them: whatever of the record
+// is damaged, also its header, the mount says that this is no usual end, and how many are lost. The
+// last one acknowledged has nobody behind it that says so.
+TEST_F(StoreFormatTest, DamageInTheMiddleIsNotTheUsualEnd) {
+  constexpr int n = 6;
+  write_and_crash(n, 6000);
+  save();
+  enum { kHeader, kPayload, kGone, kGoneAndNext };
+  for (int how : {kHeader, kPayload, kGone, kGoneAndNext})
+    for (int bad : {0, 2, 4, 5}) {
+      if (how == kGoneAndNext && bad >= 4) continue;
+      SCOPED_TRACE(std::to_string(how) + " " + std::to_string(bad));
+      restore();
+      {
+        const Image im(path);
+        const auto recs = im.records();
+        ASSERT_EQ(recs.size(), size_t(n));
+        if (how == kHeader) im.flip(recs[bad].at + 30);
+        if (how == kPayload) im.flip(recs[bad].at + 200);
+        if (how >= kGone) im.write(recs[bad].at, std::string(recs[bad].h.total, 0));
+        if (how == kGoneAndNext) im.write(recs[bad + 1].at, std::string(recs[bad + 1].h.total, 0));
+      }
+      const std::string notes = check(n, bad);
+      if (bad == n - 1) {
+        if (how != kPayload) EXPECT_EQ(notes, "");  // (not to be told from the usual end)
+        else EXPECT_NE(notes.find("usual after a power cut"), std::string::npos) << notes;
+        continue;
+      }
+      // The last one says that all before it were safe.
+      const int later = n - 1 - bad - (how == kGoneAndNext);
+      EXPECT_NE(notes.find(how == kPayload ? "it is not whole itself" : "it is not there"), std::string::npos) << notes;
+      EXPECT_NE(notes.find(" " + std::to_string(later) + " later records skipped"), std::string::npos) << notes;
+      EXPECT_NE(notes.find("at least " + std::to_string(n - 1 - bad) + " records are lost"), std::string::npos) << notes;
+      EXPECT_EQ(notes.find("usual"), std::string::npos) << notes;
+    }
+}
+
+// The same where the log goes round: the record that marks its end is gone, or the first behind it.
+TEST_F(StoreFormatTest, DamageAtTheEndOfTheLog) {
+  opts.log_size = 1 << 20;
+  opts.ckpt_at = 2;  // never by itself
+  uint64_t first = 0;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 40 << 20, opts), 0);
+    auto s = co_await open();
+    for (int i = 0; i < 100; ++i) co_await put(*s, name(i), "x", 6000);
+    co_await s->checkpoint();
+    first = s->stats().next_lsn;
+    for (int i = 0; i < 100; ++i) co_await put(*s, name(i), "y", 6000);
+  });
+  save();
+  size_t mark = 0;
+  std::vector<Image::Rec> recs;
+  for (auto& r : Image(path).records())
+    if (r.h.lsn >= first) recs.push_back(r);
+  while (mark < recs.size() && !(recs[mark].h.flags & Image::kWrap)) ++mark;
+  ASSERT_LT(mark + 3, recs.size());
+  ASSERT_GT(mark, 0u);
+  for (const size_t bad : {mark - 1, mark, mark + 1}) {
+    SCOPED_TRACE(int(bad) - int(mark));
+    restore();
+    Image(path).write(recs[bad].at, std::string(kB, 0));
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      if (!s) co_return;
+      std::string notes;
+      for (auto& x : s->mount_notes()) notes += x;
+      // (The mark is no record that somebody waited for.)
+      const size_t lost = recs.size() - 1 - bad - (bad <= mark);
+      EXPECT_NE(notes.find("at least " + std::to_string(lost) + " records are lost"), std::string::npos) << lost << ": " << notes;
+      co_await fsck_clean(*s);
+      co_await s->close();
+    });
+  }
 }
 
 // Blocks freed and written again within one log belong to the last who wrote them. (The store
@@ -638,27 +766,35 @@ TEST_F(StoreFormatTest, ToFormat8AndBack) {
       for (int turn = 0; turn < 2; ++turn) {
         EXPECT_EQ(tool("to-format-8", &out), 0) << out;
         EXPECT_NE(out.find("format 8 now"), std::string::npos) << out;
-        if (shards > 1) continue;
-        const std::string f = Image(path).formats();
-        EXPECT_NE(f.find('8'), std::string::npos) << f;
-        EXPECT_EQ(f.find('9'), std::string::npos) << f;
+        for (unsigned i = 0; i < shards; ++i) {
+          const std::string f = Image(path, i).formats();
+          EXPECT_NE(f.find('8'), std::string::npos) << i << ": " << f;
+          EXPECT_EQ(f.find('9'), std::string::npos) << i << ": " << f;
+        }
+        if (turn == 0 && shards > 1) {  // it stopped between the two: the second has format 9
+          run([&]() -> rt::Task<void> { co_await (co_await open(1))->close(); });
+          EXPECT_NE(Image(path, 0).formats().find('8'), std::string::npos);
+          EXPECT_NE(Image(path, 1).formats().find('9'), std::string::npos);
+        }
       }
       EXPECT_NE(tool("to-format-8 now"), 0);  // (and does nothing)
-      if (shards == 1) EXPECT_EQ(Image(path).formats().find('9'), std::string::npos);
+      for (unsigned i = 0; i < shards; ++i) EXPECT_EQ(Image(path, i).formats().find('9'), std::string::npos);
       run([&]() -> rt::Task<void> {
         for (unsigned i = 0; i < shards; ++i) {
           auto s = co_await open(i);
           EXPECT_EQ(s->stats().replayed_records, 0u);
           EXPECT_TRUE(co_await contents(*s) == want[i]);
           co_await fsck_clean(*s);
-          // As an older build goes on with it: its records do not say what is safe.
-          EXPECT_EQ(co_await s->to_format_8(), 0);
           co_await put(*s, "more", pattern(5, 9000));
           want[i] = co_await contents(*s);
         }
       });
-      if (shards == 1) {
-        const auto recs = Image(path).records();
+      // As an older build goes on with it: its records do not say what is safe.
+      for (unsigned i = 0; i < shards; ++i) {
+        const Image im(path, i);
+        im.as_format_8();
+        EXPECT_EQ(im.formats().find('9'), std::string::npos);
+        const auto recs = im.records();
         ASSERT_EQ(recs.size(), 1u);
         EXPECT_FALSE(recs[0].h.flags & Image::kSafe);
       }
@@ -672,8 +808,44 @@ TEST_F(StoreFormatTest, ToFormat8AndBack) {
           co_await s->close();
         }
       });
-      if (shards == 1) EXPECT_EQ(Image(path).formats().find('8'), std::string::npos);
+      for (unsigned i = 0; i < shards; ++i) EXPECT_EQ(Image(path, i).formats().find('8'), std::string::npos);
     }
+}
+
+// Commits under way are done first, and none is taken after: what the older build reads has all.
+TEST_F(StoreFormatTest, NoCommitsAfterToFormat8) {
+  int done = 0, refused = 0;
+  run([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await Store::mkfs(path, 40 << 20, opts), 0);
+    auto s = co_await open();
+    rt::WaitGroup wg;
+    wg.add(20);
+    for (int i = 0; i < 20; ++i)
+      rt::spawn_fn([&, i]() -> rt::Task<void> {
+        if (i >= 10) co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(50));
+        Txn t;
+        t.write(obj(name(i)), 0, bl(pattern(i, 9000)));
+        const int rc = co_await s->commit(std::move(t));
+        if (i < 10) EXPECT_EQ(rc, 0), ++done;
+        else EXPECT_EQ(rc, -ESHUTDOWN), ++refused;
+        wg.done();
+      });
+    co_await rt::Reactor::current().yield();
+    EXPECT_EQ(co_await s->to_format_8(), 0);
+    EXPECT_EQ(done, 10);
+    co_await wg.wait();
+    EXPECT_EQ(refused, 10);
+    co_await s->close();
+  });
+  EXPECT_EQ(Image(path).formats().find('9'), std::string::npos);
+  run([&]() -> rt::Task<void> {
+    auto s = co_await open();
+    if (!s) co_return;
+    EXPECT_EQ(s->stats().replayed_records, 0u);
+    for (int i = 0; i < 20; ++i) EXPECT_EQ(co_await read_all(*s, obj(name(i))), i < 10 ? pattern(i, 9000) : "<-2>") << i;
+    co_await fsck_clean(*s);
+    co_await s->close();
+  });
 }
 
 // The same on a store full to the brim: neither way needs room.
@@ -706,10 +878,11 @@ TEST_F(StoreFormatTest, ToFormat8OnAFullStore) {
 }
 
 // The power goes at each write of an upgrade, and of the way back: it is lost, or torn, and all
-// after it is lost. Then the store opens with all that was in it, and works.
+// after it is lost; or it is lost and later ones are not, up to the next flush, as a disk with a volatile
+// cache may do. Then the store opens with all that was in it, and works.
 TEST_F(StoreFormatTest, CutAtEachWriteOfAConversion) {
-  int cuts = 0;
-  for (const std::string from : {"store-v1", "store-v4", "store-v5", "store-v7", "store-v8", "8", "9"}) {
+  int cuts = 0, kept = 0;
+  for (const std::string from : {"store-v1", "store-v4", "store-v5", "store-v6", "store-v7", "store-v8", "8", "9"}) {
     SCOPED_TRACE(from);
     const bool back = from == "9";
     if (from.size() > 1) {
@@ -719,11 +892,11 @@ TEST_F(StoreFormatTest, CutAtEachWriteOfAConversion) {
         EXPECT_EQ(co_await Store::mkfs(path, 40 << 20, opts), 0);
         auto s = co_await open();
         for (int i = 0; i < 6; ++i) co_await put(*s, name(i), pattern(i, 9000), 300);
-        if (!back) EXPECT_EQ(co_await s->to_format_8(), 0);  // with a log to replay, as an older build leaves it
-        else co_await s->checkpoint();
+        co_await s->checkpoint();
         for (int i = 3; i < 9; ++i) co_await put(*s, name(i), pattern(i + 1, 5000), 300);
         co_await remove(*s, name(0));
       });
+      if (!back) Image(path).as_format_8();  // with a log to replay, as an older build leaves it
     }
     save();
     std::map<std::string, std::string> want;
@@ -732,18 +905,25 @@ TEST_F(StoreFormatTest, CutAtEachWriteOfAConversion) {
       if (s) want = co_await contents(*s);
     });
     EXPECT_FALSE(want.empty());
-    for (const bool torn : {false, true}) {
+    enum { kLost, kTorn, kLaterKept };
+    for (const int how : {kLost, kTorn, kLaterKept}) {
       bool ended = false;
       for (int at = 0; !ended && !HasFailure(); ++at) {
-        SCOPED_TRACE((torn ? "torn " : "lost ") + std::to_string(at));
+        SCOPED_TRACE(std::to_string(how) + " at " + std::to_string(at));
         restore();
-        bool cut = false;
+        bool cut = false, lost = false;
         int writes = 0;
+        opts.durability = how == kLaterKept ? Durability::kFlush : Durability::kLab;
         opts.cut_write = [&](Write, uint64_t len) -> uint64_t {
           if (cut) return 0;
-          if (writes++ < at) return len;
-          cut = true;
-          return torn ? std::max<uint64_t>(len / 2 / 512, 1) * 512 : 0;
+          if (writes++ != at) return len;
+          lost = true;
+          cut = how != kLaterKept;
+          return how == kTorn ? std::max<uint64_t>(len / 2 / 512, 1) * 512 : 0;
+        };
+        // (A flush that comes back has all before it on the disk: so the power went before that.)
+        opts.on_flush = [&] {
+          if (lost && !cut) cut = true, ++kept;
         };
         run([&]() -> rt::Task<void> {
           std::string err;
@@ -751,8 +931,11 @@ TEST_F(StoreFormatTest, CutAtEachWriteOfAConversion) {
           if (s && back) co_await s->to_format_8();
         });
         opts.cut_write = {};
-        ended = !cut;
-        cuts += cut;
+        opts.on_flush = {};
+        opts.durability = Durability::kLab;
+        EXPECT_EQ(cut, lost);  // (nothing is left without a flush at the end)
+        ended = !lost;
+        cuts += lost;
         const std::string f = Image(path).formats();
         EXPECT_NE(f, "00");
         if (ended) {  // all written: one format is left
@@ -776,8 +959,9 @@ TEST_F(StoreFormatTest, CutAtEachWriteOfAConversion) {
       }
     }
   }
-  std::cout << cuts << " cuts" << std::endl;
-  EXPECT_GT(cuts, 40);
+  std::cout << cuts << " cuts, " << kept << " of them with later writes on the disk" << std::endl;
+  EXPECT_GT(cuts, 60);
+  EXPECT_GT(kept, 20);
 }
 
 // A store of format 9 as the build that brought it wrote it (tests/data/make_v9_store.cc).
@@ -809,7 +993,8 @@ TEST_F(StoreFormatTest, ConversionsMatchModel) {
   std::map<std::string, std::string> model;
   opts.log_size = 1 << 20;
   run([&]() -> rt::Task<void> { EXPECT_EQ(co_await Store::mkfs(path, 40 << 20, opts), 0); });
-  for (int round = 0; round < 40 && !HasFailure(); ++round)
+  for (int round = 0; round < 40 && !HasFailure(); ++round) {
+    int how = 0;
     run([&]() -> rt::Task<void> {
       opts.inline_max = round % 3 ? 0 : 4096;
       auto s = co_await open();
@@ -817,9 +1002,7 @@ TEST_F(StoreFormatTest, ConversionsMatchModel) {
       EXPECT_TRUE(s->mount_notes().empty());
       for (auto& [n, v] : model) EXPECT_TRUE(co_await read_all(*s, obj(n)) == v) << n << " in round " << round;
       EXPECT_EQ(s->stats().objects, model.size());
-      const int back = rng() % 3 ? -1 : int(rng() % 60);
       for (int i = 0; i < 60; ++i) {
-        if (i == back) EXPECT_EQ(co_await s->to_format_8(), 0);
         const std::string n = name(rng() % 25);
         Txn t;
         if (rng() % 5 == 0 && model.count(n)) {
@@ -840,8 +1023,12 @@ TEST_F(StoreFormatTest, ConversionsMatchModel) {
         if (rng() % 40 == 0) co_await s->checkpoint();
       }
       co_await fsck_clean(*s);
-      if (rng() % 2) co_await s->close();
+      how = int(rng() % 4);
+      if (how == 0) co_await s->close();
+      if (how == 1) EXPECT_EQ(co_await s->to_format_8(), 0);
     });
+    if (how == 2) Image(path).as_format_8();  // an older build crashed; 3: this one did
+  }
 }
 
 }  // namespace

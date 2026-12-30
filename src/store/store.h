@@ -110,6 +110,7 @@ struct StoreOptions {
   // waits as long as this is true. So a test does not depend on the disk's speed.
   bool keep_own = true;  // for tests: false fills it as builds before #167 do, which kept nothing for removals
   std::function<bool()> hold_ckpt = {};
+  std::function<void()> on_flush = {};  // for tests: called before each flush of the disk
   // Let other threads read the index while holding Store::share_index():
   // the store's thread then takes it exclusively whenever it changes the
   // index (applying a commit, moving inline data at a checkpoint). Off:
@@ -510,7 +511,7 @@ class Store {
   // the object if it is one's data. Empty after a clean stop.
   const std::vector<std::string>& mount_notes() const;
   // Write the store as builds before format 9 read it (0 or -errno), then close() it: the
-  // next open() by this build converts it again. With no commits meanwhile. A crash
+  // next open() by this build converts it again. No commit is taken after this (-ESHUTDOWN). A crash
   // leaves a store that this build opens, and older ones if it was far enough.
   rt::Task<int> to_format_8();
 

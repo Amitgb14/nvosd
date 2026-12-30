@@ -895,7 +895,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // have some of them, so what uses each block is only worked out at the end
   // (finish_conversion()).
   bool converting = false;
-  // What checkpoints and records are written as: 9, or 8 once to_format_8() has begun.
+  // What checkpoints are written as: 9, or 8 once to_format_8() has begun.
   int format = kFormat;
 
   // How far the log is past the checkpoint trigger, 0..1 (1 at 90% full).
@@ -2153,6 +2153,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   }
   rt::Task<int> device_flush() {
     if (!*alive) co_return -EBADF;
+    if (opts.on_flush) opts.on_flush();
     long res = co_await r.fdatasync(fd);
     if (res == -EINVAL || res == -EOPNOTSUPP) res = disk::fdatasync(fd) < 0 ? -errno : 0;  // no aio fsync
     co_return int(res);
@@ -2545,7 +2546,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     std::vector<BitsChange> changes;
     {
       seal();  // its changes are in what is frozen
-      h.format = format;  // (that of the records from here on)
+      h.format = format;
       auto l = lock_index();
       index.freeze();
       removed = false;
@@ -2623,10 +2624,12 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     if (rc == 0 && opts.durability == Durability::kFlush) rc = co_await device_flush();
     if (rc < 0) fail_store(std::string("the older checkpoint: ") + std::strerror(-rc));
   }
-  // See Store::to_format_8(). Records from now on are as builds that know format 8 read them,
-  // and the checkpoint that comes starts behind the last that is not.
+  // See Store::to_format_8(). No commit is taken from now on: the checkpoint starts behind the
+  // last record, and there is only one form of those.
   rt::Task<int> to_format_8() {
-    format = 8;
+    closing = true;
+    co_await commits.wait();
+    format = 8;  // (only now: a checkpoint they started has records behind it)
     co_await checkpoint();
     if (!failed) co_await wipe_other_head();
     co_return failed ? -EIO : 0;
@@ -2979,16 +2982,73 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   std::vector<std::string> mount_notes;
   std::string replay_end;  // why replay_one() did not take a record that is there
   uint64_t unchecked = 0;  // records whose data the replay did not look at, as they were safe
-  void note_log_end() {
-    const bool there = next_lsn < log_ends;
-    if (!there && !torn) return;  // the usual end
+  // What is behind record `lsn` at `v`, which ended the replay: whole records of this mount with a
+  // higher number. One that says `lsn` was safe proves that it was on the disk once: after a
+  // power cut there is none, as nobody writes such a record before `lsn` is durable.
+  struct Behind {
+    uint64_t records = 0;  // but for those that only mark the log's end
+    uint64_t safe = 0;     // the highest that one of them gives
+    std::vector<uint64_t> marks;  // the numbers of those others
+  };
+  // The next one is where this one ends, if its header is whole; else not far: so much is read,
+  // from here and from where the log starts again. (A larger record hides those behind it.)
+  static constexpr uint64_t kLookOn = 8 << 20;
+  rt::Task<Behind> look_behind(uint64_t v, uint64_t lsn) {
+    Behind b;
+    const uint64_t end = tail_v + sb.log_size;
+    constexpr uint64_t kPiece = 1 << 20;
+    rt::AlignedBuf buf(kPiece, rt::AlignedBuf::Uninit{});
+    uint64_t have = 0, have_n = 0;  // what of the log is in buf
+    bool lap = false;               // looked at where the log starts again, since the last one found
+    for (uint64_t from = v; v < end;) {
+      const uint64_t lap_end = (v / sb.log_size + 1) * sb.log_size;
+      if (v < have || v >= have + have_n) {
+        have = v;
+        have_n = std::min({kPiece, lap_end - v, end - v});
+        if (co_await pread_all(buf.data(), have_n, phys(v)) < 0) std::memset(buf.data(), 0, have_n);
+      }
+      RecHdr h;
+      std::memcpy(&h, buf.data() + (v - have), sizeof h);
+      const bool ours = h.magic == kRecMagic && h.store_id == sb.store_id && h.gen == gen && h.lsn >= lsn && h.vpos == v &&
+                        crc(reinterpret_cast<const char*>(&h), offsetof(RecHdr, hdr_crc)) == h.hdr_crc;
+      if (ours) {
+        auto rec = co_await read_record(v, h.lsn);
+        if (rec && h.lsn > lsn) {
+          if (h.flags & kRecWrap) b.marks.push_back(h.lsn);
+          else ++b.records;
+          // (One right where the log starts again: the one that is not there may have marked its end.)
+          if (h.lsn == lsn + 1 && v % sb.log_size == 0) b.marks.push_back(lsn);
+          b.safe = std::max(b.safe, rec->safe);
+        }
+        if (h.flags & kRecWrap) v = lap_end;
+        else v += h.total_len >= kBlock && h.total_len % kBlock == 0 && h.total_len <= lap_end - v ? h.total_len : kBlock;
+        from = v;
+        lap = false;
+        continue;
+      }
+      v += kBlock;
+      if (v >= from + kLookOn && !std::exchange(lap, true)) from = v = lap_end;
+      else if (v >= from + kLookOn) break;
+    }
+    co_return b;
+  }
+  rt::Task<void> note_log_end() {
+    const bool there = next_lsn < log_ends, itself = torn;
+    const Behind b = co_await look_behind(head_v, next_lsn);
+    const uint64_t safe = std::max(b.safe, safe_below);
+    const bool was_safe = safe > next_lsn;
+    if (!there && !itself && !was_safe) co_return;  // the usual end
     std::string s = "the log ends at record " + std::to_string(next_lsn) + ": ";
-    if (!there) s += "it is not whole itself";
+    if (!there) s += itself ? "it is not whole itself" : "it is not there";
     else s += replay_end.empty() ? "it cannot be read any more" : replay_end;
-    if (there) s += "; " + std::to_string(log_ends - next_lsn - 1) + " later records skipped";
-    s += next_lsn < safe_below
-             ? ". It was on the disk once, so this is damage: these writes are lost, though they were acknowledged"
-             : ". This is usual after a power cut, for writes that nobody was told are done";
+    s += "; " + std::to_string(b.records) + " later records skipped";
+    if (was_safe)
+      s += ". It was on the disk once, so this is damage, or the disk lost what it had called written: at least " +
+           std::to_string(safe - next_lsn - uint64_t(std::ranges::count_if(b.marks, [&](uint64_t l) { return l < safe; }))) +
+           " records are lost, though they were acknowledged";
+    else
+      s += ". This is usual after a power cut, for writes that nobody was told are done; if there was none, the last ones "
+           "acknowledged may be lost";
     mount_notes.push_back(std::move(s));
   }
 
@@ -3613,12 +3673,12 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     ceph::bufferlist payload;
     // (Once the store has failed `durable` lets all go that wait for it: it says nothing then.)
     const uint64_t safe = failed ? 0 : std::min(durable.value(), g->first_lsn);
-    if (format >= 9) ceph::encode(safe, payload);
+    ceph::encode(safe, payload);
     ceph::encode(g->nops, payload);
     payload.claim_append(g->ops);
     uint64_t at = rt::align_up(sizeof(RecHdr) + payload.length()), len = at;
     for (auto& b : g->inline_data) len += b.size();
-    auto rec = make_record(g->lsn, head_v, len, kRecGhobj | (format >= 9 ? kRecSafe : 0), payload);
+    auto rec = make_record(g->lsn, head_v, len, kRecGhobj | kRecSafe, payload);
     for (auto& b : g->inline_data) {
       std::memcpy(rec.data() + at, b.data(), b.size());
       at += b.size();
@@ -5255,7 +5315,7 @@ rt::Task<std::unique_ptr<Store>> Store::open(const std::string& path, StoreOptio
     if (co_await m.replay_one()) tries = 0;
     else ++tries;
   }
-  m.note_log_end();
+  co_await m.note_log_end();
   m.keep_written_again();
   m.written.advance(m.next_lsn);
   m.durable.advance(m.next_lsn);
