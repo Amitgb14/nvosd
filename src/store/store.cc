@@ -874,7 +874,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   uint64_t commits_done = 0, commits_beside_ckpt = 0, clone_commits = 0;  // as in StoreStats
   uint64_t turn_waits = 0, turn_wait_us = 0, index_waits = 0, index_wait_us = 0;
   uint64_t room_waits = 0, room_wait_us = 0;  // commits, and admit(), that waited for free space
-  uint64_t space_waits = 0, space_wait_us = 0;  // ... of these the commits
+  uint64_t commit_space_waits = 0, commit_space_wait_us = 0;  // ... of these the commits
   uint64_t room_waiting = 0;                  // ... and wait now
   uint64_t last_ckpt_bytes = 0, last_ckpt_us = 0;
   std::vector<std::pair<uint64_t, uint32_t>> new_pages;  // allocated by the checkpoint running
@@ -3577,8 +3577,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     RoomWait(const RoomWait&) = delete;
     void begin() {
       if (w_) return;
-      w_.emplace(t_, CommitTrack::kSpace, &s_->room_waits, &s_->room_wait_us, commit_ ? &s_->space_wait_us : nullptr);
-      if (commit_) ++s_->space_waits;
+      w_.emplace(t_, CommitTrack::kSpace, &s_->room_waits, &s_->room_wait_us, commit_ ? &s_->commit_space_wait_us : nullptr);
+      if (commit_) ++s_->commit_space_waits;
       ++s_->room_waiting;
     }
     uint64_t last = 0;  // checkpoints until then: see wait_for_room()
@@ -5865,8 +5865,8 @@ StoreStats Store::stats() const {
   s.clone_commits = m.clone_commits;
   s.turn_waits = m.turn_waits;
   s.turn_wait_us = m.turn_wait_us;
-  s.space_waits = m.space_waits;
-  s.space_wait_us = m.space_wait_us;
+  s.space_waits = m.commit_space_waits;
+  s.space_wait_us = m.commit_space_wait_us;
   s.index_waits = m.index_waits;
   s.index_wait_us = m.index_wait_us;
   s.index_blocking = m.index.blocking_reads();
