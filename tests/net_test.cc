@@ -1,5 +1,7 @@
 // The msgr2 server against peers that misbehave: none of them may take the
 // process down or keep its memory. Auth is "none"; no cluster is needed.
+#include <linux/filter.h>
+#include <sys/socket.h>
 #include <gtest/gtest.h>
 
 #include <arpa/inet.h>
@@ -57,6 +59,12 @@ struct Msgr2ConnTest {
     };
     from.crypto_ = pair(from, false);
     to.crypto_.rx = std::move(pair(to, true).rx);
+  }
+  // As if its machine were gone: its kernel drops all that comes for it, and answers nothing.
+  static void deafen(Msgr2Conn& c) {
+    sock_filter drop = BPF_STMT(BPF_RET | BPF_K, 0);
+    const sock_fprog all{1, &drop};
+    ASSERT_EQ(setsockopt(c.stream_.fd(), SOL_SOCKET, SO_ATTACH_FILTER, &all, sizeof all), 0);
   }
   // The same for both ways. `from` reads nothing before (peer(who, false)), and from now on.
   static void encrypt_both(Msgr2Conn& from, Msgr2Conn& to) {
@@ -1305,6 +1313,31 @@ TEST_F(LimitTest, GoneWithMuchUnsentHoldsUpNobody) {
         EXPECT_TRUE(co_await until([&] { return all_back(); }));
         if (HasFailure()) co_return;
       }
+  });
+}
+
+// Its machine is gone while it waits: closed after the time in which a peer must take something, not
+// when TCP gives up what it sends (a quarter of an hour).
+TEST_F(LimitTest, MachineGoneWhileItWaits) {
+  run([&]() -> rt::Task<void> {
+    limit(1, 0, [](auto& l) { l.stalled = 600ms; });
+    hold = true;
+    auto a = co_await peer("client.x"), b = co_await peer("client.x");
+    a->send(command());
+    EXPECT_TRUE(co_await until([&] { return got == 1; }));
+    b->send(command());
+    EXPECT_TRUE(co_await until([&] { return budget.waiting() == 1; }));
+    co_await r.sleep_for(1s);
+    EXPECT_EQ(budget.waiting(), 1u);  // (it answers)
+    net::Msgr2ConnTest::deafen(*b);
+    co_await r.sleep_for(300ms);
+    EXPECT_EQ(budget.waiting(), 1u);
+    EXPECT_TRUE(co_await until([&] { return budget.waiting() == 0; }));
+    held.clear();
+    a->close();
+    b->close();
+    EXPECT_TRUE(co_await until([&] { return all_back(); }));
+    EXPECT_EQ(got, 1u);
   });
 }
 
