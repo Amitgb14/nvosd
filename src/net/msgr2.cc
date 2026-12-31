@@ -1,5 +1,6 @@
 #include "net/msgr2.h"
 
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstring>
@@ -48,8 +49,22 @@ constexpr auto kAckDelay = std::chrono::milliseconds(100);
 // for the signatures. (Tickets and authorizers are a few KB.)
 constexpr uint64_t kMaxPreAuthBytes = 1 << 20;
 
-// Every frame of a client that is not a message is much smaller.
+// Every frame after authentication that is not a message is much smaller.
 constexpr uint64_t kMaxControlFrame = 4096;
+
+// The most in all segments of a message together, whoever sends it. An OSD's push has
+// an object whole, with its omap and all its clones, so this is what the length of one
+// segment can say, less what is added to it on the wire (that sum has 32 bits, too).
+constexpr uint64_t kMaxMessage = UINT32_MAX - 4096;
+// In secure mode, the most in one segment on the wire. It is read into one buffer, and
+// decrypted by one call of OpenSSL, whose length is an int. (What it does with a
+// negative one depends on the CPU: some of its AES-GCM routines refuse it, others write
+// past the end of the buffer. So whoever reads a segment into several buffers must keep
+// this limit for each of them.)
+constexpr uint32_t kMaxSecureSegment = INT32_MAX;
+
+// The data of an op that is too long is read in pieces of this size, into one buffer.
+constexpr uint32_t kDiscardPiece = 256 << 10;
 
 // A client's message holds its share until it is freed, wherever that is.
 struct ShareHook final : Message::CompletionHook {
@@ -59,6 +74,7 @@ struct ShareHook final : Message::CompletionHook {
   ClientBudget::Share share;
   uint64_t more = 0;  // of it: charge_more()
   std::shared_ptr<OpUnderWay> op;  // null: not an op, or answered
+  bool too_long = false;
 };
 
 // A peer whose host is gone, or the network to it, closes nothing. Only this
@@ -91,14 +107,22 @@ class NoCompression final : public Compressor {
 };
 }  // namespace
 
-void hold_share(Message& m, ClientBudget::Share s, std::shared_ptr<OpUnderWay> op) {
-  m.set_completion_hook(new ShareHook(&m, std::move(s), std::move(op)));
+void hold_share(Message& m, ClientBudget::Share s, std::shared_ptr<OpUnderWay> op, bool too_long) {
+  auto* h = new ShareHook(&m, std::move(s), std::move(op));
+  h->too_long = too_long;
+  m.set_completion_hook(h);
 }
 
 std::shared_ptr<OpUnderWay> answered(Message& m) {
   // (Only we set these hooks.)
   auto* h = static_cast<ShareHook*>(m.get_completion_hook());
   return h ? std::exchange(h->op, nullptr) : nullptr;
+}
+
+bool too_long(const Message& m) {
+  // (Only we set these hooks.)
+  auto* h = static_cast<const ShareHook*>(const_cast<Message&>(m).get_completion_hook());
+  return h && h->too_long;
 }
 
 void charge_more(Message& m, uint64_t bytes) {
@@ -216,6 +240,7 @@ Msgr2Conn::Msgr2Conn(Msgr2Server& srv, int fd, const entity_addr_t& peer, bool c
       peer_socket_addr_(peer),
       tx_asm_(&crypto_, false, srv.cct_->_conf->ms_crc_data, &compression_),
       rx_asm_(&crypto_, false, srv.cct_->_conf->ms_crc_data, &compression_),
+      data_crc_(srv.cct_->_conf->ms_crc_data),
       peer_type_(peer_type),
       global_seq_(global_seq),
       number_([] {
@@ -293,18 +318,16 @@ rt::Task<Msgr2Conn::RxFrame> Msgr2Conn::read_frame() {
     preamble.push_back(co_await read_bytes(rx_asm_.get_preamble_onwire_len()));
     Tag tag = rx_asm_.disassemble_preamble(preamble);
     RxFrame f{tag, {}, {}};
+    const uint64_t bytes = check_length(tag);  // before there is a buffer for it
+    if (tag == Tag::MESSAGE && limited_ && srv_.limits_.message && bytes > srv_.limits_.message) {
+      if (co_await read_too_long(preamble, bytes, f)) co_return f;
+      continue;
+    }
     if (limited_) {
       if (tag == Tag::MESSAGE) {
-        // Before there is a buffer for it.
-        uint64_t bytes = 0;
-        for (size_t i = 0; i < rx_asm_.get_num_segments(); ++i) bytes += rx_asm_.get_segment_logical_len(i);
         f.share = srv_.limits_.budget->try_take(bytes);
         if (!f.share) f.share = co_await srv_.limits_.budget->wait(share_wait_, bytes);
         if (closed_) throw NetError("connection closed");
-      } else {
-        for (size_t i = 0; i < rx_asm_.get_num_segments(); ++i)
-          if (rx_asm_.get_segment_logical_len(i) > kMaxControlFrame)
-            protocol_error("a frame of type " + std::to_string(static_cast<int>(tag)) + " that is too large");
       }
       in_message_ = true;
     }
@@ -323,6 +346,152 @@ rt::Task<Msgr2Conn::RxFrame> Msgr2Conn::read_frame() {
       co_return f;
     // The sender aborted this frame (late_flags); read the next one.
   }
+}
+
+// An op with more data than a message may have (check_length()): all but the data is kept.
+// The data is read, so that the connection goes on after it and the op can be answered, and
+// checked as always, but in one small buffer: the op's data is that buffer many times over.
+// So it has its length, can be decoded as any other, and takes no memory. False: the
+// sender aborted the frame. What is no op is refused as soon as its header is here.
+rt::Task<bool> Msgr2Conn::read_too_long(ceph::bufferlist& preamble, uint64_t bytes, RxFrame& f) {
+  constexpr size_t kData = 3;  // (after the header, front and middle)
+  constexpr uint32_t kHeader = sizeof(ceph_msg_header2);
+  static_assert(kHeader <= FRAME_PREAMBLE_INLINE_SIZE);  // all of it is in the preamble of a secure frame
+  static_assert(kDiscardPiece % CRYPTO_BLOCK_SIZE == 0);
+  auto* rx = crypto_.rx.get();
+  auto check_crc = [this](uint32_t crc, uint32_t expected) {
+    if (data_crc_ && crc != expected) protocol_error("bad crc in a message that is too long");
+  };
+  // (As for any other frame: see NoCompression.)
+  if (reinterpret_cast<const preamble_block_t*>(preamble.c_str())->flags & FRAME_EARLY_DATA_COMPRESSED)
+    protocol_error("a compressed message that is too long");
+  in_message_ = true;
+  f.segments.resize(kData + 1);
+  if (rx) {
+    preamble.splice(sizeof(preamble_block_t), kHeader, &f.segments[0]);
+  } else {
+    auto p = co_await read_bytes(kHeader + FRAME_CRC_SIZE);
+    ceph_le32 crc;
+    std::memcpy(&crc, p.c_str() + kHeader, sizeof crc);
+    p.set_length(kHeader);
+    f.segments[0].push_back(std::move(p));
+    check_crc(f.segments[0].crc32c(-1), crc);
+  }
+  ceph_msg_header2 h;
+  f.segments[0].begin().copy(kHeader, reinterpret_cast<char*>(&h));
+  if (h.type != CEPH_MSG_OSD_OP) refuse_length(bytes, "more than the " + std::to_string(srv_.limits_.message) + " it may have");
+
+  const uint32_t data = rx_asm_.get_segment_logical_len(kData);
+  const uint64_t kept = bytes - data + std::min(data, kDiscardPiece);
+  in_message_ = false;  // (while it waits for its share, nothing is due from the peer)
+  f.share = srv_.limits_.budget->try_take(kept);
+  if (!f.share) f.share = co_await srv_.limits_.budget->wait(share_wait_, kept);
+  if (closed_) throw NetError("connection closed");
+  in_message_ = true;
+
+  std::array<uint32_t, kData + 1> crcs;
+  crcs.fill(-1);
+  if (rx) rx->reset_rx_handler();
+  for (size_t i = 1; i < kData; ++i) {
+    const uint32_t len = rx_asm_.get_segment_onwire_len(i), logical = rx_asm_.get_segment_logical_len(i);
+    if (len == 0) continue;
+    auto& bl = f.segments[i];
+    bl.push_back(co_await read_bytes(len, rx_asm_.get_segment_align(i)));
+    if (rx) {
+      rx->authenticated_decrypt_update(bl);
+      if (len > logical) bl.splice(logical, len - logical);
+    } else {
+      crcs[i] = bl.crc32c(-1);
+    }
+  }
+  const uint32_t onwire = rx_asm_.get_segment_onwire_len(kData);
+  ceph::bufferptr piece = ceph::buffer::create_aligned(std::min(onwire, kDiscardPiece), CEPH_PAGE_SIZE);
+  for (uint32_t left = onwire; left > 0;) {
+    const uint32_t n = std::min(left, kDiscardPiece);
+    co_await stream_.read_exact(piece.c_str(), n);
+    if (rx) {
+      ceph::bufferlist bl;
+      bl.append(piece, 0, n);
+      rx->authenticated_decrypt_update(bl);
+    } else if (data_crc_) {
+      crcs[kData] = ceph_crc32c(crcs[kData], reinterpret_cast<const unsigned char*>(piece.c_str()), n);
+    }
+    left -= n;
+    // (It can be 4 GiB, and several clients can send such ops at once. yield() would come back in the same
+    // pass: while any of them has data here, no timer, no disk I/O and no other connection would get its turn.)
+    co_await r_->yield_idle(rt::Clock::duration::zero());
+    if (closed_) throw NetError("connection closed");  // (what was read ahead is still in stream_)
+  }
+  for (uint32_t left = data; left > 0;) {
+    const uint32_t n = std::min(left, kDiscardPiece);
+    f.segments[kData].append(piece, 0, n);
+    left -= n;
+  }
+
+  ceph::bufferlist epilogue;
+  epilogue.push_back(co_await read_bytes(rx_asm_.get_epilogue_onwire_len()));
+  in_message_ = false;
+  __u8 status;
+  if (rx) {
+    rx->authenticated_decrypt_update_final(epilogue);
+    status = reinterpret_cast<const epilogue_secure_rev1_block_t*>(epilogue.c_str())->late_status;
+  } else {
+    auto* e = reinterpret_cast<const epilogue_crc_rev1_block_t*>(epilogue.c_str());
+    for (size_t i = 1; i <= kData; ++i) check_crc(crcs[i], e->crc_values[i - 1]);
+    status = e->late_status;
+  }
+  status &= FRAME_LATE_STATUS_ABORTED_MASK;
+  if (status != FRAME_LATE_STATUS_COMPLETE && status != FRAME_LATE_STATUS_ABORTED) protocol_error("bad late_status");
+  f.too_long = true;
+  co_return status == FRAME_LATE_STATUS_COMPLETE;
+}
+
+uint64_t Msgr2Conn::check_length(Tag tag) {
+  uint64_t bytes = 0, longest = 0;
+  for (size_t i = 0; i < rx_asm_.get_num_segments(); ++i) {
+    const uint64_t n = rx_asm_.get_segment_logical_len(i);
+    bytes += n;
+    longest = std::max(longest, n);
+  }
+  // (Ceph's frame code adds the padding and the crc or tag to a length in 32 bits. For one
+  // close to 4 GiB that is next to nothing: nothing would be read for it, by read_bytes()
+  // neither counted nor refused, and in secure mode an assert ends the process.)
+  if (pre_auth_) {
+    if (bytes > kMaxPreAuthBytes) protocol_error("too much data before authentication");
+    return bytes;
+  }
+  if (tag != Tag::MESSAGE || !ready_) {
+    if (longest > kMaxControlFrame)
+      protocol_error("a frame of type " + std::to_string(static_cast<int>(tag)) + " that is too large");
+    return bytes;
+  }
+  uint64_t most = kMaxMessage;
+  if (limited_ && srv_.limits_.message) most = std::min(most, srv_.limits_.message);
+  std::string why;
+  // An op may have too much data: that is read and thrown away (read_too_long()). All else
+  // of it must be within the limit. (librados sends such a frame: msgr2.1, all four segments.)
+  const size_t n = rx_asm_.get_num_segments();
+  const uint64_t data = n == 4 ? rx_asm_.get_segment_logical_len(3) : 0;
+  const bool only_data = bytes > most && most < kMaxMessage && bytes <= kMaxMessage && bytes - data <= most &&
+                         rx_asm_.get_is_rev1() && rx_asm_.get_segment_logical_len(0) == sizeof(ceph_msg_header2);
+  if (bytes > most && !only_data) {
+    why = "more than the " + std::to_string(most) + " it may have";
+  } else if (crypto_.rx) {
+    // (No sum wraps around any more.)
+    for (size_t i = 0; i < n - only_data; ++i)
+      if (rx_asm_.get_segment_onwire_len(i) > kMaxSecureSegment)
+        why = "with more in one segment than can be decrypted, " + std::to_string(kMaxSecureSegment);
+  }
+  if (!why.empty()) refuse_length(bytes, why);
+  return bytes;
+}
+
+void Msgr2Conn::refuse_length(uint64_t bytes, const std::string& why) {
+  const std::string what = "a message of " + std::to_string(bytes) + " bytes from " + stringify(peer_name_) + " (" +
+                           stringify(peer_entity_) + ") at " + stringify(peer_socket_addr_) + ", " + why;
+  if (auto* say = limited_ ? srv_.limits_.say_too_long : srv_.limits_.say_peer_too_long; !say || say->due(rt::Clock::now()))
+    lderr(srv_.cct_) << "closing the connection: " << what << dendl;
+  protocol_error(what);
 }
 
 rt::Task<void> Msgr2Conn::banner_exchange() {
@@ -763,7 +932,8 @@ void Msgr2Conn::handle_message(RxFrame& f) {
   t0 = std::chrono::steady_clock::now();
   if (stall_us) c0 = cpu_now();
   auto m = ceph::ref_t<Message>(raw, false);
-  if (m && f.share) hold_share(*m, std::move(f.share), type == CEPH_MSG_OSD_OP ? std::make_shared<OpUnderWay>(ops_) : nullptr);
+  if (m && f.share)
+    hold_share(*m, std::move(f.share), type == CEPH_MSG_OSD_OP ? std::make_shared<OpUnderWay>(ops_) : nullptr, f.too_long);
   if (!m && !in_) protocol_error("cannot decode message type " + std::to_string(h2.type));
   if (h2.seq <= in_seq_) return;  // old message, drop
   // A session: held until the handler has it, so that a later connection's

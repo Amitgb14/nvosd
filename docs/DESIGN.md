@@ -29,7 +29,7 @@ in `bench/results/`.
 | Client capabilities | cephx caps enforced as `ceph-osd` does | Every client op is checked against its key's osd caps with Ceph's `OSDCap` (`src/osd/op_caps.cc`); refused ops get EPERM, and caps that are missing or do not parse allow nothing. Stricter than `ceph-osd` here: a grant with an object prefix never allows a listing, whatever locator key the client sends; a client's id must be its ticket's; op codes that neither read nor write need a write cap; caps followed by other bytes count as broken. A connection keeps the caps it was opened with, as with classic OSDs. Whatever the caps, a client cannot reach a PG's own object (empty name), write at a snapshot or over a clone, answer a notify through another object, or use another client's id. Whether a message writes is decided by its ops, never by `CEPH_OSD_FLAG_WRITE`, also for duplicates, scrub and a full store. Classes must be in `osd_class_load_list`, read when the first class is called: a change needs a restart. |
 | Fencing | Blocklisted clients refused as `ceph-osd` does | Every client op is checked against the OSD map's blocklist (address and nonce, whole address, range) and refused with EBLOCKLISTED (`src/osd/fence.h`): when it comes, and once more just before its write gets its place in the PG log. Ops that wait in between (for a map, their PG, an object, a scrub) are marked when a map with the entry comes, and stay refused if the entry is removed or expires while they wait; `ceph-osd` would run them then. What was under way before is ordered before anything of the new owner, whose ops carry the epoch of the map with the entry and wait until the OSD has it. Listings are refused too. Blocklisted clients' watches are dropped. Clients are known by the address they give themselves (`IP:0/nonce`, the same after a reconnect), as in `ceph-osd`: in watches, locks, for object classes and in the blocklist. It is the client's word: one that lies can dodge the blocklist, or take a lock in another client's name, so that breaking the lock fences that one; with the address `IP:0/0` even every client on that IP, as such an entry stands for the whole address. Fencing stops clients that do not know they have lost their lock, not hostile ones: take away their key for that. Upgrading from a build without it: "Fencing after an upgrade". The capabilities' network check goes by the socket's address. |
 | Placement | CRUSH as classic OSDs | `crush_location` and `osd_crush_update_on_start` honoured at start, so a restarted OSD stays where it was put. |
-| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (24), msgr2 against misbehaving peers and its sessions (12), messages between OSDs while connections are cut (32), client capabilities and what no client may do (37), fencing (20), OSD placement and full state (16), the room in replicas' stores (85, with a real store filled by many primaries), the order of writes dropped for want of room (6, with a model of the clients), heartbeats (8), booting (20), objects as recovery sends them, and into a full store (27), which reply answers which recovery or scrub request (21), which OSD an object is pulled from, when again, and the order of a backfill (30), a backfill while clients write, delete and make objects again (7), the order of ops that wait or start again (38), unfound objects (28), which log entries stay for writes that are sent again (32, two of them with a model of clients, and 50 in an OSD, one with a model of clients, too), when a PG's old copies go (15), what comes for a PG while its copy is removed, and PG logs that wait for room (72), scrub's comparison and chunks (9), the cluster's flags and trimming, and the order of scrubs, and what a PG tells the cluster log (54), what is kept, sent again and left out for the cluster log (17) and store (217: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, stores filled to the end, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/caps-check.sh` (client capabilities), `scripts/fence-check.sh` (blocklisted clients), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
+| Correctness | Deterministic simulation, sanitizers, fuzzing | Unit tests for the runtime (24), msgr2 against misbehaving peers and its sessions (12), messages between OSDs while connections are cut (32), client capabilities and what no client may do (37), fencing (20), OSD placement and full state (16), the room in replicas' stores (85, with a real store filled by many primaries), the order of writes dropped for want of room (6, with a model of the clients), heartbeats (8), booting (20), objects as recovery sends them, and into a full store (27), which reply answers which recovery or scrub request (21), which OSD an object is pulled from, when again, and the order of a backfill (30), a backfill while clients write, delete and make objects again (7), the order of ops that wait or start again (38), unfound objects (46), which log entries stay for writes that are sent again (32, two of them with a model of clients, and 50 in an OSD, one with a model of clients, too), when a PG's old copies go (15), what comes for a PG while its copy is removed, and PG logs that wait for room, and what a revert asks the monitors (85), scrub's comparison and chunks (9), the cluster's flags and trimming, and the order of scrubs, and what a PG tells the cluster log (54), what is kept, sent again and left out for the cluster log (17) and store (217: crash and replay, torn writes, model checks across reopens, checkpoints under load, an index and an omap larger than their memory, stores filled to the end, allocation, data cache, damage on the disk). Cluster checks: `scripts/m3-check.sh` (RBD), `scripts/caps-check.sh` (client capabilities), `scripts/fence-check.sh` (blocklisted clients), `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash; passes in full on a `scripts/quickstart.sh` cluster). The store's tests also pass under AddressSanitizer and UBSan (built by hand, not in CMake yet). Simulation and fuzzing not started. |
 | Memory allocator | Not specified | tcmalloc, as `ceph-osd` uses. |
 
 | Milestone | State |
@@ -272,18 +272,21 @@ nobody has yet run them from scratch on another machine.
 | Failures | `scripts/m4-check.sh` | recovery, backfill, kill -9 of one OSD and of all at once, scrub, a primary with unreadable copies, client reads of damaged copies, a recovery source without the object, resent writes, thrash (with `mon_osd_min_down_reporters` at 1 meanwhile, put back after); every object checked against a model. With `M4_CUT=100` the OSDs also cut the connections between them at random meanwhile |
 | Hung disk, without a cluster | `osd_health_test`, `osd_hung_start_test.sh` (in `ctest`) | the rule by itself, against a model, and with the real reactor and store; an OSD started on a dead disk, also with a log that takes nothing |
 | Statistics | `StatsMatchModel` in `osd_caps_test`; `scripts/clone-stats-check.sh [OLD_NVOSD_OSD]` (`quickstart.sh --size 3`) | the counts against what the store has, with random writes, rollbacks and trims while a scrub counts; on the cluster `rados df` against `rados listsnaps`: writes, recovery, another primary, backfill, a deep scrub, trims, and an upgrade from a build that counts no clones |
-| Unfound objects | `scripts/unfound-check.sh` (`quickstart.sh --size 3`) | the one OSD with the newest copies comes back too late for its log, and they are taken from its disk; `mark_unfound_lost revert` and `delete`, with snapshots, with clients that wait, with a replica that hangs, a primary that is killed and the lost OSD coming back meanwhile; with `OLD_OSD=NVOSD_OSD`, refused while an older build is in the PG |
+| Unfound objects | `scripts/unfound-check.sh` (`quickstart.sh --size 3`) | the one OSD with the newest copies comes back too late for its log, and they are taken from its disk; `mark_unfound_lost revert` and `delete`, with snapshots, with clients that wait, with a replica that hangs, a primary that is killed and the lost OSD coming back meanwhile; copies with clones whose snapshots are gone since; with `OLD_OSD=NVOSD_OSD`, refused while an older build is in the PG |
 | Hung disk | `scripts/hung-check.sh` (`quickstart.sh --size 3`) | reads, writes, flushes or a single write of one OSD are never answered: it is marked down, clients go on, no write is lost or done twice, and it is back once the disk answers; it ends when that takes too long, also with one other OSD only; a disk that takes a second for each I/O is left alone |
 | Old copies | `scripts/stray-check.sh` (`quickstart.sh --size 3`) | copies of a PG on OSDs that no longer serve it go once the PG is clean, and none that is needed: moves; restarts of all OSDs, of the primary and of the OSD with the old copy; an OSD that was away; copies in use again while they are removed; SIGKILL of all OSDs during recovery, backfill and removals. Pools of one, two and three copies: the PGs in the stores compared with the map, every object read, a deep scrub at the end |
 | Flags | `scripts/flags-check.sh` (`quickstart.sh --size 3`), or only some of its steps | `norecover`, `nobackfill`, `norebalance`, `noscrub`, `nodeep-scrub` and `nosnaptrim`: with the flag set the work is there and does not move, unset it ends, with no restart; also set in the middle of a backfill. A read under `norecover`, a degraded PG under `norebalance`, a scrub that is asked for under `noscrub` |
 | Compression options | `osd_compression_test`; `scripts/compression-check.sh` (`quickstart.sh --size 3`) | which options warn, where and how often; on a cluster the warning comes and goes, the cluster log has it once, and data is written and read meanwhile |
+| `pg_num` | `osd_pg_num_test`; `scripts/pg-num-check.sh` (`quickstart.sh --size 3`) | when the OSD warns, and which merges it refuses; on a cluster a pool that is to shrink goes on working, one that grew is warned of, also after a restart |
 | PG log size | `scripts/pg-log-check.sh` (`quickstart.sh --size 2 --cores 8`) | logs of thousands of entries with names of 2 KiB, on the smallest store log: merged by a replica and by a primary, divergent, written while the OSD is killed; objects that only a lost OSD had, also in logs of an older build (`created`, `twice`, `upgrade`), and stores written by both builds in turn (`back`); an OSD that is behind and one with writes of its own, back at once on objects of an older build (`missed`); objects that only an OSD has which no longer serves the PG (`stray`); an object whose version is damaged (`damaged`); and a backfill that removes 9000 objects |
-| Full OSDs | `scripts/full-check.sh`, on a cluster of its own with small stores (`quickstart.sh --osds 3 --size 2 --cores 1`; `toofull` and `noroom` put all their data on one core, and stop at once where it does not fit) | pools filled with omap (small, middle, large values), data, and all of it, until writes are refused: no OSD stops, also when one restarts, what was acked is there, and deletes give the space back; `recovery_toofull` and `backfill_toofull`, by the ratios, half way through a backfill, and for one object that does not fit beside its old copy; writes of one client to one object, some of them without room, arrive in the order it sent them |
-| Stored maps | `osd_maps_test`; `scripts/old-maps-check.sh`; `scripts/maps-check.sh OLD_NVOSD_OSD` | maps against those of simulated monitors, with crashes, damage, wrong CRCs, no room and maps larger than a log record; what clients with an older map are sent; on the cluster, with a build from before maps were stored as incrementals: upgrade, refusal by the old build, a damaged map, the way back and up again, with data |
+| Full OSDs | `scripts/full-check.sh`, on a cluster of its own with small stores (`quickstart.sh --osds 3 --size 2 --cores 1`; `toofull`, `noroom`, `above` and `waysout` put all their data on one core, and stop at once where it does not fit; `waysout` needs pool `nv3` empty, removes it, and makes it again) | pools filled with omap (small, middle, large values), data, and all of it, until writes are refused: no OSD stops, also when one restarts, what was acked is there, and deletes give the space back; `recovery_toofull` and `backfill_toofull`, by the ratios, half way through a backfill, and for one object that does not fit beside its old copy; what gets an OSD out of the first (`waysout`); writes of one client to one object, some of them without room, arrive in the order it sent them |
+| Stored maps | `osd_maps_test`; `scripts/old-maps-check.sh`; `scripts/maps-check.sh OLD_NVOSD_OSD`; `scripts/map-wait.sh` (measures) | maps against those of simulated monitors, with crashes, damage, wrong CRCs, no room and maps larger than a log record; what clients with an older map are sent, also those whose op waits here as its PG moves; how long clients wait when their PG gets another primary; on the cluster, with a build from before maps were stored as incrementals: upgrade, refusal by the old build, a damaged map, the way back and up again, with data |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
 | Cost of a change | `bench/write-cost.sh cpu\|iops BEFORE AFTER` | 4 KiB overwrites at QD1, 16 and 64 with two builds of `nvosd-osd` in turn: CPU time per write or IOPS, and how far off the difference can be. For single steps of a write without a cluster: `build/nvosd/tools/bench/nvosd-op-cost` |
+| Where a write's time goes | `bench/write-time.sh` (`quickstart.sh --osds 3 --cores 1 --size 4`) | a 4 KiB write of three copies at QD1, stage by stage, next to 17 December (`bench/results/latency-1.md`); the result is `bench/results/write-time.md` |
 | Checkpoints | `build/nvosd/tools/bench/nvosd-ckpt-stall FILE --size-gb 3` | no cluster: commits per second, the longest commit while new objects are written, and what commits waited for; `--overwrites N` after them, `--full PERCENT`, `--omap 1`, `--qd`, `--log-mb`, `--index-mb` |
 | Loading a model | `bench/model-load/prepare.sh` once, then `bench/model-load/run.sh MODEL_DIR` | seconds, GB/s and CPU to load safetensors through S3, CephFS and RBD, from nvosd, nvosd `--no-poll`, BlueStore and a local file |
+| First reads after a start | `MODEL_DIR=... bench/model-load/cluster.sh nvosd bench/model-load/cold.sh`; without a cluster `bench/read-buffers/run.sh build/nvosd/read-buffers FILE` | GB/s, page faults and CPU for a GB of 4 MiB reads that find an empty data cache, a full one, their data in it, or no cache; and what new memory costs a read: the page faults apart from the zeroing |
 | Short and long keys | `bench/key-length/prepare.sh` once, then `bench/key-length/run.sh` | requests a second, latency, size of the index and bytes written, with object names and omap keys of 16, 128 and 512 bytes; `FILE=bench/key-length/limit.sh`: whether the client limits it; results in `bench/results/key-length.md` |
 | Fan-out | `build/nvosd/tools/bench/nvosd-bench --pool nv3 --qd 1 --mode both` | with and without client fan-out |
 | Load | `rados bench`, `rbd bench` | throughput; deep-scrub the pool afterwards |
@@ -360,7 +363,8 @@ only. The order of the work (#80 has the state of each ticket):
    in pieces (#76), stored OSD maps (#11). Done: client messages (#13).
 3. **Running it:** admin commands and slow requests (#75), sharing maps
    (#14), PG split and merge (#15). Until #15 is done `pg_num` must not
-   change, so the autoscaler must be off for every pool on nvosd OSDs.
+   change: the OSDs warn (`NVOSD_PG_NUM`, see "`pg_num`" below), and
+   `nopgchange` on every pool on nvosd OSDs is the protection.
 4. **Trust:** CI with sanitizers (#77), simulation and fuzzing (#78), and
    tests on several hosts with PLP drives (#18). These start as early as
    there is room, not last.
@@ -503,7 +507,7 @@ from the hot path.
 
 ### The index as built
 
-(`src/store/btree.h`, `src/store/index.h`; store format 8.)
+(`src/store/btree.h`, `src/store/index.h`; store format 9.)
 
 - **Tree**: one per shard, in the data region next to the data. Pages are
   4 KiB (more when one entry is larger), written once to fresh blocks, each
@@ -536,7 +540,7 @@ from the hot path.
 - **Mount** reads the header, the bitmap and the tree's root, then replays
   the log. At its end the header has the blocks of the pages above the leaves, what
   of them is beyond a block each, the longest key and how many are long: the room for a
-  checkpoint is reckoned with them. Older builds of format 8 skip them, and write none.
+  checkpoint is reckoned with them. Older builds, of format 8, skip them, and write none.
   After one of those the pages above the leaves are read at the mount, before the log is
   replayed; the longest key counts as half a page then, until the tree has been empty once, or fsck with repair
   has counted all. Do not go back to a build from before #182 while the store has keys of more
@@ -556,6 +560,40 @@ from the hot path.
 - **Older stores** (formats 3 to 6) are converted at the first mount: that
   one loads the old index in memory as before, and needs free space for the
   tree. After it, older builds cannot open the store.
+
+- **Format 9** (#167) differs from 8 in two things. A log record says up to which number all
+  records before it were durable, with their data, when it was made; and the header has a list of
+  the index's parts, one so far. A store of format 8 is converted at its first mount, with one
+  checkpoint; nothing else is rewritten.
+- **Replay** walks the log twice. The first walk reads the records alone and finds the highest number
+  that one of them gives as safe. What is behind a record that is not whole does not count, nor does
+  one of an older mount. The second walk applies them. It reads and checks the data of a record only
+  if that may not have been durable: that of the others may have been freed and written again since
+  (which the store does not do yet). Data in the log itself (`inline_max`) is always checked.
+- **What a mount says** about the log, for each core (nvosd-osd on stderr, nvstore in the OSD's log):
+  - *Nothing* after a clean stop, or if the log had its usual end. Data below the safe number that is
+    damaged does not show here, but at the first read or deep scrub, as an error of that object, which
+    a repair mends from another copy. Before format 9 it ended the replay without a word, and
+    all writes after it were lost.
+  - `the log ends at record L: the data of OBJECT at OFFSET is not whole; N later records skipped`, or
+    `... it is not whole itself`. After a power cut that is usual, for writes that nobody was told are
+    done, and the line says so. (The last record acknowledged has none behind it that calls it safe: if
+    that one is damaged, the line is the same.)
+  - `... It was on the disk once, so this is damage ... at least K records are lost, though they were
+    acknowledged`: a later record says that this one was safe. So also with `it is not there`, if the header
+    is gone. For that the mount looks on behind the end of the log, for 8 MiB, and as much from where the log
+    starts again; damage in front of a record larger than that shows as the usual end.
+  - A power cut with durability `lab` on a disk with a volatile cache may lose data that was called safe.
+    Then those objects' reads fail, where before the store went back to the last whole write.
+- **Way back** to a build that knows format 8: stop the OSD, `nvosd-store PATH to-format-8` (for
+  nvstore PATH is `DIR/block`), and start the older build. No command of this build but `restore` may
+  touch the store in between, not even `list`: each opens the store and converts it again. For
+  nvosd-osd from before the maps were stored as incrementals (#134) `maps-to-old-form` is needed too, and
+  comes first: `to-format-8` is always the last.
+- **An older build refuses a store of format 9** with `no valid checkpoint` (nvstore: `start_shards shard
+  0: no valid checkpoint`, and the mount fails with EIO). That is no damage. Do not format the device:
+  start the newer build, or use the way back. From format 9 on a build that meets a newer format
+  says `written by a newer build (format N)`.
 
 ### Copies of the superblock and the shard table
 
@@ -723,10 +761,11 @@ from the epoch each had when it stopped. A map is stored before any PG sees it.
   and age out. The commit of the first new map also puts a value there that
   is no map: `nvosd-osd` of older builds decodes all of them when it starts,
   and refuses the store ("corrupt stored osdmap: ... cannot decode v=255")
-  before it changes anything. The store's format is the same, so older builds of
-  `nvosd-store` still open it.
+  before it changes anything. (Builds from before format 9 refuse the store before
+  they come to the maps, with "no valid checkpoint".)
 - **The way back**: with the OSD stopped, `nvosd-store PATH maps-to-old-form` of
-  this version, then start the older build. It writes the last 200 maps in full
+  this version, then `nvosd-store PATH to-format-8`, then start the older build. In this
+  order: every command but `restore` makes the store format 9 again. The first one writes the last 200 maps in full
   beside the others and exchanges them in one commit, so a crash leaves a store
   that this build or the older one starts on. It is refused, and nothing
   changed, if core 0's store has no room for them (200 full maps; 100 MB with
@@ -909,6 +948,35 @@ and the other replicas have the write by then. Hence:
   that do not exist (two: it changed meanwhile, one: too large for the log); an
   OSD that knows only two and one takes it for too large, and waits longer from
   try to try.
+- **A full OSD that misses objects** (#203) does not get out of that by itself, as with
+  `ceph-osd`: recovery to it waits (`recovery_toofull`), and what it misses, a list in its
+  store, takes room until the objects are there. What helps goes by what made it full, so look at
+  `ceph osd df` first (tried with `scripts/full-check.sh waysout`, but for what is said below):
+  - **Its use is above the full ratio**, 95%. One of these, until nothing is missing:
+    - `ceph osd set-full-ratio 0.96`, then back to 0.95. The ratio must be above the use of the fullest
+      OSD, and below 0.97, the failsafe ratio. It holds for the whole cluster, and clients write again, too.
+    - `ceph config set osd/class:nvosd osd_debug_skip_full_check_in_recovery true`, then
+      `ceph config rm osd/class:nvosd osd_debug_skip_full_check_in_recovery`: only recovery goes on. (The class
+      is that of the nvosd OSDs in your cluster.) It is a developers' option: never leave it on, and **never set
+      it for all OSDs**. A BlueStore OSD aborts when it gets an object above the failsafe ratio; nvosd refuses it.
+
+    Watch `ceph osd df` meanwhile. From 97% on neither helps, only deletes, or more room (not tried).
+  - **Its use is below the full ratio, and the map says `OSD_FULL` all the same**: it has too many PGs for
+    its size. Neither of the two helps: the OSD itself refuses the objects, for the room it keeps for its
+    PGs' writes. Remove a pool that is not needed, delete data (step `above`), or move PGs to
+    other OSDs (not tried; each PG less gives 4.5 MiB on its core). The OSD's log says "PGs are many
+    for a store of" only if that makes it full below some 78%.
+
+  The second is for small stores only. With the PGs spread evenly over 8 cores that room makes an
+  OSD full before the 95% from some 140 PGs on at 9.4 GB, 1100 at 100 GB, 10600 at 1 TB and
+  42400 at 4 TB (worked out with `room_end()`; `mon_max_pg_per_osd` is 500). An object that is
+  missing takes some 320 bytes with a name of 100 bytes, and 8.2 KB with one of 2 KiB: the name is in it
+  twice, and an entry of more than 4 KiB has blocks of its own, here two. (Measured on a test store, with
+  10000 and 5000 of them.) With up to 1200 PGs, one outage leaves some 340000 at most if one other OSD is the
+  primary of all of them, and up to 40000 more for each further one (`--resent-log-entries`). With more PGs it
+  can be more, as each keeps at least 250 log entries (`osd_min_pg_log_entries`): 10600 PGs, 2.65 million.
+  340000 are 0.11% of 100 GB and 0.011% of 1 TB, with names of 2 KiB 2.8% and 0.28%. A backfill begins with
+  none. Several outages with no recovery between them can leave more.
 - **Pushes that are too old**: when the primary stops a recovery or backfill, in
   the same interval too, what the target is still storing of it is dropped. The
   object may be deleted by the time it would be in place.
@@ -1033,6 +1101,30 @@ fit.
     that the OSD was given in `ceph.conf` or by `ceph config` and that are not at their default,
     if `bluestore_compression_mode` is one of them. With mode `none`, the default, nobody asks for
     compression, and the others mean nothing.
+- **`pg_num`** (`osd/pg_num_notice.h`) must not change: nvosd does not split or merge PGs yet
+  (#15), and the monitors ask no OSD.
+  - `NVOSD_PG_NUM` in `ceph health detail`, with a line in the cluster log and in the OSD's, as for
+    compression options: for a pool whose autoscaler is on, whose `pg_num` is to change, or grew.
+    The pool flag `nopgchange` ends the first two for good: the monitors then refuse a change, the
+    manager's too.
+  - **Growing cannot be refused.** The new PGs stay `unknown`, ops on their objects hang, and
+    `pg_num` cannot be set back: the manager merges only PGs that are clean. The objects are still
+    in the store, under the PG they came from. An OSD that starts later knows such a PG by the split
+    bits of its collection, which are those of the smaller `pg_num`: any copy it has, also one that
+    stays when the PG has moved, as the copies made after that have the new bits.
+  - A PG of a pool that grew still has its children's objects. If it moves to another OSD, that one
+    gets only what is the PG's by the new `pg_num`; so the old copy is not removed ("our copy
+    stays" in the log) until the pool is deleted. Not so in a store from before collections were
+    kept: it has no split bits for its old PGs. There the copy goes, its children's objects stay in
+    the store without a PG, and after a restart nothing tells that the pool grew.
+  - **Shrinking is refused.** The monitors announce each merge (`pg_num_pending`), and both PGs take
+    no writes until their OSDs are ready. Each nvosd OSD that has one of the two answers "not ready",
+    at most a second later, and the monitors drop the attempt. The manager tries again, so ops on
+    these two PGs wait a moment again and again until somebody sets `pg_num` back. Meanwhile the
+    manager lowers `pgp_num`, and raises it again in steps after that. `nopgchange` stops this as
+    well, so a pool with the flag whose `pgp_num` is not at its target is warned of, too. Not if
+    `pg_num` is not at its target either: the way out is to take the flag away for a while, and the
+    manager would then go on to change `pg_num`.
 - **The cluster log** (`osd/cluster_log.h`): what a PG says of damaged, unreadable and unfound
   objects, and what the OSD says of itself, goes to the monitors as in `ceph-osd` (`ceph -w`,
   `ceph log last`), and warnings and errors also to the OSD's own log. A core only queues its
@@ -1204,10 +1296,21 @@ keep that rule, and do it in several (`src/store/staged.h`):
 - *Why not for ever*: a PG is active once all its OSDs have the log. An OSD that is up and
   waits keeps the PG out of service on all of them; one that is down does not. So at the
   end it says why, has itself marked down, and stops.
+- *How long the PG can be without service for this*: the 2 minutes, and some seconds until the OSD is
+  marked down and the others have peered, 124 s for the slowest client in `pg-log-check.sh fullprimary`. If room
+  comes earlier, until up to 5 s after that. The clients' reads and writes wait and get no error, whether
+  the OSD is the PG's primary or a replica. As the primary it is rare: by default an OSD that is more than 100
+  objects behind is not the primary before it has them (`osd_force_auth_primary_missing_objects`,
+  `osd_async_recovery_min_cost`), and gets its log as a replica.
 - *The next start* on a store still full does not boot (a note in the store,
   `src/osd/short_note.h`): each boot would cost the PG 2 minutes more, and have the monitors
   wait `mon_osd_down_out_interval` anew, so that the copies are never made elsewhere. It runs, stays down,
-  and boots once there is room. To have it give up its PGs, which makes room:
+  and boots once there is room. For a log from 1 MiB up that is what it takes in several
+  transactions, if that is less than in one: with long names the bound for one can be more than the
+  store has (#213). That is three times what it has, with the old keys that stay, and also room for its
+  largest transaction besides what is there by then: each is let in by such a bound, too. Should
+  a log be refused all the same after such a boot, the next note asks for an eighth more than the last
+  one, so the OSD does not boot and stop without end. To have it give up its PGs, which makes room:
   `ceph osd add-noin N`; once it is out, it boots, and they are removed. Then `ceph osd rm-noin N` and
   `ceph osd in N`. An older build does not know the note, and boots. The note counts no PG
   that is not in the store any more, nor one whose log has changed since. There is
@@ -1272,6 +1375,7 @@ monitors and managers never wait for clients (`net/msgr2.h`, `ClientLimits`).
 | What | Limit | At the limit |
 | --- | --- | --- |
 | Messages received, until they are freed | `osd_client_message_cap` (256) and `osd_client_message_size_cap` (500 MB) for the OSD, all cores; 0: none. Read every second | connections are not read from; first come, first served |
+| One message, all of its segments together | half of `osd_client_message_size_cap`, but at least `osd_max_write_size` and 16 MiB: 250 MB as it comes. Without a cap 256 MiB, or that if it is more. Seen in the frame's preamble, before there is memory for it | an op whose data is too much gets EMSGSIZE, as from `ceph-osd`, from whichever OSD it reached. Its data is read and checked, for the connection has to go on after it, but in one buffer of 256 KiB, and it counts for that (`read_too_long()`). Any other message, an op whose other parts are too much, and one from an old client that knows msgr2.0 only: the connection is closed. Both with a line in the log (one in 10 s for the OSD, all cores; those of other OSDs are counted apart, so that no client keeps them out of the log). A write over `osd_max_write_size` and within this is read, and refused in its PG |
 | Replies a client has not read | 64 MiB for each; for all of a core, its part of the size cap, except those with less than 64 KiB | that client is not read from. Notifies come without being asked for: with more than 64 MiB of those queued, it is closed at the next one |
 | A client whose machine takes (acknowledges) no byte of what is sent to it, or that stops in the middle of a message | 60 s | closed |
 | Notifies that wait for watchers | 64 MiB of payloads and answers and 16384 notifies, on each core | the notifier gets EBUSY |
@@ -1285,6 +1389,15 @@ monitors and managers never wait for clients (`net/msgr2.h`, `ClientLimits`).
   shares, so that cores do not write one counter for every message (from 33
   cores on, with the usual cap of 256 messages, there is too little for that);
   when somebody has to wait, all stocks go back.
+- **OSDs, monitors and managers** may send messages of just under 4 GiB, all segments
+  together: a push has an object whole, with its omap and all of its clones, so that a
+  smaller limit could keep an object from ever being recovered. In secure mode one segment
+  has less than 2 GiB, whoever sends it: it is decrypted by one call, whose length is an
+  `int`. So there a push with 2 GiB or more of data does not get through, and the object
+  is not recovered; it needs pushes in parts, or a segment read into several buffers. An
+  OSD's own session with the monitors and the manager is Ceph's messenger, and has none of
+  these limits; nobody can connect to it. Frames that are no messages have at most
+  4 KiB in a segment, from anybody, from the end of the authentication on.
 - **One PG does not use it all** (`osd/backoff.h`). With half of the budget in
   use, or when a message waits for it, a client whose op has to wait (for the PG
   to be active, an object that a shard misses, or a map) is told to keep its ops
@@ -1371,7 +1484,8 @@ primary, they are found in the log and held anew. The store's format does not ch
   write again. So that it learns of the change, a client whose op came with an older map is sent
   the maps it lacks, as by `ceph-osd` (`osd/map_share.h`): once for each connection and
   epoch, at most `osd_map_message_max` maps (40) and `osd_map_message_max_bytes`, and only the
-  newest `osd_map_share_max_epochs` (40). If that is not all, the client asks the monitors. One
+  newest `osd_map_share_max_epochs` (40). If that is not all, the client asks the monitors. A
+  client whose op waits here when the PG goes to another OSD is sent them too: it may send nothing more. One
   that never gets the map is not waited for longer than one of which nothing comes. While the client's map pauses writes, or the pool is full, no later write counts.
 - **A client of which nothing comes** is waited for `--resent-wait-s` (120): one with
   unanswered writes sends them as soon as it has the map. The same time holds for a dropped
@@ -1492,7 +1606,8 @@ they change nothing:
 
 *Going back*: an older build reads and writes such objects and logs, and this one can
 take over again, any number of times (`pg-log-check.sh back`). Its maps must have the
-old form each time (`nvosd-store PATH maps-to-old-form`, "Stored maps"). The logs it finds are
+old form each time, and its store format 8 (`nvosd-store PATH maps-to-old-form`, then
+`to-format-8`, "Stored maps"). The logs it finds are
 right where this build wrote them.
 
 *OSDs of both builds in a PG* can be written to and recover. What an older build
@@ -1561,9 +1676,17 @@ different from Ceph:
 
 - An object goes, or goes back, with its clones: recovery handles them as one
   everywhere. A snapshot taken after the older copy shows that copy.
-- The older copy comes back with the clones it had. If a snapshot was deleted while the OSD
-  with that copy was away, and the OSD map does not list it for trimming any more, its
-  clone stays and takes space.
+- The older copy comes back without the clones whose snapshots were deleted and trimmed while
+  the OSD with it was away (`src/osd/purged_snaps.h`). The OSD map does not list these
+  snapshots any more, so nothing would trim the clones. The primary asks the monitors, with
+  the message that `ceph-osd` sends when it boots (`MMonGetPurgedSnaps`), and removes the
+  clones in the transaction that takes the copy back. Ceph takes them back, and a later scrub
+  of its snapshot index has them trimmed. While the monitors do not answer the object is not
+  recovered; nothing else waits for that, and their answer starts it again. (They are not asked
+  in a pool that never had a snapshot, nor for a copy of the primary's own that has no clones.)
+  A deleted object that was kept for such clones only is deleted, by an entry in the log once
+  no OSD misses it. If the primary stops before that, the next scrub of the PG finds it, or the
+  next trim. Clones that a revert of an older build brought back stay.
 - One command at a time runs in a PG. The `ceph` tool sends a second one again until the
   first is done.
 - While the PG is not active the answer is `EBUSY`, not "no unfound objects".

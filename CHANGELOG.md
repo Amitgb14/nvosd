@@ -42,11 +42,13 @@ cannot lose. Built against Ceph v21.2.0. What is built, and how, is in
 - Not supported: erasure-coded pools, compression, cache tiering, HDDs,
   msgr v1, and PGs shared with `ceph-osd` OSDs. Every pool lives on one kind
   of OSD.
-- `pg_num` cannot change: nvosd does not split or merge PGs (#15). Keep the
-  autoscaler off; `nvosd-deploy.sh pool` does.
+- `pg_num` must not change: nvosd does not split or merge PGs (#15). Keep the
+  autoscaler off; `nvosd-deploy.sh pool` does. `ceph health detail` warns
+  (`NVOSD_PG_NUM`), and OSDs refuse to merge.
 - The number of cores is fixed when the store is made (#16).
 - Tested on one host only: one NVMe drive, loopback network, mostly in `lab`
   mode (#18).
 - No deterministic simulation or fuzzing yet (#78).
 - A newer build converts older stores at the first start; older builds cannot
-  open them after that.
+  open them after that. From store format 9 there is a way back to format 8,
+  `nvosd-store PATH to-format-8` ("Way back" in `docs/DESIGN.md`).

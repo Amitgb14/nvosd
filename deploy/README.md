@@ -36,6 +36,10 @@ this by default:
 
 Pools on `ceph-osd` keep their autoscaler.
 
+`ceph health detail` has `NVOSD_PG_NUM` for a pool on nvosd whose `pg_num` may
+change, is about to, or did. To have Ceph refuse the change: `ceph osd pool set
+POOL nopgchange true` ("`pg_num` must not change" in `README.md`).
+
 Checked by the repository's cluster scripts: `scripts/m3-check.sh` (RBD)
 and `scripts/m4-check.sh` (recovery, backfill, kill -9, scrub, thrash); see
 `docs/DESIGN.md` for the status of each part. fio on RBD and a VM booting
@@ -273,9 +277,12 @@ than hosts, for clusters with nvosd on fewer hosts than a pool's size.
   while any PG is "unknown", such as one of a pool whose rule finds no OSD.
 - cephadm does not manage these OSDs and reports them as stray daemons;
   `ceph config set mgr mgr/cephadm/warn_on_stray_daemons false` silences it.
-- Upgrades: a newer build converts older stores (formats 3 to 7) at its first
+- Upgrades: a newer build converts older stores (formats 3 to 8) at its first
   start, and older builds cannot open the store after that. The format can
   still change. To go back to an older image, remove the OSD and add it again.
+  A store of format 9 can also be written back to format 8, with `nvosd-store`
+  from a build of the source, as it is not in the image: see "Way back" in
+  `docs/DESIGN.md`. Pool quotas after an upgrade: "Upgrades" in `README.md`.
 
 ## Tests
 

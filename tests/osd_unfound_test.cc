@@ -8,6 +8,7 @@
 #include "osd/commands.h"
 #include "osd/log_handler.h"
 #include "osd/pg_stats.h"
+#include "osd/purged_snaps.h"
 #include "osd/unfound.h"
 #include "rt/reactor.h"
 
@@ -436,6 +437,8 @@ TEST(LateOsd, AskedAgainAfterItWasDown) {
   const std::set<pg_shard_t> all{A, B};
   LateAsked l;
   EXPECT_EQ(l.left(o, all), all);
+  l.asking(o, A), l.asking(o, B), l.asking(p, B);
+  EXPECT_EQ(l.left(o, all), all);  // no answer yet
   l.asked(o, A), l.asked(o, B), l.asked(p, B);
   EXPECT_TRUE(l.left(o, all).empty());
   EXPECT_EQ(l.left(p, all), std::set<pg_shard_t>({A}));
@@ -447,6 +450,29 @@ TEST(LateOsd, AskedAgainAfterItWasDown) {
   EXPECT_EQ(l.left(o, all), all);
   l.clear();
   EXPECT_EQ(l.left(p, all), all);
+}
+// Its answer and the map in which it is down come in one round, in either order (#163).
+TEST(LateOsd, DownJustAsItAnswers) {
+  const auto o = obj("a"), p = obj("b");
+  const std::set<pg_shard_t> all{A, B};
+  const auto a_down = [](int osd) { return osd == A.osd; };
+  LateAsked l;
+  for (bool map_first : {true, false}) {
+    l.asking(o, A), l.asking(o, B), l.asking(p, A);
+    if (map_first) l.forget(a_down);
+    l.asked(o, A), l.asked(o, B);
+    if (!map_first) l.forget(a_down);
+    EXPECT_EQ(l.left(o, all), std::set<pg_shard_t>{A}) << map_first;
+    l.asked(p, A);  // the question from before
+    EXPECT_EQ(l.left(p, all), all) << map_first;
+    l.asking(o, A), l.asked(o, A);  // it is back, and has no copy
+    EXPECT_TRUE(l.left(o, all).empty()) << map_first;
+    l.recovered(o), l.recovered(p);
+  }
+  // Nor does an answer from before the object was recovered, or of another interval.
+  l.asking(o, A), l.recovered(o), l.asked(o, A);
+  l.asking(o, B), l.clear(), l.asked(o, B);
+  EXPECT_EQ(l.left(o, all), all);
 }
 TEST(LateOsd, OnlyTheRightVersionIsTaken) {
   const auto want = at(6, 30);
@@ -591,6 +617,205 @@ TEST(TrimClones, OnlyThoseNobodyNeeds) {
   EXPECT_TRUE(trim_clones(ss, gone({1, 3}), &removed));
   EXPECT_EQ(removed, (std::vector<snapid_t>{1, 3}));
   EXPECT_TRUE(ss.clones.empty() && ss.clone_size.empty() && ss.clone_overlap.empty() && ss.clone_snaps.empty());
+}
+
+// ---- an older copy that is taken back loses the clones whose snapshots are gone (#162)
+
+// The monitors: what they purged in which epoch, and Ceph's preprocess_get_purged_snaps().
+struct PurgedTest : ::testing::Test {
+  using Set = PurgedSnaps::Set;
+  using Time = PurgedSnaps::Time;
+  using Reply = ceph::ref_t<MMonGetPurgedSnapsReply>;
+  void purge(epoch_t e, int64_t pool, snapid_t from, snapid_t n = 1) { purged[e][pool].insert(from, n); }
+  Reply reply(epoch_t start, epoch_t last) const {
+    epoch_t epoch = last;
+    auto m = ceph::make_message<MMonGetPurgedSnapsReply>(start, 0);
+    for (auto i = purged.upper_bound(start); i != purged.end(); ++i) {
+      epoch = i->first;
+      if (epoch > last) break;
+      m->purged_snaps[epoch] = i->second;
+    }
+    m->last = epoch;
+    return m;
+  }
+  void ask(int64_t pool, epoch_t upto) {
+    p.ask(pool, upto, now, [this](auto s) { got.push_back(s); });
+  }
+  void answer_all() {
+    for (size_t n = 0; !sent.empty() && n < 1000; ++n) {
+      auto [a, l] = sent.front();
+      sent.erase(sent.begin());
+      p.answer(*reply(a, l), now);
+    }
+    EXPECT_FALSE(p.waits());
+  }
+  std::map<epoch_t, mempool::osdmap::map<int64_t, snap_interval_set_t>> purged;
+  std::vector<std::pair<epoch_t, epoch_t>> sent;
+  std::vector<std::shared_ptr<const Set>> got;
+  Time now{std::chrono::hours(1)};
+  PurgedSnaps p{[this](epoch_t a, epoch_t l) { sent.emplace_back(a, l); }};
+};
+
+TEST_F(PurgedTest, OfAPoolUpToTheEpoch) {
+  purge(1, 1, 1);
+  purge(5, 1, 3, 4);
+  purge(5, 2, 50);
+  purge(9, 1, 2);
+  purge(10, 1, 20);  // the last epoch that is asked for
+  purge(11, 1, 30);  // after it
+  ask(1, 10);
+  EXPECT_TRUE(p.waits());
+  answer_all();
+  ASSERT_EQ(got.size(), 1);
+  for (snapid_t s : {1, 2, 3, 6, 20}) EXPECT_TRUE(got[0]->contains(s)) << s;
+  for (snapid_t s : {7, 30, 50}) EXPECT_FALSE(got[0]->contains(s)) << s;
+}
+
+TEST_F(PurgedTest, NothingPurged) {
+  for (epoch_t e : {1, 2, 100}) ask(1, e);
+  answer_all();
+  ASSERT_EQ(got.size(), 3);
+  for (auto& s : got) EXPECT_TRUE(s && s->empty());
+}
+
+// Around the size of a question; and the same snapshot twice, as after a repair by hand.
+TEST_F(PurgedTest, ManyEpochs) {
+  constexpr epoch_t k = PurgedSnaps::kEpochs;
+  snapid_t s = 1;
+  for (epoch_t e : {k - 1, k, k + 1, 2 * k, 2 * k + 1, 5 * k}) purge(e, 1, s), s = s + 2;
+  purge(5 * k - 1, 1, 1, 2);
+  for (epoch_t upto : {k - 1, k, k + 1, 2 * k, 2 * k + 1, 5 * k}) {
+    ask(1, upto);
+    for (auto [a, l] : sent) EXPECT_LE(l - a, k);
+    answer_all();
+    Set want;
+    for (auto& [e, pools] : purged)
+      if (e <= upto)
+        for (auto i = pools.at(1).begin(); i != pools.at(1).end(); ++i) {
+          Set one;
+          one.insert(i.get_start(), i.get_len());
+          want.union_of(one);
+        }
+    EXPECT_EQ(*got.back(), want) << upto;
+  }
+}
+
+// Those that ask meanwhile may want later epochs: they are asked for after it.
+TEST_F(PurgedTest, SeveralPGsAtOnce) {
+  purge(5, 1, 3);
+  purge(20, 2, 4);
+  ask(1, 10);
+  ask(2, 30);
+  ask(1, 30);
+  EXPECT_EQ(sent.size(), 1);
+  answer_all();
+  ASSERT_EQ(got.size(), 3);
+  EXPECT_TRUE(got[0]->contains(3) && got[1]->contains(4) && got[2]->contains(3));
+}
+
+TEST_F(PurgedTest, AQuestionOrItsAnswerIsLost) {
+  purge(5, 1, 3);
+  ask(1, 10);
+  p.tick(now += PurgedSnaps::kAgain - std::chrono::milliseconds(1));
+  EXPECT_EQ(sent.size(), 1);
+  p.tick(now += std::chrono::milliseconds(1));
+  EXPECT_EQ(sent.size(), 2);
+  answer_all();  // both are answered after all
+  ASSERT_EQ(got.size(), 1);
+  EXPECT_TRUE(got[0]->contains(3));
+  p.tick(now += std::chrono::hours(1));  // idle
+  EXPECT_TRUE(sent.empty());
+}
+
+TEST_F(PurgedTest, NoAnswerAtAll) {
+  purge(5, 1, 3);
+  ask(1, 10);
+  ask(1, 11);
+  const auto end = now + PurgedSnaps::kWait;
+  while (now < end) p.tick(now += std::chrono::milliseconds(500));
+  ASSERT_EQ(got.size(), 1);
+  EXPECT_EQ(got[0], nullptr);
+  sent.erase(sent.begin(), sent.end() - 1);
+  answer_all();  // the next one is
+  ASSERT_EQ(got.size(), 2);
+  EXPECT_TRUE(got[1] && got[1]->contains(3));
+}
+
+// The answer to an earlier question for fewer epochs names the next epoch that has some, and
+// does not have them.
+TEST_F(PurgedTest, ALateAnswerHidesNothing) {
+  purge(15, 1, 3);
+  ask(1, 10);
+  auto late = reply(0, 10);
+  answer_all();
+  ask(1, 20);
+  p.answer(*late, now);
+  answer_all();
+  ASSERT_EQ(got.size(), 2);
+  EXPECT_FALSE(got[0]->contains(3));
+  EXPECT_TRUE(got[1]->contains(3));
+  p.answer(*late, now);  // nobody asks
+  EXPECT_EQ(got.size(), 2);
+}
+
+TEST_F(PurgedTest, AnswersThatMakeNoSense) {
+  ask(1, 10);
+  p.answer(*ceph::make_message<MMonGetPurgedSnapsReply>(0, 0), now);
+  p.answer(*ceph::make_message<MMonGetPurgedSnapsReply>(4, 10), now);
+  EXPECT_TRUE(p.waits() && got.empty());
+  answer_all();
+}
+
+TEST(IsGone, WhatNothingTrimsAnyMore) {
+  PurgedSnaps::Set purged, trimmed;
+  snap_interval_set_t queue;
+  purged.insert(1);
+  for (snapid_t s : {2, 3}) queue.insert(s);
+  for (snapid_t s : {2, 4}) trimmed.insert(s);
+  EXPECT_TRUE(is_gone(1, purged, &queue, trimmed));
+  EXPECT_TRUE(is_gone(1, purged, static_cast<snap_interval_set_t*>(nullptr), trimmed));
+  EXPECT_TRUE(is_gone(2, purged, &queue, trimmed));   // other PGs still have to
+  EXPECT_FALSE(is_gone(3, purged, &queue, trimmed));  // it is to be trimmed here, too
+  EXPECT_FALSE(is_gone(4, purged, &queue, trimmed));
+  EXPECT_FALSE(is_gone(5, purged, &queue, trimmed));
+}
+
+TEST(DropClones, OfAnObjectAsPushes) {
+  auto pushes = [](const SnapSet* ss) {
+    std::vector<PushOp> v;
+    for (auto c : ss ? ss->clones : std::vector<snapid_t>()) {
+      v.emplace_back().soid = obj("o");
+      v.back().soid.snap = c;
+    }
+    v.emplace_back().soid = obj("o");
+    if (ss) ss->encode(v.back().attrset[kSnapsetAttr]);
+    return v;
+  };
+  auto gone = [](std::set<snapid_t> s) { return [s](snapid_t x) { return s.count(x) > 0; }; };
+  auto left = [](const std::vector<PushOp>& v) {
+    std::vector<snapid_t> s;
+    for (auto& p : v) s.push_back(p.soid.snap);
+    return s;
+  };
+  std::vector<snapid_t> removed;
+  auto none = pushes(nullptr);
+  EXPECT_FALSE(drop_clones(none, gone({1}), &removed));
+  EXPECT_FALSE(none.back().attrset.count(kSnapsetAttr));
+  auto ss = clones({{10, 8}, {10, 5}, {10, 10}});
+  ss.clone_snaps[2] = {2, 7};
+  auto v = pushes(&ss);
+  EXPECT_FALSE(drop_clones(v, gone({9}), &removed));
+  EXPECT_EQ(v.size(), 4);
+  EXPECT_TRUE(drop_clones(v, gone({1, 2}), &removed));  // 2 is there for 7 still
+  EXPECT_EQ(removed, std::vector<snapid_t>{1});
+  EXPECT_EQ(left(v), (std::vector<snapid_t>{2, 3, CEPH_NOSNAP}));
+  auto now = snapset_in(v.back());
+  EXPECT_EQ(now.clones, (std::vector<snapid_t>{2, 3}));
+  EXPECT_EQ(now.clone_snaps[2], std::vector<snapid_t>{7});
+  removed.clear();
+  EXPECT_TRUE(drop_clones(v, gone({3, 7}), &removed));
+  EXPECT_EQ(left(v), std::vector<snapid_t>{CEPH_NOSNAP});
+  EXPECT_TRUE(snapset_in(v.back()).clones.empty());
 }
 
 // Which scrub corrects, and which tells the cluster log: every combination.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/test-cluster.sh, scripts/m4-check.sh, bench/write-cost.sh,
+# scripts/test-cluster.sh, scripts/m3-check.sh, scripts/m4-check.sh, scripts/full-check.sh waysout, bench/write-cost.sh, bench/write-time.sh,
 # bench/model-load, bench/key-length and some
 # functions of scripts/flags-check.sh and scripts/stray-check.sh against
 # stubs of podman, of the ceph and rados commands, of nvosd-osd and of
@@ -58,7 +58,7 @@ case $cmd in
     if grep -qx "$name" "$ST/dies" 2>/dev/null; then echo exited >"$ST/ctr/$name"; exit 0; fi
     echo running >"$ST/ctr/$name"
     [[ $name == *-mgr && ! -f $ST/mgr_never ]] && echo $(($(<"$ST/mgr_epoch") + 1)) >"$ST/mgr_epoch" && echo true >"$ST/mgr_available"
-    [[ $name == *-osd* && ! -f $ST/osd_never ]] && echo "$((RANDOM + 100))" >"$ST/up/${name##*-osd}"
+    [[ $name == *-osd* && ! -f $ST/osd_never ]] && date +%s%N >"$ST/up/${name##*-osd}"
     exit 0 ;;
   container)
     [[ $1 == exists ]] && { [[ -f $ST/ctr/$2 ]]; exit; }
@@ -88,7 +88,7 @@ case $cmd in
     prog=$1; shift
     case $prog in
       ceph) [[ $1 == --connect-timeout ]] && shift 2; exec "$STUBS/ceph" "$@" ;;
-      python3) exec "$STUBS/m4-data" "$@" ;;
+      python3) [[ $1 != /tmp/lat.py ]] || exec "$STUBS/lat-py" "${@:2}"; exec "$STUBS/m4-data" "$@" ;;
       rados) exec "$STUBS/rados" "$@" ;;
     esac ;;
 esac
@@ -168,11 +168,14 @@ STUB
 cat >"$top/bin/nvosd-osd" <<'STUB'
 #!/usr/bin/python3 -I
 import os, signal, sys, time
+signal.signal(signal.SIGINT, signal.SIG_DFL); signal.signal(signal.SIGTERM, signal.SIG_DFL)  # it takes them also if whoever started it ignores them
 data = sys.argv[sys.argv.index("--osd-data") + 1]
 if "--mkfs" in sys.argv:
     sys.exit()
 if not os.path.exists(os.environ["ST"] + "/no_open"):
     f = open(data + "/block", "a")
+with open(os.environ["ST"] + "/osd_args", "a") as args:
+    args.write(" ".join(sys.argv[1:]) + "\n")
 print("osd.%s is up in epoch 5" % os.path.basename(data), flush=True)
 again = os.environ["ST"] + "/signal_again"  # to write-cost.sh, while it starts them
 if os.path.exists(again):
@@ -201,6 +204,48 @@ cat >"$top/bin/load-python" <<'STUB'
 # The Python with the loaders. ST/hang: a load that does not end.
 [[ -f $ST/hang ]] && { touch "$ST/hanging"; exec /usr/bin/sleep 60; }
 echo "{\"loader\": \"$2\", \"threads\": $3, \"s\": 1, \"GBps\": 1, \"bytes\": 1000000000}"
+STUB
+cat >"$top/bin/lat-py" <<'STUB'
+#!/usr/bin/python3 -I
+# lat.py POOL SECONDS BS MODE: says that it wrote for SECONDS, and the OSDs with NVOSD_LAT=1 report as they do: some of
+# the warm-up, two in the writing (30 us and 3 x 50 us), one of the clean-up. ST/lat_fails; ST/no_report: only the others;
+# ST/no_aio: without that line. ST/lat_signal: a signal to the script; ST/lat_group "SIG": to its group, and once more while
+# the OSDs start again. ST/lat_kills SECONDS: osd.1 dies during a writing that long.
+import datetime, os, signal, sys, time
+st, (pool, secs, _, mode) = os.environ["ST"], sys.argv[1:]
+open(st + "/lat", "a").write("%s %s\n" % (mode, secs))
+if os.path.exists(st + "/lat_signal"):
+    os.unlink(st + "/lat_signal"); os.kill(int(open(st + "/wt.pid").read()), signal.SIGTERM); time.sleep(0.2)
+if os.path.exists(st + "/lat_group"):
+    sig = open(st + "/lat_group").read().strip(); os.unlink(st + "/lat_group")
+    open(st + "/signal_again", "w").write(sig); os.killpg(int(open(st + "/wc.pid").read()), int(sig)); time.sleep(0.2)
+if os.path.exists(st + "/lat_fails"):
+    sys.exit("no pool")
+begin = time.time()
+end = begin + float(secs)
+for i in "012":
+    pid = open("build/osd%s.pid" % i).read().strip()
+    env = open("/proc/%s/environ" % pid, "rb").read().split(b"\0")
+    open(st + "/started", "a").write("osd.%s lat=%d\n" % (i, b"NVOSD_LAT=1" in env))
+    if b"NVOSD_LAT=1" not in env:
+        continue
+    with open("build/osd%s.log" % i, "w") as f:  # (no time passes here: the next writing must not find these)
+        for at, n, us in (begin + 5, 9, 900), (begin + 10, 100, 30), (begin + 19, 300, 50), (end + 3, 9, 900):
+            if os.path.exists(st + "/no_report") and us < 900:
+                continue
+            stamp = datetime.datetime.fromtimestamp(at).astimezone().strftime("%Y-%m-%dT%H:%M:%S.%f%z")
+            line = lambda name, x: "  %s: n=%d avg=%d p50<%d p99<%d p99.9<%d us\n" % (name, n, x, x, x, x)
+            f.write("osd.%s timing at %s\nosd.%s write latency (primary):\n" % (i, stamp, i))
+            for name, x in (("arrival->submit", 4), ("primary: submit->repops sent", 6), ("submit->last replica", us + 20), ("arrival->reply", us + 30),
+                            ("replica: received->queued", 5), ("replica: committed->reply sent", 3), ("replica: received->reply sent", us)):
+                f.write(line(name, x))
+            if not os.path.exists(st + "/no_aio"):
+                f.write("  aio: 12 I/Os in %d io_submit, 7.5 us per call; 0 over 20 us, 0 us each\n" % n)
+                f.write("  commit cpu: ops 2.5 record 1 apply 3.25 us; applied->durable 20 us; %d log writes, 15 us each; 0 flushes, 0 us each; data 1 MiB as it came, 0 MiB copied\n" % n)
+            f.write("osd.%s read latency:\n" % i + line("arrival->reply", 7777))
+if os.path.exists(st + "/lat_kills") and secs == open(st + "/lat_kills").read().strip():
+    open("build/osd1.log", "a").write("the reason\n"); os.kill(int(open("build/osd1.pid").read()), signal.SIGKILL); time.sleep(0.05)
+print("%s %s bs=4096 ops=1000 iops=100 avg=100.0us p50=90.0us p99=150.0us p99.9=300.0us max=900us from=%.3f to=%.3f" % (pool, mode, begin, end))
 STUB
 cat >"$top/bin/rados" <<'STUB'
 #!/bin/bash
@@ -585,6 +630,111 @@ t_other_checks_leave_reporters() {
   ! grep -Eq "ceph config (set|rm)" "$ST/calls" || no "touched the configuration"
 }
 
+# ---- no-crash.sh ----
+nc_setup() {  # a check script that does what $ST/does says; it hangs after "started", and cleans up slowly
+  mkdir -p "$R/build"; cat >"$R/scripts/some-check.sh" <<'CHECK'
+#!/usr/bin/env bash
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" "${EXPECTED:-}" "$0" "$@"
+trap 'echo begun >>"$ST/cleaned"; /usr/bin/sleep 0.3; echo done >>"$ST/cleaned"' EXIT
+trap 'exit 7' INT TERM HUP
+cd "$(dirname "$0")/.."
+. "$ST/does"
+CHECK
+  chmod +x "$R/scripts/some-check.sh"
+}
+nc() { echo "$1" >"$ST/does"; timeout 60 "$R/scripts/some-check.sh" >"$ST/out" 2>&1; rc=$?; }
+t_no_crash() {
+  nc_setup; tc up; stores 1
+  nc 'exit 0'; expect 0 "nothing happened"
+  nc 'exit 3'; expect 3 "the check's own status"
+  nc 'echo "*** Caught signal" >>build/osd1.log'; expect 1 "a crash"; says "FAIL an OSD crashed"; says "osd1: "
+  nc 'exit 0'; expect 0 "an old crash"
+  nc 'echo "osd2: FAILED ceph_assert" >>build/osd-crashes.log'; expect 1 "a crash before a new start"; says "osd2: "
+  # As an OSD that aborts writes it: the message, the signal handler's line, and both again with the last events.
+  # shellcheck disable=SC2016
+  local a='aborts() { local i; for i in 1 2; do echo "osd.cc: 9: ceph_abort_msg(\"$2\")"; echo "-1 *** Caught signal (Aborted) **"; done >>"build/$1.log"; }; '
+  EXPECTED='of the test' nc "$a aborts osd1 'of the test'"; expect 0 "one that is meant"
+  EXPECTED='of the test' nc "$a aborts osd1 'of the test'; scripts/test-cluster.sh nvosd-start 1 >/dev/null; scripts/test-cluster.sh nvosd-stop 1 >/dev/null"
+  expect 0 "one that is meant, before a new start"
+  EXPECTED='of the test' nc "$a aborts osd1 another"; expect 1 "another than is meant"; says "osd1: .*another"
+  EXPECTED='of the test' nc "$a aborts osd1 'of the test'; aborts osd2 another"; expect 1 "another of another OSD"; says "osd2: "
+  ! grep -q "osd1: " "$ST/out" || no "it names the OSD whose abort is meant"
+  EXPECTED='of the test' nc "$a aborts osd1 'of the test'; echo '*** Caught signal (Segmentation fault) **' >>build/osd1.log"
+  expect 1 "another signal after one that is meant"
+  EXPECTED='of the test' nc "$a aborts osd1 'of the test'; scripts/test-cluster.sh nvosd-start 1 >/dev/null; echo '*** Caught signal (Aborted) **' >>build/osd1.log; scripts/test-cluster.sh nvosd-stop 1 >/dev/null"
+  expect 1 "an abort without a message, a start after one that is meant"
+  nc 'true & wait $!; echo $! >build/osd0.pid'; expect 1 "an OSD that is gone"; says "not running any more: osd0"
+}
+t_no_crash_put_away() {  # a log that the check takes away: its crashes still count, but for one that this step wants
+  nc_setup
+  local a='aborts() { local i; for i in 1 2; do echo "osd.cc: 9: ceph_abort_msg(\"$2\")"; echo "*** Caught signal (Aborted) **"; done >>"build/$1.log"; }; away() { scripts/no-crash.sh --put-away "$@" || exit 9; }; '
+  nc "$a aborts osd1 full; away 1 full; [[ ! -e build/osd1.log ]]"; expect 0 "meant in this step"
+  nc "$a aborts osd1 full; away 1"; expect 1 "not said to be meant"; says "osd1: .*full"
+  nc "$a aborts osd1 full; away 1 other"; expect 1 "another is meant"
+  nc "$a aborts osd1 full; aborts osd2 full; away 1 full"; expect 1 "the same of another OSD"; says "osd2: "
+  ! grep -q "osd1: " "$ST/out" || no "it names the OSD whose abort is meant"
+  nc "$a aborts osd1 full; away 1 full; aborts osd1 full"; expect 1 "the same again later"
+  nc "$a aborts osd1 full; echo '*** Caught signal (Segmentation fault) **' >>build/osd1.log; away 1 full"; expect 1 "another crash in the same log"
+  nc "$a away 1 full; : >build/osd1.log; away 1; away 1"; expect 0 "no log, an empty one"
+  EXPECTED=full nc "$a aborts osd1 full; away 1"; expect 0 "meant in the whole check"
+}
+t_no_crash_expected() {  # what the checks expect, as they say it: an assert in Ceph's sources is never meant
+  nc_setup
+  local f e s n=0
+  for f in "$SCRIPTS"/*-check.sh; do
+    e=$(sed -n "s/^\[\[ .*NO_CRASH.*no-crash.sh\" '\([^']*\)' .*/\1/p" "$f"); [[ $e ]] || continue
+    n=$((n + 1))
+    EXPECTED=$e nc "echo 'ceph_abort_msg(\"$e\")' >>build/osd1.log; echo '*** Caught signal (Aborted) **' >>build/osd1.log"; expect 0 "$(basename "$f"): the abort it wants"
+    for s in PGLog.cc PGLog.h PeeringState.cc; do
+      EXPECTED=$e nc "echo '/ceph/src/osd/$s: 100: FAILED ceph_assert(x)' >>build/osd2.log; echo '*** Caught signal (Aborted) **' >>build/osd2.log"
+      expect 1 "$(basename "$f"): an assert in $s"
+    done
+  done
+  ((n == 2)) || no "$n checks expect an abort, not 2: hung-check.sh and pg-log-check.sh"
+}
+t_no_logs_taken_away() {  # by a check itself: a crash in them would not count
+  ! grep -nE '(rm|mv) [^#]*build/osd[^ ]*\.log' "$SCRIPTS"/*-check.sh || no "use no-crash.sh --put-away"
+}
+t_no_crash_stopped() {  # to the guard alone, and as from timeout: to it, then to its group. The check cleans up, once.
+  nc_setup; echo 'touch "$ST/started"; /usr/bin/sleep 20; exit 0' >"$ST/does"
+  local sig how pid t0
+  for sig in TERM INT HUP; do for how in alone group; do
+    rm -f "$ST/started" "$ST/cleaned"; t0=$SECONDS
+    # shellcheck disable=SC2016
+    setsid -w env --default-signal=INT,TERM,HUP bash -c 'echo $$ >"$ST/nc.pid"; exec "$R/scripts/some-check.sh"' >"$ST/out" 2>&1 &
+    soon test -e "$ST/started"; pid=$(<"$ST/nc.pid"); kill -$sig "$pid"; [[ $how == alone ]] || kill -$sig -- "-$pid"
+    wait $!; rc=$?
+    [[ $rc != 0 ]] || no "$sig, $how: it says that all is well"
+    [[ $(tr '\n' ' ' <"$ST/cleaned") == "begun done " ]] || no "$sig, $how: cleaned up: $(tr '\n' ' ' <"$ST/cleaned")"
+    ((SECONDS - t0 <= 10)) || no "$sig, $how: ended after $((SECONDS - t0)) s"
+  done; done
+}
+t_no_crash_leaves_osds() {  # one that the check started goes on, whoever gets the signal, and stops when it is told to
+  nc_setup; tc up; stores 0
+  # shellcheck disable=SC2016
+  echo 'scripts/test-cluster.sh nvosd-start 0 >/dev/null && touch "$ST/started"; /usr/bin/sleep 20; exit 0' >"$ST/does"
+  local sig how pid osd
+  for sig in TERM INT HUP; do for how in alone group; do
+    rm -f "$ST/started"
+    # shellcheck disable=SC2016
+    setsid -w env --default-signal=INT,TERM,HUP bash -c 'echo $$ >"$ST/nc.pid"; exec "$R/scripts/some-check.sh"' >"$ST/out" 2>&1 &
+    soon test -e "$ST/started"; pid=$(<"$ST/nc.pid") osd=$(<"$R/build/osd0.pid")
+    kill -$sig "$pid"; [[ $how == alone ]] || kill -$sig -- "-$pid"
+    wait $!; rc=$?
+    [[ $rc != 0 ]] || no "$sig, $how: it says that all is well"
+    grep -q "nvosd-osd" "/proc/$osd/cmdline" 2>/dev/null || no "$sig, $how: osd.0 does not run any more"
+    ! grep -q "not running any more" "$ST/out" || no "$sig, $how: $(tail -1 "$ST/out")"
+    tc nvosd-stop 0; expect 0 "$sig, $how: stop"
+    ! kill -0 "$osd" 2>/dev/null || no "$sig, $how: osd.0 did not stop"
+  done; done
+}
+t_no_crash_in_every_check() {  # m0 and the one of NvStore have no nvosd OSDs
+  local f
+  for f in "$SCRIPTS"/*-check.sh; do
+    [[ $f == */m0-check.sh || $f == */nvstore-cluster-check.sh ]] || grep -q '^\[\[ ${NO_CRASH:-} \]\] || exec .*/no-crash.sh' "$f" || no "$(basename "$f") does not call no-crash.sh"
+  done
+}
+
 # ---- quickstart ----
 t_quickstart_size_for_cores() {  # before it makes anything
   local s
@@ -597,6 +747,78 @@ t_quickstart_size_for_cores() {  # before it makes anything
     "$R/scripts/quickstart.sh" --no-build --size ${s% *} --cores ${s#* } >"$ST/out" 2>&1; rc=$?
     expect 1 "size and cores $s"; says "already exists"
   done
+}
+
+# ---- write-time ----
+wt_setup() { wc_setup; cp "$src"/bench/{write-time.sh,write-time.py,lat.py} "$R/bench/"; }  # its OSDs run different builds, with different options
+wt() { CPUS=${CPUS-0 1 2} timeout 100 bash -c 'echo $$ >"$ST/wt.pid"; exec "$R/bench/write-time.sh" "$@"' wt "$@" >"$ST/out" 2>&1; rc=$?; }
+t_write_time_refuses() {
+  wt_setup; local v
+  for v in --help -x; do wt "$v"; expect 2 "$v"; says "write-time.sh"; done; wt a b; expect 2 "two"
+  for v in 0 -1 x 1.5; do TURNS=$v wt; expect 2 "TURNS=$v"; says "TURNS is"; SECS=$v wt; expect 2 "SECS=$v"; says "SECS is"; done
+  SECS=19 wt; expect 2 "SECS=19"; says "20 or more"
+  for v in "" 1 "0 1" "0 1 1" "0 1 x" "0 1 2 3" "0-1 2 3"; do CPUS=$v wt; expect 2 "CPUS=$v"; says "three CPUs"; done
+  NVOSD_OSD=$ST/nothing wt; expect 2 "a build that is not there"; says "not a program"
+  [[ ! -e $ST/lat ]] || no "it wrote"; osds_as_before "refused"
+  kill -9 "$(<"$R/build/osd1.pid")"; wt; expect 1 "an OSD that does not run"; says "osd.1 does not run"
+}
+t_write_time() {
+  wt_setup; TURNS=2 wt; expect 0 "two turns"; osds_as_before "two turns"
+  # Reports of 100 writes with 30 us and 300 with 50: 45 in the store and on the wire, 75 in all. Those of the warm-up and the clean-up have 900.
+  says "| arrival, checks (arrival -> submit) | 4 to 6 | 4.0 (4.0 to 4.0) | ~ | 4.0 (4.0 to 4.0) |"
+  says "| two repop sends, one after the other | 17.0 | 6.0 (6.0 to 6.0) | better |"
+  says "| replica: io_submit (record + data) | 9.4 | 7.5 (7.5 to 7.5) | better |"
+  says "| device write + completion | 17.0 | 29.5 (29.5 to 29.5) | worse |"
+  says "| replica reply + both network notices | 13.0 | 17.0 (17.0 to 17.0) | worse |"
+  says "| last ack -> client reply sent | 10.0 | 6.0 (6.0 to 6.0) | better |"
+  says "| \\*\\*arrival -> reply sent\\*\\* | 91.0 | 75.0 (75.0 to 75.0) | better |"
+  says "| the client, and both ways to it | 30 | 25.0 (25.0 to 25.0) | better |"
+  says "| new objects, avg | 123 | 100 (100 to 100) | better | 100 (100 to 100) |"
+  says "| commit cpu: apply | 3.2 (3.2 to 3.2) |"
+  ! grep -q "7777 (\|900 (" "$ST/out" || no "it counts reads, or what is not the writing"
+  [[ $(tr '\n' ';' <"$ST/lat") == "overwrite 1;write 20;overwrite 20;write 10;overwrite 10;write 10;overwrite 10;write 20;overwrite 20;" ]] || no "it wrote: $(tr '\n' ';' <"$ST/lat")"
+  [[ $(cut -d= -f2 "$ST/started" | uniq -c | tr -s ' \n' ' ') == " 9 1 12 0 6 1 " ]] || no "NVOSD_LAT: $(uniq -c "$ST/started")"
+  grep -q "osd pool rm writetime-" "$ST/calls" || no "it left its pool"
+  [[ $(grep -c "^S " "$R/build/write-time.raw") == 24 ]] || no "$(grep -c "^S " "$R/build/write-time.raw") reports in the raw output"
+  NVOSD_OSD=$ST/builds/after TURNS=1 wt "$ST/raw"; expect 0 "another build, one turn"; says "one turn"; [[ -s $ST/raw ]] || no "no raw output where it was asked for"
+  osds_as_before "another build"
+}
+t_write_time_fails() {  # nothing to count, no writing, a signal: it says so, and all is as before
+  wt_setup; local v; touch "$ST/no_report"; TURNS=1 wt; expect 1 "no whole report"; says "osd.0 has no whole report"; osds_as_before "no report"; rm "$ST/no_report"
+  for v in no_report no_aio; do  # it does not go on to a second turn
+    : >"$ST/lat"; touch "$ST/$v"; TURNS=3 wt; expect 1 "$v, three turns"; says "the first turn did not measure all: stopped"; osds_as_before "$v"; rm "$ST/$v"
+    [[ $(wc -l <"$ST/lat") == 5 ]] || no "$v: $(wc -l <"$ST/lat") writings, not those of one turn"
+  done
+  touch "$ST/lat_fails"; TURNS=1 wt; expect 1 "no writing"; says "cannot write"; osds_as_before "no writing"; rm "$ST/lat_fails"
+  touch "$ST/lat_signal"; TURNS=1 wt; expect 130 "a signal"; osds_as_before "a signal"
+  for v in 20 10; do  # an OSD dies: with NVOSD_LAT, after its reports; and without
+    echo "$v" >"$ST/lat_kills"; TURNS=1 wt; rm "$ST/lat_kills"; expect 1 "an OSD dies ($v s)"; says "osd.1 died in turn 1"; osds_as_before "an OSD dies ($v s)"
+    grep -q "the reason" "$R/build/write-time.raw.osd1.log" || no "its log is gone ($v s)"; rm -f "$R/build/write-time.raw.osd1.log"
+  done
+  local made gone  # (a call through podman is in ST/calls twice: only the lines of ceph count)
+  made=$(sed -n 's/^ceph osd pool create \(writetime-[0-9]*\) .*/\1/p' "$ST/calls") gone=$(sed -n 's/^ceph osd pool rm \(writetime-[0-9]*\) .*/\1/p' "$ST/calls")
+  [[ $(wc -l <<<"$made") == 7 && $made == "$gone" ]] || no "pools made: $(echo $made); removed: $(echo $gone)"
+}
+
+t_write_time_interrupted() {  # as Ctrl-C does, to the whole group; and once more while it starts the OSDs as they were
+  wt_setup; local sig
+  for sig in 2 15 1; do
+    echo "$sig" >"$ST/lat_group"
+    # shellcheck disable=SC2016
+    TURNS=1 CPUS="0 1 2" timeout 100 setsid -w env --default-signal=INT,TERM,HUP bash -c 'echo $$ >"$ST/wc.pid"; exec "$R/bench/write-time.sh"' >"$ST/out" 2>&1; rc=$?
+    expect 130 "signal $sig twice"; [[ ! -e $ST/signal_again ]] || no "signal $sig: the second was not sent"
+    osds_as_before "signal $sig twice"
+  done
+}
+t_write_time_table() {  # the tables from files alone: of each run by itself, and what was checked in
+  wt_setup; local x=$ST/x
+  one() { printf 'L 1 %s p %s bs=4096 ops=9 iops=9 avg=%s.0us p50=1us p99=1us p99.9=1us max=1us from=1 to=2\n' lat write "$1" plain write "$1"; printf 'S 1 write 0 {"arrival->reply": [9, %s]}\n' "$1"; }
+  tab() { python3 -I "$R/bench/write-time.py" table "$1" >"$ST/out" 2>&1; rc=$?; }
+  { echo "# ---- run 1: a"; one 100; echo "# ---- run 2: b"; one 300; } >"$x"; tab "$x"; expect 0 "two runs"
+  [[ $(grep -c "^## run" "$ST/out") == 2 ]] || no "not two runs"; says "^| new objects, avg | 123 | 100 "; says "^| new objects, avg | 123 | 300 "
+  { one 100; one 300; } >"$x"; tab "$x"; expect 1 "two runs without a line between them"; says "turn 1 twice"
+  tab "$src/bench/results/write-time.txt"; expect 0 "the results"; [[ $(grep -c "^## run" "$ST/out") == 3 ]] || no "not three runs"
+  says "| \\*\\*arrival -> reply sent\\*\\* | 91.0 | 117 (112 to 118) | worse | 110 (110 to 111) |"
 }
 
 # ---- write-cost ----
@@ -1005,6 +1227,21 @@ t_model_load_librbd_size() {  # whole 4 MiB, 3300 MiB at most, and not past the 
     grep -q -- "--size=${z#* } " "$ST/calls" || no "a file of ${z% *}: $(grep -o -- "--size=[^ ]*" "$ST/calls" | head -1)"
   done
 }
+t_model_load_cold() {  # cold.sh: each pass with the cache on and off, a failed one is named, and a signal does not wait for the end
+  ml_setup; THREADS="1 8" RUNS=2 ml "$C/cluster.sh" nvosd "$C/cold.sh"; expect 0 "cold.sh"; ml_clean "cold.sh"
+  [[ $(grep -c '^C {' "$ST/out") == 24 ]] || no "$(grep -c '^C {' "$ST/out") lines, not 24"
+  says "| 8 | full | off | 2 |"; says "| 1 | hit | on | 2 |"; ! grep "| hit | off" "$ST/out" || no "hits without a cache"
+  # Each start: the first one, then on and off for 2 depths, twice. The cache's option comes beside the caller's.
+  local l got want; for l in nvosd nvosd-no-poll; do
+    [[ $l == nvosd ]] || { rm "$ST/osd_args"; THREADS="1 8" RUNS=2 ml "$C/cluster.sh" $l "$C/cold.sh"; expect 0 "cold.sh, $l"; ml_clean "cold.sh, $l"; }
+    want="9 4 $([[ $l == nvosd ]] && echo 0 || echo 9)"
+    got="$(wc -l <"$ST/osd_args") $(grep -c -- "--cache-mb 0" "$ST/osd_args") $(grep -c -- "--no-poll" "$ST/osd_args")"
+    [[ $got == "$want" ]] || no "$l: starts, without a cache, without polling: $got, not $want"
+  done
+  ml "$C/cluster.sh" bluestore "$C/cold.sh"; expect 2 "cold.sh with BlueStore"; ml_clean "cold.sh with BlueStore"
+  touch "$ST/import_hangs"; ml "$C/cluster.sh" nvosd "$C/cold.sh" & ml_signalled TERM "" "$ST/importing" 10; ml_clean "cold.sh, TERM"
+  rm "$ST/import_hangs"; touch "$ST/fio_fails"; RUNS=1 ml "$C/cluster.sh" nvosd "$C/cold.sh"; expect 1 "cold.sh, fio fails"; says "FAILED: cache off, 1 at once, run 1"; says "no results"
+}
 t_model_load_image() {  # IMG is for all of Ceph
   ml_setup; IMG=example/ceph:x ml "$C/cluster.sh" bluestore "$ST/file"; expect 0 "with IMG"
   ! grep "podman run" "$ST/calls" | grep -v example/ceph:x | grep . >&2 || no "runs another image"
@@ -1099,6 +1336,310 @@ t_key_length_tables() {  # no difference is claimed where the turns overlap, nor
   sums 16,100 512,50; says "a second | 100 | 50.0 |"
   sums 512,50 512,60; says "a second | 55.0 (50.0 to 60.0) |"
   sums; [[ $rc == 1 ]] || no "no results, exit $rc"; says "no results"
+}
+
+# ---- m3-check.sh ----
+# With an rbd whose bench writes what the second gives, as Ceph's does, on a
+# clock that only sleep moves. (Its rados knows no snapshots: we look at RBD's part.)
+m3() {
+  mkdir -p "$ST"/{bin,img,tmp}; echo 100 >"$ST/clock"
+  cat >"$ST/bin/date" <<'STUB'
+#!/bin/bash
+cat "$ST/clock"
+STUB
+  cat >"$ST/bin/sleep" <<'STUB'
+#!/bin/bash
+echo $(($(<"$ST/clock") + 1)) >"$ST/clock.$$"; mv "$ST/clock.$$" "$ST/clock"
+exec /usr/bin/sleep 0.005
+STUB
+  cat >"$ST/bin/podman" <<'STUB'
+#!/bin/bash
+shift 2  # exec nvosd-mon
+exec "$@"
+STUB
+  cat >"$ST/bin/rados" <<'STUB'
+#!/bin/bash
+echo "watcher= reply NOTIFY cookie"
+STUB
+  cat >"$ST/bin/rbd" <<'STUB'
+#!/bin/bash
+# An image or a snapshot is a file: what was imported, and a line for each different write.
+# (What was imported need not end in a newline: the first write may stand in its last line.)
+# ST/lost: writes are acknowledged and lost.
+f() { echo "$ST/img/${1//\//_}"; }
+a=(); for x in "$@"; do [[ $x == --rbd-cache=* ]] || a+=("$x"); done
+set -- "${a[@]}"; l=$(f "${*: -1}")
+case "$1 $2" in
+  "info "*) echo "features: layering, exclusive-lock, object-map" ;;
+  "create "*) : >"$(f "$2")" ;;
+  "import "*) cp "$2" "$l" ;;
+  "export "*) cat "$(f "$2")" ;;
+  "bench "*)
+    [[ $* == *"--io-type write"* ]] && echo "$(<"$ST/clock") $l" >>"$ST/writes"
+    [[ $* != *"--io-type write"* || -f $ST/lost ]] || grep -aq "write $(<"$ST/clock")$" "$l" || echo "write $(<"$ST/clock")" >>"$l" ;;
+  "diff "*) printf 'Offset Length Type\n0 4096 data\n' ;;
+  "snap create") cp "${l%@*}" "$l" ;;
+  "snap rollback") cp "$l" "${l%@*}" ;;
+  "clone "*) cp "$(f "$2")" "$l" ;;
+esac
+exit 0
+STUB
+  chmod +x "$ST"/bin/*
+  sed -i "s|/tmp|$ST/tmp|g; s/head -c 32M/head -c 32K/" "$R/scripts/m3-check.sh"
+  PATH=$ST/bin:$PATH timeout 60 "$R/scripts/m3-check.sh" >"$ST/out" 2>&1; rc=$?
+}
+t_m3_writes_in_later_seconds() {
+  m3; says "^ok   rbd snapshots"
+  [[ $(grep -c m3snap "$ST/writes") == 2 ]] || no "writes to the image: $(cat "$ST/writes")"
+  [[ -z $(grep -E 'm3snap|m3child' "$ST/writes" | cut -d' ' -f1 | uniq -d) ]] || no "two writes in one second: $(cat "$ST/writes")"
+}
+t_m3_lost_write() {
+  touch "$ST/lost"
+  m3; expect 1 "m3-check with writes that are lost"; says "^head did not change"; says "^FAIL rbd snapshots"
+}
+
+# ---- full-check.sh waysout ----
+# A cluster of three OSDs that fills up, in $ST/world: `podman` for it, and test-cluster.sh. ST/stop_at: a pattern; at the
+# first command like it the script gets TERM (ST/stop_with_ratio, ST/stop_with_option: not before that is set). ST/fails: commands that fail. ST/nv3_later: an object that is in nv3 from the
+# second look on. ST/appears: "COMMAND:POOL", a pool that somebody else makes at the first such command. ST/df_late: the first report of the use of a full OSD is an old one.
+world() {
+  mkdir -p "$ST/bin"
+  cat >"$ST/bin/podman" <<'STUB'
+#!/usr/bin/python3 -I
+import json, os, re, signal, sys, time
+st, root, argv = os.environ["ST"], os.environ["R"], sys.argv[1:]
+line = " ".join(argv)
+open(st + "/calls", "a").write(line + "\n")
+def text(name):
+    try: return open(st + "/" + name).read().strip()
+    except OSError: return ""
+now = text("world")
+at = (not os.path.exists(st + "/stop_with_option") or '"osd/class' in now) and (not os.path.exists(st + "/stop_with_ratio") or '"ratio": 0.96' in now)
+if text("stop_at") and re.search(text("stop_at"), line) and at:
+    os.unlink(st + "/stop_at"); open(st + "/stopped", "w").write(line)
+    os.kill(int(text("fc.pid")), signal.SIGTERM); time.sleep(5)
+if text("fails") and re.search(text("fails"), line): sys.exit(1)
+w = json.load(open(st + "/world"))
+if text("appears") and re.search(text("appears").split(":")[0], line):
+    w["pools"][text("appears").split(":")[1]] = {"objects": "x"}; os.unlink(st + "/appears")
+pools, away = w["pools"], [o for o in "012" if not os.path.exists(root + "/build/osd%s.pid" % o)]
+many = any(n.endswith("-pgs") for n in pools)
+full = lambda: w["use"] / 100 >= w["ratio"] or many
+skips = any(c.endswith("osd_debug_skip_full_check_in_recovery true") for c in w["config"])
+if not away and not many and (not full() or skips): w["missing"] = 0
+def done(out="", rc=0):
+    open(st + "/world.new", "w").write(json.dumps(w)); os.rename(st + "/world.new", st + "/world")
+    if out: print(out)
+    sys.exit(rc)
+if argv[0] == "cp" or argv[2] == "rm": done()
+prog, a = argv[2], argv[3:]
+if prog == "rados":
+    objects = pools[a[1]].get("objects", "")
+    if text("nv3_later"): pools["nv3"]["objects"] = "late"
+    done(objects)
+if prog == "python3":  # full-fill.py POOL CMD ...
+    if a[2] == "fill":
+        kind = a[3]
+        if full(): done("not one write was stored: the OSDs were full before", 1)
+        if a[1].startswith("full-"): w["use"] = 96; done()
+        count = int(a[5]) if len(a) > 5 else 1
+        w["use"] += count * 4 / 2048 * 100 if kind == "data" else 0.6
+        if away and kind == "small": w["missing"] += count
+        done(rc=2)
+    if a[2] == "delete": w["use"] = 5 if a[1].startswith("full-") else 50
+    done()
+say = " ".join(a)
+if say == "osd crush class ls-osd nvosd": done("0\n1\n2")
+if say == "osd pool ls": done("\n".join(pools))
+if a[:3] == ["osd", "pool", "create"]:
+    pools.setdefault(a[3], {"pg_num": a[4], "size": "3", "min_size": "2", "crush_rule": a[7], "pg_autoscale_mode": a[8].split("=")[1], "apps": []}); done()
+if a[:3] == ["osd", "pool", "rm"]:
+    del pools[a[3]]
+    if a[3] == "waysout": w["use"], w["missing"] = 5, 0
+    done()
+if a[:3] == ["osd", "pool", "set"]: pools[a[3]][a[4]] = a[5]; done()
+if a[:3] == ["osd", "pool", "get"]: done("%s: %s" % (a[4], pools[a[3]][a[4]])) if a[4] in pools[a[3]] else sys.exit(22)
+if a[:4] == ["osd", "pool", "application", "get"]: done(json.dumps({n: {} for n in pools[a[4]]["apps"]}))
+if a[:4] == ["osd", "pool", "application", "enable"]:
+    if a[5] not in pools[a[4]]["apps"]: pools[a[4]]["apps"].append(a[5])
+    done()
+if a[0] == "osd" and a[1].startswith("set-"):
+    w["ratios"][a[1]] = a[2]
+    if a[1] == "set-full-ratio": w["ratio"] = float(a[2])
+    done()
+if a[0] == "config":
+    w["config"] = [c for c in w["config"] if not c.startswith(" ".join(a[2:4]) + " ")] + ([" ".join(a[2:5])] if a[1] == "set" else []); done()
+if say == "df -f json": done(json.dumps({"pools": [{"name": n, "stats": {"objects": p.get("counted", 0)}} for n, p in pools.items()]}))  # what was reported last
+if say == "osd dump -f json":
+    done(json.dumps({"pools": [dict({"pool_name": n, "pg_num": int(p.get("pg_num", 1)), "pg_placement_num": int(p.get("pg_num", 1)), "snap_seq": 0, "pool_snaps": [], "removed_snaps": "[]",
+                                     "quota_max_bytes": 0, "options": {}, "tier_of": -1, "erasure_code_profile": "", "flags_names": "hashpspool,split_reads,supports_omap",
+                                     "application_metadata": {x: {} for x in p.get("apps", [])}}, **p.get("dump", {})) for n, p in pools.items()]}))
+use = w["use"]
+if say == "osd df -f json" and full() and text("df_late"): os.unlink(st + "/df_late"); use = 94.9
+if say == "osd df -f json": done(json.dumps({"nodes": [{"id": i, "kb": w["mib"] * 1024, "utilization": use} for i in range(3)]}))
+if say == "health detail": done("HEALTH_ERR OSD_FULL" if full() else "HEALTH_OK")
+if say == "pg stat": done("9 pgs: %d active+clean; 0 B data" % (8 if away or w["missing"] else 9))
+if a[:2] == ["pg", "ls-by-pool"]: done(json.dumps({"pg_stats": [{"stat_sum": {"num_objects_degraded": w["missing"]}}]}) if "json" in a else "PG\n1.0 active")
+if say == "pg dump pgs_brief": done("1.0 active+recovery_toofull" if w["missing"] and not away else "1.0 active+clean")
+done()
+STUB
+  cat >"$R/scripts/test-cluster.sh" <<'STUB'
+#!/bin/bash
+cd "$(dirname "$0")/.."
+echo "$*" >>"$ST/osds"
+f=build/osd$2.pid
+case $1 in
+  nvosd-stop) [[ ! -f $f ]] || kill -9 "$(<"$f")"; rm -f "$f" ;;
+  nvosd-start)
+    [[ ! -f $f ]] || exit 1
+    ls -l /proc/self/fd >>"$ST/fds"; setsid /usr/bin/sleep 300 >/dev/null 2>&1 &
+    echo $! >"$f"; echo $! >>"$ST/procs"
+    printf 'osd.%s listening on x, store y, %s core\ncannot store z: no room\n' "$2" "${CORES:-1}" >"build/osd$2.log" ;;
+esac
+STUB
+  chmod +x "$ST/bin/podman" "$R/scripts/test-cluster.sh"
+  local o
+  for o in 0 1 2; do "$R/scripts/test-cluster.sh" nvosd-start $o; done
+  NV3='{"pg_num": "48", "size": "2", "min_size": "1", "crush_rule": "other", "pg_autoscale_mode": "warn", "apps": ["rbd", "check"]}'
+  echo "{\"use\": 5, \"missing\": 0, \"mib\": ${MIB:-2048}, \"ratio\": 0.95, \"config\": [], \"ratios\": {}, \"pools\": {\".mgr\": {}, \"nv3\": $NV3}}" >"$ST/world"
+  : >"$ST/osds"
+}
+full_check() {
+  { (echo "$BASHPID" >"$ST/fc.pid"; PATH=$ST/bin:$PATH exec timeout 100 "$R/scripts/full-check.sh" "$@") >"$ST/out" 2>&1; } 2>/dev/null
+  rc=$?
+}
+pools_are() {  # JSON
+  python3 -I - "$ST/world" "$1" <<'PY' || no "$2: the pools are $(cat "$ST/world")"
+import json, sys
+sys.exit(json.load(open(sys.argv[1]))["pools"] != json.loads(sys.argv[2]))
+PY
+}
+as_before() {  # WHEN
+  local o
+  pools_are "{\".mgr\": {}, \"nv3\": $NV3}" "$1"
+  grep -q '"config": \[\]' "$ST/world" || no "$1: left an option: $(cat "$ST/world")"
+  for o in nearfull-ratio.*0.85 backfillfull-ratio.*0.90 full-ratio.*0.95; do
+    grep -qE "\"set-${o%%.*}\": \"${o#*\*}\"" "$ST/world" || no "$1: the ratios: $(cat "$ST/world")"
+  done
+  for o in 0 1 2; do kill -0 "$(cat "$R/build/osd$o.pid")" 2>/dev/null || no "$1: osd.$o does not run"; done
+}
+untouched() {  # WHEN
+  ! grep -E ' (pool (rm|create|set)|config|osd set-|cp|rm) ' "$ST/calls" || no "$1: it changed the cluster"
+  [[ ! -s $ST/osds ]] || no "$1: it restarted OSDs"
+}
+t_full_waysout() {
+  world; full_check waysout
+  expect 0 "waysout"; says "a full ratio of 0.96"; says "recovery goes on with osd_debug_skip"; says "goes on with fewer PGs"; says "all checks passed"
+  as_before "after a good run"
+  ! grep -E " ([3-9]|[1-9][0-9]+) -> $ST/out" "$ST/fds" || no "an OSD keeps the script's output open"
+  ! grep 'config set osd ' "$ST/calls" || no "the option was for BlueStore OSDs, too"
+}
+t_full_waysout_use_is_reported_late() {  # seen on a cluster: full, and 94.9% used
+  world; echo x >"$ST/df_late"; full_check waysout; expect 0 "the map says full before the use does"
+  [[ ! -f $ST/df_late ]] || no "never looked at the use"
+}
+stopped_at() {  # PATTERN [STEP]
+  rm -f "$ST/stopped"
+  world; echo "$1" >"$ST/stop_at"; full_check "${2:-waysout}"
+  [[ -f $ST/stopped ]] || no "never came to '$1'"
+  [[ $rc != 0 ]] || no "stopped at '$1': exit 0"
+  as_before "stopped at '$1'"
+}
+t_full_waysout_stopped_removing_nv3() { stopped_at "pool rm nv3"; }
+t_full_waysout_stopped_without_nv3() { stopped_at "pool create waysout "; }
+t_full_waysout_stopped_with_an_osd_away() {
+  stopped_at "waysout fill small 30"
+  [[ -f $R/build/osd2-before-clean-up.log ]] || no "the log of the OSD is gone"
+}
+t_full_waysout_stopped_with_another_ratio() { touch "$ST/stop_with_ratio"; stopped_at "ls-by-pool waysout"; }
+t_full_waysout_stopped_with_the_option() {
+  touch "$ST/stop_with_option"; stopped_at "ls-by-pool waysout"
+}
+t_full_waysout_stopped_with_many_pgs() { stopped_at "pool create waysout-pgs"; stopped_at "pool rm waysout-pgs"; }
+t_full_waysout_stopped_making_nv3() { stopped_at "pool set nv3 min_size"; }
+# One thing cannot be put back: the others are all the same, and it says which one.
+t_full_waysout_clean_up_fails() {
+  world; echo "pool create waysout-pgs" >"$ST/stop_at"; echo "set-nearfull-ratio" >"$ST/fails"; full_check waysout
+  expect 1 "a clean-up that fails"; says "FAIL not put back: ceph osd set-nearfull-ratio 0.85"
+  pools_are "{\".mgr\": {}, \"nv3\": $NV3}" "clean-up without one ratio"
+  grep -q '"config": \[\]' "$ST/world" || no "left an option: $(cat "$ST/world")"
+  grep -q '"ratio": 0.95' "$ST/world" || no "left the full ratio: $(cat "$ST/world")"
+}
+t_full_waysout_cannot_make_nv3() {
+  world; echo "pool create waysout-pgs" >"$ST/stop_at"; echo "pool create nv3" >"$ST/fails"; full_check waysout
+  expect 1 "nv3 cannot be made"; says "FAIL not put back: make_nv3"; says "nv3 had .*: 48 2 1 other warn rbd check"
+}
+t_full_waysout_wrong_size() {
+  local what
+  for what in waysout all above; do
+    CORES=8 world; : >"$ST/calls"; full_check $what; expect 1 "$what on 8 cores"; says "do not fit"; untouched "$what on 8 cores"
+  done
+  MIB=999 world; : >"$ST/calls"; full_check waysout; expect 1 "waysout on 999 MiB"; says "do not fit"; untouched "999 MiB"
+  MIB=8192 CORES=8 world; : >"$ST/calls"; full_check waysout; expect 1 "waysout on 8 cores of 1 GiB"; untouched "8 cores of 1 GiB"
+}
+t_full_waysout_nv3_has_data() {
+  world; sed -i 's/"nv3": {/"nv3": {"objects": "x", /' "$ST/world"; full_check waysout
+  expect 1 "nv3 with an object"; says "nv3 is not empty"; untouched "nv3 with an object"
+  world; echo "rados" >"$ST/fails"; full_check waysout
+  expect 1 "nv3 that cannot be listed"; says "cannot tell if pool nv3 is empty"; untouched "nv3 that cannot be listed"
+}
+# An object that is only left in a snapshot is not in `rados ls`.
+t_full_waysout_nv3_counts_objects() {
+  world; sed -i 's/"nv3": {/"nv3": {"counted": 1, /' "$ST/world"; full_check waysout
+  expect 1 "nv3 with an object by ceph df"; says "nv3 is not empty by ceph df"; untouched "nv3 with an object by ceph df"
+}
+# What make_nv3() would not make again.
+t_full_waysout_nv3_has_more() {
+  local more
+  for more in '"snap_seq": 3' '"pool_snaps": [{"snapid": 1, "name": "s"}]' '"removed_snaps": "[1~1]"' '"quota_max_bytes": 1000' '"quota_max_objects": 5' \
+    '"options": {"compression_mode": "aggressive"}' '"erasure_code_profile": "k2m1"' '"tier_of": 4' '"pg_placement_num": 8' \
+    '"flags_names": "hashpspool,nodelete"' '"application_metadata": {"rbd": {"k": "v"}}'; do
+    world; sed -i "s/\"nv3\": {/\"nv3\": {\"dump\": {${more//\//\\/}}, /" "$ST/world"; full_check waysout
+    expect 1 "nv3 with $more"; says "this would be lost: "; untouched "nv3 with $more"
+  done
+  says "metadata of application rbd"
+  world; echo "osd dump" >"$ST/fails"; full_check waysout
+  expect 1 "a map that cannot be had"; says "cannot tell what pool nv3 has"; untouched "a map that cannot be had"
+}
+# The older steps put back the same: stopped with an OSD away, with the full ratios down, and with many PGs.
+t_full_toofull_stopped() { stopped_at "toofull fill mid" toofull; stopped_at "set-full-ratio 0.01" toofull; }
+t_full_noroom_stopped() { stopped_at "noroom touch" noroom; }
+t_full_above_stopped() { stopped_at "above fill small" above; stopped_at "pg dump" above; }
+# A pool of that name that was there is not the script's to remove.
+t_full_pool_is_there() {
+  local p what
+  for what in toofull:toofull noroom:noroom above:above above-pgs:above waysout:waysout waysout-pgs:waysout full-order:order full-tiny:tiny; do
+    p=${what%:*}
+    world; sed -i "s/\"nv3\": {/\"$p\": {\"objects\": \"x\"}, &/" "$ST/world"; full_check "${what#*:}"
+    expect 1 "pool $p is there"; says "pool $p is there already"
+    untouched "pool $p is there"
+    pools_are "{\".mgr\": {}, \"$p\": {\"objects\": \"x\"}, \"nv3\": $NV3}" "pool $p was there"
+  done
+}
+# Made by somebody else after the start: it stays, too.
+t_full_pool_comes_later() {
+  world; echo "health detail:toofull" >"$ST/appears"; full_check toofull
+  [[ ! -f $ST/appears ]] || no "the pool never came"
+  expect 1 "a pool toofull that came later"; says "pool toofull is there already"
+  pools_are "{\".mgr\": {}, \"toofull\": {\"objects\": \"x\"}, \"nv3\": $NV3}" "a pool toofull that came later"
+}
+# Stopped when the pool has just gone: the list of what was acked in it goes, too. (A next run would miss its objects.)
+t_full_stopped_when_the_pool_is_gone() {
+  stopped_at "pool rm full-tiny" tiny
+  ! grep -q "^FAIL" "$ST/out" || no "it ended before it was stopped: $(cat "$ST/out")"
+  grep -q "rm -f /tmp/full-full-tiny.json" "$ST/calls" || no "/tmp/full-full-tiny.json is left"
+}
+t_full_fill_stopped() { stopped_at "full-tiny churn" tiny; stopped_at "full-tiny verify" tiny; }
+t_full_order_stopped() { stopped_at "full-order order" order; }
+t_full_waysout_nv3_gets_data() {  # after the first look
+  world; touch "$ST/nv3_later"; echo x >"$ST/nv3_later"; full_check waysout
+  expect 1 "nv3 gets an object"; says "nv3 is not empty"
+  ! grep "pool rm nv3" "$ST/calls" || no "removed nv3 with the object"
+}
+t_full_waysout_another_pool_nv30() {
+  world; sed -i 's/"nv3": {/"nv30": {"objects": "x", /' "$ST/world"; full_check waysout; expect 0 "a pool nv30, and no nv3"
+  ! grep -E "pool (rm|create) nv3" "$ST/calls" || no "removed or made nv3"
+  grep -q '"nv30": {"objects": "x"' "$ST/world" || no "nv30 changed: $(cat "$ST/world")"
 }
 
 run_case() {

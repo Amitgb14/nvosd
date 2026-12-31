@@ -62,6 +62,25 @@ SnapSet snapset_of(const Attrs& attrs) {
     }
   return ss;
 }
+// Whether its SnapSet can be read, and has no clones. (Damaged: nobody knows.)
+template <typename Attrs>
+bool says_no_clones(const Attrs& attrs) {
+  const auto it = attrs.find(kSnapsetAttr);
+  if (it == attrs.end()) return false;
+  try {
+    SnapSet ss;
+    auto p = it->second.cbegin();
+    ss.decode(p);
+    return ss.clones.empty();
+  } catch (const ceph::buffer::error&) {
+    return false;
+  }
+}
+// A whiteout that is there for nothing.
+template <typename Attrs>
+bool is_empty_whiteout(const Attrs& attrs) {
+  return attrs.count(kWhiteoutAttr) && says_no_clones(attrs);
+}
 inline bool is_whiteout(const store::OnodeRef& on) {
   return on && on->xattrs.count(kWhiteoutAttr);
 }

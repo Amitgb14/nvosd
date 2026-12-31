@@ -4,7 +4,8 @@
 #   write: a new object per op (like rados bench write)
 #   overwrite: random 4K-aligned offsets in 64 x 4 MiB objects
 #   read: random 4K-aligned reads in the 64 x 4 MiB objects of 'overwrite'
-# Objects created by 'write' are deleted at the end.
+# Objects created by 'write' are deleted at the end. "from" and "to": when it measured,
+# in seconds since 1970, without the preparations and that deletion.
 import atexit, os, random, sys, time
 import rados
 
@@ -29,6 +30,7 @@ if mode in ("overwrite", "read"):
 # warm up
 for i in range(200):
     io.write_full(f"warm_{i % 10}", data)
+begun = time.time()
 end = time.monotonic() + secs
 i = 0
 while time.monotonic() < end:
@@ -41,11 +43,12 @@ while time.monotonic() < end:
         io.read(f"ow_{random.randrange(64)}", bs, random.randrange((4 << 20) // bs) * bs)
     lat.append(time.perf_counter_ns() - t)
     i += 1
+ended = time.time()
 lat.sort()
 pct = lambda p: lat[min(len(lat) - 1, int(len(lat) * p))] / 1000
 print(f"{pool} {mode} bs={bs} ops={len(lat)} iops={len(lat)/secs:.0f} "
       f"avg={sum(lat)/len(lat)/1000:.1f}us p50={pct(.5):.1f}us p99={pct(.99):.1f}us "
-      f"p99.9={pct(.999):.1f}us max={lat[-1]/1000:.0f}us")
+      f"p99.9={pct(.999):.1f}us max={lat[-1]/1000:.0f}us from={begun:.3f} to={ended:.3f}")
 if mode == "write":
     for j in range(i):
         io.remove_object(prefix + str(j))

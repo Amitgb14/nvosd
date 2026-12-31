@@ -9,14 +9,19 @@
 #   limits-check.py POOL huge OBJECT    one omap value of 20 MiB (an older OSD takes it)
 #   limits-check.py POOL small OBJECT   ... which goes again
 #   limits-check.py POOL op OBJECT [S]  a write and a read of it, done in S seconds (10)
+#   limits-check.py POOL toolong MIB BESIDE   a write of so much, more than a message may have:
+#                                       refused; the client's next, to BESIDE, is answered,
+#                                       and so are another client's reads of BESIDE meanwhile
 #   limits-check.py POOL fill           many small writes (more than a short PG log keeps)
-import struct, sys
+import os, struct, sys, time
 import rados
 
 MIB = 1 << 20
 EFBIG, ENOSPC, ENAMETOOLONG, EMSGSIZE = 27, 28, 36, 90
 pool, what = sys.argv[1:3]
-c = rados.Rados(conffile="/etc/ceph/ceph.conf", conf={"rados_osd_op_timeout": sys.argv[4] if sys.argv[4:] and what != "snapwrite" else "10" if what == "op" else "60"})
+c = rados.Rados(conffile="/etc/ceph/ceph.conf", conf={"rados_osd_op_timeout": sys.argv[4] if sys.argv[4:] and what not in ("snapwrite", "toolong") else "10" if what == "op" else "60"})
+if what == "toolong":  # (or librados holds back the next op until this one is answered: 100 MiB)
+    c.conf_set("objecter_inflight_op_bytes", str(4 << 30))
 c.connect()
 io = c.open_ioctx(pool)
 failed = 0
@@ -89,6 +94,7 @@ if what == "refuse":
     check("an xattr name of 101 bytes", ENAMETOOLONG, lambda: io.set_xattr("o", "n" * 101, b"x"))
     check("an object name of 2049 bytes", ENAMETOOLONG, lambda: io.write("n" * 2049, b"x"))
     check("data, 91 MiB", EMSGSIZE, lambda: io.write("o", b"d" * (91 * MIB)))
+    check("data, 200 MiB", EMSGSIZE, lambda: io.write("o", b"d" * (200 * MIB)))  # (read, and refused)
     check("data, 4 MiB", 0, lambda: io.write("o", b"d" * (4 * MIB)))
     large("data, 64 MiB", 65, lambda: io.write("o", b"d" * (64 * MIB)))
     check("a write past the largest object", EFBIG, lambda: io.write("o", b"d", 128 * MIB))
@@ -120,6 +126,41 @@ elif what == "small":
     with rados.WriteOpCtx() as op:
         io.remove_omap_keys(op, ("huge",))
         io.operate_write_op(op, sys.argv[3])
+elif what == "toolong":  # (both go to one OSD, on one connection)
+    # Another client reads a small object there, again and again until the long one is answered. The last of
+    # these reads run while the OSD reads the long one: 100 ms are too short for so much.
+    c2 = rados.Rados(conffile="/etc/ceph/ceph.conf", conf={"rados_osd_op_timeout": "30"})
+    c2.connect()
+    io2 = c2.open_ioctx(pool)
+    io2.write_full(sys.argv[4], b"d")
+    reads = []  # (begin, end)
+    data = b"d" * (int(sys.argv[3]) * MIB)
+    done = io.aio_write("toolong", data)
+    beside = io.aio_write(sys.argv[4], b"d")
+    end = time.time() + 30
+    if done.is_complete():
+        print("FAIL the client's next op was not sent before the long one was answered", flush=True)
+        failed += 1
+    while time.time() < end and not done.is_complete():
+        t = time.time()
+        io2.read(sys.argv[4], 1)
+        if not done.is_complete():
+            reads.append((t, time.time()))
+    answered = time.time()
+    while time.time() < end and not beside.is_complete():
+        time.sleep(0.01)
+    late = sum(answered - 0.1 <= t for t, _ in reads)
+    longest = max((e - t for t, e in reads), default=30)
+    ok = late > 0 and longest < 5
+    failed += not ok
+    print("%s another client's reads meanwhile: %d, %d of them in the last 100 ms, the longest %.0f ms"
+          % ("ok  " if ok else "FAIL", len(reads), late, longest * 1000), flush=True)
+    for name, op, want in ("a write of %s MiB" % sys.argv[3], done, -EMSGSIZE), ("the client's next one", beside, 0):
+        got = op.get_return_value() if op.is_complete() else "no answer in 30 s"
+        failed += got != want
+        print("%s %s: %s" % ("ok  " if got == want else "FAIL", name, got), flush=True)
+    sys.stdout.flush()
+    os._exit(failed)  # (a shutdown would wait for a write without an answer)
 elif what == "op":
     try:
         omap(sys.argv[3], {"op": b"1"})
