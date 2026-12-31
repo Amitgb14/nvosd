@@ -1400,7 +1400,7 @@ t_m3_lost_write() {
 # ---- full-check.sh waysout ----
 # A cluster of three OSDs that fills up, in $ST/world: `podman` for it, and test-cluster.sh. ST/stop_at: a pattern; at the
 # first command like it the script gets TERM (ST/stop_with_ratio, ST/stop_with_option: not before that is set). ST/fails: commands that fail. ST/nv3_later: an object that is in nv3 from the
-# second look on.
+# second look on. ST/df_late: the first report of the use of a full OSD is an old one.
 world() {
   mkdir -p "$ST/bin"
   cat >"$ST/bin/podman" <<'STUB'
@@ -1464,7 +1464,9 @@ if a[0] == "osd" and a[1].startswith("set-"):
 if a[0] == "config":
     w["config"] = [c for c in w["config"] if not c.startswith(" ".join(a[2:4]) + " ")] + ([" ".join(a[2:5])] if a[1] == "set" else []); done()
 if say == "df -f json": done(json.dumps({"pools": [{"name": n, "stats": {"objects": 0}} for n in pools]}))  # what was reported last
-if say == "osd df -f json": done(json.dumps({"nodes": [{"id": i, "kb": w["mib"] * 1024, "utilization": w["use"]} for i in range(3)]}))
+use = w["use"]
+if say == "osd df -f json" and full() and text("df_late"): os.unlink(st + "/df_late"); use = 94.9
+if say == "osd df -f json": done(json.dumps({"nodes": [{"id": i, "kb": w["mib"] * 1024, "utilization": use} for i in range(3)]}))
 if say == "health detail": done("HEALTH_ERR OSD_FULL" if full() else "HEALTH_OK")
 if say == "pg stat": done("9 pgs: %d active+clean; 0 B data" % (8 if away or w["missing"] else 9))
 if a[:2] == ["pg", "ls-by-pool"]: done(json.dumps({"pg_stats": [{"stat_sum": {"num_objects_degraded": w["missing"]}}]}) if "json" in a else "PG\n1.0 active")
@@ -1521,6 +1523,10 @@ t_full_waysout() {
   as_before "after a good run"
   ! grep -E " ([3-9]|[1-9][0-9]+) -> $ST/out" "$ST/fds" || no "an OSD keeps the script's output open"
   ! grep 'config set osd ' "$ST/calls" || no "the option was for BlueStore OSDs, too"
+}
+t_full_waysout_use_is_reported_late() {  # seen on a cluster: full, and 94.9% used
+  world; echo x >"$ST/df_late"; full_check waysout; expect 0 "the map says full before the use does"
+  [[ ! -f $ST/df_late ]] || no "never looked at the use"
 }
 stopped_at() {  # PATTERN
   rm -f "$ST/stopped"

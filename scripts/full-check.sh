@@ -399,6 +399,7 @@ stalled() {  # POOL WHAT: recovery waits, and not only between two tries
   [[ $(missing "$1") == "$left" ]] || fail "$2: recovery went on though an OSD is full"
   echo "     $2: $left objects wait, $(($(used_1000) / 10)).$(($(used_1000) % 10))% used"
 }
+above_95() { full && (($(used_1000) >= 950)); }
 nothing_missing() { [[ $(missing "$1") == 0 ]]; }
 waysout() {
   local v=${OSDS[2]} o mib pgs way left long=(--osd-min-pg-log-entries 100000 --osd-max-pg-log-entries 100000)
@@ -420,14 +421,14 @@ waysout() {
     until_ 60 "clean" clean
     stop_osd "$v"
     away waysout
-    # Some at a time: the map says full some seconds later, and by then the use would be past 96%.
+    # Some at a time: the map says full some seconds later, and by then the use would be past 96%. At the limit
+    # it goes up and down a little, as checkpoints free space, and what is reported is some seconds old.
     for _ in $(seq 60); do
-      ! full || break
-      F 40 waysout fill small 30 400 && break || [[ $? == 2 ]] || fail "$way: writes with osd.$v away"
+      if above_95; then sleep 5; ! above_95 || break; fi
+      F 40 waysout fill small 30 400 || [[ $? == 2 ]] || fail "$way: writes with osd.$v away"  # (0: refused for now)
       sleep 4
     done
-    until_ 30 "$way: the map says full" full
-    (($(used_1000) >= 950)) || fail "$way: not above 95% by use"
+    above_95 || fail "$way: not full and above 95% by use, but $(used_1000) in thousandths"
     (($(used_1000) < 960)) || fail "$way: above 96%"
     start_osd "$v" "${long[@]}"
     stalled waysout "$way"
