@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
   measure("from_ceph, for scale (each OSD does it)", [&] { T t; full(t); store::Txn z; store::from_ceph(t, &z, nullptr); keep(z); });
 #ifdef NVOSD_OP_HISTORY
   // The record of a write of three copies (#104), with the clock read as often as the OSD does for it.
-  auto record = [&](const std::shared_ptr<OpHistory>& h) {
+  auto record = [&](const std::shared_ptr<nvosd::osd::OpHistory>& h) {
     ReplicaOp x(osd_reqid_t(entity_name_t::CLIENT(4), 0, 1), pg, o, 1);
     if (h) x.track(h, OpEvents::Clock::now(), OpEvents::Clock::now());
     for (auto e : {OpEvents::kReached, OpEvents::kStarted, OpEvents::kSubOpSent, OpEvents::kCommit, OpEvents::kSubOpCommit,
@@ -93,7 +93,7 @@ int main(int argc, char** argv) {
     keep(x);
   };
   const auto now = OpEvents::Clock::now();
-  auto none_kept = std::make_shared<OpHistory>(), all_kept = std::make_shared<OpHistory>();
+  auto none_kept = std::make_shared<nvosd::osd::OpHistory>(), all_kept = std::make_shared<nvosd::osd::OpHistory>();
   none_kept->set({.size = 0, .slow_size = 0}, now);
   measure("record of a write, not kept", [&] { record(none_kept); });
   measure("record of a write, kept", [&] { record(all_kept); });
