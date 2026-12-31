@@ -1439,7 +1439,17 @@ monitors and managers never wait for clients (`net/msgr2.h`, `ClientLimits`).
   out while it is connected: it keeps its pings, too.
 - **A closed connection** takes its held ops with it, also those that wait for a
   map that never comes. A client that hangs up while it is not read from is
-  noticed within 2 s, one whose host is gone by TCP keepalive (90 s).
+  noticed within 2 s, one that is idle and whose host is gone by TCP keepalive (90 s).
+- **A client that waits for its share** may be gone without our seeing it: the end of
+  its stream can be behind data that has no room here, and all behind it in the line
+  would wait for it. So it is sent an ACK of what was handled in each round of
+  `watch_peer()` (2 s), one at a time; if it has hung up, its kernel answers with a
+  reset, and the next round closes the connection: after about 4 s at most. One whose
+  host is gone, or cut off, takes nothing, and is closed after the 60 s of the table, not
+  the 90 s of keepalive, which does not ask while something is under way. The same goes
+  for a client that is there but reads nothing of its replies for 60 s while it waits:
+  its receive buffer is full, and takes no ACK either. It connects again and sends its
+  ops again, at the end of the line; nothing is lost. One that reads slowly stays.
 
 A client that reads extremely slowly can still count as stalled: its machine
 acknowledges more only once a good part of its receive buffer is free, and that

@@ -121,6 +121,8 @@ struct Msgr2ConnTest {
   }
   static const std::shared_ptr<std::atomic<int>>& ops(Msgr2Conn& c) { return c.ops_; }
   static size_t queued(Msgr2Conn& c) { return c.outq_.length(); }
+  // Sent, and not taken by the peer's machine yet.
+  static uint64_t under_way(Msgr2Conn& c) { return c.stream_.sent() - c.stream_.acked(); }
   static void send_ack(Msgr2Conn& c, uint64_t seq) {
     auto f = v2::AckFrame::Encode(seq);
     c.outq_.claim_append(f.get_buffer(c.tx_asm_));
@@ -1337,6 +1339,113 @@ TEST_F(LimitTest, MachineGoneWhileItWaits) {
     b->close();
     EXPECT_TRUE(co_await until([&] { return all_back(); }));
     EXPECT_EQ(got, 1u);
+  });
+}
+
+// It waits while replies to it are under way, all of them with the kernel: once it reads nothing, and is closed like
+// any other that takes nothing for so long; once it reads slowly, and stays, for longer than that time.
+TEST_F(LimitTest, WaitsWithRepliesUnderWay) {
+  run([&]() -> rt::Task<void> {
+    constexpr auto kStalled = 600ms;
+    limit(1, 0, [&](auto& l) { l.stalled = kStalled; });
+    for (bool reads : {false, true}) {
+      SCOPED_TRACE(reads ? "reads slowly" : "reads nothing");
+      got = 0;
+      std::weak_ptr<net::Msgr2Conn> ours;
+      on_message = [&](auto& c, auto&) {
+        ours = c;
+        const int most = 1 << 20;  // (as much as the kernel allows: the reply is to fit)
+        setsockopt(net::Msgr2ConnTest::fd(*c), SOL_SOCKET, SO_SNDBUF, &most, sizeof most);
+        c->send(command(300 << 10));
+      };
+      auto a = co_await peer("client.x"), b = co_await peer("client.x", false);
+      const int fd = net::Msgr2ConnTest::fd(*b), small = 16 << 10;
+      setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &small, sizeof small);
+      b->send(command());
+      EXPECT_TRUE(co_await until([&] { return got == 1; }));
+      on_message = {};
+      hold = true;
+      a->send(command());
+      EXPECT_TRUE(co_await until([&] { return got == 2; }));
+      b->send(command());
+      EXPECT_TRUE(co_await until([&] { return budget.waiting() == 1; }));
+      const auto began = rt::Clock::now();
+      auto under_way = [&] {  // and nothing is queued with us
+        auto c = ours.lock();
+        return c && net::Msgr2ConnTest::queued(*c) == 0 && net::Msgr2ConnTest::under_way(*c) > 0;
+      };
+      EXPECT_TRUE(under_way()) << "this tests nothing";
+      if (reads) {
+        char buf[4 << 10];
+        auto last = began;
+        while (rt::Clock::now() < began + 4 * kStalled && !ours.expired()) {
+          if (under_way()) last = rt::Clock::now();
+          (void)!::recv(fd, buf, sizeof buf, MSG_DONTWAIT);
+          co_await r.sleep_for(30ms);
+        }
+        EXPECT_GT(last - began, 2 * kStalled) << "read too fast: this tests nothing";
+        EXPECT_FALSE(ours.expired());
+        EXPECT_EQ(budget.waiting(), 1u);
+        hold = false;
+        held.clear();
+        EXPECT_TRUE(co_await until([&] { return got == 3; }));  // its turn comes
+      } else {
+        co_await r.sleep_for(kStalled / 2);
+        EXPECT_EQ(budget.waiting(), 1u);
+        EXPECT_TRUE(co_await until([&] { return ours.expired(); }));
+        EXPECT_GT(rt::Clock::now() - began, kStalled);
+        EXPECT_EQ(budget.waiting(), 0u);
+        hold = false;
+        held.clear();
+        EXPECT_EQ(got, 2u);
+      }
+      a->close();
+      b->close();
+      EXPECT_TRUE(co_await until([&] { return all_back(); }));
+      if (HasFailure()) co_return;
+    }
+  });
+}
+
+// What it is sent while it waits says which of its messages we have handled: not the one that waits.
+TEST_F(LimitTest, WaitsAndIsToldWhatWasHandled) {
+  run([&]() -> rt::Task<void> {
+    limit(1, 0, [](auto& l) { l.stalled = 600ms; });
+    auto a = co_await peer("client.x"), b = co_await peer("client.x", false);
+    for (uint64_t i = 1; i <= 3; ++i) {
+      b->send(command());
+      EXPECT_TRUE(co_await until([&] { return got == i; }));
+    }
+    hold = true;
+    a->send(command());
+    EXPECT_TRUE(co_await until([&] { return got == 4; }));
+    b->send(command());
+    EXPECT_TRUE(co_await until([&] { return budget.waiting() == 1; }));
+    // Nothing else comes for it: frames of one segment, each with a checksum behind it.
+    constexpr size_t kFrame = sizeof(v2::preamble_block_t) + sizeof(ceph_le64) + sizeof(ceph_le32);
+    std::string came;
+    EXPECT_TRUE(co_await until([&] {
+      char buf[4096];
+      if (auto n = ::recv(net::Msgr2ConnTest::fd(*b), buf, sizeof buf, MSG_DONTWAIT); n > 0) came.append(buf, n);
+      return came.size() >= 3 * kFrame;
+    }));
+    for (size_t at = 0; at + kFrame <= came.size(); at += kFrame) {
+      v2::preamble_block_t p;
+      ceph_le64 seq;
+      memcpy(&p, came.data() + at, sizeof p);
+      memcpy(&seq, came.data() + at + sizeof p, sizeof seq);
+      EXPECT_EQ(p.tag, uint8_t(v2::Tag::ACK));
+      EXPECT_EQ(p.num_segments, 1);
+      EXPECT_EQ(p.segments[0].length, sizeof seq);
+      EXPECT_EQ(uint64_t(seq), 3u);
+    }
+    EXPECT_EQ(budget.waiting(), 1u);
+    hold = false;
+    held.clear();
+    EXPECT_TRUE(co_await until([&] { return got == 5; }));
+    a->close();
+    b->close();
+    EXPECT_TRUE(co_await until([&] { return all_back(); }));
   });
 }
 
