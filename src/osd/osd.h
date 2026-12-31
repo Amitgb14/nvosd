@@ -528,7 +528,7 @@ class Osd {
   void log_no_room(PG* pg, const hobject_t& oid, uint64_t need, bool here, bool dropped);
   NowAndThen no_room_said_;
   rt::Task<Room> room_for_write(spg_t spg, epoch_t interval, hobject_t oid, ObjectStore::Transaction& t,
-                                bool dropped, rt::Clock::time_point came, store::Need* need, AcceptedOp& op);
+                                bool dropped, rt::Clock::time_point came, store::Need* need, LiveOp* record = nullptr);
   // pg: only until the first wait. may_write: by its ops and class methods (check_op_caps()).
   rt::Task<int> do_ops(PG& pg, MOSDOp& op, std::shared_ptr<net::Msgr2Conn> conn, bool may_write,
                        WriteOut* out);

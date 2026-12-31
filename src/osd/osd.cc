@@ -3240,7 +3240,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   if (r >= 0 && w.writes) {
     const bool dropped = no_room(false, false, cct_->_conf->osd_failsafe_full_ratio, op->get_flags()).action ==
                          nvosd::FullAction::kDrop;
-    got = co_await room_for_write(spg, interval, oid, w.t, dropped, came, &need, *accepted);
+    got = co_await room_for_write(spg, interval, oid, w.t, dropped, came, &need, accepted->record.get());
   }
   if (stopping_) {  // (its client sends it to the next primary)
     unlock_obj(oid, l);
@@ -3463,7 +3463,7 @@ void Osd::log_no_room(PG* pg, const hobject_t& oid, uint64_t need, bool here, bo
 
 // (kYes also when the PG has changed: what follows looks at that.)
 rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t oid, ObjectStore::Transaction& t,
-                                        bool dropped, rt::Clock::time_point came, store::Need* need, AcceptedOp& op) {
+                                        bool dropped, rt::Clock::time_point came, store::Need* need, LiveOp* record) {
   using Go = PeerRoom<pg_shard_t>::Go;
   uint64_t place = 0;  // in the line of writes that wait for replicas
   auto find = [&]() -> PG* {
@@ -3494,7 +3494,7 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
     if (PG* p = find()) p->leave_line(place);
     return r;
   };
-  op.mark(OpEvents::kWaitRoom);
+  if (record) record->mark(OpEvents::kWaitRoom);
   store::Txn txn;
   std::string err;
   if (store::from_ceph(t, &txn, &err) < 0) co_return done(Room::kYes);  // queue_transaction() says so
