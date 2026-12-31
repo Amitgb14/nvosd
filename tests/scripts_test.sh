@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/test-cluster.sh, scripts/m3-check.sh, scripts/m4-check.sh, bench/write-cost.sh, bench/write-time.sh,
+# scripts/test-cluster.sh, scripts/m3-check.sh, scripts/m4-check.sh, scripts/full-check.sh waysout, bench/write-cost.sh, bench/write-time.sh,
 # bench/model-load, bench/key-length and some
 # functions of scripts/flags-check.sh and scripts/stray-check.sh against
 # stubs of podman, of the ceph and rados commands, of nvosd-osd and of
@@ -1396,6 +1396,250 @@ t_m3_writes_in_later_seconds() {
 t_m3_lost_write() {
   touch "$ST/lost"
   m3; expect 1 "m3-check with writes that are lost"; says "^head did not change"; says "^FAIL rbd snapshots"
+}
+
+# ---- full-check.sh waysout ----
+# A cluster of three OSDs that fills up, in $ST/world: `podman` for it, and test-cluster.sh. ST/stop_at: a pattern; at the
+# first command like it the script gets TERM (ST/stop_with_ratio, ST/stop_with_option: not before that is set). ST/fails: commands that fail. ST/nv3_later: an object that is in nv3 from the
+# second look on. ST/appears: "COMMAND:POOL", a pool that somebody else makes at the first such command. ST/df_late: the first report of the use of a full OSD is an old one.
+world() {
+  mkdir -p "$ST/bin"
+  cat >"$ST/bin/podman" <<'STUB'
+#!/usr/bin/python3 -I
+import json, os, re, signal, sys, time
+st, root, argv = os.environ["ST"], os.environ["R"], sys.argv[1:]
+line = " ".join(argv)
+open(st + "/calls", "a").write(line + "\n")
+def text(name):
+    try: return open(st + "/" + name).read().strip()
+    except OSError: return ""
+now = text("world")
+at = (not os.path.exists(st + "/stop_with_option") or '"osd/class' in now) and (not os.path.exists(st + "/stop_with_ratio") or '"ratio": 0.96' in now)
+if text("stop_at") and re.search(text("stop_at"), line) and at:
+    os.unlink(st + "/stop_at"); open(st + "/stopped", "w").write(line)
+    os.kill(int(text("fc.pid")), signal.SIGTERM); time.sleep(5)
+if text("fails") and re.search(text("fails"), line): sys.exit(1)
+w = json.load(open(st + "/world"))
+if text("appears") and re.search(text("appears").split(":")[0], line):
+    w["pools"][text("appears").split(":")[1]] = {"objects": "x"}; os.unlink(st + "/appears")
+pools, away = w["pools"], [o for o in "012" if not os.path.exists(root + "/build/osd%s.pid" % o)]
+many = any(n.endswith("-pgs") for n in pools)
+full = lambda: w["use"] / 100 >= w["ratio"] or many
+skips = any(c.endswith("osd_debug_skip_full_check_in_recovery true") for c in w["config"])
+if not away and not many and (not full() or skips): w["missing"] = 0
+def done(out="", rc=0):
+    open(st + "/world.new", "w").write(json.dumps(w)); os.rename(st + "/world.new", st + "/world")
+    if out: print(out)
+    sys.exit(rc)
+if argv[0] == "cp" or argv[2] == "rm": done()
+prog, a = argv[2], argv[3:]
+if prog == "rados":
+    objects = pools[a[1]].get("objects", "")
+    if text("nv3_later"): pools["nv3"]["objects"] = "late"
+    done(objects)
+if prog == "python3":  # full-fill.py POOL CMD ...
+    if a[2] == "fill":
+        kind = a[3]
+        if full(): done("not one write was stored: the OSDs were full before", 1)
+        if a[1].startswith("full-"): w["use"] = 96; done()
+        count = int(a[5]) if len(a) > 5 else 1
+        w["use"] += count * 4 / 2048 * 100 if kind == "data" else 0.6
+        if away and kind == "small": w["missing"] += count
+        done(rc=2)
+    if a[2] == "delete": w["use"] = 5 if a[1].startswith("full-") else 50
+    done()
+say = " ".join(a)
+if say == "osd crush class ls-osd nvosd": done("0\n1\n2")
+if say == "osd pool ls": done("\n".join(pools))
+if a[:3] == ["osd", "pool", "create"]:
+    pools.setdefault(a[3], {"pg_num": a[4], "size": "3", "min_size": "2", "crush_rule": a[7], "pg_autoscale_mode": a[8].split("=")[1], "apps": []}); done()
+if a[:3] == ["osd", "pool", "rm"]:
+    del pools[a[3]]
+    if a[3] == "waysout": w["use"], w["missing"] = 5, 0
+    done()
+if a[:3] == ["osd", "pool", "set"]: pools[a[3]][a[4]] = a[5]; done()
+if a[:3] == ["osd", "pool", "get"]: done("%s: %s" % (a[4], pools[a[3]][a[4]])) if a[4] in pools[a[3]] else sys.exit(22)
+if a[:4] == ["osd", "pool", "application", "get"]: done(json.dumps({n: {} for n in pools[a[4]]["apps"]}))
+if a[:4] == ["osd", "pool", "application", "enable"]:
+    if a[5] not in pools[a[4]]["apps"]: pools[a[4]]["apps"].append(a[5])
+    done()
+if a[0] == "osd" and a[1].startswith("set-"):
+    w["ratios"][a[1]] = a[2]
+    if a[1] == "set-full-ratio": w["ratio"] = float(a[2])
+    done()
+if a[0] == "config":
+    w["config"] = [c for c in w["config"] if not c.startswith(" ".join(a[2:4]) + " ")] + ([" ".join(a[2:5])] if a[1] == "set" else []); done()
+if say == "df -f json": done(json.dumps({"pools": [{"name": n, "stats": {"objects": p.get("counted", 0)}} for n, p in pools.items()]}))  # what was reported last
+if say == "osd dump -f json":
+    done(json.dumps({"pools": [dict({"pool_name": n, "pg_num": int(p.get("pg_num", 1)), "pg_placement_num": int(p.get("pg_num", 1)), "snap_seq": 0, "pool_snaps": [], "removed_snaps": "[]",
+                                     "quota_max_bytes": 0, "options": {}, "tier_of": -1, "erasure_code_profile": "", "flags_names": "hashpspool,split_reads,supports_omap",
+                                     "application_metadata": {x: {} for x in p.get("apps", [])}}, **p.get("dump", {})) for n, p in pools.items()]}))
+use = w["use"]
+if say == "osd df -f json" and full() and text("df_late"): os.unlink(st + "/df_late"); use = 94.9
+if say == "osd df -f json": done(json.dumps({"nodes": [{"id": i, "kb": w["mib"] * 1024, "utilization": use} for i in range(3)]}))
+if say == "health detail": done("HEALTH_ERR OSD_FULL" if full() else "HEALTH_OK")
+if say == "pg stat": done("9 pgs: %d active+clean; 0 B data" % (8 if away or w["missing"] else 9))
+if a[:2] == ["pg", "ls-by-pool"]: done(json.dumps({"pg_stats": [{"stat_sum": {"num_objects_degraded": w["missing"]}}]}) if "json" in a else "PG\n1.0 active")
+if say == "pg dump pgs_brief": done("1.0 active+recovery_toofull" if w["missing"] and not away else "1.0 active+clean")
+done()
+STUB
+  cat >"$R/scripts/test-cluster.sh" <<'STUB'
+#!/bin/bash
+cd "$(dirname "$0")/.."
+echo "$*" >>"$ST/osds"
+f=build/osd$2.pid
+case $1 in
+  nvosd-stop) [[ ! -f $f ]] || kill -9 "$(<"$f")"; rm -f "$f" ;;
+  nvosd-start)
+    [[ ! -f $f ]] || exit 1
+    ls -l /proc/self/fd >>"$ST/fds"; setsid /usr/bin/sleep 300 >/dev/null 2>&1 &
+    echo $! >"$f"; echo $! >>"$ST/procs"
+    printf 'osd.%s listening on x, store y, %s core\ncannot store z: no room\n' "$2" "${CORES:-1}" >"build/osd$2.log" ;;
+esac
+STUB
+  chmod +x "$ST/bin/podman" "$R/scripts/test-cluster.sh"
+  local o
+  for o in 0 1 2; do "$R/scripts/test-cluster.sh" nvosd-start $o; done
+  NV3='{"pg_num": "48", "size": "2", "min_size": "1", "crush_rule": "other", "pg_autoscale_mode": "warn", "apps": ["rbd", "check"]}'
+  echo "{\"use\": 5, \"missing\": 0, \"mib\": ${MIB:-2048}, \"ratio\": 0.95, \"config\": [], \"ratios\": {}, \"pools\": {\".mgr\": {}, \"nv3\": $NV3}}" >"$ST/world"
+  : >"$ST/osds"
+}
+full_check() {
+  { (echo "$BASHPID" >"$ST/fc.pid"; PATH=$ST/bin:$PATH exec timeout 100 "$R/scripts/full-check.sh" "$@") >"$ST/out" 2>&1; } 2>/dev/null
+  rc=$?
+}
+pools_are() {  # JSON
+  python3 -I - "$ST/world" "$1" <<'PY' || no "$2: the pools are $(cat "$ST/world")"
+import json, sys
+sys.exit(json.load(open(sys.argv[1]))["pools"] != json.loads(sys.argv[2]))
+PY
+}
+as_before() {  # WHEN
+  local o
+  pools_are "{\".mgr\": {}, \"nv3\": $NV3}" "$1"
+  grep -q '"config": \[\]' "$ST/world" || no "$1: left an option: $(cat "$ST/world")"
+  for o in nearfull-ratio.*0.85 backfillfull-ratio.*0.90 full-ratio.*0.95; do
+    grep -qE "\"set-${o%%.*}\": \"${o#*\*}\"" "$ST/world" || no "$1: the ratios: $(cat "$ST/world")"
+  done
+  for o in 0 1 2; do kill -0 "$(cat "$R/build/osd$o.pid")" 2>/dev/null || no "$1: osd.$o does not run"; done
+}
+untouched() {  # WHEN
+  ! grep -E ' (pool (rm|create|set)|config|osd set-|cp|rm) ' "$ST/calls" || no "$1: it changed the cluster"
+  [[ ! -s $ST/osds ]] || no "$1: it restarted OSDs"
+}
+t_full_waysout() {
+  world; full_check waysout
+  expect 0 "waysout"; says "a full ratio of 0.96"; says "recovery goes on with osd_debug_skip"; says "goes on with fewer PGs"; says "all checks passed"
+  as_before "after a good run"
+  ! grep -E " ([3-9]|[1-9][0-9]+) -> $ST/out" "$ST/fds" || no "an OSD keeps the script's output open"
+  ! grep 'config set osd ' "$ST/calls" || no "the option was for BlueStore OSDs, too"
+}
+t_full_waysout_use_is_reported_late() {  # seen on a cluster: full, and 94.9% used
+  world; echo x >"$ST/df_late"; full_check waysout; expect 0 "the map says full before the use does"
+  [[ ! -f $ST/df_late ]] || no "never looked at the use"
+}
+stopped_at() {  # PATTERN [STEP]
+  rm -f "$ST/stopped"
+  world; echo "$1" >"$ST/stop_at"; full_check "${2:-waysout}"
+  [[ -f $ST/stopped ]] || no "never came to '$1'"
+  [[ $rc != 0 ]] || no "stopped at '$1': exit 0"
+  as_before "stopped at '$1'"
+}
+t_full_waysout_stopped_removing_nv3() { stopped_at "pool rm nv3"; }
+t_full_waysout_stopped_without_nv3() { stopped_at "pool create waysout "; }
+t_full_waysout_stopped_with_an_osd_away() {
+  stopped_at "waysout fill small 30"
+  [[ -f $R/build/osd2-before-clean-up.log ]] || no "the log of the OSD is gone"
+}
+t_full_waysout_stopped_with_another_ratio() { touch "$ST/stop_with_ratio"; stopped_at "ls-by-pool waysout"; }
+t_full_waysout_stopped_with_the_option() {
+  touch "$ST/stop_with_option"; stopped_at "ls-by-pool waysout"
+}
+t_full_waysout_stopped_with_many_pgs() { stopped_at "pool create waysout-pgs"; stopped_at "pool rm waysout-pgs"; }
+t_full_waysout_stopped_making_nv3() { stopped_at "pool set nv3 min_size"; }
+# One thing cannot be put back: the others are all the same, and it says which one.
+t_full_waysout_clean_up_fails() {
+  world; echo "pool create waysout-pgs" >"$ST/stop_at"; echo "set-nearfull-ratio" >"$ST/fails"; full_check waysout
+  expect 1 "a clean-up that fails"; says "FAIL not put back: ceph osd set-nearfull-ratio 0.85"
+  pools_are "{\".mgr\": {}, \"nv3\": $NV3}" "clean-up without one ratio"
+  grep -q '"config": \[\]' "$ST/world" || no "left an option: $(cat "$ST/world")"
+  grep -q '"ratio": 0.95' "$ST/world" || no "left the full ratio: $(cat "$ST/world")"
+}
+t_full_waysout_cannot_make_nv3() {
+  world; echo "pool create waysout-pgs" >"$ST/stop_at"; echo "pool create nv3" >"$ST/fails"; full_check waysout
+  expect 1 "nv3 cannot be made"; says "FAIL not put back: make_nv3"; says "nv3 had .*: 48 2 1 other warn rbd check"
+}
+t_full_waysout_wrong_size() {
+  local what
+  for what in waysout all above; do
+    CORES=8 world; : >"$ST/calls"; full_check $what; expect 1 "$what on 8 cores"; says "do not fit"; untouched "$what on 8 cores"
+  done
+  MIB=999 world; : >"$ST/calls"; full_check waysout; expect 1 "waysout on 999 MiB"; says "do not fit"; untouched "999 MiB"
+  MIB=8192 CORES=8 world; : >"$ST/calls"; full_check waysout; expect 1 "waysout on 8 cores of 1 GiB"; untouched "8 cores of 1 GiB"
+}
+t_full_waysout_nv3_has_data() {
+  world; sed -i 's/"nv3": {/"nv3": {"objects": "x", /' "$ST/world"; full_check waysout
+  expect 1 "nv3 with an object"; says "nv3 is not empty"; untouched "nv3 with an object"
+  world; echo "rados" >"$ST/fails"; full_check waysout
+  expect 1 "nv3 that cannot be listed"; says "cannot tell if pool nv3 is empty"; untouched "nv3 that cannot be listed"
+}
+# An object that is only left in a snapshot is not in `rados ls`.
+t_full_waysout_nv3_counts_objects() {
+  world; sed -i 's/"nv3": {/"nv3": {"counted": 1, /' "$ST/world"; full_check waysout
+  expect 1 "nv3 with an object by ceph df"; says "nv3 is not empty by ceph df"; untouched "nv3 with an object by ceph df"
+}
+# What make_nv3() would not make again.
+t_full_waysout_nv3_has_more() {
+  local more
+  for more in '"snap_seq": 3' '"pool_snaps": [{"snapid": 1, "name": "s"}]' '"removed_snaps": "[1~1]"' '"quota_max_bytes": 1000' '"quota_max_objects": 5' \
+    '"options": {"compression_mode": "aggressive"}' '"erasure_code_profile": "k2m1"' '"tier_of": 4' '"pg_placement_num": 8' \
+    '"flags_names": "hashpspool,nodelete"' '"application_metadata": {"rbd": {"k": "v"}}'; do
+    world; sed -i "s/\"nv3\": {/\"nv3\": {\"dump\": {${more//\//\\/}}, /" "$ST/world"; full_check waysout
+    expect 1 "nv3 with $more"; says "this would be lost: "; untouched "nv3 with $more"
+  done
+  says "metadata of application rbd"
+  world; echo "osd dump" >"$ST/fails"; full_check waysout
+  expect 1 "a map that cannot be had"; says "cannot tell what pool nv3 has"; untouched "a map that cannot be had"
+}
+# The older steps put back the same: stopped with an OSD away, with the full ratios down, and with many PGs.
+t_full_toofull_stopped() { stopped_at "toofull fill mid" toofull; stopped_at "set-full-ratio 0.01" toofull; }
+t_full_noroom_stopped() { stopped_at "noroom touch" noroom; }
+t_full_above_stopped() { stopped_at "above fill small" above; stopped_at "pg dump" above; }
+# A pool of that name that was there is not the script's to remove.
+t_full_pool_is_there() {
+  local p what
+  for what in toofull:toofull noroom:noroom above:above above-pgs:above waysout:waysout waysout-pgs:waysout full-order:order full-tiny:tiny; do
+    p=${what%:*}
+    world; sed -i "s/\"nv3\": {/\"$p\": {\"objects\": \"x\"}, &/" "$ST/world"; full_check "${what#*:}"
+    expect 1 "pool $p is there"; says "pool $p is there already"
+    untouched "pool $p is there"
+    pools_are "{\".mgr\": {}, \"$p\": {\"objects\": \"x\"}, \"nv3\": $NV3}" "pool $p was there"
+  done
+}
+# Made by somebody else after the start: it stays, too.
+t_full_pool_comes_later() {
+  world; echo "health detail:toofull" >"$ST/appears"; full_check toofull
+  [[ ! -f $ST/appears ]] || no "the pool never came"
+  expect 1 "a pool toofull that came later"; says "pool toofull is there already"
+  pools_are "{\".mgr\": {}, \"toofull\": {\"objects\": \"x\"}, \"nv3\": $NV3}" "a pool toofull that came later"
+}
+# Stopped when the pool has just gone: the list of what was acked in it goes, too. (A next run would miss its objects.)
+t_full_stopped_when_the_pool_is_gone() {
+  stopped_at "pool rm full-tiny" tiny
+  ! grep -q "^FAIL" "$ST/out" || no "it ended before it was stopped: $(cat "$ST/out")"
+  grep -q "rm -f /tmp/full-full-tiny.json" "$ST/calls" || no "/tmp/full-full-tiny.json is left"
+}
+t_full_fill_stopped() { stopped_at "full-tiny churn" tiny; stopped_at "full-tiny verify" tiny; }
+t_full_order_stopped() { stopped_at "full-order order" order; }
+t_full_waysout_nv3_gets_data() {  # after the first look
+  world; touch "$ST/nv3_later"; echo x >"$ST/nv3_later"; full_check waysout
+  expect 1 "nv3 gets an object"; says "nv3 is not empty"
+  ! grep "pool rm nv3" "$ST/calls" || no "removed nv3 with the object"
+}
+t_full_waysout_another_pool_nv30() {
+  world; sed -i 's/"nv3": {/"nv30": {"objects": "x", /' "$ST/world"; full_check waysout; expect 0 "a pool nv30, and no nv3"
+  ! grep -E "pool (rm|create) nv3" "$ST/calls" || no "removed or made nv3"
+  grep -q '"nv30": {"objects": "x"' "$ST/world" || no "nv30 changed: $(cat "$ST/world")"
 }
 
 run_case() {
