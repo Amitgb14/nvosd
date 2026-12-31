@@ -9,6 +9,7 @@
 #include "global/global_init.h"
 #include "global/global_context.h"
 #include "objclass/objclass.h"
+#include "osd/log_name.h"
 #include "osd/objclass.h"
 #include "osd/op_ctx.h"
 #include "osd/reply_size.h"
@@ -111,6 +112,20 @@ TEST(WriteLimits, MessagesAndNames) {
   EXPECT_EQ(l.check_message(o(2049, 0, 0), 0, true), -ENAMETOOLONG);
   EXPECT_EQ(l.check_message(o(1, 2049, 0), 0, false), -ENAMETOOLONG);
   EXPECT_EQ(l.check_message(o(1, 0, 257), 0, true), -ENAMETOOLONG);
+}
+
+// A name in the log is one line and no more than 100 characters, whatever the client chose.
+TEST(LogName, EscapedAndCut) {
+  using nvosd::osd::log_name;
+  EXPECT_EQ(log_name(""), "");
+  EXPECT_EQ(log_name("rbd_data.1 a~"), "rbd_data.1 a~");
+  EXPECT_EQ(log_name("a\nosd.1 b\r\x1b[2J"), "a%0aosd.1 b%0d%1b[2J");
+  EXPECT_EQ(log_name(std::string("\0\x1f\x7f\x80\xff%:/", 8)), "%00%1f%7f%80%ff%25%3a%2f");
+  for (size_t n : {99, 100, 101, 1 << 20}) {
+    EXPECT_EQ(log_name(std::string(n, 'x')), std::string(std::min<size_t>(n, 100), 'x')) << n;
+    EXPECT_EQ(log_name(std::string(n, '\n')).size(), 100u) << n;
+  }
+  EXPECT_EQ(log_name(std::string(99, 'x') + "\n"), std::string(99, 'x') + "%");
 }
 
 TEST(WriteLimits, Options) {
