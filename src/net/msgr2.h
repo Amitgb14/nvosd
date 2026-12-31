@@ -171,6 +171,7 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
     Tag tag;
     ceph::msgr::v2::segment_bls_t segments;
     ClientBudget::Share share;  // a client's message
+    bool too_long = false;      // its data was thrown away
   };
 
   rt::Task<ceph::bufferptr> read_bytes(size_t n, unsigned align = 8, unsigned skew = 0);
@@ -179,6 +180,8 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   rt::Task<void> write_frame(F& frame);
   // The bytes in all segments of the frame whose preamble is here; throws if they are too many.
   uint64_t check_length(Tag tag);
+  [[noreturn]] void refuse_length(uint64_t bytes, const std::string& why);
+  rt::Task<bool> read_too_long(ceph::bufferlist& preamble, uint64_t bytes, RxFrame& f);
   rt::Task<RxFrame> read_frame();
   // Close the connection if its handshake takes too long.
   void limit_handshake_time();
@@ -222,6 +225,7 @@ class Msgr2Conn : public std::enable_shared_from_this<Msgr2Conn> {
   ceph::compression::onwire::rxtx_t compression_;
   ceph::msgr::v2::FrameAssembler tx_asm_;
   ceph::msgr::v2::FrameAssembler rx_asm_;
+  const bool data_crc_;  // rx_asm_ looks at the crcs of segments
   uint64_t peer_supported_features_ = 0;
 
   // Everything sent and received before authentication finished, signed by
@@ -284,7 +288,8 @@ struct ClientLimits {
   // Messages received, until they are freed. Reading stops when it is used up.
   ClientBudget* budget = nullptr;
   // The most in one message, all of its segments together (0: what the format can
-  // have). A longer one is not read: the connection is closed.
+  // have). A longer one is not read: the connection is closed. But an op that is longer
+  // only by its data comes without it, for an answer: see too_long().
   uint64_t message = 0;
   // When the log may name a refused message again (null: it names each): a client's, and
   // one of anybody else, so that no client keeps the refusal of a push out of the log.
@@ -299,10 +304,13 @@ struct ClientLimits {
   std::chrono::milliseconds stalled = std::chrono::seconds(60);
 };
 // The message keeps its share until it is freed; and op, if it is one, until
-// answered(), or until it is freed (dropped, say).
-void hold_share(Message& m, ClientBudget::Share s, std::shared_ptr<OpUnderWay> op = nullptr);
+// answered(), or until it is freed (dropped, say). too_long: see below.
+void hold_share(Message& m, ClientBudget::Share s, std::shared_ptr<OpUnderWay> op = nullptr, bool too_long = false);
 // For Msgr2Conn::send(), with the answer. (Null if said before.)
 std::shared_ptr<OpUnderWay> answered(Message& m);
+// An op with more data than ClientLimits::message lets through. Its data has the right length,
+// but not what the client sent: it is to be refused.
+bool too_long(const Message& m);
 // A message of a limited connection needs so many bytes besides its own size,
 // until it is freed (the reply to a read). To say it again changes nothing.
 void charge_more(Message& m, uint64_t bytes);
