@@ -874,6 +874,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   uint64_t commits_done = 0, commits_beside_ckpt = 0, clone_commits = 0;  // as in StoreStats
   uint64_t turn_waits = 0, turn_wait_us = 0, index_waits = 0, index_wait_us = 0;
   uint64_t room_waits = 0, room_wait_us = 0;  // commits, and admit(), that waited for free space
+  uint64_t space_waits = 0, space_wait_us = 0;  // ... of these the commits
   uint64_t room_waiting = 0;                  // ... and wait now
   uint64_t last_ckpt_bytes = 0, last_ckpt_us = 0;
   std::vector<std::pair<uint64_t, uint32_t>> new_pages;  // allocated by the checkpoint running
@@ -3571,11 +3572,13 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
   // (One that is refused at once has not waited.)
   class RoomWait {
    public:
-    explicit RoomWait(Impl* s, CommitTrack* t = nullptr) : s_(s), t_(t) {}
+    // commit: it is a commit's, for its record (if any) and the count of these.
+    explicit RoomWait(Impl* s, bool commit = false, CommitTrack* t = nullptr) : s_(s), commit_(commit), t_(t) {}
     RoomWait(const RoomWait&) = delete;
     void begin() {
       if (w_) return;
-      w_.emplace(t_, CommitTrack::kSpace, &s_->room_waits, &s_->room_wait_us);
+      w_.emplace(t_, CommitTrack::kSpace, &s_->room_waits, &s_->room_wait_us, commit_ ? &s_->space_wait_us : nullptr);
+      if (commit_) ++s_->space_waits;
       ++s_->room_waiting;
     }
     uint64_t last = 0;  // checkpoints until then: see wait_for_room()
@@ -3585,6 +3588,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
 
    private:
     Impl* s_;
+    const bool commit_;
     CommitTrack* t_;
     std::optional<Waiting> w_;
   };
@@ -3784,7 +3788,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     Turn my(this);
     auto pt0 = std::chrono::steady_clock::now();
     CommitTrack* const track = txn.track.get();
-    if (track) track->began = pt0;
+    const bool times = track && !txn.step;
+    if (track && track->began == CommitTrack::Time{}) track->began = pt0;
     bool captures = false, coll_ops = false;
     for (auto& op : txn.ops_) {
       captures |= op.kind == Txn::kClone || op.kind == Txn::kCloneRange || op.kind == Txn::kRename;
@@ -3826,7 +3831,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     // thousands now. Then it is reckoned again, here and below.
     auto other_tree = [&] { return looked != index.root().next_page; };
     if (!have_room(need)) {
-      RoomWait wait(this, track);
+      RoomWait wait(this, true, track);
       do {
         if (int rc = co_await wait_for_room([&] { return other_tree() || have_room(need); }, &wait); rc < 0) co_return rc;
         while (other_tree())
@@ -4084,7 +4089,7 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
       const bool memory = !hold && have_space();
       Waiting w(track, memory ? CommitTrack::kMemory : CommitTrack::kLog, memory ? &memory_waits : &log_waits, &log_wait_us,
                 memory ? &memory_wait_us : nullptr);
-      RoomWait wait(this, track);
+      RoomWait wait(this, true, track);
       for (bool ready = false;;) {
         if (failed) {
           undo();
@@ -4153,7 +4158,8 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     ++commits_done;
     commits_beside_ckpt += ckpt_running;
     clone_commits += captures;
-    if (track) {
+    if (track) ++track->commits;
+    if (times) {
       track->applied = pt3;
       track->clones = captures;
       track->beside_ckpt = ckpt_running;
@@ -4167,9 +4173,9 @@ struct Store::Impl : Index::Io, std::enable_shared_from_this<Store::Impl> {
     // (Commits wait in the order they came, so they are acked in it.)
     co_await durable.wait_for(lsn + 1);
     if (g_store_prof_on) g_commit_prof.durable_ns += (std::chrono::steady_clock::now() - pt3).count();
-    if (track) track->written = g->written;
+    if (times) track->written = g->written;
     if (failed) co_return -EIO;
-    if (track) track->durable = std::chrono::steady_clock::now();
+    if (times) track->durable = std::chrono::steady_clock::now();
     maybe_checkpoint();
     co_return 0;
   }
@@ -5654,6 +5660,15 @@ rt::Task<bool> Store::probe() {
 
 uint64_t Store::max_record() const { return impl_->max_record(); }
 rt::Mutex& Store::staged_turn() { return impl_->staged_turn; }
+rt::Task<void> Store::take_staged_turn(CommitTrack* track) {
+  auto m = impl_;
+  if (m->staged_turn.locked()) {
+    Impl::Waiting w(track, CommitTrack::kTurn, &m->turn_waits, &m->turn_wait_us);
+    co_await m->staged_turn.lock();
+  } else {
+    co_await m->staged_turn.lock();
+  }
+}
 uint64_t Store::staged_left() const {
   return impl_->staged_left + (impl_->staged_peaks.empty() ? 0 : *impl_->staged_peaks.rbegin());
 }
@@ -5730,13 +5745,13 @@ rt::Task<Need> Store::need(const Txn& txn) {
   co_await m.index.read(look);
   co_return n;
 }
-rt::Task<int> Store::admit(Need n) {
+rt::Task<int> Store::admit(Need n, bool commit, CommitTrack* track) {
   auto m = impl_;
   if (m->closing) co_return -ESHUTDOWN;
   if (m->failed) co_return -EIO;
   if (m->may_enter(n)) co_return 0;
   Impl::Running running(m.get());
-  Impl::RoomWait wait(m.get());
+  Impl::RoomWait wait(m.get(), commit, track);
   for (;;) {
     const int rc = co_await m->wait_for_room([&] { return m->may_enter(n); }, &wait, true);
     // What frees space is not refused for the commits before it: it waits, until
@@ -5850,6 +5865,8 @@ StoreStats Store::stats() const {
   s.clone_commits = m.clone_commits;
   s.turn_waits = m.turn_waits;
   s.turn_wait_us = m.turn_wait_us;
+  s.space_waits = m.space_waits;
+  s.space_wait_us = m.space_wait_us;
   s.index_waits = m.index_waits;
   s.index_wait_us = m.index_wait_us;
   s.index_blocking = m.index.blocking_reads();

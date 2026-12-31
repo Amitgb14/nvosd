@@ -53,6 +53,11 @@ class StagedCommit {
 
   rt::Task<int> run(Txn txn) {
     const ghobject_t &meta = how_.meta, fresh = new_meta(meta), list = new_list(meta);
+    track_ = std::exchange(txn.track, nullptr);
+    if (track_ && track_->began == CommitTrack::Time{}) track_->began = CommitTrack::Clock::now();
+    clones_ = std::any_of(txn.ops_.begin(), txn.ops_.end(), [](auto& op) {
+      return op.kind == Txn::kClone || op.kind == Txn::kCloneRange || op.kind == Txn::kRename;
+    });
     // A PG log counts from here on: others leave free what it has to write. (Not a small one: that
     // goes in one, or not at all.) What the last try has read is known.
     const uint64_t bytes = txn.record_bound();
@@ -71,7 +76,7 @@ class StagedCommit {
     // Only the store knows how large the record is, and it says so before it
     // changes anything. (No space for all at once: in steps there may be.)
     int whole = -E2BIG;
-    if (how_.try_whole) whole = co_await commit_new(txn);
+    if (how_.try_whole) whole = co_await commit_new(txn, true);
     if (whole != -E2BIG && whole != -ENOSPC) co_return whole;
     if (whole == -ENOSPC && how_.small) co_return whole;
     if (!changes_meta) co_return whole;  // (a large push, say)
@@ -90,11 +95,11 @@ class StagedCommit {
     const uint64_t all = bytes + old.stay;
     waited |= s_.staged_turn().locked();  // (the one before it may have ended meanwhile)
     if (waited) beside_others(old);
-    co_await s_.staged_turn().lock();
+    co_await s_.take_staged_turn(track_.get());
     const Turn turn(s_.staged_turn());
     to_write(all);
     if (waited && whole == -ENOSPC) {  // those before may have made room
-      whole = co_await commit_new(txn);
+      whole = co_await commit_new(txn, true);
       if (whole != -E2BIG && whole != -ENOSPC) co_return whole;
     }
     // The new meta and the list, in pages half full, take some three times txn.
@@ -111,7 +116,7 @@ class StagedCommit {
       t.remove(fresh);
       t.remove(list);
       t.touch(fresh);
-      if (int r = co_await commit(std::move(t)); r < 0) co_return r;
+      if (int r = co_await commit(std::move(t), false); r < 0) co_return r;
     }
     int r = co_await build(fresh);
     if (r == 0 && !removals_.empty()) r = co_await build_list(list);
@@ -125,14 +130,14 @@ class StagedCommit {
         t.omap_rmkeys(meta, {how_.guard});
         t.rename(list, live_list(meta));
       }
-      r = co_await commit(std::move(t));
+      r = co_await commit(std::move(t), removals_.empty());
     }
     if (r < 0) {
       if (r != -ECANCELED) {
         Txn t;
         t.remove(fresh);
         t.remove(list);
-        co_await s_.commit(std::move(t));  // (if not: the next start does)
+        co_await submit(std::move(t), false);  // (if not: the next start does)
       }
       co_return r;
     }
@@ -211,7 +216,7 @@ class StagedCommit {
         t.on_applied = on_applied_;
       }
       int r = -ENOSPC;
-      if (!how_.refuse_removal || !how_.refuse_removal()) r = co_await commit(std::move(t));
+      if (!how_.refuse_removal || !how_.refuse_removal()) r = co_await commit(std::move(t), !more);
       // Others can have filled the store since the list was made. It takes
       // removals then too, but not many at once.
       if (r == -ENOSPC && objects.size() > 1) {
@@ -235,8 +240,16 @@ class StagedCommit {
     rt::Mutex& m;
   };
 
+  // last: the one with which all of txn is in effect.
+  rt::Task<int> submit(Txn t, bool last) {
+    t.track = track_;
+    t.step = !last;
+    const int r = co_await s_.commit(std::move(t));
+    if (last && track_ && track_->applied != CommitTrack::Time{}) track_->clones = clones_;  // not our own renames
+    co_return r;
+  }
   // What adds the new omap: all of txn at once, or a step of the second copy.
-  rt::Task<int> commit_new(Txn t) {
+  rt::Task<int> commit_new(Txn t, bool whole = false) {
     if (how_.leave) {
       const Need n = co_await s_.need(t);
       // (What only frees need not ask, and must not: it would wait for all that is announced.)
@@ -244,19 +257,19 @@ class StagedCommit {
         Need all = n;
         all.blocks += (how_.leave() + 4095) / 4096;
         if (how_.into_slack) all.into_slack = how_.into_slack() / 4096;
-        if (int r = co_await s_.admit(all); r < 0) co_return r;
+        if (int r = co_await s_.admit(all, true, track_.get()); r < 0) co_return r;
       }
       t.need = n;
     }
-    co_return co_await s_.commit(std::move(t));
+    co_return co_await submit(std::move(t), whole);
   }
   rt::Task<int> commit_step(Txn t) {
     int r = co_await commit_new(std::move(t));
     if (r == 0 && how_.after_commit && !how_.after_commit()) r = -ECANCELED;
     co_return r;
   }
-  rt::Task<int> commit(Txn t) {
-    int r = co_await s_.commit(std::move(t));
+  rt::Task<int> commit(Txn t, bool last) {
+    int r = co_await submit(std::move(t), last);
     if (r == 0 && how_.after_commit && !how_.after_commit()) r = -ECANCELED;
     co_return r;
   }
@@ -509,6 +522,8 @@ class StagedCommit {
   std::vector<ghobject_t> removals_;
   Txn rest_;
   std::function<void()> on_applied_;
+  std::shared_ptr<CommitTrack> track_;
+  bool clones_ = false;  // txn does
 };
 
 Txn StagedCommit::join(std::vector<Txn> txns, const ghobject_t& meta,

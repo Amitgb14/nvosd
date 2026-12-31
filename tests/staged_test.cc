@@ -590,6 +590,146 @@ TEST_F(StagedTest, NoSpace) {
   });
 }
 
+// Txn::track: one record for all the commits of a transaction, and for all tries.
+namespace {
+using store::CommitTrack;
+constexpr CommitTrack::Time kNever{};
+// Nothing else ran in the store between the two.
+void counts_are(const store::StoreStats& a, const store::StoreStats& b, const CommitTrack& t) {
+  EXPECT_EQ(b.commits - a.commits, t.commits);
+  const uint64_t n[] = {b.turn_waits - a.turn_waits, b.index_waits - a.index_waits, b.space_waits - a.space_waits,
+                        b.log_waits - a.log_waits, b.memory_waits - a.memory_waits};
+  for (int c = 0; c < CommitTrack::kCauses; ++c) {
+    EXPECT_EQ(n[c], t.waits[c].n) << CommitTrack::name(CommitTrack::Cause(c));
+    if (t.waits[c].n) {
+      EXPECT_LE(t.began, t.waits[c].from) << CommitTrack::name(CommitTrack::Cause(c));
+    }
+  }
+}
+}  // namespace
+
+TEST_F(StagedTest, OneRecordForAllSteps) {
+  // Removals with the switch; so many that they come after it, in several commits.
+  for (const int removals : {0, 3, 1200}) {
+    SCOPED_TRACE(removals);
+    run([&]() -> rt::Task<void> {
+      auto s = co_await make(256 << 20);
+      EXPECT_EQ(co_await s->commit(log_txn(200, 50, 20, "old")), 0);
+      for (int i = 0; i < removals;) {
+        Txn t;
+        for (int k = 0; k < 100 && i < removals; ++k) t.touch(obj("d" + long_name(i++)));
+        EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+      }
+      Txn t = log_txn(1500, 300, 300, "new", 100);
+      for (int i = 0; i < removals; ++i) t.remove(obj("d" + long_name(i)));
+      auto track = std::make_shared<CommitTrack>();
+      t.track = track;
+      CommitTrack::Time applied{};
+      t.on_applied = [&] { applied = CommitTrack::Clock::now(); };
+      int steps = 0;
+      Staged how = staged();
+      how.after_commit = [&] {
+        ++steps;
+        // Only the last one has times, the one that all of it is in effect with.
+        EXPECT_EQ(track->applied != kNever, applied != kNever);
+        EXPECT_EQ(track->durable != kNever, applied != kNever);
+        EXPECT_EQ(track->commits, uint32_t(steps));
+        return true;
+      };
+      const auto before = s->stats();
+      const auto t0 = CommitTrack::Clock::now();
+      EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), how), 0);
+      EXPECT_GT(steps, 4);
+      counts_are(before, s->stats(), *track);
+      EXPECT_LE(t0, track->began);
+      EXPECT_LE(track->began, applied);
+      EXPECT_LE(applied, track->applied);
+      EXPECT_LE(track->applied, track->written);
+      EXPECT_LE(track->written, track->durable);
+      EXPECT_FALSE(track->clones);  // the store's own rename is none of the caller's
+      co_await sound(*s);
+      co_await s->close();
+    });
+  }
+}
+
+// Refused for want of space, and tried again when it has its turn: then there is room.
+TEST_F(StagedTest, OneRecordForAllTries) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(48 << 20);
+    EXPECT_EQ(co_await s->commit(log_txn(20, 5, 2, "old")), 0);
+    int n = 0;
+    for (const size_t kib : {1024, 64, 4})
+      for (int r = 0; r == 0; ++n) {
+        Txn t;
+        t.write(obj("fill" + std::to_string(n)), 0, bl(std::string(kib << 10, 'f')));
+        r = co_await s->commit(std::move(t));
+        EXPECT_TRUE(r == 0 || r == -ENOSPC) << r;
+      }
+    Txn t = log_txn(200, 0, 0, "new");
+    EXPECT_FALSE(store::too_large(*s, t));
+    EXPECT_EQ(co_await s->commit(t), -ENOSPC);
+    auto track = std::make_shared<CommitTrack>();
+    t.track = track;
+    co_await s->staged_turn().lock();
+    const auto before = s->stats();
+    int r = 1;
+    rt::Event ended;
+    rt::spawn_fn([&]() -> rt::Task<void> {
+      r = co_await store::commit_staged(*s, std::move(t), staged());
+      ended.set();
+    });
+    for (int i = 0; i < 1000 && !track->waited(CommitTrack::kTurn); ++i)
+      co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(1));
+    EXPECT_TRUE(track->waited(CommitTrack::kTurn));
+    const auto began = track->began;
+    EXPECT_NE(began, kNever);
+    EXPECT_EQ(track->commits, 0u);
+    co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(20));
+    Txn d;
+    for (int i = 0; i < 20; ++i) d.remove(obj("fill" + std::to_string(i)));
+    EXPECT_EQ(co_await s->commit(std::move(d)), 0);
+    co_await s->checkpoint();
+    s->staged_turn().unlock();
+    co_await ended.wait();
+    EXPECT_EQ(r, 0);
+    EXPECT_EQ(track->began, began);
+    EXPECT_EQ(track->commits, 1u);
+    EXPECT_GE(track->waits[CommitTrack::kTurn].ns, 20000000u);
+    EXPECT_GE(track->applied - track->began, std::chrono::milliseconds(20));
+    EXPECT_NE(track->durable, kNever);
+    auto after = s->stats();
+    --after.commits;  // that made the room
+    counts_are(before, after, *track);
+    co_await sound(*s);
+    co_await s->close();
+  });
+}
+
+// Refused for good, after steps that are undone: no times, but what it waited for and did is there.
+TEST_F(StagedTest, RecordOfARefusedOne) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(48 << 20);
+    EXPECT_EQ(co_await s->commit(log_txn(200, 10, 5, "old")), 0);
+    for (int i = 0, r = 0; r == 0; ++i) {
+      Txn t;
+      t.write(obj("fill" + std::to_string(i)), 0, bl(std::string(64 << 10, 'f')));
+      r = co_await s->commit(std::move(t));
+    }
+    Txn t = log_txn(8000, 0, 0, "new");
+    auto track = std::make_shared<CommitTrack>();
+    t.track = track;
+    const auto before = s->stats();
+    EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), staged()), -ENOSPC);
+    counts_are(before, s->stats(), *track);
+    EXPECT_NE(track->began, kNever);
+    EXPECT_EQ(track->applied, kNever);
+    EXPECT_EQ(track->written, kNever);
+    EXPECT_EQ(track->durable, kNever);
+    co_await s->close();
+  });
+}
+
 // A small store with a large PG log, as when an OSD comes back that missed many writes:
 // clients and recovery go on beside it, and nobody says that it is full. (Room kept for
 // a second copy of the log did both, and recovery, which makes it shorter, stopped.)
