@@ -15,6 +15,7 @@
 #include "global/global_init.h"
 #include "messages/MLog.h"
 #include "messages/MOSDOp.h"
+#include "messages/MOSDPGPush.h"
 #include "messages/MOSDPGPushReply.h"
 #include "messages/MOSDPGScan.h"
 #include "messages/MOSDPGCreate2.h"
@@ -22,6 +23,7 @@
 #include "osd/op_caps.h"
 #include "osd/op_ctx.h"
 #include "osd/osd.h"
+#include "osd/push.h"
 #include "rt/reactor.h"
 #include "store/store.h"
 #include "client_end.h"
@@ -49,6 +51,7 @@ struct OsdTest {
     o.dispatch_op(std::move(c), std::move(m));
   }
   static net::Msgr2Server& server(Osd& o) { return *o.server_; }
+  static uint64_t reads_repaired(Osd& o) { return o.sh_.reads_repaired; }
   static void send_clog(Osd& o) { o.sh_.send_clog(true); }  // (each second, by itself)
   static void new_session(Osd& o) { o.sh_.mon->on_connect(); }
   static bool scrub(Osd& o, utime_t now) { return o.start_next_scrub(now); }
@@ -1811,8 +1814,8 @@ struct FakePusher : oob::Pusher {
 class PushedReads : public QuietTest {
  protected:
   static constexpr uint64_t kLen = 2 << 20;
-  void with(std::function<rt::Task<void>()> f, bool push = true) {
-    run(1, [&, f]() -> rt::Task<void> {
+  void with(std::function<rt::Task<void>()> f, bool push = true, int copies = 1) {
+    run(copies, [&, f, push]() -> rt::Task<void> {
       connect();
       net::Msgr2ConnTest::features(*conn);
       if (push) {
@@ -1897,6 +1900,23 @@ class PushedReads : public QuietTest {
     EXPECT_EQ(x.res[0].flags, flags);
     EXPECT_EQ(x.res[0].bytes, 0u);
   }
+  // It is there, and not in the reply too.
+  void landed(const Reply& x, const std::string& data) {
+    EXPECT_EQ(x.r, 0);
+    EXPECT_EQ(x.data, std::vector<std::string>{""});
+    EXPECT_TRUE(fake->mem == data);
+    EXPECT_EQ(x.res.size(), 1u);
+    if (x.res.size() == 1) EXPECT_EQ(x.res[0].flags, kLanded);
+  }
+  // A read whose transfer goes on until the test ends it.
+  rt::Task<int> under_way() {
+    fake->way = FakePusher::kWaits;
+    const int before = fake->asked;
+    send({});
+    EXPECT_TRUE(co_await until([&] { return fake->asked == before + 1; }));
+    co_return tid;
+  }
+  bool in(const char* what) { return state().find(what) != std::string::npos; }
   static constexpr uint32_t kDeclined = oob::Result::kDeclined, kLanded = oob::Result::kLanded;
   FakePusher* fake = nullptr;
   std::string whole;
@@ -2050,6 +2070,155 @@ TEST_F(PushedReads, ClientGoesMeanwhile) {
     const auto before = osd->stats().ops;
     fake->answer(FakePusher::kFails);
     EXPECT_TRUE(co_await until([&] { return osd->stats().ops == before + 1; }));
+  });
+}
+
+// osd.1 misses the object: the read waits until it has it, and its data goes into the client's memory
+// then. That wait counts: one that has too little time left gets the data in the reply.
+TEST_F(PushedReads, WaitsForRecovery) {
+  with([&]() -> rt::Task<void> {
+    flags(CEPH_OSDMAP_NORECOVER);  // (only what clients wait for)
+    co_await joins(false);
+    EXPECT_TRUE(the_pg()->is_missing_anywhere(name(0)));
+    const size_t before = sent();
+    send({});
+    const auto t = tid;
+    Read old;
+    old.age = 4.9;
+    send(old);
+    EXPECT_TRUE(co_await until([&] { return sent() > before; }));
+    co_await r.sleep_for(200ms);
+    EXPECT_EQ(fake->asked, 0);
+    EXPECT_FALSE(replies().contains(t) || replies().contains(t + 1));
+    answers(1);
+    landed(co_await reply(t), whole);
+    EXPECT_LE(fake->start_in, 4800ms);
+    in_the_reply(co_await reply(t + 1), kDeclined);
+    EXPECT_EQ(fake->asked, 1);
+    EXPECT_FALSE(the_pg()->is_missing_anywhere(name(0)));
+  }, true, 2);
+}
+
+// osd.1 joins while a transfer is under way: the object is recovered, and written, all the same. And
+// what lands is what was read.
+TEST_F(PushedReads, RecoveryMeanwhile) {
+  with([&]() -> rt::Task<void> {
+    const auto t = co_await under_way();
+    const std::string before = whole;
+    co_await joins(false);
+    EXPECT_TRUE(co_await until([&] { return sent() > at_start; }));
+    answers(1);
+    EXPECT_TRUE(co_await until([&] { return in("/Clean"); })) << state();
+    const size_t clean = sent();
+    send_write(0);
+    EXPECT_TRUE(co_await until([&] { return sent() > clean; })) << "the write waits for the transfer";
+    EXPECT_FALSE(replies().contains(t));
+    fake->answer(FakePusher::kLands);
+    landed(co_await reply(t), before);
+  }, true, 2);
+}
+
+// Reads during a backfill: before the object is sent to osd.1, on its way there (then it waits, as any
+// op on it), and once osd.1 has it. A transfer does not hold the backfill up.
+TEST_F(PushedReads, Backfill) {
+  with([&]() -> rt::Task<void> {
+    co_await joins(true);
+    EXPECT_TRUE(co_await until([&] { return sent() == at_start + 1; })) << sent() - at_start;  // the scan
+    landed(co_await get({}), whole);
+    const auto t = co_await under_way();
+    answers(0);
+    EXPECT_TRUE(co_await until([&] { return sent() == at_start + 2; })) << sent() - at_start;  // the object
+    fake->answer(FakePusher::kLands);
+    landed(co_await reply(t), whole);
+    const int asked = fake->asked;
+    send({});
+    co_await r.sleep_for(20ms);
+    EXPECT_EQ(fake->asked, asked);
+    answers(1);
+    EXPECT_TRUE(co_await until([&] { return fake->asked == asked + 1; }));
+    EXPECT_TRUE(co_await until([&] { return sent() > at_start + 2; }));  // the backfill goes on
+    EXPECT_FALSE(replies().contains(tid));
+    fake->answer(FakePusher::kLands);
+    landed(co_await reply(tid), whole);
+    fake->way = FakePusher::kLands;
+    landed(co_await get({}), whole);
+  }, true, 2);
+}
+
+// Reads of what is being scrubbed go into the client's memory as ever, and a transfer does not hold the
+// scrub up.
+TEST_F(PushedReads, Scrub) {
+  with([&]() -> rt::Task<void> {
+    co_await write(1);
+    for (bool deep : {false, true}) {
+      const utime_t before = scrubbed();
+      // A write that has begun: the scrub holds the chunk, with both objects, and waits for it.
+      co_await osd->lock_object(name(1));
+      send_write(1);
+      the_pg()->request_scrub(deep, false);
+      EXPECT_TRUE(OsdTest::scrub(*osd, ceph_clock_now()));
+      EXPECT_TRUE(co_await until([&] { return the_pg()->scrub_blocks(name(0)); }));
+      fake->way = FakePusher::kLands;
+      landed(co_await get({}), whole);
+      const auto t = co_await under_way();
+      EXPECT_TRUE(the_pg()->scrubbing() && the_pg()->scrub_blocks(name(0)));
+      osd->unlock_object(name(1));
+      EXPECT_TRUE(co_await scrub_ends());
+      EXPECT_GT(scrubbed(), before);
+      EXPECT_FALSE(in("inconsistent")) << state();
+      EXPECT_FALSE(replies().contains(t));
+      fake->answer(FakePusher::kLands);
+      landed(co_await reply(t), whole);
+    }
+  });
+}
+
+// Our copy is damaged: the client gets osd.1's, never ours. With no other there is an error, and nothing is
+// written into its memory.
+TEST_F(PushedReads, DamagedCopy) {
+  with([&]() -> rt::Task<void> {
+    co_await joins(false);
+    EXPECT_TRUE(co_await until([&] { return sent() > at_start; }));
+    answers(1);
+    EXPECT_TRUE(co_await until([&] { return in("/Clean"); })) << state();
+    int err = 0;
+    PushOp theirs = co_await read_push(osd->store(), name(0), the_pg()->ps().get_info().last_update, &err);
+    EXPECT_EQ(err, 0);
+    for (auto fault : {store::Store::ReadFault::kError, store::Store::ReadFault::kBadData}) {
+      // (Other bytes than ours, to tell them apart.)
+      const std::string data(kLen, fault == store::Store::ReadFault::kError ? 'y' : 'z');
+      theirs.data.clear();
+      theirs.data.append(data);
+      const uint64_t repaired = OsdTest::reads_repaired(*osd);
+      const int asked = fake->asked;
+      const size_t before = sent();
+      osd->store().inject_data_error(name(0), fault);
+      send({});
+      EXPECT_TRUE(co_await until([&] { return sent() > before; }));  // the pull
+      EXPECT_EQ(fake->asked, asked);
+      auto m = ceph::make_message<MOSDPGPush>();
+      m->from = pg_shard_t(1);
+      m->pgid = pg;
+      m->map_epoch = now();
+      m->min_epoch = the_pg()->ps().get_last_peering_reset();
+      m->pushes.push_back(theirs);
+      osd->store().inject_data_error(name(0), fault, 0);  // (it is written again, elsewhere)
+      the_pg()->handle_push(m);
+      landed(co_await reply(tid), data);
+      EXPECT_EQ(fake->asked, asked + 1);
+      EXPECT_EQ(OsdTest::reads_repaired(*osd), repaired + 1);
+    }
+  }, true, 2);
+}
+TEST_F(PushedReads, DamagedOnlyCopy) {
+  with([&]() -> rt::Task<void> {
+    osd->store().inject_data_error(name(0), store::Store::ReadFault::kError);
+    const auto x = co_await get({});
+    EXPECT_EQ(x.r, -EIO);
+    EXPECT_EQ(x.data, std::vector<std::string>{""});
+    EXPECT_EQ(x.res.size(), 1u);
+    if (x.res.size() == 1) EXPECT_EQ(x.res[0].flags, kDeclined);
+    EXPECT_EQ(fake->asked, 0);
   });
 }
 
