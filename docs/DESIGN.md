@@ -972,10 +972,11 @@ and the other replicas have the write by then. Hence:
   42400 at 4 TB (worked out with `room_end()`; `mon_max_pg_per_osd` is 500). An object that is
   missing takes some 320 bytes with a name of 100 bytes, and 8.2 KB with one of 2 KiB: the name is in it
   twice, and an entry of more than 4 KiB has blocks of its own, here two. (Measured on a test store, with
-  10000 and 5000 of them.) One outage leaves some 340000 at most if one other OSD is the primary of all its
-  PGs, and up to 40000 more for each further one (`--resent-log-entries`): 340000 are 0.11% of 100 GB
-  and 0.011% of 1 TB, with names of 2 KiB 2.8% and 0.28%. A backfill begins with none. Several outages with
-  no recovery between them can leave more.
+  10000 and 5000 of them.) With up to 1200 PGs, one outage leaves some 340000 at most if one other OSD is the
+  primary of all of them, and up to 40000 more for each further one (`--resent-log-entries`). With more PGs it
+  can be more, as each keeps at least 250 log entries (`osd_min_pg_log_entries`): 10600 PGs, 2.65 million.
+  340000 are 0.11% of 100 GB and 0.011% of 1 TB, with names of 2 KiB 2.8% and 0.28%. A backfill begins with
+  none. Several outages with no recovery between them can leave more.
 - **Pushes that are too old**: when the primary stops a recovery or backfill, in
   the same interval too, what the target is still storing of it is dropped. The
   object may be deleted by the time it would be in place.
