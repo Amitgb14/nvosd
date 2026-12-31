@@ -1401,7 +1401,7 @@ t_m3_lost_write() {
 # ---- full-check.sh waysout ----
 # A cluster of three OSDs that fills up, in $ST/world: `podman` for it, and test-cluster.sh. ST/stop_at: a pattern; at the
 # first command like it the script gets TERM (ST/stop_with_ratio, ST/stop_with_option: not before that is set). ST/fails: commands that fail. ST/nv3_later: an object that is in nv3 from the
-# second look on. ST/df_late: the first report of the use of a full OSD is an old one.
+# second look on. ST/appears: "COMMAND:POOL", a pool that somebody else makes at the first such command. ST/df_late: the first report of the use of a full OSD is an old one.
 world() {
   mkdir -p "$ST/bin"
   cat >"$ST/bin/podman" <<'STUB'
@@ -1420,6 +1420,8 @@ if text("stop_at") and re.search(text("stop_at"), line) and at:
     os.kill(int(text("fc.pid")), signal.SIGTERM); time.sleep(5)
 if text("fails") and re.search(text("fails"), line): sys.exit(1)
 w = json.load(open(st + "/world"))
+if text("appears") and re.search(text("appears").split(":")[0], line):
+    w["pools"][text("appears").split(":")[1]] = {"objects": "x"}; os.unlink(st + "/appears")
 pools, away = w["pools"], [o for o in "012" if not os.path.exists(root + "/build/osd%s.pid" % o)]
 many = any(n.endswith("-pgs") for n in pools)
 full = lambda: w["use"] / 100 >= w["ratio"] or many
@@ -1444,7 +1446,7 @@ if prog == "python3":  # full-fill.py POOL CMD ...
         w["use"] += count * 4 / 2048 * 100 if kind == "data" else 0.6
         if away and kind == "small": w["missing"] += count
         done(rc=2)
-    if a[2] == "delete": w["use"] = 50
+    if a[2] == "delete": w["use"] = 5 if a[1].startswith("full-") else 50
     done()
 say = " ".join(a)
 if say == "osd crush class ls-osd nvosd": done("0\n1\n2")
@@ -1613,6 +1615,19 @@ t_full_pool_is_there() {
     untouched "pool $p is there"
     pools_are "{\".mgr\": {}, \"$p\": {\"objects\": \"x\"}, \"nv3\": $NV3}" "pool $p was there"
   done
+}
+# Made by somebody else after the start: it stays, too.
+t_full_pool_comes_later() {
+  world; echo "health detail:toofull" >"$ST/appears"; full_check toofull
+  [[ ! -f $ST/appears ]] || no "the pool never came"
+  expect 1 "a pool toofull that came later"; says "pool toofull is there already"
+  pools_are "{\".mgr\": {}, \"toofull\": {\"objects\": \"x\"}, \"nv3\": $NV3}" "a pool toofull that came later"
+}
+# Stopped when the pool has just gone: the list of what was acked in it goes, too. (A next run would miss its objects.)
+t_full_stopped_when_the_pool_is_gone() {
+  stopped_at "pool rm full-tiny" tiny
+  ! grep -q "^FAIL" "$ST/out" || no "it ended before it was stopped: $(cat "$ST/out")"
+  grep -q "rm -f /tmp/full-full-tiny.json" "$ST/calls" || no "/tmp/full-full-tiny.json is left"
 }
 t_full_fill_stopped() { stopped_at "full-tiny churn" tiny; stopped_at "full-tiny verify" tiny; }
 t_full_order_stopped() { stopped_at "full-order order" order; }

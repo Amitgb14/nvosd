@@ -93,6 +93,9 @@ away() {  # POOL: after an OSD was stopped
 pgs_say() { [[ $(c pg dump pgs_brief 2>/dev/null) == *"$1"* ]]; }
 POOLS=()  # those that are there: the clean-up removes them
 pool() {  # NAME PGS
+  local r=0
+  has_pool "$1" || r=$?  # (somebody may have made it since the start)
+  ((r == 1)) || fail "pool $1 is there already, or the pools cannot be listed: it is not made, and not removed"
   POOLS+=("$1")
   c osd pool create "$1" "$2" "$2" replicated "${RULE:-nv}" --autoscale-mode=off >/dev/null 2>&1 || fail "pool $1"
   c osd pool set "$1" size 3 >/dev/null 2>&1 && c osd pool set "$1" min_size 2 >/dev/null 2>&1 || fail "size of pool $1"
@@ -204,8 +207,8 @@ put_back() {  # COMMAND...: false if it could not
 gone() {
   local r=0
   has_pool "$1" || r=$?
-  ((r != 1)) || return 0
-  ((r == 0)) && c osd pool rm "$1" "$1" --yes-i-really-really-mean-it && podman exec nvosd-mon rm -f "/tmp/full-$1.json"
+  ((r != 0)) || c osd pool rm "$1" "$1" --yes-i-really-really-mean-it || return 1
+  ((r != 2)) && podman exec nvosd-mon rm -f "/tmp/full-$1.json"  # (also when it is gone: stopped between the two)
 }
 clean_up() {
   trap : INT TERM HUP  # (not '': the OSD that is started here would ignore them, too)
