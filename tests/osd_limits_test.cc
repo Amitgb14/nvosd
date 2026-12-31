@@ -9,6 +9,7 @@
 #include "global/global_init.h"
 #include "global/global_context.h"
 #include "objclass/objclass.h"
+#include "osd/log_name.h"
 #include "osd/objclass.h"
 #include "osd/op_ctx.h"
 #include "osd/reply_size.h"
@@ -48,6 +49,27 @@ class Conf {  // options for one test
 };
 
 WriteLimits limits() { return WriteLimits(g_ctx->_conf); }
+
+// The longest message that is read: what it counts for, but always every write that is allowed.
+TEST(WriteLimits, LongestMessage) {
+  const uint64_t any = 0, write = 90 * kMiB;
+  EXPECT_EQ(longest_message(limits().message, 500'000'000), 250'000'000u);  // as it comes
+  EXPECT_EQ(longest_message(write, 0), 256 * kMiB);                        // no cap
+  EXPECT_EQ(longest_message(write, 1), 106 * kMiB);
+  EXPECT_EQ(longest_message(write, 2 * 106 * kMiB), 106 * kMiB);
+  EXPECT_EQ(longest_message(write, 2 * 106 * kMiB + 2), 106 * kMiB + 1);
+  EXPECT_EQ(longest_message(write, UINT64_MAX), UINT64_MAX / 2);
+  EXPECT_EQ(longest_message(1000 * kMiB, 0), 1016 * kMiB);
+  EXPECT_EQ(longest_message(any, 500'000'000), any);
+  EXPECT_EQ(longest_message(any, 0), any);
+  EXPECT_EQ(longest_message(UINT64_MAX, 1000), UINT64_MAX);
+  for (const char* v : {"4", "90", "1000000"}) {  // (4 is the least it can be)
+    Conf c("osd_max_write_size", v);
+    const uint64_t w = limits().message, l = longest_message(w, 1000);
+    EXPECT_EQ(w, std::stoull(v) * kMiB);
+    EXPECT_EQ(l, w + 16 * kMiB) << v;
+  }
+}
 
 TEST(WriteLimits, Extents) {
   const uint64_t max = 128 * kMiB;  // osd_max_object_size's default
@@ -90,6 +112,20 @@ TEST(WriteLimits, MessagesAndNames) {
   EXPECT_EQ(l.check_message(o(2049, 0, 0), 0, true), -ENAMETOOLONG);
   EXPECT_EQ(l.check_message(o(1, 2049, 0), 0, false), -ENAMETOOLONG);
   EXPECT_EQ(l.check_message(o(1, 0, 257), 0, true), -ENAMETOOLONG);
+}
+
+// A name in the log is one line and no more than 100 characters, whatever the client chose.
+TEST(LogName, EscapedAndCut) {
+  using nvosd::osd::log_name;
+  EXPECT_EQ(log_name(""), "");
+  EXPECT_EQ(log_name("rbd_data.1 a~"), "rbd_data.1 a~");
+  EXPECT_EQ(log_name("a\nosd.1 b\r\x1b[2J"), "a%0aosd.1 b%0d%1b[2J");
+  EXPECT_EQ(log_name(std::string("\0\x1f\x7f\x80\xff%:/", 8)), "%00%1f%7f%80%ff%25%3a%2f");
+  for (size_t n : {99, 100, 101, 1 << 20}) {
+    EXPECT_EQ(log_name(std::string(n, 'x')), std::string(std::min<size_t>(n, 100), 'x')) << n;
+    EXPECT_EQ(log_name(std::string(n, '\n')).size(), 100u) << n;
+  }
+  EXPECT_EQ(log_name(std::string(99, 'x') + "\n"), std::string(99, 'x') + "%");
 }
 
 TEST(WriteLimits, Options) {

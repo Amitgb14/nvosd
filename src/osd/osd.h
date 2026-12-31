@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "common/perf_counters.h"
+#include "messages/MMonGetPurgedSnaps.h"
 #include "messages/MOSDBackoff.h"
 #include "messages/MOSDOp.h"
 #include "msg/msg_types.h"
@@ -51,6 +52,7 @@
 #include "osd/peers.h"
 #include "osd/pg.h"
 #include "osd/pg_commits.h"
+#include "osd/purged_snaps.h"
 #include "osd/push.h"
 #include "osd/room_line.h"
 #include "rt/reactor.h"
@@ -142,6 +144,8 @@ struct OsdShared {
   const unsigned nshards;
   // What the messages of clients may take. (Before all that can hold one.)
   net::ClientBudget client_budget;
+  // The log's lines about messages that are not read: of clients, and of other OSDs.
+  net::OnceIn say_too_long{std::chrono::seconds(10)}, say_peer_too_long{std::chrono::seconds(10)};
   std::vector<Osd*> shards;              // core i's Osd
   std::unique_ptr<MonSession> mon;       // thread-safe
   std::unique_ptr<HealthWatch> health;   // thread-safe; none in tests
@@ -169,6 +173,7 @@ struct OsdShared {
     epoch_t min_lec = 0;  // 0: no primary PGs
     store::StoreStats store;
     unsigned pgs = 0;
+    std::set<int64_t> unsplit;  // pools, see is_unsplit()
     bool room = true;  // for usual writes, see Osd::has_usual_room()
     bool valid = false;
   };
@@ -296,6 +301,8 @@ class Osd {
   // Run evt on the PG later (after delay seconds); creates the PG if evt
   // carries create info. Waits for our map to reach the event's epoch.
   void queue_pg_event(spg_t pgid, PGPeeringEventRef evt, float delay = 0);
+  bool has_pool(int64_t pool) const { return map_ && map_->have_pg_pool(pool); }  // in the newest map
+  rt::Clock::duration removal_pause() const { return cfg_.removal_pause; }
   PgCommits pg_commits_;
   // Commit a PG's transaction; runs its on-commit callbacks when durable.
   // refused: called, instead of an abort, when the store does not take t for its
@@ -335,6 +342,12 @@ class Osd {
   void unlock_object(const hobject_t& oid);
   // Run fn on the reactor after delay seconds (unless we stop).
   void after(float delay, std::function<void()> fn);
+  // A missing object can be tried again: at once, if somebody waits for it.
+  void recover_if_waited_for(spg_t pgid, const hobject_t& oid);
+  // The object, which no OSD of the PG misses, is a whiteout without clones: a logged delete.
+  // (If we stop before that, the next scrub or trim of the PG does it.)
+  rt::Task<void> remove_whiteout(spg_t pgid, hobject_t oid);
+  rt::Task<void> remove_whiteouts(spg_t pgid, std::vector<hobject_t> oids);  // one after another
   void pg_interval_change(spg_t pgid);
   // The PG's map has new blocklist entries: their watches go.
   void drop_blocklisted_watchers(const PG& pg);
@@ -348,6 +361,9 @@ class Osd {
   // To the operator who asked for it.
   void say_not_scrubbed(spg_t pgid, bool repair, const char* why);
   void chunk_scrubbed(spg_t pgid, const hobject_t& begin, const hobject_t& end);
+  // The snapshots of the pool that all PGs had trimmed by our map's epoch: the monitors know
+  // them. Null: they do not answer.
+  rt::Task<std::shared_ptr<const PurgedSnaps::Set>> purged_snaps(int64_t pool);
   // Ask the monitors to raise our up_thru to want (MOSDAlive).
   void send_alive(epoch_t want);
   epoch_t trim_lower_bound() const { return trim_lower_bound_; }
@@ -400,6 +416,7 @@ class Osd {
   // answer to its log until a new interval: the operator hears of it, once for each.
   void say_not_made(spg_t pgid, const PGPeeringEvent& evt);
   void send_boot();
+  rt::Task<void> purged_loop();     // core 0: while the monitors are asked for purged snapshots
   rt::Task<void> boot_loop();       // core 0: until we are up, and when we no longer are
   rt::Task<void> beacon_loop();
   rt::Task<void> pg_summary_loop();
@@ -415,6 +432,7 @@ class Osd {
   void say_full();  // the clients wait for the map to show it: OsdShared::was_full
   rt::Task<void> memory_loop();
   rt::Task<void> report_loop();     // every core: its CoreReport
+  std::set<int64_t> unsplit_pools() const;
   rt::Task<void> purge_pool(int64_t pool);
 
   // PGs.
@@ -545,6 +563,13 @@ class Osd {
   std::map<epoch_t, FullIn> epochs_;
   bool pgs_loaded_ = false;
   std::deque<ceph::ref_t<MOSDMap>> map_queue_;
+  PurgedSnaps purged_{[this](epoch_t after, epoch_t last) {  // core 0
+    if (!mon_) return;
+    auto m = new MMonGetPurgedSnaps(after, last);
+    m->version = last;  // a monitor that is behind answers once it has that map
+    mon_->send(m);
+  }};
+  bool purged_loop_ = false;
   bool map_busy_ = false;
   bool map_helping_ = false;      // the helper has a message of ours
   std::unique_ptr<MapStore> map_store_;  // core 0
@@ -575,12 +600,13 @@ class Osd {
   // A transaction of a PG on its way to the store.
   struct PgTxn;
   void txn_done(PgTxn& t, int r);
-  LogWait log_wait(spg_t pgid, std::optional<store::Need>* need);
+  LogWait log_wait(spg_t pgid, std::optional<LogNeed>* need);
   // No room for its log, for too long: stops the OSD.
   rt::Task<int> remove_from_full(spg_t pgid, store::Txn t);
-  rt::Task<void> stop_short(spg_t pgid, std::optional<store::Need> need);
+  rt::Task<void> stop_short(spg_t pgid, std::optional<LogNeed> need);
   rt::Task<void> room_loop();  // while a note of that holds (short_note.h)
   bool short_ = false;         // it did when we started
+  std::map<spg_t, LogNeed> had_room_;  // the logs that it was for, once there was room by it
   bool may_boot() const;       // core 0: the disk answers, and there is room
   epoch_t up_epoch_ = 0;
   std::map<pg_t, rt::Clock::time_point> mixed_reported_;  // when last
@@ -596,6 +622,11 @@ class Osd {
   uint64_t scrubs_asked_ = 0;          // so far, for PGs of this core
   uint32_t requests_in_a_row_ = 0;     // that began since the last periodic one
   rt::Task<bool> trim_pg(spg_t pgid, const interval_set<snapid_t>& to_trim);
+  // Of one object: its clones that only these snapshots need, and its head if that is a whiteout
+  // with no clone left. 0, or -EAGAIN: not now, as go_on() is false or a scrub reads it; or as
+  // PG::submit_write(). *damaged: nothing was changed, as its version cannot be read.
+  rt::Task<int> trim_object(spg_t pgid, const hobject_t& head, const interval_set<snapid_t>& to_trim,
+                            std::function<bool()> go_on, bool* damaged);
   std::map<spg_t, rt::Clock::time_point> trim_later_;  // held up by damaged objects, until then
   uint64_t trim_tid_ = 0;
 
@@ -622,6 +653,10 @@ class Osd {
   };
   uint64_t last_op_seq_ = 0;
   std::map<spg_t, HeldOps<hobject_t, HeldOp>> held_;
+  void tell_held_of_map(const HeldOps<hobject_t, HeldOp>& held);
+  // While apply_maps() goes through them: whom to tell at its end, and the newest map that each has.
+  bool maps_come_ = false;
+  std::map<std::shared_ptr<net::Msgr2Conn>, epoch_t> behind_;
   ClientBackoffs backoffs_;
   RecoveryLoops<std::pair<spg_t, hobject_t>> recovery_loops_;  // recover_held()
   RecoveryTurns recovery_turns_;

@@ -8,12 +8,17 @@
 # RBD snapshots (snapshot reads, diff, rollback, protect/clone/flatten, trim),
 # pool snapshots (reads at a snap, delete with clones, rollback, trim).
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 POOL=${1:-nvrbd}
 SNAPPOOL=${2:-nvsnap}
 R() { timeout 300 podman exec nvosd-mon "$@"; }
 ok() { echo "ok   $*"; }
 fail() { echo "FAIL $*"; exit 1; }
 
+for p in "$POOL" "$SNAPPOOL"; do  # (nvosd cannot follow a change of pg_num: ops would hang, #15)
+  m=$(R ceph osd pool get "$p" pg_autoscale_mode) || fail "no pool $p"
+  [[ $m != *": on"* ]] || fail "the autoscaler of pool $p is on: ceph osd pool set $p pg_autoscale_mode off"
+done
 R rbd pool init "$POOL" || fail "rbd pool init"
 R rbd rm "$POOL/m3img" >/dev/null 2>&1 || true
 R rbd create "$POOL/m3img" --size 256M || fail "rbd create"
@@ -57,11 +62,15 @@ queue_empty() {  # the monitor pruned every removed snapshot of pool $1
   done
   return 1
 }
+# rbd bench seeds its offsets and its data with time() in whole seconds: two runs
+# in one second write the same. So w() begins in a later second than what came
+# before it.
 R sh -c "set -e; cd /tmp; head -c 32M /dev/urandom > m3s.bin
   for i in m3snap m3child; do rbd rm $POOL/\$i >/dev/null 2>&1 || true; done
   rbd import --rbd-cache=false m3s.bin $POOL/m3snap >/dev/null 2>&1
   rbd snap create $POOL/m3snap@a >/dev/null 2>&1
-  w() { rbd bench --rbd-cache=false --io-type write --io-size 4K --io-threads 4 --io-total \$2 --io-pattern rand \$1 >/dev/null 2>&1; }
+  w() { s=\$(date +%s); while [ \$(date +%s) = \$s ]; do sleep 0.1; done
+    rbd bench --rbd-cache=false --io-type write --io-size 4K --io-threads 4 --io-total \$2 --io-pattern rand \$1 >/dev/null 2>&1; }
   sum() { rbd export --rbd-cache=false \$1 - 2>/dev/null | sha256sum; }
   w $POOL/m3snap 4M
   rbd snap create $POOL/m3snap@b >/dev/null 2>&1; B=\$(sum $POOL/m3snap)

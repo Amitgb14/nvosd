@@ -4,14 +4,17 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <future>
 #include <memory>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "auth/KeyRing.h"
@@ -42,21 +45,63 @@ struct Msgr2ConnTest {
     c.outq_.claim_append(f.get_buffer(c.tx_asm_));
     c.kick();
   }
+  // From now on what `from` sends to `to` is encrypted, as in secure mode. Only between two
+  // frames: to is to be in the server's handler. (Ceph's frame code asks for rx when it
+  // sends, too. The other way must stay quiet: from waits for a plain preamble.)
+  static void encrypt(Msgr2Conn& from, Msgr2Conn& to) {
+    AuthConnectionMeta m;
+    m.con_mode = CEPH_CON_MODE_SECURE;
+    m.connection_secret = std::string(m.get_connection_secret_length(), 's');
+    auto pair = [&](Msgr2Conn& c, bool crossed) {
+      return ceph::crypto::onwire::rxtx_t::create_handler_pair(c.srv_.cct(), m, true, crossed);
+    };
+    from.crypto_ = pair(from, false);
+    to.crypto_.rx = std::move(pair(to, true).rx);
+  }
+  // No more of a frame than its preamble block, encrypted, with an empty inline buffer.
+  static void send_secure_preamble(Msgr2Conn& c, const std::string& block) {
+    ceph::bufferlist bl;
+    bl.append(block);
+    bl.append_zero(v2::FRAME_PREAMBLE_INLINE_SIZE);
+    c.crypto_.tx->reset_tx_handler({bl.length()});
+    c.crypto_.tx->authenticated_encrypt_update(bl);
+    c.outq_.claim_append(c.crypto_.tx->authenticated_encrypt_final());
+    c.kick();
+  }
   static int fd(Msgr2Conn& c) { return c.stream_.fd(); }
   static void send_as(Msgr2Conn& c, ceph::ref_t<Message> m, uint64_t seq) { c.transmit(m.get(), seq); }
   static void send_raw(Msgr2Conn& c, const std::string& bytes) {
     c.outq_.append(bytes);
     c.kick();
   }
-  // The first n bytes of a message.
-  static void send_part(Msgr2Conn& c, ceph::ref_t<Message> m, size_t n) {
+  // A message as c would send it now. It is not sent.
+  static ceph::bufferlist frame(Msgr2Conn& c, ceph::ref_t<Message> m) {
     c.writing_ = true;  // (only queued)
     c.send(std::move(m));
     c.writing_ = false;
+    return std::exchange(c.outq_, {});
+  }
+  static uint64_t received(Msgr2Conn& c) { return c.stream_.received(); }
+  // The first n bytes of a message.
+  static void send_part(Msgr2Conn& c, ceph::ref_t<Message> m, size_t n) {
     ceph::bufferlist part;
-    part.substr_of(c.outq_, 0, n);
+    part.substr_of(frame(c, std::move(m)), 0, n);
     c.outq_ = std::move(part);
     c.kick();
+  }
+  // A message with one byte changed (SIZE_MAX: the last), or one whose end says that it was given up.
+  static void send_changed(Msgr2Conn& c, ceph::ref_t<Message> m, std::function<void(char*, size_t)> f) {
+    std::string s = frame(c, std::move(m)).to_str();
+    f(s.data(), s.size());
+    send_raw(c, s);
+  }
+  static void send_damaged(Msgr2Conn& c, ceph::ref_t<Message> m, size_t at) {
+    send_changed(c, std::move(m), [at](char* p, size_t n) { p[at == SIZE_MAX ? n - 1 : at] ^= 1; });
+  }
+  static void send_aborted(Msgr2Conn& c, ceph::ref_t<Message> m) {
+    send_changed(c, std::move(m), [](char* p, size_t n) {
+      reinterpret_cast<v2::epilogue_crc_rev1_block_t*>(p + n - sizeof(v2::epilogue_crc_rev1_block_t))->late_status = FRAME_LATE_STATUS_ABORTED;
+    });
   }
   static const std::shared_ptr<std::atomic<int>>& ops(Msgr2Conn& c) { return c.ops_; }
   static size_t queued(Msgr2Conn& c) { return c.outq_.length(); }
@@ -88,6 +133,19 @@ std::string preamble(uint32_t segment_len, uint8_t flags) {
   p.segments[0].length = segment_len;
   p.segments[0].alignment = 8;
   p.flags = flags;
+  p.crc = ceph_crc32c(0, reinterpret_cast<unsigned char*>(&p), sizeof p - sizeof p.crc);
+  return std::string(reinterpret_cast<char*>(&p), sizeof p);
+}
+
+// Of a message with segments of these lengths.
+std::string message_preamble(const std::vector<uint32_t>& lens) {
+  v2::preamble_block_t p{};
+  p.tag = uint8_t(v2::Tag::MESSAGE);
+  p.num_segments = uint8_t(lens.size());
+  for (size_t i = 0; i < lens.size(); ++i) {
+    p.segments[i].length = lens[i];
+    p.segments[i].alignment = 8;
+  }
   p.crc = ceph_crc32c(0, reinterpret_cast<unsigned char*>(&p), sizeof p - sizeof p.crc);
   return std::string(reinterpret_cast<char*>(&p), sizeof p);
 }
@@ -496,6 +554,641 @@ TEST_F(LimitTest, MessageLargerThanTheCap) {
   });
 }
 
+// A client's message may have so many bytes in all of its segments, in plain and in
+// encrypted frames: one less and just as many get through.
+TEST_F(LimitTest, LongestMessage) {
+  run([&]() -> rt::Task<void> {
+    constexpr uint64_t kMost = 200000;
+    uint64_t length = 0;
+    on_message = [&](auto&, auto& m) {
+      length = sizeof(ceph_msg_header2) + m->get_payload().length() + m->get_middle().length() + m->get_data().length();
+    };
+    limit(0, 0);
+    auto a = co_await peer("client.x");
+    a->send(command());
+    EXPECT_TRUE(co_await until([&] { return got == 1; }));
+    const uint64_t rest = length;  // all but the data
+    a->close();
+    limit(0, 1 << 20, [](auto& l) { l.message = kMost; });
+    for (bool secure : {false, true})
+      for (int more : {-1, 0, 1}) {
+        a = co_await peer("client.x");
+        got = 0;
+        auto note = on_message;
+        if (secure) {
+          on_message = [&](auto& c, auto&) { net::Msgr2ConnTest::encrypt(*a, *c); };
+          a->send(command());
+          EXPECT_TRUE(co_await until([&] { return got == 1; }));
+          got = 0;
+          on_message = note;
+        }
+        a->send(command(kMost - rest + more));
+        if (more <= 0) {
+          EXPECT_TRUE(co_await until([&] { return got == 1; })) << secure << more;
+          EXPECT_EQ(length, kMost + more);
+          a->send(command());  // it goes on
+          EXPECT_TRUE(co_await until([&] { return got == 2; })) << secure << more;
+          a->close();
+        } else {
+          EXPECT_TRUE(co_await until([&] { return a->closed(); })) << secure;
+          EXPECT_EQ(got, 0u);
+        }
+        EXPECT_TRUE(co_await until([&] { return all_back(); })) << secure << more;
+      }
+    // The cluster's own daemons may send more.
+    for (auto who : {"osd.1", "mon.a", "mgr.x"}) {
+      got = 0;
+      a = co_await peer(who);
+      a->send(command(kMost * 2));
+      EXPECT_TRUE(co_await until([&] { return got == 1; })) << who;
+      a->close();
+    }
+    co_await expect_serving();
+  });
+}
+
+// An op whose data is too much: it comes without it, and the connection goes on. (#225: it was closed. librados
+// sends all ops again then, this one, too, so that neither it nor those behind it were ever answered.)
+class TooLongOpTest : public LimitTest {
+ protected:
+  static constexpr uint64_t kMost = 1000000;
+  static ceph::ref_t<MOSDOp> op(int tid, uint64_t data, size_t name = 1) {
+    spg_t pg(pg_t(0, 1));
+    auto m = ceph::make_message<MOSDOp>(7, tid, hobject_t(object_t(std::string(name, 'o')), "", CEPH_NOSNAP, 0, 1, ""), pg, 1, 0, 0);
+    ceph::bufferlist bl;
+    // (Not one byte over and over: the crc is to depend on the order of the pieces.)
+    std::string piece(100003, 0);
+    for (size_t i = 0; i < piece.size(); ++i) piece[i] = char(i * 7 + i / 251);
+    for (uint64_t left = data; left > 0; left -= std::min<uint64_t>(left, piece.size()))
+      bl.append(piece.data(), std::min<uint64_t>(left, piece.size()));
+    OSDOp o;  // (as librados: the data is the op's)
+    o.op.op = CEPH_OSD_OP_WRITE;
+    o.op.extent.length = data;
+    o.indata = std::move(bl);
+    m->ops.push_back(std::move(o));
+    m->set_retry_attempt(3);
+    return m;
+  }
+  struct Got {
+    ceph_tid_t tid;
+    uint64_t data;
+    bool too_long;
+    int64_t used;  // of the budget, by all
+  };
+  std::vector<Got> ops;
+  uint64_t rest = 0;  // what an op has besides its data
+  void note(const ceph::ref_t<Message>& m) {
+    if (m->get_type() != CEPH_MSG_OSD_OP) return;
+    auto& o = static_cast<MOSDOp&>(*m);
+    ops.push_back({o.get_tid(), o.get_data_len(), net::too_long(o), budget.used().bytes});
+    rest = sizeof(ceph_msg_header2) + o.get_payload().length() + o.get_middle().length();
+    o.finish_decode();  // what is needed for an answer is there
+    EXPECT_EQ(o.get_retry_attempt(), 3);
+    EXPECT_EQ(o.get_oid().name, "o");
+    EXPECT_EQ(o.ops.at(0).indata.length(), o.get_data_len());
+  }
+  // A client; secure: what it sends is encrypted from its second message on.
+  rt::Task<std::shared_ptr<net::Msgr2Conn>> client(bool secure) {
+    auto a = co_await peer("client.x");
+    on_message = [this, a, secure](auto& c, auto&) { if (secure) net::Msgr2ConnTest::encrypt(*a, *c); };
+    const auto before = got;
+    a->send(command());
+    EXPECT_TRUE(co_await until([&] { return got == before + 1; }));
+    on_message = [this](auto&, auto& m) { note(m); };
+    ops.clear();
+    co_return a;
+  }
+  // What comes behind the data (secure: with the tag).
+  static int64_t end_of_frame(bool secure) {
+    return secure ? sizeof(v2::epilogue_secure_rev1_block_t) + 16 : sizeof(v2::epilogue_crc_rev1_block_t);
+  }
+  // How much data an op may have to be just as long as is allowed.
+  rt::Task<uint64_t> fits() {
+    limit(0, 0);
+    auto a = co_await client(false);
+    a->send(op(1, 1));
+    EXPECT_TRUE(co_await until([&] { return ops.size() == 1; }));
+    a->close();
+    co_return kMost - rest;
+  }
+};
+
+TEST_F(TooLongOpTest, ComesWithoutItsData) {
+  run([&]() -> rt::Task<void> {
+    const uint64_t most = co_await fits();
+    limit(0, 100 << 20, [](auto& l) { l.message = kMost; });
+    for (bool secure : {false, true}) {
+      auto a = co_await client(secure);
+      // Around the limit, around whole pieces of 256 KiB and blocks of the cipher, and far more.
+      std::vector<uint64_t> lens = {most - 1, most, most + 1, most + 2, most + 15, most + 16, most + 17};
+      for (uint64_t n : {4u, 5u, 32u})
+        for (int d : {-16, -1, 0, 1, 16}) lens.push_back(n * (256 << 10) + d);
+      lens.push_back(200 << 20);
+      int tid = 0;
+      for (uint64_t n : lens) {
+        ops.clear();
+        a->send(op(++tid, n));
+        a->send(op(++tid, 10));  // it goes on
+        EXPECT_TRUE(co_await until([&] { return ops.size() == 2; }, 20s)) << secure << " " << n;
+        if (ops.size() != 2) break;
+        EXPECT_EQ(ops[0].tid, ceph_tid_t(tid - 1));
+        EXPECT_EQ(ops[0].data, n);
+        EXPECT_EQ(ops[0].too_long, n > most) << n;
+        EXPECT_FALSE(ops[1].too_long);
+        EXPECT_EQ(ops[1].data, 10u);
+      }
+      EXPECT_FALSE(a->closed());
+      a->close();
+      EXPECT_TRUE(co_await until([&] { return all_back(); })) << secure;
+    }
+    co_await expect_serving();
+  });
+}
+
+// It counts for what is kept of it, however long it is, and so many at once take no more.
+TEST_F(TooLongOpTest, TakesNoMemory) {
+  run([&]() -> rt::Task<void> {
+    limit(0, 100 << 20, [](auto& l) { l.message = kMost; });
+    for (bool secure : {false, true}) {
+      auto a = co_await client(secure);
+      hold = true;
+      for (int i = 0; i < 20; ++i) a->send(op(i, 20 << 20));
+      EXPECT_TRUE(co_await until([&] { return ops.size() == 20; }, 20s));
+      EXPECT_GE(budget.used().bytes, 20 * (256 << 10));
+      EXPECT_LE(budget.used().bytes, 20 * (300 << 10) + (8 << 20));  // (and what the core has in stock)
+      std::set<const char*> buffers;
+      for (auto& m : held)
+        if (m->get_type() == CEPH_MSG_OSD_OP)
+          for (auto& b : m->get_data().buffers()) buffers.insert(b.raw_c_str());
+      EXPECT_EQ(buffers.size(), 20u);  // one for each
+      hold = false;
+      held.clear();
+      a->close();
+      EXPECT_TRUE(co_await until([&] { return all_back(); }));
+    }
+  });
+}
+
+// With the budget used up it waits as any other, which is no stop of the client's; the others go on after it.
+TEST_F(TooLongOpTest, WaitsForItsShare) {
+  run([&]() -> rt::Task<void> {
+    limit(1, 0, [](auto& l) { l.message = kMost, l.stalled = 150ms; });
+    auto a = co_await client(false);
+    auto b = co_await peer("client.x");
+    hold = true;
+    a->send(op(1, 10));
+    EXPECT_TRUE(co_await until([&] { return ops.size() == 1; }));
+    b->send(op(2, 5 << 20));
+    EXPECT_TRUE(co_await until([&] { return budget.waiting() == 1; }));
+    co_await r.sleep_for(600ms);
+    EXPECT_FALSE(b->closed());
+    EXPECT_EQ(ops.size(), 1u);
+    hold = false;
+    held.clear();
+    EXPECT_TRUE(co_await until([&] { return ops.size() == 2; }));
+    EXPECT_TRUE(ops.back().too_long);
+    // Gone while it waits, and closed by us.
+    hold = true;
+    a->send(op(3, 10));
+    EXPECT_TRUE(co_await until([&] { return ops.size() == 3; }));
+    b->send(op(4, 5 << 20));
+    EXPECT_TRUE(co_await until([&] { return budget.waiting() == 1; }));
+    b->close();
+    EXPECT_TRUE(co_await until([&] { return budget.waiting() == 0; }));
+    hold = false;
+    held.clear();
+    a->close();
+    EXPECT_TRUE(co_await until([&] { return all_back(); }));
+  });
+}
+
+// The client stops in the middle, or its connection ends there.
+TEST_F(TooLongOpTest, StopsInTheMiddle) {
+  run([&]() -> rt::Task<void> {
+    limit(0, 100 << 20, [](auto& l) { l.message = kMost, l.stalled = 300ms; });
+    for (bool secure : {false, true}) {
+      // Counted from the end if negative. In the header (secure: it comes with the preamble, 96 bytes in all),
+      // after it, in the front, in the data; before the last byte of the data, after it, and before the end's last.
+      const int64_t end = end_of_frame(secure);
+      for (int64_t n : std::vector<int64_t>{secure ? 96 : 40, secure ? 97 : 77, 120, 300000, -end - 1, -end, -end + 1, -1})
+        for (bool gone : {false, true}) {
+          auto a = co_await client(secure);
+          auto m = net::Msgr2ConnTest::frame(*a, op(1, 3 << 20));
+          net::Msgr2ConnTest::send_raw(*a, m.to_str().substr(0, n < 0 ? m.length() + n : n));
+          co_await r.sleep_for(20ms);
+          EXPECT_FALSE(a->closed()) << secure << n;
+          if (gone) a->close();
+          EXPECT_TRUE(co_await until([&] { return a->closed(); })) << secure << n;
+          EXPECT_TRUE(ops.empty()) << secure << n;
+          EXPECT_TRUE(co_await until([&] { return last.expired() && all_back(); })) << secure << n;
+        }
+    }
+    co_await expect_serving();
+  });
+}
+
+// Only its data may be too much, and only an op's. A damaged one is no op, and neither is one that the sender gave up.
+TEST_F(TooLongOpTest, OthersCloseTheConnection) {
+  run([&]() -> rt::Task<void> {
+    const uint64_t most = co_await fits();
+    limit(0, 100 << 20, [](auto& l) { l.message = kMost; });
+    for (bool secure : {false, true})
+      for (int what = 0; what < 7; ++what) {
+        auto a = co_await client(secure);
+        auto m = op(1, most + 1);
+        if (what == 0) {  // its front
+          m = op(1, 1, kMost);
+        } else if (what == 1) {
+          a->send(command(kMost));
+        }
+        // Where in the frame a byte is changed: the header, the front, the first and the last piece, the end.
+        const size_t at[] = {0, 0, 40, 120, 1000, kMost - 100, 0};
+        if (what == 0) a->send(std::move(m));
+        else if (what > 1) net::Msgr2ConnTest::send_damaged(*a, std::move(m), what == 6 ? SIZE_MAX : at[what]);
+        EXPECT_TRUE(co_await until([&] { return a->closed(); })) << secure << what;
+        EXPECT_TRUE(ops.empty()) << secure << what;
+        EXPECT_TRUE(co_await until([&] { return all_back(); })) << secure << what;
+      }
+    // Given up at its end: nothing comes of it, and the connection goes on.
+    auto a = co_await client(false);
+    net::Msgr2ConnTest::send_aborted(*a, op(1, most + 1));
+    a->send(op(2, 10));
+    EXPECT_TRUE(co_await until([&] { return ops.size() == 1; }));
+    EXPECT_EQ(ops[0].tid, 2u);
+    a->close();
+    co_await expect_serving();
+  });
+}
+
+// Several at once, faster than they are read: the timers and other clients of the core go on. (While each only
+// let other ready tasks run, the reactor's pass went on for as long as any of them had data in its socket.)
+TEST_F(TooLongOpTest, OthersGoOnMeanwhile) {
+  // From threads: what sends on this core cannot be ahead of what reads there.
+  auto send_all = [](int fd, const ceph::bufferlist& bl) {
+    for (auto& b : bl.buffers())
+      for (size_t at = 0; at < b.length();) {
+        const ssize_t k = ::send(fd, b.c_str() + at, b.length() - at, MSG_NOSIGNAL);
+        pollfd p{fd, POLLOUT, 0};
+        if (k > 0) at += k;
+        else if (errno != EAGAIN || ::poll(&p, 1, 10000) <= 0) return;
+      }
+  };
+  run([&]() -> rt::Task<void> {
+    limit(0, 100 << 20, [](auto& l) { l.message = kMost; });
+    constexpr int kClients = 4;
+    constexpr uint64_t kPiece = 256 << 10;
+    for (bool secure : {false, true}) {
+      const uint64_t data = secure ? 64 << 20 : 200 << 20, pieces = data / kPiece;
+      std::vector<std::shared_ptr<net::Msgr2Conn>> conns, servers;
+      std::vector<ceph::bufferlist> frames;
+      ceph::bufferptr part(1 << 20);
+      std::memset(part.c_str(), 'x', part.length());
+      for (int i = 0; i < kClients; ++i) {
+        conns.push_back(co_await client(secure));
+        servers.push_back(last.lock());
+        auto m = op(1, 0);
+        for (uint64_t n = 0; n < data; n += part.length()) m->ops[0].indata.append(part);
+        m->ops[0].op.extent.length = data;
+        frames.push_back(net::Msgr2ConnTest::frame(*conns.back(), std::move(m)));
+      }
+      auto small = co_await client(secure);
+      int long_ones = 0;
+      uint64_t small_ones = 0, ticks = 0, most = 0;
+      bool end = false;
+      int tasks = 2;
+      on_message = [&](auto&, auto& m) {
+        note(m);
+        if (ops.back().too_long) ++long_ones;
+        else if (++small_ones, long_ones == 0) small->send(op(100, 10));  // the next one
+      };
+      rt::spawn_fn([&]() -> rt::Task<void> {
+        for (; !end; ++ticks) co_await r.sleep_for(1us);
+        --tasks;
+      });
+      // How much is read in one pass of the reactor.
+      rt::spawn_fn([&]() -> rt::Task<void> {
+        for (uint64_t before = 0; !end;) {
+          uint64_t now = 0;
+          for (auto& c : servers) now += net::Msgr2ConnTest::received(*c);
+          if (before) most = std::max(most, now - before);
+          before = now;
+          co_await r.yield_idle(rt::Clock::duration::zero());
+        }
+        --tasks;
+      });
+      small->send(op(100, 10));
+      std::vector<std::thread> threads;
+      for (int i = 0; i < kClients; ++i)
+        threads.emplace_back(send_all, net::Msgr2ConnTest::fd(*conns[i]), std::cref(frames[i]));
+      EXPECT_TRUE(co_await until([&] { return long_ones == kClients; }, 20s)) << secure;
+      end = true;
+      EXPECT_TRUE(co_await until([&] { return tasks == 0; }));
+      for (auto& t : threads) t.join();
+      // One piece of each, and what is read ahead. (No times: how long a pass takes is up to the machine.)
+      EXPECT_LE(most, 2 * kClients * (kPiece + (64 << 10))) << secure;
+      EXPECT_GE(ticks, pieces / 4) << secure;
+      EXPECT_GE(small_ones, pieces / 16) << secure;
+      small->close();
+      for (auto& c : conns) c->close();
+      servers.clear();
+      EXPECT_TRUE(co_await until([&] { return all_back(); })) << secure;
+    }
+    co_await expect_serving();
+  });
+}
+
+// The connection is closed while the last piece's turn is over, with the frame's end and the next message read
+// ahead: neither the op nor that message comes any more.
+TEST_F(TooLongOpTest, ClosedAfterTheLastPiece) {
+  run([&]() -> rt::Task<void> {
+    limit(0, 100 << 20, [](auto& l) { l.message = kMost; });
+    for (bool secure : {false, true}) {
+      auto a = co_await client(secure);
+      auto server = last.lock();
+      const auto before = net::Msgr2ConnTest::received(*server), commands = got;
+      // (The last piece is so short that it is read by way of the stream's own buffer.)
+      auto all = net::Msgr2ConnTest::frame(*a, op(1, 5 * (256 << 10) + 10)).to_str();
+      const size_t part = all.size() - end_of_frame(secure) - 1;
+      all += net::Msgr2ConnTest::frame(*a, command()).to_str();
+      net::Msgr2ConnTest::send_raw(*a, all.substr(0, part));
+      EXPECT_TRUE(co_await until([&] { return net::Msgr2ConnTest::received(*server) == before + part; }));
+      net::Msgr2ConnTest::send_raw(*a, all.substr(part));  // (in one write, and read by one)
+      for (auto end = rt::Clock::now() + 3s; net::Msgr2ConnTest::received(*server) < before + all.size();) {
+        if (rt::Clock::now() > end) break;
+        co_await r.yield_idle(rt::Clock::duration::zero());
+      }
+      EXPECT_TRUE(ops.empty()) << secure << ": the test came too late";
+      server->close();
+      co_await r.sleep_for(20ms);
+      EXPECT_TRUE(ops.empty()) << secure;
+      EXPECT_EQ(got, commands) << secure;
+      a->close();
+      server = nullptr;
+      EXPECT_TRUE(co_await until([&] { return last.expired() && all_back(); })) << secure;
+    }
+    co_await expect_serving();
+  });
+}
+
+// Without crcs of the data (ms_crc_data=false) there are none to look at, as for any other op.
+TEST_F(TooLongOpTest, WithoutCrcs) {
+  g_ctx->_conf.set_val_or_die("ms_crc_data", "false");
+  run([&]() -> rt::Task<void> {
+    const uint64_t most = co_await fits();
+    limit(0, 100 << 20, [](auto& l) { l.message = kMost; });
+    auto a = co_await client(false);
+    ceph_tid_t tid = 0;
+    for (uint64_t n : {uint64_t(5000), most, most + 1, uint64_t(3 << 20)})
+      for (bool damaged : {false, true}) {
+        ops.clear();
+        if (damaged) net::Msgr2ConnTest::send_damaged(*a, op(++tid, n), 2000);  // (in its data)
+        else a->send(op(++tid, n));
+        a->send(op(++tid, 10));
+        EXPECT_TRUE(co_await until([&] { return ops.size() == 2; })) << n << damaged;
+        if (ops.size() != 2) break;
+        EXPECT_EQ(ops[0].tid, tid - 1);
+        EXPECT_EQ(ops[0].data, n);
+        EXPECT_EQ(ops[0].too_long, n > most) << n;
+      }
+    EXPECT_FALSE(a->closed());
+    if (a->closed()) co_return;  // (nothing to change in a frame that is not made)
+    // The preamble has a crc of its own, and the end is still looked at.
+    net::Msgr2ConnTest::send_aborted(*a, op(++tid, most + 1));
+    ops.clear();
+    a->send(op(++tid, 10));
+    EXPECT_TRUE(co_await until([&] { return ops.size() == 1; }));
+    EXPECT_EQ(ops.at(0).tid, tid);
+    a->close();
+    EXPECT_TRUE(co_await until([&] { return all_back(); }));
+  });
+  g_ctx->_conf.set_val_or_die("ms_crc_data", "true");
+}
+
+// The cluster's own daemons, and clients without a limit, send as much as they like.
+TEST_F(TooLongOpTest, NotForDaemons) {
+  run([&]() -> rt::Task<void> {
+    for (const std::string who : {"osd.1", "client.x"}) {
+      limit(0, 100 << 20, [&](auto& l) { l.message = who == "osd.1" ? kMost : 0; });
+      auto a = co_await peer(who);
+      ops.clear();
+      on_message = [this](auto&, auto& m) { note(m); };
+      a->send(op(1, 3 << 20));
+      EXPECT_TRUE(co_await until([&] { return ops.size() == 1; })) << who;
+      EXPECT_FALSE(ops.at(0).too_long) << who;
+      EXPECT_EQ(ops.at(0).data, 3u << 20) << who;
+      a->close();
+    }
+  });
+}
+
+// Refused by its preamble alone: nothing of the message comes after it.
+TEST_F(LimitTest, TooLongByThePreamble) {
+  run([&]() -> rt::Task<void> {
+    constexpr uint32_t kMost = 100000, kHeader = sizeof(ceph_msg_header2), kAll = UINT32_MAX;
+    limit(1, 0, [](auto& l) { l.message = kMost; });
+    auto refused = [&](const char* who, std::vector<uint32_t> lens) -> rt::Task<bool> {
+      auto a = co_await peer(who);
+      net::Msgr2ConnTest::send_raw(*a, message_preamble(lens));
+      const bool closed = co_await until([&] { return a->closed(); }, 100ms);
+      a->close();
+      EXPECT_TRUE(co_await until([&] { return all_back(); }));
+      co_return closed;
+    };
+    const uint32_t rest = kMost - kHeader;
+    EXPECT_FALSE(co_await refused("client.x", {kHeader, 0, 0, rest}));
+    EXPECT_FALSE(co_await refused("client.x", {kHeader, rest - 20, 10, 10}));
+    for (std::vector<uint32_t> lens : std::vector<std::vector<uint32_t>>{
+             {kMost + 1}, {kHeader, rest + 1}, {kHeader, 0, rest + 1}, {kHeader, rest + 1, 0, 1}, {kHeader + 1, 0, 0, rest},
+             {kHeader, 0, 0, kAll}, {kAll, kAll, kAll, kAll}, {kHeader, 1u << 31, 1u << 31, 1}})
+      EXPECT_TRUE(co_await refused("client.x", lens)) << lens.size() << " segments, the last " << lens.back();
+    // Too much only in the last: what it is decides, and that comes next.
+    EXPECT_FALSE(co_await refused("client.x", {kHeader, 0, 0, rest + 1}));
+    EXPECT_FALSE(co_await refused("client.x", {kHeader, rest - 20, 10, 11}));
+    // Without a limit for clients, and for an OSD: what the format has room for. (One that is not
+    // refused waits for the second segment, so that there is never a buffer for the last.)
+    limit(1, 0);
+    for (auto who : {"client.x", "osd.1"}) {
+      EXPECT_FALSE(co_await refused(who, {kHeader, 16, 0, kAll - 4096 - kHeader - 16})) << who;
+      EXPECT_TRUE(co_await refused(who, {kHeader, 16, 0, kAll - 4096 - kHeader - 16 + 1})) << who;
+      EXPECT_TRUE(co_await refused(who, {kHeader, 1u << 31, 1u << 31, 1})) << who;
+      EXPECT_TRUE(co_await refused(who, {kAll, kAll, kAll, kAll})) << who;
+    }
+    co_await expect_serving();
+  });
+}
+
+// In secure mode a segment is decrypted by one call, whose length is an int. By the preamble
+// alone: one that is not refused waits for the segment before, so there is no buffer of 2 GiB.
+TEST_F(LimitTest, LongestSecureSegment) {
+  run([&]() -> rt::Task<void> {
+    constexpr uint32_t kHeader = sizeof(ceph_msg_header2), kMost = 0x7FFFFFF0;  // (a multiple of 16, as on the wire)
+    limit(0, 0);
+    auto refused = [&](const char* who, bool secure, std::vector<uint32_t> lens) -> rt::Task<bool> {
+      auto a = co_await peer(who);
+      if (secure) {
+        on_message = [&](auto& c, auto&) { net::Msgr2ConnTest::encrypt(*a, *c); };
+        const auto before = got;
+        a->send(command());
+        EXPECT_TRUE(co_await until([&] { return got == before + 1; }));
+        on_message = nullptr;
+        net::Msgr2ConnTest::send_secure_preamble(*a, message_preamble(lens));
+      } else {
+        net::Msgr2ConnTest::send_raw(*a, message_preamble(lens));
+      }
+      const bool closed = co_await until([&] { return a->closed(); }, 100ms);
+      a->close();
+      EXPECT_TRUE(co_await until([&] { return all_back(); }));
+      co_return closed;
+    };
+    for (auto who : {"client.x", "osd.1"}) {
+      for (uint32_t n : {kMost - 1, kMost}) {
+        EXPECT_FALSE(co_await refused(who, true, {kHeader, 16, 0, n})) << who << n;
+        EXPECT_FALSE(co_await refused(who, true, {kHeader, 16, n, 0x7FFF0000})) << who << n;  // the sum may be more
+      }
+      for (uint32_t n : {kMost + 1, uint32_t(INT32_MAX), 1u << 31, 3u << 30}) {
+        EXPECT_TRUE(co_await refused(who, true, {kHeader, 16, 0, n})) << who << n;
+        EXPECT_TRUE(co_await refused(who, true, {kHeader, 16, n, 16})) << who << n;
+        EXPECT_TRUE(co_await refused(who, true, {kHeader, n})) << who << n;
+        EXPECT_FALSE(co_await refused(who, false, {kHeader, 16, 0, n})) << who << n;  // plain: nothing to decrypt
+      }
+      EXPECT_TRUE(co_await refused(who, true, {3u << 30, 16})) << who;
+    }
+    co_await expect_serving();
+  });
+}
+
+// The log names one refused message in so long, for all servers (cores) that share the time.
+TEST_F(LimitTest, SaidOnceInAWhile) {
+  const auto t = rt::Clock::now();
+  net::OnceIn say(10s);
+  EXPECT_TRUE(say.due(t));  // the first, at once
+  EXPECT_FALSE(say.due(t));
+  EXPECT_FALSE(say.due(t + 10s - 1ns));
+  EXPECT_TRUE(say.due(t + 10s));
+  EXPECT_FALSE(say.due(t + 20s - 1ns));  // from the last one that was said
+  EXPECT_FALSE(say.due(t));              // a core whose time was read before
+  EXPECT_TRUE(say.due(t + 1h));
+  EXPECT_TRUE(net::OnceIn(10s).due(rt::Clock::time_point{}));  // right after the machine's start
+  // Many at once: one of them, in each interval.
+  std::atomic<int> said = 0;
+  {
+    std::vector<std::jthread> all;
+    for (int i = 0; i < 8; ++i)
+      all.emplace_back([&] { for (int n = 1; n <= 1000; ++n) said += say.due(t + 1h + 10s * n); });
+  }
+  EXPECT_LE(said, 1000);
+  EXPECT_GE(said, 1);
+  for (int n = 1001; n <= 1200; ++n) {
+    said = 0;
+    std::vector<std::jthread> all;
+    for (int i = 0; i < 4; ++i) all.emplace_back([&] { said += say.due(t + 1h + 10s * n); });
+    all.clear();
+    EXPECT_EQ(said, 1);
+  }
+  // A connection asks before it says so, and is closed either way.
+  run([&]() -> rt::Task<void> {
+    net::OnceIn shared(1h);
+    limit(0, 0, [&](auto& l) { l.message = 1000; l.say_too_long = &shared; });
+    for (int i = 0; i < 2; ++i) {
+      auto a = co_await peer("client.x");
+      a->send(command(1000));
+      EXPECT_TRUE(co_await until([&] { return a->closed(); }));
+      EXPECT_FALSE(shared.due(rt::Clock::now()));
+    }
+    limit(0, 0);  // (shared goes)
+    // Clients and OSDs apart: neither keeps the other's line out of the log.
+    const uint32_t n = UINT32_MAX;
+    for (const std::string who : {"client.x", "osd.1"}) {
+      net::OnceIn clients(1h), peers(1h);
+      limit(0, 0, [&](auto& l) { l.message = 1000; l.say_too_long = &clients; l.say_peer_too_long = &peers; });
+      auto a = co_await peer(who);
+      net::Msgr2ConnTest::send_raw(*a, message_preamble({sizeof(ceph_msg_header2), 0, 0, n}));
+      EXPECT_TRUE(co_await until([&] { return a->closed(); })) << who;
+      EXPECT_EQ(clients.due(rt::Clock::now()), who == "osd.1") << who;
+      EXPECT_EQ(peers.due(rt::Clock::now()), who != "osd.1") << who;
+      limit(0, 0);
+    }
+    co_await expect_serving();
+  });
+}
+
+// Lengths that wrap around in 32 bits once they are padded: nothing was read for them,
+// and in secure mode an assert in Ceph's frame code ended the process.
+TEST_F(LimitTest, LengthsThatWrap) {
+  run([&]() -> rt::Task<void> {
+    constexpr uint32_t kHeader = sizeof(ceph_msg_header2);
+    limit(0, 1 << 20);
+    for (bool secure : {true, false})
+      for (auto who : {"client.x", "osd.1"})
+        for (uint32_t n : {0xFFFFFFF1u, 0xFFFFFFFCu, 0xFFFFFFFFu, 0xFFFFFFF0u})
+          for (size_t segments = 1; segments <= 4; ++segments) {
+            std::vector<uint32_t> lens(segments, 0);
+            lens[0] = kHeader;
+            lens.back() = n;
+            auto a = co_await peer(who);
+            if (secure) {
+              on_message = [&](auto& c, auto&) { net::Msgr2ConnTest::encrypt(*a, *c); };
+              const auto before = got;
+              a->send(command());
+              EXPECT_TRUE(co_await until([&] { return got == before + 1; }));
+              on_message = nullptr;
+              net::Msgr2ConnTest::send_secure_preamble(*a, message_preamble(lens));
+            } else {
+              net::Msgr2ConnTest::send_raw(*a, message_preamble(lens));
+            }
+            EXPECT_TRUE(co_await until([&] { return a->closed(); }, 1s))
+                << (secure ? "secure, " : "plain, ") << who << ", segment " << segments << " of " << n;
+            a->close();
+          }
+    EXPECT_TRUE(co_await until([&] { return all_back(); }));
+    co_await expect_serving();
+  });
+}
+
+// It does not wait for a share first, and others are served meanwhile. The limit as it is now counts, not the one
+// when the client connected.
+TEST_F(LimitTest, TooLongWithNothingLeft) {
+  run([&]() -> rt::Task<void> {
+    limit(1, 0);
+    auto a = co_await peer("client.x"), b = co_await peer("client.x");
+    hold = true;
+    a->send(command());
+    EXPECT_TRUE(co_await until([&] { return got == 1; }));
+    limit(1, 0, [](auto& l) { l.message = 1000; });
+    b->send(command(1000));
+    EXPECT_TRUE(co_await until([&] { return b->closed(); }));
+    EXPECT_FALSE(a->closed());
+    EXPECT_EQ(budget.waiting(), 0u);
+    hold = false;
+    held.clear();
+    a->send(command());
+    EXPECT_TRUE(co_await until([&] { return got == 2; }));
+    a->close();
+    EXPECT_TRUE(co_await until([&] { return all_back(); }));
+  });
+}
+
+// Between the authentication and the end of the handshake, from anybody.
+TEST_F(NetTest, LongFrameInTheHandshake) {
+  run([&]() -> rt::Task<void> {
+    entity_addrvec_t many;
+    for (int i = 0; i < 1000; ++i) many.v.push_back(addr);
+    for (const char* who : {"client.x", "osd.1"}) {
+      name = who;
+      srv->set_myaddrs(many);  // (CLIENT_IDENT has them)
+      bool failed = false;
+      try {
+        co_await srv->connect(addr, CEPH_ENTITY_TYPE_OSD);
+      } catch (const net::NetError&) {
+        failed = true;
+      }
+      EXPECT_TRUE(failed) << who;
+      srv->set_myaddrs(entity_addrvec_t(addr));
+      co_await expect_serving();
+    }
+  });
+}
+
 // What an op needs for its reply counts, too.
 TEST_F(LimitTest, ChargeMore) {
   run([&]() -> rt::Task<void> {
@@ -756,8 +1449,11 @@ TEST_F(NetTest, CompressedFlagWithoutCompression) {
 
 TEST_F(NetTest, HugeFrameBeforeAuth) {
   run([&]() -> rt::Task<void> {
-    auto s = co_await raw(banner() + preamble(3u << 30, 0));
-    EXPECT_TRUE(co_await closes(*s, 2s));  // at once: not after 3 GiB
+    // (The last ones wrap around with the crc's 4 bytes.)
+    for (uint32_t n : {3u << 30, (1u << 20) + 1, 0xFFFFFFFBu, 0xFFFFFFFCu, 0xFFFFFFFDu, 0xFFFFFFFFu}) {
+      auto s = co_await raw(banner() + preamble(n, 0));
+      EXPECT_TRUE(co_await closes(*s, 2s)) << n;  // at once: not after 3 GiB
+    }
     co_await expect_serving();
   });
 }

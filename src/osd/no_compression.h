@@ -14,6 +14,7 @@
 #include "include/stringify.h"
 #include "osd/OSDMap.h"
 #include "osd/osd_types.h"
+#include "osd/pool_notice.h"
 
 namespace nvosd::osd {
 
@@ -58,47 +59,19 @@ inline std::vector<std::pair<std::string, std::string>> own_compression(CephCont
 
 class CompressionNotice {
  public:
-  struct Say {
-    std::vector<std::string> log, cluster_log;  // new since the last time
-    std::string health;                         // as it is now; empty: nothing
-  };
-  // While the OSD is up. here: the pools that this OSD leads PGs of. Of all OSDs the primary of a
-  // pool's first PG tells the cluster log: when it sees the setting for the first time.
+  using Say = PoolNotice::Say;
+  // As PoolNotice::look(). own: own_compression().
   Say look(const OSDMap& map, int whoami, const std::set<int64_t>& here,
            const std::vector<std::pair<std::string, std::string>>& own) {
-    Say say;
-    std::map<int64_t, std::string> set;
-    std::set<int64_t> wanted;  // all with a setting
-    size_t shown = 0, more = 0;
+    std::map<int64_t, PoolNotice::Text> texts;
     for (auto& [id, pool] : map.get_pools()) {
       const std::string what = pool_compression(pool.opts);
       if (what.empty()) continue;
-      set[id] = what;
-      wanted.insert(id);
       const std::string& name = map.get_pool_name(id);
-      const std::string text = "pool '" + name + "' has " + what + ", but nvosd does not compress: its data is stored " +
-                               "uncompressed. To end this: ceph osd pool set " + name + " compression_mode none";
-      const auto seen = seen_.find(id);
-      if (seen == seen_.end() || seen->second != what) {
-        int first = -1;
-        map.pg_to_acting_osds(pg_t(0, id), nullptr, &first);
-        if (first < 0) set.erase(id);  // nobody can tell it now: look again
-        if (first == whoami) {
-          say.cluster_log.push_back(text);
-          said_[id] = what;  // (it is in the OSD's log with that)
-        }
-      }
-      if (!here.count(id)) continue;
-      if (std::string& said = said_[id]; said != what) {
-        said = what;
-        say.log.push_back(text);
-      }
-      if (shown == kPools) ++more;
-      else ++shown, say.health += (say.health.empty() ? "" : "; ") + text;
+      texts[id] = {what, "pool '" + name + "' has " + what + ", but nvosd does not compress: its data is stored " +
+                             "uncompressed. To end this: ceph osd pool set " + name + " compression_mode none"};
     }
-    if (more) say.health += "; and " + std::to_string(more) + " more pools";
-    std::erase_if(said_, [&](auto& s) { return !wanted.count(s.first); });
-    seen_ = std::move(set);  // (without those that are gone: set again, it is said again)
+    Say say = pools_.look(map, whoami, here, texts);
 
     std::string mine, end;
     for (auto& [name, value] : own) {
@@ -116,9 +89,7 @@ class CompressionNotice {
   }
 
  private:
-  static constexpr size_t kPools = 10;   // in one OSD's line of `ceph health detail`
-  std::map<int64_t, std::string> seen_;  // settings, of all pools
-  std::map<int64_t, std::string> said_;  // those that are in this OSD's log
+  PoolNotice pools_;
   std::string own_;
 };
 
