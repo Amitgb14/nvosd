@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <boost/intrusive/list.hpp>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -183,6 +184,60 @@ class OpHistory {
   std::set<KeptOpRef, Older> arrived_, slow_;
 };
 
+// An op under way: its events and what its commit waits for. When it goes away, whichever way it ended, it is
+// offered to the history, once. No history: the tracker was off when it came, and nothing is recorded.
+class LiveOp {
+ public:
+  using Time = OpEvents::Time;
+  LiveOp() = default;
+  LiveOp(const LiveOp&) = delete;
+  void track(std::shared_ptr<OpHistory> h, Time received, Time now) {
+    history_ = std::move(h);
+    if (history_) events_.begin(received, now);
+  }
+  bool tracked() const { return history_ != nullptr; }
+  const OpEvents& events() const { return events_; }
+  void mark(OpEvents::What w, Time at, int32_t arg = -1) { events_.mark(w, at, arg); }
+  // Reads the clock only if it is tracked.
+  void mark(OpEvents::What w) {
+    if (tracked()) mark(w, OpEvents::Clock::now());
+  }
+  // For Txn::track; null if it is not tracked. self: owns this. An op that starts again after a new interval gets
+  // another one: the commit of its last try may still run, and is not to write into the new one's.
+  static std::shared_ptr<store::CommitTrack> commit_track(const std::shared_ptr<LiveOp>& self) {
+    if (!self || !self->tracked()) return nullptr;
+    if (!self->commit_) return {self, self->commit_ = &self->first_};
+    self->later_ = std::make_shared<store::CommitTrack>();
+    self->commit_ = self->later_.get();
+    return self->later_;
+  }
+  KeptOp kept() const {
+    KeptOp k;
+    describe(&k);
+    k.events = events_;
+    if (commit_ && commit_->began != store::CommitTrack::Time{}) k.store = *commit_;
+    return k;
+  }
+
+ protected:
+  virtual ~LiveOp() = default;
+  virtual void describe(KeptOp* k) const = 0;
+  // From the destructor of what derives from it: describe() needs all of it.
+  void ended(bool keep) {
+    if (!history_ || !keep) return;
+    if (events_.last().what != OpEvents::kCommitSent) mark(OpEvents::kDone);
+    const Time end = events_.last().at;
+    if (history_->wants(end - events_.from(), end)) history_->insert(kept(), end);
+  }
+
+ private:
+  OpEvents events_;
+  std::shared_ptr<OpHistory> history_;
+  store::CommitTrack first_;
+  std::shared_ptr<store::CommitTrack> later_;
+  store::CommitTrack* commit_ = nullptr;  // the last try's
+};
+
 enum class HistoryDump { kArrived, kDuration, kSlow, kInFlight };
 
 // What several cores kept, as one history would have it: each has its own slowest, so those of all are among them.
@@ -203,5 +258,24 @@ inline std::vector<KeptOpRef> merge_ops(std::vector<KeptOpRef> all, HistoryDump 
 void dump_op(const KeptOp& op, OpEvents::Time now, utime_t real, bool in_flight, ceph::Formatter* f);
 void dump_ops(const std::vector<KeptOpRef>& ops, HistoryDump how, const HistoryOptions& o, OpEvents::Time now,
               utime_t real, ceph::Formatter* f);
+
+// A write that a primary sent us, until our answer to it is sent.
+struct ReplicaOp final : LiveOp, boost::intrusive::list_base_hook<
+                                     boost::intrusive::link_mode<boost::intrusive::auto_unlink>> {
+  ReplicaOp(osd_reqid_t r, spg_t p, hobject_t o, epoch_t e) : reqid(r), pgid(p), oid(std::move(o)), epoch(e) {}
+  ~ReplicaOp() override { ended(true); }
+  void describe(KeptOp* k) const override {
+    k->replica = true;
+    k->reqid = reqid;
+    k->pgid = pgid;
+    k->oid = oid;
+    k->epoch = epoch;
+  }
+  const osd_reqid_t reqid;
+  const spg_t pgid;
+  const hobject_t oid;
+  const epoch_t epoch;
+};
+using ReplicaOps = boost::intrusive::list<ReplicaOp, boost::intrusive::constant_time_size<false>>;
 
 }  // namespace nvosd::osd

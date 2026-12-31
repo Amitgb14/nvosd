@@ -688,7 +688,8 @@ ceph::ref_t<MOSDRepOp> PG::make_repop(const Repop& r, pg_shard_t to) {
 
 rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, utime_t mtime,
                                ObjectStore::Transaction t, const WriteInfo& w, eversion_t* v,
-                               version_t* uv, const store::Need& need, FanOut* fo) {
+                               version_t* uv, const store::Need& need, FanOut* fo,
+                               std::shared_ptr<LiveOp> op) {
   if (deleted_ || !ps_.is_primary() || !ps_.is_active()) co_return kCancelled;
   const pg_info_t& info = ps_.get_info();
   coll_t coll(pgid_);
@@ -698,6 +699,7 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   r->tid = ++last_tid_;
   r->oid = oid;
   r->reqid = reqid;
+  if (op && op->tracked()) r->op = op;
   r->fo = fo;
   r->size = need.size();
   r->v = eversion_t(get_osdmap_epoch(), info.last_update.version + 1);
@@ -761,6 +763,7 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   mark();
   auto al0 = ceph::mono_clock::now();
   r->sent = al0;
+  if (r->op && r->waiting.size() > 1) r->op->mark(OpEvents::kSubOpSent, OpEvents::Time(al0.time_since_epoch()));
   ps_.append_log(std::move(log), r->trim_to, r->v, r->committed_to, t, true, false);
   if (g_lat_enabled)
     g_write_lat.append_log.add(
@@ -775,7 +778,7 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   }));
   repops_[r->tid] = r;
   mark();
-  osd_.queue_transaction(*this, std::move(t), {}, &need);
+  osd_.queue_transaction(*this, std::move(t), {}, &need, false, LiveOp::commit_track(op));
   mark();
   if (g_lat_enabled) {
     auto us = [&](int i) {
@@ -957,6 +960,7 @@ void PG::repop_ack(ceph_tid_t tid, pg_shard_t from, eversion_t lcod, bool client
   if (it == repops_.end()) return;  // cancelled, or a duplicate reply
   Repop& r = *it->second;
   if (!r.waiting.erase(from)) return;
+  if (r.op) from == whoami_ ? r.op->mark(OpEvents::kCommit) : r.op->mark(OpEvents::kSubOpCommit, OpEvents::Clock::now(), from.osd);
   if (r.fo) {
     if (from == whoami_) {
       if (auto f = std::move(r.fo->on_local)) f();
@@ -1216,7 +1220,10 @@ void PG::handle_repop(ceph::ref_t<MOSDRepOp> m) {
   eversion_t v = m->version;
   epoch_t interval = ps_.get_info().history.same_interval_since;
   auto received = ceph::mono_clock::now();
-  t.register_on_commit(new LambdaContext([osd, pgid, v, lc, interval, m, received](int) {
+  auto op = osd->track_replica(*m);
+  if (op) op->mark(OpEvents::kStarted);
+  t.register_on_commit(new LambdaContext([osd, pgid, v, lc, interval, m, received, op](int) {
+    if (op) op->mark(OpEvents::kCommit);
     if (g_lat_enabled)
       g_write_lat.replica.add(
           std::chrono::duration<double, std::micro>(ceph::mono_clock::now() - received).count());
@@ -1229,13 +1236,14 @@ void PG::handle_repop(ceph::ref_t<MOSDRepOp> m) {
     // Fan-out: the client first (it waits for us), then the primary.
     bool acked = (m->acks_wanted & net::kRepAckClient) && osd->ack_client(m->reqid, v);
     pg->reply_repop(m, lc, acked);
+    if (op) op->mark(OpEvents::kCommitSent);
     if (g_lat_enabled) {
       auto now = ceph_clock_now();
       g_write_lat.rep_post.add((double(now) - double(c0)) * 1e6);
       g_write_lat.rep_total.add((double(now) - double(m->get_recv_stamp())) * 1e6);
     }
   }));
-  osd_.queue_transaction(*this, std::move(t));
+  osd_.queue_transaction(*this, std::move(t), {}, nullptr, false, LiveOp::commit_track(op));
   step(g_write_lat.rep_queue);
   if (g_lat_enabled)
     g_write_lat.rep_pre.add((double(ceph_clock_now()) - double(m->get_recv_stamp())) * 1e6);

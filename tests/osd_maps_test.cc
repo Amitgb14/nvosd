@@ -13,6 +13,8 @@
 
 #include "client_end.h"
 #include "global/global_init.h"
+#include "messages/MCommand.h"
+#include "messages/MCommandReply.h"
 #include "messages/PaxosServiceMessage.h"
 #include "messages/MMonGetOSDMap.h"
 #include "messages/MOSDAlive.h"
@@ -45,6 +47,10 @@ struct Msgr2ConnTest {
     c.limited_ = true;
     c.features_ = CEPH_FEATURES_ALL;
   }
+  static void rights(Msgr2Conn& c, const std::string& caps) {
+    c.peer_caps_ = AuthCapsInfo();
+    ceph::encode(caps, c.peer_caps_.caps);
+  }
 };
 }  // namespace nvosd::net
 
@@ -61,6 +67,8 @@ struct OsdTest {
   static net::Msgr2Server& server(Osd& o) { return *o.server_; }
   static void op(Osd& o, std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> m) { o.dispatch_op(std::move(c), std::move(m)); }
   static size_t clients_waiting(Osd& o) { return o.backoffs_.size(); }
+  static void command(Osd& o, std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MCommand> m) { o.handle_command(std::move(c), std::move(m)); }
+  static void look_at_options(Osd& o) { o.look_at_history_options(); }
   static size_t waiting_for_map(Osd& o) { return o.waiting_for_map_.size(); }
   // The client has heard of all that it was told (one core: ids from 0).
   static void acked(Osd& o, const std::shared_ptr<net::Msgr2Conn>& c) {
@@ -2045,6 +2053,170 @@ TEST_F(SharedMapsTest, TooLongOpIsRefused) {
     // Who may do nothing hears that.
     c.conn->osd_caps = parse_caps(AuthCapsInfo());
     EXPECT_EQ(co_await ask(true, true, osd->epoch()), std::vector<int>{-EPERM});
+  });
+}
+
+// ---- `ceph tell osd.N dump_historic_ops` and the like (osd/op_history.h)
+class DumpOpsTest : public SharedMapsTest {
+ protected:
+  rt::Task<std::pair<int, std::string>> tell(Client& c, std::string what) {
+    auto m = ceph::make_message<MCommand>();
+    m->cmd = {"{\"prefix\":\"" + what + "\",\"format\":\"json\"}"};
+    m->set_tid(++tid);
+    OsdTest::command(*osd, c.conn, std::move(m));
+    for (const auto until = rt::Clock::now() + 5s; rt::Clock::now() < until; co_await r.sleep_for(1ms))
+      for (auto& a : c.end.read(g_ctx.get(), c.fd))
+        if (a->get_type() == MSG_COMMAND_REPLY && a->get_tid() == ceph_tid_t(tid)) {
+          auto& reply = static_cast<MCommandReply&>(*a);
+          co_return std::pair(int(reply.r), reply.r < 0 ? reply.rs : reply.get_data().to_str());
+        }
+    co_return std::pair(1, std::string("no answer"));
+  }
+  static size_t count(const std::string& s, const std::string& what) {
+    size_t n = 0;
+    for (size_t at = 0; (at = s.find(what, at)) != std::string::npos; at += what.size()) ++n;
+    return n;
+  }
+  Client administrator() {
+    auto c = connect();
+    net::Msgr2ConnTest::rights(*c.conn, "allow *");
+    return c;
+  }
+  // One that we are the primary of, or not.
+  spg_t pg_of(bool ours) {
+    const auto& [pool, info] = *mon.now->get_pools().begin();
+    for (unsigned p = 0; p < info.get_pg_num(); ++p)
+      if ((mon.now->get_pg_acting_primary(pg_t(p, pool)) == 0) == ours) return spg_t(pg_t(p, pool));
+    ADD_FAILURE() << "there is none, ours: " << ours;
+    return spg_t(pg_t(0, pool));
+  }
+  // The next map, in which nothing changes.
+  rt::Task<void> next_map() {
+    sim->mon.step(0, [](OSDMap::Incremental& i) {
+      i.new_state.clear(), i.new_weight.clear(), i.new_up_thru.clear();
+      i.new_up_client.clear(), i.new_up_cluster.clear(), i.new_hb_back_up.clear(), i.new_hb_front_up.clear();
+    });
+    sim->check();
+    EXPECT_TRUE(co_await reaches(mon.newest()));
+  }
+  static size_t ops(const std::string& s) { return count(s, "\"description\""); }
+  void op(Osd& core, Client& c, spg_t pg, epoch_t e, int id, bool write = true) {
+    auto m = ceph::make_message<MOSDOp>(0, id, hobject_t(object_t("o"), "", CEPH_NOSNAP, pg.pgid.ps(), pg.pool(), ""), pg, e,
+                                        write ? CEPH_OSD_FLAG_WRITE : CEPH_OSD_FLAG_READ, 0);
+    OsdTest::op(core, c.conn, std::move(m));
+  }
+};
+
+TEST_F(DumpOpsTest, OpsThatWaitAndThenEnd) {
+  with([&]() -> rt::Task<void> {
+    auto c = connect(), d = connect(), admin = administrator();
+    const spg_t pg = pg_of(false), mine = pg_of(true);
+    auto [none, empty] = co_await tell(admin, "dump_ops_in_flight");
+    EXPECT_EQ(none, 0) << empty;
+    EXPECT_EQ(ops(empty), 0u);
+    EXPECT_NE(empty.find("\"num_ops\":0"), std::string::npos) << empty;
+    // The same request twice, over two connections, and a read: all wait for the next map.
+    op(*osd, c, pg, 13, 501);
+    co_await r.sleep_for(20ms);
+    op(*osd, d, pg, 13, 501);
+    op(*osd, d, pg, 13, 502, false);
+    op(*osd, d, mine, 13, 503);
+    EXPECT_EQ(OsdTest::waiting_for_map(*osd), 4u);
+    const auto waiting = (co_await tell(admin, "dump_ops_in_flight")).second;
+    EXPECT_EQ(ops(waiting), 4u) << waiting;
+    EXPECT_EQ(count(waiting, "\"flag_point\":\"waiting for a newer map\""), 4u) << waiting;
+    EXPECT_EQ(count(waiting, ":501 "), 2u) << waiting;
+    EXPECT_EQ(ops((co_await tell(admin, "dump_historic_ops")).second), 0u);
+    co_await next_map();
+    EXPECT_TRUE(co_await until([&] { return OsdTest::waiting_for_map(*osd) == 0; }));
+    // Those for another OSD's PG end there. The one for ours, which we have not made yet, waits on.
+    EXPECT_EQ(OsdTest::ops_held(*osd, mine), 1u);
+    const auto flight = (co_await tell(admin, "dump_ops_in_flight")).second;
+    EXPECT_EQ(ops(flight), 1u) << flight;
+    EXPECT_NE(flight.find(":503 "), std::string::npos) << flight;
+    EXPECT_NE(flight.find("\"event\":\"waiting for a newer map\""), std::string::npos) << flight;
+    EXPECT_NE(flight.find("\"flag_point\":\"waiting for the PG\""), std::string::npos) << flight;
+    const auto past = (co_await tell(admin, "dump_historic_ops")).second;
+    EXPECT_EQ(ops(past), 2u) << past;  // each on its own, and not the read
+    EXPECT_EQ(count(past, "\"event\":\"initiated\""), 2u) << past;
+    EXPECT_EQ(count(past, "\"event\":\"waiting for a newer map\""), 2u) << past;
+    EXPECT_EQ(count(past, "\"flag_point\":\"done\""), 2u) << past;
+    const auto slowest = (co_await tell(admin, "dump_historic_ops_by_duration")).second;
+    EXPECT_EQ(ops(slowest), 2u);
+    EXPECT_EQ(ops((co_await tell(admin, "dump_historic_slow_ops")).second), 0u);
+  });
+}
+
+TEST_F(DumpOpsTest, OptionsAndRights) {
+  with([&]() -> rt::Task<void> {
+    auto c = connect(), admin = administrator();
+    const spg_t pg = pg_of(false);
+    set("osd_op_history_slow_op_threshold", "0");
+    set("osd_op_history_size", "0");
+    OsdTest::look_at_options(*osd);
+    op(*osd, c, pg, 12, 601);  // ends at once: not ours
+    EXPECT_EQ(ops((co_await tell(admin, "dump_historic_ops")).second), 0u);
+    EXPECT_EQ(ops((co_await tell(admin, "dump_historic_slow_ops")).second), 1u);
+    set("osd_op_history_duration", "18446744073709551615");
+    set("osd_op_history_size", "18446744073709551615");
+    OsdTest::look_at_options(*osd);
+    op(*osd, c, pg, 12, 602);
+    EXPECT_EQ(ops((co_await tell(admin, "dump_historic_ops")).second), 1u);
+    // Off, and an op that waits meanwhile; then on again.
+    set("osd_enable_op_tracker", "false");
+    OsdTest::look_at_options(*osd);
+    op(*osd, c, pg, 12, 603);
+    op(*osd, c, pg, 13, 604);
+    for (auto what : {"dump_historic_ops", "dump_historic_ops_by_duration", "dump_historic_slow_ops", "dump_ops_in_flight"}) {
+      auto [rc, text] = co_await tell(admin, what);
+      EXPECT_EQ(rc, -EINVAL) << what;
+      EXPECT_NE(text.find("osd_enable_op_tracker"), std::string::npos) << text;
+    }
+    set("osd_enable_op_tracker", "true");
+    OsdTest::look_at_options(*osd);
+    EXPECT_EQ(ops((co_await tell(admin, "dump_ops_in_flight")).second), 0u);
+    EXPECT_EQ(ops((co_await tell(admin, "dump_historic_ops")).second), 0u);
+    co_await next_map();
+    EXPECT_TRUE(co_await until([&] { return OsdTest::waiting_for_map(*osd) == 0; }));
+    EXPECT_EQ(ops((co_await tell(admin, "dump_historic_ops")).second), 0u);
+    net::Msgr2ConnTest::rights(*admin.conn, "allow rw");
+    EXPECT_EQ((co_await tell(admin, "dump_historic_ops")).first, -EACCES);
+  });
+}
+
+TEST_F(DumpOpsTest, OfAllCores) {
+  go([&]() -> rt::Task<void> {
+    EXPECT_EQ(co_await store::Store::mkfs(file.path(), size, opts, 2), 0);
+    auto cfg = config();
+    shared = std::make_unique<OsdShared>(g_ctx.get(), cfg, 2);
+    auto s = std::make_unique<SimMon>(mon, cfg, r);
+    sim = s.get();
+    shared->mon = std::move(s);
+    osd = std::make_unique<Osd>(*shared, 0, r);
+    auto second = std::make_unique<Osd>(*shared, 1, r);
+    shared->shards[0] = osd.get(), shared->shards[1] = second.get();
+    for (Osd* o : {second.get(), osd.get()}) {
+      std::string err;
+      EXPECT_EQ(co_await o->mount(&err), 0) << err;
+      o->start();
+    }
+    sim->osd = osd.get();
+    subscribe();
+    EXPECT_TRUE(co_await reaches(mon.newest()));
+    EXPECT_TRUE(co_await until([&] { return second->epoch() == mon.newest(); }));
+    auto c = connect(), admin = administrator();
+    const spg_t pg = pg_of(false);
+    op(*second, c, pg, mon.newest() + 1, 701);
+    op(*osd, c, pg, mon.newest() + 1, 702);
+    const auto waiting = (co_await tell(admin, "dump_ops_in_flight")).second;
+    EXPECT_EQ(ops(waiting), 2u) << waiting;
+    EXPECT_LT(waiting.find(":701 "), waiting.find(":702 ")) << waiting;  // by age, whichever core has it
+    // Core 1 stops while it is asked: there is an answer, or none, and nothing breaks.
+    rt::spawn_fn([&]() -> rt::Task<void> { co_await tell(admin, "dump_historic_ops"); });
+    sim->osd = nullptr;
+    co_await second->stop();
+    others.push_back(std::move(second));
+    co_await stop();
   });
 }
 

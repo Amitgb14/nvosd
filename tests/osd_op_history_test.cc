@@ -280,6 +280,81 @@ TEST(OpHistory, Output) {
   EXPECT_EQ(r.find("client_info"), std::string::npos);
 }
 
+using nvosd::osd::LiveOp;
+using nvosd::osd::ReplicaOp;
+std::shared_ptr<ReplicaOp> live(std::shared_ptr<History> h, uint64_t tid = 1) {
+  auto o = std::make_shared<ReplicaOp>(osd_reqid_t(entity_name_t::CLIENT(41), 0, tid), spg_t(), hobject_t(), 3);
+  const auto now = OpEvents::Clock::now();
+  if (h) o->track(std::move(h), now - 1ms, now);
+  return o;
+}
+
+TEST(LiveOp, IsKeptOnceWhenItEnds) {
+  auto h = std::make_shared<History>();
+  auto kept = [&] { return h->kept(OpEvents::Clock::now()); };
+  {
+    auto o = live(h);
+    auto also = o;  // who else holds it does not matter
+    o->mark(OpEvents::kCommitSent);
+    o.reset();
+    EXPECT_TRUE(kept().empty());
+  }
+  ASSERT_EQ(kept().size(), 1u);
+  EXPECT_EQ(kept()[0]->events.last().what, OpEvents::kCommitSent);
+  EXPECT_GE(kept()[0]->took(), 1ms);
+  EXPECT_FALSE(kept()[0]->store);
+  live(h, 2).reset();  // no answer was sent
+  ASSERT_EQ(kept().size(), 2u);
+  EXPECT_EQ(kept()[1]->events.last().what, OpEvents::kDone);
+}
+
+TEST(LiveOp, NotTracked) {
+  auto h = std::make_shared<History>();
+  auto o = live(nullptr);
+  o->mark(OpEvents::kReached);
+  EXPECT_EQ(LiveOp::commit_track(o), nullptr);
+  EXPECT_EQ(LiveOp::commit_track(nullptr), nullptr);
+  o.reset();
+  // Switched off while it is under way: not kept.
+  auto p = live(h);
+  h->set({.enabled = false}, OpEvents::Clock::now());
+  p.reset();
+  h->set({}, OpEvents::Clock::now());
+  EXPECT_TRUE(h->kept(OpEvents::Clock::now()).empty());
+  // The OSD has gone before the op.
+  auto last = live(h);
+  h.reset();
+  last.reset();
+}
+
+// The interval changed while its commit ran, and it starts again: that commit goes on writing into its own record.
+TEST(LiveOp, EachTryHasARecordOfItsOwn) {
+  auto h = std::make_shared<History>();
+  auto o = live(h);
+  auto first = LiveOp::commit_track(o);
+  ASSERT_TRUE(first);
+  first->began = T0;
+  EXPECT_EQ(o->kept().store->began, T0);
+  auto second = LiveOp::commit_track(o), third = LiveOp::commit_track(o);
+  EXPECT_NE(first, second);
+  EXPECT_NE(second, third);
+  third->began = T0 + 2s;
+  first->applied = first->durable = T0 + 3s;
+  second->durable = T0 + 4s;
+  o->mark(OpEvents::kCommitSent);
+  second.reset();
+  third.reset();
+  o.reset();
+  EXPECT_TRUE(h->kept(OpEvents::Clock::now()).empty()) << "a commit still runs, and has its record in the op";
+  first->written = T0 + 5s;
+  first.reset();
+  auto kept = h->kept(OpEvents::Clock::now());
+  ASSERT_EQ(kept.size(), 1u);
+  ASSERT_TRUE(kept[0]->store);
+  EXPECT_EQ(kept[0]->store->began, T0 + 2s);
+  EXPECT_EQ(kept[0]->store->durable, CommitTrack::Time{});
+}
+
 struct Came {  // what the tracker asks a message for
   utime_t now = ceph_clock_now();
   const utime_t& get_recv_stamp() const { return now; }

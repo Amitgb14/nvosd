@@ -913,6 +913,24 @@ TEST(Commands, NonsenseIsRefused) {
   }
   EXPECT_EQ(parse_command({}).r, -EINVAL);
 }
+TEST(Commands, OpsAreDumped) {
+  const std::vector<std::pair<std::string, HistoryDump>> all = {{"dump_historic_ops", HistoryDump::kArrived},
+                                                                {"dump_historic_ops_by_duration", HistoryDump::kDuration},
+                                                                {"dump_historic_slow_ops", HistoryDump::kSlow},
+                                                                {"dump_ops_in_flight", HistoryDump::kInFlight}};
+  for (auto& [name, how] : all) {
+    const Command c = cmd("{\"prefix\":\"" + name + "\",\"format\":\"json\"}");
+    EXPECT_EQ(c.r, 0) << c.text;
+    EXPECT_EQ(c.name, name);
+    EXPECT_EQ(c.format, "json");
+    EXPECT_TRUE(c.pgid.empty());
+    ASSERT_TRUE(dumps_ops(c.name)) << name;
+    EXPECT_EQ(*dumps_ops(c.name), how);
+    EXPECT_TRUE(cmd("{\"prefix\":\"" + name + "\"}").format.empty());
+    EXPECT_NE(command_descriptions().to_str().find("\"" + name + "\""), std::string::npos);
+  }
+  for (auto n : {"mark_unfound_lost", "get_command_descriptions", "", "dump_historic", "dump_historic_ops "}) EXPECT_FALSE(dumps_ops(n)) << n;
+}
 TEST(Commands, Descriptions) {
   const std::string s = command_descriptions().to_str();
   for (auto t : {"cmd000", "cmd002", "mark_unfound_lost", "revert|delete", "\"pg\""}) EXPECT_NE(s.find(t), std::string::npos) << t << s;

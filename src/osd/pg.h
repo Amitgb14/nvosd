@@ -35,6 +35,7 @@
 #include "osd/backfill.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/map_flags.h"
+#include "osd/op_history.h"
 #include "osd/peer_room.h"
 #include "osd/pg_stats.h"
 #include "store/store.h"
@@ -182,7 +183,8 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   };
   rt::Task<int> submit_write(const hobject_t& oid, const osd_reqid_t& reqid, utime_t mtime,
                              ObjectStore::Transaction t, const WriteInfo& w, eversion_t* v,
-                             version_t* uv, const store::Need& need, FanOut* fo = nullptr);
+                             version_t* uv, const store::Need& need, FanOut* fo = nullptr,
+                             std::shared_ptr<LiveOp> op = nullptr);
   // A client op resent with a reqid in our log: wait until that write is
   // on disk everywhere (0), or kCancelled.
   rt::Task<int> wait_for_write(eversion_t v);
@@ -397,6 +399,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
     std::vector<std::pair<pg_shard_t, utime_t>> sent_at;  // per replica (NVOSD_LAT)
     bool reported = false;
     uint64_t size = 0;  // for peer_room_
+    std::shared_ptr<LiveOp> op;  // the client's, if it is tracked: gets our and the replicas' answers
     FanOut* fo = nullptr;  // the waiting execute()'s, while repops_ has us
     // Not a write, but log entries that give up unfound objects; without any, the
     // question whether the others know this message.

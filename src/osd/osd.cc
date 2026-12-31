@@ -300,6 +300,7 @@ Osd& Osd::current() { return *t_core; }
 
 void Osd::start() {
   t_core = this;
+  look_at_history_options();
   mon_ = sh_.mon.get();
   server_ = std::make_unique<net::Msgr2Server>(
       cct_, mon_->service_keys(), entity_name_t::OSD(cfg_.whoami), cfg_.public_addrs,
@@ -1305,6 +1306,7 @@ rt::Task<void> Osd::report_loop() {
   uint64_t seq = 0;
   while (!stopping_) {
     co_await reactor_.sleep_for(std::chrono::seconds(1));
+    if (!stopping_) look_at_history_options();
     if (!stopping_ && map_) let_maps_go();
     if (!up_ || stopping_) continue;
     // Publishing changes PG info outside its fast part: the next write of
@@ -1964,7 +1966,7 @@ rt::Task<int> Osd::remove_from_full(spg_t pgid, store::Txn t) {
 }
 
 void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<void(int)> refused,
-                            const store::Need* need, bool peering) {
+                            const store::Need* need, bool peering, std::shared_ptr<store::CommitTrack> track) {
   Context* on_applied_sync = t.get_on_applied_sync();
   auto job = std::make_shared<PgTxn>();
   job->pgid = pg.pgid();
@@ -1985,6 +1987,7 @@ void Osd::queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<
     ceph_abort_msg("PG transaction not supported by the store");
   }
   if (need) txn.need = *need;
+  txn.track = std::move(track);
   pg.commit_started();
   spg_t pgid = pg.pgid();
   auto ss0 = ceph::mono_clock::now();
@@ -2700,6 +2703,7 @@ void Osd::handle_command(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MCommand
   const Command cmd = parse_command(m->cmd);
   if (cmd.r < 0) return answer(cmd.r, cmd.text);
   if (cmd.name == "get_command_descriptions") return answer(0, "", command_descriptions());
+  if (const auto how = dumps_ops(cmd.name)) return dump_ops_of_all(*how, cmd.format, answer);
   if (cmd.pgid.empty()) return answer(-EINVAL, "no pgid specified");
   pg_t pgid;
   if (!pgid.parse(cmd.pgid.c_str())) return answer(-EINVAL, "couldn't parse pgid '" + cmd.pgid + "'");
@@ -2711,6 +2715,68 @@ void Osd::handle_command(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MCommand
             << std::flush;
   Osd* o = &core(sh_.shard_of(spg));
   o->post([o, spg, mode = cmd.mode, answer] { rt::spawn(o->run_pg_command(spg, mode, answer)); });
+}
+
+void Osd::look_at_history_options() {
+  const auto& conf = cct_->_conf;
+  // (Years are enough, and do not overflow.)
+  const auto in_ns = [](double s) { return std::chrono::nanoseconds(int64_t(std::clamp(s, 0.0, 1e9) * 1e9)); };
+  const auto now = rt::Clock::now();
+  real_ahead_ = int64_t(ceph_clock_now().to_nsec()) - std::chrono::nanoseconds(now.time_since_epoch()).count();
+  history_->set({.enabled = conf.get_val<bool>("osd_enable_op_tracker"),
+                 .size = conf.get_val<uint64_t>("osd_op_history_size"),
+                 .slow_size = conf.get_val<uint64_t>("osd_op_history_slow_op_size"),
+                 .duration = in_ns(double(conf.get_val<uint64_t>("osd_op_history_duration"))),
+                 .slow = in_ns(conf.get_val<double>("osd_op_history_slow_op_threshold"))},
+                now);
+}
+
+std::shared_ptr<ReplicaOp> Osd::track_replica(const MOSDRepOp& m) {
+  auto h = tracker();
+  if (!h) return nullptr;
+  auto op = std::make_shared<ReplicaOp>(m.reqid, m.pgid, m.poid, m.map_epoch);
+  op->track(std::move(h), received(m.get_recv_stamp()), rt::Clock::now());
+  replica_ops_.push_back(*op);
+  return op;
+}
+
+// Each core has its own: they are put together by the last one that says what it has.
+void Osd::dump_ops_of_all(HistoryDump how, std::string format,
+                          std::function<void(int, const std::string&, ceph::bufferlist)> answer) {
+  if (!tracker())
+    return answer(-EINVAL, "op_tracker tracking is not enabled now, so no ops are tracked currently, even those get "
+                           "stuck. Please enable \"osd_enable_op_tracker\", and the tracker will start to track new "
+                           "ops received afterwards.", {});
+  struct All {
+    std::mutex lock;
+    std::vector<KeptOpRef> ops;
+    unsigned left;
+  };
+  auto all = std::make_shared<All>();
+  all->left = sh_.nshards;
+  for (unsigned i = 0; i < sh_.nshards; ++i) {
+    Osd* o = &core(i);
+    o->post([o, all, how, format, answer, opts = history_->options()] {
+      const auto now = rt::Clock::now();
+      std::vector<KeptOpRef> mine;
+      if (how == HistoryDump::kInFlight) {
+        o->accepted_.in_flight(&mine);
+        for (auto& r : o->replica_ops_) mine.push_back(std::make_shared<const KeptOp>(r.kept()));
+      } else {
+        mine = how == HistoryDump::kSlow ? o->history_->slow() : o->history_->kept(now);
+      }
+      {
+        std::lock_guard l(all->lock);
+        all->ops.insert(all->ops.end(), mine.begin(), mine.end());
+        if (--all->left) return;
+      }
+      std::unique_ptr<ceph::Formatter> f(ceph::Formatter::create(format, "json-pretty", "json-pretty"));
+      dump_ops(merge_ops(std::move(all->ops), how, opts), how, opts, now, ceph_clock_now(), f.get());
+      ceph::bufferlist out;
+      f->flush(out);
+      answer(0, "", std::move(out));
+    });
+  }
 }
 
 rt::Task<void> Osd::run_pg_command(spg_t pgid, std::string mode, AnswerFn answer) {
@@ -2760,7 +2826,10 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
     return refuse(-OSD_WRITETOOBIG, "too long");
   }
   share_maps(c, op->get_map_epoch());
-  if (!accepted) accepted = accepted_.add(c->fence, op->get_map_epoch(), op);
+  if (!accepted) {
+    accepted = accepted_.add(c->fence, op->get_map_epoch(), op);
+    if (auto h = tracker()) accepted->track(std::move(h), received(op->get_recv_stamp()), rt::Clock::now());
+  }
   OPTRACE(op, "dispatch (our e" << epoch() << ")");
   net::charge_more(*op, expected_reply(op->ops));
   if (accepted->sent_again ||
@@ -2782,6 +2851,7 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
     // One that it sends again for a change that we do not know of: its entry is to be there then.
     if (op->get_retry_attempt() > 0)
       if (PG* p = find_pg(op->get_spg())) p->write_dropped(*op, c);
+    accepted->mark(OpEvents::kWaitMap);
     wait_for_map(op->get_map_epoch(), [this, c, op, accepted] { dispatch_op(c, op, accepted); }, op, c);
     return;
   }
@@ -2815,6 +2885,7 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
     }
     ++stats_.waited_for_pg;
     OPTRACE(op, "held: pg " << (pg ? pg_state_string(pg->ps().get_state()) : "missing"));
+    accepted->mark(OpEvents::kWaitPg);
     held_[spg].hold({seq, std::move(c), std::move(op), std::move(accepted)});
     return;
   }
@@ -2848,6 +2919,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
                             std::shared_ptr<AcceptedOp> accepted, uint64_t seq) {
   auto arrived = ceph::mono_clock::now();
   const auto came = rt::Clock::now();
+  accepted->mark(OpEvents::kReached, came);
   // (The receive stamp is the real clock's, taken on the connection's core.)
   const double hop_us = g_lat_enabled ? double(ceph_clock_now() - op->get_recv_stamp()) * 1e6 : 0;
   spg_t spg = op->get_spg();
@@ -2879,6 +2951,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     m->set_reply_versions(v, uv);
     answered = answered || !c->closed();
     c->send(std::move(m), net::answered(*op));
+    accepted->mark(OpEvents::kCommitSent);
     if (is_write) note_answered(r, true);
   };
   if (!op_in_pg(*map_, *op)) {
@@ -2894,12 +2967,14 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
                             },
                             &is_write);
       r < 0) {
+    accepted->write = is_write;
     ldout(cct_, 10) << "refused " << *op << " from " << c->peer_entity() << ": "
                     << cpp_strerror(r) << dendl;
     OPTRACE(op, "refused: " << r);
     reply(r, eversion_t(), 0);
     co_return;
   }
+  accepted->write = is_write;
   // Ops address the head; a read at a snapshot is pointed at its clone
   // (or the head) once the object is locked. The snapdir (list-snaps) is
   // the head.
@@ -3020,6 +3095,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     const bool first = missing && !waited_for(spg, oid);
     if (!missing || !back_off(c, *op, &oid)) {
       op->set_snapid(asked_snap);  // as it came: it runs from the start again
+      accepted->mark(missing ? OpEvents::kWaitObject : scrubbed ? OpEvents::kWaitScrub : OpEvents::kWaitOlder);
       held.hold(oid, {seq, std::move(c), std::move(op), std::move(accepted)});
     }
     if (missing) recover_for_clients(spg, oid, first);
@@ -3049,6 +3125,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   else if (is_write) { ++stats_.unpipelined_writes; stats_.last_unpipelined_flags = op->get_flags(); }
   ObjLock* l = co_await lock_obj(oid, !pipelined);
   co_await store_->warm(oid);  // into memory, for the lookups from here on
+  accepted->mark(OpEvents::kStarted);
   pg = find_pg(spg);
   if (!pg) {  // removed meanwhile: its client may lack the map that says so
     unlock_obj(oid, l);
@@ -3159,7 +3236,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   if (r >= 0 && w.writes) {
     const bool dropped = no_room(false, false, cct_->_conf->osd_failsafe_full_ratio, op->get_flags()).action ==
                          nvosd::FullAction::kDrop;
-    got = co_await room_for_write(spg, interval, oid, w.t, dropped, came, &need);
+    got = co_await room_for_write(spg, interval, oid, w.t, dropped, came, &need, *accepted);
   }
   if (stopping_) {  // (its client sends it to the next primary)
     unlock_obj(oid, l);
@@ -3237,7 +3314,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     if (pipelined) w.t.register_on_applied_sync(new LambdaContext([release](int) { release(); }));
     int wr = pg ? co_await pg->submit_write(oid, op->get_reqid(), op->get_mtime(),
                                             std::move(w.t), w.info, &v, &uv, need,
-                                            fo.on_local ? &fo : nullptr)
+                                            fo.on_local ? &fo : nullptr, accepted)
                 : PG::kCancelled;
     if (pipelined) {
       release();  // no-op if the store already applied it
@@ -3382,7 +3459,7 @@ void Osd::log_no_room(PG* pg, const hobject_t& oid, uint64_t need, bool here, bo
 
 // (kYes also when the PG has changed: what follows looks at that.)
 rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t oid, ObjectStore::Transaction& t,
-                                        bool dropped, rt::Clock::time_point came, store::Need* need) {
+                                        bool dropped, rt::Clock::time_point came, store::Need* need, AcceptedOp& op) {
   using Go = PeerRoom<pg_shard_t>::Go;
   uint64_t place = 0;  // in the line of writes that wait for replicas
   auto find = [&]() -> PG* {
@@ -3413,6 +3490,7 @@ rt::Task<Osd::Room> Osd::room_for_write(spg_t spg, epoch_t interval, hobject_t o
     if (PG* p = find()) p->leave_line(place);
     return r;
   };
+  op.mark(OpEvents::kWaitRoom);
   store::Txn txn;
   std::string err;
   if (store::from_ceph(t, &txn, &err) < 0) co_return done(Room::kYes);  // queue_transaction() says so
