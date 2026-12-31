@@ -1436,7 +1436,7 @@ if prog == "rados":
 if prog == "python3":  # full-fill.py POOL CMD ...
     if a[2] == "fill":
         kind, count = a[3], int(a[5])
-        if full(): done(rc=0)
+        if full(): done("not one write was stored: the OSDs were full before", 1)
         w["use"] += count * 4 / 2048 * 100 if kind == "data" else 0.6
         if away and kind == "small": w["missing"] += count
         done(rc=2)

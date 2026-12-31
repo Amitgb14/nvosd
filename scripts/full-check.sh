@@ -422,10 +422,15 @@ waysout() {
     stop_osd "$v"
     away waysout
     # Some at a time: the map says full some seconds later, and by then the use would be past 96%. At the limit
-    # it goes up and down a little, as checkpoints free space, and what is reported is some seconds old.
+    # it goes up and down a little, as checkpoints free space, and what is reported is some seconds old. So while
+    # the map says full nothing is written, and it goes on if that was only for a moment.
     for _ in $(seq 60); do
-      if above_95; then sleep 5; ! above_95 || break; fi
-      F 40 waysout fill small 30 400 || [[ $? == 2 ]] || fail "$way: writes with osd.$v away"  # (0: refused for now)
+      if full; then
+        sleep 5
+        ! above_95 || break
+        continue
+      fi
+      F 40 waysout fill small 30 400 || [[ $? == 2 ]] || full || fail "$way: writes with osd.$v away"  # (full: just now)
       sleep 4
     done
     above_95 || fail "$way: not full and above 95% by use, but $(used_1000) in thousandths"
