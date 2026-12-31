@@ -25,6 +25,7 @@
 #endif
 #if __has_include("osd/op_history.h")
 #define NVOSD_OP_HISTORY
+#include "osd/fence.h"
 #include "osd/op_history.h"
 #endif
 using namespace nvosd;
@@ -83,21 +84,47 @@ int main(int argc, char** argv) {
 #endif
   measure("from_ceph, for scale (each OSD does it)", [&] { T t; full(t); store::Txn z; store::from_ceph(t, &z, nullptr); keep(z); });
 #ifdef NVOSD_OP_HISTORY
-  // The record of a write of three copies (#104), with the clock read as often as the OSD does for it.
-  auto record = [&](const std::shared_ptr<nvosd::osd::OpHistory>& h) {
-    ReplicaOp x(osd_reqid_t(entity_name_t::CLIENT(4), 0, 1), pg, o, 1);
-    if (h) x.track(h, OpEvents::Clock::now(), OpEvents::Clock::now());
-    for (auto e : {OpEvents::kReached, OpEvents::kStarted, OpEvents::kSubOpSent, OpEvents::kCommit, OpEvents::kSubOpCommit,
-                   OpEvents::kSubOpCommit, OpEvents::kCommitSent})
-      x.mark(e);
+  // The records of a write of three copies (#104), made, held and let go as the OSD does it: with their allocations, and
+  // the clock read as often. The store's times are in them, its own work for these is not.
+  using Clock = OpEvents::Clock;
+  auto commits = [](const std::shared_ptr<LiveOp>& op) {
+    const auto t = LiveOp::commit_track(op);
+    if (t) t->began = Clock::now(), t->applied = Clock::now(), t->written = Clock::now(), t->durable = Clock::now();
+  };
+  auto write = ceph::make_message<MOSDOp>(0, 1, o, pg, 1, CEPH_OSD_FLAG_WRITE, 0);
+  write->add_simple_op(CEPH_OSD_OP_WRITE, 8192, 4096);
+  const auto fence = std::make_shared<ClientFence>(entity_addrvec_t());
+  auto primary = [&](const std::shared_ptr<nvosd::osd::OpHistory>& h) {
+    const auto came = Clock::now();  // (execute() and submit_write() read it in any case)
+    AcceptedOp x(fence, 1, write);
+    if (h) x.track(h, came, Clock::now());
+    if (x.record) x.record->mark(OpEvents::kReached, came);
+    x.mark(OpEvents::kStarted);
+    if (x.record) x.record->mark(OpEvents::kSubOpSent, came);
+    commits(x.record);
+    for (auto e : {OpEvents::kCommit, OpEvents::kSubOpCommit, OpEvents::kSubOpCommit, OpEvents::kCommitSent}) x.mark(e);
     keep(x);
   };
-  const auto now = OpEvents::Clock::now();
+  auto replica = [&](const std::shared_ptr<nvosd::osd::OpHistory>& h) {
+    if (!h) return;
+    auto x = std::make_shared<ReplicaOp>(osd_reqid_t(entity_name_t::CLIENT(4), 0, 1), pg, o, 1);
+    const auto now = Clock::now();
+    x->track(h, now, now);
+    x->mark(OpEvents::kStarted);
+    commits(x);
+    x->mark(OpEvents::kCommit);
+    x->mark(OpEvents::kCommitSent);
+    keep(x);
+  };
   auto none_kept = std::make_shared<nvosd::osd::OpHistory>(), all_kept = std::make_shared<nvosd::osd::OpHistory>();
-  none_kept->set({.size = 0, .slow_size = 0}, now);
-  measure("record of a write, not kept", [&] { record(none_kept); });
-  measure("record of a write, kept", [&] { record(all_kept); });
-  measure("record of a write, tracker off", [&] { record(nullptr); });
+  none_kept->set({.size = 0, .slow_size = 0}, Clock::now());
+  all_kept->set({.slow = std::chrono::nanoseconds(0)}, Clock::now());  // all are slow: each is kept, and one goes for it
+  measure("record of a write, not kept", [&] { primary(none_kept); });
+  measure("record of a write, kept", [&] { primary(all_kept); });
+  measure("record of a write, tracker off", [&] { primary(nullptr); });
+  measure("record on a replica, not kept", [&] { replica(none_kept); });
+  measure("record on a replica, kept", [&] { replica(all_kept); });
+  if (none_kept->kept(Clock::now()).size() || all_kept->slow().empty()) return std::cerr << "these were not kept as said\n", 1;
 #endif
   // The whole of what do_ops does with a write, on a store.
   char p[] = "/var/tmp/nvosd-op-cost-XXXXXX"; close(mkstemp(p));
