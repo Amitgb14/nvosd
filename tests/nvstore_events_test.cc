@@ -44,6 +44,14 @@ struct Op : TrackedOp {
       if (e.str.starts_with("nvstore: ")) out.push_back(e.str.substr(9));
     return out;
   }
+  int refs() const { return nref; }
+  double at(const std::string& what) const {  // when that was
+    std::lock_guard l(lock);
+    for (auto& e : events)
+      if (e.str == what) return double(e.stamp);
+    ADD_FAILURE() << "no " << what;
+    return 0;
+  }
 };
 
 class NvStoreEvents : public ::testing::Test {
@@ -70,7 +78,7 @@ class NvStoreEvents : public ::testing::Test {
 };
 
 TEST_F(NvStoreEvents, NoOp) {  // of recovery, peering, ...
-  TrackedCommit t{TrackedOpRef()};
+  TrackedCommit t{*cct, TrackedOpRef()};
   EXPECT_EQ(t.track(), nullptr);
   t.applied();
   t.durable();
@@ -78,7 +86,7 @@ TEST_F(NvStoreEvents, NoOp) {  // of recovery, peering, ...
 }
 
 TEST_F(NvStoreEvents, WhatItWaitedForIsSaidOnce) {
-  TrackedCommit t{TrackedOpRef(op)};
+  TrackedCommit t{*cct, TrackedOpRef(op)};
   EXPECT_EQ(op->ours(), (Texts{"queued"}));
   auto& w = t.track()->waits;
   w[CommitTrack::kLog] = {CommitTrack::Clock::now(), 12345678, 2};
@@ -96,7 +104,7 @@ TEST_F(NvStoreEvents, WhatItWaitedForIsSaidOnce) {
 }
 
 TEST_F(NvStoreEvents, OfTheLongestWaits) {
-  TrackedCommit t{TrackedOpRef(op)};
+  TrackedCommit t{*cct, TrackedOpRef(op)};
   for (auto& w : t.track()->waits) w = {CommitTrack::Clock::now(), ~uint64_t(0), ~uint32_t(0)};
   t.failed();
   const Texts all = op->ours();
@@ -117,14 +125,15 @@ TEST_F(NvStoreEvents, OfARealCommit) {
     auto s = co_await Store::open(file.path(), opts, &err);
     EXPECT_TRUE(s) << err;
     if (!s) co_return;
-    const ghobject_t o(hobject_t(object_t("o"), "", CEPH_NOSNAP, 0, 1, ""));
+    const ghobject_t o(hobject_t(object_t("o"), "", CEPH_NOSNAP, 0, 1, "")), copy(hobject_t(object_t("o"), "", 1, 0, 1, ""));
     for (const bool fits : {true, false}) {
       if (!op) op = tracker.create_request<Op>(&came);
-      TrackedCommit t{TrackedOpRef(op)};
+      TrackedCommit t{*cct, TrackedOpRef(op)};
       Txn txn;
       ceph::bufferlist b;
       b.append_zero(fits ? 4096 : 128 << 20);
       txn.write(o, 0, b);
+      txn.clone(o, copy);
       txn.track = t.track();
       txn.on_applied = [&] { t.applied(); };
       const int rc = co_await s->commit(std::move(txn));
@@ -134,6 +143,7 @@ TEST_F(NvStoreEvents, OfARealCommit) {
       EXPECT_EQ(all.front(), "queued");
       EXPECT_EQ(all.back(), fits ? "durable" : "failed");
       EXPECT_EQ(std::count(all.begin(), all.end(), "applied"), fits ? 1 : 0);
+      for (const char* e : {"written", "clone"}) EXPECT_EQ(std::count(all.begin(), all.end(), e), fits ? 1 : 0) << e;
       op.reset();
       const std::string now = dump([&](auto* f) { return tracker.dump_ops_in_flight(f); });
       EXPECT_NE(now.find("\"num_ops\":0"), std::string::npos) << now;
@@ -152,14 +162,41 @@ TEST_F(NvStoreEvents, OfARealCommit) {
   EXPECT_NE(past.find("\"failed\""), std::string::npos) << past;
 }
 
+// ceph-osd makes its ops then, too, and gives them to the store.
 TEST_F(NvStoreEvents, TrackerOff) {
   op.reset();
-  tracker.set_tracking(false);
+  cct->_conf.set_val_or_die("osd_enable_op_tracker", "false");
+  tracker.set_tracking(false);  // (as ceph-osd does when it hears of the option)
   op = tracker.create_request<Op>(&came);
-  TrackedCommit t{TrackedOpRef(op)};
+  TrackedCommit t{*cct, TrackedOpRef(op)};
+  EXPECT_EQ(t.track(), nullptr);
+  EXPECT_EQ(op->refs(), 1);  // not held
   t.applied();
   t.durable();
   EXPECT_TRUE(op->ours().empty());
+  // On again: the next one is recorded.
+  cct->_conf.set_val_or_die("osd_enable_op_tracker", "true");
+  tracker.set_tracking(true);
+  op = tracker.create_request<Op>(&came);
+  TrackedCommit next{*cct, TrackedOpRef(op)};
+  EXPECT_NE(next.track(), nullptr);
+  // Off while it is under way: it ends as it began.
+  cct->_conf.set_val_or_die("osd_enable_op_tracker", "false");
+  next.applied();
+  next.durable();
+  EXPECT_EQ(op->ours(), (Texts{"queued", "applied", "durable"}));
+}
+
+TEST_F(NvStoreEvents, TagsAndWhenItWasWritten) {
+  TrackedCommit t{*cct, TrackedOpRef(op)};
+  t.applied();
+  t.track()->clones = t.track()->beside_ckpt = true;  // (known only after that)
+  t.track()->written = CommitTrack::Clock::now() - 100ms;
+  t.durable();
+  EXPECT_EQ(op->ours(), (Texts{"queued", "applied", "written", "clone", "ckpt_running", "durable"}));
+  const double before = op->at("nvstore: durable") - op->at("nvstore: written");
+  EXPECT_GE(before, 0.09);
+  EXPECT_LT(before, 5);
 }
 
 }  // namespace

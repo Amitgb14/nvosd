@@ -190,8 +190,12 @@ reactor thread, with no locks.
   store adds its part as events (`src/nvstore/op_events.h`): `nvstore: queued`,
   what the commit waited for and how long (`log_wait`, `space_wait`,
   `memory_wait`, `turn_wait`, `index_miss`: DESIGN, "The slowest writes"),
-  `applied` and `durable`. `ceph tell osd.N dump_historic_ops` and the like,
-  and `ceph daemon osd.N ...`, are `ceph-osd`'s own and show them.
+  `clone`, `ckpt_running`, `applied`, `written` and `durable`. `ceph tell osd.N
+  dump_historic_ops` and the like, and `ceph daemon osd.N ...`, are
+  `ceph-osd`'s own and show them. A wait is said once it is over: of a write
+  that hangs in the store, `dump_ops_in_flight` shows `nvstore: queued` last,
+  and not what it waits for (nvosd-osd does show it). With
+  `osd_enable_op_tracker` off the store records nothing.
 
 This handoff is where A loses nvosd-osd's small-I/O advantage: Ceph's own
 op queue plus a cross-thread hop to the store. Measure it in step 5.

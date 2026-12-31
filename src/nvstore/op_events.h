@@ -4,15 +4,23 @@
 //   nvstore: queued       ceph-osd's thread hands it to the store's; after it, what it waited for, if anything:
 //   nvstore: log_wait, 12.345 ms in 2 waits      (or another of CommitTrack::name())
 //   nvstore: applied      reads see it
+//   nvstore: written      its log record and data are on the disk, but maybe not flushed
+//   nvstore: clone        it clones or renames objects
+//   nvstore: ckpt_running a checkpoint ran when it was applied
 //   nvstore: durable      before ceph-osd hears of it
+//
+// All but `queued` are said when they are over: of an op that hangs in the store, dump_ops_in_flight shows no wait.
+// Nothing is done with osd_enable_op_tracker off: ceph-osd gives an op then, too.
 #pragma once
 
 #include <array>
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "common/TrackedOp.h"
+#include "common/ceph_context.h"
 #include "store/commit_track.h"
 
 namespace nvosd {
@@ -21,12 +29,13 @@ namespace nvosd {
 class TrackedCommit {
  public:
   using Track = store::CommitTrack;
-  explicit TrackedCommit(TrackedOpRef op) : op_(std::move(op)) {
-    if (!op_) return;
+  TrackedCommit(const CephContext& cct, TrackedOpRef op) {
+    if (!op || !cct._conf->osd_enable_op_tracker) return;  // (a plain value: no lookup)
+    op_ = std::move(op);
     track_ = std::make_shared<Track>();
     op_->mark_event("nvstore: queued");
   }
-  // For Txn::track. Null without an op.
+  // For Txn::track. Null if nothing is recorded.
   const std::shared_ptr<Track>& track() const { return track_; }
   void applied() {
     if (!op_) return;
@@ -35,7 +44,15 @@ class TrackedCommit {
     op_->mark_event("nvstore: applied");
   }
   // It has ended: the op is let go.
-  void durable() { end("nvstore: durable"); }
+  void durable() {
+    if (!op_) return;
+    if (track_->written != Track::Time{})
+      op_->mark_event("nvstore: written", ceph_clock_now() - utime_t(Track::Clock::now() - track_->written));
+    // (The store knows these only after it has said that it is applied.)
+    if (track_->clones) op_->mark_event("nvstore: clone");
+    if (track_->beside_ckpt) op_->mark_event("nvstore: ckpt_running");
+    end("nvstore: durable");
+  }
   void failed() { end("nvstore: failed"); }
 
  private:

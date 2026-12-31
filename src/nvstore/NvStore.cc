@@ -976,7 +976,7 @@ int NvStore::queue_transactions(CollectionHandle& ch, std::vector<Transaction>& 
     w->cv.notify_all();
   };
   txn->on_applied = [signal] { signal(0); };
-  auto tracked = std::make_shared<nvosd::TrackedCommit>(std::move(op));
+  auto tracked = std::make_shared<nvosd::TrackedCommit>(*cct, std::move(op));
   txn->track = tracked->track();
   ceph::ref_t<Collection> cref(c);
   s.reactor->post([this, &s, txn = std::move(txn), cref, seq, on_commit, signal, tracked]() mutable {
