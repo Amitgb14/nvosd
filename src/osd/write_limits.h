@@ -42,9 +42,9 @@ inline uint64_t log_trim(uint64_t entries, uint64_t target, uint64_t trim_min, u
   return std::min(n, kMaxLogTrim);
 }
 
-// The longest message that is read from a client, all of it: osd_max_write_size is
-// looked at once it is here, and answered with an error; this is before there is memory
-// for it, and closes the connection. One message is to take no more than what it counts
+// The longest message that is kept from a client, all of it: osd_max_write_size is
+// looked at once it is here; this is before there is memory for it, and an op's data is
+// thrown away as it comes (net::too_long()). Both are answered with EMSGSIZE. One message is to take no more than what it counts
 // for, half of the cap (net::ClientBudget); but a write that is allowed always gets here,
 // with what the message has besides its data. Where the two contradict each other (a cap
 // below 212 MiB, with the usual osd_max_write_size), the write wins, and counts for less
