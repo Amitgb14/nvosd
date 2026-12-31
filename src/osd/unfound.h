@@ -208,14 +208,21 @@ inline std::set<pg_shard_t> not_backfilled(const hobject_t& oid, pg_shard_t me,
 // Which of those were asked, in an interval of the PG.
 class LateAsked {
  public:
-  void asked(const hobject_t& oid, pg_shard_t s) { asked_[oid].insert(s); }
-  void recovered(const hobject_t& oid) { asked_.erase(oid); }
-  void clear() { asked_.clear(); }
+  // It is being asked, and then: it has no copy for us. That counts only if it was not down
+  // in between: its answer can come after the map that says so (#163).
+  void asking(const hobject_t& oid, pg_shard_t s) { asking_[oid].insert(s); }
+  void asked(const hobject_t& oid, pg_shard_t s) {
+    const auto a = asking_.find(oid);
+    if (a != asking_.end() && a->second.erase(s)) asked_[oid].insert(s);
+  }
+  void recovered(const hobject_t& oid) { asked_.erase(oid), asking_.erase(oid); }
+  void clear() { asked_.clear(), asking_.clear(); }
   // down(osd): one that went down can have its copies again when it is back. (Not by
   // peer_info: PeeringState has removed it from there before it tells us.)
   template <class Down>
   void forget(Down down) {
-    for (auto& [oid, a] : asked_) std::erase_if(a, [&](const pg_shard_t& s) { return down(s.osd); });
+    for (auto* of : {&asked_, &asking_})
+      for (auto& [oid, a] : *of) std::erase_if(a, [&](const pg_shard_t& s) { return down(s.osd); });
   }
   std::set<pg_shard_t> left(const hobject_t& oid, std::set<pg_shard_t> of) const {
     if (const auto a = asked_.find(oid); a != asked_.end())
@@ -224,7 +231,7 @@ class LateAsked {
   }
 
  private:
-  std::map<hobject_t, std::set<pg_shard_t>> asked_;
+  std::map<hobject_t, std::set<pg_shard_t>> asked_, asking_;
 };
 
 // Whether a copy that says nothing of itself but its attributes is the one at

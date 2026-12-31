@@ -1364,6 +1364,7 @@ STUB
   cat >"$ST/bin/rbd" <<'STUB'
 #!/bin/bash
 # An image or a snapshot is a file: what was imported, and a line for each different write.
+# (What was imported need not end in a newline: the first write may stand in its last line.)
 # ST/lost: writes are acknowledged and lost.
 f() { echo "$ST/img/${1//\//_}"; }
 a=(); for x in "$@"; do [[ $x == --rbd-cache=* ]] || a+=("$x"); done
@@ -1375,7 +1376,7 @@ case "$1 $2" in
   "export "*) cat "$(f "$2")" ;;
   "bench "*)
     [[ $* == *"--io-type write"* ]] && echo "$(<"$ST/clock") $l" >>"$ST/writes"
-    [[ $* != *"--io-type write"* || -f $ST/lost ]] || grep -aqx "write $(<"$ST/clock")" "$l" || echo "write $(<"$ST/clock")" >>"$l" ;;
+    [[ $* != *"--io-type write"* || -f $ST/lost ]] || grep -aq "write $(<"$ST/clock")$" "$l" || echo "write $(<"$ST/clock")" >>"$l" ;;
   "diff "*) printf 'Offset Length Type\n0 4096 data\n' ;;
   "snap create") cp "${l%@*}" "$l" ;;
   "snap rollback") cp "$l" "${l%@*}" ;;

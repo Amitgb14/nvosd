@@ -159,6 +159,12 @@ struct OsdTest {
       return false;
     });
   }
+  static std::set<pg_shard_t> late(const PG& pg, const hobject_t& oid) { return pg.late_sources(oid); }
+  // As mark_unfound_lost delete, once it has found that the object is unfound.
+  static void give_up(PG& pg, const hobject_t& oid, eversion_t at) {
+    pg.submit_lost(lost_entries(false, {{oid, at}}, pg.ps_.get_info().last_update, pg.get_osdmap_epoch(), utime_t(),
+                                [](const hobject_t&) { return eversion_t(); }));
+  }
   static bool stores_our_maps(Osd& o) { return o.builder_.checking(); }
   static void message(Osd& o, std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
     o.handle_message(std::move(c), std::move(m));
@@ -3288,6 +3294,107 @@ TEST_F(TurnsTest, NoneInThePgWhoseLogWaits) {
   });
 }
 
+// osd.1 lost objects that its log has, and osd.2, which came back too late, is asked. It has none
+// either, and goes down as it answers: the answer and the map are there before the try goes on. It
+// is asked again when it is back, as its copy may be good then (#163).
+TEST_F(TurnsTest, AnOsdThatWasDownAsItAnsweredIsAskedAgain) {
+  run([&]() -> rt::Task<void> {
+    both_ours(spg_t(pg_t(1, pg.pool())));
+    co_await peer(pg, 3);
+    EXPECT_TRUE(co_await until([&] { return active(pg); })) << state();
+    auto o = [&](int i) { return logged(at[pg], i, pg); };
+    auto comes = [&] {  // osd.2: a backfill of it had only begun
+      pg_info_t info(pg);
+      info.history = history(now());
+      info.last_update = eversion_t(1, 1);
+      info.set_last_backfill(hobject_t());
+      const pg_notify_t n(shard_id_t::NO_SHARD, shard_id_t::NO_SHARD, now(), now(), info, PastIntervals(), PG_FEATURE_CLASSIC_ALL);
+      OsdTest::event(*osd, pg, std::make_shared<PGPeeringEvent>(now(), now(), MNotifyRec(pg, pg_shard_t(2), n, CEPH_FEATURES_ALL)));
+    };
+    auto has_none = [&](int from, int i) {
+      PG* p = osd->find_pg(pg);
+      auto m = ceph::make_message<MOSDPGPush>();
+      m->from = pg_shard_t(from);
+      m->pgid = pg;
+      m->map_epoch = now();
+      m->min_epoch = p->ps().get_last_peering_reset();
+      PushOp none;
+      none.soid = o(i);
+      none.attrset[kAbsentAttr].append("1");
+      m->pushes.push_back(none);
+      p->handle_push(m);
+    };
+    auto down = [&] { change_and_apply({0, 1}, 0, [&](OSDMap::Incremental& i) { i.new_state[2] = CEPH_OSD_UP; }); };
+    auto back = [&] { change_and_apply({0, 1}, 0, [&](OSDMap::Incremental& i) { up(i, 2); }); };
+    const std::set<pg_shard_t> two{pg_shard_t(2)};
+    comes();
+    enum { kStays, kAnswerFirst, kMapFirst };
+    for (int how : {kStays, kAnswerFirst, kMapFirst}) {
+      const int i = 1 + how;
+      ask(pg, i, i);
+      EXPECT_TRUE(co_await until([&] { return OsdTest::recovers(*osd->find_pg(pg), o(i)); }));
+      has_none(1, i);
+      EXPECT_TRUE(co_await until([&] { return OsdTest::late(*osd->find_pg(pg), o(i)) == two; })) << how;
+      co_await r.sleep_for(20ms);  // (it is asked)
+      if (how == kMapFirst) down();
+      has_none(2, i);
+      if (how == kAnswerFirst) down();
+      EXPECT_TRUE(co_await until([&] { return !OsdTest::recovers(*osd->find_pg(pg), o(i)); })) << how;
+      if (how != kStays) back(), comes();
+      co_await r.sleep_for(20ms);
+      EXPECT_EQ(OsdTest::late(*osd->find_pg(pg), o(i)), how == kStays ? std::set<pg_shard_t>() : two) << how;
+    }
+    change_and_apply({1}, 1);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::tries(*osd) == 0; }));
+    conn.reset();
+  });
+}
+
+// osd.1's copy comes when the object is given up already, at a newer version: it is not stored, nor
+// does the object count as recovered (#163). One that comes in time is.
+TEST_F(TurnsTest, ACopyOfAVersionThatIsGivenUpIsNotStored) {
+  run([&]() -> rt::Task<void> {
+    both_ours(spg_t(pg_t(1, pg.pool())));
+    co_await peer(pg, 2);
+    EXPECT_TRUE(co_await until([&] { return active(pg); })) << state();
+    ask(pg, 1, 2);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::tries(*osd) == 2; })) << OsdTest::tries(*osd);
+    PG* p = osd->find_pg(pg);
+    if (!p || !active(pg)) co_return;
+    auto missing = [&](int i) { return p->ps().get_pg_log().get_missing().is_missing(logged(at[pg], i, pg)); };
+    auto there = [&](int i) { return osd->store().lookup(ghobject_t(logged(at[pg], i, pg))) != nullptr; };
+    auto answer = [&](int i) {
+      auto m = ceph::make_message<MOSDPGPush>();
+      m->from = pg_shard_t(1);
+      m->pgid = pg;
+      m->map_epoch = now();
+      m->min_epoch = p->ps().get_last_peering_reset();
+      PushOp o;
+      o.soid = logged(at[pg], i, pg);
+      o.version = eversion_t(at[pg], i);
+      o.data.append(std::string(4096, 'c'));
+      o.data_included.insert(0, 4096);
+      o.attrset[kMtimeAttr] = encode_mtime(utime_t(), o.version);
+      m->pushes.push_back(o);
+      p->handle_push(m);
+    };
+    EXPECT_TRUE(missing(1) && missing(2));
+    OsdTest::give_up(*p, logged(at[pg], 1, pg), eversion_t(at[pg], 1));
+    answer(1);
+    answer(2);
+    EXPECT_TRUE(co_await until([&] { return there(2) && !missing(2); }));
+    co_await r.sleep_for(100ms);
+    EXPECT_FALSE(there(1));
+    // Nobody misses it any more, so the try has ended. (What osd.1 said it misses has no deletes
+    // here, else it would be asked for one.)
+    EXPECT_FALSE(missing(1));
+    EXPECT_FALSE(OsdTest::recovers(*p, logged(at[pg], 1, pg)));
+    change_and_apply({1}, 1);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::tries(*osd) == 0; }));
+    conn.reset();
+  });
+}
+
 // ---- objects that go back to an older copy, while the monitors are asked which of its snapshots
 // are gone (#162)
 
@@ -3346,11 +3453,13 @@ class RevertTest : public TurnsTest {
     ceph::bufferlist bl;
     ss.encode(bl);
     t.setattr(c, head, kSnapsetAttr, bl);
-    PG::WriteInfo w;
+    co_await osd->store().warm(named(name));
+    const auto on = osd->store().lookup(head);
+    PG::WriteInfo w = before_write(on);
     w.exists = !whiteout;
     w.stored = whiteout;
     w.new_size = w.exists ? data.length() : 0;
-    w.clones = snaps.size();
+    w.clones = int64_t(snaps.size()) - (on ? int64_t(snapset_of(on->xattrs).clones.size()) : 0);
     const store::Need need = store::need_at_most(t);
     eversion_t v;
     version_t uv = 0;
@@ -3675,6 +3784,64 @@ TEST_F(RevertTest, AWhiteoutThatWasLeftGoesWithTheNextTrim) {
     EXPECT_TRUE(co_await until([&] { return !there("left"); }, 5s));
     EXPECT_TRUE(there("stays") && there("usual"));
     EXPECT_EQ(clones("stays"), kOne);
+  });
+}
+
+// Nor need another snapshot be removed: a scrub finds it, too. Not one that has a clone again by the
+// time that its turn comes.
+TEST_F(RevertTest, AWhiteoutThatWasLeftGoesAfterAScrub) {
+  run([&]() -> rt::Task<void> {
+    co_await alone();
+    co_await put("a-left", {}, true);
+    co_await put("b-again", {}, true);
+    co_await put("z-left", {}, true);
+    co_await put("stays", {kKept}, true);
+    co_await put("usual", {});
+    for (auto name : {"damaged", "says nothing"}) {  // (nobody knows of their clones)
+      co_await put(name, {kKept}, true);
+      const coll_t c(pg);
+      ObjectStore::Transaction t;
+      ceph::bufferlist bad;
+      bad.append("bad");
+      if (name == std::string("damaged")) t.setattr(c, ghobject_t(named(name)), kSnapsetAttr, bad);
+      else t.rmattr(c, ghobject_t(named(name)), kSnapsetAttr);
+      osd->queue_transaction(*osd->find_pg(pg), std::move(t));
+    }
+    OsdTest::take_object(*osd, named("b-again"));
+    PG* p = osd->find_pg(pg);
+    p->start_scrub(ScrubTurn{}, ceph_clock_now());
+    EXPECT_TRUE(co_await until([&] { return !there("a-left"); }));
+    EXPECT_TRUE(there("b-again") && there("z-left"));
+    const auto& last = p->ps().get_pg_log().get_log().log.back();
+    EXPECT_TRUE(last.is_delete() && last.soid == named("a-left")) << last;
+    co_await put("b-again", {kKept}, true);
+    OsdTest::free_object(*osd, named("b-again"));
+    EXPECT_TRUE(co_await until([&] { return !there("z-left"); }));
+    EXPECT_TRUE(there("b-again") && there("stays") && there("usual"));
+    EXPECT_EQ(clones("b-again"), kOne);
+    EXPECT_TRUE(there("damaged") && there("says nothing"));
+    EXPECT_EQ(p->ps().get_info().stats.stats.sum.num_whiteouts, 4);
+  });
+}
+
+// Our own copy has no clones: it goes back while the monitors are silent, whatever others wait for.
+TEST_F(RevertTest, OursWithoutClonesNeedsNoAnswer) {
+  run([&]() -> rt::Task<void> {
+    co_await alone();
+    co_await put("plain", {});
+    co_await put("own", {kGone, kKept});
+    co_await given_up();
+    clients_wait_for("plain");
+    EXPECT_TRUE(co_await until([&] { return !missing("plain"); }));
+    EXPECT_TRUE(asked.empty());
+    EXPECT_TRUE(there("plain"));
+    clients_wait_for("own");
+    EXPECT_TRUE(co_await until([&] { return !asked.empty(); }));
+    EXPECT_TRUE(missing("own"));
+    answer({kGone});
+    EXPECT_TRUE(co_await until([&] { return !missing("own"); }));
+    EXPECT_EQ(clones("own"), kOne);
+    co_await end();
   });
 }
 

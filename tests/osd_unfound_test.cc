@@ -437,6 +437,8 @@ TEST(LateOsd, AskedAgainAfterItWasDown) {
   const std::set<pg_shard_t> all{A, B};
   LateAsked l;
   EXPECT_EQ(l.left(o, all), all);
+  l.asking(o, A), l.asking(o, B), l.asking(p, B);
+  EXPECT_EQ(l.left(o, all), all);  // no answer yet
   l.asked(o, A), l.asked(o, B), l.asked(p, B);
   EXPECT_TRUE(l.left(o, all).empty());
   EXPECT_EQ(l.left(p, all), std::set<pg_shard_t>({A}));
@@ -448,6 +450,29 @@ TEST(LateOsd, AskedAgainAfterItWasDown) {
   EXPECT_EQ(l.left(o, all), all);
   l.clear();
   EXPECT_EQ(l.left(p, all), all);
+}
+// Its answer and the map in which it is down come in one round, in either order (#163).
+TEST(LateOsd, DownJustAsItAnswers) {
+  const auto o = obj("a"), p = obj("b");
+  const std::set<pg_shard_t> all{A, B};
+  const auto a_down = [](int osd) { return osd == A.osd; };
+  LateAsked l;
+  for (bool map_first : {true, false}) {
+    l.asking(o, A), l.asking(o, B), l.asking(p, A);
+    if (map_first) l.forget(a_down);
+    l.asked(o, A), l.asked(o, B);
+    if (!map_first) l.forget(a_down);
+    EXPECT_EQ(l.left(o, all), std::set<pg_shard_t>{A}) << map_first;
+    l.asked(p, A);  // the question from before
+    EXPECT_EQ(l.left(p, all), all) << map_first;
+    l.asking(o, A), l.asked(o, A);  // it is back, and has no copy
+    EXPECT_TRUE(l.left(o, all).empty()) << map_first;
+    l.recovered(o), l.recovered(p);
+  }
+  // Nor does an answer from before the object was recovered, or of another interval.
+  l.asking(o, A), l.recovered(o), l.asked(o, A);
+  l.asking(o, B), l.clear(), l.asked(o, B);
+  EXPECT_EQ(l.left(o, all), all);
 }
 TEST(LateOsd, OnlyTheRightVersionIsTaken) {
   const auto want = at(6, 30);

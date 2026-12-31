@@ -341,8 +341,9 @@ class Osd {
   // A missing object can be tried again: at once, if somebody waits for it.
   void recover_if_waited_for(spg_t pgid, const hobject_t& oid);
   // The object, which no OSD of the PG misses, is a whiteout without clones: a logged delete.
-  // (If we stop before that, the next trim of the PG does it.)
+  // (If we stop before that, the next scrub or trim of the PG does it.)
   rt::Task<void> remove_whiteout(spg_t pgid, hobject_t oid);
+  rt::Task<void> remove_whiteouts(spg_t pgid, std::vector<hobject_t> oids);  // one after another
   void pg_interval_change(spg_t pgid);
   // The PG's map has new blocklist entries: their watches go.
   void drop_blocklisted_watchers(const PG& pg);
