@@ -234,6 +234,7 @@ rt::Task<void> PG::scrub_loop(ScrubTurn turn) {
   // As Ceph's scrub: older builds counted no clones, and nobody knows how large the
   // objects were that mark_unfound_lost gave up.
   scrub_counts_.emplace();
+  std::vector<hobject_t> nothing_left;  // whiteouts without clones: a revert that was cut off left them
   for (hobject_t start = pg_begin; start < pg_end;) {
     // Given up, not paused, as in ceph-osd: it is still due, and begins anew later.
     if (!asked && !may_scrub_now(deep)) {
@@ -313,6 +314,9 @@ rt::Task<void> PG::scrub_loop(ScrubTurn turn) {
         scrub_counts_->add(o, so.size, so.attrs.count(kWhiteoutAttr), snapset_of(so.attrs));
         if (deep) scrub_counts_->add_omap(so.object_omap_keys, so.object_omap_bytes);
       }
+      if (good && o.is_head() && is_empty_whiteout(maps[auth].objects[o].attrs) &&
+          std::all_of(sigs.begin(), sigs.end(), [&](auto& x) { return x.second == sigs[auth]; }))
+        nothing_left.push_back(o);
       for (auto& [s, sig] : sigs) {
         if (good && sig == sigs[auth]) continue;
         bool deep_only = sig.read_error ||
@@ -395,6 +399,7 @@ rt::Task<void> PG::scrub_loop(ScrubTurn turn) {
   finish(true);
   co_await commit(std::move(t));
   if (!*alive) co_return;
+  if (!nothing_left.empty()) rt::spawn(osd->remove_whiteouts(pgid_, std::move(nothing_left)));
   publish_stats_to_osd();
   std::cerr << "pg " << pgid_ << (deep ? " deep-scrub" : " scrub") << (repair ? " (repair)" : "")
             << ": " << objects << " objects, " << errors << " errors"

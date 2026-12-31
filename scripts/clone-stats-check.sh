@@ -13,6 +13,7 @@
 #              only what clients see is counted, whatever clones come and go; the scrub counts all
 #   scripts/clone-stats-check.sh [OLD_NVOSD_OSD]
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 OLD=${1:-}
 [[ -z $OLD || -x $OLD ]] || { sed -n '2,16p' "$0"; exit 2; }
@@ -25,9 +26,14 @@ ok() { echo "ok   $*"; }
 read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
 [[ ${#OSDS[@]} == 3 ]] || fail "need exactly 3 nvosd OSDs (found: ${OSDS[*]:-none})"
 alive() { kill -0 "$(cat "build/osd$1.pid" 2>/dev/null)" 2>/dev/null; }
-# (Short PG logs: for the backfill. No scrub but those asked for.)
-start() { scripts/test-cluster.sh nvosd-start "$1" --osd-heartbeat-interval 1 --osd-heartbeat-grace 6 \
-    --osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1 >/dev/null || fail "osd.$1 did not start"; }
+# (Short PG logs: for the backfill. So nothing is kept in them for clients that send again; older builds do not know
+# that option, nor do it. No scrub but those asked for.)
+start() {
+  local short=(--osd-min-pg-log-entries 20 --osd-max-pg-log-entries 20 --osd-pg-log-trim-min 1)
+  [[ ${NVOSD_OSD:-} ]] || short+=(--resent-log-entries 0)
+  scripts/test-cluster.sh nvosd-start "$1" --osd-heartbeat-interval 1 --osd-heartbeat-grace 6 "${short[@]}" >/dev/null ||
+    fail "osd.$1 did not start"
+}
 stop() { scripts/test-cluster.sh nvosd-stop "$1" >/dev/null; }
 clean_up() {
   unset NVOSD_OSD
@@ -181,6 +187,7 @@ if [[ $OLD ]]; then
   for o in "${OSDS[@]}"; do
     stop "$o"
     build/nvosd/tools/store/nvosd-store "build/cluster/osd/$o/block" maps-to-old-form >/dev/null 2>&1 || true
+    build/nvosd/tools/store/nvosd-store "build/cluster/osd/$o/block" to-format-8 >/dev/null || fail "osd.$o: to-format-8"  # (last)
     start "$o"
   done
   make_pool
