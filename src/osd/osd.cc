@@ -872,6 +872,7 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
   up_epoch_ = st.up_epoch;
   trim_lower_bound_ = st.trim_lower_bound;
   std::map<spg_t, PeeringCtx> ctxs;
+  maps_come_ = true;
   const uint32_t quiet = map_ ? map_->get_flags() & kQuietFlags : 0;
   for (auto& next : maps) {
     const epoch_t prev = map_ ? map_->get_epoch() : 0;
@@ -900,8 +901,13 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
   // another OSD's now: no PG is here to drop them, as pg_interval_change() does.
   std::erase_if(held_, [&](auto& h) {
     spg_t spg;
-    return !find_pg(h.first) && !is_primary_of(h.first.pgid, &spg);
+    if (find_pg(h.first) || is_primary_of(h.first.pgid, &spg)) return false;
+    tell_held_of_map(h.second);
+    return true;
   });
+  // Once for all these maps: in the loop above map_ was not the newest yet.
+  maps_come_ = false;
+  for (auto& [c, sent] : std::exchange(behind_, {})) share_maps(c, sent);
   // Whatever waited for these maps.
   epoch_t now = map_->get_epoch();
   std::vector<std::function<void()>> ready;
@@ -2102,7 +2108,7 @@ void Osd::remove_pg(spg_t pgid) {
     if (pgs_.erase(pgid)) --sh_.total_pgs;
     // If we are its primary again by now, the clients' ops wait for the new PG.
     if (!map_ || !map_->have_pg_pool(pgid.pool()) || map_->get_pg_acting_primary(pgid.pgid) != cfg_.whoami)
-      held_.erase(pgid);
+      if (auto held = held_.extract(pgid)) tell_held_of_map(held.mapped());
     dropped_.erase(pgid);
     promises_.drop(pgid);
     std::cerr << "pg " + stringify(pgid) + ": our copy is removed\n";
@@ -2123,27 +2129,41 @@ WatchRegistry::InPg objects_of(const PG& pg) {
 // A new interval. Still primary: the ops waiting on the PG stay queued
 // until it is active again (clients resend only when the primary changes).
 // No longer primary: they are dropped, and their clients resend.
+// (A PG that create_pg() makes is not here yet, and goes through maps that we have had for a while:
+// the newest counts for its ops. Those from before we were its primary are dropped when they are to run.)
 void Osd::pg_interval_change(spg_t pgid) {
   promises_.drop(pgid);  // what is sent by it from now on is of the old interval, and not taken
   release_backoffs_soon(pgid);
   PG* pg = find_pg(pgid);
-  if (pg && pg->ps().is_primary()) {
+  spg_t ours;
+  if (pg ? pg->ps().is_primary() : is_primary_of(pgid.pgid, &ours) && ours == pgid) {
     if (auto it = held_.find(pgid); it != held_.end()) it->second.interval_change();
-    if (auto it = dropped_.find(pgid); it != dropped_.end()) {
+    if (auto it = dropped_.find(pgid); pg && it != dropped_.end()) {
       it->second.keep(objects_of(*pg));
       if (it->second.empty()) dropped_.erase(it);
     }
     return;
   }
-  if (trace_ops)
-    if (auto it = held_.find(pgid); it != held_.end())
-      it->second.for_each([](const HeldOp& h) { OPTRACE(h.op, "dropped: no longer primary"); });
-  if (auto it = held_.find(pgid); it != held_.end()) it->second.clear();
+  if (auto it = held_.find(pgid); it != held_.end()) {
+    tell_held_of_map(it->second);
+    it->second.clear();
+  }
   dropped_.erase(pgid);
   // The clients watch at the new primary. What is left here would hold up
   // notifies, should the PG come back to us.
   if (pg && WatchRegistry::moved_away(pg->ps().get_primary().osd, cfg_.whoami))
     watches_->discard(objects_of(*pg));
+}
+
+// These ops are dropped, as the PG is another OSD's now. Their clients send them there once they
+// have this map. One that waits for its only op sends us nothing more, so dispatch_op() does not tell it.
+void Osd::tell_held_of_map(const HeldOps<hobject_t, HeldOp>& held) {
+  held.for_each([this](const HeldOp& h) {
+    OPTRACE(h.op, "dropped: no longer primary");
+    if (!maps_come_) return share_maps(h.conn, h.op->get_map_epoch());
+    auto& sent = behind_[h.conn];
+    sent = std::max(sent, h.op->get_map_epoch());
+  });
 }
 
 void Osd::drop_blocklisted_watchers(const PG& pg) {
@@ -3021,8 +3041,9 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
   ObjLock* l = co_await lock_obj(oid, !pipelined);
   co_await store_->warm(oid);  // into memory, for the lookups from here on
   pg = find_pg(spg);
-  if (!pg) {
+  if (!pg) {  // removed meanwhile: its client may lack the map that says so
     unlock_obj(oid, l);
+    again();
     co_return;
   }
   // The PG changed while the op waited: from the start again, when it is
@@ -3090,6 +3111,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
       pg = find_pg(spg);
       if (!pg) {
         unlock_obj(oid, l);
+        again();
         co_return;
       }
     }
