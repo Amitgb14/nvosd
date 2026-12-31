@@ -57,7 +57,8 @@ struct Msgr2ConnTest {
 namespace nvosd::osd {
 
 struct OsdTest {
-  static void apply(Osd& o, OSDMapRef m) { o.apply_maps({std::move(m)}, {.up = true, .up_epoch = 1}); }
+  static void apply(Osd& o, OSDMapRef m) { apply(o, std::vector<OSDMapRef>{std::move(m)}); }
+  static void apply(Osd& o, std::vector<OSDMapRef> m) { o.apply_maps(std::move(m), {.up = true, .up_epoch = 1}); }
   static void event(Osd& o, spg_t pg, PGPeeringEventRef e) { o.run_pg_event(pg, std::move(e)); }
   static void remove(Osd& o, spg_t pg, int from, epoch_t e) { o.handle_pg_remove(pg, from, e); }
   static size_t ops_held(Osd& o, spg_t pg) {
@@ -263,11 +264,11 @@ class RemovalTest : public ::testing::Test {
     h.same_interval_since = h.same_up_since = h.same_primary_since = since;
     return h;
   }
-  void create() {
-    OsdTest::event(*osd, pg, std::make_shared<PGPeeringEvent>(
-                                 now(), now(), NullEvt(), true,
-                                 new PGCreateInfo(pg, now(), history(now()), PastIntervals(), false)));
+  PGPeeringEventRef creates() {
+    return std::make_shared<PGPeeringEvent>(now(), now(), NullEvt(), true,
+                                            new PGCreateInfo(pg, now(), history(now()), PastIntervals(), false));
   }
+  void create() { OsdTest::event(*osd, pg, creates()); }
   // osd.from has a copy of the PG, and says so.
   PGPeeringEventRef notify(int from, bool creates = false) {
     pg_info_t info(pg);
@@ -279,6 +280,12 @@ class RemovalTest : public ::testing::Test {
     return std::make_shared<PGPeeringEvent>(
         now(), now(), MNotifyRec(pg, pg_shard_t(from), n, CEPH_FEATURES_ALL), true,
         creates ? new PGCreateInfo(pg, now(), history(now()), PastIntervals(), false) : nullptr);
+  }
+  // It was asked, and has none.
+  PGPeeringEventRef has_none(int from) {
+    pg_notify_t n(shard_id_t::NO_SHARD, shard_id_t::NO_SHARD, now(), now(), pg_info_t(pg), PastIntervals(),
+                  PG_FEATURE_CLASSIC_ALL);
+    return std::make_shared<PGPeeringEvent>(now(), now(), MNotifyRec(pg, pg_shard_t(from), n, CEPH_FEATURES_ALL), true, nullptr);
   }
   PGPeeringEventRef query(int from) {
     return std::make_shared<PGPeeringEvent>(
@@ -1181,6 +1188,96 @@ TEST_F(ResentTest, DroppedWhileItWaitsForThePg) {
     EXPECT_EQ(OsdTest::ops_held(*osd, pg), 0u);
     co_await wait_active();
     co_await others_write_and_it_comes(c, d);
+  });
+}
+// Ops that wait for a PG of ours, which peers, when it goes to another OSD, or its pool is deleted: nobody
+// answers them here, and a client that waits for its only op sends nothing more. So it is sent the map.
+class MovedPgTest : public ResentTest, public ::testing::WithParamInterface<bool> {};
+INSTANTIATE_TEST_SUITE_P(PoolDeleted, MovedPgTest, ::testing::Bool());
+TEST_P(MovedPgTest, ClientsOfHeldOpsGetTheMap) {
+  run([&]() -> rt::Task<void> {
+    co_await begin();
+    auto c = client(), d = client(), gone = client(), idle = client();
+    change_and_apply({0}, 0, [&](OSDMap::Incremental& i) { resize(i); });
+    for (int i = 1; i <= 3; ++i) OsdTest::op(*osd, c, append(i));
+    OsdTest::op(*osd, d, append(1, "p", 8));
+    OsdTest::op(*osd, gone, append(1, "q", 9));
+    gone->close();
+    EXPECT_EQ(OsdTest::ops_held(*osd, pg), 5u);
+    for (auto& x : {c, d, idle}) EXPECT_EQ(x->map_sent, 0u);
+    if (GetParam()) change_and_apply({}, 0, [&](OSDMap::Incremental& i) { i.old_pools.insert(pg.pool()); });
+    else change_and_apply({1}, 1);
+    EXPECT_EQ(OsdTest::ops_held(*osd, pg), 0u);
+    for (auto& x : {c, d}) EXPECT_EQ(x->map_sent, now());
+    EXPECT_EQ(idle->map_sent, 0u);  // (it asked for nothing)
+  });
+}
+// The PG is made from a map before the newest, and has a new interval on the way there. We are its
+// primary all the time, so the clients do not send their ops again: they run.
+TEST_F(ResentTest, HeldOpsOfAPgMadeFromAnOlderMap) {
+  run([&]() -> rt::Task<void> {
+    change_and_apply({0}, 0);
+    auto c = client(), d = client();
+    const auto makes_it = creates();
+    OsdTest::op(*osd, c, append(1));
+    change_and_apply({0}, 0, [&](OSDMap::Incremental& i) { resize(i); });
+    OsdTest::op(*osd, c, append(2));
+    OsdTest::op(*osd, d, append(1, "p", 8));
+    EXPECT_EQ(OsdTest::ops_held(*osd, pg), 3u);
+    EXPECT_EQ(osd->find_pg(pg), nullptr);
+    OsdTest::event(*osd, pg, makes_it);
+    EXPECT_TRUE(co_await until([&] { return osd->stats().ops == 3; }))
+        << state() << ", " << osd->stats().ops << " ran, held " << OsdTest::ops_held(*osd, pg);
+    EXPECT_EQ(size(), 2u);
+    EXPECT_EQ(size("p"), 1u);
+    EXPECT_EQ(OsdTest::ops_held(*osd, pg), 0u);
+  });
+}
+// It was another OSD's on the way there: the op from before that does not run, and its client sends
+// it again, with the map that it gets. One from after it runs.
+TEST_F(ResentTest, HeldOpsOfAPgThatWentAndCameBackBeforeItWasMade) {
+  run([&]() -> rt::Task<void> {
+    change_and_apply({0}, 0);
+    auto c = client(), d = client();
+    const auto makes_it = creates();
+    OsdTest::op(*osd, c, append(1));
+    std::vector<OSDMapRef> both;
+    change({1}, 1);
+    both.push_back(map);
+    change({0}, 0);
+    both.push_back(map);
+    OsdTest::apply(*osd, both);
+    OsdTest::op(*osd, d, append(1, "p", 8));
+    EXPECT_EQ(OsdTest::ops_held(*osd, pg), 2u);
+    OsdTest::event(*osd, pg, makes_it);
+    EXPECT_EQ(OsdTest::ops_held(*osd, pg), 2u);
+    OsdTest::event(*osd, pg, has_none(1));  // (it can have writes from the time when it was its)
+    EXPECT_TRUE(co_await until([&] { return osd->stats().ops == 1; })) << state();
+    co_await r.sleep_for(5ms);
+    EXPECT_EQ(osd->stats().ops, 1u);
+    EXPECT_EQ(size(), 0u);
+    EXPECT_EQ(size("p"), 1u);
+    EXPECT_EQ(OsdTest::ops_held(*osd, pg), 0u);
+    EXPECT_EQ(c->map_sent, now());
+  });
+}
+// An op waits for its object, behind one that hangs, while the PG moves and our copy is removed.
+TEST_F(ResentTest, TheClientOfAnOpWhosePgIsGoneAsItWakesGetsTheMap) {
+  run([&]() -> rt::Task<void> {
+    co_await begin();
+    auto c = client();
+    OsdTest::take_object(*osd, object());
+    OsdTest::op(*osd, c, append(1));
+    co_await r.sleep_for(5ms);
+    change_and_apply({1}, 1);
+    OsdTest::remove(*osd, pg, 1, now());
+    EXPECT_TRUE(co_await until([&] { return !osd->find_pg(pg); }));
+    EXPECT_EQ(c->map_sent, 0u);
+    OsdTest::free_object(*osd, object());
+    EXPECT_TRUE(co_await until([&] { return OsdTest::is_free(*osd, object()); }));
+    EXPECT_EQ(c->map_sent, now());
+    EXPECT_EQ(osd->stats().ops, 0u);
+    EXPECT_EQ(OsdTest::ops_held(*osd, pg), 0u);
   });
 }
 // Its client was told before: it had sent it already.
@@ -2103,6 +2200,7 @@ TEST_F(RemovalTest, HeldOpsOfAPgThatWentAgain) {
       co_await erased();
       EXPECT_EQ(osd->find_pg(pg), nullptr);
       EXPECT_EQ(OsdTest::ops_held(*osd, pg), 0u);
+      EXPECT_EQ(a->map_sent, now());  // (it may send nothing more, and hear of it by nothing else)
       EXPECT_EQ(OsdTest::clients_waiting(*osd), 0u);
       EXPECT_EQ(budget.used(), net::ClientBudget::Amount{});
       EXPECT_EQ(osd->stats().ops, 0u);
