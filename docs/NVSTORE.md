@@ -186,6 +186,13 @@ reactor thread, with no locks.
   the order queued. One collection is on one shard, and a reactor runs
   its queue in order, so this holds.
 
+- **Slow ops**: `ceph-osd` hands `queue_transactions` its tracked op, and the
+  store adds its part as events (`src/nvstore/op_events.h`): `nvstore: queued`,
+  what the commit waited for and how long (`log_wait`, `space_wait`,
+  `memory_wait`, `turn_wait`, `index_miss`: DESIGN, "The slowest writes"),
+  `applied` and `durable`. `ceph tell osd.N dump_historic_ops` and the like,
+  and `ceph daemon osd.N ...`, are `ceph-osd`'s own and show them.
+
 This handoff is where A loses nvosd-osd's small-I/O advantage: Ceph's own
 op queue plus a cross-thread hop to the store. Measure it in step 5.
 
