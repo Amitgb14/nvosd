@@ -36,6 +36,7 @@
 #include "osd/commands.h"
 #include "osd/crush_update.h"
 #include "osd/full_state.h"
+#include "osd/log_name.h"
 #include "osd/objclass.h"
 #include "osd/op_caps.h"
 #include "osd/op_ctx.h"
@@ -2257,7 +2258,7 @@ bool Osd::tell_to_wait(std::shared_ptr<net::Msgr2Conn> c, spg_t pgid, hobject_t 
   const ClientBackoffs::Backoff b = *added;
   c->send(ceph::make_message<MOSDBackoff>(b.pg, epoch(), CEPH_OSD_BACKOFF_OP_BLOCK, b.id, b.begin, b.end));
   ldout(cct_, 5) << c->peer_entity() << " is to wait with its ops for " << pgid
-                 << (b.one() ? " " + b.begin.oid.name : std::string()) << dendl;
+                 << (b.one() ? " " + log_name(b.begin.oid.name) : std::string()) << dendl;
   auto keeps = [&](const net::Msgr2Conn* from, const MOSDOp& o) {
     return from == c.get() && b.contains(o.get_spg(), o.get_hobj().get_head());
   };
@@ -2730,7 +2731,7 @@ void Osd::dispatch_op(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
   if (net::too_long(*op)) {
     if (sh_.say_too_long.due(rt::Clock::now()))
       lderr(cct_) << "refused an op of " << op->get_source() << " (" << c->peer_entity() << ") at " << c->peer_addr()
-                  << " on " << op->get_oid().name.substr(0, 100) << ": " << op->get_data_len()
+                  << " on " << log_name(op->get_oid().name) << ": " << op->get_data_len()
                   << " bytes of data are more than a message may have" << dendl;
     return refuse(-OSD_WRITETOOBIG, "too long");
   }
@@ -2905,7 +2906,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
 
   // Names, and the data in all, before anything is done with them.
   if (int r = WriteLimits(cct_->_conf).check_message(oid, op->get_data_len(), is_write); r < 0) {
-    ldout(cct_, 0) << "refused an op of " << op->get_source() << " on " << oid.oid.name.substr(0, 100)
+    ldout(cct_, 0) << "refused an op of " << op->get_source() << " on " << log_name(oid.oid.name)
                    << " with " << op->get_data_len() << " bytes of data: " << cpp_strerror(r) << dendl;
     reply(r, eversion_t(), 0);
     co_return;
@@ -3341,7 +3342,7 @@ void Osd::log_no_room(PG* pg, const hobject_t& oid, uint64_t need, bool here, bo
   if (!n) return;
   const auto kib = [](uint64_t bytes) { return std::to_string((bytes + 1023) / 1024) + " KiB"; };
   std::ostringstream o;
-  o << "osd." << whoami() << ": no room for a write to " << oid.oid.name.substr(0, 100) << " (pool " << oid.pool
+  o << "osd." << whoami() << ": no room for a write to " << log_name(oid.oid.name) << " (pool " << oid.pool
     << "), which needs " << kib(need) << ": ";
   const auto least = pg && !here ? pg->least_room() : std::nullopt;
   if (least) o << "osd." << least->first.osd << " has room for " << kib(least->second) << " at once from pg " << pg->pgid();

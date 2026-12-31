@@ -417,7 +417,10 @@ rt::Task<bool> Msgr2Conn::read_too_long(ceph::bufferlist& preamble, uint64_t byt
       crcs[kData] = ceph_crc32c(crcs[kData], reinterpret_cast<const unsigned char*>(piece.c_str()), n);
     }
     left -= n;
-    co_await r_->yield();  // (it can be 4 GiB, and all here already)
+    // (It can be 4 GiB, and several clients can send such ops at once. yield() would come back in the same
+    // pass: while any of them has data here, no timer, no disk I/O and no other connection would get its turn.)
+    co_await r_->yield_idle(rt::Clock::duration::zero());
+    if (closed_) throw NetError("connection closed");  // (what was read ahead is still in stream_)
   }
   for (uint32_t left = data; left > 0;) {
     const uint32_t n = std::min(left, kDiscardPiece);

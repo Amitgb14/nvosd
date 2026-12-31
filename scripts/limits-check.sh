@@ -81,9 +81,7 @@ for i in $(seq 40) none; do [[ $(primary_of "beside$i") != "$to" ]] || break; do
 [[ $i != none ]] || fail "no object found whose primary is osd.$to"
 echo 5 >"/proc/$(cat "build/osd$to.pid")/clear_refs"; before=$(hwm "$to") lines=$(said)
 cuts=$(cat build/osd*.log | grep -c "closing the connection: a message of" || true)
-py $POOL toolong 700 "beside$i" & long=$!
-py $POOL op "beside$i" 5 || fail "an op beside a message that is too long"
-wait $long || fail "a message of 700 MiB"
+py $POOL toolong 700 "beside$i" || fail "a message of 700 MiB, or an op beside it"
 after=$(hwm "$to") lines=$(($(said) - lines))
 ((after - before < 300)) || fail "a message of 700 MiB took $((after - before)) MiB of osd.$to's memory"
 ((lines == 1)) || fail "$lines lines about a message that is too long, not 1"

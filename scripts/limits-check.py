@@ -10,7 +10,8 @@
 #   limits-check.py POOL small OBJECT   ... which goes again
 #   limits-check.py POOL op OBJECT [S]  a write and a read of it, done in S seconds (10)
 #   limits-check.py POOL toolong MIB BESIDE   a write of so much, more than a message may have:
-#                                       refused, and the client's next, to BESIDE, is answered
+#                                       refused; the client's next, to BESIDE, is answered,
+#                                       and so are another client's reads of BESIDE meanwhile
 #   limits-check.py POOL fill           many small writes (more than a short PG log keeps)
 import os, struct, sys, time
 import rados
@@ -124,11 +125,31 @@ elif what == "small":
         io.remove_omap_keys(op, ("huge",))
         io.operate_write_op(op, sys.argv[3])
 elif what == "toolong":  # (both go to one OSD, on one connection)
-    done = io.aio_write("toolong", b"d" * (int(sys.argv[3]) * MIB))
+    # Another client reads a small object there, again and again until the long one is answered. The last of
+    # these reads run while the OSD reads the long one: 100 ms are too short for so much.
+    c2 = rados.Rados(conffile="/etc/ceph/ceph.conf", conf={"rados_osd_op_timeout": "30"})
+    c2.connect()
+    io2 = c2.open_ioctx(pool)
+    io2.write_full(sys.argv[4], b"d")
+    reads = []  # (begin, end)
+    data = b"d" * (int(sys.argv[3]) * MIB)
+    done = io.aio_write("toolong", data)
     beside = io.aio_write(sys.argv[4], b"d")
     end = time.time() + 30
-    while time.time() < end and not (done.is_complete() and beside.is_complete()):
-        time.sleep(0.1)
+    while time.time() < end and not done.is_complete():
+        t = time.time()
+        io2.read(sys.argv[4], 1)
+        if not done.is_complete():
+            reads.append((t, time.time()))
+    answered = time.time()
+    while time.time() < end and not beside.is_complete():
+        time.sleep(0.01)
+    late = sum(answered - 0.1 <= t for t, _ in reads)
+    longest = max((e - t for t, e in reads), default=30)
+    ok = late > 0 and longest < 5
+    failed += not ok
+    print("%s another client's reads meanwhile: %d, %d of them in the last 100 ms, the longest %.0f ms"
+          % ("ok  " if ok else "FAIL", len(reads), late, longest * 1000), flush=True)
     for name, op, want in ("a write of %s MiB" % sys.argv[3], done, -EMSGSIZE), ("the client's next one", beside, 0):
         got = op.get_return_value() if op.is_complete() else "no answer in 30 s"
         failed += got != want
