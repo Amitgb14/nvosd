@@ -20,6 +20,8 @@ MIB = 1 << 20
 EFBIG, ENOSPC, ENAMETOOLONG, EMSGSIZE = 27, 28, 36, 90
 pool, what = sys.argv[1:3]
 c = rados.Rados(conffile="/etc/ceph/ceph.conf", conf={"rados_osd_op_timeout": sys.argv[4] if sys.argv[4:] and what not in ("snapwrite", "toolong") else "10" if what == "op" else "60"})
+if what == "toolong":  # (or librados holds back the next op until this one is answered: 100 MiB)
+    c.conf_set("objecter_inflight_op_bytes", str(4 << 30))
 c.connect()
 io = c.open_ioctx(pool)
 failed = 0
@@ -136,6 +138,9 @@ elif what == "toolong":  # (both go to one OSD, on one connection)
     done = io.aio_write("toolong", data)
     beside = io.aio_write(sys.argv[4], b"d")
     end = time.time() + 30
+    if done.is_complete():
+        print("FAIL the client's next op was not sent before the long one was answered", flush=True)
+        failed += 1
     while time.time() < end and not done.is_complete():
         t = time.time()
         io2.read(sys.argv[4], 1)
