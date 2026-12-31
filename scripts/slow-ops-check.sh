@@ -23,6 +23,9 @@ fail() { echo "FAIL $*"; exit 1; }
 ok() { echo "ok   $*"; }
 read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
 [[ ${#OSDS[@]} == 3 ]] || fail "need exactly 3 nvosd OSDs (found: ${OSDS[*]:-none})"
+# The end takes both options away: not a value of somebody else.
+CONF=$(c config dump) || fail "cannot read the options"
+! grep -E 'osd_op_history_slow_op_threshold|osd_enable_op_tracker' <<<"$CONF" || fail "these are set already, and would be lost"
 start() {
   : >"$T/io$1"
   scripts/test-cluster.sh nvosd-start "$1" --inject-hung-io "$T/io$1" >/dev/null || fail "osd.$1 did not start"

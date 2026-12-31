@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# scripts/test-cluster.sh, scripts/m3-check.sh, scripts/m4-check.sh, scripts/full-check.sh waysout, bench/write-cost.sh, bench/write-time.sh,
+# scripts/test-cluster.sh, scripts/m3-check.sh, scripts/m4-check.sh, scripts/full-check.sh waysout, scripts/slow-ops-check.sh,
+# bench/write-cost.sh, bench/write-time.sh,
 # bench/model-load, bench/key-length and some
 # functions of scripts/flags-check.sh and scripts/stray-check.sh against
 # stubs of podman, of the ceph and rados commands, of nvosd-osd and of
@@ -1640,6 +1641,185 @@ t_full_waysout_another_pool_nv30() {
   world; sed -i 's/"nv3": {/"nv30": {"objects": "x", /' "$ST/world"; full_check waysout; expect 0 "a pool nv30, and no nv3"
   ! grep -E "pool (rm|create) nv3" "$ST/calls" || no "removed or made nv3"
   grep -q '"nv30": {"objects": "x"' "$ST/world" || no "nv30 changed: $(cat "$ST/world")"
+}
+
+# ---- slow-ops-check.sh ----
+# Three OSDs with one PG (osd.0 is its primary), in $ST/slow: `podman`, and test-cluster.sh. What an OSD's I/O does is in the
+# file that it was started with; nothing takes that long here, the records only say so. They look as those of src/osd/op_history.cc.
+# ST/stop_at: a pattern; at the first command like it the script gets TERM. ST/without: events that no record has.
+slow_world() {
+  mkdir -p "$ST/bin" "$ST/tmp" "$ST/slow"
+  rm -f "$ST/slow"/*
+  cat >"$ST/bin/podman" <<'STUB'
+#!/usr/bin/python3 -I
+import fcntl, json, os, re, signal, sys, time
+st, argv = os.environ["ST"], sys.argv[1:]
+line = " ".join(argv)
+def text(name):
+    try: return open(st + "/" + name).read().strip()
+    except OSError: return ""
+with open(st + "/calls", "a") as f: f.write(line + "\n")
+if text("stop_at") and re.search(text("stop_at"), line):
+    os.rename(st + "/stop_at", st + "/stopped")
+    os.kill(int(text("slow.pid")), signal.SIGTERM); time.sleep(0.5)
+class World:  # one command at a time
+    def __enter__(self):
+        self.lock = open(st + "/slow/lock", "w"); fcntl.flock(self.lock, fcntl.LOCK_EX)
+        self.w = json.loads(text("slow/world") or '{"pools": {}, "config": {}, "ops": [], "n": 0}')
+        if os.path.exists(st + "/slow/new_start"): os.unlink(st + "/slow/new_start"); self.w["ops"] = []  # the history was in memory
+        return self.w
+    def __exit__(self, *_):
+        with open(st + "/slow/new", "w") as f: json.dump(self.w, f)
+        os.rename(st + "/slow/new", st + "/slow/world"); self.lock.close()
+def io(osd):  # what its writes do
+    return open(text("slow/io%d" % osd)).read().strip() if text("slow/io%d" % osd) else ""
+def delay(osd): return int((re.search(r"delay=(\d+)", io(osd)) or [0, 0])[1]) / 1000
+def record(osd, o):  # as dump_op()
+    ev, at = [], 0.0
+    def add(what, t):
+        nonlocal at
+        if not (text("without") and re.search(text("without"), what)): ev.append({"event": what, "time": "x", "duration": round(t - at, 6)}); at = t
+    own = o["delay"][osd]
+    add("initiated", 0)
+    if osd == 0: add("reached_pg", 0)
+    add("started", 0)
+    if osd == 0: add("sub_op_sent", 0)
+    add("store: commit began", 0)
+    if o["log"] and osd == 0: add("store: waiting, log_wait", 0)
+    for x in ("applied", "written", "durable"): add("store: " + x, own)
+    add("op_commit", own)
+    if osd == 0:
+        for d, r in sorted((o["delay"][r], r) for r in (1, 2)):
+            if o["done"] or "hold" not in io(r): add("sub_op_commit_rec from osd.%d" % r, max(d, at))
+    if o["done"]: add("commit_sent", at)
+    name = "1.0 1:4a5f0b1c:::%s:head" % o["name"]
+    tags = [{"tag": "log_wait", "count": 1, "duration": own}] if o["log"] and osd == 0 and not text("without") else []
+    return {"description": ("osd_op(%s %s [writefull 0~4096] e9)" if osd == 0 else "osd_repop(%s %s e9)") % (o["id"], name), "initiated_at": "x", "age": 1.0,
+            "duration": at, "continuous": False, "type_data": {"flag_point": ev[-1]["event"] if ev else "", "events": ev, "tags": tags}}
+def took(osd, o): return max(o["delay"]) if osd == 0 else o["delay"][osd]
+if argv[0] == "cp": sys.exit()
+prog, a = argv[2], argv[3:]
+if prog == "pkill":
+    clients = [n for n in os.listdir(st + "/slow") if n.startswith("client")]
+    for n in clients:
+        os.unlink(st + "/slow/" + n)
+        try: os.kill(int(n[6:]), signal.SIGKILL)
+        except OSError: pass
+    sys.exit(not clients)
+if prog == "python3":  # -I slow-ops-check.py POOL WHAT ARG
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)  # who called podman is ended, not what runs in the container
+    open(st + "/slow/client%d" % os.getpid(), "w")
+    pool, what, arg = a[2:5]
+    def write(name, log=False):
+        with World() as w:
+            if pool not in w["pools"]: sys.exit("no pool " + pool)
+            w["n"] += 1
+            tracked = w["config"].get("osd_enable_op_tracker") != "false"
+            o = {"id": "client.4.0:%d" % w["n"], "name": name, "delay": [delay(i) for i in range(3)], "log": log, "done": False}
+            if tracked: w["ops"].append(o)
+        while any("hold" in io(i) for i in range(3)): time.sleep(0.005)
+        with World() as w:
+            for x in w["ops"]: x["done"] = x["done"] or x["id"] == o["id"]
+    if what == "put": write(arg)
+    else:
+        for i in range(6): write("omap-%d" % i, delay(0) > 0 and i > 3); time.sleep(0.05)
+        if not text("without"): time.sleep(20)
+    sys.exit()
+say = " ".join(a)
+with World() as w:
+    out = ""
+    if say == "osd crush class ls-osd nvosd": out = "0\n1\n2"
+    elif say == "config dump": out = "\n".join(["WHO MASK LEVEL OPTION VALUE RO"] + ["osd advanced %s %s" % x for x in w["config"].items()])
+    elif a[:3] == ["config", "set", "osd"]: w["config"][a[3]] = a[4]
+    elif a[:3] == ["config", "rm", "osd"]: w["config"].pop(a[3], None)
+    elif a[:3] == ["osd", "pool", "create"]: w["pools"][a[3]] = {}
+    elif a[:3] == ["osd", "pool", "rm"]:
+        if not w["pools"].pop(a[3], None) is not None: sys.exit(2)
+    elif a[:3] == ["osd", "pool", "set"]: w["pools"][a[3]][a[4]] = a[5]
+    elif a[:2] == ["pg", "ls-by-pool"]: out = json.dumps({"pg_stats": [{"state": "active+clean", "acting": [0, 1, 2], "acting_primary": 0}]})
+    elif a[0] == "tell":
+        osd, how = int(a[1][4:]), a[2]
+        if not os.path.exists(st + "/slow/runs%d" % osd): sys.exit("osd.%d does not run" % osd)
+        if w["config"].get("osd_enable_op_tracker") == "false":
+            print('Error EINVAL: ... Please enable "osd_enable_op_tracker", and ...', file=sys.stderr); sys.exit(22)
+        limit = float(w["config"].get("osd_op_history_slow_op_threshold", 10))
+        done = [o for o in w["ops"] if o["done"]][-20:]
+        if how == "dump_ops_in_flight":
+            ops = [record(osd, o) for o in w["ops"] if not o["done"]]; out = json.dumps({"ops": ops, "num_ops": len(ops)})
+        elif how == "dump_historic_slow_ops":
+            out = json.dumps({"num to keep": 20, "threshold to keep": limit, "Ops": [record(osd, o) for o in done if took(osd, o) >= limit]})
+        else:
+            if how.endswith("_by_duration"): done.sort(key=lambda o: -took(osd, o))
+            out = json.dumps({"size": 20, "duration": 600, "ops": [record(osd, o) for o in done]})
+    else: sys.exit("the stub does not know: " + say)
+if out: print(out)
+STUB
+  cat >"$R/scripts/test-cluster.sh" <<'STUB'
+#!/bin/bash
+case $1 in
+  nvosd-stop) rm -f "$ST/slow/runs$2" "$ST/slow/io$2" ;;
+  nvosd-start)
+    [[ ! -f $ST/slow/runs$2 ]] || exit 1
+    [[ ${3:-} != --inject-hung-io ]] || echo "$4" >"$ST/slow/io$2"
+    touch "$ST/slow/runs$2" "$ST/slow/new_start" ;;
+  *) exit 1 ;;
+esac
+STUB
+  chmod +x "$ST/bin/podman" "$R/scripts/test-cluster.sh"
+  local o
+  for o in 0 1 2; do "$R/scripts/test-cluster.sh" nvosd-start $o; done
+}
+slow_ops() {
+  { (echo "$BASHPID" >"$ST/slow.pid"; PATH=$ST/bin:$PATH TMPDIR=$ST/tmp NO_CRASH=1 exec timeout --foreground 100 "$R/scripts/slow-ops-check.sh" "$@") >"$ST/out" 2>&1; } 2>/dev/null
+  rc=$?
+}
+slow_as_before() {  # WHEN
+  local o
+  python3 -I -c 'import json, sys; w = json.load(open(sys.argv[1])); sys.exit(bool(w["pools"] or w["config"]))' "$ST/slow/world" ||
+    no "$1: left a pool or an option: $(head -c 300 "$ST/slow/world")"
+  for o in 0 1 2; do
+    [[ -f $ST/slow/runs$o ]] || no "$1: osd.$o does not run"
+    [[ ! -f $ST/slow/io$o ]] || no "$1: osd.$o still takes its I/O's faults from a file"
+  done
+  [[ -z $(ls "$ST/tmp") ]] || no "$1: left $(ls "$ST/tmp")"
+  for o in {1..100}; do pgrep -f "$ST/bin/podman" >/dev/null || return 0; /usr/bin/sleep 0.02; done  # (the one that sent TERM ends by itself)
+  no "$1: a client still runs"
+}
+t_slow_ops() {
+  local step
+  slow_world; slow_ops
+  expect 0 "slow-ops-check"; says "^slow-ops-check: passed"
+  for step in usual replica flight log options; do says "^ok   $step: "; done
+  slow_as_before "after a good run"
+  slow_ops flight; expect 0 "one step"; [[ $(grep -c '^ok ' "$ST/out") == 1 ]] || no "more than one step ran"
+  : >"$ST/calls"; slow_ops flihgt; expect 2 "a step that there is not"; [[ ! -s $ST/calls ]] || no "it began all the same"
+}
+t_slow_ops_stopped() {
+  local at step
+  for at in ":pool set nvslow min_size" ":put late" ":put held" "flight:dump_ops_in_flight" ":omap 150" "log:dump_historic_ops_by" \
+            ":dump_historic_slow_ops" ":put unseen"; do
+    step=${at%%:*} at=${at#*:}
+    slow_world; rm -f "$ST/stopped"; echo "$at" >"$ST/stop_at"; slow_ops $step
+    [[ -f $ST/stopped ]] || no "never came to '$at'"
+    [[ $rc != 0 ]] || no "stopped at '$at': exit 0"
+    ! grep -q "passed" "$ST/out" || no "stopped at '$at': says that it passed"
+    slow_as_before "stopped at '$at'"
+  done
+}
+t_slow_ops_missing_events() {  # each step sees that its events are not there
+  local x
+  for x in "usual:sub_op_commit_rec" "usual:store: durable" "replica:sub_op_commit_rec" "flight:sub_op_sent" "log:log_wait"; do
+    slow_world; echo "${x#*:}" >"$ST/without"; slow_ops "${x%%:*}"
+    expect 1 "${x%%:*} without '${x#*:}'"; says "^FAIL ${x%%:*}: "
+    slow_as_before "${x%%:*} without '${x#*:}'"
+    rm "$ST/without"
+  done
+}
+t_slow_ops_an_option_is_set() {  # by somebody else: it stays, and nothing is begun
+  slow_world; echo '{"pools": {}, "config": {"osd_enable_op_tracker": "true"}, "ops": [], "n": 0}' >"$ST/slow/world"
+  slow_ops; expect 1 "an option that is set already"; says "^FAIL these are set already"
+  grep -q '"osd_enable_op_tracker": "true"' "$ST/slow/world" || no "it is gone"
+  ! grep -qE "pool|config (set|rm)" "$ST/calls" || no "it began all the same"
 }
 
 run_case() {
