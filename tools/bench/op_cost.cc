@@ -4,11 +4,13 @@
 //
 //   nvosd-op-cost            (thread CPU time in ns: the best and the median of 60
 //                             times 4000 calls)
+//   nvosd-op-cost --check    (each once, no numbers: does it run? In ctest)
 //
 // It also compiles in a tree from before the limits, without their checks.
 #include <time.h>
 #include <unistd.h>
 #include <algorithm>
+#include <cstring>
 #include <iostream>
 #include "global/global_context.h"
 #include "global/global_init.h"
@@ -21,11 +23,21 @@
 #include "osd/full_state.h"
 #include "osd/write_limits.h"
 #endif
+#if __has_include("osd/op_history.h")
+#define NVOSD_OP_HISTORY
+#include "osd/op_history.h"
+#endif
 using namespace nvosd;
 using namespace nvosd::osd;
 using T = ceph::os::Transaction;
 static double cpu() { timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return t.tv_sec * 1e9 + t.tv_nsec; }
+static bool check_only = false;
 template <typename F> void measure(const char* what, F f) {
+  if (check_only) {
+    f();
+    printf("%s: ran\n", what);
+    return;
+  }
   std::vector<double> v;
   for (int r = 0; r < 60; ++r) {
     const int n = 4000;
@@ -39,6 +51,7 @@ template <typename F> void measure(const char* what, F f) {
 template <typename X> void keep(X&& x) { asm volatile("" : : "g"(&x) : "memory"); }
 ceph::bufferlist blob(size_t n) { ceph::bufferlist b; b.append(ceph::buffer::create_page_aligned(n)); return b; }
 int main(int argc, char** argv) {
+  check_only = argc > 1 && !strcmp(argv[1], "--check");
   std::vector<const char*> args;
   auto cct = global_init(nullptr, args, CEPH_ENTITY_TYPE_CLIENT, CODE_ENVIRONMENT_UTILITY, CINIT_FLAG_NO_DEFAULT_CONFIG_FILE);
   spg_t pg(pg_t(0, 1)); coll_t c(pg);
@@ -69,6 +82,23 @@ int main(int argc, char** argv) {
   measure("record_bound, with log entry, object_info", [&] { auto r = y.record_bound(); keep(r); });
 #endif
   measure("from_ceph, for scale (each OSD does it)", [&] { T t; full(t); store::Txn z; store::from_ceph(t, &z, nullptr); keep(z); });
+#ifdef NVOSD_OP_HISTORY
+  // The record of a write of three copies (#104), with the clock read as often as the OSD does for it.
+  auto record = [&](const std::shared_ptr<OpHistory>& h) {
+    ReplicaOp x(osd_reqid_t(entity_name_t::CLIENT(4), 0, 1), pg, o, 1);
+    if (h) x.track(h, OpEvents::Clock::now(), OpEvents::Clock::now());
+    for (auto e : {OpEvents::kReached, OpEvents::kStarted, OpEvents::kSubOpSent, OpEvents::kCommit, OpEvents::kSubOpCommit,
+                   OpEvents::kSubOpCommit, OpEvents::kCommitSent})
+      x.mark(e);
+    keep(x);
+  };
+  const auto now = OpEvents::Clock::now();
+  auto none_kept = std::make_shared<OpHistory>(), all_kept = std::make_shared<OpHistory>();
+  none_kept->set({.size = 0, .slow_size = 0}, now);
+  measure("record of a write, not kept", [&] { record(none_kept); });
+  measure("record of a write, kept", [&] { record(all_kept); });
+  measure("record of a write, tracker off", [&] { record(nullptr); });
+#endif
   // The whole of what do_ops does with a write, on a store.
   char p[] = "/var/tmp/nvosd-op-cost-XXXXXX"; close(mkstemp(p));
   rt::Reactor r(rt::ReactorOptions{});

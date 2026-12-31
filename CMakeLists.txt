@@ -130,6 +130,8 @@ add_test(NAME store_test COMMAND store_test)
 add_executable(commit_track_test tests/commit_track_test.cc)
 target_link_libraries(commit_track_test PRIVATE nvosd_store GTest::gtest_main)
 add_test(NAME commit_track_test COMMAND commit_track_test)
+# Its lines run (no numbers).
+add_test(NAME op_cost_runs COMMAND nvosd-op-cost --check)
 add_executable(store_format_test tests/store_format_test.cc)
 target_link_libraries(store_format_test PRIVATE nvosd_store GTest::gtest_main)
 target_compile_definitions(store_format_test PRIVATE NVOSD_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data"
