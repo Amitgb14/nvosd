@@ -2761,7 +2761,11 @@ void Osd::dump_ops_of_all(HistoryDump how, std::string format,
       std::vector<KeptOpRef> mine;
       if (how == HistoryDump::kInFlight) {
         o->accepted_.in_flight(&mine);
-        for (auto& r : o->replica_ops_) mine.push_back(std::make_shared<const KeptOp>(r.kept()));
+        for (auto& r : o->replica_ops_) {
+          KeptOp k = r.kept();
+          r.describe(&k);
+          mine.push_back(std::make_shared<const KeptOp>(std::move(k)));
+        }
       } else {
         mine = how == HistoryDump::kSlow ? o->history_->slow() : o->history_->kept(now);
       }
@@ -2919,7 +2923,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
                             std::shared_ptr<AcceptedOp> accepted, uint64_t seq) {
   auto arrived = ceph::mono_clock::now();
   const auto came = rt::Clock::now();
-  accepted->mark(OpEvents::kReached, came);
+  if (accepted->record) accepted->record->mark(OpEvents::kReached, came);
   // (The receive stamp is the real clock's, taken on the connection's core.)
   const double hop_us = g_lat_enabled ? double(ceph_clock_now() - op->get_recv_stamp()) * 1e6 : 0;
   spg_t spg = op->get_spg();
@@ -3314,7 +3318,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     if (pipelined) w.t.register_on_applied_sync(new LambdaContext([release](int) { release(); }));
     int wr = pg ? co_await pg->submit_write(oid, op->get_reqid(), op->get_mtime(),
                                             std::move(w.t), w.info, &v, &uv, need,
-                                            fo.on_local ? &fo : nullptr, accepted)
+                                            fo.on_local ? &fo : nullptr, accepted->record)
                 : PG::kCancelled;
     if (pipelined) {
       release();  // no-op if the store already applied it

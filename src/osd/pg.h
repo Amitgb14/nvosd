@@ -399,7 +399,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
     std::vector<std::pair<pg_shard_t, utime_t>> sent_at;  // per replica (NVOSD_LAT)
     bool reported = false;
     uint64_t size = 0;  // for peer_room_
-    std::shared_ptr<LiveOp> op;  // the client's, if it is tracked: gets our and the replicas' answers
+    std::shared_ptr<LiveOp> op;  // the client op's record, if any: gets our and the replicas' answers
     FanOut* fo = nullptr;  // the waiting execute()'s, while repops_ has us
     // Not a write, but log entries that give up unfound objects; without any, the
     // question whether the others know this message.

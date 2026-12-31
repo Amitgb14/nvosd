@@ -1818,8 +1818,8 @@ Each write has its events with their times:
   something. `tags` say for what, how often and how long: `turn_wait` (the commits before it),
   `index_miss`, `space_wait`, `log_wait`, `memory_wait` (`src/store/commit_track.h`).
 
-A record lives in the op itself (`AcceptedOp`, `ReplicaOp`; `src/osd/op_history.h`). When the op goes away,
-however it ended, it is offered to its core's history, which copies it only if it is slow enough to be kept.
+A record belongs to its op (`AcceptedOp`, `ReplicaOp`; `src/osd/op_history.h`). When the op goes away,
+however it ended, the record is offered to its core's history, which copies it only if it is slow enough to be kept.
 An op that starts again after a new interval stays one record, with the store's part of the last try. The
 same request sent again is another op, with a record of its own. The cores share nothing: core 0 asks each
 for its own when a command comes, and puts them together.

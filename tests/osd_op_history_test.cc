@@ -345,13 +345,37 @@ TEST(LiveOp, EachTryHasARecordOfItsOwn) {
   second.reset();
   third.reset();
   o.reset();
-  EXPECT_TRUE(h->kept(OpEvents::Clock::now()).empty()) << "a commit still runs, and has its record in the op";
+  EXPECT_TRUE(h->kept(OpEvents::Clock::now()).empty()) << "the first commit still runs";
   first->written = T0 + 5s;
   first.reset();
   auto kept = h->kept(OpEvents::Clock::now());
   ASSERT_EQ(kept.size(), 1u);
   ASSERT_TRUE(kept[0]->store);
   EXPECT_EQ(kept[0]->store->began, T0 + 2s);
+  EXPECT_EQ(kept[0]->store->durable, CommitTrack::Time{});
+}
+
+// The op has ended; the store and the PG still have its record.
+TEST(LiveOp, WhatComesAfterTheEndGoesNowhere) {
+  auto h = std::make_shared<History>();
+  auto o = std::make_shared<LiveOp>();
+  o->track(h, OpEvents::Clock::now(), OpEvents::Clock::now());
+  auto commit = LiveOp::commit_track(o);
+  commit->began = T0;
+  int described = 0;
+  auto describe = [&](nvosd::osd::KeptOp* k) { ++described, k->epoch = 7; };
+  o->finish(true, describe);
+  commit->durable = T0 + 1s;
+  o->mark(OpEvents::kSubOpCommit);
+  o->mark(OpEvents::kSubOpCommit, OpEvents::Clock::now(), 3);
+  o->finish(true, describe);
+  EXPECT_FALSE(o->tracked());
+  EXPECT_EQ(LiveOp::commit_track(o), nullptr);
+  EXPECT_EQ(described, 1);
+  auto kept = h->kept(OpEvents::Clock::now());
+  ASSERT_EQ(kept.size(), 1u);
+  EXPECT_EQ(kept[0]->epoch, 7u);
+  EXPECT_EQ(kept[0]->events.last().what, OpEvents::kDone);
   EXPECT_EQ(kept[0]->store->durable, CommitTrack::Time{});
 }
 

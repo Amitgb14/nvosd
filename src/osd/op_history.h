@@ -184,8 +184,9 @@ class OpHistory {
   std::set<KeptOpRef, Older> arrived_, slow_;
 };
 
-// An op under way: its events and what its commit waits for. When it goes away, whichever way it ended, it is
-// offered to the history, once. No history: the tracker was off when it came, and nothing is recorded.
+// The record of an op under way: its events and what its commit waits for. Its owner ends it with finish(), once,
+// whichever way the op ended. Others may hold it longer (the store until the commit has ended, a write that waits
+// for replicas): what they still say then goes nowhere. No history: the tracker was off when the op came.
 class LiveOp {
  public:
   using Time = OpEvents::Time;
@@ -197,7 +198,9 @@ class LiveOp {
   }
   bool tracked() const { return history_ != nullptr; }
   const OpEvents& events() const { return events_; }
-  void mark(OpEvents::What w, Time at, int32_t arg = -1) { events_.mark(w, at, arg); }
+  void mark(OpEvents::What w, Time at, int32_t arg = -1) {
+    if (tracked()) events_.mark(w, at, arg);
+  }
   // Reads the clock only if it is tracked.
   void mark(OpEvents::What w) {
     if (tracked()) mark(w, OpEvents::Clock::now());
@@ -211,23 +214,23 @@ class LiveOp {
     self->commit_ = self->later_.get();
     return self->later_;
   }
-  KeptOp kept() const {
+  KeptOp kept() const {  // without what op it is
     KeptOp k;
-    describe(&k);
     k.events = events_;
     if (commit_ && commit_->began != store::CommitTrack::Time{}) k.store = *commit_;
     return k;
   }
-
- protected:
-  virtual ~LiveOp() = default;
-  virtual void describe(KeptOp* k) const = 0;
-  // From the destructor of what derives from it: describe() needs all of it.
-  void ended(bool keep) {
-    if (!history_ || !keep) return;
+  // describe(KeptOp*) says what op it is; called only if the history takes it.
+  template <typename Describe>
+  void finish(bool keep, Describe describe) {
+    if (!tracked()) return;
     if (events_.last().what != OpEvents::kCommitSent) mark(OpEvents::kDone);
+    const auto h = std::exchange(history_, nullptr);
     const Time end = events_.last().at;
-    if (history_->wants(end - events_.from(), end)) history_->insert(kept(), end);
+    if (!keep || !h->wants(end - events_.from(), end)) return;
+    KeptOp k = kept();
+    describe(&k);
+    h->insert(std::move(k), end);
   }
 
  private:
@@ -263,8 +266,10 @@ void dump_ops(const std::vector<KeptOpRef>& ops, HistoryDump how, const HistoryO
 struct ReplicaOp final : LiveOp, boost::intrusive::list_base_hook<
                                      boost::intrusive::link_mode<boost::intrusive::auto_unlink>> {
   ReplicaOp(osd_reqid_t r, spg_t p, hobject_t o, epoch_t e) : reqid(r), pgid(p), oid(std::move(o)), epoch(e) {}
-  ~ReplicaOp() override { ended(true); }
-  void describe(KeptOp* k) const override {
+  ~ReplicaOp() {
+    finish(true, [this](KeptOp* k) { describe(k); });
+  }
+  void describe(KeptOp* k) const {
     k->replica = true;
     k->reqid = reqid;
     k->pgid = pgid;
