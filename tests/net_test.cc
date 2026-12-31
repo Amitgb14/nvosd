@@ -1,11 +1,10 @@
 // The msgr2 server against peers that misbehave: none of them may take the
 // process down or keep its memory. Auth is "none"; no cluster is needed.
-#include <linux/filter.h>
-#include <sys/socket.h>
 #include <gtest/gtest.h>
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <linux/filter.h>
 #include <poll.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
