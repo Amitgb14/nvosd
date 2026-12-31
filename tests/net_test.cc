@@ -1346,7 +1346,7 @@ TEST_F(LimitTest, MachineGoneWhileItWaits) {
 // any other that takes nothing for so long; once it reads slowly, and stays, for longer than that time.
 TEST_F(LimitTest, WaitsWithRepliesUnderWay) {
   run([&]() -> rt::Task<void> {
-    constexpr auto kStalled = 600ms;
+    constexpr auto kStalled = 1000ms;
     limit(1, 0, [&](auto& l) { l.stalled = kStalled; });
     for (bool reads : {false, true}) {
       SCOPED_TRACE(reads ? "reads slowly" : "reads nothing");
@@ -1376,14 +1376,21 @@ TEST_F(LimitTest, WaitsWithRepliesUnderWay) {
       };
       EXPECT_TRUE(under_way()) << "this tests nothing";
       if (reads) {
-        char buf[4 << 10];
+        // Some 500 KB/s. (Its machine tells of free room only when all of this small buffer is free. So the time
+        // between two such news is what counts, and is to be well below the time allowed.) More replies come,
+        // before all is taken.
+        char buf[16 << 10];
         auto last = began;
-        while (rt::Clock::now() < began + 4 * kStalled && !ours.expired()) {
+        while (rt::Clock::now() < began + 3 * kStalled) {
+          auto c = ours.lock();
+          if (!c) break;
+          if (net::Msgr2ConnTest::under_way(*c) < (150 << 10)) c->send(command(100 << 10));
+          c.reset();
           if (under_way()) last = rt::Clock::now();
           (void)!::recv(fd, buf, sizeof buf, MSG_DONTWAIT);
           co_await r.sleep_for(30ms);
         }
-        EXPECT_GT(last - began, 2 * kStalled) << "read too fast: this tests nothing";
+        EXPECT_GT(last - began, 2 * kStalled) << "nothing was under way: this tests nothing";
         EXPECT_FALSE(ours.expired());
         EXPECT_EQ(budget.waiting(), 1u);
         hold = false;
