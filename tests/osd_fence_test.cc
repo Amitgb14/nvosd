@@ -310,8 +310,9 @@ TEST_F(AcceptedTest, ARecordDoesNotKeepItsOp) {
   int closed = 0;
   auto c = std::make_shared<ClientFence>(addrs("10.0.0.1:0/79"), [&] { ++closed; });
   auto h = std::make_shared<OpHistory>();
-  auto msg = ceph::make_message<MOSDOp>(0, 5, hobject_t(), spg_t(), had, CEPH_OSD_FLAG_WRITE, 0);
-  auto again = ceph::make_message<MOSDOp>(0, 5, hobject_t(), spg_t(), had, CEPH_OSD_FLAG_WRITE, 0);
+  spg_t pgid;
+  auto msg = ceph::make_message<MOSDOp>(0, 5, hobject_t(), pgid, had, CEPH_OSD_FLAG_WRITE, 0);
+  auto again = ceph::make_message<MOSDOp>(0, 5, hobject_t(), pgid, had, CEPH_OSD_FLAG_WRITE, 0);
   auto op = ops.add(c, had, msg);
   op->track(h, OpEvents::Clock::now(), OpEvents::Clock::now());
   auto commit = LiveOp::commit_track(op->record);
