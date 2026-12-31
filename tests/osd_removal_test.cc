@@ -3741,8 +3741,7 @@ TEST_F(RevertTest, ANewIntervalWhileTheyAreAsked) {
     EXPECT_TRUE(co_await until([&] { return !asked.empty(); }));
     change_and_apply({1}, 1);
     OsdTest::remove(*osd, pg, 1, now());
-    co_await erased();
-    EXPECT_EQ(osd->find_pg(pg), nullptr);
+    EXPECT_TRUE(co_await until([&] { return !osd->find_pg(pg); }));  // (erased() is for a removal that ends)
     answer({kGone});
     co_await r.sleep_for(100ms);
     EXPECT_FALSE(there("b"));
