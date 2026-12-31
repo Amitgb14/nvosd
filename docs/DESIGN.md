@@ -283,7 +283,7 @@ nobody has yet run them from scratch on another machine.
 | Stored maps | `osd_maps_test`; `scripts/old-maps-check.sh`; `scripts/maps-check.sh OLD_NVOSD_OSD`; `scripts/map-wait.sh` (measures) | maps against those of simulated monitors, with crashes, damage, wrong CRCs, no room and maps larger than a log record; what clients with an older map are sent, also those whose op waits here as its PG moves; how long clients wait when their PG gets another primary; on the cluster, with a build from before maps were stored as incrementals: upgrade, refusal by the old build, a damaged map, the way back and up again, with data |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
 | Cost of a change | `bench/write-cost.sh cpu\|iops BEFORE AFTER` | 4 KiB overwrites at QD1, 16 and 64 with two builds of `nvosd-osd` in turn: CPU time per write or IOPS, and how far off the difference can be. For single steps of a write without a cluster: `build/nvosd/tools/bench/nvosd-op-cost` (`--check`, in `ctest`: only whether it runs) |
-| Slowest writes | `commit_track_test`, `osd_op_history_test`, `DumpOpsTest` in `osd_maps_test`; `scripts/slow-ops-check.sh` (`quickstart.sh --size 3 --cores 8`) | what a commit waited for, and the history against a model and next to Ceph's own; on a cluster the stages of a write on all three OSDs, a replica with a slow disk that is named, a write that hangs, one that waits for the log, and the options at runtime |
+| Slowest writes | `commit_track_test`, `osd_op_history_test`, `DumpOpsTest` in `osd_maps_test`, `RecordsTest` in `osd_removal_test`; `scripts/slow-ops-check.sh` (`quickstart.sh --size 3 --cores 8`) | what a commit waited for, the history against a model and next to Ceph's own, and each stage of a real write on a primary and on a replica; on a cluster the stages of a write on all three OSDs, a replica with a slow disk that is named, a write that hangs, one that waits for the log, and the options at runtime |
 | Where a write's time goes | `bench/write-time.sh` (`quickstart.sh --osds 3 --cores 1 --size 4`) | a 4 KiB write of three copies at QD1, stage by stage, next to 17 December (`bench/results/latency-1.md`); the result is `bench/results/write-time.md` |
 | Checkpoints | `build/nvosd/tools/bench/nvosd-ckpt-stall FILE --size-gb 3` | no cluster: commits per second, the longest commit while new objects are written, and what commits waited for; `--overwrites N` after them, `--full PERCENT`, `--omap 1`, `--qd`, `--log-mb`, `--index-mb` |
 | Loading a model | `bench/model-load/prepare.sh` once, then `bench/model-load/run.sh MODEL_DIR` | seconds, GB/s and CPU to load safetensors through S3, CephFS and RBD, from nvosd, nvosd `--no-poll`, BlueStore and a local file |
@@ -1821,8 +1821,8 @@ Each write has its events with their times:
 A record belongs to its op (`AcceptedOp`, `ReplicaOp`; `src/osd/op_history.h`). When the op goes away,
 however it ended, the record is offered to its core's history, which copies it only if it is slow enough to be kept.
 An op that starts again after a new interval stays one record, with the store's part of the last try. The
-same request sent again is another op, with a record of its own. The cores share nothing: core 0 asks each
-for its own when a command comes, and puts them together.
+same request sent again is another op, with a record of its own. The cores share nothing: the core of the
+command's connection asks each for its own, and the last to answer puts them together.
 
 The options are Ceph's, and are looked at once a second: `osd_op_history_size` (20),
 `osd_op_history_duration` (600 s), `osd_op_history_slow_op_size` (20), `osd_op_history_slow_op_threshold`

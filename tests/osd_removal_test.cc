@@ -155,6 +155,12 @@ struct OsdTest {
                                 [](const hobject_t&) { return eversion_t(); }));
   }
   static bool stores_our_maps(Osd& o) { return o.builder_.checking(); }
+  static void dump(Osd& o, HistoryDump how, std::function<void(int, const std::string&, ceph::bufferlist)> f) {
+    o.dump_ops_of_all(how, "json", std::move(f));
+  }
+  static void look_at_history_options(Osd& o) { o.look_at_history_options(); }
+  static void repop(Osd& o, ceph::ref_t<MOSDRepOp> m) { o.handle_repop(std::move(m)); }
+  static ceph_tid_t last_repop(const PG& pg) { return pg.last_tid_; }
   static void message(Osd& o, std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
     o.handle_message(std::move(c), std::move(m));
   }
@@ -4531,6 +4537,327 @@ TEST_P(ShortAgainTest, AsksForMore) {
     EXPECT_EQ(co_await note_short(s, pg, {need, was, {}}), 0);
   });
   EXPECT_EQ(stops, 1);
+}
+
+// ---- the records of writes (op_history.h, #104), as `ceph tell osd.N dump_historic_ops` and the like show them
+
+class RecordsTest : public TurnsTest {
+ protected:
+  using Texts = std::vector<std::string>;
+  struct Shown {
+    std::string what;     // its description
+    Texts events, store;  // the OSD's, and those that begin with "store: ", without that
+    std::map<std::string, std::pair<int, double>> tags;  // how often, and for how long
+  };
+  RecordsTest() {
+    configure = [this](OsdConfig& cfg) { cfg.store_opts.hold_ckpt = [this] { return hold; }; };
+  }
+  ~RecordsTest() { g_ctx->_conf.rm_val("osd_enable_op_tracker"); }
+  static std::string text_at(const std::string& s, size_t at) { return s.substr(at, s.find('"', at) - at); }
+  // Calls f with where each text begins that follows `key`.
+  static void each(const std::string& s, const std::string& key, std::function<void(size_t)> f) {
+    for (size_t at = 0; (at = s.find(key, at)) != s.npos;) f(at += key.size());
+  }
+  static double number(const std::string& s, const std::string& key, size_t from) {
+    const size_t at = s.find(key, from);
+    return at == s.npos ? -1 : std::stod(s.substr(at + key.size(), 30));
+  }
+  // Those of this client request; its number is in the description.
+  rt::Task<std::vector<Shown>> dump(HistoryDump how, int tid) {
+    int rc = 1;
+    std::string all;
+    OsdTest::dump(*osd, how, [&](int r, const std::string&, ceph::bufferlist b) { rc = r, all = b.to_str(); });
+    EXPECT_TRUE(co_await until([&] { return rc != 1; }));
+    std::vector<size_t> begins;
+    each(all, "\"description\":\"", [&](size_t at) { begins.push_back(at); });
+    begins.push_back(all.size());
+    std::vector<Shown> out;
+    for (size_t i = 0; i + 1 < begins.size(); ++i) {
+      const std::string one = all.substr(begins[i], begins[i + 1] - begins[i]);
+      Shown x;
+      x.what = text_at(one, 0);
+      if (x.what.find("(client.7.0:" + std::to_string(tid) + " ") == x.what.npos) continue;
+      each(one, "\"event\":\"", [&](size_t at) {
+        const std::string e = text_at(one, at);
+        e.starts_with("store: ") ? x.store.push_back(e.substr(7)) : x.events.push_back(e);
+      });
+      each(one, "\"tag\":\"", [&](size_t at) {
+        x.tags[text_at(one, at)] = {int(number(one, "\"count\":", at)), number(one, "\"duration\":", at)};
+      });
+      out.push_back(std::move(x));
+    }
+    co_return out;
+  }
+  // The only one of this request: in the history once it has ended, or in flight.
+  rt::Task<Shown> past(int tid) {
+    std::vector<Shown> v;
+    for (int i = 0; i < 1000 && v.empty(); ++i) {
+      v = co_await dump(HistoryDump::kArrived, tid);
+      if (v.empty()) co_await r.sleep_for(5ms);
+    }
+    EXPECT_EQ(v.size(), 1u) << tid;
+    const auto still = co_await dump(HistoryDump::kInFlight, tid);
+    EXPECT_TRUE(still.empty()) << tid;
+    if (v.empty()) co_return Shown{};
+    co_return v[0];
+  }
+  rt::Task<Shown> in_flight(int tid) {
+    const auto v = co_await dump(HistoryDump::kInFlight, tid);
+    EXPECT_EQ(v.size(), 1u) << tid;
+    if (v.empty()) co_return Shown{};
+    co_return v[0];
+  }
+
+  hobject_t object(const std::string& name) { return hobject_t(object_t(name), "", CEPH_NOSNAP, pg.ps(), pg.pool(), ""); }
+  void send(int tid, const std::string& name, int what, std::function<void(OSDOp&)> f = {}, int flags = CEPH_OSD_FLAG_WRITE) {
+    send(tid, object(name), what, std::move(f), flags);
+  }
+  void send(int tid, const hobject_t& oid, int what, std::function<void(OSDOp&)> f = {}, int flags = CEPH_OSD_FLAG_WRITE) {
+    if (!conn) conn = client();
+    auto m = ceph::make_message<MOSDOp>(0, tid, oid, pg, now(), flags, 0);
+    m->set_src(entity_name_t::CLIENT(7));
+    m->set_recv_stamp(ceph_clock_now());
+    m->ops.resize(1);
+    m->ops[0].op.op = what;
+    if (f) f(m->ops[0]);
+    OsdTest::op(*osd, conn, std::move(m));
+  }
+  void write(int tid, const std::string& name, int flags = 0) {
+    send(tid, name, CEPH_OSD_OP_WRITEFULL, [](OSDOp& o) {
+      o.op.extent.length = 4096;
+      o.indata.append(std::string(4096, 'w'));
+    }, CEPH_OSD_FLAG_WRITE | flags);
+  }
+  // One copy, on a store of our own.
+  rt::Task<void> alone() {
+    change_and_apply({0}, 0);
+    create();
+    EXPECT_TRUE(co_await until([&] { return clean(); })) << state();
+  }
+  // We are the primary, and osd.1 has the other copy.
+  rt::Task<void> two() {
+    both_ours(spg_t(pg_t(1, pg.pool())));
+    co_await peer(pg, 5);
+    EXPECT_TRUE(co_await until([&] { return active(pg); })) << state();
+    answer(0, 64 << 20, false);
+  }
+  // osd.1 has that write (0: none), and says how much room it has.
+  void answer(ceph_tid_t repop, uint64_t room, bool behind_log) {
+    auto q = ceph::make_message<MOSDRepOp>(osd_reqid_t(), pg_shard_t(0), pg, hobject_t(), CEPH_OSD_FLAG_ONDISK, now(),
+                                           now(), repop, eversion_t());
+    auto m = ceph::make_message<MOSDRepOpReply>(q.get(), pg_shard_t(1), 0, now(), now(),
+                                                CEPH_OSD_FLAG_ONDISK | (behind_log ? net::kRepBehindLog : 0));
+    m->result = room_to_result(room);
+    osd->find_pg(pg)->handle_repop_reply(m);
+  }
+  // osd.1 is the primary, with the map of epoch e, and sends us a write.
+  void repop(int tid, const std::string& name, epoch_t e) {
+    const eversion_t v(e, osd->find_pg(pg)->ps().get_info().last_update.version + 1);
+    const osd_reqid_t reqid(entity_name_t::CLIENT(7), 0, tid);
+    auto m = ceph::make_message<MOSDRepOp>(reqid, pg_shard_t(1), pg, object(name), CEPH_OSD_FLAG_ONDISK, e, e, tid, v);
+    ObjectStore::Transaction t;
+    ceph::bufferlist data, p, d;
+    data.append(std::string(4096, 'r'));
+    t.write(coll_t(pg), ghobject_t(object(name)), 0, data.length(), data);
+    t.encode(p, d, CEPH_FEATURES_ALL);
+    if (d.length()) m->set_txn_payload(p), m->set_data(d);
+    else m->set_data(p);
+    ceph::encode(std::vector<pg_log_entry_t>{pg_log_entry_t(pg_log_entry_t::MODIFY, object(name), v, eversion_t(), v.version,
+                                                            reqid, utime_t(), 0)}, m->logbl);
+    m->encode_payload(CEPH_FEATURES_ALL);
+    auto got = ceph::make_message<MOSDRepOp>();  // as it comes: the object is not read yet
+    got->set_header(m->get_header());
+    got->set_payload(m->get_payload());
+    got->set_middle(m->get_middle());
+    got->set_data(m->get_data());
+    got->decode_payload();
+    got->set_src(entity_name_t::OSD(1));
+    got->set_recv_stamp(ceph_clock_now());
+    OsdTest::repop(*osd, std::move(got));
+  }
+  void tracker(bool on) {
+    g_ctx->_conf.set_val_or_die("osd_enable_op_tracker", on ? "true" : "false");
+    OsdTest::look_at_history_options(*osd);
+  }
+  bool there(const std::string& name) { return osd->store().lookup(ghobject_t(object(name))) != nullptr; }
+
+  const Texts stored{"commit began", "applied", "written", "durable"};
+  bool hold = false;  // checkpoints stand still
+};
+
+TEST_F(RecordsTest, AWriteOfOneCopy) {
+  run([&]() -> rt::Task<void> {
+    co_await alone();
+    write(1, "o");
+    const Shown w = co_await past(1);
+    EXPECT_EQ(w.events, (Texts{"initiated", "reached_pg", "started", "op_commit", "commit_sent"}));
+    EXPECT_EQ(w.store, stored);
+    EXPECT_TRUE(w.tags.empty()) << w.tags.begin()->first;
+    EXPECT_TRUE(w.what.starts_with("osd_op(client.7.0:1 ")) << w.what;
+    EXPECT_NE(w.what.find("writefull 0~4096"), w.what.npos) << w.what;
+    EXPECT_TRUE(there("o"));
+    // Refused: it is answered, and never got to the store.
+    send(2, "none", CEPH_OSD_OP_DELETE);
+    const Shown d = co_await past(2);
+    EXPECT_EQ(d.events, (Texts{"initiated", "reached_pg", "started", "commit_sent"}));
+    EXPECT_TRUE(d.store.empty());
+    // A read is not in the history.
+    send(3, "o", CEPH_OSD_OP_STAT, {}, CEPH_OSD_FLAG_READ);
+    co_await r.sleep_for(20ms);
+    const auto read = co_await dump(HistoryDump::kArrived, 3);
+    EXPECT_TRUE(read.empty());
+    conn.reset();
+  });
+}
+
+// The replicas answer the client (net/fanout.h): our word to it is its answer from us.
+TEST_F(RecordsTest, AnsweredByTheReplicas) {
+  run([&]() -> rt::Task<void> {
+    co_await alone();
+    write(1, "o", int(net::kOpFanout));
+    const Shown w = co_await past(1);
+    EXPECT_EQ(osd->stats().fanout_replies, 1u);
+    EXPECT_EQ(w.events, (Texts{"initiated", "reached_pg", "started", "op_commit", "commit_sent"}));
+    EXPECT_EQ(w.store, stored);
+    conn.reset();
+  });
+}
+
+// No checkpoint gets on, and the log is full: the write that waits says so while it waits, and later for how long.
+TEST_F(RecordsTest, AFullLog) {
+  run([&]() -> rt::Task<void> {
+    co_await alone();
+    hold = true;
+    int tid = 0;
+    bool waits = false;
+    while (!waits && tid < 200) {
+      const uint64_t n = osd->stats().ops;
+      send(++tid, "o" + std::to_string(tid), CEPH_OSD_OP_OMAPSETVALS, [](OSDOp& o) {
+        ceph::bufferlist v;
+        v.append(std::string(100000, 'v'));
+        encode(std::map<std::string, ceph::bufferlist>{{"k", v}}, o.indata);
+      });
+      EXPECT_TRUE(co_await until([&] { return osd->stats().ops > n || osd->store().stats().waiting; })) << tid;
+      waits = osd->store().stats().waiting;
+    }
+    EXPECT_TRUE(waits) << "the log is never full: this tests nothing";
+    co_await r.sleep_for(50ms);
+    const Shown meanwhile = co_await in_flight(tid);
+    EXPECT_EQ(meanwhile.events, (Texts{"initiated", "reached_pg", "started"}));
+    EXPECT_EQ(meanwhile.store, (Texts{"commit began", "waiting, log_wait"}));
+    hold = false;
+    const Shown w = co_await past(tid), before = co_await past(tid - 1);
+    EXPECT_EQ(w.events, (Texts{"initiated", "reached_pg", "started", "op_commit", "commit_sent"}));
+    EXPECT_EQ(std::count(w.store.begin(), w.store.end(), "waiting, log_wait"), 1);
+    EXPECT_EQ(w.store.back(), "durable");
+    EXPECT_TRUE(w.tags.count("log_wait"));
+    if (w.tags.count("log_wait")) {
+      EXPECT_GE(w.tags.at("log_wait").first, 1);
+      EXPECT_GE(w.tags.at("log_wait").second, 0.05);
+      EXPECT_LT(w.tags.at("log_wait").second, 60);
+    }
+    EXPECT_FALSE(before.tags.count("log_wait"));
+    EXPECT_EQ(before.store, stored);
+    conn.reset();
+  });
+}
+
+// Two copies: when it went to osd.1, and when osd.1 had it, which comes last here.
+TEST_F(RecordsTest, AWriteOfTwoCopies) {
+  run([&]() -> rt::Task<void> {
+    co_await two();
+    write(1, "o");
+    EXPECT_TRUE(co_await until([&] { return there("o"); }));
+    co_await r.sleep_for(50ms);
+    const Shown meanwhile = co_await in_flight(1);
+    EXPECT_EQ(meanwhile.events, (Texts{"initiated", "reached_pg", "started", "sub_op_sent", "op_commit"}));
+    EXPECT_EQ(meanwhile.store, stored);
+    answer(OsdTest::last_repop(*osd->find_pg(pg)), 64 << 20, false);
+    const Shown w = co_await past(1);
+    EXPECT_EQ(w.events, (Texts{"initiated", "reached_pg", "started", "sub_op_sent", "op_commit",
+                               "sub_op_commit_rec from osd.1", "commit_sent"}));
+    conn.reset();
+  });
+}
+
+// What can hold up an op before it runs, but for a map and its PG (osd_maps_test).
+TEST_F(RecordsTest, WhatTheyWaitFor) {
+  run([&]() -> rt::Task<void> {
+    co_await two();
+    answer(0, 0, true);  // osd.1 writes a PG log, and has no room meanwhile
+    write(1, "o");
+    co_await r.sleep_for(20ms);
+    const Shown room = co_await in_flight(1);
+    EXPECT_EQ(room.events, (Texts{"initiated", "reached_pg", "started", "waiting for room"}));
+    answer(0, 64 << 20, false);
+    EXPECT_TRUE(co_await until([&] { return there("o"); }));
+    co_await r.sleep_for(20ms);
+    answer(OsdTest::last_repop(*osd->find_pg(pg)), 64 << 20, false);
+    const Shown went = co_await past(1);
+    EXPECT_EQ(went.events, (Texts{"initiated", "reached_pg", "started", "waiting for room", "sub_op_sent", "op_commit",
+                                  "sub_op_commit_rec from osd.1", "commit_sent"}));
+
+    OsdTest::scrubs_all(*osd->find_pg(pg));
+    write(2, "o");
+    send(3, "o", CEPH_OSD_OP_STAT, {}, CEPH_OSD_FLAG_READ);
+    send(4, logged(at[pg], 1, pg), CEPH_OSD_OP_STAT, {}, CEPH_OSD_FLAG_READ);  // osd.1 has it, we do not
+    co_await r.sleep_for(20ms);
+    const Shown scrub = co_await in_flight(2), older = co_await in_flight(3), missing = co_await in_flight(4);
+    EXPECT_EQ(scrub.events, (Texts{"initiated", "reached_pg", "waiting for scrub"}));
+    EXPECT_EQ(older.events, (Texts{"initiated", "reached_pg", "waiting for older ops on the object"}));
+    EXPECT_EQ(missing.events, (Texts{"initiated", "reached_pg", "waiting for missing object"}));
+    OsdTest::scrubbed(*osd->find_pg(pg));
+    // One record, though it began twice.
+    co_await r.sleep_for(50ms);
+    answer(OsdTest::last_repop(*osd->find_pg(pg)), 64 << 20, false);
+    const Shown again = co_await past(2);
+    EXPECT_EQ(again.events, (Texts{"initiated", "reached_pg", "waiting for scrub", "reached_pg", "started", "sub_op_sent",
+                                   "op_commit", "sub_op_commit_rec from osd.1", "commit_sent"}));
+    change_and_apply({1}, 1);
+    conn.reset();
+  });
+}
+
+TEST_F(RecordsTest, OnAReplica) {
+  run([&]() -> rt::Task<void> {
+    co_await alone();
+    change_and_apply({1, 0}, 1);
+    co_await r.sleep_for(20ms);
+    repop(1, "o", now());
+    const Shown w = co_await past(1);
+    EXPECT_TRUE(w.what.starts_with("osd_repop(client.7.0:1 ")) << w.what;
+    EXPECT_EQ(w.events, (Texts{"initiated", "started", "op_commit", "commit_sent"}));
+    EXPECT_EQ(w.store, stored);
+    EXPECT_TRUE(there("o"));
+
+    // osd.1 has a newer map than we.
+    repop(2, "later", now() + 1);
+    const Shown waits = co_await in_flight(2);
+    EXPECT_EQ(waits.events, (Texts{"initiated", "waiting for a newer map"}));
+    EXPECT_NE(waits.what.find("later"), waits.what.npos) << waits.what;
+    change_and_apply({1, 0}, 1);
+    const Shown came = co_await past(2);
+    EXPECT_EQ(came.events, (Texts{"initiated", "waiting for a newer map", "started", "op_commit", "commit_sent"}));
+    EXPECT_EQ(came.store, stored);
+    EXPECT_TRUE(there("later"));
+
+    // Off: nothing is recorded, and all goes as before.
+    tracker(false);
+    repop(3, "unseen", now() + 1);
+    change_and_apply({1, 0}, 1);
+    EXPECT_TRUE(co_await until([&] { return there("unseen"); }));
+    co_await r.sleep_for(20ms);
+    tracker(true);
+    const auto none = co_await dump(HistoryDump::kArrived, 3);
+    EXPECT_TRUE(none.empty());
+
+    // In the map that comes osd.1 is not the primary any more: dropped.
+    repop(4, "dropped", now() + 1);
+    change_and_apply({2, 0}, 2);
+    const Shown dropped = co_await past(4);
+    EXPECT_EQ(dropped.events, (Texts{"initiated", "waiting for a newer map", "done"}));
+    EXPECT_FALSE(there("dropped"));
+  });
 }
 
 }  // namespace

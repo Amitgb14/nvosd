@@ -444,7 +444,8 @@ class Osd {
   // PGs.
   void load_pgs();
   void handle_pg_create(ceph::ref_t<MOSDPGCreate2> m);
-  void handle_repop(ceph::ref_t<MOSDRepOp> m);
+  // op: its record, if it has waited for a map.
+  void handle_repop(ceph::ref_t<MOSDRepOp> m, std::shared_ptr<ReplicaOp> op = nullptr);
   void handle_recovery_msg(ceph::ref_t<Message> m);
   // `ceph pg <id> ...`, `ceph tell <id> ...` (commands.h).
   void handle_command(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MCommand> m);
@@ -643,11 +644,11 @@ class Osd {
     ceph::ref_t<MOSDOp> op;                // if it is a client's
     std::shared_ptr<net::Msgr2Conn> conn;  // the client's
   };
+  ReplicaOps replica_ops_;  // (some are in waiting_for_map_: that goes first)
   std::multimap<epoch_t, MapWait> waiting_for_map_;
   const std::shared_ptr<OpHistory> history_ = std::make_shared<OpHistory>();
   int64_t real_ahead_ = 0;  // the real clock less ours, in ns
   AcceptedOps accepted_;
-  ReplicaOps replica_ops_;
   std::map<pg_t, std::vector<int>> pg_temp_wanted_;
   bool pg_temp_dirty_ = false;
 

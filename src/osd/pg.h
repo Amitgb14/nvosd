@@ -228,7 +228,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   void report_slow_writes(ceph::timespan age);
 
   // ---- replication, replica side
-  void handle_repop(ceph::ref_t<MOSDRepOp> m);
+  void handle_repop(ceph::ref_t<MOSDRepOp> m, std::shared_ptr<ReplicaOp> op = nullptr);
 
   // ---- recovery and backfill (recovery.cc)
   // Bring oid up to date on every shard now: 0, or kCancelled (interval

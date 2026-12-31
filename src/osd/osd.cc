@@ -2642,14 +2642,19 @@ void Osd::handle_pg_remove(spg_t pgid, int from, epoch_t e) {
 
 // In message order with the peering messages from the same primary (an
 // activation's log arrives before the writes that follow it).
-void Osd::handle_repop(ceph::ref_t<MOSDRepOp> m) {
+void Osd::handle_repop(ceph::ref_t<MOSDRepOp> m, std::shared_ptr<ReplicaOp> op) {
   if (stopping_) return;
   if (!map_ || m->map_epoch > map_->get_epoch()) {
-    wait_for_map(m->map_epoch, [this, m] { handle_repop(m); });
+    if (!op) {
+      m->finish_decode();  // (the record names the object)
+      op = track_replica(*m);
+    }
+    if (op) op->mark(OpEvents::kWaitMap);
+    wait_for_map(m->map_epoch, [this, m, op] { handle_repop(m, op); });
     return;
   }
   if (refuse_mixed(m->get_source().num(), *m)) return;
-  if (PG* pg = find_pg(m->pgid)) pg->handle_repop(std::move(m));
+  if (PG* pg = find_pg(m->pgid)) pg->handle_repop(std::move(m), std::move(op));
 }
 
 void Osd::handle_recovery_msg(ceph::ref_t<Message> m) {
@@ -3303,6 +3308,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
         ++stats_.fanout_replies;
         answered = !c->closed();
         c->send(std::move(m), net::answered(*op));
+        accepted->mark(OpEvents::kCommitSent);
         early = true;
       };
     }
