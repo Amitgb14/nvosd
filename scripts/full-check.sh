@@ -23,12 +23,13 @@
 #             ratio for a while, and osd_debug_skip_full_check_in_recovery, where OSDs are above
 #             95% by use; on a store above its own end (as in above) that option does not
 #             help, and fewer PGs do (docs/DESIGN.md, "A full OSD that misses objects").
-#             Pool nv3 must be empty: it is removed meanwhile, and made again at the end
+#             Pool nv3 is removed meanwhile, and made again at the end. It must be empty, and have
+#             nothing that would be lost: snapshots (ever), quotas, compression, other settings
 #   order     writes of one client to one object, some without room, arrive in the
 #             order it sent them
 #   scripts/full-check.sh [KIND... | order | toofull | noroom | above | waysout | all]   (default all)
-# At the end, and when it is stopped, it puts back the full ratios, the options and the PG limit, and what
-# waysout changed: its OSD runs again, its pools go, and nv3 is there. It says what it could not put back.
+# At the end, and when it is stopped, it puts back the usual full ratios, the options and the PG limit. The OSD
+# that it stopped runs again, the pools that it made go, and nv3 is there. It says what it could not put back.
 # (Not after kill -9.) The OSDs keep the options that the last step started them with.
 set -euo pipefail
 [[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
@@ -90,7 +91,9 @@ away() {  # POOL: after an OSD was stopped
   until_ 60 "pool $1 without osd.$v" writable "$1"
 }
 pgs_say() { [[ $(c pg dump pgs_brief 2>/dev/null) == *"$1"* ]]; }
+POOLS=()  # those that are there: the clean-up removes them
 pool() {  # NAME PGS
+  POOLS+=("$1")
   c osd pool create "$1" "$2" "$2" replicated "${RULE:-nv}" --autoscale-mode=off >/dev/null 2>&1 || fail "pool $1"
   c osd pool set "$1" size 3 >/dev/null 2>&1 && c osd pool set "$1" min_size 2 >/dev/null 2>&1 || fail "size of pool $1"
   [[ $(c osd pool get "$1" size) == "size: 3" ]] || fail "pool $1 has no three copies"
@@ -99,6 +102,9 @@ pool() {  # NAME PGS
 drop_pool() {
   c osd pool rm "$1" "$1" --yes-i-really-really-mean-it >/dev/null 2>&1 || fail "removing pool $1"
   podman exec nvosd-mon rm -f "/tmp/full-$1.json"  # what was acked, for a next one of that name
+  local p rest=()
+  for p in "${POOLS[@]}"; do [[ $p == "$1" ]] || rest+=("$p"); done
+  POOLS=("${rest[@]}")
 }
 below() { (($(used) < $1)); }
 
@@ -117,15 +123,39 @@ has_pool() {
   all=$(c osd pool ls) || return 2
   grep -qxF -- "$1" <<<"$all"
 }
-# Asks the pool: what `ceph df` has are the OSDs' last reports, some seconds old.
+# What makes nv3 more than an empty pool that make_nv3() can make again, one a line. Its settings:
+nv3_has_more() {
+  c osd dump -f json | python3 -I -c '
+import json, sys
+p = next(p for p in json.load(sys.stdin)["pools"] if p["pool_name"] == "nv3")
+usual = {"snap_seq": 0, "pool_snaps": [], "removed_snaps": "[]", "quota_max_bytes": 0, "quota_max_objects": 0, "tiers": [],
+         "tier_of": -1, "read_tier": -1, "write_tier": -1, "erasure_code_profile": "", "hit_set_count": 0,
+         "expected_num_objects": 0, "fast_read": False, "is_stretch_pool": False, "options": {}, "pg_placement_num": p["pg_num"]}
+for k, v in usual.items():
+    if p.get(k, v) != v: print("%s: %s" % (k, json.dumps(p[k])))
+new = {"hashpspool", "split_reads", "supports_omap", "creating", "nearfull", "backfillfull", "full"}
+for f in sorted(set(p["flags_names"].split(",")) - new - {""}): print("flag " + f)
+for app, m in p["application_metadata"].items():
+    if m: print("metadata of application %s: %s" % (app, json.dumps(m)))'
+}
+# As the OSDs last reported it, some seconds ago. It has what `rados ls` does not list: objects that are left
+# in snapshots only.
+nv3_counted() {
+  c df -f json | python3 -I -c 'import json, sys; print(*[p["stats"]["objects"] for p in json.load(sys.stdin)["pools"] if p["name"] == "nv3"])'
+}
+none_counted() { [[ $(nv3_counted) == 0 ]]; }
 nv3_may_go() {
-  local objects r=0
+  local more objects r=0
   has_pool nv3 || r=$?
   ((r != 1)) || return 0
   ((r == 0)) || fail "waysout: cannot list the pools"
+  more=$(nv3_has_more) || fail "waysout: cannot tell what pool nv3 has, and it has to go"
+  [[ -z $more ]] || fail "waysout: pool nv3 has to go, and this would be lost: ${more//$'\n'/, }"
+  for _ in $(seq 15); do ! none_counted || break; sleep 1; done  # (what was removed just now still counts)
+  none_counted || fail "waysout: pool nv3 is not empty by ceph df, and has to go"
+  # The pool itself, last: what came since is not in the reports.
   objects=$(timeout 60 podman exec nvosd-mon rados -p nv3 ls --all) || fail "waysout: cannot tell if pool nv3 is empty, and it has to go"
   [[ -z $objects ]] || fail "waysout: pool nv3 is not empty, and has to go"
-  ! c osd pool get nv3 erasure_code_profile >/dev/null 2>&1 || fail "waysout: pool nv3 has to go, and only a replicated one is made again"
 }
 nv3_is() {
   local k v
@@ -177,21 +207,17 @@ gone() {
   ((r != 1)) || return 0
   ((r == 0)) && c osd pool rm "$1" "$1" --yes-i-really-really-mean-it && podman exec nvosd-mon rm -f "/tmp/full-$1.json"
 }
-WAYSOUT=  # it has begun
 clean_up() {
   trap : INT TERM HUP  # (not '': the OSD that is started here would ignore them, too)
   exec >&$SAY 2>&1     # (a stop can come in a function whose output goes to /dev/null)
   set +e
-  local o=$AWAY C_SECONDS=20
+  local o=$AWAY p C_SECONDS=20
   put_back c config rm $SKIP_WHO $SKIP
   put_back c config rm global mon_max_pg_per_osd
   put_back c osd set-nearfull-ratio 0.85
   put_back c osd set-backfillfull-ratio 0.90
   put_back c osd set-full-ratio 0.95
-  if [[ $WAYSOUT ]]; then
-    put_back gone waysout
-    put_back gone waysout-pgs
-  fi
+  for p in "${POOLS[@]}"; do put_back gone "$p"; done
   if [[ $o ]]; then
     put_back tc nvosd-stop "$o"  # (it may still be ending)
     [[ ! -f build/osd$o.log ]] || cp "build/osd$o.log" "build/osd$o-before-clean-up.log"  # the start writes a new one
@@ -245,12 +271,12 @@ toofull() {
   restart "$v" --osd-min-pg-log-entries 100000 --osd-max-pg-log-entries 100000
   for o in "${OSDS[@]:0:2}"; do restart "$o" --osd-min-pg-log-entries 100000 --osd-max-pg-log-entries 100000; done
   until_ 60 "clean" clean
-  tc nvosd-stop "$v" >/dev/null
+  stop_osd "$v"
   away toofull
   F 60 toofull fill mid 40 1500 || [[ $? == 2 ]] || fail "writes with osd.$v away"
   ratios 0.01 0.01 0.01
   until_ 30 "the OSDs are full" full
-  tc nvosd-start "$v" "${RETRY[@]}" >/dev/null || fail "start of osd.$v"
+  start_osd "$v"
   until_ 40 "recovery_toofull" pgs_say recovery_toofull
   alive "recovery to a full OSD"
   restore
@@ -260,11 +286,11 @@ toofull() {
   # Backfill: refused at the start.
   for o in "${OSDS[@]}"; do restart "$o" "${SMALL[@]}"; done
   until_ 60 "clean" clean
-  tc nvosd-stop "$v" >/dev/null
+  stop_osd "$v"
   away toofull
   F 80 toofull fill small 60 60000 || [[ $? == 2 ]] || fail "writes with osd.$v away"
   ratios 0.01 0.01 0.95
-  tc nvosd-start "$v" "${RETRY[@]}" "${SMALL[@]}" >/dev/null || fail "start of osd.$v"
+  start_osd "$v" "${SMALL[@]}"
   until_ 40 "backfill_toofull" pgs_say backfill_toofull
   alive "backfill to a full OSD"
   # And while it runs: room for a moment at a time, less than a backfill takes
@@ -308,13 +334,13 @@ noroom() {
     F 100 noroom giant $((mib / 4)) || fail "the large object"
     F 60 noroom fill data 50 $((52 * mib / 400)) && fail "writes were refused" || [[ $? == 2 ]] || fail "writes"
     until_ 60 "clean" clean
-    tc nvosd-stop "$v" >/dev/null
+    stop_osd "$v"
     away noroom
     F 60 noroom touch || fail "a write to the large object"
     F 60 noroom fill small 20 60 || [[ $? == 2 ]] || fail "writes with osd.$v away"
     sleep 3
     echo "     $(used)% used before the $what"
-    tc nvosd-start "$v" "${RETRY[@]}" "${opts[@]}" >/dev/null || fail "start of osd.$v"
+    start_osd "$v" "${opts[@]}"
     until_ 60 "${what}_toofull" pgs_say "${what}_toofull"
     grep -q "cannot store .*giant.*no room" "build/osd$v.log" || fail "$what: osd.$v did not refuse the object for want of room"
     until_ 90 "$what: the other objects are there" only_one_left "$what" "$v"
@@ -341,15 +367,14 @@ above() {
   # 60% of the store for data, in 4 MiB each; then so many PGs that it ends at some 45%.
   F 100 above fill data 90 $((60 * mib / 400)) && fail "writes were refused" || [[ $? == 2 ]] || fail "writes"
   until_ 60 "clean" clean
-  tc nvosd-stop "$v" >/dev/null
+  stop_osd "$v"
   away above
   F 60 above fill small 20 60 || [[ $? == 2 ]] || fail "writes with osd.$v away"
   pgs=$((57 * mib / 450))
   c config set global mon_max_pg_per_osd 600 >/dev/null 2>&1 || fail "mon_max_pg_per_osd"
   pool above-pgs "$pgs"
   until_ 90 "above: the map says full" full
-  tc nvosd-start "$v" "${RETRY[@]}" --osd-min-pg-log-entries 100000 --osd-max-pg-log-entries 100000 >/dev/null ||
-    fail "start of osd.$v"
+  start_osd "$v" --osd-min-pg-log-entries 100000 --osd-max-pg-log-entries 100000
   until_ 120 "above: $pgs PGs peer on full OSDs" peered
   echo "     $(used)% used with $pgs PGs more"
   for o in "${OSDS[@]}"; do grep -q "PGs are many for a store of" "build/osd$o.log" || fail "above: osd.$o does not say why it is full"; done
@@ -372,7 +397,21 @@ above() {
   ok "recovery to a store above its end pauses, and goes on after deletes"
 }
 
-# Before anything is touched: toofull, noroom, above and waysout need a store of 1000 MiB for the core of
+# Before anything is touched: the pools that the steps make, and remove, are not there. ("create" is content with one
+# that is.)
+there=$(c osd pool ls) || fail "cannot list the pools"
+for w in "${WHAT[@]}"; do
+  case $w in
+    order) names=(full-order) ;;
+    toofull | noroom) names=("$w") ;;
+    above | waysout) names=("$w" "$w-pgs") ;;
+    *) names=("full-$w") ;;
+  esac
+  for p in "${names[@]}"; do
+    ! grep -qxF -- "$p" <<<"$there" || { echo "pool $p is there already, and $w would write to it and remove it"; exit 1; }
+  done
+done
+# Also before: toofull, noroom, above and waysout need a store of 1000 MiB for the core of
 # their PG, and all but toofull take their sizes from the whole OSD.
 if [[ " ${WHAT[*]} " =~ \ (toofull|noroom|above|waysout)\  ]]; then
   for o in "${OSDS[@]}"; do
@@ -403,7 +442,6 @@ above_95() { full && (($(used_1000) >= 950)); }
 nothing_missing() { [[ $(missing "$1") == 0 ]]; }
 waysout() {
   local v=${OSDS[2]} o mib pgs way left long=(--osd-min-pg-log-entries 100000 --osd-max-pg-log-entries 100000)
-  WAYSOUT=1
   # The 32 PGs of quickstart.sh's pool alone would make these stores full before 95%.
   remove_nv3
   for way in ratio option; do
@@ -489,7 +527,6 @@ waysout() {
   alive "fewer PGs"
   drop_pool waysout
   pg_limit
-  WAYSOUT=
   until_ 60 "the space is back" below 30
   if [[ $NV3 ]]; then
     make_nv3 >/dev/null 2>&1 || fail "pool nv3 could not be made again as it was"

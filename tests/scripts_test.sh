@@ -1420,9 +1420,10 @@ if text("stop_at") and re.search(text("stop_at"), line) and at:
 if text("fails") and re.search(text("fails"), line): sys.exit(1)
 w = json.load(open(st + "/world"))
 pools, away = w["pools"], [o for o in "012" if not os.path.exists(root + "/build/osd%s.pid" % o)]
-full = lambda: w["use"] / 100 >= w["ratio"] or "waysout-pgs" in pools
+many = any(n.endswith("-pgs") for n in pools)
+full = lambda: w["use"] / 100 >= w["ratio"] or many
 skips = any(c.endswith("osd_debug_skip_full_check_in_recovery true") for c in w["config"])
-if not away and "waysout-pgs" not in pools and (not full() or skips): w["missing"] = 0
+if not away and not many and (not full() or skips): w["missing"] = 0
 def done(out="", rc=0):
     open(st + "/world.new", "w").write(json.dumps(w)); os.rename(st + "/world.new", st + "/world")
     if out: print(out)
@@ -1435,8 +1436,10 @@ if prog == "rados":
     done(objects)
 if prog == "python3":  # full-fill.py POOL CMD ...
     if a[2] == "fill":
-        kind, count = a[3], int(a[5])
+        kind = a[3]
         if full(): done("not one write was stored: the OSDs were full before", 1)
+        if a[1].startswith("full-"): w["use"] = 96; done()
+        count = int(a[5]) if len(a) > 5 else 1
         w["use"] += count * 4 / 2048 * 100 if kind == "data" else 0.6
         if away and kind == "small": w["missing"] += count
         done(rc=2)
@@ -1463,7 +1466,11 @@ if a[0] == "osd" and a[1].startswith("set-"):
     done()
 if a[0] == "config":
     w["config"] = [c for c in w["config"] if not c.startswith(" ".join(a[2:4]) + " ")] + ([" ".join(a[2:5])] if a[1] == "set" else []); done()
-if say == "df -f json": done(json.dumps({"pools": [{"name": n, "stats": {"objects": 0}} for n in pools]}))  # what was reported last
+if say == "df -f json": done(json.dumps({"pools": [{"name": n, "stats": {"objects": p.get("counted", 0)}} for n, p in pools.items()]}))  # what was reported last
+if say == "osd dump -f json":
+    done(json.dumps({"pools": [dict({"pool_name": n, "pg_num": int(p.get("pg_num", 1)), "pg_placement_num": int(p.get("pg_num", 1)), "snap_seq": 0, "pool_snaps": [], "removed_snaps": "[]",
+                                     "quota_max_bytes": 0, "options": {}, "tier_of": -1, "erasure_code_profile": "", "flags_names": "hashpspool,split_reads,supports_omap",
+                                     "application_metadata": {x: {} for x in p.get("apps", [])}}, **p.get("dump", {})) for n, p in pools.items()]}))
 use = w["use"]
 if say == "osd df -f json" and full() and text("df_late"): os.unlink(st + "/df_late"); use = 94.9
 if say == "osd df -f json": done(json.dumps({"nodes": [{"id": i, "kb": w["mib"] * 1024, "utilization": use} for i in range(3)]}))
@@ -1528,9 +1535,9 @@ t_full_waysout_use_is_reported_late() {  # seen on a cluster: full, and 94.9% us
   world; echo x >"$ST/df_late"; full_check waysout; expect 0 "the map says full before the use does"
   [[ ! -f $ST/df_late ]] || no "never looked at the use"
 }
-stopped_at() {  # PATTERN
+stopped_at() {  # PATTERN [STEP]
   rm -f "$ST/stopped"
-  world; echo "$1" >"$ST/stop_at"; full_check waysout
+  world; echo "$1" >"$ST/stop_at"; full_check "${2:-waysout}"
   [[ -f $ST/stopped ]] || no "never came to '$1'"
   [[ $rc != 0 ]] || no "stopped at '$1': exit 0"
   as_before "stopped at '$1'"
@@ -1572,9 +1579,42 @@ t_full_waysout_nv3_has_data() {
   expect 1 "nv3 with an object"; says "nv3 is not empty"; untouched "nv3 with an object"
   world; echo "rados" >"$ST/fails"; full_check waysout
   expect 1 "nv3 that cannot be listed"; says "cannot tell if pool nv3 is empty"; untouched "nv3 that cannot be listed"
-  world; sed -i 's/"nv3": {/"nv3": {"erasure_code_profile": "k2m1", /' "$ST/world"; rm "$ST/fails"; full_check waysout
-  expect 1 "an erasure-coded nv3"; says "only a replicated one"; untouched "an erasure-coded nv3"
 }
+# An object that is only left in a snapshot is not in `rados ls`.
+t_full_waysout_nv3_counts_objects() {
+  world; sed -i 's/"nv3": {/"nv3": {"counted": 1, /' "$ST/world"; full_check waysout
+  expect 1 "nv3 with an object by ceph df"; says "nv3 is not empty by ceph df"; untouched "nv3 with an object by ceph df"
+}
+# What make_nv3() would not make again.
+t_full_waysout_nv3_has_more() {
+  local more
+  for more in '"snap_seq": 3' '"pool_snaps": [{"snapid": 1, "name": "s"}]' '"removed_snaps": "[1~1]"' '"quota_max_bytes": 1000' '"quota_max_objects": 5' \
+    '"options": {"compression_mode": "aggressive"}' '"erasure_code_profile": "k2m1"' '"tier_of": 4' '"pg_placement_num": 8' \
+    '"flags_names": "hashpspool,nodelete"' '"application_metadata": {"rbd": {"k": "v"}}'; do
+    world; sed -i "s/\"nv3\": {/\"nv3\": {\"dump\": {${more//\//\\/}}, /" "$ST/world"; full_check waysout
+    expect 1 "nv3 with $more"; says "this would be lost: "; untouched "nv3 with $more"
+  done
+  says "metadata of application rbd"
+  world; echo "osd dump" >"$ST/fails"; full_check waysout
+  expect 1 "a map that cannot be had"; says "cannot tell what pool nv3 has"; untouched "a map that cannot be had"
+}
+# The older steps put back the same: stopped with an OSD away, with the full ratios down, and with many PGs.
+t_full_toofull_stopped() { stopped_at "toofull fill mid" toofull; stopped_at "set-full-ratio 0.01" toofull; }
+t_full_noroom_stopped() { stopped_at "noroom touch" noroom; }
+t_full_above_stopped() { stopped_at "above fill small" above; stopped_at "pg dump" above; }
+# A pool of that name that was there is not the script's to remove.
+t_full_pool_is_there() {
+  local p what
+  for what in toofull:toofull noroom:noroom above:above above-pgs:above waysout:waysout waysout-pgs:waysout full-order:order full-tiny:tiny; do
+    p=${what%:*}
+    world; sed -i "s/\"nv3\": {/\"$p\": {\"objects\": \"x\"}, &/" "$ST/world"; full_check "${what#*:}"
+    expect 1 "pool $p is there"; says "pool $p is there already"
+    untouched "pool $p is there"
+    pools_are "{\".mgr\": {}, \"$p\": {\"objects\": \"x\"}, \"nv3\": $NV3}" "pool $p was there"
+  done
+}
+t_full_fill_stopped() { stopped_at "full-tiny churn" tiny; stopped_at "full-tiny verify" tiny; }
+t_full_order_stopped() { stopped_at "full-order order" order; }
 t_full_waysout_nv3_gets_data() {  # after the first look
   world; touch "$ST/nv3_later"; echo x >"$ST/nv3_later"; full_check waysout
   expect 1 "nv3 gets an object"; says "nv3 is not empty"
