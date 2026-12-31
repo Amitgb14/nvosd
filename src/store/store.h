@@ -227,6 +227,9 @@ class Txn {
   std::shared_ptr<CommitTrack> track;
   // One of several commits for a transaction, and not the last: `track` gets what it waits for, not its times.
   bool step = false;
+  // Of transactions that are joined in this one (join_without()): commit_staged() gives them its times. What it
+  // waits for is in `track` alone, so that it is counted once.
+  std::vector<std::shared_ptr<CommitTrack>> joined;
 
   // Objects are named as Ceph names them, by ghobject_t (an hobject_t, a
   // shard id and a generation); the hobject_t forms name the object with no
@@ -560,7 +563,8 @@ class Store {
   // Bytes that commit() takes when has_room() says no.
   uint64_t slack() const;
   // What a transaction needs. (Reads the index.)
-  rt::Task<Need> need(const Txn& txn);
+  // commit: it is for a commit that follows, as in admit(): for commit_staged().
+  rt::Task<Need> need(const Txn& txn, bool commit = false, CommitTrack* track = nullptr);
   // One that will be committed later counts from now on, for has_room() and admit(),
   // until this goes: right before its commit(). Null, and it does not count, if its
   // size is not known (need_at_most() of a clone).
@@ -700,6 +704,9 @@ class Store {
   rt::Mutex& staged_turn();
   // Locks it. The wait counts as a commit's for its turn.
   rt::Task<void> take_staged_turn(CommitTrack* track);
+  // read_index(), and a wait for free space that is over when wait() returns: counted as a commit's.
+  rt::Task<void> read_for_commit(std::function<void()> fn, CommitTrack* track);
+  rt::Task<bool> space_for_commit(std::function<rt::Task<bool>()> wait, CommitTrack* track);
   // The bytes, about, that the commit_staged() calls under way have still to write, 0
   // without one. Others leave them free. Not in fullness(): it is soon over. Of those in line
   // for their turn: what each adds in the end, and once what the largest takes meanwhile.

@@ -51,13 +51,20 @@ class StagedCommit {
     return !Txn::is_coll_op(op.kind) && (op.oid == o || op.oid2 == o);
   }
 
+  static bool clones(const Txn& txn) {
+    return std::any_of(txn.ops_.begin(), txn.ops_.end(), [](auto& op) {
+      return op.kind == Txn::kClone || op.kind == Txn::kCloneRange || op.kind == Txn::kRename;
+    });
+  }
+
   rt::Task<int> run(Txn txn) {
     const ghobject_t &meta = how_.meta, fresh = new_meta(meta), list = new_list(meta);
     track_ = std::exchange(txn.track, nullptr);
     if (track_ && track_->began == CommitTrack::Time{}) track_->began = CommitTrack::Clock::now();
-    clones_ = std::any_of(txn.ops_.begin(), txn.ops_.end(), [](auto& op) {
-      return op.kind == Txn::kClone || op.kind == Txn::kCloneRange || op.kind == Txn::kRename;
-    });
+    joined_ = std::exchange(txn.joined, {});
+    for (auto& t : joined_)
+      if (t->began == CommitTrack::Time{}) t->began = CommitTrack::Clock::now();
+    clones_ = clones(txn);
     // A PG log counts from here on: others leave free what it has to write. (Not a small one: that
     // goes in one, or not at all.) What the last try has read is known.
     const uint64_t bytes = txn.record_bound();
@@ -160,7 +167,7 @@ class StagedCommit {
       std::vector<std::pair<std::string, ghobject_t>> objects;
       bool more = false, whole = false;
       int bad = 0;
-      co_await s_.read_index([&] {
+      co_await read([&] {
         objects.clear();
         guard.clear();
         more = whole = false;
@@ -224,7 +231,7 @@ class StagedCommit {
         continue;
       }
       if (r == -ENOSPC && how_.again) {
-        const bool again = co_await how_.again();
+        const bool again = co_await s_.space_for_commit(how_.again, track_.get());
         if (again) continue;
       }
       if (r < 0) co_return r;
@@ -246,12 +253,21 @@ class StagedCommit {
     t.step = !last;
     const int r = co_await s_.commit(std::move(t));
     if (last && track_ && track_->applied != CommitTrack::Time{}) track_->clones = clones_;  // not our own renames
+    if (last && track_)
+      for (auto& j : joined_) {
+        j->applied = track_->applied;
+        j->written = track_->written;
+        j->durable = track_->durable;
+        j->beside_ckpt = track_->beside_ckpt;
+      }
     co_return r;
   }
+  // The index, for a commit: it counts as its wait.
+  rt::Task<void> read(std::function<void()> fn) { return s_.read_for_commit(std::move(fn), track_.get()); }
   // What adds the new omap: all of txn at once, or a step of the second copy.
   rt::Task<int> commit_new(Txn t, bool whole = false) {
     if (how_.leave) {
-      const Need n = co_await s_.need(t);
+      const Need n = co_await s_.need(t, true, track_.get());
       // (What only frees need not ask, and must not: it would wait for all that is announced.)
       if (!n.frees()) {
         Need all = n;
@@ -384,7 +400,7 @@ class StagedCommit {
     for (bool first = true, more = true; more; first = false) {
       OldKeys here;
       std::string last;
-      co_await s_.read_index([&] {
+      co_await read([&] {
         more = false;
         here = {};
         uint64_t seen = 0;
@@ -414,7 +430,7 @@ class StagedCommit {
     bool there = false;
     Txn attrs;
     uint64_t size = 0;
-    co_await s_.read_index([&] {
+    co_await read([&] {
       attrs = Txn();
       const OnodeRef on = s_.lookup(how_.meta);
       there = on != nullptr;
@@ -431,7 +447,7 @@ class StagedCommit {
     for (bool first = true, more = there && !kept.cleared; more; first = false) {
       Pairs p{*this, fresh};
       std::string last;
-      co_await s_.read_index([&] {
+      co_await read([&] {
         p.kv.clear();
         p.bytes = 0;
         more = false;
@@ -491,7 +507,7 @@ class StagedCommit {
   rt::Task<int> build_list(ghobject_t list) {
     ceph::bufferlist guard;
     bool have = false;
-    co_await s_.read_index([&] {
+    co_await read([&] {
       guard.clear();
       have = s_.omap_get(*s_.lookup(new_meta(how_.meta)), how_.guard, &guard);
     });
@@ -523,6 +539,7 @@ class StagedCommit {
   Txn rest_;
   std::function<void()> on_applied_;
   std::shared_ptr<CommitTrack> track_;
+  std::vector<std::shared_ptr<CommitTrack>> joined_;
   bool clones_ = false;  // txn does
 };
 
@@ -533,6 +550,13 @@ Txn StagedCommit::join(std::vector<Txn> txns, const ghobject_t& meta,
   for (auto& [first, last] : ranges) out.omap_rmkeyrange(meta, first, last);
   std::vector<std::function<void()>> applied;
   for (auto& t : txns) {
+    // The first record is that of the whole, the others get its times.
+    if (t.track) {
+      t.track->clones = clones(t);
+      if (out.track) out.joined.push_back(std::move(t.track));
+      else out.track = std::move(t.track);
+    }
+    for (auto& j : t.joined) out.joined.push_back(std::move(j));
     if (t.on_applied) applied.push_back(std::move(t.on_applied));
     for (auto& op : t.ops_) {
       if (op.kind == Txn::kOmapSet && op.oid == meta) {

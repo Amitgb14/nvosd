@@ -84,7 +84,7 @@ bool too_large(const Store& s, const Txn& txn);
 // Those that go in several take turns, one at a time in a store: the space for
 // the second copy, and for the removals, is needed once.
 // Txn::track is one record for all of it: with the times of the last commit, the one that calls on_applied, and
-// with every wait, also for the turn and in admit(). (Not in it: reading how large meta's omap is.)
+// with every wait, also for the turn, in admit() and in Staged::again, and for the index pages it reads itself.
 rt::Task<int> commit_staged(Store& s, Txn txn, Staged how);
 
 // At the start, before anyone reads the objects: finishes, or removes, what a
@@ -95,7 +95,8 @@ rt::Task<int> recover_staged(Store& s);
 
 // Several transactions as one, in their order, less all that they do to meta's omap
 // keys in `ranges` ([first, last)): these are removed. edit: called for each other
-// pair they set there, and may change it.
+// pair they set there, and may change it. Those with a record (Txn::track): the first has all that the whole then
+// waits for, the others get its times (Txn::joined).
 Txn join_without(std::vector<Txn> txns, const ghobject_t& meta,
                  const std::vector<std::pair<std::string, std::string>>& ranges,
                  const std::function<void(const std::string&, ceph::bufferlist&)>& edit = {});
