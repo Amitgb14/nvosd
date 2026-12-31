@@ -372,7 +372,7 @@ Each step ends with something that runs.
    BlueStore's 4.66 (BlueStore and nvosd-osd were not measured on filled
    images). nvosd-osd's large writes are slower than both here, with one
    core per OSD. The KV-cache benchmark (vLLM and LMCache, time to first token;
-   LLMCACHE.md on branch nvosd/goal-find-out-whether-nvosd), on one-OSD
+   `LLMCACHE.md`), on one-OSD
    clusters of each: with 4 prompts at once a request takes 143 ms on
    nvstore, 167 on BlueStore and 141 on nvosd-osd; with 8, 141, 160 and
    140; a 16k-token prompt alone 208, 216 and 226 ms. Worth shipping: yes, for data pools, after the gaps below.
@@ -498,6 +498,6 @@ thousand.
 - **Keeping up with Ceph**: an out-of-tree patch against a fast-moving
   interface (`omap_iterate` is recent). Pin to Ceph releases.
 - **Licence**: no issue expected: nvosd is LGPL-2.1 or LGPL-3, as Ceph
-  (`COPYING`, added on branch nvosd/goal-find-out-whether-nvosd).
+  (`COPYING`).
 - Open: one reactor thread per shard as now, or run shards on Ceph's own
   op shard threads (fewer threads, but Ceph's threads block)?

@@ -123,8 +123,8 @@ run here.
 | Mixed PGs with classic OSDs | Yes | No; pools of nvosd OSDs only. nvosd refuses a mixed PG: its I/O waits, with a cluster log error |
 | Migration from BlueStore | Wipe a drive, bring it back as FlashStore, backfill | Data move between pools |
 | Ceph releases | 21.2.0 (the product page also lists 20.2.5 and 20.2.4) | 21.2.0 |
-| Delivery | Unsigned packages for Debian, Ubuntu and Alma on GitHub; no fee | Source only, private repository |
-| License | LGPL-3.0 daemon, MPL-2.0 or LGPL client libraries | LGPL |
+| Delivery | Unsigned packages for Debian, Ubuntu and Alma on GitHub; no fee | Source only |
+| License | LGPL-3.0 daemon, MPL-2.0 or LGPL client libraries | LGPL-2.1 or LGPL-3 |
 | Maturity | Public preview, "not yet recommended for production data" | Lab only, on-disk format still changes |
 
 ### Published results
@@ -175,11 +175,10 @@ on the same drives.
 
 ### How it is delivered today
 
-- **Source only**, in the private GitHub repository `Amitgb14/nvosd`. A
-  tester needs to be added as a collaborator. There are no packages,
-  container images or prebuilt binaries yet.
-- **License:** nvosd links Ceph's code, so it is LGPL like Ceph; anyone
-  given a binary must be able to get the source.
+- **Source only**, in the public GitHub repository `Amitgb14/nvosd`. There
+  are no packages or prebuilt binaries yet.
+- **License:** nvosd links Ceph's code, so it is LGPL-2.1 or LGPL-3 like
+  Ceph (`COPYING`); anyone given a binary must be able to get the source.
 - **Lab use only.** Do not put data you want to keep on it:
   - the on-disk format still changes between commits (a new build may need
     `--mkfs`), with no upgrade path;
@@ -279,7 +278,7 @@ nobody has yet run them from scratch on another machine.
 | Compression options | `osd_compression_test`; `scripts/compression-check.sh` (`quickstart.sh --size 3`) | which options warn, where and how often; on a cluster the warning comes and goes, the cluster log has it once, and data is written and read meanwhile |
 | `pg_num` | `osd_pg_num_test`; `scripts/pg-num-check.sh` (`quickstart.sh --size 3`) | when the OSD warns, and which merges it refuses; on a cluster a pool that is to shrink goes on working, one that grew is warned of, also after a restart |
 | PG log size | `scripts/pg-log-check.sh` (`quickstart.sh --size 2 --cores 8`) | logs of thousands of entries with names of 2 KiB, on the smallest store log: merged by a replica and by a primary, divergent, written while the OSD is killed; objects that only a lost OSD had, also in logs of an older build (`created`, `twice`, `upgrade`), and stores written by both builds in turn (`back`); an OSD that is behind and one with writes of its own, back at once on objects of an older build (`missed`); objects that only an OSD has which no longer serves the PG (`stray`); an object whose version is damaged (`damaged`); and a backfill that removes 9000 objects |
-| Full OSDs | `scripts/full-check.sh`, on a cluster of its own with small stores (`quickstart.sh --osds 3 --size 2 --cores 1`; `toofull` and `noroom` put all their data on one core, and stop at once where it does not fit) | pools filled with omap (small, middle, large values), data, and all of it, until writes are refused: no OSD stops, also when one restarts, what was acked is there, and deletes give the space back; `recovery_toofull` and `backfill_toofull`, by the ratios, half way through a backfill, and for one object that does not fit beside its old copy; writes of one client to one object, some of them without room, arrive in the order it sent them |
+| Full OSDs | `scripts/full-check.sh`, on a cluster of its own with small stores (`quickstart.sh --osds 3 --size 2 --cores 1`; `toofull`, `noroom`, `above` and `waysout` put all their data on one core, and stop at once where it does not fit; `waysout` needs pool `nv3` empty, removes it, and makes it again) | pools filled with omap (small, middle, large values), data, and all of it, until writes are refused: no OSD stops, also when one restarts, what was acked is there, and deletes give the space back; `recovery_toofull` and `backfill_toofull`, by the ratios, half way through a backfill, and for one object that does not fit beside its old copy; what gets an OSD out of the first (`waysout`); writes of one client to one object, some of them without room, arrive in the order it sent them |
 | Stored maps | `osd_maps_test`; `scripts/old-maps-check.sh`; `scripts/maps-check.sh OLD_NVOSD_OSD`; `scripts/map-wait.sh` (measures) | maps against those of simulated monitors, with crashes, damage, wrong CRCs, no room and maps larger than a log record; what clients with an older map are sent, also those whose op waits here as its PG moves; how long clients wait when their PG gets another primary; on the cluster, with a build from before maps were stored as incrementals: upgrade, refusal by the old build, a damaged map, the way back and up again, with data |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
 | Cost of a change | `bench/write-cost.sh cpu\|iops BEFORE AFTER` | 4 KiB overwrites at QD1, 16 and 64 with two builds of `nvosd-osd` in turn: CPU time per write or IOPS, and how far off the difference can be. For single steps of a write without a cluster: `build/nvosd/tools/bench/nvosd-op-cost` |
@@ -948,6 +947,35 @@ and the other replicas have the write by then. Hence:
   that do not exist (two: it changed meanwhile, one: too large for the log); an
   OSD that knows only two and one takes it for too large, and waits longer from
   try to try.
+- **A full OSD that misses objects** (#203) does not get out of that by itself, as with
+  `ceph-osd`: recovery to it waits (`recovery_toofull`), and what it misses, a list in its
+  store, takes room until the objects are there. What helps goes by what made it full, so look at
+  `ceph osd df` first (tried with `scripts/full-check.sh waysout`, but for what is said below):
+  - **Its use is above the full ratio**, 95%. One of these, until nothing is missing:
+    - `ceph osd set-full-ratio 0.96`, then back to 0.95. The ratio must be above the use of the fullest
+      OSD, and below 0.97, the failsafe ratio. It holds for the whole cluster, and clients write again, too.
+    - `ceph config set osd/class:nvosd osd_debug_skip_full_check_in_recovery true`, then
+      `ceph config rm osd/class:nvosd osd_debug_skip_full_check_in_recovery`: only recovery goes on. (The class
+      is that of the nvosd OSDs in your cluster.) It is a developers' option: never leave it on, and **never set
+      it for all OSDs**. A BlueStore OSD aborts when it gets an object above the failsafe ratio; nvosd refuses it.
+
+    Watch `ceph osd df` meanwhile. From 97% on neither helps, only deletes, or more room (not tried).
+  - **Its use is below the full ratio, and the map says `OSD_FULL` all the same**: it has too many PGs for
+    its size. Neither of the two helps: the OSD itself refuses the objects, for the room it keeps for its
+    PGs' writes. Remove a pool that is not needed, delete data (step `above`), or move PGs to
+    other OSDs (not tried; each PG less gives 4.5 MiB on its core). The OSD's log says "PGs are many
+    for a store of" only if that makes it full below some 78%.
+
+  The second is for small stores only. With the PGs spread evenly over 8 cores that room makes an
+  OSD full before the 95% from some 140 PGs on at 9.4 GB, 1100 at 100 GB, 10600 at 1 TB and
+  42400 at 4 TB (worked out with `room_end()`; `mon_max_pg_per_osd` is 500). An object that is
+  missing takes some 320 bytes with a name of 100 bytes, and 8.2 KB with one of 2 KiB: the name is in it
+  twice, and an entry of more than 4 KiB has blocks of its own, here two. (Measured on a test store, with
+  10000 and 5000 of them.) With up to 1200 PGs, one outage leaves some 340000 at most if one other OSD is the
+  primary of all of them, and up to 40000 more for each further one (`--resent-log-entries`). With more PGs it
+  can be more, as each keeps at least 250 log entries (`osd_min_pg_log_entries`): 10600 PGs, 2.65 million.
+  340000 are 0.11% of 100 GB and 0.011% of 1 TB, with names of 2 KiB 2.8% and 0.28%. A backfill begins with
+  none. Several outages with no recovery between them can leave more.
 - **Pushes that are too old**: when the primary stops a recovery or backfill, in
   the same interval too, what the target is still storing of it is dropped. The
   object may be deleted by the time it would be in place.
