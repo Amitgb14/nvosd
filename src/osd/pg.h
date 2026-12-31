@@ -524,7 +524,7 @@ class PG : public PeeringState::PeeringListener, public DoutPrefixProvider {
   std::map<hobject_t, std::shared_ptr<rt::Event>> recovering_;
   ReadErrors read_errors_;  // logged in this interval
   std::map<pg_shard_t, BackfillReach> backfill_reach_;  // per target
-  std::map<pg_shard_t, bool> backfill_degraded_;  // was the PG, as the target's backfill began in this interval?
+  std::map<pg_shard_t, bool> backfill_degraded_;  // was the PG, while the target was filled in this interval?
   // A backfill target has these objects after its last_backfill now (less than 0: no more). Those
   // up to there PeeringState counts.
   void target_has(pg_shard_t peer, const object_stat_sum_t& more);

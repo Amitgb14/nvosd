@@ -4209,6 +4209,59 @@ TEST_F(CopyTest, DegradedGoesOnToItsEnd) {
   });
 }
 
+// The same where the PG becomes degraded only while the target waits: it was empty, and clients write.
+TEST_F(CopyTest, DegradedOnlyAfterItBegan) {
+  run([&]() -> rt::Task<void> {
+    co_await alone();
+    co_await put("a", {});
+    write("a", false);
+    co_await answers(1, {}, [] { return true; });  // (it is on the disk)
+    co_await moves({0, 1}, {}, CEPH_OSDMAP_NOREBALANCE);
+    EXPECT_TRUE(co_await until([&] { return ours().held_back(); })) << state();
+    EXPECT_EQ(degraded(), 0);
+    for (int i = 100; i < 163; ++i) write("o" + std::to_string(i));  // (one batch, with the PG's own object)
+    write("p1"), write("p2");
+    ours().publish_stats_to_osd();  // (as every few seconds)
+    EXPECT_TRUE(co_await until([&] { return !ours().held_back(); })) << state();
+    EXPECT_EQ(degraded(), 65);
+    co_await r.sleep_for(50ms);  // (listed)
+    write("p1", false), write("p2", false);
+    EXPECT_TRUE(co_await next_batch(1)) << state();
+    EXPECT_FALSE(last(1).is_max());
+    EXPECT_EQ(degraded(), 0);
+    EXPECT_FALSE(ours().ps().is_degraded()) << "this tests nothing";
+    EXPECT_TRUE(co_await next_batch(1)) << state();
+    EXPECT_TRUE(last(1).is_max());
+    co_await stays_here();
+  });
+}
+
+// That it was degraded holds for one interval: the same target is held in the next one, where its
+// objects are only misplaced.
+TEST_F(CopyTest, HeldAgainInTheNextInterval) {
+  run([&]() -> rt::Task<void> {
+    co_await filled(20);
+    co_await moves({0, 1}, {}, CEPH_OSDMAP_NOREBALANCE);
+    EXPECT_EQ(degraded(), all());
+    EXPECT_TRUE(co_await next_batch(1)) << state();
+    EXPECT_TRUE(last(1).is_max());
+    co_await stays_here();
+    co_await moves({1}, {}, CEPH_OSDMAP_NOREBALANCE);
+    EXPECT_EQ(degraded(), 0);
+    EXPECT_EQ(misplaced(), all());
+    EXPECT_TRUE(co_await until([&] { return ours().held_back(); })) << state();
+    int looks = 0;
+    EXPECT_TRUE(co_await answers(1, names(), [&] { return ++looks > 20; }));
+    EXPECT_TRUE(last(1).is_min());
+    EXPECT_EQ(misplaced(), all());
+    change_and_apply({1}, 0, [&](OSDMap::Incremental& i) { i.new_flags = map->get_flags() & ~CEPH_OSDMAP_NOREBALANCE; });
+    EXPECT_TRUE(co_await next_batch(1)) << state();
+    EXPECT_TRUE(last(1).is_max());
+    EXPECT_EQ(misplaced(), 0);
+    co_await stays_here();
+  });
+}
+
 // But the next target may be there only for a better place: norebalance holds that one.
 TEST_F(CopyTest, TheNextTargetIsHeld) {
   run([&]() -> rt::Task<void> {
