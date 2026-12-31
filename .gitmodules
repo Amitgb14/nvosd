@@ -1,3 +1,6 @@
 [submodule "third_party/ceph"]
 	path = third_party/ceph
 	url = https://github.com/ceph/ceph.git
+[submodule "third_party/ofi-rma"]
+	path = third_party/ofi-rma
+	url = https://github.com/mmgaggle/ofi-rma

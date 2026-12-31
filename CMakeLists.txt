@@ -65,9 +65,19 @@ add_library(nvosd_osd STATIC src/osd/mon_session.cc src/osd/osd.cc src/osd/cls_l
 add_library(nvosd_maps STATIC src/osd/map_builder.cc src/osd/map_store.cc)
 target_link_libraries(nvosd_maps PUBLIC nvosd_store ceph_osd_reuse)
 target_link_libraries(nvosd_osd PUBLIC nvosd_maps)
-# Our client (benchmarks, tests): fan-out writes.
+# Reads into the client's memory: the messages (always), and libfabric (only when asked for).
+option(NVOSD_RDMA "Reads into the client's memory with libfabric (nvosd-osd --rdma; a prototype)" OFF)
+add_library(nvosd_oob STATIC src/osd/oob_wire.cc src/osd/oob_push.cc src/osd/oob_window.cc)
+target_link_libraries(nvosd_oob PUBLIC nvosd_rt ceph_deps)
+if(NVOSD_RDMA)
+  add_subdirectory(third_party/ofi-rma EXCLUDE_FROM_ALL)
+  target_compile_definitions(nvosd_oob PRIVATE NVOSD_RDMA)
+  target_link_libraries(nvosd_oob PUBLIC ofi_rma::ofi_rma)
+endif()
+target_link_libraries(nvosd_osd PUBLIC nvosd_oob)
+# Our client (benchmarks, tests): fan-out writes, reads into its own memory.
 add_library(nvosd_client STATIC src/client/client.cc)
-target_link_libraries(nvosd_client PUBLIC nvosd_net ceph_osd_reuse)
+target_link_libraries(nvosd_client PUBLIC nvosd_net nvosd_oob ceph_osd_reuse)
 
 # The cls_* API that Ceph's class plugins call: an object library, so every
 # function is in the binary (plugins reach them through dlopen, not links).
@@ -285,3 +295,9 @@ add_test(NAME client_test COMMAND client_test)
 add_executable(key_length_test tests/key_length_test.cc)  # bench/key-length
 target_link_libraries(key_length_test PRIVATE GTest::gtest_main)
 add_test(NAME key_length_test COMMAND key_length_test)
+add_executable(osd_oob_test tests/osd_oob_test.cc)
+target_link_libraries(osd_oob_test PRIVATE nvosd_oob ceph_osd_reuse GTest::gtest)
+if(NVOSD_RDMA)
+  target_compile_definitions(osd_oob_test PRIVATE NVOSD_RDMA)
+endif()
+add_test(NAME osd_oob_test COMMAND osd_oob_test)

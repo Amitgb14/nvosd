@@ -66,6 +66,7 @@ int main(int argc, const char** argv) {
   uint64_t size_gib = 4;
   uint32_t cut_one_in = 0;
   std::string hung_io;
+  std::string rdma, rdma_addr;  // libfabric's provider, and our address there; empty: none
   uint32_t resent_wait_s = 120, resent_entries = 40000;
   long cache_mb = -1;  // data cache per OSD core; -1: by osd_memory_target
   unsigned mkfs_cores = 1;
@@ -110,6 +111,20 @@ int main(int argc, const char** argv) {
       }
     }
     else if (ceph_argparse_witharg(args, i, &val, "--inject-hung-io", (char*)nullptr)) hung_io = val;
+    else if (ceph_argparse_witharg(args, i, &val, "--rdma", (char*)nullptr)) {
+      if (val.empty()) {
+        std::cerr << "--rdma must be the name of a libfabric provider, such as tcp or verbs\n";
+        return 2;
+      }
+      rdma = val;
+    }
+    else if (ceph_argparse_witharg(args, i, &val, "--rdma-addr", (char*)nullptr)) {
+      if (val.empty()) {
+        std::cerr << "--rdma-addr must be an address of this host\n";
+        return 2;
+      }
+      rdma_addr = val;
+    }
     else if (ceph_argparse_flag(args, i, "--mkfs", (char*)nullptr)) mkfs = true;
     else if (ceph_argparse_flag(args, i, "--boot-without-room", (char*)nullptr)) boot_without_room = true;
     else if (ceph_argparse_witharg(args, i, &val, "--size", (char*)nullptr)) size_gib = std::stoull(val);
@@ -120,7 +135,11 @@ int main(int argc, const char** argv) {
     else ++i;  // ceph options, handled by global_init
   }
   if (data.empty()) {
-    std::cerr << "usage: nvosd-osd --osd-data DIR -c ceph.conf [--addr IP] [--port N] [--poll-idle-us N | --poll | --no-poll] [--boot-without-room]\n";
+    std::cerr << "usage: nvosd-osd --osd-data DIR -c ceph.conf [--addr IP] [--port N] [--poll-idle-us N | --poll | --no-poll] [--boot-without-room] [--rdma PROVIDER [--rdma-addr IP]]\n";
+    return 2;
+  }
+  if (!rdma_addr.empty() && rdma.empty()) {
+    std::cerr << "--rdma-addr says nothing without --rdma\n";
     return 2;
   }
   int id;
@@ -369,6 +388,17 @@ int main(int argc, const char** argv) {
     co_return;
   });
   std::string err;
+  if (!rdma.empty()) {
+    shared.pusher = nvosd::oob::Pusher::open(
+        {.provider = rdma, .node = rdma_addr.empty() ? addr : rdma_addr, .not_cpus = cpus}, &err);
+    if (!shared.pusher) {
+      std::cerr << "nvosd-osd: --rdma: " << err << "\n";
+      shutdown_cores();
+      _exit(1);
+    }
+    std::cout << name << " writes large reads into the memory of clients that ask for it (a prototype): "
+              << shared.pusher->describe() << std::endl;
+  }
   if (int r = shared.start_mon(*cores[0].reactor, &err); r < 0) {
     std::cerr << "nvosd-osd: " << err << "\n";
     shutdown_cores();
@@ -401,6 +431,7 @@ int main(int argc, const char** argv) {
   std::cout << "stopping" << std::endl;
   shared.health->cores_count(false);
   on_core(0, [&]() -> nvosd::rt::Task<void> { co_await osds[0]->mark_down(); });
+  if (shared.pusher) shared.pusher->stop();  // while the cores still run: ops wait for it
   on_all([&](unsigned i) -> nvosd::rt::Task<void> { co_await osds[i]->stop(); });
   shared.health->stop();
   shared.end_mon();
@@ -417,6 +448,11 @@ int main(int argc, const char** argv) {
   if (st.fanout_replies || st.fanout_acks)
     std::cout << "; fan-out: " << st.fanout_replies << " early replies, " << st.fanout_acks
               << " replica acks";
+  if (shared.pusher) {
+    const auto p = shared.pusher->stats();
+    std::cout << "; reads into clients' memory: " << p.pushed << " (" << p.bytes << " bytes), failed " << p.failed
+              << ", refused " << p.refused << ", too late " << p.expired;
+  }
   std::cout << std::endl;
   // The reactors are stopped: what remains is freed without running.
   osds.clear();

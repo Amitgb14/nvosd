@@ -286,6 +286,7 @@ nobody has yet run them from scratch on another machine.
 | Loading a model | `bench/model-load/prepare.sh` once, then `bench/model-load/run.sh MODEL_DIR` | seconds, GB/s and CPU to load safetensors through S3, CephFS and RBD, from nvosd, nvosd `--no-poll`, BlueStore and a local file |
 | Short and long keys | `bench/key-length/prepare.sh` once, then `bench/key-length/run.sh` | requests a second, latency, size of the index and bytes written, with object names and omap keys of 16, 128 and 512 bytes; `FILE=bench/key-length/limit.sh`: whether the client limits it; results in `bench/results/key-length.md` |
 | Fan-out | `build/nvosd/tools/bench/nvosd-bench --pool nv3 --qd 1 --mode both` | with and without client fan-out |
+| Reads into the client's memory | `osd_oob_test`, `osd_quiet_test`, `client_test`; `scripts/rdma-check.sh` (`quickstart.sh --osds 3`), a build with `-DNVOSD_RDMA=ON` | the fields of the messages, also cut and changed; transfers over libfabric on loopback; every way back to the reply; on the cluster every read is compared, also while an OSD is killed |
 | Load | `rados bench`, `rbd bench` | throughput; deep-scrub the pool afterwards |
 
 To report a problem: the OSD's log (`build/osdN.log`), the commit, the
@@ -1792,6 +1793,44 @@ rados -p POOL lock break rbd_mirror_leader rbd_lock client.4123 --lock-cookie "a
 
 (The commands were tried on such a lock, rbd-mirror itself was not.) Locks that
 end by themselves (with a duration) do so as before.
+
+### Reads into the client's memory
+
+A prototype (#156), and off unless `nvosd-osd` is built with
+`-DNVOSD_RDMA=ON` (needs libfabric's headers) and started with
+`--rdma PROVIDER`, a provider of libfabric: `tcp` works on any host and is for
+tests, `verbs` needs RDMA cards. `--rdma-addr` is our address
+there, that of `--addr` if not said. No card has been tried yet.
+
+The client registers a piece of its memory and sends, with a read, a token
+that names it (`src/osd/oob_wire.h`). The OSD reads as always. Then, with the
+object's lock released, a thread of its own writes the data into that memory
+(`src/osd/oob_push.h`), and only the word that it is there goes into the
+reply. The messages are those of Ceph's draft (ceph/ceph#73164), and so is
+the library that does the transfer (`third_party/ofi-rma`). **The draft is not
+merged and can change; until then this is not for `main`.**
+
+- **What qualifies:** a message with one read, 1 to 16 MiB of data. A resent
+  one only if the client says that the first is over: that one may still be
+  writing, with older data.
+- **Whatever goes wrong, the data is in the reply.** The reply says which of
+  three it was: `LANDED`, all of it is there and nothing comes later;
+  `DECLINED`, nothing was sent; neither, some of it may be there or still
+  come. In the last case, and after it sent a read again, the client must leave
+  that memory alone until 8 s after it sent the first.
+- **8 s:** a transfer begins within 5 s from when the request came, counting
+  what it waited in the OSD, and is cut off 3 s after that. These are the
+  draft's defaults; its options for each pool are not read.
+- **Memory:** 4 threads with a buffer of 16 MiB each, into which the library
+  copies the data first. At most 64 more wait, each with its data; the next go
+  into the reply. Registering the store's own buffers would save the copy, and
+  is not done.
+- **Trust:** a token lets whoever has it write to that memory. The client
+  gives it to the OSD on its usual connection. We encrypt nothing of the
+  transfer itself.
+- **Not done:** writes, traffic between OSDs, several reads in one message,
+  CRC-64/NVME (the reply does not claim
+  one), and any client but ours.
 
 ## Testing correctness
 

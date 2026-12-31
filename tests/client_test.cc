@@ -235,6 +235,124 @@ class ClientTest : public ::testing::Test {
   TestClient c{g_ctx.get(), r};
 };
 
+// Reads into our memory (osd/oob_wire.h): what we ask for, and what we make of the answer.
+struct ReadTest : ClientTest {
+  void read(bool into = true) {
+    got.reset();
+    rt::spawn_fn([this, into]() -> rt::Task<void> {
+      std::optional<oob::Delivery> d;
+      if (into) {
+        d.emplace();
+        d->token = "a token";
+      }
+      got = co_await c.read(pool, "o", 4096, 1 << 20, d);
+    });
+  }
+  // As the OSD says it: data in the reply, and res about the transfer (none: it knows nothing of it).
+  rt::Task<void> answer(int osd, const MOSDOp& to, const std::string& data, std::vector<oob::Result> res, int r = 0) {
+    auto m = ceph::make_message<MOSDOpReply>(&to, r, map->get_epoch(), kAck | kOndisk, true);
+    std::vector<OSDOp> ops(1);
+    ops[0].outdata.append(data);
+    m->claim_ops(ops);
+    if (!res.empty()) oob::encode_with(*m, osds[osd]->conn->features(), res);
+    const auto want = handled + 1;
+    osds[osd]->conn->send(std::move(m));
+    co_await until([&] { return handled >= want; });
+    co_await r_yield();
+  }
+  rt::Task<void> r_yield() {
+    co_await r.yield();
+    co_await r.yield();
+  }
+  static oob::Result said(uint32_t flags, uint64_t bytes = 0, uint32_t crc = 0) {
+    oob::Result x;
+    x.flags = flags;
+    x.bytes = bytes;
+    x.crc32c = crc;
+    return x;
+  }
+  static constexpr uint32_t kLanded = oob::Result::kLanded, kDeclined = oob::Result::kDeclined;
+  std::optional<client::ReadReply> got;
+};
+
+TEST_F(ReadTest, Answers) {
+  run([&]() -> rt::Task<void> {
+    struct Case {
+      std::string data;
+      std::vector<oob::Result> res;
+      int r;
+      bool landed, settled;
+    };
+    size_t n = 0;
+    for (const Case& x : {Case{"", {said(kLanded, 1 << 20, 7)}, 1 << 20, true, true},
+                          {"in the reply", {said(kDeclined)}, 12, false, true},
+                          {"in the reply", {said(0)}, 12, false, false},  // some of it may still come
+                          {"in the reply", {}, 12, false, true},          // an OSD that knows nothing of it
+                          {"", {said(kDeclined)}, 0, false, true}}) {     // at the object's end
+      read();
+      auto m = co_await op(0, ++n);
+      EXPECT_EQ(m->ops.size(), 1u);
+      EXPECT_EQ(m->ops[0].op.op, CEPH_OSD_OP_READ);
+      EXPECT_EQ(m->ops[0].op.extent.offset, 4096u);
+      EXPECT_EQ(m->ops[0].op.extent.length, 1u << 20);
+      EXPECT_FALSE(m->get_flags() & CEPH_OSD_FLAG_WRITE);
+      const auto d = oob::deliveries_of(*m);
+      EXPECT_EQ(d.size(), 1u);
+      if (d.size() == 1) {
+        EXPECT_EQ(d[0].token, "a token");
+      }
+      co_await answer(0, *m, x.data, x.res);
+      EXPECT_TRUE(got) << n;
+      if (!got) co_return;
+      EXPECT_EQ(got->r, x.r) << n;
+      EXPECT_EQ(got->data.to_str(), x.data) << n;
+      EXPECT_EQ(got->landed, x.landed) << n;
+      EXPECT_EQ(got->settled, x.settled) << n;
+      EXPECT_EQ(got->crc32c, x.landed ? 7u : 0u) << n;
+    }
+    read();
+    auto m = co_await op(0, ++n);
+    co_await answer(0, *m, "", {said(kDeclined)}, -ENOENT);
+    EXPECT_TRUE(got && got->r == -ENOENT && got->settled);
+    read(false);  // without a place for it
+    m = co_await op(0, ++n);
+    EXPECT_TRUE(oob::deliveries_of(*m).empty());
+    co_await answer(0, *m, "data", {});
+    EXPECT_TRUE(got && got->r == 4 && got->settled && !got->landed);
+    EXPECT_EQ(c.stats().reads, n);
+    EXPECT_EQ(c.stats().landed, 1u);
+  });
+}
+
+// Sent again: the new primary is not asked to write into our memory, as the old one may still do
+// so. We know that it is over only if it is the old one's answer that we get.
+TEST_F(ReadTest, SentAgain) {
+  run([&]() -> rt::Task<void> {
+    for (size_t n : {1, 2}) {
+      acting({0, 1, 2});
+      read();
+      auto m = co_await op(0, n);
+      acting({1, 0, 2});
+      ClientTester::resend(c);
+      auto m2 = co_await op(1, n);
+      EXPECT_EQ(m2->get_retry_attempt(), 1);
+      EXPECT_TRUE(oob::deliveries_of(*m2).empty());
+      co_await answer(0, *m, "", {said(kLanded, 1 << 20)});  // no longer the primary's
+      EXPECT_FALSE(got);
+      co_await answer(1, *m2, "in the reply", {});
+      EXPECT_TRUE(got && got->r == 12 && !got->landed && !got->settled);
+    }
+    // To the same OSD, and the first one's answer comes after all.
+    acting({0, 1, 2});
+    read();
+    auto m = co_await op(0, 3);
+    ClientTester::resend(c);
+    co_await op(0, 4);
+    co_await answer(0, *m, "", {said(kLanded, 1 << 20)});
+    EXPECT_TRUE(got && got->landed && got->settled);
+  });
+}
+
 TEST_F(ClientTest, UsualReplyCompletes) {
   run([&]() -> rt::Task<void> {
     for (bool fanout : {false, true}) {

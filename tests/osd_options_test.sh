@@ -22,5 +22,11 @@ done
 try "cannot read the OSD uuid" --resent-wait-s 0 --resent-log-entries 4294967295
 try "cannot read the OSD uuid" --inject-hung-io "$d/none"  # (the file may come later)
 try "cannot read the OSD uuid" --boot-without-room  # (it takes no value)
+for v in tcp "verbs;ofi_rxm" nosuch; do try "cannot read the OSD uuid" --rdma "$v"; done  # (opened later)
+try "--rdma must be the name" --rdma ""
+try "cannot read the OSD uuid" --rdma tcp --rdma-addr 127.0.0.1
+try "cannot read the OSD uuid" --rdma-addr 127.0.0.1 --rdma tcp
+try "--rdma-addr must be" --rdma tcp --rdma-addr ""
+try "says nothing without --rdma" --rdma-addr 127.0.0.1
 [[ $bad == 0 ]] && echo ok
 exit $bad

@@ -2750,6 +2750,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     else
       now->write_answered(*op, c, by_us);
   };
+  std::vector<oob::Result> pushed;  // what the reply says of data that it does not have
   auto reply = [&](int r, eversion_t v, version_t uv) {
     ++stats_.ops;
     if (r == -ENOENT) ++stats_.not_found;  // an answer, not a fault
@@ -2757,6 +2758,7 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     auto m = ceph::make_message<MOSDOpReply>(op.get(), r, epoch(),
                                             CEPH_OSD_FLAG_ACK | CEPH_OSD_FLAG_ONDISK, r < 0);
     m->set_reply_versions(v, uv);
+    if (!pushed.empty()) oob::encode_with(*m, c->features(), pushed);
     answered = answered || !c->closed();
     c->send(std::move(m), net::answered(*op));
     if (is_write) note_answered(r, true);
@@ -3136,6 +3138,11 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
     if (wr < 0) r = wr;
   }
   if (l) unlock_obj(oid, l);
+  if (sh_.pusher && !is_write)
+    if (const auto to = oob::deliveries_of(*op); !to.empty()) {
+      began.end();  // it has read: nothing need wait for it
+      pushed = co_await push_read(*op, r, to);
+    }
   if (!fanout) reply(r, v, uv);
   else ++stats_.ops;
   if (fanout) note_answered(r, false);
@@ -3155,6 +3162,40 @@ rt::Task<void> Osd::execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDO
       g_read_lat.store.add(w.ctx->store_read_us);
     }
   }
+}
+
+// Whatever goes wrong here, the data stays in the reply: then the client has it all the same.
+rt::Task<std::vector<oob::Result>> Osd::push_read(MOSDOp& op, int r, const std::vector<oob::Delivery>& to) {
+  using oob::Result, oob::Delivery;
+  std::vector<Result> res(op.ops.size());
+  for (auto& x : res) x.flags = Result::kDeclined;
+  auto& o = op.ops[0];
+  // (One read, for now. A reply that has no data for want of an object is an answer, too.)
+  if (r < 0 || res.size() != 1 || o.op.op != CEPH_OSD_OP_READ || o.rval < 0 ||
+      !sh_.pusher->can(to[0], o.outdata.length()))
+    co_return res;
+  // Sent again: the transfer of the first may still run, here or from another OSD, and with older
+  // data. Unless the client knows that it is over.
+  if (op.get_retry_attempt() > 0 && !(to[0].flags & Delivery::kPriorSettled)) co_return res;
+  // The client counts from when it sent it, so not from now: it may have waited here.
+  const double waited = std::max(0.0, double(ceph_clock_now()) - double(op.get_recv_stamp()));
+  // (Each as a double: a utime_t is never below 0, and the clock can have been set back.)
+  if (waited >= std::chrono::duration<double>(oob::kLease).count()) co_return res;
+  const auto start_by = rt::Clock::now() + oob::kLease -
+                        std::chrono::duration_cast<rt::Clock::duration>(std::chrono::duration<double>(waited));
+  const auto did = co_await sh_.pusher->push(to[0], o.outdata, start_by, start_by + oob::kDrain);
+  OPTRACE(&op, "into the client's memory: " << did.r << (did.started ? "" : ", not started"));
+  if (!did.started) co_return res;
+  res[0].flags = 0;  // some of it may be there, and may still come
+  if (did.r < 0 || !did.complete) co_return res;
+  res[0].flags = Result::kLanded;
+  res[0].bytes = o.outdata.length();
+  if (to[0].flags & Delivery::kCrc32c) {
+    res[0].flags |= Result::kCrc32c;
+    res[0].crc32c = did.crc32c;
+  }
+  o.outdata.clear();
+  co_return res;
 }
 
 void Osd::drop_write(spg_t pgid, const hobject_t& oid, const std::shared_ptr<net::Msgr2Conn>& c, const MOSDOp& op) {

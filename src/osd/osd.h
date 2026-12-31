@@ -42,6 +42,7 @@
 #include "osd/health.h"
 #include "osd/held.h"
 #include "osd/helper.h"
+#include "osd/oob_push.h"
 #include "osd/map_builder.h"
 #include "osd/map_share.h"
 #include "osd/map_store.h"
@@ -191,6 +192,9 @@ struct OsdShared {
   // This is the epoch of the core's map then (0: none). See FullReport.
   std::atomic<epoch_t> was_full{0};
   std::atomic<int> short_cores{0};  // whose store has a note that keeps the OSD down (short_note.h)
+  // Writes the data of large reads into the clients' memory; none unless asked for. Set before
+  // the cores serve, stopped before they stop.
+  std::unique_ptr<oob::Pusher> pusher;
   // Makes the maps, and frees old ones. (Last: it ends first.)
   Helper helper;
 };
@@ -481,6 +485,9 @@ class Osd {
   int method_flags(const std::string& cls, const std::string& method, bool* allowed) const;
   rt::Task<void> execute(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> op,
                          std::shared_ptr<AcceptedOp> accepted, uint64_t seq);
+  // The client says where in its memory it wants what op has read: there with it, if we can. What
+  // the reply is to say of each op; what is there is no longer in op.
+  rt::Task<std::vector<oob::Result>> push_read(MOSDOp& op, int r, const std::vector<oob::Delivery>& to);
   // What do_ops leaves for submit_write: the object transaction, how it
   // changes the object, and the object's user version (for reads).
   struct WriteOut {

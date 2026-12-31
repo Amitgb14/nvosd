@@ -24,6 +24,7 @@
 #include "osd/osd.h"
 #include "rt/reactor.h"
 #include "store/store.h"
+#include "client_end.h"
 #include "temp_file.h"
 
 using namespace std::chrono_literals;
@@ -32,9 +33,16 @@ namespace {
 boost::intrusive_ptr<CephContext> g_ctx;
 }
 
+namespace nvosd::net {
+struct Msgr2ConnTest {
+  static void features(Msgr2Conn& c) { c.features_ = CEPH_FEATURES_ALL; }  // as after a handshake
+};
+}  // namespace nvosd::net
+
 namespace nvosd::osd {
 
 struct OsdTest {
+  static void pusher(Osd& o, std::unique_ptr<oob::Pusher> p) { o.sh_.pusher = std::move(p); }
   static void apply(Osd& o, OSDMapRef m) { o.apply_maps({std::move(m)}, {.up = true, .up_epoch = 1}); }
   static void event(Osd& o, spg_t pg, PGPeeringEventRef e) { o.run_pg_event(pg, std::move(e)); }
   static void op(Osd& o, std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> m) {
@@ -1765,6 +1773,283 @@ TEST_F(QuietTest, ClassCallWhosePgIsRemoved) {
     EXPECT_EQ(m->ops[1].rval, 0);
     EXPECT_EQ(seen, version);
     EXPECT_EQ(the_pg(), nullptr);
+  });
+}
+
+// ---- Reads into the client's memory (osd/oob_push.h). The transfers themselves: osd_oob_test.
+struct FakePusher : oob::Pusher {
+  enum Way { kLands, kRefused, kNotStarted, kFails, kIncomplete, kWaits };
+  void stop() override {}
+  oob::PushStats stats() const override { return {}; }
+  std::string describe() const override { return "fake"; }
+  bool can(const oob::Delivery& d, uint64_t len) const override { return d.token == "good" && len >= oob::kLeast; }
+  bool submit(Job j) override {
+    ++asked;
+    start_in = j.start_by - Clock::now();
+    land_in = j.land_by - Clock::now();
+    if (way == kRefused) return false;
+    waiting = std::move(j);
+    if (way != kWaits) answer(way);
+    return true;
+  }
+  void answer(Way w) {
+    const Job j = std::move(waiting);
+    if (w == kLands || w == kIncomplete) mem = j.data->to_str();
+    const uint32_t crc = j.d->flags & oob::Delivery::kCrc32c ? oob::crc32c(*j.data) : 0;
+    if (w == kLands) j.done({0, true, true, crc});
+    if (w == kIncomplete) j.done({0, true, false, crc});
+    if (w == kFails) j.done({-ETIMEDOUT, true, false});
+    if (w == kNotStarted) j.done({-ETIMEDOUT, false, false});
+  }
+  Way way = kLands;
+  int asked = 0;
+  Clock::duration start_in{}, land_in{};
+  std::string mem;
+  Job waiting{};
+};
+
+class PushedReads : public QuietTest {
+ protected:
+  static constexpr uint64_t kLen = 2 << 20;
+  void with(std::function<rt::Task<void>()> f, bool push = true) {
+    run(1, [&, f]() -> rt::Task<void> {
+      connect();
+      net::Msgr2ConnTest::features(*conn);
+      if (push) {
+        auto p = std::make_unique<FakePusher>();
+        fake = p.get();
+        OsdTest::pusher(*osd, std::move(p));
+      }
+      co_await fill('a');
+      co_await f();
+    });
+  }
+  rt::Task<void> fill(char c) {
+    whole.clear();
+    for (uint64_t at = 0; at < kLen; at += 512 << 10) {
+      const std::string part(512 << 10, char(c + at / (512 << 10)));
+      co_await ask(0, {extent(CEPH_OSD_OP_WRITE, at, part.size(), 0, part)}, true);
+      whole += part;
+    }
+    replies();
+  }
+  struct Read {
+    std::vector<OSDOp> ops = {extent(CEPH_OSD_OP_READ, 0, kLen, 0)};
+    std::vector<oob::Delivery> to = {good()};
+    int object = 0, attempt = 0;
+    double age = 0;  // since it came, in seconds
+  };
+  static oob::Delivery good(uint32_t flags = 0) {
+    oob::Delivery d;
+    d.token = "good";
+    d.flags = flags;
+    return d;
+  }
+  void send(Read q) {
+    auto m = ceph::make_message<MOSDOp>(0, ++tid, name(q.object), pg, now(), CEPH_OSD_FLAG_READ, CEPH_FEATURES_ALL);
+    m->ops = q.ops;
+    m->set_retry_attempt(q.attempt);
+    oob::encode_with(*m, CEPH_FEATURES_ALL, q.to);
+    auto n = ceph::make_message<MOSDOp>();  // as it comes
+    n->set_header(m->get_header());
+    ceph::bufferlist front = m->get_payload();
+    n->set_payload(front);
+    n->set_tid(tid);
+    n->set_src(entity_name_t::CLIENT(1));
+    utime_t at = ceph_clock_now();
+    at.set_from_double(double(at) - q.age);
+    n->set_recv_stamp(at);
+    n->decode_payload();
+    OsdTest::op(*osd, conn, n);
+  }
+  struct Reply {
+    int r = 1;
+    std::vector<std::string> data;
+    std::vector<oob::Result> res;
+  };
+  std::map<ceph_tid_t, Reply> replies() {
+    for (auto& m : end.read(g_ctx.get(), peer_end)) {
+      if (m->get_type() != CEPH_MSG_OSD_OPREPLY) continue;
+      auto p = ceph::ref_cast<MOSDOpReply>(m);
+      Reply x{p->get_result(), {}, oob::results_of(*p)};
+      std::vector<OSDOp> ops;
+      p->claim_ops(ops);
+      for (auto& o : ops) x.data.push_back(o.outdata.to_str());
+      came[p->get_tid()] = std::move(x);
+    }
+    return came;
+  }
+  rt::Task<Reply> reply(ceph_tid_t t) {
+    EXPECT_TRUE(co_await until([&] { return replies().contains(t); }));
+    co_return came[t];
+  }
+  rt::Task<Reply> get(Read q) {
+    send(std::move(q));
+    co_return co_await reply(tid);
+  }
+  // The data came in the reply, all of it, and what the reply says of the transfer.
+  void in_the_reply(const Reply& x, uint32_t flags) {
+    EXPECT_EQ(x.r, 0);
+    EXPECT_EQ(x.data.size(), 1u);
+    EXPECT_TRUE(x.data.at(0) == whole);
+    EXPECT_EQ(x.res.size(), 1u);
+    if (x.res.size() != 1) return;
+    EXPECT_EQ(x.res[0].flags, flags);
+    EXPECT_EQ(x.res[0].bytes, 0u);
+  }
+  static constexpr uint32_t kDeclined = oob::Result::kDeclined, kLanded = oob::Result::kLanded;
+  FakePusher* fake = nullptr;
+  std::string whole;
+  ClientEnd end;
+  std::map<ceph_tid_t, Reply> came;
+};
+
+TEST_F(PushedReads, Lands) {
+  with([&]() -> rt::Task<void> {
+    for (uint32_t crc : {0u, oob::Delivery::kCrc32c}) {
+      Read q;
+      q.to = {good(crc)};
+      const auto x = co_await get(q);
+      EXPECT_EQ(x.r, 0);
+      EXPECT_EQ(x.data, std::vector<std::string>{""});
+      EXPECT_TRUE(fake->mem == whole);
+      EXPECT_EQ(x.res.size(), 1u);
+      if (x.res.size() != 1) co_return;
+      EXPECT_EQ(x.res[0].bytes, kLen);
+      EXPECT_EQ(x.res[0].flags, kLanded | (crc ? oob::Result::kCrc32c : 0));
+      ceph::bufferlist b;
+      b.append(whole);
+      EXPECT_EQ(x.res[0].crc32c, crc ? oob::crc32c(b) : 0);
+    }
+    EXPECT_GT(fake->start_in, 4s);
+    EXPECT_LE(fake->start_in, 5s);
+    EXPECT_LE(fake->land_in, 8s);
+  });
+}
+
+// Whatever becomes of the transfer, the client has its data, and knows if more may come.
+TEST_F(PushedReads, FallsBack) {
+  with([&]() -> rt::Task<void> {
+    for (auto [way, flags] : {std::pair{FakePusher::kRefused, kDeclined}, {FakePusher::kNotStarted, kDeclined},
+                              {FakePusher::kFails, 0u}, {FakePusher::kIncomplete, 0u}}) {
+      fake->way = way;
+      in_the_reply(co_await get({}), flags);
+    }
+    EXPECT_EQ(fake->asked, 4);
+  });
+}
+
+// None of these is even tried.
+TEST_F(PushedReads, NotTried) {
+  with([&]() -> rt::Task<void> {
+    Read other, again, late;
+    other.to[0].token = "other";
+    again.attempt = 1;
+    late.age = 6;
+    for (auto& q : {other, again, late}) in_the_reply(co_await get(q), kDeclined);
+    // A short one: fewer bytes than asked for, at the object's end.
+    Read end;
+    end.ops = {extent(CEPH_OSD_OP_READ, kLen - 4096, kLen, 0)};
+    auto x = co_await get(end);
+    EXPECT_EQ(x.data.at(0), whole.substr(kLen - 4096));
+    EXPECT_EQ(x.res.at(0).flags, kDeclined);
+    // Two in one message.
+    Read two;
+    two.ops.push_back(two.ops[0]);
+    two.to.push_back(good());
+    x = co_await get(two);
+    EXPECT_TRUE(x.data.at(0) == whole && x.data.at(1) == whole);
+    EXPECT_EQ(x.res.size(), 2u);
+    EXPECT_EQ(x.res.at(1).flags, kDeclined);
+    // No such object.
+    Read none;
+    none.object = 5;
+    x = co_await get(none);
+    EXPECT_EQ(x.r, -ENOENT);
+    EXPECT_EQ(x.res.at(0).flags, kDeclined);
+    // Not asked for, or not understood: nothing is said of it.
+    Read plain, odd;
+    plain.to.clear();
+    odd.to.push_back(good());
+    for (auto& q : {plain, odd}) {
+      x = co_await get(q);
+      EXPECT_TRUE(x.data.at(0) == whole);
+      EXPECT_TRUE(x.res.empty());
+    }
+    EXPECT_EQ(fake->asked, 0);
+    // Sent again, but the client knows that the first is over.
+    again.to = {good(oob::Delivery::kPriorSettled)};
+    x = co_await get(again);
+    EXPECT_EQ(x.res.at(0).flags, kLanded);
+  });
+}
+
+TEST_F(PushedReads, SwitchedOff) {
+  with([&]() -> rt::Task<void> {
+    const auto x = co_await get({});
+    EXPECT_TRUE(x.data.at(0) == whole);
+    EXPECT_TRUE(x.res.empty());
+  }, false);
+}
+
+// The time that it waited here counts.
+TEST_F(PushedReads, WaitedBefore) {
+  with([&]() -> rt::Task<void> {
+    Read q;
+    q.age = 3;
+    EXPECT_EQ((co_await get(q)).res.at(0).flags, kLanded);
+    EXPECT_LE(fake->start_in, 2s);
+    EXPECT_LE(fake->land_in, 5s);
+    q.age = -100;  // the clock was set back
+    EXPECT_EQ((co_await get(q)).res.at(0).flags, kLanded);
+    EXPECT_LE(fake->start_in, 5s);
+  });
+}
+
+// While one is under way: a write to the object does not wait for it, nor changes what it takes.
+TEST_F(PushedReads, WriteMeanwhile) {
+  with([&]() -> rt::Task<void> {
+    fake->way = FakePusher::kWaits;
+    send({});
+    const auto t = tid;
+    EXPECT_TRUE(co_await until([&] { return fake->asked == 1; }));
+    const std::string before = whole;
+    co_await fill('p');
+    EXPECT_FALSE(whole == before);
+    EXPECT_FALSE(replies().contains(t));
+    fake->answer(FakePusher::kLands);
+    EXPECT_EQ((co_await reply(t)).res.at(0).flags, kLanded);
+    EXPECT_TRUE(fake->mem == before);
+  });
+}
+
+// The PG moves meanwhile: the answer says what became of it all the same.
+TEST_F(PushedReads, MovesMeanwhile) {
+  with([&]() -> rt::Task<void> {
+    fake->way = FakePusher::kWaits;
+    send({});
+    EXPECT_TRUE(co_await until([&] { return fake->asked == 1; }));
+    if (fake->asked != 1) co_return;
+    on({0, 1});  // (nobody is there: it stays in peering)
+    co_await r.sleep_for(5ms);
+    EXPECT_FALSE(the_pg()->ps().is_active());
+    fake->answer(FakePusher::kLands);
+    EXPECT_EQ((co_await reply(tid)).res.at(0).flags, kLanded);
+  });
+}
+
+// The client goes meanwhile: nobody to answer, and nothing breaks.
+TEST_F(PushedReads, ClientGoesMeanwhile) {
+  with([&]() -> rt::Task<void> {
+    fake->way = FakePusher::kWaits;
+    send({});
+    EXPECT_TRUE(co_await until([&] { return fake->asked == 1; }));
+    if (fake->asked != 1) co_return;
+    conn->close();
+    co_await r.sleep_for(5ms);
+    const auto before = osd->stats().ops;
+    fake->answer(FakePusher::kFails);
+    EXPECT_TRUE(co_await until([&] { return osd->stats().ops == before + 1; }));
   });
 }
 

@@ -218,23 +218,31 @@ void Client::send_op(ceph_tid_t tid, Pending& p) {
   p.sent = ceph::mono_clock::now();
   ++p.attempts;
   if (primary < 0) return;  // no primary now: the resend loop retries
-  int flags = CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_ONDISK | (p.fanout ? int(net::kOpFanout) : 0);
+  int flags = p.read ? int(CEPH_OSD_FLAG_READ) : CEPH_OSD_FLAG_WRITE | CEPH_OSD_FLAG_ONDISK | (p.fanout ? int(net::kOpFanout) : 0);
   auto m = ceph::make_message<MOSDOp>(0, tid, h, spg, p.epoch, flags, CEPH_FEATURES_SUPPORTED_DEFAULT);
   m->set_retry_attempt(p.attempts - 1);  // the primary's replies repeat it
   OSDOp op;
-  op.op.op = CEPH_OSD_OP_WRITE;
+  op.op.op = p.read ? CEPH_OSD_OP_READ : CEPH_OSD_OP_WRITE;
   op.op.extent.offset = p.off;
-  op.op.extent.length = p.bl.length();
+  op.op.extent.length = p.read ? p.len : p.bl.length();
   op.indata = p.bl;
   m->ops.push_back(std::move(op));
   m->set_mtime(ceph_clock_now());
+  // Only the first time: the data of a later one comes in the reply, as we cannot know then that
+  // the first is over.
+  std::vector<oob::Delivery> into;
+  if (p.into && p.attempts == 1) into.push_back(*p.into);
+  auto send = [into = std::move(into)](net::Msgr2Conn& c, ceph::ref_t<MOSDOp> m) {
+    if (!into.empty()) oob::encode_with(*m, c.features(), into);
+    c.send(std::move(m));
+  };
   auto& oc = osds_[primary];
   if (oc.conn && !oc.conn->closed()) {
-    oc.conn->send(std::move(m));
+    send(*oc.conn, std::move(m));
     return;
   }
-  rt::spawn_fn([this, primary, m = std::move(m)]() mutable -> rt::Task<void> {
-    if (auto c = co_await conn(primary)) c->send(std::move(m));
+  rt::spawn_fn([this, primary, m = std::move(m), send = std::move(send)]() mutable -> rt::Task<void> {
+    if (auto c = co_await conn(primary)) send(*c, std::move(m));
   });
 }
 
@@ -252,6 +260,47 @@ rt::Task<int> Client::write(int64_t pool, const std::string& oid, uint64_t off,
   send_op(tid, *p);
   co_await p->done.wait();
   co_return p->result;
+}
+
+rt::Task<ReadReply> Client::read(int64_t pool, const std::string& oid, uint64_t off, uint64_t len,
+                                 std::optional<oob::Delivery> into) {
+  auto p = std::make_shared<Pending>();
+  p->pool = pool;
+  p->oid = oid;
+  p->off = off;
+  p->read = true;
+  p->fanout = false;
+  p->len = len;
+  p->into = std::move(into);
+  const ceph_tid_t tid = ++last_tid_;
+  pending_[tid] = p;
+  ++stats_.reads;
+  send_op(tid, *p);
+  co_await p->done.wait();
+  co_return std::move(p->got);
+}
+
+void Client::finish_read(Pending& p, MOSDOpReply& m) {
+  auto& g = p.got;
+  std::vector<OSDOp> ops;
+  m.claim_ops(ops);
+  const auto res = oob::results_of(m);
+  // No word of it: the OSD does not know what we asked for, and has not done it.
+  const uint32_t said = res.size() == 1 ? res[0].flags : oob::Result::kDeclined;
+  g.settled = !p.into || (m.get_retry_attempt() == 0 && (said & (oob::Result::kLanded | oob::Result::kDeclined)));
+  if (m.get_result() < 0) {
+    g.r = m.get_result();
+    return;
+  }
+  if (said & oob::Result::kLanded) {
+    g.landed = true;
+    g.r = res[0].bytes;
+    g.crc32c = res[0].crc32c;
+    ++stats_.landed;
+  } else if (!ops.empty()) {
+    g.data = std::move(ops[0].outdata);
+    g.r = g.data.length();
+  }
 }
 
 void Client::finish(ceph_tid_t tid, int r) {
@@ -305,7 +354,8 @@ void Client::handle_reply(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message
   // ack, maybe from before it became the primary.)
   if (from == p.primary && ack && ondisk) {
     if (r->get_result() == -EAGAIN) return;  // the resend loop retries
-    ++stats_.usual;
+    if (p.read) finish_read(p, *r);
+    else ++stats_.usual;
     finish(r->get_tid(), r->get_result());
     return;
   }

@@ -1,8 +1,8 @@
 // A small RADOS client on our reactor: monitor session (Ceph's MonClient,
 // in its own threads), the OSD map, and msgr2 connections to the OSDs.
 // It writes objects, with client fan-out (net/fanout.h) when asked: our
-// OSDs' replicas then ack the client directly. For benchmarks and tests:
-// writes only, one reactor.
+// OSDs' replicas then ack the client directly. And it reads them, into its own
+// memory if it lends some (osd/oob_window.h). For benchmarks and tests: one reactor.
 #pragma once
 
 #include <algorithm>
@@ -17,11 +17,13 @@
 #include "common/async/context_pool.h"
 #include "messages/MOSDBackoff.h"
 #include "messages/MOSDMap.h"
+#include "messages/MOSDOpReply.h"
 #include "mon/MonClient.h"
 #include "msg/Dispatcher.h"
 #include "msg/Messenger.h"
 #include "net/msgr2.h"
 #include "osd/OSDMap.h"
+#include "osd/oob_wire.h"
 #include "rt/reactor.h"
 #include "rt/sync.h"
 #include "rt/task.h"
@@ -30,6 +32,16 @@ namespace nvosd::client {
 
 struct ClientStats {
   uint64_t writes = 0, fanout = 0, usual = 0, resends = 0, errors = 0;
+  uint64_t reads = 0, landed = 0;  // of them, those whose data is in our memory
+};
+struct ReadReply {
+  int r = 0;              // bytes, or -errno
+  ceph::bufferlist data;  // empty if they are in our memory
+  bool landed = false;    // they are there
+  uint32_t crc32c = 0;    // of what landed
+  // False: something may still come there, until oob::kLease + kDrain after it was sent. Not to be
+  // used for anything else before that.
+  bool settled = true;
 };
 
 class Client : public Dispatcher {
@@ -49,6 +61,9 @@ class Client : public Dispatcher {
   // Write bl at off in the object; 0 or -errno.
   rt::Task<int> write(int64_t pool, const std::string& oid, uint64_t off, ceph::bufferlist bl,
                       bool fanout);
+  // into: where the data is to go, if the OSD can. It may be in the reply all the same.
+  rt::Task<ReadReply> read(int64_t pool, const std::string& oid, uint64_t off, uint64_t len,
+                           std::optional<oob::Delivery> into = {});
   void stop();  // ends the resend loop
   const ClientStats& stats() const { return stats_; }
   // Ours, as the OSDs and the blocklist know us.
@@ -72,6 +87,10 @@ class Client : public Dispatcher {
     uint64_t off;
     ceph::bufferlist bl;
     bool fanout;
+    bool read = false;
+    uint64_t len = 0;  // of a read
+    std::optional<oob::Delivery> into;
+    ReadReply got;
     epoch_t epoch = 0;   // sent at
     int primary = -1;
     std::set<int> replicas;  // fan-out acks expected (acting set at epoch)
@@ -110,6 +129,7 @@ class Client : public Dispatcher {
   rt::Task<void> connect(int osd);
   rt::Task<void> resend_loop();
   void finish(ceph_tid_t tid, int r);
+  void finish_read(Pending& p, MOSDOpReply& m);
 
   CephContext* cct_;
   rt::Reactor& reactor_;
