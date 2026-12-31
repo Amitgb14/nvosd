@@ -279,7 +279,7 @@ nobody has yet run them from scratch on another machine.
 | Compression options | `osd_compression_test`; `scripts/compression-check.sh` (`quickstart.sh --size 3`) | which options warn, where and how often; on a cluster the warning comes and goes, the cluster log has it once, and data is written and read meanwhile |
 | `pg_num` | `osd_pg_num_test`; `scripts/pg-num-check.sh` (`quickstart.sh --size 3`) | when the OSD warns, and which merges it refuses; on a cluster a pool that is to shrink goes on working, one that grew is warned of, also after a restart |
 | PG log size | `scripts/pg-log-check.sh` (`quickstart.sh --size 2 --cores 8`) | logs of thousands of entries with names of 2 KiB, on the smallest store log: merged by a replica and by a primary, divergent, written while the OSD is killed; objects that only a lost OSD had, also in logs of an older build (`created`, `twice`, `upgrade`), and stores written by both builds in turn (`back`); an OSD that is behind and one with writes of its own, back at once on objects of an older build (`missed`); objects that only an OSD has which no longer serves the PG (`stray`); an object whose version is damaged (`damaged`); and a backfill that removes 9000 objects |
-| Full OSDs | `scripts/full-check.sh`, on a cluster of its own with small stores (`quickstart.sh --osds 3 --size 2 --cores 1`; `toofull` and `noroom` put all their data on one core, and stop at once where it does not fit) | pools filled with omap (small, middle, large values), data, and all of it, until writes are refused: no OSD stops, also when one restarts, what was acked is there, and deletes give the space back; `recovery_toofull` and `backfill_toofull`, by the ratios, half way through a backfill, and for one object that does not fit beside its old copy; writes of one client to one object, some of them without room, arrive in the order it sent them |
+| Full OSDs | `scripts/full-check.sh`, on a cluster of its own with small stores (`quickstart.sh --osds 3 --size 2 --cores 1`; `toofull` and `noroom` put all their data on one core, and stop at once where it does not fit) | pools filled with omap (small, middle, large values), data, and all of it, until writes are refused: no OSD stops, also when one restarts, what was acked is there, and deletes give the space back; `recovery_toofull` and `backfill_toofull`, by the ratios, half way through a backfill, and for one object that does not fit beside its old copy; what gets an OSD out of the first (`waysout`); writes of one client to one object, some of them without room, arrive in the order it sent them |
 | Stored maps | `osd_maps_test`; `scripts/old-maps-check.sh`; `scripts/maps-check.sh OLD_NVOSD_OSD` | maps against those of simulated monitors, with crashes, damage, wrong CRCs, no room and maps larger than a log record; what clients with an older map are sent; on the cluster, with a build from before maps were stored as incrementals: upgrade, refusal by the old build, a damaged map, the way back and up again, with data |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
 | Cost of a change | `bench/write-cost.sh cpu\|iops BEFORE AFTER` | 4 KiB overwrites at QD1, 16 and 64 with two builds of `nvosd-osd` in turn: CPU time per write or IOPS, and how far off the difference can be. For single steps of a write without a cluster: `build/nvosd/tools/bench/nvosd-op-cost` |
@@ -948,6 +948,26 @@ and the other replicas have the write by then. Hence:
   that do not exist (two: it changed meanwhile, one: too large for the log); an
   OSD that knows only two and one takes it for too large, and waits longer from
   try to try.
+- **A full OSD that misses objects** (#203) does not get out of that by itself, as with
+  `ceph-osd`: recovery to it waits (`recovery_toofull`), and what it misses, a list in its
+  store, takes room until the objects are there. What helps goes by what made it full
+  (tried with `scripts/full-check.sh waysout`, but for what is said below):
+  - Its use is above the full ratio, 95%: `ceph osd set-full-ratio 0.96`, until nothing is
+    missing, then back to 0.95. Up to the failsafe ratio, 97%, the OSD takes objects. But clients
+    write again as well meanwhile. `ceph config set osd osd_debug_skip_full_check_in_recovery
+    true` lets only recovery go on; it is a developers' option, to be removed afterwards.
+  - It has too many PGs for its size (its log: "PGs are many for a store of"), and is full far
+    below 95%. Neither of the two helps: the OSD itself refuses the objects, for the room it keeps
+    for its PGs' writes. Remove a pool that is not needed, delete data (step `above`), or move PGs to
+    other OSDs (not tried; each PG less gives 4.5 MiB on its core).
+
+  The second is for small stores only. With the PGs spread evenly over 8 cores that room makes an
+  OSD full before the 95% from some 100 PGs on at 9.4 GB, 1100 at 100 GB, 10600 at 1 TB and
+  42400 at 4 TB (worked out with `room_end()`; `mon_max_pg_per_osd` is 500). An object that is
+  missing takes some 320 bytes with a name of 100 bytes, and 8.2 KB with one of 2 KiB (measured).
+  After one outage an OSD with up to 1200 PGs has 340000 at most (by default): 0.11% of 100 GB and 0.011% of 1 TB, with names of
+  2 KiB 2.8% and 0.28%. A backfill begins with none. Several outages with no recovery between them
+  can leave more.
 - **Pushes that are too old**: when the primary stops a recovery or backfill, in
   the same interval too, what the target is still storing of it is dropped. The
   object may be deleted by the time it would be in place.

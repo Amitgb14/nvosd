@@ -19,16 +19,20 @@
 #             upgrade: here the PGs come once it is filled. They peer all the same, the
 #             OSD says why it is full, recovery to it pauses, and goes on by itself
 #             after deletes
+#   waysout   what gets an OSD out when recovery to it waits since OSDs are full: a higher full
+#             ratio for a while, and osd_debug_skip_full_check_in_recovery, where OSDs are above
+#             95% by use; on a store above its own end (as in above) that option does not
+#             help, and fewer PGs do (docs/DESIGN.md, "A full OSD that misses objects")
 #   order     writes of one client to one object, some without room, arrive in the
 #             order it sent them
-#   scripts/full-check.sh [KIND... | order | toofull | noroom | above | all]   (default all)
+#   scripts/full-check.sh [KIND... | order | toofull | noroom | above | waysout | all]   (default all)
 set -euo pipefail
 [[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 KINDS=(tiny mid large data small mix)
 WHAT=("$@")
 ((${#WHAT[@]})) || WHAT=(all)
-[[ ${WHAT[*]} != all ]] || WHAT=("${KINDS[@]}" order toofull noroom above)
+[[ ${WHAT[*]} != all ]] || WHAT=("${KINDS[@]}" order toofull noroom above waysout)
 SECONDS_TO_FILL=${FULL_FILL_SECONDS:-120}
 c() { timeout 60 podman exec nvosd-mon ceph "$@"; }
 F() { timeout "$1" podman exec nvosd-mon python3 /tmp/full-fill.py "${@:2}"; }
@@ -90,7 +94,9 @@ podman cp scripts/full-fill.py nvosd-mon:/tmp/full-fill.py
 ratios() { c osd set-nearfull-ratio "$1" && c osd set-backfillfull-ratio "$2" && c osd set-full-ratio "$3"; } >/dev/null 2>&1
 restore() { ratios 0.85 0.90 0.95; }
 pg_limit() { c config rm global mon_max_pg_per_osd >/dev/null 2>&1 || true; }  # (above raises it)
-trap "restore; pg_limit" EXIT
+SKIP=osd_debug_skip_full_check_in_recovery
+no_skip() { c config rm osd $SKIP >/dev/null 2>&1 || true; }  # (waysout sets it)
+trap "restore; pg_limit; no_skip" EXIT
 
 fill() {
   local kind=$1 p=full-$1 o=${OSDS[$((RANDOM % 3))]}
@@ -278,14 +284,115 @@ if [[ " ${WHAT[*]} " =~ \ (toofull|noroom|above)\  ]]; then
   done
 fi
 
+# The use of the fullest OSD in thousandths, as `used` in per cent.
+used_1000() { c osd df -f json | python3 -I -c 'import json, sys; print(int(max(10 * n["utilization"] for n in json.load(sys.stdin)["nodes"])))'; }
+stalled() {  # POOL WHAT: recovery waits, and not only between two tries
+  local left
+  until_ 60 "$2: recovery_toofull" pgs_say recovery_toofull
+  left=$(missing "$1")
+  ((left > 0)) || fail "$2: nothing is left to recover"
+  sleep 15
+  [[ $(missing "$1") == "$left" ]] || fail "$2: recovery went on though an OSD is full"
+  echo "     $2: $left objects wait, $(($(used_1000) / 10)).$(($(used_1000) % 10))% used"
+}
+nothing_missing() { [[ $(missing "$1") == 0 ]]; }
+waysout() {
+  local v=${OSDS[2]} o mib pgs way left long=(--osd-min-pg-log-entries 100000 --osd-max-pg-log-entries 100000)
+  # The 32 PGs of quickstart.sh's pool alone would make these stores full before 95%.
+  if [[ $(c osd pool ls) == *nv3* ]]; then
+    [[ $(c df -f json | python3 -I -c 'import json, sys; print(sum(p["stats"]["objects"] for p in json.load(sys.stdin)["pools"] if p["name"] == "nv3"))') == 0 ]] ||
+      fail "waysout: pool nv3 is not empty, and has to go"
+    c osd pool rm nv3 nv3 --yes-i-really-really-mean-it >/dev/null 2>&1 || fail "removing pool nv3"
+  fi
+  for way in ratio option; do
+    for o in "${OSDS[@]}"; do restart "$o" "${long[@]}"; done
+    pool waysout 1
+    until_ 60 "clean" clean
+    mib=$(c osd df -f json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["nodes"][0]["kb"] // 1024)')
+    # Up to 92% with large objects; then, while osd.$v is away, small ones until clients are stopped at 95%.
+    F 150 waysout fill data 140 $((85 * mib / 400)) && fail "$way: writes were refused" || [[ $? == 2 ]] || fail "$way: writes"
+    sleep 3
+    while (($(used_1000) < 920)); do
+      F 30 waysout fill data 20 2 && fail "$way: writes were refused" || [[ $? == 2 ]] || fail "$way: writes"
+      sleep 3
+    done
+    until_ 60 "clean" clean
+    scripts/test-cluster.sh nvosd-stop "$v" >/dev/null
+    away waysout
+    # Some at a time: the map says full some seconds later, and by then the use would be past 96%.
+    for _ in $(seq 60); do
+      ! full || break
+      F 40 waysout fill small 30 400 && break || [[ $? == 2 ]] || fail "$way: writes with osd.$v away"
+      sleep 4
+    done
+    until_ 30 "$way: the map says full" full
+    (($(used_1000) >= 950)) || fail "$way: not above 95% by use"
+    (($(used_1000) < 960)) || fail "$way: above 96%"
+    scripts/test-cluster.sh nvosd-start "$v" "${RETRY[@]}" "${long[@]}" >/dev/null || fail "$way: start of osd.$v"
+    stalled waysout "$way"
+    if [[ $way == ratio ]]; then
+      c osd set-full-ratio 0.96 >/dev/null 2>&1 || fail "set-full-ratio"
+    else
+      c config set osd $SKIP true >/dev/null 2>&1 || fail "$SKIP"
+    fi
+    until_ 150 "$way: nothing is missing" nothing_missing waysout
+    until_ 60 "$way: clean" clean
+    restore; no_skip
+    until_ 30 "$way: full as before, at 95%" full
+    clean || fail "$way: not clean with the usual settings"
+    alive "$way"
+    F 60 waysout delete 50 data || fail "$way: deletes"
+    until_ 60 "$way: no longer full" not_full
+    F 200 waysout verify || fail "$way: data"
+    drop_pool waysout
+    until_ 60 "the space is back" below 30
+    ok "OSDs above 95%: recovery goes on with $([[ $way == ratio ]] && echo "a full ratio of 0.96" || echo "$SKIP")"
+  done
+  # The store is above its own end, for the room it keeps for each PG.
+  for o in "${OSDS[@]}"; do restart "$o" "${long[@]}"; done
+  pool waysout 1
+  until_ 60 "clean" clean
+  F 100 waysout fill data 90 $((60 * mib / 400)) && fail "writes were refused" || [[ $? == 2 ]] || fail "writes"
+  until_ 60 "clean" clean
+  scripts/test-cluster.sh nvosd-stop "$v" >/dev/null
+  away waysout
+  F 60 waysout fill small 20 60 || [[ $? == 2 ]] || fail "writes with osd.$v away"
+  pgs=$((57 * mib / 450))
+  c config set global mon_max_pg_per_osd 600 >/dev/null 2>&1 || fail "mon_max_pg_per_osd"
+  pool waysout-pgs "$pgs"
+  until_ 90 "many PGs: the map says full" full
+  scripts/test-cluster.sh nvosd-start "$v" "${RETRY[@]}" "${long[@]}" >/dev/null || fail "start of osd.$v"
+  until_ 120 "many PGs: they peer on full OSDs" peered
+  stalled waysout "many PGs"
+  left=$(missing waysout)
+  c osd set-full-ratio 0.96 >/dev/null 2>&1 || fail "set-full-ratio"
+  sleep 20
+  [[ $(missing waysout) == "$left" ]] || fail "many PGs: a higher full ratio helps, against the docs"
+  restore
+  c config set osd $SKIP true >/dev/null 2>&1 || fail "$SKIP"
+  sleep 40
+  [[ $(missing waysout) == "$left" ]] || fail "many PGs: $SKIP helps, against the docs"
+  grep -q "cannot store .*no room" "build/osd$v.log" || fail "many PGs: osd.$v refused nothing, so $SKIP was not tried"
+  no_skip
+  alive "many PGs"
+  drop_pool waysout-pgs
+  until_ 60 "fewer PGs: no longer full" not_full
+  until_ 150 "fewer PGs: clean" clean
+  F 200 waysout verify || fail "fewer PGs: data"
+  alive "fewer PGs"
+  drop_pool waysout
+  pg_limit
+  until_ 60 "the space is back" below 30
+  ok "a store above its own end: recovery goes on with fewer PGs, not with a higher ratio or $SKIP"
+}
 for w in "${WHAT[@]}"; do
   # What ran before may have filled the OSDs, and the flag stays a while: a pool made
   # now would get nothing.
   until_ 90 "$w: the space of what ran before is back" below 30
   until_ 90 "$w: no OSD is full" not_full
-  if [[ $w == order || $w == toofull || $w == noroom || $w == above ]]; then "$w"
+  if [[ $w == order || $w == toofull || $w == noroom || $w == above || $w == waysout ]]; then "$w"
   elif [[ " ${KINDS[*]} " == *" $w "* ]]; then fill "$w"
-  else echo "unknown: $w (one of ${KINDS[*]} order toofull noroom above all)"; exit 1; fi
+  else echo "unknown: $w (one of ${KINDS[*]} order toofull noroom above waysout all)"; exit 1; fi
 done
 if grep -h "store commit failed" build/osd*.log; then fail "a commit failed"; fi
 echo "all checks passed"
