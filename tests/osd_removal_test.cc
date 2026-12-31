@@ -147,6 +147,18 @@ struct OsdTest {
   static rt::Task<int> store_full(Osd& o, epoch_t e, ceph::bufferlist b) { return o.store_full(nullptr, e, std::move(b)); }
   static void from_mon(Osd& o, ceph::ref_t<Message> m) { o.handle_mon_message(std::move(m)); }
   static bool recovers(const PG& pg, const hobject_t& oid) { return pg.recovering_.count(oid); }  // a try runs
+  // What osd.`to` gets with the next write.
+  static pg_stat_t sent_stats(PG& pg, int to) { return pg.make_repop(PG::Repop{}, pg_shard_t(to))->pg_stats; }
+  // Its statistics are those of an older build, without clones and whiteouts.
+  static void counts_as_before(PG& pg) {
+    pg.ps_.update_stats([](pg_history_t&, pg_stat_t& s) {
+      auto& n = s.stats.sum;
+      n.num_objects -= n.num_object_clones + n.num_whiteouts;
+      n.num_object_clones = n.num_whiteouts = 0;
+      s.dirty_stats_invalid = false;
+      return false;
+    });
+  }
   static bool stores_our_maps(Osd& o) { return o.builder_.checking(); }
   static void message(Osd& o, std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<Message> m) {
     o.handle_message(std::move(c), std::move(m));
@@ -3678,6 +3690,383 @@ TEST_F(RevertTest, WithoutSnapshotsNobodyIsAsked) {
     EXPECT_TRUE(co_await until([&] { return !missing("o"); }));
     EXPECT_TRUE(asked.empty());
     co_await end();
+  });
+}
+
+// ---- the counts of misplaced and degraded objects while a PG is copied (#164)
+
+// osd.0 has the PG and copies it to others, which the test plays.
+class CopyTest : public RevertTest {
+ protected:
+  PG& ours() { return *osd->find_pg(pg); }
+  // The objects of our store that the statistics count, by name. (Also those that are deleted: 0.)
+  std::map<std::string, int> has;
+  rt::Task<void> filled(int n) {
+    co_await alone();
+    for (int i = 0; i < n; ++i) {
+      char name[8];
+      snprintf(name, sizeof name, "o%03d", i);
+      const bool clone = i % 10 == 9, whiteout = i % 20 == 19;
+      co_await put(name, clone ? std::vector<snapid_t>{kKept} : std::vector<snapid_t>{}, whiteout);
+      has[name] = 1 + clone;
+    }
+  }
+  int64_t all() const {
+    int64_t n = 0;
+    for (auto& [name, c] : has) n += c;
+    return n;
+  }
+  int64_t after(const hobject_t& last) {
+    int64_t n = 0;
+    for (auto& [name, c] : has) n += named(name) > last ? c : 0;
+    return n;
+  }
+  std::vector<std::string> names() const {
+    std::vector<std::string> v;
+    for (auto& [name, c] : has) v.push_back(name);
+    return v;
+  }
+  hobject_t last(int o) { return ours().ps().get_peer_info(pg_shard_t(o)).last_backfill; }
+  // As the mgr hears it. now: also what was not published yet.
+  int64_t misplaced(bool now = false) {
+    if (now) ours().publish_stats_to_osd();
+    return ours().stats()->stats.sum.num_objects_misplaced;
+  }
+  int64_t degraded() { return ours().stats()->stats.sum.num_objects_degraded; }
+
+  void happens(auto what) { OsdTest::event(*osd, pg, std::make_shared<PGPeeringEvent>(now(), now(), what)); }
+  // The PG is to be on these OSDs; we go on as its primary until they have it. had: what they say.
+  rt::Task<void> moves(std::vector<int> to, std::map<int, pg_info_t> had = {}, int flags = 0) {
+    change_and_apply(to, 0, [&](OSDMap::Incremental& i) {
+      if (flags) i.new_flags = map->get_flags() | flags;
+      auto* p = i.get_new_pool(pg.pool(), map->get_pg_pool(pg.pool()));
+      p->size = to.size();
+      p->min_size = 1;
+      p->last_change = i.epoch;
+      i.new_pg_temp[pg.pgid] = mempool::osdmap::vector<int32_t>{0};
+    });
+    std::erase(to, 0);
+    auto in = [this] { return std::string(ours().ps().get_current_state()); };
+    for (int o : to) {
+      const auto it = had.find(o);
+      pg_info_t info(pg);
+      info.set_last_backfill(hobject_t());  // (nothing yet; else it would be brought up by our log, which has all)
+      if (it != had.end()) info = it->second;
+      const pg_notify_t n(shard_id_t::NO_SHARD, shard_id_t::NO_SHARD, now(), now(), info, PastIntervals(), PG_FEATURE_CLASSIC_ALL);
+      happens(MNotifyRec(pg, pg_shard_t(o), n, CEPH_FEATURES_ALL));
+    }
+    EXPECT_TRUE(co_await until([&] { return in().find("/Active") != std::string::npos; })) << in();
+    for (int o : to) happens(MInfoRec(pg_shard_t(o), ours().ps().get_peer_info(pg_shard_t(o)), now()));
+    co_await reserved(to.size());
+  }
+  rt::Task<void> reserved(size_t targets) {
+    EXPECT_TRUE(co_await until([&] { return state().ends_with("WaitRemoteBackfillReserved"); })) << state();
+    for (size_t i = 0; i < targets; ++i) happens(RemoteBackfillReserved());
+    EXPECT_TRUE(co_await until([&] { return state().ends_with("/Backfilling"); })) << state();
+  }
+  rt::Task<void> stays_here() {
+    change_and_apply({0}, 0, [&](OSDMap::Incremental& i) {
+      auto* p = i.get_new_pool(pg.pool(), map->get_pg_pool(pg.pool()));
+      p->size = 1;
+      p->last_change = i.epoch;
+      i.new_pg_temp[pg.pgid] = {};
+    });
+    EXPECT_TRUE(co_await until([&] { return clean(); })) << state();
+  }
+  std::vector<std::string> written;  // by write(), perhaps not on the disk yet
+  std::map<hobject_t, eversion_t> theirs_already;  // what a target says that it has, to each question
+  // osd.o answers all that it is asked for these objects (nobody waits for the most of it), until done().
+  rt::Task<bool> answers(int o, std::vector<std::string> of, std::function<bool()> done, std::set<std::string> refuses = {}) {
+    // (The OSD holds an object's lock until a write is on the disk, and a push waits for that.)
+    for (auto& name : std::exchange(written, {})) {
+      ceph::bufferlist bl;
+      co_await osd->store().read(ghobject_t(named(name)), 0, 4096, &bl);
+    }
+    co_return co_await until([&] {
+      if (done()) return true;
+      std::vector<hobject_t> begins{pg.pgid.get_hobj_start()};
+      for (auto& [name, c] : has) begins.push_back(list_after(named(name)));
+      for (auto& b : begins) {
+        auto m = ceph::make_message<MOSDPGScan>(MOSDPGScan::OP_SCAN_DIGEST, pg_shard_t(o), now(), now(), pg, b, hobject_t::get_max());
+        ceph::encode(theirs_already, m->get_data());
+        ours().handle_scan(m);
+      }
+      for (auto& name : of) {
+        auto m = ceph::make_message<MOSDPGPushReply>();
+        m->from = pg_shard_t(o);
+        m->pgid = pg;
+        m->map_epoch = now();
+        m->min_epoch = ours().ps().get_last_peering_reset();
+        PushReplyOp op;
+        op.soid = named(name);
+        m->replies.push_back(op);
+        op.soid = hobject_t::get_max();
+        if (refuses.count(name)) m->replies.push_back(op);  // (as refusal(), kTooLarge)
+        ours().handle_push_reply(m);
+      }
+      auto end = ceph::make_message<MOSDPGBackfill>(MOSDPGBackfill::OP_BACKFILL_FINISH_ACK, now(), now(), pg);
+      end->query_epoch = now();
+      end->set_src(entity_name_t::OSD(o));
+      ours().handle_backfill(end);
+      return false;
+    }, 20s);
+  }
+  rt::Task<bool> next_batch(int o) {
+    const hobject_t before = last(o);
+    co_return co_await answers(o, names(), [&] { return last(o) != before; });
+  }
+  // A client's write, or delete. (Its end, which needs all OSDs, nobody waits for.)
+  void write(const std::string& name, bool there = true) {
+    const ghobject_t head(named(name));
+    const coll_t c(pg);
+    const auto on = osd->store().lookup(head);
+    PG::WriteInfo w = before_write(on);
+    ObjectStore::Transaction t;
+    w.exists = there;
+    if (there) {
+      ceph::bufferlist data, bl;
+      data.append(std::string(4096, 'w'));
+      t.write(c, head, 0, data.length(), data);
+      SnapSet().encode(bl);
+      t.setattr(c, head, kSnapsetAttr, bl);
+      w.new_size = data.length();
+    } else {
+      t.remove(c, head);
+    }
+    has[name] = there;
+    written.push_back(name);
+    rt::spawn_fn([this, w, h = head.hobj, t = std::move(t)]() mutable -> rt::Task<void> {
+      const store::Need need = store::need_at_most(t);
+      eversion_t v;
+      version_t uv = 0;
+      co_await ours().submit_write(h, osd_reqid_t(), utime_t(), std::move(t), w, &v, &uv, need);
+    });
+  }
+};
+
+// The count falls with what is copied, whatever clients do meanwhile; and when the backfill is stopped,
+// it is again what is left after last_backfill, where it goes on.
+TEST_F(CopyTest, MisplacedFallsWhileClientsWrite) {
+  run([&]() -> rt::Task<void> {
+    co_await filled(150);
+    co_await moves({1});
+    EXPECT_EQ(misplaced(), all());
+    EXPECT_EQ(degraded(), 0);
+    EXPECT_TRUE(co_await next_batch(1));
+    EXPECT_FALSE(last(1).is_max());
+    EXPECT_EQ(misplaced(), after(last(1)));  // (published by itself)
+    EXPECT_LT(misplaced(), all() - 30);
+
+    // Before and after last_backfill: written, made, deleted.
+    write("o005"), write("o005a"), write("o001", false);
+    write("o140"), write("o140a"), write("o141", false), write("o142", false);
+    EXPECT_EQ(misplaced(true), after(last(1)));
+
+    // The next eight are there. One is deleted then, one made among them, and one deleted that is still
+    // to be sent.
+    std::vector<std::string> next;
+    for (auto& [name, c] : has)
+      if (named(name) > last(1) && c) next.push_back(name);
+    const std::vector<std::string> eight(next.begin(), next.begin() + 8);
+    int64_t there = 0;
+    for (auto& name : eight) there += has[name];
+    const int64_t before = after(last(1));
+    EXPECT_TRUE(co_await answers(1, eight, [&] { return misplaced() == before - there; })) << misplaced() << " of " << before;
+    // (Not o059, which is deleted already and has a clone.)
+    EXPECT_TRUE(eight[0] == "o058" && next[18] == "o076") << eight[0] << " " << next[18];
+    write(eight[0], false), write(eight[2] + "a"), write(next[18], false);
+    EXPECT_EQ(misplaced(true), before - there - 1);
+
+    // What it is told that it has is through last_backfill. The bytes are ours.
+    const auto sent = OsdTest::sent_stats(ours(), 1).stats.sum, mine = ours().ps().get_info().stats.stats.sum;
+    EXPECT_EQ(sent.num_objects, all() - after(last(1)));
+    EXPECT_GT(sent.num_object_clones, 0);
+    EXPECT_GT(sent.num_whiteouts, 0);
+    EXPECT_EQ(sent.num_bytes, mine.num_bytes);
+    EXPECT_EQ(mine.num_objects, all());
+
+    happens(RemoteReservationRevoked());
+    EXPECT_EQ(misplaced(true), after(last(1)));
+    co_await reserved(1);
+    int64_t was = misplaced();
+    for (int batches = 0; !last(1).is_max() && batches < 9; ++batches) {
+      EXPECT_TRUE(co_await next_batch(1)) << state();
+      EXPECT_EQ(misplaced(), after(last(1)));
+      EXPECT_LT(misplaced(), was);
+      was = misplaced();
+    }
+    EXPECT_EQ(misplaced(), 0);
+    EXPECT_TRUE(co_await answers(1, {}, [&] { return !state().ends_with("/Backfilling"); })) << state();
+    // The mgr's rate is made from these.
+    EXPECT_GE(ours().stats()->stats.sum.num_objects_recovered, all());
+    EXPECT_GT(ours().stats()->stats.sum.num_bytes_recovered, 100 * 4096);
+    co_await stays_here();
+  });
+}
+
+// Stopped half way by a new interval. The target says what it has, by what it was told: it goes on
+// from there. Then one that has nothing any more: from the start.
+TEST_F(CopyTest, MisplacedAfterANewInterval) {
+  run([&]() -> rt::Task<void> {
+    co_await filled(150);
+    co_await moves({1});
+    EXPECT_TRUE(co_await next_batch(1));
+    const int64_t left = after(last(1));
+    pg_info_t theirs = ours().ps().get_info();
+    theirs.set_last_backfill(last(1));
+    theirs.stats = OsdTest::sent_stats(ours(), 1);
+    EXPECT_GT(left, 0);
+    EXPECT_LT(left, all());
+    co_await stays_here();
+    co_await moves({1}, {{1, theirs}});
+    EXPECT_EQ(last(1), theirs.last_backfill);
+    EXPECT_EQ(misplaced(), left);
+    EXPECT_TRUE(co_await next_batch(1));
+    EXPECT_EQ(misplaced(), after(last(1)));
+    EXPECT_LT(misplaced(), left);
+    co_await stays_here();
+    co_await moves({1});
+    EXPECT_EQ(misplaced(), all());
+    co_await stays_here();
+  });
+}
+
+// One after the other: what the first has does not count for the second. (With one copy more than there
+// was: of each object one is misplaced and one is degraded.)
+TEST_F(CopyTest, TwoTargets) {
+  run([&]() -> rt::Task<void> {
+    co_await filled(80);
+    co_await moves({1, 2});
+    auto left = [&] { return misplaced() + degraded(); };
+    EXPECT_EQ(left(), 2 * all());
+    EXPECT_TRUE(co_await next_batch(1));
+    EXPECT_EQ(left(), after(last(1)) + all());
+    write("o000a");
+    ours().publish_stats_to_osd();
+    EXPECT_EQ(left(), after(last(1)) + all());
+    EXPECT_TRUE(co_await next_batch(1));
+    EXPECT_TRUE(last(1).is_max());
+    EXPECT_EQ(left(), all());
+    int looks = 0;
+    EXPECT_TRUE(co_await answers(1, {}, [&] { return ++looks > 3; }));  // (its end)
+    EXPECT_TRUE(co_await next_batch(2));
+    EXPECT_EQ(left(), after(last(2)));
+    // A write that both get: each with what it has.
+    write("o000c");
+    auto told = [&](int o) -> int64_t {
+      const auto m = osd->peers().last_held(o);
+      EXPECT_TRUE(m && m->get_type() == MSG_OSD_REPOP);
+      return m && m->get_type() == MSG_OSD_REPOP ? ceph::ref_cast<MOSDRepOp>(m)->pg_stats.stats.sum.num_objects : -1;
+    };
+    EXPECT_GT(after(last(2)), 0);
+    EXPECT_EQ(told(1), all());
+    EXPECT_EQ(told(2), all() - after(last(2)));
+    EXPECT_TRUE(co_await next_batch(2));
+    EXPECT_TRUE(last(2).is_max());
+    EXPECT_EQ(left(), 0);
+    co_await stays_here();
+  });
+}
+
+// One that the target cannot store is left, and only that. The target may not say that it has any,
+// as it would go on after it. all: with clones and whiteouts, or as an older build counted.
+class OneIsLeft : public CopyTest, public ::testing::WithParamInterface<bool> {};
+INSTANTIATE_TEST_SUITE_P(All, OneIsLeft, ::testing::Bool());
+TEST_P(OneIsLeft, OfAllThatAreCopied) {
+  run([&]() -> rt::Task<void> {
+    co_await filled(150);
+    if (!GetParam()) {
+      OsdTest::counts_as_before(ours());
+      for (auto& [name, c] : has) c = name.ends_with("19") || name.ends_with("39") || name.ends_with("59") ||
+                                              name.ends_with("79") || name.ends_with("99") ? 0 : 1;
+    }
+    co_await moves({1});
+    EXPECT_EQ(misplaced(), all());
+    EXPECT_TRUE(co_await answers(1, names(), [&] { return misplaced() <= 1; }, {"o003"})) << misplaced() << " " << state();
+    co_await r.sleep_for(50ms);
+    EXPECT_EQ(misplaced(true), 1);
+    EXPECT_TRUE(last(1).is_min()) << last(1);
+    EXPECT_EQ(OsdTest::sent_stats(ours(), 1).stats.sum.num_objects, 0);
+    co_await stays_here();
+  });
+}
+
+// A client makes an object just after we listed ours, and the target has an old one: it gets the write,
+// and then all of the object. That is one object. Or none, if it cannot store that.
+TEST_F(CopyTest, MadeWhileTheTargetIsAsked) {
+  run([&]() -> rt::Task<void> {
+    co_await filled(20);
+    for (const bool stored : {true, false}) {
+      const std::string made = stored ? "o000b" : "o000d";
+      co_await moves({1});
+      co_await r.sleep_for(50ms);  // (listed, and the target is asked)
+      write(made);
+      EXPECT_EQ(misplaced(true), all() - 1);
+      theirs_already = {{named(made), eversion_t(0, 1)}};
+      std::set<std::string> refuses{"o003"};
+      if (!stored) refuses.insert(made);
+      const int64_t left = refuses.size();
+      EXPECT_TRUE(co_await answers(1, names(), [&] { return misplaced() <= left; }, refuses)) << misplaced() << " " << state();
+      co_await r.sleep_for(50ms);
+      EXPECT_EQ(misplaced(true), left) << made;
+      co_await stays_here();
+    }
+  });
+}
+
+// norebalance does not hold the backfill of a degraded PG: not at its end either, when no object is
+// missing any more, but the target has not been told so.
+TEST_F(CopyTest, DegradedGoesOnToItsEnd) {
+  run([&]() -> rt::Task<void> {
+    co_await filled(58);  // (one batch, with the clones and the PG's own object)
+    for (auto name : {"p1", "p2"}) co_await put(name, {}), has[name] = 1;
+    co_await moves({0, 1}, {}, CEPH_OSDMAP_NOREBALANCE);
+    EXPECT_EQ(degraded(), all());
+    EXPECT_EQ(misplaced(), 0);
+    co_await r.sleep_for(50ms);
+    write("p1", false), write("p2", false);
+    EXPECT_TRUE(co_await next_batch(1));
+    EXPECT_FALSE(last(1).is_max());
+    EXPECT_EQ(degraded(), 0);
+    EXPECT_FALSE(ours().ps().is_degraded()) << "this tests nothing";
+    EXPECT_TRUE(co_await next_batch(1)) << state();
+    EXPECT_TRUE(last(1).is_max());
+    EXPECT_EQ(degraded(), 0);
+    co_await stays_here();
+  });
+}
+
+// Recovery of what we miss ourselves: no other OSD's answer has the count published.
+TEST_F(CopyTest, DegradedFallsWhileWeRecover) {
+  run([&]() -> rt::Task<void> {
+    both_ours(spg_t(pg_t(1, pg.pool())));
+    co_await peer(pg, 30);
+    EXPECT_TRUE(co_await until([&] { return active(pg); })) << state();
+    co_await recovery();
+    EXPECT_EQ(degraded(), 30);
+    std::set<int64_t> seen;
+    EXPECT_TRUE(co_await until([&] {
+      seen.insert(degraded());
+      for (int i = 1; i <= 30; ++i) {
+        auto m = ceph::make_message<MOSDPGPush>();
+        m->from = pg_shard_t(1);
+        m->pgid = pg;
+        m->map_epoch = now();
+        m->min_epoch = ours().ps().get_last_peering_reset();
+        PushOp o;
+        o.soid = logged(TurnsTest::at[pg], i, pg);
+        o.version = eversion_t(TurnsTest::at[pg], i);
+        o.data.append(std::string(4096, 'c'));
+        o.data_included.insert(0, 4096);
+        o.attrset[kMtimeAttr] = encode_mtime(utime_t(), o.version);
+        m->pushes.push_back(o);
+        ours().handle_push(m);
+      }
+      return degraded() == 0;
+    }));
+    EXPECT_GE(seen.size(), 3u) << "it fell at once";
+    change_and_apply({1}, 1);
+    EXPECT_TRUE(co_await until([&] { return OsdTest::tries(*osd) == 0; }));
   });
 }
 
