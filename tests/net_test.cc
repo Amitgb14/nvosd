@@ -58,6 +58,15 @@ struct Msgr2ConnTest {
     from.crypto_ = pair(from, false);
     to.crypto_.rx = std::move(pair(to, true).rx);
   }
+  // The same for both ways. `from` reads nothing before (peer(who, false)), and from now on.
+  static void encrypt_both(Msgr2Conn& from, Msgr2Conn& to) {
+    AuthConnectionMeta m;
+    m.con_mode = CEPH_CON_MODE_SECURE;
+    m.connection_secret = std::string(m.get_connection_secret_length(), 's');
+    from.crypto_ = ceph::crypto::onwire::rxtx_t::create_handler_pair(from.srv_.cct(), m, true, false);
+    to.crypto_ = ceph::crypto::onwire::rxtx_t::create_handler_pair(to.srv_.cct(), m, true, true);
+    from.start_reading();
+  }
   // No more of a frame than its preamble block, encrypted, with an empty inline buffer.
   static void send_secure_preamble(Msgr2Conn& c, const std::string& block) {
     ceph::bufferlist bl;
@@ -1240,6 +1249,62 @@ TEST_F(LimitTest, HangUpWhileStopped) {
     EXPECT_TRUE(co_await until([&] { return ours.expired(); }));
     EXPECT_TRUE(all_back());
     a->close();
+  });
+}
+
+// The same with more than the sockets hold: the end of its stream does not get here. A small one behind it in
+// the line, for which there is room, comes in all the same, with nothing given back. In front: a message, or an op
+// that is too long. A client that is still there keeps its place, and its connection.
+TEST_F(LimitTest, GoneWithMuchUnsentHoldsUpNobody) {
+  run([&]() -> rt::Task<void> {
+    constexpr uint64_t kMost = 1000000;
+    for (bool too_long : {false, true})
+      for (bool secure : {false, true}) {
+        SCOPED_TRACE(std::string(too_long ? "too long" : "a message") + (secure ? ", secure" : ""));
+        const uint64_t cap = too_long ? 1 << 20 : 80 << 20;
+        limit(0, cap, [&](auto& l) { l.stalled = 600ms, l.message = too_long ? kMost : 0; });
+        got = 0;
+        auto a = co_await peer("client.x"), c = co_await peer("client.x");
+        auto b = co_await peer("client.x", !secure);
+        if (secure) {
+          on_message = [&](auto& s, auto&) { net::Msgr2ConnTest::encrypt_both(*b, *s); };
+          b->send(command());
+          EXPECT_TRUE(co_await until([&] { return got == 1; }));
+          on_message = {};
+          got = 0;
+        }
+        hold = true;
+        a->send(command(cap / 2));                                      // (half of the cap)
+        a->send(command(too_long ? cap / 2 - (200 << 10) : cap / 4));  // 200 KiB are free, or 20 MiB
+        EXPECT_TRUE(co_await until([&] { return got == 2; }));
+        ceph::ref_t<Message> large = command(30 << 20);
+        if (too_long) {
+          spg_t pg(pg_t(0, 1));
+          auto op = ceph::make_message<MOSDOp>(7, 1, hobject_t(object_t("o"), "", CEPH_NOSNAP, 0, 1, ""), pg, 1, 0, 0);
+          OSDOp o;
+          o.op.op = CEPH_OSD_OP_WRITE;
+          o.indata.append(std::string(30 << 20, 'x'));
+          op->ops.push_back(std::move(o));
+          large = op;
+        }
+        b->send(large);
+        EXPECT_TRUE(co_await until([&] { return budget.waiting() == 1; }));
+        c->send(command(10));
+        EXPECT_TRUE(co_await until([&] { return budget.waiting() == 2; }));
+        co_await r.sleep_for(200ms);
+        EXPECT_EQ(budget.waiting(), 2u);  // in the order they came
+        EXPECT_FALSE(b->closed());
+        EXPECT_EQ(got, 2u);
+        b->close();
+        EXPECT_TRUE(co_await until([&] { return got == 3; }));
+        EXPECT_EQ(budget.waiting(), 0u);
+        hold = false;
+        held.clear();
+        a->close();
+        c->close();
+        EXPECT_TRUE(co_await until([&] { return all_back(); }));
+        if (HasFailure()) co_return;
+      }
   });
 }
 
