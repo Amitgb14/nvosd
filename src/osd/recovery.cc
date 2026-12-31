@@ -581,8 +581,19 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
       return now != items.end() && now->second.need == need;
     };
     const auto back_to = del ? std::nullopt : reverts_.to(ps_.get_pg_log().get_log(), oid, need);
-    // (Before anything is read or asked for.)
-    if (back_to && !knows_purged(oid)) co_return -EIO;  // again when we do
+    // (Before anything is read or asked for. If ours is that copy and has no clones, there is
+    // nothing to know. Of another's we cannot tell before it is here.)
+    if (back_to) {
+      bool clones = true;
+      if (have == *back_to) {
+        co_await osd->store().warm(oid);
+        if (!live()) co_return kCancelled;
+        if (!still()) co_return -EAGAIN;
+        if (const auto on = osd->store().lookup(oid))
+          clones = on->xattrs.count(kSnapsetAttr) && !says_no_clones(on->xattrs);
+      }
+      if (clones && !knows_purged(oid)) co_return -EIO;  // again when we do
+    }
     ObjectStore::Transaction t;
     bool here = false;
     if (back_to && have == *back_to) {
@@ -631,6 +642,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
         po.recovery_progress.first = true;
         m->set_pulls({po});
         auto req = replies_.request({ReplyKind::kPull, from.osd, oid}, m->min_epoch);
+        late_asked_.asking(oid, from);
         osd->send_to_osd(from.osd, m);
         const bool late = !ps_.get_missing_loc().get_locations(oid).count(from);
         auto reply = co_await req.reply();
@@ -757,7 +769,7 @@ rt::Task<int> PG::do_recover_object(const hobject_t& oid) {
   if (on) st.num_bytes_recovered = on->size;
   // A whiteout is there for its clones. One that has none any more, as it went back to an
   // older copy without them, can go now that no OSD misses it.
-  if (is_whiteout(on) && load_snapset(on).clones.empty()) rt::spawn(osd->remove_whiteout(pgid_, oid));
+  if (on && is_empty_whiteout(on->xattrs)) rt::spawn(osd->remove_whiteout(pgid_, oid));
   ps_.object_recovered(oid, st);
   read_errors_.recovered(oid);
   late_asked_.recovered(oid);
