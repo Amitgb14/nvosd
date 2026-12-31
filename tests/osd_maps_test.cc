@@ -2157,8 +2157,8 @@ TEST_F(DumpOpsTest, OptionsAndRights) {
     op(*osd, c, pg, 12, 601);  // ends at once: not ours
     EXPECT_EQ(ops((co_await tell(admin, "dump_historic_ops")).second), 0u);
     EXPECT_EQ(ops((co_await tell(admin, "dump_historic_slow_ops")).second), 1u);
-    set("osd_op_history_duration", "18446744073709551615");
-    set("osd_op_history_size", "18446744073709551615");
+    set("osd_op_history_duration", "9223372036854775807");
+    set("osd_op_history_size", "9223372036854775807");
     OsdTest::look_at_options(*osd);
     op(*osd, c, pg, 12, 602);
     EXPECT_EQ(ops((co_await tell(admin, "dump_historic_ops")).second), 1u);
