@@ -498,6 +498,6 @@ thousand.
 - **Keeping up with Ceph**: an out-of-tree patch against a fast-moving
   interface (`omap_iterate` is recent). Pin to Ceph releases.
 - **Licence**: no issue expected: nvosd is LGPL-2.1 or LGPL-3, as Ceph
-  (`COPYING`, added on branch nvosd/goal-find-out-whether-nvosd).
+  (`COPYING`).
 - Open: one reactor thread per shard as now, or run shards on Ceph's own
   op shard threads (fewer threads, but Ceph's threads block)?

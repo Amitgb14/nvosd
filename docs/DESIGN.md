@@ -123,8 +123,8 @@ run here.
 | Mixed PGs with classic OSDs | Yes | No; pools of nvosd OSDs only. nvosd refuses a mixed PG: its I/O waits, with a cluster log error |
 | Migration from BlueStore | Wipe a drive, bring it back as FlashStore, backfill | Data move between pools |
 | Ceph releases | 21.2.0 (the product page also lists 20.2.5 and 20.2.4) | 21.2.0 |
-| Delivery | Unsigned packages for Debian, Ubuntu and Alma on GitHub; no fee | Source only, private repository |
-| License | LGPL-3.0 daemon, MPL-2.0 or LGPL client libraries | LGPL |
+| Delivery | Unsigned packages for Debian, Ubuntu and Alma on GitHub; no fee | Source only |
+| License | LGPL-3.0 daemon, MPL-2.0 or LGPL client libraries | LGPL-2.1 or LGPL-3 |
 | Maturity | Public preview, "not yet recommended for production data" | Lab only, on-disk format still changes |
 
 ### Published results
@@ -175,11 +175,10 @@ on the same drives.
 
 ### How it is delivered today
 
-- **Source only**, in the private GitHub repository `Amitgb14/nvosd`. A
-  tester needs to be added as a collaborator. There are no packages,
-  container images or prebuilt binaries yet.
-- **License:** nvosd links Ceph's code, so it is LGPL like Ceph; anyone
-  given a binary must be able to get the source.
+- **Source only**, in the public GitHub repository `Amitgb14/nvosd`. There
+  are no packages or prebuilt binaries yet.
+- **License:** nvosd links Ceph's code, so it is LGPL-2.1 or LGPL-3 like
+  Ceph (`COPYING`); anyone given a binary must be able to get the source.
 - **Lab use only.** Do not put data you want to keep on it:
   - the on-disk format still changes between commits (a new build may need
     `--mkfs`), with no upgrade path;
