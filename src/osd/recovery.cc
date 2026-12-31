@@ -1241,13 +1241,13 @@ rt::Task<void> PG::backfill_loop() {
                                   ps_.get_backfill_targets().end());
   uint64_t pushed = 0, removed = 0;
   using Item = BackfillItem;
-  // One of a degraded PG goes on to its end: the count of what is missing can be 0 before that.
-  bool degraded = false;
-  auto may = [&] {
-    degraded = degraded || ps_.is_degraded();
-    return may_backfill(ps_.get_osdmap()->get_flags(), degraded);
-  };
   for (auto peer : targets) {
+    // One that began in a degraded PG goes on to its end: the count of what is missing can be 0
+    // before that. (The next target's may be for objects that are only misplaced.)
+    backfill_degraded_.try_emplace(peer, ps_.is_degraded());
+    auto may = [&] {
+      return may_backfill(ps_.get_osdmap()->get_flags(), backfill_degraded_.at(peer) || ps_.is_degraded());
+    };
     spg_t tpg(pgid_.pgid, peer.shard);
     BackfillReach& reach = backfill_reach_[peer];  // (use it only while live())
     // The target has everything up to last_backfill (inclusive).

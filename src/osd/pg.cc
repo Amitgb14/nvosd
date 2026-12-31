@@ -506,6 +506,7 @@ void PG::on_change(ObjectStore::Transaction&) {
   // change, and peering settles which shards have them.
   cancel_repops();
   cancel_recovery();
+  backfill_degraded_.clear();  // (not when it is only suspended)
   written_bytes_.clear();
   late_asked_.clear();
   reverts_.clear();

@@ -4019,20 +4019,88 @@ TEST_F(CopyTest, MadeWhileTheTargetIsAsked) {
 TEST_F(CopyTest, DegradedGoesOnToItsEnd) {
   run([&]() -> rt::Task<void> {
     co_await filled(58);  // (one batch, with the clones and the PG's own object)
-    for (auto name : {"p1", "p2"}) co_await put(name, {}), has[name] = 1;
-    co_await moves({0, 1}, {}, CEPH_OSDMAP_NOREBALANCE);
+    for (const bool stopped : {false, true}) {
+      for (auto name : {"p1", "p2"}) co_await put(name, {}), has[name] = 1;
+      co_await moves({0, 1}, {}, CEPH_OSDMAP_NOREBALANCE);
+      EXPECT_EQ(degraded(), all());
+      EXPECT_EQ(misplaced(), 0);
+      co_await r.sleep_for(50ms);
+      write("p1", false), write("p2", false);
+      EXPECT_TRUE(co_await next_batch(1));
+      EXPECT_FALSE(last(1).is_max());
+      EXPECT_EQ(degraded(), 0);
+      EXPECT_FALSE(ours().ps().is_degraded()) << "this tests nothing";
+      if (stopped) {  // and it begins again there
+        happens(RemoteReservationRevoked());
+        co_await reserved(1);
+      }
+      EXPECT_TRUE(co_await next_batch(1)) << state();
+      EXPECT_TRUE(last(1).is_max());
+      EXPECT_EQ(degraded(), 0);
+      co_await stays_here();
+    }
+  });
+}
+
+// But the next target may be there only for a better place: norebalance holds that one.
+TEST_F(CopyTest, TheNextTargetIsHeld) {
+  run([&]() -> rt::Task<void> {
+    co_await filled(40);
+    co_await moves({1, 2}, {}, CEPH_OSDMAP_NOREBALANCE);
     EXPECT_EQ(degraded(), all());
-    EXPECT_EQ(misplaced(), 0);
-    co_await r.sleep_for(50ms);
-    write("p1", false), write("p2", false);
     EXPECT_TRUE(co_await next_batch(1));
-    EXPECT_FALSE(last(1).is_max());
-    EXPECT_EQ(degraded(), 0);
-    EXPECT_FALSE(ours().ps().is_degraded()) << "this tests nothing";
-    EXPECT_TRUE(co_await next_batch(1)) << state();
     EXPECT_TRUE(last(1).is_max());
+    EXPECT_TRUE(co_await answers(1, {}, [&] { return ours().held_back(); })) << state();
     EXPECT_EQ(degraded(), 0);
+    EXPECT_EQ(misplaced(), all());
+    int looks = 0;
+    EXPECT_TRUE(co_await answers(2, names(), [&] { return ++looks > 20; }));
+    EXPECT_TRUE(last(2).is_min());
+    EXPECT_EQ(misplaced(), all());
+    change_and_apply({1, 2}, 0, [&](OSDMap::Incremental& i) { i.new_flags = map->get_flags() & ~CEPH_OSDMAP_NOREBALANCE; });
+    EXPECT_TRUE(co_await next_batch(2)) << state();
+    EXPECT_TRUE(last(2).is_max());
+    EXPECT_EQ(misplaced(), 0);
     co_await stays_here();
+  });
+}
+
+// A replica that was away gets what it missed, by the log.
+TEST_F(CopyTest, DegradedFallsWhileAReplicaRecovers) {
+  run([&]() -> rt::Task<void> {
+    co_await filled(30);
+    theirs = ours().ps().get_info();
+    entries.assign(ours().ps().get_pg_log().get_log().log.begin(), ours().ps().get_pg_log().get_log().log.end());
+    std::vector<std::string> missed;
+    for (int i = 0; i < 25; ++i) missed.push_back((i < 5 ? "n" : "o0") + std::to_string(i < 5 ? i : i + 5));
+    for (auto& name : missed)
+      if (!name.ends_with("9")) write(name);  // (those have clones)
+    std::erase_if(missed, [](auto& name) { return name.ends_with("9"); });
+    co_await answers(1, {}, [] { return true; });  // (they are on the disk)
+    change_and_apply({0, 1}, 0, [&](OSDMap::Incremental& i) {
+      auto* p = i.get_new_pool(pg.pool(), map->get_pg_pool(pg.pool()));
+      p->size = 2;
+      p->min_size = 1;
+      p->last_change = i.epoch;
+    });
+    auto in = [this] { return std::string(ours().ps().get_current_state()); };
+    const pg_notify_t n(shard_id_t::NO_SHARD, shard_id_t::NO_SHARD, now(), now(), theirs, PastIntervals(), PG_FEATURE_CLASSIC_ALL);
+    happens(MNotifyRec(pg, pg_shard_t(1), n, CEPH_FEATURES_ALL));
+    EXPECT_TRUE(co_await until([&] { return in().ends_with("GetMissing"); })) << in();
+    auto m = ceph::make_message<MOSDPGLog>(shard_id_t::NO_SHARD, shard_id_t::NO_SHARD, now(), theirs, now());
+    for (auto& e : entries) m->log.log.push_back(e);
+    m->log.head = theirs.last_update;
+    happens(MLogRec(pg_shard_t(1), m.get()));
+    EXPECT_TRUE(co_await until([&] { return in().find("/Active") != std::string::npos; })) << in();
+    happens(MInfoRec(pg_shard_t(1), ours().ps().get_info(), now()));
+    co_await recovery();
+    EXPECT_EQ(degraded(), missed.size());
+    std::set<int64_t> seen;
+    EXPECT_TRUE(co_await answers(1, missed, [&] { return seen.insert(degraded()), degraded() == 0; })) << degraded();
+    EXPECT_GE(seen.size(), 3u) << "it fell at once";
+    EXPECT_EQ(misplaced(), 0);
+    change_and_apply({1}, 1);
+    EXPECT_TRUE(co_await until([&] { return !ours().ps().is_primary(); }));
   });
 }
 
