@@ -107,7 +107,9 @@ class CommitTrackTest : public ::testing::Test {
     for (int c = 0; c < CommitTrack::kCauses; ++c) {
       const auto cause = CommitTrack::Cause(c);
       const auto& w = t.waits[c];
-      if (cause != CommitTrack::kIndex || after == kNothing) EXPECT_EQ(t.waited(cause), want.count(cause) > 0) << CommitTrack::name(cause) << ": " << w.n;
+      if (cause != CommitTrack::kIndex || after == kNothing) {
+        EXPECT_EQ(t.waited(cause), want.count(cause) > 0) << CommitTrack::name(cause) << ": " << w.n;
+      }
       EXPECT_EQ(w.from == CommitTrack::Time{}, w.n == 0) << CommitTrack::name(cause);
     }
   }
@@ -257,12 +259,106 @@ TEST_F(CommitTrackTest, SpaceWaitAndRefused) {
     EXPECT_TRUE(second.t->waited(CommitTrack::kTurn));
     EXPECT_FALSE(second.t->waited(CommitTrack::kSpace));
     EXPECT_EQ(s->stats().room_waits, 1u);
+    EXPECT_EQ(s->stats().space_waits, 1u);
+    EXPECT_EQ(s->stats().space_wait_us, first.t->waits[CommitTrack::kSpace].ns / 1000);
     EXPECT_EQ(s->stats().room_wait_us, first.t->waits[CommitTrack::kSpace].ns / 1000);
     co_await s->close();
     const Done late = co_await commit(*s, write("late", 1));
     EXPECT_EQ(late.rc, -ESHUTDOWN);
     EXPECT_EQ(late.t->began, CommitTrack::Time{});
   });
+}
+
+// The room is waited for before the commit: that is counted, but not as a commit's.
+TEST_F(CommitTrackTest, AdmitWaitsFirst) {
+  opts.log_size = 64 << 20;
+  opts.ckpt_at = 0.95;
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(128);
+    EXPECT_EQ(co_await s->commit(write("a", 30 << 20)), 0);
+    co_await s->checkpoint();
+    Txn t;
+    t.remove(obj("a"));
+    EXPECT_EQ(co_await s->commit(std::move(t)), 0);
+    hold = true;
+    store::Need need;
+    need.blocks = (45 << 20) / 4096;
+    need.keys = 1;
+    int rc = 1;
+    rt::WaitGroup wg;
+    wg.add();
+    rt::spawn_fn([&]() -> rt::Task<void> { rc = co_await s->admit(need); wg.done(); });
+    co_await pause(20ms);
+    hold = false;
+    co_await wg.wait();
+    EXPECT_EQ(rc, 0);
+    const Done d = co_await commit(*s, write("b", 45 << 20));
+    EXPECT_EQ(d.rc, 0);
+    expect_causes(*d.t, {}, kCheckpoint);
+    const auto st = s->stats();
+    EXPECT_EQ(st.room_waits, 1u);
+    EXPECT_GE(st.room_wait_us, 19000u);
+    EXPECT_EQ(st.space_waits + st.space_wait_us, 0u);
+    co_await s->close();
+  });
+}
+
+TEST_F(CommitTrackTest, TooLarge) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(64);
+    Txn t = omap("a", s->max_record());
+    t.write(obj("b"), 0, bl(std::string(8192, 'b')));
+    const Done d = co_await commit(*s, std::move(t));
+    EXPECT_EQ(d.rc, -E2BIG);
+    expect_causes(*d.t, {});
+    EXPECT_NE(d.t->began, CommitTrack::Time{});
+    EXPECT_EQ(d.t->applied, CommitTrack::Time{});
+    EXPECT_EQ(d.t->commits, 0u);
+    EXPECT_EQ(s->stats().commits, 0u);
+    co_await s->close();
+  });
+}
+
+// The store closes, or goes away, while one waits for the log and another behind it.
+TEST_F(CommitTrackTest, StoreEndsWhileTheyWait) {
+  for (const bool close : {true, false}) {
+    SCOPED_TRACE(close);
+    hold = false;
+    run([&]() -> rt::Task<void> {
+      auto s = co_await make(128);
+      hold = true;
+      std::vector<std::unique_ptr<Done>> all;
+      rt::WaitGroup wg;
+      Done behind;
+      Done* d = co_await until_one_waits(*s, &all, &wg, [](int) { return omap("o", 100000); });
+      if (!d) co_return;
+      start(*s, write("behind", 4096), &behind, &wg);
+      co_await pause(10ms);
+      if (close) {
+        wg.add();
+        rt::spawn_fn([&]() -> rt::Task<void> { co_await s->close(); wg.done(); });
+        co_await pause(10ms);
+        EXPECT_EQ(d->rc, 1);
+        hold = false;
+      } else {
+        s.reset();
+      }
+      co_await wg.wait();
+      EXPECT_EQ(d->rc, close ? 0 : -EIO);
+      EXPECT_EQ(behind.rc, close ? 0 : -EIO);
+      EXPECT_GE(d->t->waits[CommitTrack::kLog].ns, 9000000u);
+      EXPECT_GE(behind.t->waits[CommitTrack::kTurn].ns, 9000000u);
+      for (auto* x : {d->t.get(), behind.t.get()}) {
+        if (close) {
+          expect_order(*x);
+          EXPECT_NE(x->durable, CommitTrack::Time{});
+        } else {
+          EXPECT_EQ(x->applied, CommitTrack::Time{});
+          EXPECT_EQ(x->durable, CommitTrack::Time{});
+        }
+      }
+    });
+  }
 }
 
 // One that waits for space and is refused after it: the wait is there, all the same.
@@ -311,15 +407,17 @@ TEST_F(CommitTrackTest, Split) {
     const Done one = co_await commit(*s, write("big", 1 << 20));
     EXPECT_EQ(one.rc, 0);
     EXPECT_EQ(one.t->split, 1u);
-    EXPECT_GE(one.t->pieces, 2u);
-    EXPECT_LE(one.t->pieces, 256u);  // blocks
+    auto extents = [&](const char* o) { return s->lookup(obj(o))->extents.size(); };
+    EXPECT_GE(extents("big"), 2u);
+    EXPECT_EQ(one.t->pieces, extents("big"));
     Txn t = write("big2", 512 << 10);
     t.write(obj("small"), 0, bl(std::string(4096, 's')));  // fits
     t.write(obj("big3"), 0, bl(std::string(512 << 10, 'b')));
     const Done two = co_await commit(*s, std::move(t));
     EXPECT_EQ(two.rc, 0);
     EXPECT_EQ(two.t->split, 2u);
-    EXPECT_GE(two.t->pieces, 4u);
+    EXPECT_EQ(extents("small"), 1u);
+    EXPECT_EQ(two.t->pieces, extents("big2") + extents("big3"));
     EXPECT_EQ(s->stats().split_writes - before, 3u);
     co_await s->close();
   });
@@ -464,6 +562,17 @@ TEST_F(CommitTrackTest, CountsAreTheSumOfTheRecords) {
           --running;
           wg.done();
         });
+        if (rng() % 20 == 0) {  // as the OSD does before a large write
+          wg.add();
+          rt::spawn_fn([&]() -> rt::Task<void> {
+            store::Need n;
+            n.blocks = 1024;
+            n.keys = 1;
+            const int rc = co_await s->admit(n);
+            EXPECT_TRUE(rc == 0 || rc == -ENOSPC) << rc;
+            wg.done();
+          });
+        }
         if (rng() % 200 == 0) rt::spawn_fn([&]() -> rt::Task<void> { wg.add(); co_await s->checkpoint(); wg.done(); });
         while (running >= 32) co_await rt::Reactor::current().sleep_for(20us);
       }
@@ -489,8 +598,8 @@ TEST_F(CommitTrackTest, CountsAreTheSumOfTheRecords) {
       EXPECT_EQ(st.commits_beside_ckpt, beside);
       EXPECT_EQ(st.clone_commits, clones);
       EXPECT_EQ(st.split_writes, split);
-      const uint64_t counts[] = {st.turn_waits, st.index_waits, st.room_waits, st.log_waits, st.memory_waits};
-      const uint64_t times[] = {st.turn_wait_us, st.index_wait_us, st.room_wait_us, st.log_wait_us - st.memory_wait_us, st.memory_wait_us};
+      const uint64_t counts[] = {st.turn_waits, st.index_waits, st.space_waits, st.log_waits, st.memory_waits};
+      const uint64_t times[] = {st.turn_wait_us, st.index_wait_us, st.space_wait_us, st.log_wait_us - st.memory_wait_us, st.memory_wait_us};
       for (int c = 0; c < CommitTrack::kCauses; ++c) {
         const char* what = CommitTrack::name(CommitTrack::Cause(c));
         EXPECT_EQ(counts[c], n[c]) << what;
@@ -499,6 +608,7 @@ TEST_F(CommitTrackTest, CountsAreTheSumOfTheRecords) {
         std::cerr << what << " " << n[c] << ", " << us[c] / 1000 << " ms; ";
       }
       std::cerr << applied << " applied, " << beside << " beside a checkpoint, " << split << " split\n";
+      EXPECT_GT(st.room_waits, st.space_waits) << "admit() never waited";
       EXPECT_GT(beside, 0u);
       EXPECT_LT(beside, applied);
       EXPECT_GT(n[CommitTrack::kTurn], 0u);
