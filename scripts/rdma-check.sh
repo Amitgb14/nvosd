@@ -8,6 +8,7 @@
 #   killed   an OSD is killed while they run: every read ends, and has the right data
 #   scripts/rdma-check.sh
 set -euo pipefail
+[[ ${NO_CRASH:-} ]] || exec "$(dirname "$0")/no-crash.sh" '' "$0" "$@"
 cd "$(dirname "$0")/.."
 bench=build/nvosd/tools/bench/nvosd-bench tc=scripts/test-cluster.sh D=${NVOSD_CLUSTER:-build/cluster}
 admin=(-c "$D/etc/ceph.conf" -n client.admin -k "$D/etc/ceph.client.admin.keyring")
