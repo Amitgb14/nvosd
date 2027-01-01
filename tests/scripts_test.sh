@@ -1902,7 +1902,7 @@ if prog == "python3":  # -I slow-ops-check.py POOL WHAT ARG
 say = " ".join(a)
 with World() as w:
     out = ""
-    if say == "osd crush class ls-osd nvosd": out = "0\n1\n2"
+    if say == "osd crush class ls-osd nvosd": out = "0\n1" if os.path.exists(st + "/two_osds") else "0\n1\n2"
     elif say == "config dump": out = "\n".join(["WHO MASK LEVEL OPTION VALUE RO"] + ["osd advanced %s %s" % x for x in w["config"].items()])
     elif a[:3] == ["config", "set", "osd"]: w["config"][a[3]] = a[4]
     elif a[:3] == ["config", "rm", "osd"]: w["config"].pop(a[3], None)
@@ -1994,6 +1994,9 @@ t_slow_ops_an_option_is_set() {  # by somebody else: it stays, and nothing is be
   slow_ops; expect 1 "an option that is set already"; says "^FAIL these are set already"
   grep -q '"osd_enable_op_tracker": "true"' "$ST/slow/world" || no "it is gone"
   ! grep -qE "pool|config (set|rm)" "$ST/calls" || no "it began all the same"
+  [[ -z $(ls "$ST/tmp") ]] || no "left $(ls "$ST/tmp")"
+  slow_world; touch "$ST/two_osds"; slow_ops; expect 1 "two OSDs"; says "^FAIL need exactly 3"
+  slow_as_before "with two OSDs"
 }
 
 run_case() {

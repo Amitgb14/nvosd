@@ -306,6 +306,18 @@ TEST(LiveOp, IsKeptOnceWhenItEnds) {
   live(h, 2).reset();  // no answer was sent
   ASSERT_EQ(kept().size(), 2u);
   EXPECT_EQ(kept()[1]->events.last().what, OpEvents::kDone);
+  // Fan-out: what comes after our answer is the last, also if there is no room left for the answer itself.
+  for (const int replicas : {1, 30}) {
+    auto o = live(h, 2 + replicas);
+    o->mark(OpEvents::kCommitSent);
+    for (int i = 0; i < replicas; ++i) o->mark(OpEvents::kSubOpCommit, OpEvents::Clock::now(), i);
+    o.reset();
+    const auto all = kept();
+    EXPECT_EQ(all.size(), replicas == 1 ? 3u : 4u);
+    EXPECT_TRUE(std::any_of(all.begin(), all.end(), [&](auto& k) {
+      return k->events.last().what == OpEvents::kSubOpCommit && k->events.last().arg == replicas - 1;
+    })) << replicas;
+  }
 }
 
 TEST(LiveOp, NotTracked) {

@@ -200,7 +200,9 @@ class LiveOp {
   bool tracked() const { return history_ != nullptr; }
   const OpEvents& events() const { return events_; }
   void mark(OpEvents::What w, Time at, int32_t arg = -1) {
-    if (tracked()) events_.mark(w, at, arg);
+    if (!tracked()) return;
+    events_.mark(w, at, arg);
+    answered_ |= w == OpEvents::kCommitSent;
   }
   // Reads the clock only if it is tracked.
   void mark(OpEvents::What w) {
@@ -225,7 +227,7 @@ class LiveOp {
   template <typename Describe>
   void finish(bool keep, Describe describe) {
     if (!tracked()) return;
-    if (events_.last().what != OpEvents::kCommitSent) mark(OpEvents::kDone);
+    if (!answered_) mark(OpEvents::kDone);  // (with fan-out, replicas may answer after we did)
     const auto h = std::exchange(history_, nullptr);
     const Time end = events_.last().at;
     if (!keep || !h->wants(end - events_.from(), end)) return;
@@ -240,6 +242,7 @@ class LiveOp {
   store::CommitTrack first_;
   std::shared_ptr<store::CommitTrack> later_;
   store::CommitTrack* commit_ = nullptr;  // the last try's
+  bool answered_ = false;                 // kCommitSent was marked; it may be among those left out
 };
 
 enum class HistoryDump { kArrived, kDuration, kSlow, kInFlight };
