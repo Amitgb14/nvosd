@@ -1863,6 +1863,9 @@ different from ceph-osd:
 - When the machine's clock is set back, ops that come in the next second look older than they are. (Ceph's
   do too.)
 
+With `nvstore` in `ceph-osd` it is the other way round: the commands are `ceph-osd`'s, and the store adds its
+events to them (NVSTORE.md, "Threads").
+
 ### A disk that does not answer
 
 A dying disk may give no error, just nothing. Until #144 the OSD then went on answering

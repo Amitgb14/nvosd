@@ -1,6 +1,7 @@
 // nvstore: nvosd's store as a Ceph ObjectStore backend. See NvStore.h and
 // docs/NVSTORE.md.
 #include "nvstore/NvStore.h"
+#include "nvstore/op_events.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -975,18 +976,22 @@ int NvStore::queue_transactions(CollectionHandle& ch, std::vector<Transaction>& 
     w->cv.notify_all();
   };
   txn->on_applied = [signal] { signal(0); };
+  auto tracked = std::make_shared<nvosd::TrackedCommit>(*cct, std::move(op));
+  txn->track = tracked->track();
   ceph::ref_t<Collection> cref(c);
-  s.reactor->post([this, &s, txn = std::move(txn), cref, seq, on_commit, signal]() mutable {
-    rt::spawn_fn([this, &s, txn = std::move(txn), cref, seq, on_commit,
-                  signal]() mutable -> rt::Task<void> {
+  s.reactor->post([this, &s, txn = std::move(txn), cref, seq, on_commit, signal, tracked]() mutable {
+    rt::spawn_fn([this, &s, txn = std::move(txn), cref, seq, on_commit, signal,
+                  tracked]() mutable -> rt::Task<void> {
       bool applied_before = false;
       auto applied = std::move(txn->on_applied);
       txn->on_applied = [&] {
         applied_before = true;
+        tracked->applied();  // (first: the caller goes on then)
         applied();
       };
       int r = co_await s.store->commit(std::move(*txn));
       if (r < 0) {
+        tracked->failed();
         if (!applied_before) {
           signal(r);  // the caller aborts or throws
           co_return;
@@ -994,6 +999,7 @@ int NvStore::queue_transactions(CollectionHandle& ch, std::vector<Transaction>& 
         derr << "nvstore: commit failed after it was applied: " << cpp_strerror(r) << dendl;
         ceph_abort_msg("nvstore: I/O error");
       }
+      tracked->durable();
       std::multimap<uint64_t, Context*> ready;
       {
         std::lock_guard l(cref->lock);
