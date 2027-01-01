@@ -16,7 +16,6 @@ STEPS=(usual replica flight log options)
 WANT=("$@"); [[ $# -gt 0 ]] || WANT=("${STEPS[@]}")
 for s in "${WANT[@]}"; do [[ " ${STEPS[*]} " == *" $s "* ]] || { sed -n '2,13p' "$0"; exit 2; }; done
 want() { [[ " ${WANT[*]} " == *" $1 "* ]]; }
-T=$(mktemp -d)
 POOL=nvslow
 c() { timeout 60 podman exec nvosd-mon ceph "$@"; }
 fail() { echo "FAIL $*"; exit 1; }
@@ -26,6 +25,7 @@ read -r -a OSDS <<<"$(c osd crush class ls-osd nvosd | tr '\n' ' ')"
 # The end takes both options away: not a value of somebody else.
 CONF=$(c config dump) || fail "cannot read the options"
 ! grep -E 'osd_op_history_slow_op_threshold|osd_enable_op_tracker' <<<"$CONF" || fail "these are set already, and would be lost"
+T=$(mktemp -d)
 start() {
   : >"$T/io$1"
   scripts/test-cluster.sh nvosd-start "$1" --inject-hung-io "$T/io$1" >/dev/null || fail "osd.$1 did not start"
