@@ -1169,7 +1169,7 @@ void PG::set_room(MOSDRepOpReply& r) {
 }
 
 // It is in the primary's log: our store takes it now, from its reserve if need be.
-void PG::handle_repop(ceph::ref_t<MOSDRepOp> m) {
+void PG::handle_repop(ceph::ref_t<MOSDRepOp> m, std::shared_ptr<ReplicaOp> op) {
   m->finish_decode();
   if (deleted_ || m->map_epoch < ps_.get_info().history.same_interval_since) return;  // old interval
   int primary = m->get_source().num();
@@ -1220,7 +1220,7 @@ void PG::handle_repop(ceph::ref_t<MOSDRepOp> m) {
   eversion_t v = m->version;
   epoch_t interval = ps_.get_info().history.same_interval_since;
   auto received = ceph::mono_clock::now();
-  auto op = osd->track_replica(*m);
+  if (!op) op = osd->track_replica(*m);
   if (op) op->mark(OpEvents::kStarted);
   t.register_on_commit(new LambdaContext([osd, pgid, v, lc, interval, m, received, op](int) {
     if (op) op->mark(OpEvents::kCommit);

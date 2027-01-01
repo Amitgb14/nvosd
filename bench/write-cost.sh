@@ -139,8 +139,8 @@ PY
 }
 
 rows=$(mktemp)
-finish() {
-  local r=$?
+finish() {  # finish [STATUS]
+  local r=${1:-$?}
   trap '' INT TERM HUP  # (once more: go on, or OSDs or objects are left as they are)
   trap - EXIT
   [[ ! -s $rows ]] || summary || true
@@ -156,7 +156,7 @@ finish() {
   exit $r
 }
 trap finish EXIT
-trap 'exit 130' INT TERM HUP
+trap 'finish 130' INT TERM HUP  # (not exit: a second signal at once, as from timeout, would end finish as it begins)
 more=()
 [[ $mode == iops ]] || more=(--no-poll)
 for ((r = 1; r <= rounds; ++r)); do

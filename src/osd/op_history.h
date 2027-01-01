@@ -1,8 +1,9 @@
 // The slowest ops of the last minutes and what they waited for (#104), as ceph-osd's OpTracker: `ceph tell
 // osd.N dump_historic_ops` and the like. One for each core, used on that core only.
 //
-// An op that is under way has its OpEvents, without an allocation. When it ends, wants() says by a comparison or
-// two whether it is among the slowest; only then it is copied (KeptOp), without its message and data.
+// An op that is under way has a LiveOp: one allocation of more than 500 bytes for each, reads too, as the store and the PG
+// may hold it longer than the op (fence.h). When the op ends, wants() says by a comparison or two whether it is among
+// the slowest; only then it is copied (KeptOp), without its message and data.
 #pragma once
 
 #include <algorithm>

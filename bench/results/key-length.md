@@ -1,8 +1,86 @@
-# What long keys cost next to short ones (#183)
+# What long keys cost next to short ones (#183), and nvosd next to BlueStore (#202)
+
+Two runs on 29 December 2026: the comparison with BlueStore comes first, then what long keys cost (nvosd alone).
+
+# nvosd next to BlueStore (#202)
+
+Code of main 050fe2f (the bench at 069398c), from 14:58 to 15:56. One OSD at a time, in a pool of size 1 with 32 PGs, both stores with the same two CPUs (6 and 7, two physical
+cores), the same 5 GiB image file on the same drive (Samsung 990 PRO) and no flushes. BlueStore is `ceph-osd` v21.2.0 with its settings for an SSD (#204).
+Raw output: `key-length-bluestore.txt`; all tables: `key-length-bluestore-tables.md`, made by `bench/key-length/sum.py`.
+
+**nvosd answers more requests a second in 179 of 182 comparisons, by 12 % to 392 %; in the other three (reads of 1 MiB, 16 at once) the turns overlap. It is worse in the slowest
+of small writes when 16 run at once, in the median time of 1 MiB reads at 16 at once, in the size of its index, in what it writes to the drive (mostly for omap keys; not
+counted the same for both, see below), and in memory with 100,000 small objects read through a large data cache.**
+
+## How BlueStore was set
+
+Not all as it comes. Whom each setting helps:
+
+| Setting | In which cases | Whom it helps |
+|---|---|---|
+| Settings for an SSD (`bluestore_debug_enforce_settings = ssd`) | all | BlueStore: for a store in a file it takes those for a hard disk (#204) |
+| `bluefs_buffered_io = false`; the default is on | all, those with 4 GiB too | nvosd: RocksDB's files go past the kernel's page cache. That would be a second cache, which nvosd does not have, and beyond the 4 GiB |
+| RocksDB compacted in full before the restart (`compact`) | all | BlueStore in the first reads after the restart, and in the size of its index, which is the one after it |
+| Its own benchmark at each start left out (`osd_mclock_skip_benchmark`) | all | neither: it would run beside the measurement |
+| No automatic sharing of the cache; 24 MiB for onodes, 24 MiB for RocksDB, and 16 MiB for RocksDB's onodes, 64 MiB in all; the rest of 4 GiB + 48 MiB for data | those with 64 MiB for metadata | nvosd: its one index has 64 MiB and uses them as it needs, a fixed split cannot |
+| `osd_memory_target` = 4 GiB (the default), and its own sharing | those with 4 GiB in all | neither |
+| Flushes that do nothing (`nosync`) | all | neither: nvosd ran without flushes, too |
+
+nvosd: 2 cores that always poll. With 64 MiB for metadata a fixed data cache of 4 GiB leaves its index the least that it can have, 32 MiB a core; with 4 GiB in all, its own sharing.
+
+## Where nvosd is worse
+
+Only where the ranges of the three turns do not touch; 26 cases for each row.
+
+| | nvosd against BlueStore | In how many cases |
+|---|---|---|
+| p99 of overwrites, 16 at once | 33 to 79 % higher (1.3 to 2.3 ms against 0.9 to 1.6) | 13 higher, 2 lower (1 MiB), 11 overlap |
+| p99 of new entries, 16 at once | 31 to 78 % higher | 5 higher, all omap keys with 100,000 entries; 11 lower; 10 overlap |
+| p50 of 1 MiB reads, 16 at once | 25 to 56 % higher (1.5 to 1.6 ms against 1.0 to 1.2) | all 3 with 1 MiB; requests a second overlap |
+| Size of the index | 19 to 298 % larger | all 26; the most with omap keys that are short or begin alike |
+| Written to the drive for each write | up to 77 % more | 10 more: 7 with 100,000 omap keys, 2 with values of 4 KiB, 1 with 100,000 names of 512 bytes; 3 the same within 0.5 %; 10 less, by up to 37 %; 3 overlap. **Not counted the same (#248), see below** |
+| Memory of the OSD | 75 to 96 % more (606 to 714 MiB against 309 to 408) | 3: 100,000 names, with 64 MiB for metadata (#247); in the other 23 it is 4 to 50 % less |
+
+- **The slowest small writes** are the one clear weakness that a client sees. In the same 13 cases the median is 15 to 44 % lower, and one at a time nvosd's p99 is lower in 23 of 26 cases (3 overlap). **It may be the
+  cost of a new store file, not of nvosd (#227):** each case began on a new one. The first write to each block of it gives the kernel more to do (XFS, it seems; not traced), and beside an OSD that polls, as nvosd's
+  did here, that work can wait for the scheduler's tick, 1 ms or more. #205 showed this with three OSDs that always poll, one write at a time; for these cases it is not checked yet. It would be to nvosd's
+  disadvantage, in all rows with writes. BlueStore's file was new as well, but its threads sleep while they wait.
+- **1 MiB reads:** #181 (one connection's large reads wait for the core that sends) looks like the reason. That was not checked here.
+- **The index** holds the PG's log as ordinary entries, and does not compress what keys have in common, as RocksDB does. #72 is about the log's part.
+- **Written to the drive (#248): the two numbers do not hold the same work, to nvosd's disadvantage.** Each is what the OSD wrote from the overwrites to its end. nvosd ends with a checkpoint, so its index pages
+  are in it. BlueStore's RocksDB does not write its memory tables at its end, as they are in its log: their later flush and compaction are missing. It matters most where nvosd looks worst, with 100,000 omap keys
+  (5.5 KiB against 3.1, +77 %); by how much is not known. The next run should compact BlueStore before its last stop as well, or give both numbers.
+- **Memory (#247):** in these cases both may keep all data that is read. With `osd_memory_target` = 4 GiB and the same 100,000 names nvosd has 24 to 32 % less. What takes the memory was not looked into.
+
+## Where it is better
+
+How much more nvosd does in a second, from the least to the most of the cases whose turns do not overlap:
+
+| | One at a time | 16 at once |
+|---|---|---|
+| New entries | | +36 to +200 % |
+| Overwrites | +15 to +108 % | +13 to +73 % |
+| Reads | +13 to +392 % | +56 to +358 % |
+| The first reads after a restart | +12 to +78 % | +33 to +172 % |
+
+**The largest of these are not fair to BlueStore.** They are the reads of 100,000 names with 64 MiB for metadata (up to 392 %). There BlueStore's memory had to be split by hand into fixed parts for its onodes and
+for RocksDB, which is worse for it than its own sharing. With 4 GiB for each and their own sharing, the same reads are 49 to 51 % faster one at a time, and about twice as fast at 16 at once.
+The cases with 4 GiB are the ones to quote: +12 to +169 %.
+
+## How far this goes
+
+- **One OSD, one copy, no flushes.** With flushes the drive's flush takes most of a write's time, and both stores should come closer together. That was to be measured for #204 and is not yet.
+- **nvosd polls**, BlueStore sleeps between requests. What CPU each takes for a request was not measured here.
+- Three turns: equals still look different by chance in about one of ten comparisons. A single small percentage proves nothing; the rows above hold because many cases agree.
+- **What else ran.** The load before the turns was 1.64, 1.93 and 1.98, all three cluster locks were held. A watch every 15 s saw one foreign container, `silly_meninsky`, at 15:06:42, 7 s after
+  BlueStore's first turn began. That is where the bench itself makes its helper OSD in a container without a name, as in the run below.
+- The machine froze at 16:08, 12 minutes after this run had ended. The raw output is whole: 312 results in each of the six files, and the tables come out of them again.
+
+# Long keys next to short ones (#183)
 
 2026-12-29. `nvosd-osd` of main 1f6dfd4 (the bench at 69c7249): one OSD with 2 cores, pinned to two physical cores of its own, in a pool of
 size 1 with 32 PGs, its store of 5 GiB in an image file on the machine's NVMe drive (Samsung 990 PRO), no flushes. Ryzen 7 7700X.
-The client is a small librados program (`client.cc`) on the other six cores, four connections. BlueStore was left out.
+The client is a small librados program (`client.cc`) on the other six cores, four connections. BlueStore was not part of this run.
 Raw output: `key-length.txt`, `key-length-limit.txt`; `bench/key-length/sum.py FILE` makes the tables from them.
 
 **Short is better once the index is larger than its memory: with 100,000 entries, reads with keys of 512 bytes run at about half the speed,
@@ -86,7 +164,7 @@ So nothing here is slower than it needs to be, and there is no ticket for it.
 
 ## Left out
 
-BlueStore; keys above 1,000 bytes (#182); more than 100,000 entries; size 3; OSDs with flushes; keys of other lengths, so where between 128 and 512 bytes it
+Keys above 1,000 bytes (#182); more than 100,000 entries; size 3; OSDs with flushes; keys of other lengths, so where between 128 and 512 bytes it
 gets worse is not known.
 
 ## All numbers

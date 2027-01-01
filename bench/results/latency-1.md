@@ -1,5 +1,9 @@
 # Latency work, round 1: replicated 4K QD1 writes toward 100 µs
 
+> **Most likely unfair to BlueStore (#204).** Its store was in an image file, which BlueStore takes for a hard disk, so it ran
+> with its settings for hard disks: one queue, not 8, and small writes went to the drive twice. How much that changes is
+> not known; small writes are the likeliest to differ. To be measured again.
+
 2026-12-17. Same test cluster and pools as M2.md (`nv3`: 3 nvosd OSDs,
 `bs3`: 3 BlueStore OSDs, size 3, one host, no flushes). Raw output:
 `lat-pinned-poll.txt`, `lat-pinned-epoll.txt`, `lat-unpinned-poll.txt`
