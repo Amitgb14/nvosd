@@ -1,5 +1,9 @@
 # How fast an LLM's weights load from nvosd (#155)
 
+> **Most likely unfair to BlueStore (#204).** Its store was in an image file, which BlueStore takes for a hard disk, so it ran
+> with its settings for hard disks: one queue, not 8, and small writes went to the drive twice. How much that changes is
+> not known; small writes are the likeliest to differ. To be measured again.
+
 2026-12-28. `nvosd-osd` of main be76207 with 4 cores, as it is (a core polls for 2 ms before it sleeps) and with
 `--no-poll`, and BlueStore of Ceph v21.2.0. One OSD, size 1, its store in an image file on the machine's NVMe drive
 (Samsung 990 PRO), no flushes. Ryzen 7 7700X, RTX 5070 Ti with 16 GB. vLLM 0.35.0, Run:ai Model Streamer 0.18.1,

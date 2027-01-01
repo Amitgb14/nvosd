@@ -39,6 +39,8 @@ over to it.
 Where nvosd's wins come from decides what A keeps. Not measured yet;
 these are the hypotheses the first benchmark (step 5) must test.
 
+(BlueStore most likely ran with its settings for hard disks in LLMCACHE.md: #204.)
+
 | Win of `nvosd-osd` over BlueStore (LLMCACHE.md) | Mostly from | Kept by A? |
 |---|---|---|
 | Large first reads (1.1–2× BlueStore) | the store's read path: few, large, direct reads | probably |
@@ -350,6 +352,11 @@ Each step ends with something that runs.
    `rados bench`, 15 s a workload, mean of 2 runs, durability `flush` on
    all three):
 
+   > **Unfair to BlueStore (#204).** The stores were in image files. BlueStore takes a file for a hard disk and ran with its
+   > settings for hard disks (one queue, not 8, and small writes twice to the drive), while nvstore, in the same `ceph-osd`,
+   > says that it is no hard disk and got those for an SSD. This holds for all tables and times against BlueStore in this
+   > step. To be measured again.
+
    | Workload | BlueStore | nvstore | nvstore, zero-filled image | nvosd-osd || FlashStore, lab build |
    |---|---|---|---|---|---|
    | 4 MiB writes, 16 in flight | 1.57 GB/s | 1.78 | **2.02** | 1.09 | 0.72 |
@@ -390,6 +397,8 @@ Each step ends with something that runs.
    **Measured again on 2026-12-22**, nvstore against BlueStore only, with
    the on-disk index (store format 7) and shared log records, `main` at
    bcc07da. Mean of 3 runs, the lowest and highest in brackets:
+
+   (BlueStore with its settings for hard disks, too: #204.)
 
    | Workload | BlueStore | nvstore | nvstore / BlueStore |
    |---|---|---|---|

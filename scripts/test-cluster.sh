@@ -161,13 +161,16 @@ create_osd() {
 
 # Classic BlueStore OSD for comparisons. CRUSH device class "bluestore".
 osd_vols() { echo -v "$D/osd/$1:/var/lib/ceph/osd/ceph-$1:z" -v "$root/build:/nvosd-build:ro,z"; }
+# BlueStore takes a store in a file for a hard disk (it finds no drive behind it), and then has one queue, not 8, and
+# writes small data twice: not what it does on the NVMe drive that the file is on (#204).
+BLUESTORE_SSD=--bluestore-debug-enforce-settings=ssd
 bluestore_create() {
   local size=${1:-4} id uuid
   id=$(create_osd)
   uuid=$(cat "$D/osd/$id/fsid")
   # shellcheck disable=SC2046
   "$RT" run --rm -i --net=host "${vols[@]}" $(osd_vols "$id") --entrypoint ceph-osd "$IMAGE" \
-    --mkfs -i "$id" --osd-uuid "$uuid" --osd-objectstore bluestore \
+    --mkfs -i "$id" --osd-uuid "$uuid" --osd-objectstore bluestore $BLUESTORE_SSD \
     --bluestore-block-create=true --bluestore-block-size "$((size << 30))" \
     --osd-data "/var/lib/ceph/osd/ceph-$id" --keyring "/var/lib/ceph/osd/ceph-$id/keyring" \
     --default-log-to-file=false >/dev/null 2>&1
@@ -183,7 +186,7 @@ import json, sys
 print(*[o["up_from"] for o in json.load(sys.stdin)["osds"] if o["osd"] == int(sys.argv[1]) and o["up"]])' "$1" 2>/dev/null
 }
 bluestore_start() {
-  local id=$1 env=() before now
+  local id=$1 env=() before now meta
   refuse_theirs nvosd-mon "nvosd-osd$id"
   [[ ${2:-} == nosync ]] && env=(-e LD_PRELOAD=/nvosd-build/nosync.so)
   if [[ ${2:-} == nosync && ! -f $root/build/nosync.so ]]; then
@@ -195,13 +198,17 @@ bluestore_start() {
   "$RT" rm -f "nvosd-osd$id" >/dev/null 2>&1 || true
   # shellcheck disable=SC2046
   "$RT" run -d --name "nvosd-osd$id" --label nvosd=1 --net=host "${env[@]}" "${vols[@]}" \
-    $(osd_vols "$id") --entrypoint ceph-osd "$IMAGE" -f -i "$id" \
+    $(osd_vols "$id") --entrypoint ceph-osd "$IMAGE" -f -i "$id" $BLUESTORE_SSD \
     --osd-data "/var/lib/ceph/osd/ceph-$id" --keyring "/var/lib/ceph/osd/ceph-$id/keyring" \
     --osd-class-update-on-start=false --osd-crush-update-on-start=false \
     --default-log-to-file=false --default-log-to-stderr=true >/dev/null
   for _ in $(seq 60); do
     now=$(up_from "$id" || true)
-    [[ $now && $now != "$before" ]] && { ceph_cmd osd tree; return 0; }
+    if [[ $now && $now != "$before" ]]; then
+      meta=$(ceph_cmd osd metadata "$id") || die "osd.$id is up, but its metadata cannot be read: does the monitor answer?"
+      grep -q '"rotational": "0"' <<<"$meta" || die "osd.$id does not run with BlueStore's settings for an SSD (rotational in: ceph osd metadata $id)"
+      ceph_cmd osd tree; return 0
+    fi
     running "nvosd-osd$id" || die "osd.$id exited; see $RT logs nvosd-osd$id"
     sleep 1
   done
