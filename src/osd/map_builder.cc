@@ -13,7 +13,39 @@ bool MapBuilder::good(const ceph::bufferlist& full, epoch_t e) {
   }
 }
 
-MapBuilder::Built MapBuilder::build(StoredMapRef prev, const Maps& fulls, const Maps& incs, epoch_t only_full) {
+StoredMapRef MapBuilder::follow(StoredMapRef prev, const Maps& fulls, const Maps& incs) {
+  if (!prev && fulls.empty()) return nullptr;
+  std::shared_ptr<OSDMap> m;
+  try {
+    for (epoch_t e = prev ? prev->get_epoch() + 1 : fulls.rbegin()->first;; ++e) {
+      if (const auto inc = incs.find(e); inc != incs.end() && (m || prev)) {
+        OSDMap::Incremental i;
+        auto p = inc->second.cbegin();
+        i.decode(p);
+        if (i.epoch != e) break;
+        if (!m) {
+          m = std::make_shared<OSDMap>();
+          m->deepish_copy_from(*prev);
+        }
+        if (m->apply_incremental(i) < 0) return nullptr;
+        continue;
+      }
+      const auto full = fulls.lower_bound(e);  // (a later one only if the monitors trimmed what is before it)
+      if (full == fulls.end() || incs.lower_bound(e) != incs.lower_bound(full->first)) break;
+      auto next = std::make_shared<OSDMap>();
+      ceph::bufferlist bl = full->second;
+      next->decode(bl);
+      if (next->get_epoch() != full->first) break;
+      m = std::move(next);
+      e = full->first;
+    }
+  } catch (const ceph::buffer::error&) {
+    return nullptr;  // (it may have been applied in part; asked for again)
+  }
+  return m;
+}
+
+MapBuilder::Built MapBuilder::build(StoredMapRef prev, const Maps& fulls, const Maps& incs, epoch_t only_full, epoch_t oldest) {
   Built out;
   if (!prev && fulls.empty()) return out;
   epoch_t e = prev ? prev->get_epoch() + 1 : fulls.rbegin()->first;
@@ -24,6 +56,7 @@ MapBuilder::Built MapBuilder::build(StoredMapRef prev, const Maps& fulls, const 
       full = fulls.lower_bound(e);
       // (Not past an incremental that would do: only when they were trimmed.)
       if (full == fulls.end() || incs.lower_bound(e) != incs.lower_bound(full->first)) break;
+      if (prev && full->first > oldest) break;  // (a late answer, say: the PGs must see those between)
       out.log.push_back("osdmap gap " + std::to_string(e) + ".." + std::to_string(full->first - 1) +
                         " (trimmed by the monitors)");
       e = full->first;

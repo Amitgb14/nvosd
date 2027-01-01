@@ -35,6 +35,7 @@ boost::intrusive_ptr<CephContext> g_ctx;
 namespace nvosd::osd {
 
 struct OsdTest {
+  static void loaded(Osd& o) { o.sh_.not_loaded.loaded(0); }  // (there are no PGs to load)
   static void apply(Osd& o, OSDMapRef m) { o.apply_maps({std::move(m)}, {.up = true, .up_epoch = 1}); }
   static void event(Osd& o, spg_t pg, PGPeeringEventRef e) { o.run_pg_event(pg, std::move(e)); }
   static void op(Osd& o, std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MOSDOp> m) {
@@ -167,6 +168,7 @@ class QuietTest : public ::testing::Test {
       EXPECT_EQ(m, 0) << err;
       if (m == 0) {
         osd->start();
+        OsdTest::loaded(*osd);
         OsdTest::apply(*osd, map);
         co_await create();
         co_await f();

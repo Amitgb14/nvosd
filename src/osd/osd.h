@@ -48,6 +48,7 @@
 #include "osd/map_store.h"
 #include "osd/PGPeeringEvent.h"
 #include "osd/mon_session.h"
+#include "osd/not_loaded.h"
 #include "osd/peers.h"
 #include "osd/pg.h"
 #include "osd/pg_commits.h"
@@ -196,6 +197,7 @@ struct OsdShared {
   // This is the epoch of the core's map then (0: none). See FullReport.
   std::atomic<epoch_t> was_full{0};
   std::atomic<int> short_cores{0};  // whose store has a note that keeps the OSD down (short_note.h)
+  NotLoaded not_loaded;             // thread-safe; the OSD does not boot with any, nor before all cores have loaded
   // Makes the maps, and frees old ones. (Last: it ends first.)
   Helper helper;
 };
@@ -440,6 +442,9 @@ class Osd {
   rt::Task<void> report_loop();     // every core: its CoreReport
   std::set<int64_t> unsplit_pools() const;
   rt::Task<void> purge_pool(int64_t pool);
+  rt::Task<void> purge_pools_once_loaded(std::set<int64_t> pools);
+  static bool pool_deleted(const OSDMap* m, int64_t pool);  // it says so (pool ids are never reused)
+  bool pool_deleted(int64_t pool) const { return pool_deleted(map_.get(), pool); }
 
   // PGs.
   void load_pgs();
@@ -568,6 +573,19 @@ class Osd {
   };
   std::map<epoch_t, FullIn> epochs_;
   bool pgs_loaded_ = false;
+  void say_not_loaded();
+  bool is_left_over(spg_t pgid, const store::OnodeRef& on, unsigned pg_num) const;
+  // Core 0. With a PG that could not be loaded the maps stay as they are, in the store and for the PGs, as if the
+  // OSD did not run: a later start asks the monitors for all that came since. Newer ones are only looked at, for
+  // whether the PG's pool is deleted.
+  bool holds_maps() const { return pgs_loaded_ && !sh_.not_loaded.loading() && !sh_.not_loaded.all_loaded(); }
+  rt::Task<void> look_ahead(ceph::ref_t<MOSDMap> m);
+  void ask_ahead();
+  OSDMapRef ahead_;            // the newest that we have looked at
+  epoch_t ahead_last_ = 0;     // the monitors have sent this one
+  bool ahead_timer_ = false;
+  epoch_t ahead_said_ = 0;     // the log has that what follows this one does not come
+  void forget_not_loaded();  // those in our store whose pool is deleted by now
   std::deque<ceph::ref_t<MOSDMap>> map_queue_;
   PurgedSnaps purged_{[this](epoch_t after, epoch_t last) {  // core 0
     if (!mon_) return;
@@ -597,6 +615,7 @@ class Osd {
   rt::Clock::duration map_retry_ = std::chrono::seconds(5);
   epoch_t their_full_ = 0;        // asked for, to be stored: see store_full()
   epoch_t refetch_from_ = 0, refetch_to_ = 0;  // see refetch_maps(); 0: nothing is damaged
+  epoch_t refetched_to_ = 0;                   // what it asked for: before run() no more is taken
   rt::Clock::duration refetch_timeout_ = std::chrono::seconds(60);  // without a new map
   epoch_t trim_lower_bound_ = 1;
   BootState boot_;        // core 0
@@ -613,7 +632,7 @@ class Osd {
   rt::Task<void> room_loop();  // while a note of that holds (short_note.h)
   bool short_ = false;         // it did when we started
   std::map<spg_t, LogNeed> had_room_;  // the logs that it was for, once there was room by it
-  bool may_boot() const;       // core 0: the disk answers, and there is room
+  bool may_boot() const;       // core 0: the disk answers, there is room, and all PGs are loaded
   epoch_t up_epoch_ = 0;
   std::map<pg_t, rt::Clock::time_point> mixed_reported_;  // when last
   epoch_t last_pg_create_epoch_ = 0;

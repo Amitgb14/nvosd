@@ -1333,7 +1333,7 @@ keep that rule, and do it in several (`src/store/staged.h`):
   a log be refused all the same after such a boot, the next note asks for an eighth more than the last
   one, so the OSD does not boot and stop without end. To have it give up its PGs, which makes room:
   `ceph osd add-noin N`; once it is out, it boots, and they are removed. Then `ceph osd rm-noin N` and
-  `ceph osd in N`. An older build does not know the note, and boots. The note counts no PG
+  `ceph osd in N`. (Neither helps while the OSD has a PG that it cannot load, see below.) An older build does not know the note, and boots. The note counts no PG
   that is not in the store any more, nor one whose log has changed since. There is
   none if the log went in and only removals that belong to it found no space: the next
   start goes on with these.
@@ -1341,7 +1341,7 @@ keep that rule, and do it in several (`src/store/staged.h`):
   not active, no client can delete in them, and nothing makes room by itself. `noin` and `out`
   do not help either, as nobody else can take the PGs. Then start them with
   `nvosd-osd --boot-without-room`, for that one start (the note stays until the logs are in
-  or there is room). The PGs whose logs need no room are served at once: delete in them with
+  or there is room; it does not help an OSD that has a PG which it cannot load). The PGs whose logs need no room are served at once: delete in them with
   `rados --force-full`, or whole pools, from the first minute on. The logs that wait are tried again
   as room comes. An OSD that has none after 2 minutes stops again: start it again so, and go on
   deleting.
@@ -1923,6 +1923,61 @@ Not done: `ceph-osd` stops when it was marked down 6 times in 10 minutes
 that stands still for less than seconds is #102.
 
 `nvosd-osd --inject-hung-io FILE` holds I/O back, for `scripts/hung-check.sh` and `scripts/flags-check.sh`.
+
+### PGs that cannot be loaded
+
+At its start an OSD loads the PGs that are in its stores. If one cannot be loaded, **the OSD runs, but does not boot**: it is
+down for the cluster (`src/osd/not_loaded.h`). This happens when
+
+- the PG's info or epoch is missing, its info, log or epoch cannot be read, or its info is of too old a form,
+- its collection is there without the object that has its info and log,
+- there is no osdmap for its epoch, nor a later one that has its pool,
+- it is in the store of another core than the one that is to have it.
+
+A PG whose pool is deleted does not count: its objects are purged. Nor does what a removal by a build before #114 could leave in a store from before collections
+were kept: the PG's epoch and info, written once more after the end, with no log and no object, clone or piece of a recovery. Exactly that is as no PG, with a line in the OSD's log.
+
+*Not seen*: a log whose entries are missing. It cannot be told from an empty one: after a split a sound log may have no entry between its tail and its head.
+
+- *Why*: builds before this one went on without the PG, and answered that it is empty (#241). A primary that hears this
+  goes on without the writes that only this OSD may still have. Told to make the PG, the OSD aborted, or, on a store from
+  before collections were kept, could make a new PG over the old one. To be up and give no answer is no way out: the primary asks each OSD that is up
+  and waits for it, so the PG would be inactive even with two good copies elsewhere. With the OSD down, the PG goes on where the other copies
+  suffice, and waits ("down") where a write may be only here. `ceph-osd` aborts in the same cases (it skips a PG whose epoch it cannot
+  read, though). The price is the same, too: all PGs of this OSD miss a copy until it boots, or until they are
+  made elsewhere after `mon_osd_down_out_interval`.
+- *When it is down*: after a clean stop at once. After a crash the newest map may still have the OSD up at its old address. Then its PGs are inactive until other OSDs have
+  reported it: after `osd_heartbeat_grace` (20 s) with enough reporters (`mon_osd_min_down_reporters`, 2, from different hosts), else, in a small cluster or if all died at
+  once, after up to `mon_osd_report_timeout` (15 minutes). `ceph-osd` that aborts at its start has the same wait. `ceph osd down N` ends it at once.
+- *What stays as it is*: nothing is removed for good while such a PG is there, on any core: no objects of deleted pools, and none of a loaded PG
+  that is to go. Snapshots are trimmed, and objects recovered and scrubbed, only by an OSD that is up.
+- *The osdmaps stay, too* (`Osd::look_ahead()`): no newer one is stored, and none reaches the loaded PGs, as if the process did not run. So a later start
+  goes on from the map that the OSD had, asks the monitors for all since, and the PG learns who may have had writes in between. (Stored maps are
+  trimmed to about 200. If they went on, the PG would start with a much later one, and could go active without the writes of an OSD that had it meanwhile.)
+  The monitors keep their maps back to when all PGs were last clean, so it takes no space here. Newer maps are followed in memory, one at a time, for one thing: once the pools of all
+  such PGs are deleted, the OSD goes on by itself, from the map that it had. If some of them do not come or cannot be read, it asks for the newest full map.
+  Such an answer may come late, when the OSD already goes on. A full map that is further on than the next one is taken, then as always, only if the monitors' oldest map, which the message names, is
+  not before it. Else the OSD asks for what is between. (If a message does not name it, the OSD asks once from its own map, and takes what comes.)
+  A PG whose epoch is later than the newest stored map does not get its map, then, by waiting or by another start. A sound
+  store has no such PG, as a map is stored before any PG goes on to it.
+- *If the PG's map is already gone at a start*, because an older build ran on without the PG and dropped it, the PG starts with the oldest map that is there, as before. What is in
+  between is not known then, and a write that only another OSD has can be missed. The cluster log has a warning that names the PG and both epochs. It can also come after a long time down for which the
+  monitors had no maps any more; then it does no harm. Which of the two it is, the oldest map of the monitors would tell: if that is not later than the PG's epoch, what is between is
+  still there, and matters. The OSD does not ask yet (#250).
+- *How it is seen*: `ceph osd tree` shows the OSD down though its process runs. The cluster log (`ceph log last`) has an error for each PG,
+  "osd.N stays down: pg P is in its store, but cannot be loaded: REASON"; at most 10 for the OSD, the last with the number of the others. They come when all cores have looked at their PGs. The OSD's own log has
+  all of them. Without a connection to the monitors at that moment the lines wait in the OSD, and are sent once there is one. If the monitors cannot be
+  reached at the start at all, the OSD ends after 30 s with an error, before it looks at its PGs: then only its own log says anything.
+- *After an upgrade an OSD that used to start may stay down.* It had such a PG before, and nobody was told. So upgrade one OSD at a time, and wait
+  until it is up and the PGs are clean before the next. To know it beforehand, look in the OSD's log at its last start for "cannot load", "skipped" and
+  "found in the store of core". Do not go back to the older build to get the OSD up: it would say again that the PG is empty.
+- *What to do*: if the cause can be put right (the device, the right build), do that and start the OSD again; the PG is loaded as before.
+  Not so with "no osdmap for its epoch": the newest maps in the store are lost, and there is no way to put them back.
+  Otherwise leave it down until the PGs that it had are `active+clean` on other OSDs (`ceph osd out N` starts that at once), then remove the OSD and make it
+  anew. If a PG is `down` or `incomplete` without this OSD, its data may be only here: do not format the device, and do not use `ceph osd lost`, before
+  all else has been tried. There is no option to boot in spite of such a PG:
+  `--boot-without-room`, and out with `noin` (see "The next start", on a store still full, above), help against missing room only.
+- *If the PG's pool is deleted* while the OSD stays down, the PG no longer counts. With the last one gone the OSD boots.
 
 ### Fencing after an upgrade
 

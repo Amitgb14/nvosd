@@ -3,6 +3,7 @@
 #include <array>
 #include <charconv>
 #include <iostream>
+#include <limits>
 #include <sstream>
 
 #include "common/dout.h"
@@ -85,7 +86,7 @@ OsdStats& OsdStats::operator+=(const OsdStats& o) {
 
 OsdShared::OsdShared(CephContext* cct, OsdConfig c, unsigned n)
     : cct(cct), cfg(std::move(c)), nshards(n), client_budget(n), shards(n, nullptr), reports(n),
-      cluster_log(cct->_conf->name, cfg.whoami, cfg.public_addrs), helper(cfg.cpus) {
+      cluster_log(cct->_conf->name, cfg.whoami, cfg.public_addrs), not_loaded(n), helper(cfg.cpus) {
   perf_osd = build_osd_logger(cct);
   perf_rs = build_recoverystate_perf(cct);
   // Ceph's class plugins: each from osd_class_dir, else the one built with us.
@@ -609,6 +610,14 @@ rt::Task<void> Osd::process_maps() {
   while (!map_queue_.empty() && !stopping_) {
     auto m = std::move(map_queue_.front());
     map_queue_.pop_front();
+    // (A core may still find a PG that it cannot load. Before run() maps come only for refetch_maps(): no more than it needs.)
+    auto too_early = [this] { return pgs_loaded_ ? sh_.not_loaded.loading() : refetched_to_ && epoch() >= refetched_to_; };
+    while (too_early() && !stopping_) co_await reactor_.sleep_for(std::chrono::milliseconds(5));
+    if (stopping_) break;
+    if (holds_maps()) {
+      co_await look_ahead(std::move(m));
+      continue;
+    }
     const epoch_t last = m->get_last(), oldest = m->cluster_osdmap_trim_lower_bound;
     trim_lower_bound_ = std::max(trim_lower_bound_, oldest);
     maps_needed_ = std::max(maps_needed_, last);
@@ -625,10 +634,12 @@ rt::Task<void> Osd::process_maps() {
       maps_lost_ = true;
       continue;
     }
+    // (Monitors that do not say what their oldest map is: what they send when asked from our epoch is all there is.)
+    const epoch_t gone = oldest ? oldest : maps_asked_from_ == epoch() ? std::numeric_limits<epoch_t>::max() : 0;
     MapBuilder::Built b;
     map_helping_ = true;
     co_await sh_.helper.run([&, prev = map_, want = want_full_] {
-      b = builder_.build(prev, m->maps, m->incremental_maps, want);
+      b = builder_.build(prev, m->maps, m->incremental_maps, want, gone);
     });
     map_helping_ = false;
     if (stopping_) break;
@@ -673,6 +684,54 @@ rt::Task<void> Osd::process_maps() {
   }
   map_busy_ = false;
   if (maps_lost_ || epoch() < maps_needed_) catch_up();
+}
+
+rt::Task<void> Osd::look_ahead(ceph::ref_t<MOSDMap> m) {
+  // (What waits for a full map: all that is after ours comes again.)
+  want_full_ = 0;
+  maps_held_.clear();
+  maps_held_bytes_ = 0;
+  if (!ahead_) ahead_ = map_;
+  OSDMapRef next;
+  map_helping_ = true;
+  co_await sh_.helper.run([&, prev = ahead_] { next = MapBuilder::follow(prev, m->maps, m->incremental_maps); });
+  map_helping_ = false;
+  if (stopping_) co_return;
+  ahead_last_ = std::max(ahead_last_, m->get_last());
+  if (next) {
+    ahead_ = std::move(next);
+    mon_->got_osdmap(ahead_->get_epoch());
+    sh_.not_loaded.pools_gone([&](int64_t pool) { return pool_deleted(ahead_.get(), pool); });
+  }
+  if (!sh_.not_loaded.all_loaded()) {
+    ask_ahead();
+    co_return;
+  }
+  std::cerr << "osd." + std::to_string(cfg_.whoami) + ": by osdmap " + std::to_string(ahead_->get_epoch()) +
+                   " the pools of all PGs that could not be loaded are deleted: goes on from osdmap " + std::to_string(epoch()) + "\n"
+            << std::flush;
+  // Every map from ours on, for the other PGs. process_maps() asks for them.
+  maps_needed_ = std::max(maps_needed_, ahead_->get_epoch());
+  maps_lost_ = true;
+  maps_asked_from_.reset();
+  ahead_ = nullptr;
+}
+
+// Something did not come, or could not be read: the newest full map is asked for, until we have what we know of. (For a
+// look at the pools none in between is needed, and the one that cannot be read would be no better the next time.)
+void Osd::ask_ahead() {
+  auto behind = [this] { return !stopping_ && holds_maps() && (ahead_ ? ahead_->get_epoch() : 0) < ahead_last_; };
+  if (ahead_timer_ || !behind()) return;
+  ahead_timer_ = true;
+  after(std::chrono::duration<float>(map_retry_).count(), [this, behind] {
+    ahead_timer_ = false;
+    if (!behind()) return;
+    if (const epoch_t have = ahead_ ? ahead_->get_epoch() : 0; std::exchange(ahead_said_, have) != have)
+      std::cerr << "osd." + std::to_string(cfg_.whoami) + ": osdmaps after " + std::to_string(have) +
+                       " did not come, or cannot be read: asks for the newest full one\n" << std::flush;
+    mon_->resubscribe_osdmap(0);
+    ask_ahead();
+  });
 }
 
 void Osd::share_maps(const std::shared_ptr<net::Msgr2Conn>& c, epoch_t sent) {
@@ -790,7 +849,7 @@ void Osd::need_maps(epoch_t e) {
 // a message dropped, a gap, an op that waits for an epoch, a question to
 // the monitors for their newest one.
 void Osd::catch_up() {
-  if (stopping_ || !mon_ || want_full_) return;  // (after that one, process_maps() comes here)
+  if (stopping_ || !mon_ || want_full_ || holds_maps()) return;  // (after that, process_maps() comes here)
   const epoch_t have = epoch();
   if (have && have >= maps_needed_) {
     maps_lost_ = false;
@@ -836,7 +895,7 @@ rt::Task<int> Osd::refetch_maps(std::string* err) {
   if (!refetch_to_) co_return 0;
   std::cerr << "osd." << cfg_.whoami << ": asking the monitors for osdmaps " << refetch_from_ << ".." << refetch_to_
             << std::endl;
-  maps_needed_ = refetch_to_;
+  maps_needed_ = refetched_to_ = refetch_to_;
   maps_lost_ = true;
   if (map_) catch_up();
   else ask_full(refetch_from_);
@@ -890,6 +949,7 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
     }
     for (auto& [id, pg] : pgs_) pg->advance_map(next, ctxs[id]);
   }
+  forget_not_loaded();
   // Once for all PGs: why nothing moves, or why it does again.
   if (const uint32_t f = map_->get_flags() & kQuietFlags; f != quiet && shard_ == 0)
     std::cerr << "osd." << cfg_.whoami << ": flags in map " << map_->get_epoch() << " that hold work back: "
@@ -1586,11 +1646,58 @@ rt::Task<void> Osd::beacon_loop() {
 
 // -------------------------------------------------------------------- PGs
 
+bool Osd::pool_deleted(const OSDMap* m, int64_t pool) {
+  return pool >= 0 && m && !m->have_pg_pool(pool) && pool <= int64_t(m->get_pool_max());
+}
+
+// Builds before #114 could write a PG's info once more after the last transaction of its removal: then its pgmeta
+// object is there again, with its epoch and info and nothing else, and the PG has no objects. (biginfo is there too if
+// snapshots that the PG had trimmed were purged in that moment. In a store that keeps collections
+// that write was refused.) Anything more, or less, is a PG that is damaged.
+bool Osd::is_left_over(spg_t pgid, const store::OnodeRef& on, unsigned pg_num) const {
+  if (store_->keeps_collections()) return false;
+  std::map<std::string, ceph::bufferlist> kv;
+  store_->omap_scan(*on, "", true, [&](std::string_view k, std::string_view v) {
+    kv[std::string(k)].append(v);
+    return kv.size() <= 3;
+  });
+  const std::string epoch(epoch_key), small(info_key), big(biginfo_key);
+  if (!kv.contains(epoch) || !kv.contains(small) || kv.size() != 2 + kv.count(big)) return false;
+  pg_info_t info;
+  try {
+    auto p = kv[small].cbegin();
+    decode(info, p);
+    if (kv.contains(big)) {
+      PastIntervals past;
+      p = kv[big].cbegin();
+      decode(past, p);
+      decode(info.purged_snaps, p);
+    }
+  } catch (const ceph::buffer::error&) {
+    return false;
+  }
+  if (info.pgid != pgid || !info.last_backfill.is_min()) return false;  // (a removal begins with that)
+  // No object, clone, or piece of a recovery. They are next to each other, and the first two tell.
+  const hobject_t start = pgid.pgid.get_hobj_start(), meta = pgid.make_pgmeta_oid().hobj;
+  hobject_t temp = start;
+  temp.pool = hobject_t::get_temp_pool(start.pool);
+  const unsigned bits = pgid.get_split_bits(pg_num);
+  for (const hobject_t& from : {start, temp}) {
+    hobject_t next;
+    for (auto& o : store_->list_range(from, hobject_t::get_max(), 2, &next))
+      if (o != meta && o.pool == from.pool && pgid.pgid.contains(bits, o)) return false;
+  }
+  return true;
+}
+
 void Osd::load_pgs() {
   std::set<int64_t> deleted_pools;
   std::vector<hobject_t> metas;
-  auto pool_deleted = [&](int64_t pool) {
-    return pool >= 0 && map_ && !map_->have_pg_pool(pool) && pool <= int64_t(map_->get_pool_max());
+  // (With its pool deleted nobody asks for it, and what it has is purged below.)
+  auto not_loaded = [&](spg_t pgid, std::string why) {
+    if (pool_deleted(pgid.pool())) return;
+    std::cerr << "pg " + stringify(pgid) + ": cannot load: " + why + "\n" << std::flush;
+    sh_.not_loaded.add(shard_, pgid, std::move(why));
   };
   hobject_t next;
   if (store_->keeps_collections()) {
@@ -1601,6 +1708,7 @@ void Osd::load_pgs() {
       if (!c.is_pg(&pgid)) continue;
       hobject_t o = pgid.make_pgmeta_oid().hobj;
       if (store_->lookup(o)) metas.push_back(o);
+      else not_loaded(pgid, "its collection has no pgmeta object");  // (they are made and removed together)
     }
     std::sort(metas.begin(), metas.end());
     for (hobject_t from;; ) {
@@ -1625,19 +1733,28 @@ void Osd::load_pgs() {
   for (auto& o : metas) {
     spg_t pgid(pg_t(o.get_hash(), o.pool));
     if (sh_.shard_of(pgid) != shard_) {
-      std::cerr << "pg " << pgid << " found in the store of core " << shard_ << ", not "
-                << sh_.shard_of(pgid) << ": skipped" << std::endl;
+      not_loaded(pgid, "it is in the store of core " + std::to_string(shard_) + ", not of core " +
+                           std::to_string(sh_.shard_of(pgid)));
       continue;
     }
     const store::OnodeRef on = store_->lookup(o);
     epoch_t pe = 0;
     if (ceph::bufferlist v; store_->omap_get(*on, epoch_key, &v)) {
-      auto p = v.cbegin();
-      decode(pe, p);
+      try {
+        auto p = v.cbegin();
+        decode(pe, p);
+      } catch (const ceph::buffer::error& e) {
+        not_loaded(pgid, std::string("corrupt epoch: ") + e.what());
+        continue;
+      }
+    } else {
+      not_loaded(pgid, "no epoch");
+      continue;
     }
     OSDMapRef pmap = get_map(pe);
+    bool gone = false;
     if (auto next = maps_.lower_bound(pe); !pmap && next != maps_.end()) {
-      std::cerr << "pg " << pgid << ": the map of its epoch " << pe << " is gone; using " << next->first << std::endl;
+      gone = true;
       pmap = next->second;
     }
     if (pmap && !pmap->have_pg_pool(pgid.pool()) && map_ && !map_->have_pg_pool(pgid.pool())) {
@@ -1647,15 +1764,24 @@ void Osd::load_pgs() {
       continue;
     }
     if (!pmap || !pmap->have_pg_pool(pgid.pool())) {
-      std::cerr << "pg " << pgid << ": no map for its epoch " << pe << ", skipped" << std::endl;
+      not_loaded(pgid, "no osdmap for its epoch " + std::to_string(pe));
       continue;
     }
     auto pg = std::make_unique<PG>(*this, pgid, pmap);
     std::string err;
     if (int r = pg->load(&err); r < 0) {
-      std::cerr << "pg " << pgid << ": cannot load: " << err << std::endl;
+      if (is_left_over(pgid, on, pmap->get_pg_num(pgid.pool())))
+        std::cerr << "pg " + stringify(pgid) + ": only its info is there, of a removal by an older build: as if it were not\n" << std::flush;
+      else
+        not_loaded(pgid, err);
       continue;
     }
+    // The monitors had trimmed what is between (then all PGs were clean, and it does not matter), or a build before
+    // #241 dropped it while it ran without this PG. Which, their oldest map would tell: not asked yet (#250).
+    if (gone && !pool_deleted(pgid.pool()))
+      OstreamTemp(CLOG_WARN, &clog_sink())
+          << "pg " << pgid.pgid << ": the osdmap of its epoch " << pe << " is gone here; using " << pmap->get_epoch()
+          << ". Who had the PG in between is not known";
     PeeringCtx ctx;
     pg->handle_initialize(ctx);
     for (epoch_t e = pmap->get_epoch() + 1; map_ && e <= map_->get_epoch(); ++e)
@@ -1674,7 +1800,49 @@ void Osd::load_pgs() {
   // A loaded PG of a deleted pool deletes itself (PeeringState): leave
   // its pool to it; what it leaves, the next start sweeps.
   for (auto& [pgid, pg] : pgs_) deleted_pools.erase(pgid.pool());
-  for (int64_t pool : deleted_pools) rt::spawn(purge_pool(pool));
+  if (!deleted_pools.empty()) rt::spawn(purge_pools_once_loaded(std::move(deleted_pools)));
+  if (sh_.not_loaded.loaded(shard_)) say_not_loaded();
+}
+
+// The last core, for all. In the cluster log, as nobody may look at ours. (What is said before there is a session is
+// sent then.)
+void Osd::say_not_loaded() {
+  constexpr size_t kMost = 10;
+  size_t n = 0;
+  const auto all = sh_.not_loaded.all();
+  if (!all.empty() && (sh_.short_cores > 0 || cfg_.boot_without_room))
+    std::cerr << "osd." + std::to_string(cfg_.whoami) + " does not boot while it has a PG that it cannot load, whatever is said "
+                 "of room for a PG log: not with --boot-without-room, nor out with noin\n" << std::flush;
+  for (auto& [pgid, why] : all) {
+    OstreamTemp o(CLOG_ERROR, &clog_sink());
+    o << "osd." << cfg_.whoami << " stays down: pg " << pgid.pgid << " is in its store, but cannot be loaded: " << why;
+    if (++n == kMost && all.size() > kMost) {
+      o << "; and " << all.size() - kMost << " more, which are in the log of the OSD";
+      break;
+    }
+  }
+}
+
+void Osd::forget_not_loaded() {
+  std::set<int64_t> pools;
+  for (auto& [pgid, why] : sh_.not_loaded.of(shard_)) {
+    if (!pool_deleted(pgid.pool())) continue;
+    std::cerr << "pg " + stringify(pgid) + ", which could not be loaded: its pool is deleted\n" << std::flush;
+    pools.insert(pgid.pool());
+    sh_.not_loaded.remove(shard_, pgid);
+  }
+  if (!pools.empty()) rt::spawn(purge_pools_once_loaded(std::move(pools)));
+}
+
+rt::Task<void> Osd::purge_pools_once_loaded(std::set<int64_t> pools) {
+  // (A loaded PG of such a pool removes itself first, and only what is its own.)
+  auto wait = [&] {
+    return !sh_.not_loaded.all_loaded() ||
+           std::any_of(pgs_.begin(), pgs_.end(), [&](auto& p) { return pools.contains(p.first.pool()); });
+  };
+  while (!stopping_ && wait()) co_await reactor_.sleep_for(std::chrono::milliseconds(100));
+  if (stopping_) co_return;
+  for (int64_t pool : pools) rt::spawn(purge_pool(pool));
 }
 
 // Remove every object of a deleted pool, a batch per commit.
@@ -1770,6 +1938,16 @@ void Osd::run_pg_event(spg_t pgid, PGPeeringEventRef evt) {
   if (stopping_) return;
   if (!map_ || evt->get_epoch_sent() > map_->get_epoch()) {
     wait_for_map(evt->get_epoch_sent(), [this, pgid, evt] { run_pg_event(pgid, evt); });
+    return;
+  }
+  // It is not empty, and not to be made anew over what is there. (The OSD is not up, so this is to be rare.)
+  if (sh_.not_loaded.has(pgid)) {
+    ldout(cct_, 1) << "pg " << pgid << " could not be loaded; no answer to " << evt->get_desc() << dendl;
+    return;
+  }
+  // Objects are not removed with a PG, either, while it is not known what is wrong with our store.
+  if (!sh_.not_loaded.all_loaded() && dynamic_cast<const PeeringState::DeleteSome*>(evt->evt.get())) {
+    after(1, [this, pgid, evt] { run_pg_event(pgid, evt); });
     return;
   }
   PG* pg = nullptr;
@@ -2074,6 +2252,7 @@ rt::Task<void> Osd::room_loop() {
 
 bool Osd::may_boot() const {
   if (!sh_.may_boot()) return false;  // the disk has not answered for long enough
+  if (!sh_.not_loaded.all_loaded()) return false;
   const int me = cfg_.whoami;
   return map_ && osd::may_boot(sh_.short_cores > 0, cfg_.boot_without_room, map_->is_out(me), map_->get_state(me) & CEPH_OSD_AUTOOUT,
                                map_->is_noin(me));

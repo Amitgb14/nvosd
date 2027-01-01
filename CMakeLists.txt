@@ -280,6 +280,7 @@ target_link_libraries(osd_peers_test PRIVATE nvosd_net ceph_osd_reuse GTest::gte
 add_test(NAME osd_peers_test COMMAND osd_peers_test)
 add_executable(osd_removal_test tests/osd_removal_test.cc)
 target_link_libraries(osd_removal_test PRIVATE nvosd_osd nvosd_objclass GTest::gtest)
+target_compile_definitions(osd_removal_test PRIVATE NVOSD_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data")
 set_target_properties(osd_removal_test PROPERTIES ENABLE_EXPORTS ON)  # for class plugins
 add_test(NAME osd_removal_test COMMAND osd_removal_test)
 add_executable(osd_quiet_test tests/osd_quiet_test.cc)
