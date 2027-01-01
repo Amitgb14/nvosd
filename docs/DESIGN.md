@@ -1869,7 +1869,7 @@ down for the cluster (`src/osd/not_loaded.h`). This happens when
 - it is in the store of another core than the one that is to have it.
 
 A PG whose pool is deleted does not count: its objects are purged. Nor does what a removal by a build before #114 could leave in a store from before collections
-were kept: the PG's info, written once more after the end, with no log and no object, clone or piece of a recovery. Exactly that is as no PG, with a line in the OSD's log.
+were kept: the PG's epoch and info, written once more after the end, with no log and no object, clone or piece of a recovery. Exactly that is as no PG, with a line in the OSD's log.
 
 *Not seen*: a log whose entries are missing. It cannot be told from an empty one: after a split a sound log may have no entry between its tail and its head.
 
@@ -1889,11 +1889,13 @@ were kept: the PG's info, written once more after the end, with no log and no ob
   goes on from the map that the OSD had, asks the monitors for all since, and the PG learns who may have had writes in between. (Stored maps are
   trimmed to about 200. If they went on, the PG would start with a much later one, and could go active without the writes of an OSD that had it meanwhile.)
   The monitors keep their maps back to when all PGs were last clean, so it takes no space here. Newer maps are followed in memory, one at a time, for one thing: once the pools of all
-  such PGs are deleted, the OSD goes on by itself, from the map that it had. A PG whose epoch is later than the newest stored map does not get its map by waiting, then. A sound
+  such PGs are deleted, the OSD goes on by itself, from the map that it had. If some of them do not come or cannot be read, it asks for the newest full map.
+  A PG whose epoch is later than the newest stored map does not get its map, then, by waiting or by another start. A sound
   store has no such PG, as a map is stored before any PG goes on to it.
 - *If the PG's map is already gone at a start*, because an older build ran on without the PG and dropped it, the PG starts with the oldest map that is there, as before. What is in
   between is not known then, and a write that only another OSD has can be missed. The cluster log has a warning that names the PG and both epochs. It can also come after a long time down for which the
-  monitors had no maps any more; then it does no harm. We cannot tell which.
+  monitors had no maps any more; then it does no harm. Which of the two it is, the oldest map of the monitors would tell: if that is not later than the PG's epoch, what is between is
+  still there, and matters. The OSD does not ask yet (#250).
 - *How it is seen*: `ceph osd tree` shows the OSD down though its process runs. The cluster log (`ceph log last`) has an error for each PG,
   "osd.N stays down: pg P is in its store, but cannot be loaded: REASON"; at most 10 for the OSD, the last with the number of the others. They come when all cores have looked at their PGs. The OSD's own log has
   all of them. Without a connection to the monitors at that moment the lines wait in the OSD, and are sent once there is one. If the monitors cannot be
@@ -1901,7 +1903,8 @@ were kept: the PG's info, written once more after the end, with no log and no ob
 - *After an upgrade an OSD that used to start may stay down.* It had such a PG before, and nobody was told. So upgrade one OSD at a time, and wait
   until it is up and the PGs are clean before the next. To know it beforehand, look in the OSD's log at its last start for "cannot load", "skipped" and
   "found in the store of core". Do not go back to the older build to get the OSD up: it would say again that the PG is empty.
-- *What to do*: if the cause can be put right (the device, the right build, the maps), do that and start the OSD again; the PG is loaded as before.
+- *What to do*: if the cause can be put right (the device, the right build), do that and start the OSD again; the PG is loaded as before.
+  Not so with "no osdmap for its epoch": the newest maps in the store are lost, and there is no way to put them back.
   Otherwise leave it down until the PGs that it had are `active+clean` on other OSDs (`ceph osd out N` starts that at once), then remove the OSD and make it
   anew. If a PG is `down` or `incomplete` without this OSD, its data may be only here: do not format the device, and do not use `ceph osd lost`, before
   all else has been tried. There is no option to boot in spite of such a PG:

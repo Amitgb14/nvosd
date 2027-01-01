@@ -607,8 +607,9 @@ rt::Task<void> Osd::process_maps() {
   while (!map_queue_.empty() && !stopping_) {
     auto m = std::move(map_queue_.front());
     map_queue_.pop_front();
-    // (Another core may still find a PG that it cannot load.)
-    while (pgs_loaded_ && sh_.not_loaded.loading() && !stopping_) co_await reactor_.sleep_for(std::chrono::milliseconds(5));
+    // (A core may still find a PG that it cannot load. Before run() maps come only for refetch_maps(): no more than it needs.)
+    auto too_early = [this] { return pgs_loaded_ ? sh_.not_loaded.loading() : refetched_to_ && epoch() >= refetched_to_; };
+    while (too_early() && !stopping_) co_await reactor_.sleep_for(std::chrono::milliseconds(5));
     if (stopping_) break;
     if (holds_maps()) {
       co_await look_ahead(std::move(m));
@@ -711,7 +712,8 @@ rt::Task<void> Osd::look_ahead(ceph::ref_t<MOSDMap> m) {
   ahead_ = nullptr;
 }
 
-// What did not come, or could not be read, is asked for again, until we have what we know of.
+// Something did not come, or could not be read: the newest full map is asked for, until we have what we know of. (For a
+// look at the pools none in between is needed, and the one that cannot be read would be no better the next time.)
 void Osd::ask_ahead() {
   auto behind = [this] { return !stopping_ && holds_maps() && (ahead_ ? ahead_->get_epoch() : 0) < ahead_last_; };
   if (ahead_timer_ || !behind()) return;
@@ -719,7 +721,10 @@ void Osd::ask_ahead() {
   after(std::chrono::duration<float>(map_retry_).count(), [this, behind] {
     ahead_timer_ = false;
     if (!behind()) return;
-    mon_->resubscribe_osdmap(ahead_ ? ahead_->get_epoch() : 0);
+    if (const epoch_t have = ahead_ ? ahead_->get_epoch() : 0; std::exchange(ahead_said_, have) != have)
+      std::cerr << "osd." + std::to_string(cfg_.whoami) + ": osdmaps after " + std::to_string(have) +
+                       " did not come, or cannot be read: asks for the newest full one\n" << std::flush;
+    mon_->resubscribe_osdmap(0);
     ask_ahead();
   });
 }
@@ -885,7 +890,7 @@ rt::Task<int> Osd::refetch_maps(std::string* err) {
   if (!refetch_to_) co_return 0;
   std::cerr << "osd." << cfg_.whoami << ": asking the monitors for osdmaps " << refetch_from_ << ".." << refetch_to_
             << std::endl;
-  maps_needed_ = refetch_to_;
+  maps_needed_ = refetched_to_ = refetch_to_;
   maps_lost_ = true;
   if (map_) catch_up();
   else ask_full(refetch_from_);
@@ -1639,7 +1644,8 @@ bool Osd::pool_deleted(const OSDMap* m, int64_t pool) {
 }
 
 // Builds before #114 could write a PG's info once more after the last transaction of its removal: then its pgmeta
-// object is there again, with that and nothing else, and the PG has no objects. (In a store that keeps collections
+// object is there again, with its epoch and info and nothing else, and the PG has no objects. (biginfo is there too if
+// snapshots that the PG had trimmed were purged in that moment. In a store that keeps collections
 // that write was refused.) Anything more, or less, is a PG that is damaged.
 bool Osd::is_left_over(spg_t pgid, const store::OnodeRef& on, unsigned pg_num) const {
   if (store_->keeps_collections()) return false;
@@ -1649,15 +1655,17 @@ bool Osd::is_left_over(spg_t pgid, const store::OnodeRef& on, unsigned pg_num) c
     return kv.size() <= 3;
   });
   const std::string epoch(epoch_key), small(info_key), big(biginfo_key);
-  if (kv.size() != 3 || !kv.contains(epoch) || !kv.contains(small) || !kv.contains(big)) return false;
+  if (!kv.contains(epoch) || !kv.contains(small) || kv.size() != 2 + kv.count(big)) return false;
   pg_info_t info;
   try {
-    PastIntervals past;
     auto p = kv[small].cbegin();
     decode(info, p);
-    p = kv[big].cbegin();
-    decode(past, p);
-    decode(info.purged_snaps, p);
+    if (kv.contains(big)) {
+      PastIntervals past;
+      p = kv[big].cbegin();
+      decode(past, p);
+      decode(info.purged_snaps, p);
+    }
   } catch (const ceph::buffer::error&) {
     return false;
   }
@@ -1762,7 +1770,7 @@ void Osd::load_pgs() {
       continue;
     }
     // The monitors had trimmed what is between (then all PGs were clean, and it does not matter), or a build before
-    // #241 dropped it while it ran without this PG. We cannot tell.
+    // #241 dropped it while it ran without this PG. Which, their oldest map would tell: not asked yet (#250).
     if (gone && !pool_deleted(pgid.pool()))
       OstreamTemp(CLOG_WARN, &clog_sink())
           << "pg " << pgid.pgid << ": the osdmap of its epoch " << pe << " is gone here; using " << pmap->get_epoch()

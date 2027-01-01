@@ -2779,9 +2779,11 @@ TEST_F(UnloadedCoresTest, ManyOnSeveralCoresAreNotMoreLines) {
   });
 }
 
-// What a removal by an older build could leave: the info written once more after its end (#114). It is no PG, and
+// What a removal by an older build could leave: the info written once more after its end (#114). (Seen with #114's
+// two lines in PG::advance_map() and activate_map() taken out, and 60 maps at the end of a removal: _epoch and _info, with
+// last_backfill at its least, and nothing else.) It is no PG, and
 // the OSD boots. Anything more, or less, is a damaged PG.
-enum class Rest { kExact, kBackfilled, kLogEntry, kInfover, kNoBiginfo, kNoEpoch, kBadInfo, kOtherPg, kObject, kClone, kTemp, kObjectBeside };
+enum class Rest { kExact, kBiginfo, kBackfilled, kLogEntry, kInfover, kNoEpoch, kBadInfo, kBadBiginfo, kOtherPg, kObject, kClone, kTemp, kObjectBeside };
 class LeftOverTest : public UnloadedPgTest, public ::testing::WithParamInterface<Rest> {
  protected:
   LeftOverTest() { old_store = true; }
@@ -2803,13 +2805,13 @@ class LeftOverTest : public UnloadedPgTest, public ::testing::WithParamInterface
     store::Txn n;
     n.omap_setkeys(meta(), {{std::string(info_key), b}});
     for (auto key : {epoch_key, biginfo_key, infover_key}) {
-      if ((key == infover_key) != (how == Rest::kInfover) && key == infover_key) continue;
-      if ((key == biginfo_key && how == Rest::kNoBiginfo) || (key == epoch_key && how == Rest::kNoEpoch)) continue;
+      if (key == infover_key && how != Rest::kInfover) continue;
+      if (key == biginfo_key && how != Rest::kBiginfo && how != Rest::kBadBiginfo) continue;
+      if (key == epoch_key && how == Rest::kNoEpoch) continue;
       ceph::bufferlist v;
-      v.append(kv[std::string(key)]);
+      v.append(key == biginfo_key && how == Rest::kBadBiginfo ? "bad" : kv[std::string(key)]);
       n.omap_setkeys(meta(), {{std::string(key), v}});
     }
-    if (how == Rest::kInfover) n.omap_rmkeys(meta(), std::vector<std::string>{std::string(biginfo_key)});
     if (how == Rest::kLogEntry) entry.append("x"), n.omap_setkeys(meta(), {{kLogKey, entry}});
     hobject_t o(object_t("o"), "", CEPH_NOSNAP, pg.ps(), pg.pool(), "");
     if (how == Rest::kClone) o.snap = 4;
@@ -2820,10 +2822,10 @@ class LeftOverTest : public UnloadedPgTest, public ::testing::WithParamInterface
   }
 };
 INSTANTIATE_TEST_SUITE_P(Of, LeftOverTest,
-                         ::testing::Values(Rest::kExact, Rest::kBackfilled, Rest::kLogEntry, Rest::kInfover, Rest::kNoBiginfo, Rest::kNoEpoch,
-                                           Rest::kBadInfo, Rest::kOtherPg, Rest::kObject, Rest::kClone, Rest::kTemp, Rest::kObjectBeside));
+                         ::testing::Values(Rest::kExact, Rest::kBiginfo, Rest::kBackfilled, Rest::kLogEntry, Rest::kInfover, Rest::kNoEpoch,
+                                           Rest::kBadInfo, Rest::kBadBiginfo, Rest::kOtherPg, Rest::kObject, Rest::kClone, Rest::kTemp, Rest::kObjectBeside));
 TEST_P(LeftOverTest, IsNoPgOnlyIfItIsExactlyThat) {
-  const bool none = GetParam() == Rest::kExact || GetParam() == Rest::kObjectBeside;  // (that is another PG's)
+  const bool none = GetParam() == Rest::kExact || GetParam() == Rest::kBiginfo || GetParam() == Rest::kObjectBeside;  // (that is another PG's)
   run([&]() -> rt::Task<void> { co_await has_the_pg(); }, {}, [&]() -> rt::Task<void> {
     co_await leaves(GetParam());
     const auto there = kept();

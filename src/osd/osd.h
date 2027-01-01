@@ -571,6 +571,7 @@ class Osd {
   OSDMapRef ahead_;            // the newest that we have looked at
   epoch_t ahead_last_ = 0;     // the monitors have sent this one
   bool ahead_timer_ = false;
+  epoch_t ahead_said_ = 0;     // the log has that what follows this one does not come
   void forget_not_loaded();  // those in our store whose pool is deleted by now
   std::deque<ceph::ref_t<MOSDMap>> map_queue_;
   PurgedSnaps purged_{[this](epoch_t after, epoch_t last) {  // core 0
@@ -601,6 +602,7 @@ class Osd {
   rt::Clock::duration map_retry_ = std::chrono::seconds(5);
   epoch_t their_full_ = 0;        // asked for, to be stored: see store_full()
   epoch_t refetch_from_ = 0, refetch_to_ = 0;  // see refetch_maps(); 0: nothing is damaged
+  epoch_t refetched_to_ = 0;                   // what it asked for: before run() no more is taken
   rt::Clock::duration refetch_timeout_ = std::chrono::seconds(60);  // without a new map
   epoch_t trim_lower_bound_ = 1;
   BootState boot_;        // core 0

@@ -1544,8 +1544,8 @@ TEST_F(MonitoredTest, DamagedMapsAreFetchedAtTheFirstStart) {
       OsdTest::refetch_timeout(*osd, 2s);
       EXPECT_EQ(co_await osd->refetch_maps(&err), 0) << keys[i] << ": " << err;
       EXPECT_EQ(osd->epoch(), mon.newest());
-      subscribe();
       sim->step(3);
+      osd->run(nullptr);
       EXPECT_TRUE(co_await reaches(mon.newest())) << keys[i];
       if (HasFailure()) co_return;
     }
@@ -3132,13 +3132,19 @@ TEST_F(HeldMapsTest, NoIntervalIsMissingOnceThePgIsPutRight) {
   });
 }
 
-// Its pool is deleted meanwhile: the OSD goes on by itself, through every map since, for the PG that it has.
+// Its pool is deleted meanwhile: the OSD goes on by itself, through every map since, for the PG that it has. Also if
+// one of the incrementals before that cannot be read, however often it is sent.
 TEST_F(HeldMapsTest, GoesOnOnceThePoolIsDeleted) {
   go([&]() -> rt::Task<void> {
+   for (bool unreadable : {false, true}) {
+    SCOPED_TRACE(unreadable);
+    EXPECT_EQ(co_await store::Store::mkfs(file.path(), size, opts), 0);
+    mon = Mon();
     co_await two_pgs();
-    const epoch_t had = mon.newest();
+    const epoch_t had = mon.newest(), one = unreadable ? had + 30 : 0;
     co_await starts();
     for (int i = 0; i < 90; ++i) next();
+    if (one) mon.incs.at(one) = damaged_bytes(mon.incs.at(one));
     next({}, [&](OSDMap::Incremental& i) { i.old_pools.insert(bad.pool()); });
     const epoch_t deleted = mon.newest();
     for (int i = 0; i < 10; ++i) next();
@@ -3149,21 +3155,27 @@ TEST_F(HeldMapsTest, GoesOnOnceThePoolIsDeleted) {
     EXPECT_EQ(OsdTest::ahead(*osd), 0u);
     EXPECT_EQ(osd->find_pg(good)->get_osdmap_epoch(), mon.newest());
     EXPECT_TRUE(co_await until([&] { return !OsdTest::store(*osd).lookup(meta(bad)); }));
-    const auto incs = OsdTest::maps(*osd).incrementals();
-    for (epoch_t e = had + 1; e <= mon.newest(); ++e) EXPECT_TRUE(std::binary_search(incs.begin(), incs.end(), e)) << e;
+    const auto incs = OsdTest::maps(*osd).incrementals(), fulls = OsdTest::maps(*osd).fulls();
+    for (epoch_t e = had + 1; e <= mon.newest(); ++e) {
+      const auto& in = e == one ? fulls : incs;
+      EXPECT_TRUE(std::binary_search(in.begin(), in.end(), e)) << e;
+    }
     EXPECT_GT(mon.newest(), deleted);
     next();
     sim->check();
     EXPECT_TRUE(co_await reaches(mon.newest()));
     co_await end();
+    if (HasFailure()) co_return;
+   }
   });
 }
 
 // Maps come to core 0 before another core has found such a PG: none is stored, or shown, until all have loaded theirs.
+// If the newest stored map is damaged, it is fetched before any core looks at its PGs: with its message, but no more.
 TEST_F(HeldMapsTest, NoMapIsTakenBeforeAllCoresHaveTheirPgs) {
   go([&]() -> rt::Task<void> {
-    for (bool damaged : {true, false}) {
-      SCOPED_TRACE(damaged);
+    for (auto [damaged, torn] : {std::pair(true, false), {false, false}, {true, true}, {false, true}}) {
+      SCOPED_TRACE(std::to_string(damaged) + (torn ? " and a damaged map" : ""));
       EXPECT_EQ(co_await store::Store::mkfs(file.path(), size, opts, 2), 0);
       mon = Mon();
       mon.steps(20);
@@ -3193,6 +3205,8 @@ TEST_F(HeldMapsTest, NoMapIsTakenBeforeAllCoresHaveTheirPgs) {
       co_await mounts();
       osd->run(nullptr), second->run(nullptr);
       EXPECT_TRUE(co_await reaches(mon.newest()));
+      sim->step(5);  // (the first is stored in full, these as incrementals)
+      EXPECT_TRUE(co_await reaches(mon.newest()));
       if (damaged) {
         pg_t p(0, mon.now->get_pools().begin()->first);
         while (shared->shard_of(p) != 1) p.set_ps(p.ps() + 1);
@@ -3200,9 +3214,26 @@ TEST_F(HeldMapsTest, NoMapIsTakenBeforeAllCoresHaveTheirPgs) {
         t.create_collection(coll_t(spg_t(p)), 0);
         EXPECT_EQ(co_await OsdTest::store(*second).commit(std::move(t)), 0);
       }
-      const epoch_t had = mon.newest();
+      epoch_t had = mon.newest();
+      if (torn) {
+        store::Txn t;
+        ceph::bufferlist b;
+        b.append("nonsense");
+        t.omap_setkeys(own("nvosd_osdmap_dir"), {{"i" + key(had), b}});
+        EXPECT_EQ(co_await OsdTest::store(*osd).commit(std::move(t)), 0);
+      }
       co_await ends_();
       co_await mounts();
+      if (torn) {
+        EXPECT_EQ(osd->epoch(), had - 1);
+        mon.steps(400);
+        std::string err;
+        EXPECT_EQ(co_await osd->refetch_maps(&err), 0) << err;
+        co_await r.sleep_for(100ms);
+        EXPECT_GE(osd->epoch(), had);
+        EXPECT_LT(osd->epoch(), had + sim->message_max);
+        had = osd->epoch();
+      }
       osd->run(nullptr);
       sim->step(10);
       co_await r.sleep_for(100ms);
