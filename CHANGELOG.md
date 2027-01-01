@@ -46,6 +46,9 @@ cannot lose. Built against Ceph v21.2.0. What is built, and how, is in
   autoscaler off; `nvosd-deploy.sh pool` does. `ceph health detail` warns
   (`NVOSD_PG_NUM`), and OSDs refuse to merge.
 - The number of cores is fixed when the store is made (#16).
+- An OSD with a PG in its store that it cannot load stays down, as `ceph-osd`
+  does. After an upgrade that can be one that used to start: upgrade one OSD at
+  a time ("PGs that cannot be loaded" in `docs/DESIGN.md`, #241).
 - Tested on one host only: one NVMe drive, loopback network, mostly in `lab`
   mode (#18).
 - No deterministic simulation or fuzzing yet (#78).
