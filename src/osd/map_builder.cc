@@ -45,7 +45,7 @@ StoredMapRef MapBuilder::follow(StoredMapRef prev, const Maps& fulls, const Maps
   return m;
 }
 
-MapBuilder::Built MapBuilder::build(StoredMapRef prev, const Maps& fulls, const Maps& incs, epoch_t only_full) {
+MapBuilder::Built MapBuilder::build(StoredMapRef prev, const Maps& fulls, const Maps& incs, epoch_t only_full, epoch_t oldest) {
   Built out;
   if (!prev && fulls.empty()) return out;
   epoch_t e = prev ? prev->get_epoch() + 1 : fulls.rbegin()->first;
@@ -56,6 +56,7 @@ MapBuilder::Built MapBuilder::build(StoredMapRef prev, const Maps& fulls, const 
       full = fulls.lower_bound(e);
       // (Not past an incremental that would do: only when they were trimmed.)
       if (full == fulls.end() || incs.lower_bound(e) != incs.lower_bound(full->first)) break;
+      if (prev && full->first > oldest) break;  // (a late answer, say: the PGs must see those between)
       out.log.push_back("osdmap gap " + std::to_string(e) + ".." + std::to_string(full->first - 1) +
                         " (trimmed by the monitors)");
       e = full->first;

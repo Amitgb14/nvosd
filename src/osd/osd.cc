@@ -3,6 +3,7 @@
 #include <array>
 #include <charconv>
 #include <iostream>
+#include <limits>
 #include <sstream>
 
 #include "common/dout.h"
@@ -631,10 +632,12 @@ rt::Task<void> Osd::process_maps() {
       maps_lost_ = true;
       continue;
     }
+    // (Monitors that do not say what their oldest map is: what they send when asked from our epoch is all there is.)
+    const epoch_t gone = oldest ? oldest : maps_asked_from_ == epoch() ? std::numeric_limits<epoch_t>::max() : 0;
     MapBuilder::Built b;
     map_helping_ = true;
     co_await sh_.helper.run([&, prev = map_, want = want_full_] {
-      b = builder_.build(prev, m->maps, m->incremental_maps, want);
+      b = builder_.build(prev, m->maps, m->incremental_maps, want, gone);
     });
     map_helping_ = false;
     if (stopping_) break;

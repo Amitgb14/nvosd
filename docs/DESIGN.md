@@ -1890,6 +1890,8 @@ were kept: the PG's epoch and info, written once more after the end, with no log
   trimmed to about 200. If they went on, the PG would start with a much later one, and could go active without the writes of an OSD that had it meanwhile.)
   The monitors keep their maps back to when all PGs were last clean, so it takes no space here. Newer maps are followed in memory, one at a time, for one thing: once the pools of all
   such PGs are deleted, the OSD goes on by itself, from the map that it had. If some of them do not come or cannot be read, it asks for the newest full map.
+  Such an answer may come late, when the OSD already goes on. A full map that is further on than the next one is taken, then as always, only if the monitors' oldest map, which the message names, is
+  not before it. Else the OSD asks for what is between. (If a message does not name it, the OSD asks once from its own map, and takes what comes.)
   A PG whose epoch is later than the newest stored map does not get its map, then, by waiting or by another start. A sound
   store has no such PG, as a map is stored before any PG goes on to it.
 - *If the PG's map is already gone at a start*, because an older build ran on without the PG and dropped it, the PG starts with the oldest map that is there, as before. What is in

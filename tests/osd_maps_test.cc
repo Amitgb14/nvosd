@@ -961,7 +961,16 @@ TEST(MapBuilderTest, Messages) {
   EXPECT_TRUE(b.build(prev, {}, mon.some(mon.incs, 30, 44)).maps.empty());
   EXPECT_EQ(b.build(prev, {}, mon.some(mon.incs, 30, 46)).maps.size(), 2u);
   EXPECT_TRUE(b.build(prev, {}, mon.some(mon.incs, 46, 50)).maps.empty());
-  x = b.build(prev, mon.some(mon.fulls, 50, 50), mon.some(mon.incs, 51, 55));
+  // (Only if the monitors' oldest is not before it: else what is between is still to come.)
+  for (epoch_t oldest : {0, 1, 44, 45, 46, 49}) {
+    x = b.build(prev, mon.some(mon.fulls, 50, 50), mon.some(mon.incs, 51, 55), 0, oldest);
+    EXPECT_TRUE(x.maps.empty() && x.items.empty() && !x.need_full && x.log.empty()) << oldest;
+  }
+  x = b.build(prev, mon.some(mon.fulls, 45, 45), {});  // (no gap)
+  EXPECT_EQ(x.maps.size(), 1u);
+  x = b.build(prev, mon.some(mon.fulls, 50, 50), mon.some(mon.incs, 51, 55), 0, 51);
+  EXPECT_EQ(x.maps.size(), 6u);
+  x = b.build(prev, mon.some(mon.fulls, 50, 50), mon.some(mon.incs, 51, 55), 0, 50);
   ASSERT_EQ(x.maps.size(), 6u);
   EXPECT_EQ(x.maps[0]->get_epoch(), 50u);
   EXPECT_EQ(x.log.size(), 1u);
@@ -1381,6 +1390,7 @@ struct SimMon : MonSession {
   }
   void deliver(ceph::ref_t<MOSDMap> m, rt::Clock::duration takes = 1ms) {
     if (lose && lose--) return;
+    if (!says_oldest) m->cluster_osdmap_trim_lower_bound = 0;
     rt::spawn_fn([this, m, takes, s = session]() -> rt::Task<void> {
       co_await r.sleep_for(takes);
       if (s == session && osd) OsdTest::message(*osd, m);
@@ -1393,6 +1403,7 @@ struct SimMon : MonSession {
   epoch_t osd_epoch = 0, next = 0, first = 1, message_max = 40;
   int pg_temps = 0, alives = 0;
   int lose = 0;  // so many of the next messages
+  bool says_oldest = true;
   int subscribed = 0, forced = 0, session = 0;
   rt::Clock::duration full_takes = 1ms;
   std::vector<epoch_t> fulls_asked;
@@ -1550,6 +1561,41 @@ TEST_F(MonitoredTest, DamagedMapsAreFetchedAtTheFirstStart) {
       if (HasFailure()) co_return;
     }
     co_await end();
+  });
+}
+
+// The newest full map comes while we are far behind, as a late answer. All maps that the monitors still have are stored
+// and seen all the same; what they no longer have is left out, and is not asked for for ever. oldest: their first map. We
+// are at 20, so 21 is the next. said: the messages have it (older monitors do not).
+TEST_F(MonitoredTest, AnEarlyFullMapLeavesNothingOut) {
+  go([&]() -> rt::Task<void> {
+    for (bool said : {true, false})
+      for (epoch_t oldest : {1, 20, 21, 22, 40, 60}) {
+        SCOPED_TRACE(std::to_string(oldest) + (said ? "" : ", not said"));
+        EXPECT_EQ(co_await store::Store::mkfs(file.path(), size, opts), 0);
+        Mon mon;
+        std::string err;
+        EXPECT_EQ(co_await start_with(mon, &err), 0) << err;
+        sim->says_oldest = said;
+        subscribe();
+        EXPECT_TRUE(co_await reaches(1));
+        sim->step(19);
+        EXPECT_TRUE(co_await reaches(20));
+        mon.steps(40);
+        sim->first = oldest;
+        const int before = sim->forced;
+        for (int i = 0; i < 2; ++i) OsdTest::message(*osd, mon.message(60, 60, 0, 0, said ? oldest : 0));
+        EXPECT_TRUE(co_await reaches(60)) << osd->epoch();
+        const auto incs = OsdTest::maps(*osd).incrementals(), fulls = OsdTest::maps(*osd).fulls();
+        for (epoch_t e = 21; e <= 60; ++e)
+          EXPECT_EQ(std::binary_search(incs.begin(), incs.end(), e) || std::binary_search(fulls.begin(), fulls.end(), e), e >= oldest) << e;
+        co_await r.sleep_for(500ms);  // (five times what it waits before it asks again)
+        EXPECT_LE(sim->forced - before, 2);
+        sim->step(3);  // and on, as always
+        EXPECT_TRUE(co_await reaches(63));
+        co_await end();
+        if (HasFailure()) co_return;
+      }
   });
 }
 
@@ -3133,11 +3179,12 @@ TEST_F(HeldMapsTest, NoIntervalIsMissingOnceThePgIsPutRight) {
 }
 
 // Its pool is deleted meanwhile: the OSD goes on by itself, through every map since, for the PG that it has. Also if
-// one of the incrementals before that cannot be read, however often it is sent.
+// one of the incrementals before that cannot be read, however often it is sent; and if the newest full map, which is
+// asked for then, comes twice: the second one is no reason to leave out what is before it.
 TEST_F(HeldMapsTest, GoesOnOnceThePoolIsDeleted) {
   go([&]() -> rt::Task<void> {
-   for (bool unreadable : {false, true}) {
-    SCOPED_TRACE(unreadable);
+   for (auto [unreadable, twice] : {std::pair(false, false), {true, false}, {false, true}}) {
+    SCOPED_TRACE(std::to_string(unreadable) + std::to_string(twice));
     EXPECT_EQ(co_await store::Store::mkfs(file.path(), size, opts), 0);
     mon = Mon();
     co_await two_pgs();
@@ -3149,7 +3196,8 @@ TEST_F(HeldMapsTest, GoesOnOnceThePoolIsDeleted) {
     const epoch_t deleted = mon.newest();
     for (int i = 0; i < 10; ++i) next();
     sim->lose = 1;
-    sim->check();
+    if (twice) for (int i = 0; i < 2; ++i) OsdTest::message(*osd, mon.message(mon.newest(), mon.newest(), 0, 0));
+    else sim->check();
     EXPECT_TRUE(co_await reaches(mon.newest(), 10s)) << osd->epoch();
     EXPECT_TRUE(co_await until([&] { return !shared->not_loaded.has(bad) && OsdTest::may_boot(*osd); }));
     EXPECT_EQ(OsdTest::ahead(*osd), 0u);
