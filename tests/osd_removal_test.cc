@@ -4683,11 +4683,13 @@ class RecordsTest : public TurnsTest {
     answer(0, 64 << 20, false);
   }
   // osd.1 has that write (0: none), and says how much room it has.
-  void answer(ceph_tid_t repop, uint64_t room, bool behind_log) {
+  // client_too: it has answered the client as well (fan-out).
+  void answer(ceph_tid_t repop, uint64_t room, bool behind_log, bool client_too = false) {
     auto q = ceph::make_message<MOSDRepOp>(osd_reqid_t(), pg_shard_t(0), pg, hobject_t(), CEPH_OSD_FLAG_ONDISK, now(),
                                            now(), repop, eversion_t());
     auto m = ceph::make_message<MOSDRepOpReply>(q.get(), pg_shard_t(1), 0, now(), now(),
-                                                CEPH_OSD_FLAG_ONDISK | (behind_log ? net::kRepBehindLog : 0));
+                                                CEPH_OSD_FLAG_ONDISK | (behind_log ? net::kRepBehindLog : 0) |
+                                                    (client_too ? net::kRepAckClient : 0));
     m->result = room_to_result(room);
     osd->find_pg(pg)->handle_repop_reply(m);
   }
@@ -4772,11 +4774,19 @@ TEST_F(RecordsTest, AnsweredByTheReplicasOfTwoCopies) {
     const Shown meanwhile = co_await in_flight(1, "commit_sent", "durable");
     EXPECT_EQ(osd->stats().fanout_replies, 1u);
     EXPECT_EQ(meanwhile.events, (Texts{"initiated", "reached_pg", "started", "sub_op_sent", "op_commit", "commit_sent"}));
-    answer(OsdTest::last_repop(*osd->find_pg(pg)), 64 << 20, false);
+    answer(OsdTest::last_repop(*osd->find_pg(pg)), 64 << 20, false, true);
     const Shown w = co_await past(1);
     EXPECT_EQ(w.events, (Texts{"initiated", "reached_pg", "started", "sub_op_sent", "op_commit", "commit_sent",
                                "sub_op_commit_rec from osd.1"}));
     EXPECT_EQ(w.store, stored);
+    // osd.1 could not answer the client: we do, a second time.
+    write(2, "o", int(net::kOpFanout));
+    co_await in_flight(2, "commit_sent", "durable");
+    answer(OsdTest::last_repop(*osd->find_pg(pg)), 64 << 20, false);
+    const Shown again = co_await past(2);
+    EXPECT_EQ(osd->stats().fanout_replies, 2u);
+    EXPECT_EQ(again.events, (Texts{"initiated", "reached_pg", "started", "sub_op_sent", "op_commit", "commit_sent",
+                                   "sub_op_commit_rec from osd.1", "commit_sent"}));
     change_and_apply({1}, 1);
     conn.reset();
   });
