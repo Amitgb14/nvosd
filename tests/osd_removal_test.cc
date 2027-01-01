@@ -2394,6 +2394,121 @@ TEST_F(GrownPoolTest, ItsPgComesBack) {
   });
 }
 
+// ---- a PG in the store that a start cannot load (#241)
+
+enum class Damage { kInfo, kNoInfo, kOldInfo, kLog, kNoMap };
+class UnloadedPgTest : public RemovalTest {
+ protected:
+  static constexpr const char* kLogKey = "0000000001.00000000000000000001";
+  hobject_t meta() const { return pg.make_pgmeta_oid().hobj; }
+  std::map<std::string, std::string> kept() {  // all that is written with the PG
+    std::map<std::string, std::string> all;
+    if (const store::OnodeRef on = osd->store().lookup(meta()))
+      osd->store().omap_scan(*on, "", true, [&](std::string_view k, std::string_view v) {
+        all.emplace(k, v);
+        return true;
+      });
+    return all;
+  }
+  rt::Task<void> write(std::string key, std::optional<std::string> value) {
+    store::Txn t;
+    if (value) {
+      ceph::bufferlist b;
+      b.append(*value);
+      t.omap_setkeys(meta(), {{key, b}});
+    } else {
+      t.omap_rmkeys(meta(), std::vector<std::string>{key});
+    }
+    EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+  }
+  // Returns what puts it right again.
+  rt::Task<std::pair<std::string, std::optional<std::string>>> damage(Damage d) {
+    std::string key(d == Damage::kLog ? kLogKey : d == Damage::kOldInfo ? infover_key : d == Damage::kNoMap ? epoch_key : info_key);
+    const auto all = kept();
+    std::optional<std::string> was;
+    if (auto i = all.find(key); i != all.end()) was = i->second;
+    EXPECT_EQ(was.has_value(), d != Damage::kLog) << key;
+    std::string bad = "\xff\xff\xff";
+    if (d == Damage::kOldInfo) bad = std::string(1, '\1');
+    if (d == Damage::kNoMap) {
+      ceph::bufferlist b;
+      encode(epoch_t(now() + 1000), b);
+      bad = b.to_str();
+    }
+    co_await write(key, d == Damage::kNoInfo ? std::nullopt : std::optional(bad));
+    co_return std::pair(key, was);
+  }
+  PGPeeringEventRef asks(int type) {
+    const auto none = shard_id_t::NO_SHARD;
+    const pg_query_t q = type == pg_query_t::LOG ? pg_query_t(type, none, none, eversion_t(), history(now()), now())
+                                                 : pg_query_t(type, none, none, history(now()), now());
+    return std::make_shared<PGPeeringEvent>(now(), now(), MQuery(pg, pg_shard_t(1), q, now()));
+  }
+  rt::Task<void> has_the_pg() {
+    change_and_apply({0}, 0);
+    create();
+    EXPECT_TRUE(co_await until([&] { return clean(); })) << state();
+    co_await r.sleep_for(20ms);
+  }
+};
+class UnloadedTest : public UnloadedPgTest, public ::testing::WithParamInterface<Damage> {};
+INSTANTIATE_TEST_SUITE_P(By, UnloadedTest,
+                         ::testing::Values(Damage::kInfo, Damage::kNoInfo, Damage::kOldInfo, Damage::kLog, Damage::kNoMap));
+
+// Nobody hears that it is empty: another copy, an older one, would be taken for the newest.
+TEST_P(UnloadedTest, IsNotSaidToBeEmpty) {
+  run([&]() -> rt::Task<void> { co_await has_the_pg(); }, {}, [&]() -> rt::Task<void> {
+    co_await damage(GetParam());
+    OsdTest::load_pgs(*osd);
+    EXPECT_FALSE(osd->find_pg(pg)) << "loaded: this tests nothing";
+    for (int type : {pg_query_t::INFO, pg_query_t::LOG, pg_query_t::FULLLOG}) {
+      const size_t before = sent_to(1);
+      OsdTest::event(*osd, pg, asks(type));
+      co_await r.sleep_for(20ms);
+      EXPECT_EQ(sent_to(1), before) << "answered a query of type " << type;
+    }
+  });
+}
+
+// No new PG is made over what is there. Once the cause is gone, a start has the PG as it was.
+TEST_P(UnloadedTest, IsNotMadeAnew) {
+  run([&]() -> rt::Task<void> { co_await has_the_pg(); }, {}, [&]() -> rt::Task<void> {
+    const auto [key, was] = co_await damage(GetParam());
+    const auto there = kept();
+    OsdTest::load_pgs(*osd);
+    EXPECT_FALSE(osd->find_pg(pg)) << "loaded: this tests nothing";
+    create();
+    co_await r.sleep_for(50ms);
+    EXPECT_FALSE(osd->find_pg(pg)) << "made anew: " << state();
+    EXPECT_TRUE(kept() == there) << "its info or log was written over";
+    if (osd->find_pg(pg)) co_return;
+    co_await write(key, was);
+    OsdTest::load_pgs(*osd);  // (as the next start does)
+    EXPECT_TRUE(osd->find_pg(pg));
+    EXPECT_TRUE(co_await until([&] { return clean(); })) << state();
+  });
+}
+
+// A PG that is really not there: said to be empty, as before, also after it was removed.
+TEST_F(UnloadedPgTest, OneThatIsNotThereIsEmpty) {
+  run([&]() -> rt::Task<void> {
+    auto answers = [&]() -> rt::Task<void> {
+      for (int type : {pg_query_t::INFO, pg_query_t::LOG, pg_query_t::FULLLOG}) {
+        const size_t before = sent_to(1);
+        OsdTest::event(*osd, pg, asks(type));
+        EXPECT_TRUE(co_await until([&] { return sent_to(1) > before; }, 1s)) << type;
+      }
+    };
+    OsdTest::load_pgs(*osd);
+    co_await answers();
+    co_await removal_ends();
+    co_await erased();
+    EXPECT_FALSE(osd->find_pg(pg));
+    co_await answers();
+    co_await has_the_pg();  // and it can be made again
+  });
+}
+
 // ---- orders to remove a copy
 
 // A second order while the first is carried out, at each step of that.
