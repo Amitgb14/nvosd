@@ -345,6 +345,7 @@ void Osd::run(net::TcpListener* listener) {
   rt::spawn(room_loop());
   load_pgs();
   pgs_loaded_ = true;
+  sh_.not_loaded.loaded();
   let_maps_go();
   if (shard_ == 0) {
     mon_->subscribe_osdmap(map_ ? map_->get_epoch() + 1 : 0);  // a new map is answered with a boot
@@ -888,6 +889,7 @@ void Osd::apply_maps(std::vector<OSDMapRef> maps, UpState st) {
     }
     for (auto& [id, pg] : pgs_) pg->advance_map(next, ctxs[id]);
   }
+  forget_not_loaded();
   // Once for all PGs: why nothing moves, or why it does again.
   if (const uint32_t f = map_->get_flags() & kQuietFlags; f != quiet && shard_ == 0)
     std::cerr << "osd." << cfg_.whoami << ": flags in map " << map_->get_epoch() << " that hold work back: "
@@ -1582,11 +1584,17 @@ rt::Task<void> Osd::beacon_loop() {
 
 // -------------------------------------------------------------------- PGs
 
+bool Osd::pool_deleted(int64_t pool) const {
+  return pool >= 0 && map_ && !map_->have_pg_pool(pool) && pool <= int64_t(map_->get_pool_max());
+}
+
 void Osd::load_pgs() {
   std::set<int64_t> deleted_pools;
   std::vector<hobject_t> metas;
-  auto pool_deleted = [&](int64_t pool) {
-    return pool >= 0 && map_ && !map_->have_pg_pool(pool) && pool <= int64_t(map_->get_pool_max());
+  // (With its pool deleted nobody asks for it, and what it has is purged below.)
+  auto not_loaded = [&](spg_t pgid, std::string why) {
+    std::cerr << "pg " + stringify(pgid) + ": cannot load: " + why + "\n" << std::flush;
+    if (!pool_deleted(pgid.pool())) sh_.not_loaded.add(shard_, pgid, std::move(why));
   };
   hobject_t next;
   if (store_->keeps_collections()) {
@@ -1621,15 +1629,20 @@ void Osd::load_pgs() {
   for (auto& o : metas) {
     spg_t pgid(pg_t(o.get_hash(), o.pool));
     if (sh_.shard_of(pgid) != shard_) {
-      std::cerr << "pg " << pgid << " found in the store of core " << shard_ << ", not "
-                << sh_.shard_of(pgid) << ": skipped" << std::endl;
+      not_loaded(pgid, "it is in the store of core " + std::to_string(shard_) + ", not of core " +
+                           std::to_string(sh_.shard_of(pgid)));
       continue;
     }
     const store::OnodeRef on = store_->lookup(o);
     epoch_t pe = 0;
     if (ceph::bufferlist v; store_->omap_get(*on, epoch_key, &v)) {
-      auto p = v.cbegin();
-      decode(pe, p);
+      try {
+        auto p = v.cbegin();
+        decode(pe, p);
+      } catch (const ceph::buffer::error& e) {
+        not_loaded(pgid, std::string("corrupt epoch: ") + e.what());
+        continue;
+      }
     }
     OSDMapRef pmap = get_map(pe);
     if (auto next = maps_.lower_bound(pe); !pmap && next != maps_.end()) {
@@ -1643,13 +1656,13 @@ void Osd::load_pgs() {
       continue;
     }
     if (!pmap || !pmap->have_pg_pool(pgid.pool())) {
-      std::cerr << "pg " << pgid << ": no map for its epoch " << pe << ", skipped" << std::endl;
+      not_loaded(pgid, "no osdmap for its epoch " + std::to_string(pe));
       continue;
     }
     auto pg = std::make_unique<PG>(*this, pgid, pmap);
     std::string err;
     if (int r = pg->load(&err); r < 0) {
-      std::cerr << "pg " << pgid << ": cannot load: " << err << std::endl;
+      not_loaded(pgid, err);
       continue;
     }
     PeeringCtx ctx;
@@ -1670,7 +1683,45 @@ void Osd::load_pgs() {
   // A loaded PG of a deleted pool deletes itself (PeeringState): leave
   // its pool to it; what it leaves, the next start sweeps.
   for (auto& [pgid, pg] : pgs_) deleted_pools.erase(pgid.pool());
-  for (int64_t pool : deleted_pools) rt::spawn(purge_pool(pool));
+  if (!deleted_pools.empty()) rt::spawn(purge_pools_once_loaded(std::move(deleted_pools)));
+  say_not_loaded();
+}
+
+// In the cluster log, as nobody may look at ours. (What is said before there is a session is sent then.)
+void Osd::say_not_loaded() {
+  constexpr size_t kMost = 10;  // (of each core)
+  size_t n = 0;
+  const auto ours = sh_.not_loaded.of(shard_);
+  for (auto& [pgid, why] : ours) {
+    OstreamTemp o(CLOG_ERROR, &clog_sink());
+    o << "osd." << cfg_.whoami << " stays down: pg " << pgid.pgid << " is in its store, but cannot be loaded: " << why;
+    if (++n == kMost && ours.size() > kMost) {
+      o << "; and " << ours.size() - kMost << " more, which are in the log of the OSD";
+      break;
+    }
+  }
+}
+
+void Osd::forget_not_loaded() {
+  std::set<int64_t> pools;
+  for (auto& [pgid, why] : sh_.not_loaded.of(shard_)) {
+    if (!pool_deleted(pgid.pool())) continue;
+    std::cerr << "pg " + stringify(pgid) + ", which could not be loaded: its pool is deleted\n" << std::flush;
+    pools.insert(pgid.pool());
+    sh_.not_loaded.remove(shard_, pgid);
+  }
+  if (!pools.empty()) rt::spawn(purge_pools_once_loaded(std::move(pools)));
+}
+
+rt::Task<void> Osd::purge_pools_once_loaded(std::set<int64_t> pools) {
+  // (A loaded PG of such a pool removes itself first, and only what is its own.)
+  auto wait = [&] {
+    return !sh_.not_loaded.all_loaded() ||
+           std::any_of(pgs_.begin(), pgs_.end(), [&](auto& p) { return pools.contains(p.first.pool()); });
+  };
+  while (!stopping_ && wait()) co_await reactor_.sleep_for(std::chrono::milliseconds(100));
+  if (stopping_) co_return;
+  for (int64_t pool : pools) rt::spawn(purge_pool(pool));
 }
 
 // Remove every object of a deleted pool, a batch per commit.
@@ -1766,6 +1817,16 @@ void Osd::run_pg_event(spg_t pgid, PGPeeringEventRef evt) {
   if (stopping_) return;
   if (!map_ || evt->get_epoch_sent() > map_->get_epoch()) {
     wait_for_map(evt->get_epoch_sent(), [this, pgid, evt] { run_pg_event(pgid, evt); });
+    return;
+  }
+  // It is not empty, and not to be made anew over what is there. (The OSD is not up, so this is to be rare.)
+  if (sh_.not_loaded.has(pgid)) {
+    ldout(cct_, 1) << "pg " << pgid << " could not be loaded; no answer to " << evt->get_desc() << dendl;
+    return;
+  }
+  // Objects are not removed with a PG, either, while it is not known what is wrong with our store.
+  if (!sh_.not_loaded.all_loaded() && dynamic_cast<const PeeringState::DeleteSome*>(evt->evt.get())) {
+    after(1, [this, pgid, evt] { run_pg_event(pgid, evt); });
     return;
   }
   PG* pg = nullptr;
@@ -2069,6 +2130,7 @@ rt::Task<void> Osd::room_loop() {
 
 bool Osd::may_boot() const {
   if (!sh_.may_boot()) return false;  // the disk has not answered for long enough
+  if (!sh_.not_loaded.all_loaded()) return false;
   const int me = cfg_.whoami;
   return map_ && osd::may_boot(sh_.short_cores > 0, cfg_.boot_without_room, map_->is_out(me), map_->get_state(me) & CEPH_OSD_AUTOOUT,
                                map_->is_noin(me));

@@ -1851,6 +1851,41 @@ that stands still for less than seconds is #102.
 
 `nvosd-osd --inject-hung-io FILE` holds I/O back, for `scripts/hung-check.sh` and `scripts/flags-check.sh`.
 
+### PGs that cannot be loaded
+
+At its start an OSD loads the PGs that are in its stores. If one cannot be loaded, **the OSD runs, but does not boot**: it is
+down for the cluster (`src/osd/not_loaded.h`). This happens when
+
+- the PG's info, log or epoch is missing or cannot be read, or its info is of too old a form,
+- there is no osdmap for its epoch, nor a later one that has its pool,
+- it is in the store of another core than the one that is to have it.
+
+A PG whose pool is deleted does not count: its objects are purged.
+
+- *Why*: builds before this one went on without the PG, and answered that it is empty (#241). A primary that hears this
+  goes on without the writes that only this OSD may still have. Told to make the PG, the OSD aborted, or, on a store from
+  before collections were kept, could make a new PG over the old one. To be up and give no answer is no way out: the primary asks each OSD that is up
+  and waits for it, so the PG would be inactive even with two good copies elsewhere. With the OSD down, the PG goes on where the other copies
+  suffice, and waits ("down") where a write may be only here. `ceph-osd` aborts in the same cases (it skips a PG whose epoch it cannot
+  read, though). The price is the same, too: all PGs of this OSD miss a copy until it boots, or until they are
+  made elsewhere after `mon_osd_down_out_interval`.
+- *What stays as it is*: nothing is removed for good while such a PG is there, on any core: no objects of deleted pools, and none of a loaded PG
+  that is to go. The loaded PGs follow the maps, which changes their info, but no object. Snapshots are trimmed, and objects recovered and scrubbed, only
+  by an OSD that is up. Of the stored osdmaps the oldest still go as new ones come; a PG whose own is gone then starts with the
+  next one, as after any long time down.
+- *How it is seen*: `ceph osd tree` shows the OSD down though its process runs. The cluster log (`ceph log last`) has an error for each PG,
+  "osd.N stays down: pg P is in its store, but cannot be loaded: REASON"; at most 10 for each core, the last with the number of the others. The OSD's own log has
+  all of them. Without a connection to the monitors at that moment the lines wait in the OSD, and are sent once there is one. If the monitors cannot be
+  reached at the start at all, the OSD ends after 30 s with an error, before it looks at its PGs: then only its own log says anything.
+- *After an upgrade an OSD that used to start may stay down.* It had such a PG before, and nobody was told. So upgrade one OSD at a time, and wait
+  until it is up and the PGs are clean before the next. To know it beforehand, look in the OSD's log at its last start for "cannot load", "skipped" and
+  "found in the store of core". Do not go back to the older build to get the OSD up: it would say again that the PG is empty.
+- *What to do*: if the cause can be put right (the device, the right build, the maps), do that and start the OSD again; the PG is loaded as before.
+  Otherwise leave it down until the PGs that it had are `active+clean` on other OSDs (`ceph osd out N` starts that at once), then remove the OSD and make it
+  anew. If a PG is `down` or `incomplete` without this OSD, its data may be only here: do not format the device, and do not use `ceph osd lost`, before
+  all else has been tried. There is no option to boot in spite of such a PG.
+- *If the PG's pool is deleted* while the OSD stays down, the PG no longer counts. With the last one gone the OSD boots.
+
 ### Fencing after an upgrade
 
 Builds before #86 did not refuse blocklisted clients, and stored the address of
