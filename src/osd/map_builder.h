@@ -39,6 +39,9 @@ class MapBuilder {
   // we could not read, and never fit by itself): then one full map tells again. That never holds for a map or an incremental that is damaged: each has
   // a CRC of its own, which decoding checks.
   bool checking() const { return checking_; }
+  // The newest map that can be made from prev with these; null: none. Only to look at: it is not compared
+  // with the monitors' CRC, and nothing is to be stored.
+  static StoredMapRef follow(StoredMapRef prev, const Maps& fulls, const Maps& incs);
   // Is this a good full map of that epoch?
   static bool good(const ceph::bufferlist& full, epoch_t e);
 

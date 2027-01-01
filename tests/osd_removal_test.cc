@@ -173,9 +173,9 @@ constexpr int kOsds = 3;
 class RemovalTest : public ::testing::Test {
  protected:
   // f with the Osd osd.0; the others are up in the map, and nobody is there.
-  // before: with its store, before it starts. then: with the next start of the OSD.
+  // before: with its store, before it starts. then, at_last: with the next starts of the OSD.
   void run(std::function<rt::Task<void>()> f, std::function<rt::Task<void>(store::Store&)> before = {},
-           std::function<rt::Task<void>()> then = {}) {
+           std::function<rt::Task<void>()> then = {}, std::function<rt::Task<void>()> at_last = {}) {
     g_ctx->_conf.set_val_or_die("osd_crush_chooseleaf_type", "0");
     g_ctx->_conf.set_val_or_die("osd_pool_default_size", "1");
     g_ctx->_conf.set_val_or_die("osd_pool_default_min_size", "1");
@@ -208,6 +208,7 @@ class RemovalTest : public ::testing::Test {
       }
       co_await serve(cfg, f);
       if (then) co_await serve(cfg, then);
+      if (at_last) co_await serve(cfg, at_last);
       done = true;
       r.stop();
     });
@@ -227,6 +228,7 @@ class RemovalTest : public ::testing::Test {
     EXPECT_EQ(m, 0) << err;
     if (m == 0) {
       osd->start();
+      OsdTest::not_loaded(*osd).loaded(0);  // (most tests have no PGs to load)
       OsdTest::apply(*osd, map);
       co_await f();
       co_await osd->stop();
@@ -2405,7 +2407,7 @@ TEST_F(GrownPoolTest, ItsPgComesBack) {
 
 // ---- a PG in the store that a start cannot load (#241)
 
-enum class Damage { kInfo, kNoInfo, kOldInfo, kLog, kNoMap, kEpoch };
+enum class Damage { kInfo, kNoInfo, kOldInfo, kLog, kNoMap, kEpoch, kNoEpoch, kNoMeta };
 class UnloadedPgTest : public RemovalTest {
  protected:
   static constexpr const char* kLogKey = "0000000001.00000000000000000001";
@@ -2430,13 +2432,18 @@ class UnloadedPgTest : public RemovalTest {
     }
     EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
   }
-  // Returns what puts it right again.
-  rt::Task<std::pair<std::string, std::optional<std::string>>> damage(Damage d) {
-    std::string key(d == Damage::kLog ? kLogKey : d == Damage::kOldInfo ? infover_key : d == Damage::kNoMap || d == Damage::kEpoch ? epoch_key : info_key);
+  // Returns all that was there, for put_right().
+  rt::Task<std::map<std::string, std::string>> damage(Damage d) {
     const auto all = kept();
-    std::optional<std::string> was;
-    if (auto i = all.find(key); i != all.end()) was = i->second;
-    EXPECT_EQ(was.has_value(), d != Damage::kLog) << key;
+    if (d == Damage::kNoMeta) {
+      store::Txn t;
+      t.remove(ghobject_t(meta()));
+      EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+      co_return all;
+    }
+    std::string key(d == Damage::kLog ? kLogKey : d == Damage::kOldInfo ? infover_key
+                    : d == Damage::kNoMap || d == Damage::kEpoch || d == Damage::kNoEpoch ? epoch_key : info_key);
+    EXPECT_EQ(all.contains(key), d != Damage::kLog) << key;
     std::string bad = "\xff\xff\xff";
     if (d == Damage::kOldInfo) bad = std::string(1, '\1');
     if (d == Damage::kNoMap) {
@@ -2444,8 +2451,30 @@ class UnloadedPgTest : public RemovalTest {
       encode(epoch_t(now() + 1000), b);
       bad = b.to_str();
     }
-    co_await write(key, d == Damage::kNoInfo ? std::nullopt : std::optional(bad));
-    co_return std::pair(key, was);
+    co_await write(key, d == Damage::kNoInfo || d == Damage::kNoEpoch ? std::nullopt : std::optional(bad));
+    co_return all;
+  }
+  rt::Task<void> put_right(const std::map<std::string, std::string>& all) {
+    store::Txn t;
+    t.touch(ghobject_t(meta()));
+    t.omap_rmkeys(meta(), std::vector<std::string>{kLogKey});
+    for (auto& [k, v] : all) {
+      ceph::bufferlist b;
+      b.append(v);
+      t.omap_setkeys(meta(), {{k, b}});
+    }
+    EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+    EXPECT_TRUE(kept() == all);
+  }
+  // osd.1 asks for the info, the log and the full log.
+  rt::Task<void> is_asked(bool answers) {
+    for (int type : {pg_query_t::INFO, pg_query_t::LOG, pg_query_t::FULLLOG}) {
+      const size_t before = sent_to(1);
+      OsdTest::event(*osd, pg, asks(type));
+      if (answers) EXPECT_TRUE(co_await until([&] { return sent_to(1) > before; }, 1s)) << type;
+      else co_await r.sleep_for(20ms);
+      if (!answers) EXPECT_EQ(sent_to(1), before) << "answered a query of type " << type;
+    }
   }
   PGPeeringEventRef asks(int type) {
     const auto none = shard_id_t::NO_SHARD;
@@ -2480,10 +2509,14 @@ class UnloadedTest : public UnloadedPgTest, public ::testing::WithParamInterface
   UnloadedTest() { old_store = std::get<1>(GetParam()); }
   Damage how() const { return std::get<0>(GetParam()); }
 };
-INSTANTIATE_TEST_SUITE_P(By, UnloadedTest,
-                         ::testing::Combine(::testing::Values(Damage::kInfo, Damage::kNoInfo, Damage::kOldInfo, Damage::kLog,
-                                                              Damage::kNoMap, Damage::kEpoch),
-                                            ::testing::Bool()));
+std::vector<std::tuple<Damage, bool>> all_damage() {
+  std::vector<std::tuple<Damage, bool>> v;
+  for (Damage d : {Damage::kInfo, Damage::kNoInfo, Damage::kOldInfo, Damage::kLog, Damage::kNoMap, Damage::kEpoch, Damage::kNoEpoch, Damage::kNoMeta})
+    for (bool old : {false, true})
+      if (d != Damage::kNoMeta || !old) v.emplace_back(d, old);  // (there nothing is left that says that there was a PG)
+  return v;
+}
+INSTANTIATE_TEST_SUITE_P(By, UnloadedTest, ::testing::ValuesIn(all_damage()));
 
 // Nobody hears that it is empty: another copy, an older one, would be taken for the newest.
 TEST_P(UnloadedTest, IsNotSaidToBeEmpty) {
@@ -2492,19 +2525,14 @@ TEST_P(UnloadedTest, IsNotSaidToBeEmpty) {
     EXPECT_EQ(osd->store().keeps_collections(), !old_store);
     OsdTest::load_pgs(*osd);
     EXPECT_FALSE(osd->find_pg(pg)) << "loaded: this tests nothing";
-    for (int type : {pg_query_t::INFO, pg_query_t::LOG, pg_query_t::FULLLOG}) {
-      const size_t before = sent_to(1);
-      OsdTest::event(*osd, pg, asks(type));
-      co_await r.sleep_for(20ms);
-      EXPECT_EQ(sent_to(1), before) << "answered a query of type " << type;
-    }
+    co_await is_asked(false);
   });
 }
 
 // No new PG is made over what is there. Once the cause is gone, a start has the PG as it was.
 TEST_P(UnloadedTest, IsNotMadeAnew) {
   run([&]() -> rt::Task<void> { co_await has_the_pg(); }, {}, [&]() -> rt::Task<void> {
-    const auto [key, was] = co_await damage(how());
+    const auto was = co_await damage(how());
     const auto there = kept();
     OsdTest::load_pgs(*osd);
     EXPECT_FALSE(osd->find_pg(pg)) << "loaded: this tests nothing";
@@ -2516,9 +2544,9 @@ TEST_P(UnloadedTest, IsNotMadeAnew) {
     OsdTest::remove(*osd, pg, 1, now());  // nor removed by an order
     co_await r.sleep_for(20ms);
     EXPECT_TRUE(kept() == there);
-    co_await write(key, was);
-    OsdTest::not_loaded(*osd).remove(0, pg);
-    OsdTest::load_pgs(*osd);  // (as the next start does)
+    co_await put_right(was);
+  }, [&]() -> rt::Task<void> {
+    OsdTest::load_pgs(*osd);
     EXPECT_TRUE(osd->find_pg(pg));
     EXPECT_TRUE(OsdTest::may_boot(*osd));
     EXPECT_TRUE(co_await until([&] { return clean(); })) << state();
@@ -2538,7 +2566,8 @@ TEST_P(UnloadedTest, KeepsTheOsdDown) {
     EXPECT_EQ(said[0].find("osd.0 stays down: pg " + stringify(pg.pgid) + " is in its store, but cannot be loaded: "), 0u) << said[0];
     const char* why = how() == Damage::kInfo ? "corrupt PG info" : how() == Damage::kNoInfo ? "incomplete PG info"
                       : how() == Damage::kOldInfo ? "too old" : how() == Damage::kLog ? "corrupt PG log"
-                      : how() == Damage::kNoMap ? "no osdmap for its epoch" : "corrupt epoch";
+                      : how() == Damage::kNoMap ? "no osdmap for its epoch" : how() == Damage::kEpoch ? "corrupt epoch"
+                      : how() == Damage::kNoEpoch ? "no epoch" : "its collection has no pgmeta object";
     EXPECT_NE(said[0].find(why), std::string::npos) << said[0];
   });
 }
@@ -2555,7 +2584,31 @@ TEST_P(UnloadedTest, NotIfItsPoolIsDeleted) {
     OsdTest::load_pgs(*osd);
     EXPECT_TRUE(OsdTest::may_boot(*osd));
     EXPECT_TRUE(OsdTest::cluster_log(*osd).empty());
+    co_await is_asked(false);  // (a PG of a deleted pool is answered by nobody)
     EXPECT_TRUE(co_await until([&] { return objects(pg.pool()) == 0 && !osd->store().lookup(meta()); }));
+  });
+}
+
+// The PG's own map is gone, as an older build ran on without the PG: it is loaded with the oldest there is, and that is said.
+TEST_F(UnloadedPgTest, ItsMapIsGone) {
+  epoch_t its = 0;
+  run([&]() -> rt::Task<void> {
+    co_await has_the_pg();
+    its = now();
+    change({}, 0), change({}, 0);
+  }, {}, [&]() -> rt::Task<void> {
+    OsdTest::load_pgs(*osd);
+    EXPECT_TRUE(osd->find_pg(pg));
+    EXPECT_TRUE(OsdTest::may_boot(*osd));
+    const auto said = OsdTest::cluster_log(*osd);
+    EXPECT_EQ(said.size(), 1u);
+    if (!said.empty()) EXPECT_EQ(said[0].find("pg " + stringify(pg.pgid) + ": the osdmap of its epoch " + std::to_string(its) + " is gone here; using " +
+                                              std::to_string(now())), 0u) << said[0];
+    EXPECT_TRUE(co_await until([&] { return clean(); })) << state();
+  }, [&]() -> rt::Task<void> {
+    OsdTest::load_pgs(*osd);
+    EXPECT_TRUE(OsdTest::cluster_log(*osd).empty());  // (it has the map now that the PG went on to)
+    co_return;
   });
 }
 
@@ -2612,26 +2665,41 @@ TEST_F(UnloadedPgTest, NoPoolIsPurgedMeanwhile) {
   });
 }
 
+// With an OSD of two cores, which have the map and have yet to load their PGs.
+class UnloadedCoresTest : public UnloadedPgTest {
+ protected:
+  void run_two(std::function<rt::Task<void>(OsdShared&, std::vector<std::unique_ptr<Osd>>&)> f) {
+    run([&]() -> rt::Task<void> {
+      OsdConfig cfg;
+      cfg.whoami = 0;
+      cfg.public_addrs = address(0);
+      TempFile two;
+      cfg.store_path = two.path();
+      cfg.store_opts = {.durability = store::Durability::kLab, .log_size = log_size};
+      EXPECT_EQ(co_await store::Store::mkfs(cfg.store_path, 2 * store_size, cfg.store_opts, 2), 0);
+      auto shared = std::make_unique<OsdShared>(g_ctx.get(), cfg, 2);
+      shared->mon = std::make_unique<MonSession>(g_ctx.get(), 0, cfg.public_addrs, r, [](ceph::ref_t<Message>) {});
+      std::vector<std::unique_ptr<Osd>> cores;
+      for (unsigned i : {0, 1}) shared->shards[i] = cores.emplace_back(std::make_unique<Osd>(*shared, i, r)).get();
+      for (auto& c : cores) {
+        std::string err;
+        EXPECT_EQ(co_await c->mount(&err), 0) << err;
+        c->start();
+      }
+      for (auto& c : cores) OsdTest::apply(*c, map);
+      co_await f(*shared, cores);
+      for (auto& c : cores) co_await c->stop();
+      co_await r.sleep_for(150ms);
+      more_cores.push_back(std::move(cores[1]));
+      gone.emplace_back(std::move(shared), std::move(cores[0]));
+    });
+  }
+};
+
 // The PG is in the store of a core that is not the one asked for it: that one knows, too.
-TEST_F(UnloadedPgTest, InTheStoreOfAnotherCore) {
-  run([&]() -> rt::Task<void> {
-    OsdConfig cfg;
-    cfg.whoami = 0;
-    cfg.public_addrs = address(0);
-    TempFile two;
-    cfg.store_path = two.path();
-    cfg.store_opts = {.durability = store::Durability::kLab, .log_size = log_size};
-    EXPECT_EQ(co_await store::Store::mkfs(cfg.store_path, 2 * store_size, cfg.store_opts, 2), 0);
-    auto shared = std::make_unique<OsdShared>(g_ctx.get(), cfg, 2);
-    shared->mon = std::make_unique<MonSession>(g_ctx.get(), 0, cfg.public_addrs, r, [](ceph::ref_t<Message>) {});
-    std::vector<std::unique_ptr<Osd>> cores;
-    for (unsigned i : {0, 1}) shared->shards[i] = cores.emplace_back(std::make_unique<Osd>(*shared, i, r)).get();
-    shared->not_loaded.begin(2);
-    for (auto& c : cores) {
-      std::string err;
-      EXPECT_EQ(co_await c->mount(&err), 0) << err;
-      c->start();
-    }
+TEST_F(UnloadedCoresTest, InTheStoreOfAnotherCore) {
+  run_two([&](OsdShared& both, std::vector<std::unique_ptr<Osd>>& cores) -> rt::Task<void> {
+    OsdShared* shared = &both;
     const unsigned its = shared->shard_of(pg), found = 1 - its;
     store::Txn t;
     t.create_collection(coll_t(pg), 0);
@@ -2639,14 +2707,11 @@ TEST_F(UnloadedPgTest, InTheStoreOfAnotherCore) {
     encode(pg_info_t(pg), b);
     t.omap_setkeys(meta(), {{std::string(info_key), b}});
     EXPECT_EQ(co_await cores[found]->store().commit(std::move(t)), 0);
-    for (auto& c : cores) OsdTest::apply(*c, map);
     // It does not boot before the last core has its PGs, either.
     EXPECT_FALSE(OsdTest::may_boot(*cores[0]));
     OsdTest::load_pgs(*cores[its]);
-    shared->not_loaded.loaded();
     EXPECT_FALSE(OsdTest::may_boot(*cores[0]));
     OsdTest::load_pgs(*cores[found]);
-    shared->not_loaded.loaded();
     EXPECT_FALSE(OsdTest::may_boot(*cores[0]));
     const auto said = OsdTest::cluster_log(*cores[0]);
     EXPECT_EQ(said.size(), 1u);
@@ -2664,10 +2729,6 @@ TEST_F(UnloadedPgTest, InTheStoreOfAnotherCore) {
     }
     shared->not_loaded.remove(found, pg);  // (all are loaded, and none is missing)
     EXPECT_TRUE(OsdTest::may_boot(*cores[0]));
-    for (auto& c : cores) co_await c->stop();
-    co_await r.sleep_for(150ms);
-    more_cores.push_back(std::move(cores[1]));
-    gone.emplace_back(std::move(shared), std::move(cores[0]));
   });
 }
 
@@ -2695,23 +2756,103 @@ TEST_F(UnloadedPgTest, ManyAreNotALineEach) {
   }
 }
 
+// The lines are for the OSD, not for each core: the cluster log takes only so many at once.
+TEST_F(UnloadedCoresTest, ManyOnSeveralCoresAreNotMoreLines) {
+  run_two([&](OsdShared& shared, std::vector<std::unique_ptr<Osd>>& cores) -> rt::Task<void> {
+    std::vector<int> n(2);
+    for (unsigned c : {0, 1}) {
+      store::Txn t;
+      for (int i = 0; n[c] < 11; ++i) {
+        const spg_t p(pg_t(i, pg.pool()));
+        if (shared.shard_of(p) != c) continue;
+        t.create_collection(coll_t(p), 6);
+        ++n[c];
+      }
+      EXPECT_EQ(co_await cores[c]->store().commit(std::move(t)), 0);
+    }
+    OsdTest::load_pgs(*cores[1]);
+    EXPECT_TRUE(OsdTest::cluster_log(*cores[0]).empty());
+    OsdTest::load_pgs(*cores[0]);
+    const auto said = OsdTest::cluster_log(*cores[0]);
+    EXPECT_EQ(said.size(), 10u);
+    if (!said.empty()) EXPECT_NE(said.back().find("; and 12 more"), std::string::npos) << said.back();
+  });
+}
+
+// What a removal by an older build could leave: the info written once more after its end (#114). It is no PG, and
+// the OSD boots. Anything more, or less, is a damaged PG.
+enum class Rest { kExact, kBackfilled, kLogEntry, kInfover, kNoBiginfo, kNoEpoch, kBadInfo, kOtherPg, kObject, kClone, kTemp, kObjectBeside };
+class LeftOverTest : public UnloadedPgTest, public ::testing::WithParamInterface<Rest> {
+ protected:
+  LeftOverTest() { old_store = true; }
+  rt::Task<void> leaves(Rest how) {
+    auto kv = kept();
+    pg_info_t info;
+    ceph::bufferlist b, entry;
+    b.append(kv[std::string(info_key)]);
+    auto p = b.cbegin();
+    decode(info, p);
+    if (how != Rest::kBackfilled) info.set_last_backfill(hobject_t());
+    if (how == Rest::kOtherPg) info.pgid = spg_t(pg_t(1, pg.pool()));
+    b.clear();
+    encode(info, b);
+    if (how == Rest::kBadInfo) b.clear(), b.append("bad");
+    store::Txn t;
+    t.remove(ghobject_t(meta()));
+    EXPECT_EQ(co_await osd->store().commit(std::move(t)), 0);
+    store::Txn n;
+    n.omap_setkeys(meta(), {{std::string(info_key), b}});
+    for (auto key : {epoch_key, biginfo_key, infover_key}) {
+      if ((key == infover_key) != (how == Rest::kInfover) && key == infover_key) continue;
+      if ((key == biginfo_key && how == Rest::kNoBiginfo) || (key == epoch_key && how == Rest::kNoEpoch)) continue;
+      ceph::bufferlist v;
+      v.append(kv[std::string(key)]);
+      n.omap_setkeys(meta(), {{std::string(key), v}});
+    }
+    if (how == Rest::kInfover) n.omap_rmkeys(meta(), std::vector<std::string>{std::string(biginfo_key)});
+    if (how == Rest::kLogEntry) entry.append("x"), n.omap_setkeys(meta(), {{kLogKey, entry}});
+    hobject_t o(object_t("o"), "", CEPH_NOSNAP, pg.ps(), pg.pool(), "");
+    if (how == Rest::kClone) o.snap = 4;
+    if (how == Rest::kTemp) o = o.make_temp_hobject("t");
+    if (how == Rest::kObjectBeside) o.set_hash(pg.ps() + 1);
+    if (how >= Rest::kObject) n.touch(ghobject_t(o));
+    EXPECT_EQ(co_await osd->store().commit(std::move(n)), 0);
+  }
+};
+INSTANTIATE_TEST_SUITE_P(Of, LeftOverTest,
+                         ::testing::Values(Rest::kExact, Rest::kBackfilled, Rest::kLogEntry, Rest::kInfover, Rest::kNoBiginfo, Rest::kNoEpoch,
+                                           Rest::kBadInfo, Rest::kOtherPg, Rest::kObject, Rest::kClone, Rest::kTemp, Rest::kObjectBeside));
+TEST_P(LeftOverTest, IsNoPgOnlyIfItIsExactlyThat) {
+  const bool none = GetParam() == Rest::kExact || GetParam() == Rest::kObjectBeside;  // (that is another PG's)
+  run([&]() -> rt::Task<void> { co_await has_the_pg(); }, {}, [&]() -> rt::Task<void> {
+    co_await leaves(GetParam());
+    const auto there = kept();
+    OsdTest::load_pgs(*osd);
+    EXPECT_FALSE(osd->find_pg(pg));
+    EXPECT_EQ(OsdTest::may_boot(*osd), none);
+    EXPECT_EQ(OsdTest::cluster_log(*osd).size(), none ? 0u : 1u);
+    co_await is_asked(none);
+    EXPECT_TRUE(kept() == there);
+    create();
+    if (none) EXPECT_TRUE(co_await until([&] { return clean(); })) << state();
+    else co_await r.sleep_for(50ms);
+    EXPECT_EQ(osd->find_pg(pg) != nullptr, none);
+  });
+}
+
 // A PG that is really not there: said to be empty, as before, also after it was removed.
 TEST_F(UnloadedPgTest, OneThatIsNotThereIsEmpty) {
   run([&]() -> rt::Task<void> {
-    auto answers = [&]() -> rt::Task<void> {
-      for (int type : {pg_query_t::INFO, pg_query_t::LOG, pg_query_t::FULLLOG}) {
-        const size_t before = sent_to(1);
-        OsdTest::event(*osd, pg, asks(type));
-        EXPECT_TRUE(co_await until([&] { return sent_to(1) > before; }, 1s)) << type;
-      }
-    };
     OsdTest::load_pgs(*osd);
-    co_await answers();
+    co_await is_asked(true);
     co_await removal_ends();
     co_await erased();
     EXPECT_FALSE(osd->find_pg(pg));
-    co_await answers();
+    co_await is_asked(true);
     co_await has_the_pg();  // and it can be made again
+    change_and_apply({}, 0, [&](OSDMap::Incremental& i) { i.old_pools.insert(pg.pool()); });
+    EXPECT_TRUE(co_await until([&] { return !osd->find_pg(pg); }));
+    co_await is_asked(false);  // its pool is deleted: no answer
   });
 }
 

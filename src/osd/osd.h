@@ -197,7 +197,7 @@ struct OsdShared {
   // This is the epoch of the core's map then (0: none). See FullReport.
   std::atomic<epoch_t> was_full{0};
   std::atomic<int> short_cores{0};  // whose store has a note that keeps the OSD down (short_note.h)
-  NotLoaded not_loaded;             // thread-safe; the OSD does not boot with any
+  NotLoaded not_loaded;             // thread-safe; the OSD does not boot with any, nor before all cores have loaded
   // Makes the maps, and frees old ones. (Last: it ends first.)
   Helper helper;
 };
@@ -433,7 +433,8 @@ class Osd {
   std::set<int64_t> unsplit_pools() const;
   rt::Task<void> purge_pool(int64_t pool);
   rt::Task<void> purge_pools_once_loaded(std::set<int64_t> pools);
-  bool pool_deleted(int64_t pool) const;  // our newest map says so (pool ids are never reused)
+  static bool pool_deleted(const OSDMap* m, int64_t pool);  // it says so (pool ids are never reused)
+  bool pool_deleted(int64_t pool) const { return pool_deleted(map_.get(), pool); }
 
   // PGs.
   void load_pgs();
@@ -560,6 +561,16 @@ class Osd {
   std::map<epoch_t, FullIn> epochs_;
   bool pgs_loaded_ = false;
   void say_not_loaded();
+  bool is_left_over(spg_t pgid, const store::OnodeRef& on, unsigned pg_num) const;
+  // Core 0. With a PG that could not be loaded the maps stay as they are, in the store and for the PGs, as if the
+  // OSD did not run: a later start asks the monitors for all that came since. Newer ones are only looked at, for
+  // whether the PG's pool is deleted.
+  bool holds_maps() const { return pgs_loaded_ && !sh_.not_loaded.loading() && !sh_.not_loaded.all_loaded(); }
+  rt::Task<void> look_ahead(ceph::ref_t<MOSDMap> m);
+  void ask_ahead();
+  OSDMapRef ahead_;            // the newest that we have looked at
+  epoch_t ahead_last_ = 0;     // the monitors have sent this one
+  bool ahead_timer_ = false;
   void forget_not_loaded();  // those in our store whose pool is deleted by now
   std::deque<ceph::ref_t<MOSDMap>> map_queue_;
   PurgedSnaps purged_{[this](epoch_t after, epoch_t last) {  // core 0

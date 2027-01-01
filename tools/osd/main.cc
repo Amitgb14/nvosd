@@ -334,7 +334,6 @@ int main(int argc, const char** argv) {
 
   cfg.cpus = cpus;
   nvosd::osd::OsdShared shared(cct.get(), cfg, ncores);
-  shared.not_loaded.begin(ncores);  // it does not boot before each of them has its PGs
   {
     std::vector<const nvosd::rt::IoSign*> signs;
     for (auto& c : cores) signs.push_back(&c.reactor->sign());
