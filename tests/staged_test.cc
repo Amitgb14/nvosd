@@ -730,6 +730,121 @@ TEST_F(StagedTest, RecordOfARefusedOne) {
   });
 }
 
+// The switch is done, and the removals wait for room: that is a wait for space.
+TEST_F(StagedTest, RecordOfRemovalsThatWaitForRoom) {
+  for (const bool goes_on : {true, false}) {
+    SCOPED_TRACE(goes_on);
+    run([&]() -> rt::Task<void> {
+      auto s = co_await make(256 << 20);
+      Txn t = log_txn(1500, 0, 0, "new");
+      for (int i = 0; i < 1200;) {
+        Txn d;
+        for (int k = 0; k < 100; ++k) d.touch(obj("d" + long_name(i))), t.remove(obj("d" + long_name(i++)));
+        EXPECT_EQ(co_await s->commit(std::move(d)), 0);
+      }
+      auto track = std::make_shared<CommitTrack>();
+      t.track = track;
+      bool room = false;
+      uint64_t waiting = 0;
+      Staged how = staged();
+      how.refuse_removal = [&] { return !room; };
+      how.again = [&]() -> rt::Task<bool> {
+        waiting = s->stats().waiting;
+        EXPECT_EQ(track->waits[CommitTrack::kSpace].n, 1u);
+        co_await rt::Reactor::current().sleep_for(std::chrono::milliseconds(50));
+        room = goes_on;
+        co_return goes_on;
+      };
+      const auto before = s->stats();
+      EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), how), goes_on ? 0 : -ENOSPC);
+      const auto after = s->stats();
+      counts_are(before, after, *track);
+      EXPECT_EQ(waiting, before.waiting + 1);
+      EXPECT_EQ(after.waiting, before.waiting);
+      EXPECT_EQ(track->waits[CommitTrack::kSpace].n, 1u);
+      EXPECT_GE(track->waits[CommitTrack::kSpace].ns, 50000000u);
+      EXPECT_GE(after.space_wait_us - before.space_wait_us, 50000u);
+      EXPECT_EQ(after.room_waits - before.room_waits, 1u);
+      EXPECT_EQ(track->durable != kNever, goes_on);
+      co_await s->close();
+    });
+  }
+}
+
+// What it reads of the index itself, before and between its commits.
+TEST_F(StagedTest, RecordOfIndexReads) {
+  run([&]() -> rt::Task<void> {
+    auto s = co_await make(256 << 20);
+    EXPECT_EQ(co_await store::commit_staged(*s, log_txn(1500, 300, 300, "old"), staged()), 0);
+    co_await s->close();
+  });
+  for (const bool by_need : {false, true}) {
+    SCOPED_TRACE(by_need);
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();  // with nothing of it in memory
+      Txn t;
+      t.omap_setkeys(kMeta, {{"v", bl("x")}});
+      auto track = std::make_shared<CommitTrack>();
+      t.track = track;
+      uint32_t reads = 0;
+      Staged how = staged();
+      how.try_whole = by_need;
+      if (by_need) how.leave = [&]() -> uint64_t { return reads = std::max(reads, track->waits[CommitTrack::kIndex].n), 0; };
+      else how.begins = [&] { reads = track->waits[CommitTrack::kIndex].n; };
+      const auto before = s->stats();
+      EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), how), 0);
+      EXPECT_GT(reads, 0u) << "before its first commit";
+      EXPECT_GT(track->waits[CommitTrack::kIndex].ns, 0u);
+      counts_are(before, s->stats(), *track);
+      EXPECT_EQ(omap(*s, kMeta)["v"], "x");
+      co_await s->close();
+    });
+  }
+}
+
+// Joined in one: each record has an answer, and what it waited for is counted once.
+TEST_F(StagedTest, RecordsOfJoinedOnes) {
+  for (const bool closed : {false, true}) {
+    SCOPED_TRACE(closed);
+    run([&]() -> rt::Task<void> {
+      auto s = co_await make(256 << 20);
+      std::vector<Txn> all(4);
+      std::vector<std::shared_ptr<CommitTrack>> tracks;
+      for (int i = 0; i < 4; ++i) {
+        all[i].omap_setkeys(kMeta, {{"k" + std::to_string(i), bl("v")}});
+        if (i) tracks.push_back(all[i].track = std::make_shared<CommitTrack>());  // the first has none
+      }
+      all[2].clone(obj("a"), obj("b"));
+      Txn a;
+      a.touch(obj("a"));
+      EXPECT_EQ(co_await s->commit(std::move(a)), 0);
+      const auto began = tracks[0]->began = CommitTrack::Clock::now();  // tried before
+      Txn t = store::join_without(std::move(all), kMeta, {});
+      const auto before = s->stats();
+      if (closed) co_await s->close();
+      EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), staged()), closed ? -ESHUTDOWN : 0);
+      EXPECT_EQ(tracks[0]->began, began);
+      if (!closed) counts_are(before, s->stats(), *tracks[0]);
+      for (auto& r : tracks) {
+        EXPECT_NE(r->began, kNever);
+        EXPECT_EQ(r->applied != kNever, !closed);
+        EXPECT_EQ(r->applied, tracks[0]->applied);
+        EXPECT_EQ(r->written, tracks[0]->written);
+        EXPECT_EQ(r->durable, tracks[0]->durable);
+        if (r != tracks[0]) {
+          EXPECT_EQ(r->commits, 0u);
+        }
+      }
+      if (!closed) {
+        EXPECT_NE(tracks[0]->durable, kNever);
+        EXPECT_TRUE(tracks[1]->clones);
+        EXPECT_FALSE(tracks[2]->clones);
+        co_await s->close();
+      }
+    });
+  }
+}
+
 // A small store with a large PG log, as when an OSD comes back that missed many writes:
 // clients and recovery go on beside it, and nobody says that it is full. (Room kept for
 // a second copy of the log did both, and recovery, which makes it shorter, stopped.)
@@ -1719,33 +1834,58 @@ TEST_F(StagedTest, AfterCommitsThatStillRun) {
 
 // Closed in the middle: refused, and the next start has the old one.
 TEST_F(StagedTest, StoreClosesMeanwhile) {
-  Omap old;
-  run([&]() -> rt::Task<void> {
-    auto s = co_await make(256 << 20);
-    EXPECT_EQ(co_await s->commit(log_txn(100, 10, 5, "old")), 0);
-    old = omap(*s, kMeta);
-    int left = 3, r = 1;
-    rt::Event closed;
-    Staged how = staged();
-    how.after_commit = [&] {
-      if (--left == 0)
+  for (const int after : {1, 2, 3}) {
+    SCOPED_TRACE(after);
+    Omap old;
+    run([&]() -> rt::Task<void> {
+      auto s = co_await make(256 << 20);
+      EXPECT_EQ(co_await s->commit(log_txn(100, 10, 5, "old")), 0);
+      old = omap(*s, kMeta);
+      int left = after, second = 1;
+      rt::Event closed, ended;
+      auto track = std::make_shared<CommitTrack>(), behind = std::make_shared<CommitTrack>();
+      Staged how = staged();
+      how.after_commit = [&] {
+        if (--left == 0)
+          rt::spawn_fn([&]() -> rt::Task<void> {
+            co_await s->close();
+            closed.set();
+          });
+        return true;
+      };
+      how.begins = [&] {  // another in line
         rt::spawn_fn([&]() -> rt::Task<void> {
-          co_await s->close();
-          closed.set();
+          Txn t = log_txn(1500, 0, 0, "second");
+          t.track = behind;
+          second = co_await store::commit_staged(*s, std::move(t), staged());
+          ended.set();
         });
-      return true;
-    };
-    r = co_await store::commit_staged(*s, log_txn(1500, 0, 0, "new"), how);
-    EXPECT_EQ(r, -ESHUTDOWN);
-    co_await closed.wait();
-  });
-  run([&]() -> rt::Task<void> {
-    auto s = co_await open();
-    EXPECT_GT(co_await store::recover_staged(*s), 0);
-    EXPECT_TRUE(omap(*s, kMeta) == old);
-    EXPECT_EQ(leftovers(*s), 0);
-    co_await s->close();
-  });
+      };
+      Txn t = log_txn(1500, 0, 0, "new");
+      t.track = track;
+      EXPECT_EQ(co_await store::commit_staged(*s, std::move(t), how), -ESHUTDOWN);
+      co_await ended.wait();
+      co_await closed.wait();
+      EXPECT_EQ(second, -ESHUTDOWN);
+      EXPECT_EQ(track->commits, uint32_t(after));
+      EXPECT_EQ(behind->commits, 0u);
+      EXPECT_EQ(behind->waits[CommitTrack::kTurn].n, 1u);
+      for (auto& r : {track, behind}) {
+        EXPECT_NE(r->began, kNever);
+        EXPECT_EQ(r->applied, kNever);
+        EXPECT_EQ(r->written, kNever);
+        EXPECT_EQ(r->durable, kNever);
+      }
+      EXPECT_FALSE(s->staged_turn().locked());
+    });
+    run([&]() -> rt::Task<void> {
+      auto s = co_await open();
+      EXPECT_GT(co_await store::recover_staged(*s), 0);
+      EXPECT_TRUE(omap(*s, kMeta) == old);
+      EXPECT_EQ(leftovers(*s), 0);
+      co_await s->close();
+    });
+  }
 }
 
 // With a real store: a PG's transactions, some of them large (in one record, in
@@ -2410,6 +2550,8 @@ TEST_F(LogWaitTest, TheRemovalOfThePgGoesInWithoutTheLog) {
     Txn next = log_txn(1500, 0, 100, info(5499, 3, hobject_t::get_max()), 4000), del;
     log.remove(obj("divergent"));
     log.omap_setkeys(kMeta, {{"_biginfo", bl("big")}});
+    std::vector<std::shared_ptr<CommitTrack>> tracks;
+    for (Txn* t : {&log, &next, &del}) tracks.push_back(t->track = std::make_shared<CommitTrack>());
     del.omap_setkeys(kMeta, {{ikey, bl(info(5499, 3, hobject_t()))}});
     start(c, *s, kPg, 'a', std::move(log), true, &a);
     start(c, *s, kPg, 'b', std::move(next), true, &b);
@@ -2419,6 +2561,11 @@ TEST_F(LogWaitTest, TheRemovalOfThePgGoesInWithoutTheLog) {
     start(c, *s, kPg, 'e', std::move(del), false, &e);
     co_await all_done();
     for (auto* r : {&a, &b, &e}) EXPECT_EQ(r->r, 0);
+    for (auto& t : tracks) {  // those that had waited here too
+      EXPECT_NE(t->began, kNever);
+      EXPECT_NE(t->durable, kNever);
+      EXPECT_EQ(t->applied, tracks[0]->applied);
+    }
     EXPECT_LT(a.after, 1.4) << "waited to the limit";
     EXPECT_EQ(applied, "abe");
     EXPECT_EQ(dropped, 1);

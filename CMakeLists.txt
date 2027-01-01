@@ -77,7 +77,7 @@ target_link_libraries(nvosd_net PUBLIC nvosd_rt ceph_deps)
 add_library(nvosd_osd STATIC src/osd/mon_session.cc src/osd/osd.cc src/osd/cls_lock.cc
   src/osd/crush_update.cc src/osd/op_caps.cc src/osd/health.cc
   src/osd/peers.cc src/osd/pg.cc src/osd/watch.cc
-  src/osd/recovery.cc src/osd/push.cc src/osd/commands.cc
+  src/osd/recovery.cc src/osd/push.cc src/osd/commands.cc src/osd/op_history.cc
   src/osd/scrub.cc)
 # The OSD's maps: made from what the monitors send, and stored (also for nvosd-store).
 add_library(nvosd_maps STATIC src/osd/map_builder.cc src/osd/map_store.cc)
@@ -148,6 +148,8 @@ add_test(NAME store_test COMMAND store_test)
 add_executable(commit_track_test tests/commit_track_test.cc)
 target_link_libraries(commit_track_test PRIVATE nvosd_store GTest::gtest_main)
 add_test(NAME commit_track_test COMMAND commit_track_test)
+# Its lines run (no numbers).
+add_test(NAME op_cost_runs COMMAND nvosd-op-cost --check)
 add_executable(store_format_test tests/store_format_test.cc)
 target_link_libraries(store_format_test PRIVATE nvosd_store GTest::gtest_main)
 target_compile_definitions(store_format_test PRIVATE NVOSD_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data"
@@ -227,6 +229,9 @@ add_test(NAME osd_prior_test COMMAND osd_prior_test)
 add_executable(osd_unfound_test tests/osd_unfound_test.cc src/osd/commands.cc)
 target_link_libraries(osd_unfound_test PRIVATE nvosd_rt ceph_osd_reuse GTest::gtest_main)
 add_test(NAME osd_unfound_test COMMAND osd_unfound_test)
+add_executable(osd_op_history_test tests/osd_op_history_test.cc src/osd/op_history.cc)
+target_link_libraries(osd_op_history_test PRIVATE nvosd_rt ceph_osd_reuse GTest::gtest_main)
+add_test(NAME osd_op_history_test COMMAND osd_op_history_test)
 add_executable(osd_resent_test tests/osd_resent_test.cc)
 target_link_libraries(osd_resent_test PRIVATE nvosd_rt ceph_osd_reuse GTest::gtest_main)
 add_test(NAME osd_resent_test COMMAND osd_resent_test)

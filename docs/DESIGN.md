@@ -289,7 +289,8 @@ nobody has yet run them from scratch on another machine.
 | Stored maps | `osd_maps_test`; `scripts/old-maps-check.sh`; `scripts/maps-check.sh OLD_NVOSD_OSD`; `scripts/map-wait.sh` (measures) | maps against those of simulated monitors, with crashes, damage, wrong CRCs, no room and maps larger than a log record; what clients with an older map are sent, also those whose op waits here as its PG moves; how long clients wait when their PG gets another primary; on the cluster, with a build from before maps were stored as incrementals: upgrade, refusal by the old build, a damaged map, the way back and up again, with data |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
 | Against BlueStore | `scripts/bluestore-bench.sh` (`quickstart.sh --osds 3 --cores 2 --size 4 --bluestore 3 --bs-size 4`) | 4 KiB, one and three copies, both stores in turns: librados and RBD, one at a time and under load, CPU for each request, and with flushes. **It does not start by itself: the whole machine froze twice while it ran (29 December 2026, #204), and the cause is not known.** Who wants it all the same, with nothing unsaved on the machine, sets `NVOSD_BLUESTORE_BENCH=may-freeze` |
-| Cost of a change | `bench/write-cost.sh cpu\|iops BEFORE AFTER` | 4 KiB overwrites at QD1, 16 and 64 with two builds of `nvosd-osd` in turn: CPU time per write or IOPS, and how far off the difference can be. For single steps of a write without a cluster: `build/nvosd/tools/bench/nvosd-op-cost` |
+| Cost of a change | `bench/write-cost.sh cpu\|iops BEFORE AFTER` | 4 KiB overwrites at QD1, 16 and 64 with two builds of `nvosd-osd` in turn: CPU time per write or IOPS, and how far off the difference can be. For single steps of a write without a cluster: `build/nvosd/tools/bench/nvosd-op-cost` (`--check`, in `ctest`: only whether it runs) |
+| Slowest writes | `commit_track_test`, `osd_op_history_test`, `DumpOpsTest` in `osd_maps_test`, `RecordsTest` in `osd_removal_test`; `scripts/slow-ops-check.sh` (`quickstart.sh --size 3 --cores 8`) | what a commit waited for, the history against a model and next to Ceph's own, and each stage of a real write on a primary and on a replica; on a cluster the stages of a write on all three OSDs, a replica with a slow disk that is named, a write that hangs, one that waits for the log, and the options at runtime |
 | Where a write's time goes | `bench/write-time.sh` (`quickstart.sh --osds 3 --cores 1 --size 4`) | a 4 KiB write of three copies at QD1, stage by stage, next to 17 December (`bench/results/latency-1.md`); the result is `bench/results/write-time.md` |
 | Checkpoints | `build/nvosd/tools/bench/nvosd-ckpt-stall FILE --size-gb 3` | no cluster: commits per second, the longest commit while new objects are written, and what commits waited for; `--overwrites N` after them, `--full PERCENT`, `--omap 1`, `--qd`, `--log-mb`, `--index-mb` |
 | Loading a model | `bench/model-load/prepare.sh` once, then `bench/model-load/run.sh MODEL_DIR` | seconds, GB/s and CPU to load safetensors through S3, CephFS and RBD, from nvosd, nvosd `--no-poll`, BlueStore and a local file |
@@ -301,6 +302,7 @@ nobody has yet run them from scratch on another machine.
 To report a problem: the OSD's log (`build/osdN.log`), the commit, the
 command, and `ceph health detail`. `NVOSD_LAT=1` makes an OSD print
 per-stage latency every few seconds.
+For slow writes: `ceph tell osd.N dump_historic_ops_by_duration` ("The slowest writes").
 
 ### Before wider testing
 
@@ -1822,6 +1824,44 @@ Limits:
 `nvosd-osd --inject-socket-failures N` cuts connections between OSDs, one in N
 times that it reads or writes one (Ceph's `ms_inject_socket_failures`). It is
 off by default, and for tests only.
+
+### The slowest writes
+
+`ceph tell osd.N` takes four of ceph-osd's commands, and answers with the same fields:
+
+| Command | Shows |
+| --- | --- |
+| `dump_historic_ops` | the slowest writes of the last ten minutes, in the order they came |
+| `dump_historic_ops_by_duration` | the same, the slowest first |
+| `dump_historic_slow_ops` | the last ones that took 10 s or more |
+| `dump_ops_in_flight` | what is under way now, reads too |
+
+Each write has its events with their times:
+
+- `initiated`: its message was received. If it was held: `waiting for a newer map`, `waiting for the PG`,
+  or what else it waited for.
+- `reached_pg`, `started` (it has its object), `sub_op_sent`, `op_commit` (our store),
+  `sub_op_commit_rec from osd.N` for each replica, `commit_sent`. The replica whose answer came last is
+  the one the client waited for: its own history has the same write, under the same request id.
+- `store: ...`: when the commit began, was applied, written and durable, and when it first waited for
+  something. `tags` say for what, how often and how long: `turn_wait` (the commits before it),
+  `index_miss`, `space_wait`, `log_wait`, `memory_wait` (`src/store/commit_track.h`).
+
+A record belongs to its op (`AcceptedOp`, `ReplicaOp`; `src/osd/op_history.h`). When the op goes away,
+however it ended, the record is offered to its core's history, which copies it only if it is slow enough to be kept.
+An op that starts again after a new interval stays one record, with the store's part of the last try. The
+same request sent again is another op, with a record of its own. The cores share nothing: the core of the
+command's connection asks each for its own, and the last to answer puts them together.
+
+The options are Ceph's, and are looked at once a second: `osd_op_history_size` (20),
+`osd_op_history_duration` (600 s), `osd_op_history_slow_op_size` (20), `osd_op_history_slow_op_threshold`
+(10 s), and `osd_enable_op_tracker`; with that one off nothing is recorded, and the commands say so. What is
+different from ceph-osd:
+
+- Only through `ceph tell`, with a key that has `allow *`: there is no admin socket (`ceph daemon`) yet.
+- The history has writes only. The commands take no filters.
+- When the machine's clock is set back, ops that come in the next second look older than they are. (Ceph's
+  do too.)
 
 ### A disk that does not answer
 

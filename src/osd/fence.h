@@ -26,6 +26,7 @@
 
 #include "messages/MOSDOp.h"
 #include "msg/msg_types.h"
+#include "osd/op_history.h"
 #include "osd/OSDMap.h"
 
 namespace nvosd::osd {
@@ -59,6 +60,7 @@ class ClientFence {
     if (!dropped_.exchange(true) && close_) close_();
   }
   bool dropped() const { return dropped_.load(); }
+  entity_addr_t addr() const { return addrs_.v.empty() ? entity_addr_t() : addrs_.front(); }
 
  private:
   const entity_addrvec_t addrs_;
@@ -72,6 +74,9 @@ struct AcceptedOp : boost::intrusive::list_base_hook<
                         boost::intrusive::link_mode<boost::intrusive::auto_unlink>> {
   AcceptedOp(std::shared_ptr<const ClientFence> c, epoch_t e, ceph::ref_t<const MOSDOp> o)
       : client(std::move(c)), sent(e), op(std::move(o)) {}
+  ~AcceptedOp() {
+    if (record) record->finish(write || (op && (op->get_flags() & CEPH_OSD_FLAG_WRITE)), [this](KeptOp* k) { describe(k); });
+  }
   const std::shared_ptr<const ClientFence> client;
   const epoch_t sent;   // the client's map when it sent the op
   bool fenced = false;  // refuse it: listed in a map that came since
@@ -82,6 +87,26 @@ struct AcceptedOp : boost::intrusive::list_base_hook<
   bool sent_again = false;
   bool later_found = false;  // a later copy of it is here, and has found its entry in the PG's log
   const ceph::ref_t<const MOSDOp> op;
+  bool write = false;  // found to be one: the history keeps only these
+  // Null if it is not tracked. By itself, as the store and the PG may hold it when we are done with the op: this one
+  // must be gone then, as those that are here say what may still run (has_another(), on_map()).
+  std::shared_ptr<LiveOp> record;
+  void track(std::shared_ptr<OpHistory> h, OpEvents::Time received, OpEvents::Time now) {
+    record = std::make_shared<LiveOp>();
+    record->track(std::move(h), received, now);
+  }
+  void mark(OpEvents::What w) {
+    if (record) record->mark(w);
+  }
+  void describe(KeptOp* k) const {
+    k->addr = client->addr();
+    if (!op) return;
+    k->reqid = op->get_reqid();
+    k->pgid = op->get_spg();
+    k->oid = op->get_hobj();
+    k->epoch = op->get_map_epoch();
+    k->set_parts(op->ops);
+  }
   // It must not start: refuse it if fenced, else forget it.
   bool stopped() const { return fenced || client->dropped(); }
 };
@@ -124,6 +149,15 @@ class AcceptedOps {
     return std::any_of(ops_.begin(), ops_.end(), [&](const AcceptedOp& a) { return same(a, op); });
   }
   bool empty() const { return ops_.empty(); }
+  // Those that are tracked, as they are now.
+  void in_flight(std::vector<KeptOpRef>* out) const {
+    for (auto& a : ops_) {
+      if (!a.record) continue;
+      KeptOp k = a.record->kept();
+      a.describe(&k);
+      out->push_back(std::make_shared<const KeptOp>(std::move(k)));
+    }
+  }
 
  private:
   static bool same(const AcceptedOp& a, const MOSDOp& op) {

@@ -307,7 +307,17 @@ class Osd {
   // need: what room_for_write() found it needs, if it was asked.
   // peering: a PG log that finds no space waits for it (LogWait).
   void queue_transaction(PG& pg, ObjectStore::Transaction&& t, std::function<void(int)> refused = {},
-                         const store::Need* need = nullptr, bool peering = false);
+                         const store::Need* need = nullptr, bool peering = false,
+                         std::shared_ptr<store::CommitTrack> track = nullptr);
+  // The slowest ops of this core (op_history.h). Null while osd_enable_op_tracker is off.
+  std::shared_ptr<OpHistory> tracker() const { return history_->options().enabled ? history_ : nullptr; }
+  // When a message came, by our clock. (Its stamp is the real one's. If that was set back, what comes in the next
+  // second looks old, as in ceph-osd.)
+  OpEvents::Time received(utime_t stamp) const {
+    if (stamp.is_zero()) return OpEvents::Time::max();  // (not from a connection: now)
+    return OpEvents::Time(std::chrono::nanoseconds(int64_t(stamp.to_nsec()) - real_ahead_));
+  }
+  std::shared_ptr<ReplicaOp> track_replica(const MOSDRepOp& m);
   void want_pg_temp(pg_t pgid, const std::vector<int>& acting);
   void clear_want_pg_temp(pg_t pgid);
   void remove_pg(spg_t pgid);
@@ -434,10 +444,13 @@ class Osd {
   // PGs.
   void load_pgs();
   void handle_pg_create(ceph::ref_t<MOSDPGCreate2> m);
-  void handle_repop(ceph::ref_t<MOSDRepOp> m);
+  // op: its record, if it has waited for a map.
+  void handle_repop(ceph::ref_t<MOSDRepOp> m, std::shared_ptr<ReplicaOp> op = nullptr);
   void handle_recovery_msg(ceph::ref_t<Message> m);
   // `ceph pg <id> ...`, `ceph tell <id> ...` (commands.h).
   void handle_command(std::shared_ptr<net::Msgr2Conn> c, ceph::ref_t<MCommand> m);
+  void dump_ops_of_all(HistoryDump how, std::string format, std::function<void(int, const std::string&, ceph::bufferlist)> answer);
+  void look_at_history_options();  // at the start, and every second
   using AnswerFn = std::function<void(int r, const std::string& text)>;
   rt::Task<void> run_pg_command(spg_t pgid, std::string mode, AnswerFn answer);
   // PGs shared with other kinds of OSD (mixed_pg.h): true if m, to or from
@@ -516,7 +529,7 @@ class Osd {
   void log_no_room(PG* pg, const hobject_t& oid, uint64_t need, bool here, bool dropped);
   NowAndThen no_room_said_;
   rt::Task<Room> room_for_write(spg_t spg, epoch_t interval, hobject_t oid, ObjectStore::Transaction& t,
-                                bool dropped, rt::Clock::time_point came, store::Need* need);
+                                bool dropped, rt::Clock::time_point came, store::Need* need, LiveOp* record = nullptr);
   // pg: only until the first wait. may_write: by its ops and class methods (check_op_caps()).
   rt::Task<int> do_ops(PG& pg, MOSDOp& op, std::shared_ptr<net::Msgr2Conn> conn, bool may_write,
                        WriteOut* out);
@@ -631,7 +644,10 @@ class Osd {
     ceph::ref_t<MOSDOp> op;                // if it is a client's
     std::shared_ptr<net::Msgr2Conn> conn;  // the client's
   };
+  ReplicaOps replica_ops_;  // (some are in waiting_for_map_: that goes first)
   std::multimap<epoch_t, MapWait> waiting_for_map_;
+  const std::shared_ptr<OpHistory> history_ = std::make_shared<OpHistory>();
+  int64_t real_ahead_ = 0;  // the real clock less ours, in ns
   AcceptedOps accepted_;
   std::map<pg_t, std::vector<int>> pg_temp_wanted_;
   bool pg_temp_dirty_ = false;

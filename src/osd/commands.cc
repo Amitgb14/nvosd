@@ -25,8 +25,20 @@ constexpr Desc kCommands[] = {
     {"mark_unfound_lost name=pgid,type=CephPgid,req=false name=mulcmd,type=CephChoices,strings=revert|delete",
      "mark all unfound objects in this pg as lost, either removing or reverting to a prior version if one is "
      "available"},
+    {"dump_historic_ops", "show recent ops"},
+    {"dump_historic_ops_by_duration", "show slowest recent ops, sorted by duration"},
+    {"dump_historic_slow_ops", "show slowest recent ops"},
+    {"dump_ops_in_flight", "show the ops currently in flight"},
 };
 }  // namespace
+
+std::optional<HistoryDump> dumps_ops(const std::string& name) {
+  if (name == "dump_historic_ops") return HistoryDump::kArrived;
+  if (name == "dump_historic_ops_by_duration") return HistoryDump::kDuration;
+  if (name == "dump_historic_slow_ops") return HistoryDump::kSlow;
+  if (name == "dump_ops_in_flight") return HistoryDump::kInFlight;
+  return std::nullopt;
+}
 
 Command parse_command(const std::vector<std::string>& cmd) {
   using ceph::common::cmd_getval;
@@ -52,6 +64,7 @@ Command parse_command(const std::vector<std::string>& cmd) {
     if (!valid) return refuse("invalid command json");
     if (prefix == "pg") cmd_getval(map, "cmd", prefix);
     cmd_getval(map, "pgid", c.pgid);
+    cmd_getval(map, "format", c.format);
     cmd_getval(map, "mulcmd", c.mode);
     c.name = prefix;
   } catch (const std::exception& e) {

@@ -4,11 +4,13 @@
 //
 //   nvosd-op-cost            (thread CPU time in ns: the best and the median of 60
 //                             times 4000 calls)
+//   nvosd-op-cost --check    (each once, no numbers: does it run? In ctest)
 //
 // It also compiles in a tree from before the limits, without their checks.
 #include <time.h>
 #include <unistd.h>
 #include <algorithm>
+#include <cstring>
 #include <iostream>
 #include "global/global_context.h"
 #include "global/global_init.h"
@@ -21,11 +23,22 @@
 #include "osd/full_state.h"
 #include "osd/write_limits.h"
 #endif
+#if __has_include("osd/op_history.h")
+#define NVOSD_OP_HISTORY
+#include "osd/fence.h"
+#include "osd/op_history.h"
+#endif
 using namespace nvosd;
 using namespace nvosd::osd;
 using T = ceph::os::Transaction;
 static double cpu() { timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return t.tv_sec * 1e9 + t.tv_nsec; }
+static bool check_only = false;
 template <typename F> void measure(const char* what, F f) {
+  if (check_only) {
+    f();
+    printf("%s: ran\n", what);
+    return;
+  }
   std::vector<double> v;
   for (int r = 0; r < 60; ++r) {
     const int n = 4000;
@@ -39,6 +52,7 @@ template <typename F> void measure(const char* what, F f) {
 template <typename X> void keep(X&& x) { asm volatile("" : : "g"(&x) : "memory"); }
 ceph::bufferlist blob(size_t n) { ceph::bufferlist b; b.append(ceph::buffer::create_page_aligned(n)); return b; }
 int main(int argc, char** argv) {
+  check_only = argc > 1 && !strcmp(argv[1], "--check");
   std::vector<const char*> args;
   auto cct = global_init(nullptr, args, CEPH_ENTITY_TYPE_CLIENT, CODE_ENVIRONMENT_UTILITY, CINIT_FLAG_NO_DEFAULT_CONFIG_FILE);
   spg_t pg(pg_t(0, 1)); coll_t c(pg);
@@ -69,6 +83,49 @@ int main(int argc, char** argv) {
   measure("record_bound, with log entry, object_info", [&] { auto r = y.record_bound(); keep(r); });
 #endif
   measure("from_ceph, for scale (each OSD does it)", [&] { T t; full(t); store::Txn z; store::from_ceph(t, &z, nullptr); keep(z); });
+#ifdef NVOSD_OP_HISTORY
+  // The records of a write of three copies (#104), made, held and let go as the OSD does it: with their allocations, and
+  // the clock read as often. The store's times are in them, its own work for these is not.
+  using Clock = OpEvents::Clock;
+  auto commits = [](const std::shared_ptr<LiveOp>& op) {
+    const auto t = LiveOp::commit_track(op);
+    if (t) t->began = Clock::now(), t->applied = Clock::now(), t->written = Clock::now(), t->durable = Clock::now();
+  };
+  auto write = ceph::make_message<MOSDOp>(0, 1, o, pg, 1, CEPH_OSD_FLAG_WRITE, 0);
+  write->add_simple_op(CEPH_OSD_OP_WRITE, 8192, 4096);
+  const auto fence = std::make_shared<ClientFence>(entity_addrvec_t());
+  auto primary = [&](const std::shared_ptr<nvosd::osd::OpHistory>& h) {
+    const auto came = Clock::now();  // (execute() and submit_write() read it in any case)
+    AcceptedOp x(fence, 1, write);
+    if (h) x.track(h, came, Clock::now());
+    if (x.record) x.record->mark(OpEvents::kReached, came);
+    x.mark(OpEvents::kStarted);
+    if (x.record) x.record->mark(OpEvents::kSubOpSent, came);
+    commits(x.record);
+    for (auto e : {OpEvents::kCommit, OpEvents::kSubOpCommit, OpEvents::kSubOpCommit, OpEvents::kCommitSent}) x.mark(e);
+    keep(x);
+  };
+  auto replica = [&](const std::shared_ptr<nvosd::osd::OpHistory>& h) {
+    if (!h) return;
+    auto x = std::make_shared<ReplicaOp>(osd_reqid_t(entity_name_t::CLIENT(4), 0, 1), pg, o, 1);
+    const auto now = Clock::now();
+    x->track(h, now, now);
+    x->mark(OpEvents::kStarted);
+    commits(x);
+    x->mark(OpEvents::kCommit);
+    x->mark(OpEvents::kCommitSent);
+    keep(x);
+  };
+  auto none_kept = std::make_shared<nvosd::osd::OpHistory>(), all_kept = std::make_shared<nvosd::osd::OpHistory>();
+  none_kept->set({.size = 0, .slow_size = 0}, Clock::now());
+  all_kept->set({.slow = std::chrono::nanoseconds(0)}, Clock::now());  // all are slow: each is kept, and one goes for it
+  measure("record of a write, not kept", [&] { primary(none_kept); });
+  measure("record of a write, kept", [&] { primary(all_kept); });
+  measure("record of a write, tracker off", [&] { primary(nullptr); });
+  measure("record on a replica, not kept", [&] { replica(none_kept); });
+  measure("record on a replica, kept", [&] { replica(all_kept); });
+  if (none_kept->kept(Clock::now()).size() || all_kept->slow().empty()) return std::cerr << "these were not kept as said\n", 1;
+#endif
   // The whole of what do_ops does with a write, on a store.
   char p[] = "/var/tmp/nvosd-op-cost-XXXXXX"; close(mkstemp(p));
   rt::Reactor r(rt::ReactorOptions{});

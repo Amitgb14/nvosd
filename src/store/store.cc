@@ -5519,6 +5519,19 @@ rt::Task<void> Store::read_index(std::function<void()> fn) {
   auto m = impl_;
   if (!m->read_ready(fn)) co_await m->index.read(std::move(fn));
 }
+rt::Task<void> Store::read_for_commit(std::function<void()> fn, CommitTrack* track) {
+  auto m = impl_;
+  if (m->read_ready(fn)) co_return;
+  Impl::Waiting w(track, CommitTrack::kIndex, &m->index_waits, &m->index_wait_us);
+  co_await m->index.read(std::move(fn));
+}
+rt::Task<bool> Store::space_for_commit(std::function<rt::Task<bool>()> wait, CommitTrack* track) {
+  auto m = impl_;
+  Impl::RoomWait w(m.get(), true, track);
+  w.begin();
+  const bool more = co_await wait();
+  co_return more;
+}
 rt::Task<void> Store::warm(ghobject_t o) {
   auto m = impl_;
   auto find = [&] { m->index.find(o); };
@@ -5727,7 +5740,7 @@ size_t Store::removals_that_fit(size_t n) const {
   }
   return n;
 }
-rt::Task<Need> Store::need(const Txn& txn) {
+rt::Task<Need> Store::need(const Txn& txn, bool commit, CommitTrack* track) {
   Impl& m = *impl_;
   Need n;
   auto look = [&] {
@@ -5742,6 +5755,8 @@ rt::Task<Need> Store::need(const Txn& txn) {
     co_return n;
   }
   ++m.need_reads;
+  std::optional<Impl::Waiting> w;
+  if (commit) w.emplace(track, CommitTrack::kIndex, &m.index_waits, &m.index_wait_us);
   co_await m.index.read(look);
   co_return n;
 }

@@ -304,6 +304,39 @@ TEST_F(AcceptedTest, FinishedOpsAreForgotten) {
   EXPECT_TRUE(ops.empty());
 }
 
+// It is done with, but the store and the PG still have its record (#104): it is not taken for one that may still
+// run, or its client would be cut off for a gap in the maps that has nothing to do with it.
+TEST_F(AcceptedTest, ARecordDoesNotKeepItsOp) {
+  int closed = 0;
+  auto c = std::make_shared<ClientFence>(addrs("10.0.0.1:0/79"), [&] { ++closed; });
+  auto h = std::make_shared<OpHistory>();
+  spg_t pgid;
+  auto msg = ceph::make_message<MOSDOp>(0, 5, hobject_t(), pgid, had, CEPH_OSD_FLAG_WRITE, 0);
+  auto again = ceph::make_message<MOSDOp>(0, 5, hobject_t(), pgid, had, CEPH_OSD_FLAG_WRITE, 0);
+  auto op = ops.add(c, had, msg);
+  op->track(h, OpEvents::Clock::now(), OpEvents::Clock::now());
+  auto commit = LiveOp::commit_track(op->record);
+  auto pg = op->record;
+  ASSERT_TRUE(commit);
+  EXPECT_TRUE(ops.has_another(*again));
+  std::vector<KeptOpRef> now;
+  ops.in_flight(&now);
+  ASSERT_EQ(now.size(), 1u);
+  EXPECT_EQ(now[0]->reqid.tid, 5u);
+  op.reset();
+  EXPECT_TRUE(ops.empty());
+  EXPECT_FALSE(ops.has_another(*again));
+  EXPECT_EQ(msg->get_nref(), 1);  // nor its message, which counts for the client's budget
+  EXPECT_EQ(h->kept(OpEvents::Clock::now()).size(), 1u);
+  now.clear();
+  ops.in_flight(&now);
+  EXPECT_TRUE(now.empty());
+  maps.other();
+  maps.other();
+  on_map(maps.other());
+  EXPECT_EQ(closed, 0);
+}
+
 TEST_F(AcceptedTest, OpsMayOutliveTheCore) {
   std::shared_ptr<AcceptedOp> op;
   {
