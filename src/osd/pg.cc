@@ -506,6 +506,7 @@ void PG::on_change(ObjectStore::Transaction&) {
   // change, and peering settles which shards have them.
   cancel_repops();
   cancel_recovery();
+  backfill_degraded_.clear();  // (not when it is only suspended)
   written_bytes_.clear();
   late_asked_.clear();
   reverts_.clear();
@@ -679,7 +680,7 @@ ceph::ref_t<MOSDRepOp> PG::make_repop(const Repop& r, pg_shard_t to) {
     wr->set_data(r.txn_p);
   }
   wr->logbl = r.logbl;
-  wr->pg_stats = ps_.get_info().stats;
+  wr->pg_stats = stats_for(to);
   wr->pg_trim_to = r.trim_to;
   wr->pg_committed_to = r.committed_to;
   wr->set_priority(CEPH_MSG_PRIO_HIGH);
@@ -720,7 +721,10 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   mark();
   if (info.last_update == eversion_t())  // the PG's first write: there is nothing that was not counted
     ps_.update_stats([](pg_history_t&, pg_stat_t& s) { set_counts_clones(&s); return false; });
-  ps_.apply_op_stats(oid, never_counted(w.stats(counts_clones(info.stats)), info.stats.stats.sum));
+  const object_stat_sum_t change = never_counted(w.stats(counts_clones(info.stats)), info.stats.stats.sum);
+  ps_.apply_op_stats(oid, change);
+  for (auto& s : ps_.get_backfill_targets())
+    if (oid > ps_.get_peer_info(s).last_backfill && should_send_op(s, oid)) target_has(s, change);
   if (scrub_counts_) scrub_counts_->written(oid, w.stats());  // (it counts them all)
   mark();
 
@@ -736,7 +740,7 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
   ceph::encode(log, r->logbl);
   mark();
   // One message for every replica with the same shard (all of them in a
-  // replicated pool): its payload is encoded once, by the first send (the
+  // replicated pool, but for backfill targets): its payload is encoded once, by the first send (the
   // MOSDRepOp payload does not depend on the connection's features beyond
   // Octopus); each send frames it with that connection's sequence number.
   refusals_.changed(oid);
@@ -745,7 +749,7 @@ rt::Task<int> PG::submit_write(const hobject_t& oid, const osd_reqid_t& reqid, u
     r->waiting.insert(s);
     if (s != whoami_) {
       peer_room_.sent(s, r->size);
-      if (!should_send_op(s, oid)) {
+      if (ps_.get_backfill_targets().count(s)) {  // (perhaps without the write, and with its own stats)
         osd_.send_to_osd(s.osd, make_repop(*r, s));
       } else {
         if (!rep || rep->pgid.shard != s.shard) rep = make_repop(*r, s);

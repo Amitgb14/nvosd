@@ -85,7 +85,7 @@ stays() {  # COUNTER WHAT: it is above 0 and stays as it is
   [[ $a == "$b" && $a != 0 ]] || fail "$2: $1 went from $a to $b"
 }
 # Blocks of data in the stores of all OSDs: with no client, one more for each object (of 4 KiB) that a
-# backfill has copied. A PG's misplaced objects do not say that, they are counted down when it is done.
+# backfill has copied. (The misplaced objects say so, too, but by what the PG believes.)
 stored() { c pg dump osds -f json 2>/dev/null | python3 -I -c '
 import json, sys
 d = json.load(sys.stdin)

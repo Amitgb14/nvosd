@@ -54,6 +54,9 @@ void PG::cancel_recovery() {
   ++rec_gen_;
   gate_.look_again();
   replies_.cancel_all();
+  for (auto& [peer, reach] : backfill_reach_)  // a backfill begins again from last_backfill
+    if (ps_.has_peer_info(peer))
+      const_cast<pg_info_t&>(ps_.get_peer_info(peer)).stats.stats.sum.sub(reach.ahead);  // (ps_ is ours)
   backfill_reach_.clear();
   refusals_.clear();
   read_errors_.clear();
@@ -89,6 +92,22 @@ bool PG::should_send_op(pg_shard_t peer, const hobject_t& oid) const {
   auto it = backfill_reach_.find(peer);
   return it == backfill_reach_.end() ? oid <= last_backfill
                                      : it->second.gets_writes(oid, last_backfill);
+}
+
+void PG::target_has(pg_shard_t peer, const object_stat_sum_t& more) {
+  // (update_complete_backfill_object_stats() is for all targets at once: ours are filled one after
+  // the other.)
+  const_cast<pg_info_t&>(ps_.get_peer_info(peer)).stats.stats.sum.add(more);  // (ps_ is ours)
+  backfill_reach_[peer].ahead.add(more);
+}
+
+pg_stat_t PG::stats_for(pg_shard_t peer) const {
+  const pg_stat_t& ours = ps_.get_info().stats;
+  if (peer == whoami_ || !ps_.get_backfill_targets().count(peer) || !ps_.get_peer_info(peer).is_incomplete())
+    return ours;
+  const auto reach = backfill_reach_.find(peer);
+  return stats_for_target(ours, ps_.get_peer_info(peer).stats,
+                          reach == backfill_reach_.end() ? object_stat_sum_t() : reach->second.ahead);
 }
 
 // ------------------------------------------------------------ objects as pushes
@@ -407,6 +426,7 @@ rt::Task<void> PG::recovery_loop() {
       co_await wg.wait();
       if (!live()) break;
       i += n;
+      publish_stats_to_osd();  // (what we missed ourselves nobody else publishes)
     }
     co_return recovered;
   };
@@ -1204,6 +1224,22 @@ void PG::backfill_too_full() {
   queue_event(std::make_shared<PGPeeringEvent>(e, e, PeeringState::BackfillTooFull()));
 }
 
+namespace {
+// As a PG's statistics count what is pushed (without absent ones); all: with clones and whiteouts.
+object_stat_sum_t counted(const std::vector<PushOp>& pushes, bool all) {
+  object_stat_sum_t n;
+  for (auto& p : pushes) {
+    if (is_absent(p)) continue;
+    const bool clone = p.soid.is_snap(), whiteout = !clone && p.attrset.count(kWhiteoutAttr);
+    if ((clone || whiteout) && !all) continue;
+    ++n.num_objects;
+    n.num_object_clones += clone;
+    n.num_whiteouts += whiteout;
+  }
+  return n;
+}
+}  // namespace
+
 rt::Task<void> PG::backfill_loop() {
   auto alive = alive_;
   uint64_t gen = rec_gen_;
@@ -1217,8 +1253,14 @@ rt::Task<void> PG::backfill_loop() {
                                   ps_.get_backfill_targets().end());
   uint64_t pushed = 0, removed = 0;
   using Item = BackfillItem;
-  auto may = [this] { return may_backfill(ps_.get_osdmap()->get_flags(), ps_.is_degraded()); };
   for (auto peer : targets) {
+    // Once the PG was degraded, this target's goes on to its end: the count of what is missing can
+    // be 0 before that. (The next target's may be for objects that are only misplaced.)
+    auto may = [&] {
+      bool& was = backfill_degraded_[peer];
+      was = was || ps_.is_degraded();
+      return may_backfill(ps_.get_osdmap()->get_flags(), was);
+    };
     spg_t tpg(pgid_.pgid, peer.shard);
     BackfillReach& reach = backfill_reach_[peer];  // (use it only while live())
     // The target has everything up to last_backfill (inclusive).
@@ -1300,7 +1342,7 @@ rt::Task<void> PG::backfill_loop() {
       auto pushes = co_await build_good_pushes(h, eversion_t(), false);
       if (!live()) co_return false;
       if (unreadable(pushes)) co_return false;  // leave theirs alone
-      reach.sent(h);
+      const bool is_new = reach.sent(h);
       if (is_absent(pushes.back())) {
         // Deleted since we listed it: theirs goes, clones too.
         auto gone = i.theirs;
@@ -1313,6 +1355,9 @@ rt::Task<void> PG::backfill_loop() {
         if (!is_absent(p)) sent.push_back(p.soid);
       if (auto gone = only_theirs(i.theirs, sent); !gone.empty()) remove(std::move(gone));
       const size_t count = pushes.size();
+      const object_stat_sum_t has = counted(pushes, counts_clones(ps_.get_info().stats));
+      uint64_t bytes = 0;
+      for (auto& p : pushes) bytes += p.data.length();
       auto m = ceph::make_message<MOSDPGPush>();
       m->from = whoami_;
       m->pgid = tpg;
@@ -1326,9 +1371,20 @@ rt::Task<void> PG::backfill_loop() {
       if (!live() || !reply) co_return false;
       if (!push_stored(h, peer, *reply)) {
         reach.refused(h);
+        if (!is_new) {  // counted by its writes; it gets no more of them
+          object_stat_sum_t less;
+          less.sub(has);
+          target_has(peer, less);
+        }
         co_return false;
       }
       pushed += count;
+      if (is_new) target_has(peer, has);
+      ps_.update_stats([&](pg_history_t&, pg_stat_t& stats) {
+        stats.stats.sum.num_objects_recovered += sent.size();
+        stats.stats.sum.num_bytes_recovered += bytes;
+        return false;
+      });
       co_return true;
     };
     auto push_all = [&](std::vector<Item> items) -> rt::Task<std::vector<Item>> {
@@ -1353,6 +1409,7 @@ rt::Task<void> PG::backfill_loop() {
           });
         co_await wg.wait();
         i += n;
+        if (live()) publish_stats_to_osd();
       }
       co_return failed;
     };
@@ -1371,15 +1428,18 @@ rt::Task<void> PG::backfill_loop() {
     };
     auto progress = [&] {
       ps_.update_peer_last_backfill(peer, done);
+      reach.ahead = {};
       auto pm = ceph::make_message<MOSDPGBackfill>(MOSDPGBackfill::OP_BACKFILL_PROGRESS,
                                                    get_osdmap_epoch(), get_osdmap_epoch(), tpg);
       pm->last_backfill = done;
-      pm->stats = ps_.get_info().stats;
+      pm->stats = stats_for(peer);
       osd->send_to_osd(peer.osd, pm);
     };
     if (!co_await backfill_in_batches<Item>(next_batch, push_all, progress, due, pause, live))
       co_return;
     ps_.update_peer_last_backfill(peer, hobject_t::get_max());
+    reach.ahead = {};
+    publish_stats_to_osd();
     auto fm = ceph::make_message<MOSDPGBackfill>(MOSDPGBackfill::OP_BACKFILL_FINISH,
                                                  get_osdmap_epoch(), get_osdmap_epoch(), tpg);
     fm->last_backfill = hobject_t::get_max();

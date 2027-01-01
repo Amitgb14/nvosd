@@ -317,11 +317,7 @@ toofull() {
 
 # How many objects of the pool some OSD has not.
 missing() { c pg ls-by-pool "$1" -f json | python3 -I -c 'import json, sys; print(sum(p["stat_sum"]["num_objects_degraded"] for p in json.load(sys.stdin)["pg_stats"]))'; }
-# (All objects of a backfill count as degraded until it is done.)
-only_one_left() {
-  if [[ $1 == recovery ]]; then [[ $(missing noroom) == 1 ]]
-  else grep -qE "backfill of osd.$2 stalled, 1[0-9][0-9] objects pushed, 1 not" build/osd*.log; fi
-}
+only_one_left() { [[ $(missing noroom) == 1 ]]; }
 no_longer() { ! pgs_say "$1"; }
 
 noroom() {
@@ -346,7 +342,7 @@ noroom() {
     start_osd "$v" "${opts[@]}"
     until_ 60 "${what}_toofull" pgs_say "${what}_toofull"
     grep -q "cannot store .*giant.*no room" "build/osd$v.log" || fail "$what: osd.$v did not refuse the object for want of room"
-    until_ 90 "$what: the other objects are there" only_one_left "$what" "$v"
+    until_ 90 "$what: the other objects are there" only_one_left
     alive "$what of an object with no room for it"
     F 60 noroom delete 100 data || fail "deletes"
     until_ 150 "$what: clean once there is room" clean
