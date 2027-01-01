@@ -53,6 +53,7 @@ class OutSession {
 
   // Messages that the peer may not have.
   size_t held() const { return q_.size(); }
+  ceph::ref_t<Message> last_held() const { return q_.empty() ? nullptr : q_.back(); }
   // Grows whenever the peer acknowledges some.
   uint64_t progress() const { return progress_; }
 

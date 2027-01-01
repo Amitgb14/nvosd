@@ -1,5 +1,13 @@
 cmake_minimum_required(VERSION 3.25)
-project(nvosd CXX C)
+project(nvosd VERSION 0.0.1 LANGUAGES CXX C)  # the release; see CHANGELOG.md
+# Pre-release label, shown after the number ("0.0.1-beta"); empty for a
+# final release.
+set(NVOSD_PRERELEASE beta)
+if(NVOSD_PRERELEASE)
+  set(NVOSD_VERSION_STRING ${PROJECT_VERSION}-${NVOSD_PRERELEASE})
+else()
+  set(NVOSD_VERSION_STRING ${PROJECT_VERSION})
+endif()
 
 # Ceph is built separately with its own CMake (scripts/build-ceph.sh) into
 # CEPH_BUILD; we compile against its headers and link its libraries.
@@ -46,6 +54,16 @@ target_link_options(ceph_deps INTERFACE
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-unknown-pragmas
   -Wno-ignored-qualifiers -Wno-calloc-transposed-args -Wno-array-bounds)  # last three: Ceph headers
 
+# The version string: the number above and the commit, read on every build.
+add_custom_target(nvosd_git_commit
+  COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR} -DOUT=${CMAKE_BINARY_DIR}/gen/nvosd_git.h
+          -P ${CMAKE_SOURCE_DIR}/cmake/git_version.cmake
+  BYPRODUCTS ${CMAKE_BINARY_DIR}/gen/nvosd_git.h)
+add_library(nvosd_version STATIC src/version.cc)
+target_include_directories(nvosd_version PUBLIC ${CMAKE_SOURCE_DIR}/src PRIVATE ${CMAKE_BINARY_DIR}/gen)
+target_compile_definitions(nvosd_version PRIVATE NVOSD_VERSION="${NVOSD_VERSION_STRING}")
+add_dependencies(nvosd_version nvosd_git_commit)
+
 # Runtime: coroutine tasks and the per-core reactor (no Ceph dependency).
 add_library(nvosd_rt STATIC src/rt/reactor.cc src/rt/io_faults.cc)
 target_include_directories(nvosd_rt PUBLIC ${CMAKE_SOURCE_DIR}/src)
@@ -76,7 +94,7 @@ target_link_libraries(nvosd_objclass PUBLIC nvosd_net nvosd_store ceph_osd_reuse
 target_link_libraries(nvosd_osd PUBLIC nvosd_objclass)
 include(cmake/classes.cmake)  # NVOSD_CLASS_DIR, NVOSD_CLASSES
 target_compile_definitions(nvosd_osd PRIVATE NVOSD_CLASS_DIR="${NVOSD_CLASS_DIR}")
-target_link_libraries(nvosd_osd PUBLIC nvosd_net nvosd_store ceph_osd_reuse)
+target_link_libraries(nvosd_osd PUBLIC nvosd_net nvosd_store ceph_osd_reuse nvosd_version)
 
 # Ceph's OSD-side code we reuse unchanged (not in libceph-common): the
 # transaction encoding, PG log, and the peering state machine.
@@ -310,6 +328,15 @@ add_test(NAME client_test COMMAND client_test)
 add_executable(key_length_test tests/key_length_test.cc)  # bench/key-length
 target_link_libraries(key_length_test PRIVATE GTest::gtest_main)
 add_test(NAME key_length_test COMMAND key_length_test)
+add_executable(version_test tests/version_test.cc)
+target_link_libraries(version_test PRIVATE nvosd_version GTest::gtest_main)
+target_compile_definitions(version_test PRIVATE NVOSD_TEST_PROJECT_VERSION="${PROJECT_VERSION}"
+                                                   NVOSD_TEST_PRERELEASE="${NVOSD_PRERELEASE}")
+add_test(NAME version_test COMMAND version_test)
+add_test(NAME osd_version COMMAND nvosd-osd --version)
+set_tests_properties(osd_version PROPERTIES PASS_REGULAR_EXPRESSION "^nvosd-osd ${NVOSD_VERSION_STRING} \\(")
+# deploy/nvosd-deploy.sh, against stubs of podman and ceph.
+add_test(NAME deploy_test COMMAND ${CMAKE_SOURCE_DIR}/deploy/test-deploy.sh)
 # bench/kvcache: the parts that need no cluster. (test_rados_l2.py needs lmcache: by hand.)
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)

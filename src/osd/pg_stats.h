@@ -74,6 +74,18 @@ inline object_stat_sum_t never_counted(object_stat_sum_t d, const object_stat_su
   return d;
 }
 
+// The statistics that a backfill target gets from its primary: ours, but of the objects only those
+// that it has through its last_backfill (its: what we count for it; ahead: what of that is after
+// there). It keeps them, and a later primary goes by them. (The bytes are ours: it counts its own,
+// by what ours change from one write to the next.)
+inline pg_stat_t stats_for_target(const pg_stat_t& ours, const pg_stat_t& its, const object_stat_sum_t& ahead) {
+  pg_stat_t s = ours;
+  for (auto n : {&object_stat_sum_t::num_objects, &object_stat_sum_t::num_object_clones,
+                 &object_stat_sum_t::num_whiteouts})
+    s.stats.sum.*n = std::max<int64_t>(0, its.stats.sum.*n - ahead.*n);
+  return s;
+}
+
 // A PG's objects counted by a scrub, chunk by chunk, while writes go on.
 struct ObjectCount {
   object_stat_sum_t sum;

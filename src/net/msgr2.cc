@@ -1211,7 +1211,14 @@ rt::Task<void> Msgr2Conn::watch_peer() {
       c->close();
       co_return;
     }
-    const bool sending = c->outq_.length(), receiving = c->in_message_;
+    // While we do not read, the end of its stream may be behind data that has no room here, and we
+    // never learn that it has closed: its place in the line would hold up all those behind it. But if
+    // it gets something then, its kernel answers with a reset. An ACK says nothing new to a client.
+    // One at a time: without an answer its machine is gone, and find_dead_peer() asks nothing
+    // while something is under way.
+    const bool waits = c->share_wait_.waits(), under_way = waits && c->stream_.acked() < c->stream_.sent();
+    const bool sending = c->outq_.length() || under_way, receiving = c->in_message_;
+    if (waits && !sending) c->send_ack();
     const auto now = rt::Clock::now();
     if (!(sending || receiving) || (sending && c->stream_.acked() != taken) ||
         (receiving && c->stream_.received() != received))

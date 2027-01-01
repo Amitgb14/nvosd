@@ -2,6 +2,7 @@
 //
 // Usage: nvosd-osd --osd-data DIR -c ceph.conf [--addr IP] [--port N]
 //                  [--poll-idle-us N | --poll | --no-poll] [--cpus LIST] [--durability lab|plp|flush]
+//        nvosd-osd --version
 //        nvosd-osd --osd-data DIR --mkfs [--size GiB] [--cores N]
 //   DIR holds 'fsid' (the OSD's uuid, from 'ceph osd new') and 'keyring';
 //   the OSD id is the directory's name (scripts/test-cluster.sh create-osd).
@@ -53,6 +54,7 @@
 #include "net/tcp.h"
 #include "osd/osd.h"
 #include "osd/write_limits.h"
+#include "version.h"
 
 namespace fs = std::filesystem;
 
@@ -71,6 +73,11 @@ int main(int argc, const char** argv) {
   unsigned mkfs_cores = 1;
   for (auto i = args.begin(); i != args.end();) {
     std::string val;
+    // Before global_init, which would answer --version with Ceph's.
+    if (ceph_argparse_flag(args, i, "--version", (char*)nullptr)) {
+      std::cout << "nvosd-osd " << nvosd::version() << "\n";
+      return 0;
+    }
     if (ceph_argparse_witharg(args, i, &val, "--osd-data", (char*)nullptr)) data = val;
     else if (ceph_argparse_witharg(args, i, &val, "--addr", (char*)nullptr)) addr = val;
     else if (ceph_argparse_witharg(args, i, &val, "--port", (char*)nullptr)) port = std::stoi(val);
@@ -120,7 +127,8 @@ int main(int argc, const char** argv) {
     else ++i;  // ceph options, handled by global_init
   }
   if (data.empty()) {
-    std::cerr << "usage: nvosd-osd --osd-data DIR -c ceph.conf [--addr IP] [--port N] [--poll-idle-us N | --poll | --no-poll] [--boot-without-room]\n";
+    std::cerr << "usage: nvosd-osd --osd-data DIR -c ceph.conf [--addr IP] [--port N] [--poll-idle-us N | --poll | --no-poll] [--boot-without-room]\n"
+                 "       nvosd-osd --version\n";
     return 2;
   }
   int id;
@@ -385,6 +393,8 @@ int main(int argc, const char** argv) {
     shutdown_cores();
     _exit(1);
   }
+  // (A line of its own: scripts/full-check.sh reads the next one.)
+  std::cout << name << " runs nvosd " << nvosd::version() << "\n";
   std::cout << name << " listening on " << cfg.public_addrs << ", store " << cfg.store_path
             << " (" << durability << "), " << ncores << (ncores == 1 ? " core" : " cores")
             << std::endl;
