@@ -22,5 +22,9 @@ done
 try "cannot read the OSD uuid" --resent-wait-s 0 --resent-log-entries 4294967295
 try "cannot read the OSD uuid" --inject-hung-io "$d/none"  # (the file may come later)
 try "cannot read the OSD uuid" --boot-without-room  # (it takes no value)
+# --version needs no other option, and wins over them; it is ours, not Ceph's.
+for a in "--version" "--version --osd-data $d/0" "--osd-data $d/0 --version"; do
+  out=$("$osd" $a 2>&1) && [[ $out =~ ^nvosd-osd\ [0-9]+\.[0-9]+\.[0-9]+[^\ ]*\ \([0-9a-z-]+\)$ ]] || { echo "FAIL $a: $out"; bad=1; }
+done
 [[ $bad == 0 ]] && echo ok
 exit $bad
