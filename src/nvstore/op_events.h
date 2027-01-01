@@ -4,7 +4,7 @@
 //   nvstore: queued       ceph-osd's thread hands it to the store's; after it, what it waited for, if anything:
 //   nvstore: log_wait, 12.345 ms in 2 waits      (or another of CommitTrack::name())
 //   nvstore: applied      reads see it
-//   nvstore: written      its log record and data are on the disk, but maybe not flushed
+//   nvstore: written, 1.234 ms before durable      its log record and data were on the disk, but maybe not flushed
 //   nvstore: clone        it clones or renames objects
 //   nvstore: ckpt_running a checkpoint ran when it was applied
 //   nvstore: durable      before ceph-osd hears of it
@@ -14,6 +14,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -46,8 +47,13 @@ class TrackedCommit {
   // It has ended: the op is let go.
   void durable() {
     if (!op_) return;
-    if (track_->written != Track::Time{})
-      op_->mark_event("nvstore: written", ceph_clock_now() - utime_t(Track::Clock::now() - track_->written));
+    // With the time of now: ceph-osd may have said something since, and it takes an event for later than those before it.
+    if (track_->written != Track::Time{}) {
+      char text[64];
+      snprintf(text, sizeof text, "nvstore: written, %.3f ms before durable",
+               std::chrono::duration<double, std::milli>(Track::Clock::now() - track_->written).count());
+      op_->mark_event(text);
+    }
     // (The store knows these only after it has said that it is applied.)
     if (track_->clones) op_->mark_event("nvstore: clone");
     if (track_->beside_ckpt) op_->mark_event("nvstore: ckpt_running");

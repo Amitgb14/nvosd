@@ -45,12 +45,10 @@ struct Op : TrackedOp {
     return out;
   }
   int refs() const { return nref; }
-  double at(const std::string& what) const {  // when that was
+  // ceph-osd shows how long after the one in front of it each was, by a subtraction that knows no sign.
+  void in_order() const {
     std::lock_guard l(lock);
-    for (auto& e : events)
-      if (e.str == what) return double(e.stamp);
-    ADD_FAILURE() << "no " << what;
-    return 0;
+    for (size_t i = 1; i < events.size(); ++i) EXPECT_GE(events[i].stamp, events[i - 1].stamp) << events[i].str;
   }
 };
 
@@ -143,7 +141,9 @@ TEST_F(NvStoreEvents, OfARealCommit) {
       EXPECT_EQ(all.front(), "queued");
       EXPECT_EQ(all.back(), fits ? "durable" : "failed");
       EXPECT_EQ(std::count(all.begin(), all.end(), "applied"), fits ? 1 : 0);
-      for (const char* e : {"written", "clone"}) EXPECT_EQ(std::count(all.begin(), all.end(), e), fits ? 1 : 0) << e;
+      EXPECT_EQ(std::count(all.begin(), all.end(), "clone"), fits ? 1 : 0);
+      EXPECT_EQ(std::count_if(all.begin(), all.end(), [](auto& e) { return e.starts_with("written, "); }), fits ? 1 : 0);
+      op->in_order();
       op.reset();
       const std::string now = dump([&](auto* f) { return tracker.dump_ops_in_flight(f); });
       EXPECT_NE(now.find("\"num_ops\":0"), std::string::npos) << now;
@@ -191,12 +191,21 @@ TEST_F(NvStoreEvents, TagsAndWhenItWasWritten) {
   TrackedCommit t{*cct, TrackedOpRef(op)};
   t.applied();
   t.track()->clones = t.track()->beside_ckpt = true;  // (known only after that)
-  t.track()->written = CommitTrack::Clock::now() - 100ms;
+  t.track()->written = CommitTrack::Clock::now();
+  std::this_thread::sleep_for(20ms);
+  op->mark_event("sub_op_commit_rec");  // ceph-osd: a replica was faster than our flush
+  std::this_thread::sleep_for(20ms);
   t.durable();
-  EXPECT_EQ(op->ours(), (Texts{"queued", "applied", "written", "clone", "ckpt_running", "durable"}));
-  const double before = op->at("nvstore: durable") - op->at("nvstore: written");
-  EXPECT_GE(before, 0.09);
-  EXPECT_LT(before, 5);
+  const Texts all = op->ours();
+  ASSERT_EQ(all.size(), 6u);
+  double ms = 0;
+  char end = 0;
+  EXPECT_EQ(sscanf(all[2].c_str(), "written, %lf ms before durabl%c", &ms, &end), 2) << all[2];
+  EXPECT_EQ(end, 'e');
+  EXPECT_GE(ms, 40);
+  EXPECT_LT(ms, 5000);
+  EXPECT_EQ(all, (Texts{"queued", "applied", all[2], "clone", "ckpt_running", "durable"}));
+  op->in_order();
 }
 
 }  // namespace
