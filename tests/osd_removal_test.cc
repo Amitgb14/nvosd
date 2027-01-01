@@ -4550,9 +4550,13 @@ class RecordsTest : public TurnsTest {
     std::map<std::string, std::pair<int, double>> tags;  // how often, and for how long
   };
   RecordsTest() {
+    g_ctx->_conf.set_val_or_die("osd_op_history_size", "1000");  // fast ones too: the usual 20 are the slowest
     configure = [this](OsdConfig& cfg) { cfg.store_opts.hold_ckpt = [this] { return hold; }; };
   }
-  ~RecordsTest() { g_ctx->_conf.rm_val("osd_enable_op_tracker"); }
+  ~RecordsTest() {
+    g_ctx->_conf.rm_val("osd_enable_op_tracker");
+    g_ctx->_conf.rm_val("osd_op_history_size");
+  }
   static std::string text_at(const std::string& s, size_t at) { return s.substr(at, s.find('"', at) - at); }
   // Calls f with where each text begins that follows `key`.
   static void each(const std::string& s, const std::string& key, std::function<void(size_t)> f) {
