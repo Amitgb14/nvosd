@@ -42,6 +42,10 @@ in `bench/results/`.
 | M5: client fan-out, RDMA | Fan-out done; RDMA not started |
 | Multi-core OSD | Done |
 
+> **Most likely unfair to BlueStore (#204).** Its store was in an image file, which BlueStore takes for a hard disk, so it ran
+> with its settings for hard disks: one queue, not 8, and small writes went to the drive twice. How much that changes is
+> not known; small writes are the likeliest to differ. To be measured again.
+
 Where nvosd stands against BlueStore on one host (3 OSDs each, same NVMe
 drive, no flushes on either side): a 4K write with three copies at queue
 depth 1 takes about half the time, and under load nvosd does more I/O per
@@ -51,6 +55,8 @@ BlueStore since the data cache (before it, BlueStore was about twice as
 fast).
 
 ### Results of 2026-12-18 (main at 42940e4)
+
+Most likely unfair to BlueStore: it ran with its settings for hard disks (#204, see above).
 
 Same host and drive; nvosd OSDs pinned to 2 cores each; rbd images, 4K
 random. Latency is one request at a time; load is 4 clients with 32 in
@@ -145,7 +151,7 @@ The setups differ, so these numbers do not compare directly with nvosd's.
 - nvosd (one host, 3 OSDs on one NVMe drive, `lab` mode; see the results
   of 2026-12-18 above): 4K size-3 QD1 write p50/p99 169/254 µs against
   BlueStore's 288/2305 µs; the same write IOPS as BlueStore under load on
-  half the CPU, 36% more read IOPS.
+  half the CPU, 36% more read IOPS. (BlueStore most likely with its settings for hard disks: #204.)
 
 ### What it means for nvosd
 
@@ -281,12 +287,13 @@ nobody has yet run them from scratch on another machine.
 | Full OSDs | `scripts/full-check.sh`, on a cluster of its own with small stores (`quickstart.sh --osds 3 --size 2 --cores 1`; `toofull`, `noroom`, `above` and `waysout` put all their data on one core, and stop at once where it does not fit; `waysout` needs pool `nv3` empty, removes it, and makes it again) | pools filled with omap (small, middle, large values), data, and all of it, until writes are refused: no OSD stops, also when one restarts, what was acked is there, and deletes give the space back; `recovery_toofull` and `backfill_toofull`, by the ratios, half way through a backfill, and for one object that does not fit beside its old copy; what gets an OSD out of the first (`waysout`); writes of one client to one object, some of them without room, arrive in the order it sent them |
 | Stored maps | `osd_maps_test`; `scripts/old-maps-check.sh`; `scripts/maps-check.sh OLD_NVOSD_OSD`; `scripts/map-wait.sh` (measures) | maps against those of simulated monitors, with crashes, damage, wrong CRCs, no room and maps larger than a log record; what clients with an older map are sent, also those whose op waits here as its PG moves; how long clients wait when their PG gets another primary; on the cluster, with a build from before maps were stored as incrementals: upgrade, refusal by the old build, a damaged map, the way back and up again, with data |
 | Latency | `bench/compare.sh LABEL` | 4K QD1 and QD16, nvosd against BlueStore |
+| Against BlueStore | `scripts/bluestore-bench.sh` (`quickstart.sh --osds 3 --cores 2 --size 4 --bluestore 3 --bs-size 4`) | 4 KiB, one and three copies, both stores in turns: librados and RBD, one at a time and under load, CPU for each request, and with flushes. **It does not start by itself: the whole machine froze twice while it ran (29 December 2026, #204), and the cause is not known.** Who wants it all the same, with nothing unsaved on the machine, sets `NVOSD_BLUESTORE_BENCH=may-freeze` |
 | Cost of a change | `bench/write-cost.sh cpu\|iops BEFORE AFTER` | 4 KiB overwrites at QD1, 16 and 64 with two builds of `nvosd-osd` in turn: CPU time per write or IOPS, and how far off the difference can be. For single steps of a write without a cluster: `build/nvosd/tools/bench/nvosd-op-cost` |
 | Where a write's time goes | `bench/write-time.sh` (`quickstart.sh --osds 3 --cores 1 --size 4`) | a 4 KiB write of three copies at QD1, stage by stage, next to 17 December (`bench/results/latency-1.md`); the result is `bench/results/write-time.md` |
 | Checkpoints | `build/nvosd/tools/bench/nvosd-ckpt-stall FILE --size-gb 3` | no cluster: commits per second, the longest commit while new objects are written, and what commits waited for; `--overwrites N` after them, `--full PERCENT`, `--omap 1`, `--qd`, `--log-mb`, `--index-mb` |
 | Loading a model | `bench/model-load/prepare.sh` once, then `bench/model-load/run.sh MODEL_DIR` | seconds, GB/s and CPU to load safetensors through S3, CephFS and RBD, from nvosd, nvosd `--no-poll`, BlueStore and a local file |
 | First reads after a start | `MODEL_DIR=... bench/model-load/cluster.sh nvosd bench/model-load/cold.sh`; without a cluster `bench/read-buffers/run.sh build/nvosd/read-buffers FILE` | GB/s, page faults and CPU for a GB of 4 MiB reads that find an empty data cache, a full one, their data in it, or no cache; and what new memory costs a read: the page faults apart from the zeroing |
-| Short and long keys | `bench/key-length/prepare.sh` once, then `bench/key-length/run.sh` | requests a second, latency, size of the index and bytes written, with object names and omap keys of 16, 128 and 512 bytes; `FILE=bench/key-length/limit.sh`: whether the client limits it; results in `bench/results/key-length.md` |
+| Short and long keys | `bench/key-length/prepare.sh` once, then `bench/key-length/run.sh` | requests a second, latency, size of the index and bytes written, with object names and omap keys of 16, 128 and 512 bytes, on nvosd and on BlueStore in turns (`STORES`), with 64 MiB of memory for metadata and with 4 GiB in all; `FILE=bench/key-length/limit.sh`: whether the client limits it; results in `bench/results/key-length.md` |
 | Fan-out | `build/nvosd/tools/bench/nvosd-bench --pool nv3 --qd 1 --mode both` | with and without client fan-out |
 | Load | `rados bench`, `rbd bench` | throughput; deep-scrub the pool afterwards |
 

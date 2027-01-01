@@ -12,7 +12,7 @@ set -uo pipefail
 src=$(cd "$(dirname "$0")/.." && pwd)
 SCRIPTS=${SCRIPTS:-$src/scripts} WRITE_COST=${WRITE_COST:-$src/bench/write-cost.sh}
 MODEL_LOAD=${MODEL_LOAD:-$src/bench/model-load} KEY_LENGTH=${KEY_LENGTH:-$src/bench/key-length}
-top=$(mktemp -d)
+top=$(mktemp -d) || exit 1   # (without it the trap would be pkill -9 -f "/")
 trap 'for f in "$top"/*/root/build/osd*.pid "$top"/*/st/procs; do [[ -f $f ]] && kill -9 $(<"$f"); done 2>/dev/null; pkill -9 -f "$top/"; rm -rf "$top"' EXIT
 
 # ---- Stubs. Their state is the files in $ST. ----
@@ -30,12 +30,13 @@ readlink /proc/self/fd/* | grep -a "[./]lock$" >>"$ST/podman_locks"
 cmd=$1; shift
 case $cmd in
   run)
-    name= detach= entry= etc=
+    name= detach= entry= etc= mkfs= data=
     while [[ $# -gt 0 ]]; do
       case $1 in
         -d) detach=1 ;;
         --name) name=$2; shift ;;
-        -v) [[ $2 =~ ^(.*):/etc/ceph(:z)?$ ]] && etc=${BASH_REMATCH[1]}; shift ;;
+        -v) [[ $2 =~ ^(.*):/etc/ceph(:z)?$ ]] && etc=${BASH_REMATCH[1]}; [[ $2 =~ ^(.*):/var/lib/ceph/osd/ ]] && data=${BASH_REMATCH[1]}; shift ;;
+        --mkfs) mkfs=1 ;;
         --entrypoint) entry=$2; shift ;;
         --create-keyring) echo "key" >"$NVOSD_CLUSTER/etc/$(basename "$2")"; shift ;;
       esac
@@ -52,11 +53,17 @@ case $cmd in
       for _ in $(seq 2000); do [[ $name && ! -f $ST/ctr/$name ]] && break; /usr/bin/sleep 0.02; done
       exit 137
     fi
+    if [[ $mkfs ]]; then  # ST/mkfs_fails; ST/mkfs_conf: what each one found in ceph.conf for the OSD
+      [[ -f $ST/mkfs_fails ]] && exit 1
+      [[ ! $data ]] || { ls "$data" | tr '\n' ' ' >>"$ST/mkfs_dir"; echo >>"$ST/mkfs_dir"; touch "$data/block" "$data/type"; }
+      [[ ! $etc ]] || sed -n '/^\[osd/,$p' "$etc/ceph.conf" | tr '\n' ';' >>"$ST/mkfs_conf"; echo >>"$ST/mkfs_conf"
+    fi
     [[ $detach ]] || exit 0
     [[ -f $ST/ctr/$name ]] && { echo "name in use" >&2; exit 125; }
     echo "$etc" >"$ST/etc/$name"
     if grep -qx "$name" "$ST/dies" 2>/dev/null; then echo exited >"$ST/ctr/$name"; exit 0; fi
     echo running >"$ST/ctr/$name"
+    if [[ $name == *-osd* ]]; then mkdir -p "$ST/pids"; /usr/bin/sleep 300 >/dev/null 2>&1 & echo $! >"$ST/pids/$name"; echo $! >>"$ST/procs"; fi
     [[ $name == *-mgr && ! -f $ST/mgr_never ]] && echo $(($(<"$ST/mgr_epoch") + 1)) >"$ST/mgr_epoch" && echo true >"$ST/mgr_available"
     [[ $name == *-osd* && ! -f $ST/osd_never ]] && date +%s%N >"$ST/up/${name##*-osd}"
     exit 0 ;;
@@ -66,8 +73,9 @@ case $cmd in
     [[ -f $f ]] || exit 125
     [[ $3 == *Mounts* ]] && { grep -qx "${*: -1}" "$ST/cannot_inspect" 2>/dev/null && exit 125; cat "$ST/etc/${*: -1}"; exit; }
     [[ $(<"$f") == running ]] && echo true || echo false ;;
-  rm) for n in "$@"; do [[ $n == -* ]] || grep -qx "$n" "$ST/cannot_rm" 2>/dev/null || rm -f "$ST/ctr/$n"; done ;;
-  stop) echo exited >"$ST/ctr/${*: -1}" ;;
+  rm) for n in "$@"; do [[ $n == -* ]] || grep -qx "$n" "$ST/cannot_rm" 2>/dev/null || { rm -f "$ST/ctr/$n"; [[ ! -f $ST/pids/$n ]] || { kill -9 "$(<"$ST/pids/$n")"; rm "$ST/pids/$n"; } 2>/dev/null; }; done ;;
+  inspect) cat "$ST/pids/${*: -1}" ;;
+  stop) [[ ! -f $ST/stop_fails ]] || exit 125; [[ ! -f $ST/pids/${*: -1} ]] || { kill -9 "$(<"$ST/pids/${*: -1}")"; rm "$ST/pids/${*: -1}"; } 2>/dev/null; echo exited >"$ST/ctr/${*: -1}" ;;
   ps)
     [[ -f $ST/ps_fails ]] && exit 125
     for f in "$ST"/ctr/*; do
@@ -114,8 +122,15 @@ case "$*" in
     done
     echo ']}' ;;
   "osd dump") for i in 0 1 2; do [[ -f $ST/up/$i ]] && echo "osd.$i up   in" || echo "osd.$i down in"; done ;;
+  "osd crush class ls-osd bluestore") cat "$ST/bs_class" 2>/dev/null ;;
   "osd crush class ls-osd nvosd") printf '0\n1\n2\n' ;;
+  "tell osd."*" compact") [[ ! -f $ST/compact_fails ]] || exit 1 ;;
+  "tell osd."*" bluefs files list -f json") echo '[{"name": "db/1.sst", "size": 1048576}, {"name": "db/2.sst", "size": 2097152}, {"name": "db.wal/3.log", "size": 999}]' ;;
+  "osd metadata "*) [[ ! -f $ST/metadata_fails ]] || exit 1; echo "{\"id\": $3, \"bluestore_bdev_rotational\": \"1\", \"rotational\": \"$(cat "$ST/rotational" 2>/dev/null || echo 0)\"}" ;;
   "pg stat") echo "8 pgs: 8 active+clean; 0 B data" ;;
+  "tell 1.0 query -f json")  # ST/mgr_moves: how often it is still on the measured OSD; ST/mkfs_dir: a store was made
+    n=$(cat "$ST/mgr_moves" 2>/dev/null || echo 0); ((n == 0)) || { echo $((n - 1)) >"$ST/mgr_moves"; echo "moving" >>"$ST/mkfs_dir"; }
+    echo "{\"state\": \"active+clean\", \"acting\": [$((n > 0))]}" ;;
   "pg ls-by-pool "*" -f json") echo '{"pg_stats": []}' ;;
   "config dump -f json")
     [[ -f $ST/config_fails ]] && exit 1
@@ -204,6 +219,26 @@ cat >"$top/bin/load-python" <<'STUB'
 # The Python with the loaders. ST/hang: a load that does not end.
 [[ -f $ST/hang ]] && { touch "$ST/hanging"; exec /usr/bin/sleep 60; }
 echo "{\"loader\": \"$2\", \"threads\": $3, \"s\": 1, \"GBps\": 1, \"bytes\": 1000000000}"
+STUB
+# For bluestore-bench.sh, in place of test-cluster.sh: notes each stop and start in ST/again. ST/signal_stop ID: a signal comes
+# while that one stops. ST/start_fails "ID WHAT": it does not start, with flushes or plain.
+cat >"$top/bin/bb-cluster" <<'STUB'
+#!/bin/bash
+cd "$(dirname "$0")/.."
+cmd=$1 id=${2:-}
+case $cmd in
+  ceph) shift; exec "$STUBS/ceph" "$@" ;;
+  nvosd-stop)
+    [[ $(cat "$ST/signal_stop" 2>/dev/null) != "$id" ]] || { rm "$ST/signal_stop"; kill -TERM "$(<"$ST/bb.pid")"; }
+    kill -9 "$(<"build/osd$id.pid")"; rm "build/osd$id.pid" ;;
+  nvosd-start)
+    shift 2; how=plain; [[ " $* " != *" --durability flush "* ]] || how=flush
+    echo "osd.$id $*" >>"$ST/again"
+    [[ $(cat "$ST/start_fails" 2>/dev/null) != "$id $how" ]] || exit 1
+    "$STUBS/nvosd-osd" --osd-data "$PWD/$id" -c ceph.conf "$@" >/dev/null 2>&1 &
+    echo $! >"build/osd$id.pid"; echo $! >>"$ST/procs"; /usr/bin/sleep 0.2 ;;
+  bluestore-start) echo "osd.$id bluestore ${3:-flush}" >>"$ST/again"; [[ $(cat "$ST/start_fails" 2>/dev/null) != "$id bluestore" ]] ;;
+esac
 STUB
 cat >"$top/bin/lat-py" <<'STUB'
 #!/usr/bin/python3 -I
@@ -321,7 +356,7 @@ fresh() {  # a new root, with an empty stub cluster
   echo 1 >"$ST/mgr_epoch"; echo false >"$ST/mgr_available"; : >"$ST/config"; : >"$ST/calls"
 }
 export PATH=$top/bin:$PATH
-unset RT IMAGE MON_PORT M4_OSDS THRASH SEED M4_CUT WARM SECS DEPTHS OBJECTS POOL BENCH
+unset RT IMAGE NVOSD_OSD NVOSD_BLUESTORE_BENCH MON_PORT M4_OSDS THRASH SEED M4_CUT WARM SECS DEPTHS OBJECTS POOL BENCH
 tc() { timeout 60 "$R/scripts/test-cluster.sh" "$@" >"$ST/out" 2>&1; rc=$?; }
 m4() {
   { (echo "$BASHPID" >"$ST/m4.pid"; exec "$R/scripts/m4-check.sh" "$@") >"$ST/out" 2>&1; } 2>/dev/null  # ("Terminated")
@@ -383,6 +418,80 @@ t_up_replaces_an_empty_keyring() {
 t_bluestore_start() {
   tc bluestore-create 1; expect 0 "create"
   tc bluestore-start 0; expect 0 "start"
+}
+t_bluestore_ssd_settings() {  # as on the drive that the file is on, and not those for a hard disk (#204)
+  tc bluestore-create 1; expect 0 "create"; tc bluestore-start 0; expect 0 "start"
+  [[ $(grep -c "entrypoint ceph-osd .*--bluestore-debug-enforce-settings=ssd" "$ST/calls") == 2 ]] || no "not at both, mkfs and start: $(grep "ceph-osd" "$ST/calls")"
+  echo 1 >"$ST/rotational"; tc bluestore-stop 0; tc bluestore-start 0; expect 1 "an OSD with the settings for a hard disk"; says "settings for an SSD"
+  echo 0 >"$ST/rotational"; touch "$ST/metadata_fails"; tc bluestore-stop 0; tc bluestore-start 0; expect 1 "no answer about its settings"; says "metadata cannot be read"
+  ! grep -q "settings for an SSD" "$ST/out" || no "it says that the settings are wrong, and does not know"
+  grep -q "^bluestore_debug_enforce_settings = ssd$" "$R/scripts/nvstore-cluster.sh" || no "nvstore-cluster.sh has no such setting"
+}
+bb() { NVOSD_BLUESTORE_BENCH=${FREEZE-may-freeze} timeout 60 "$R/scripts/bluestore-bench.sh" "$@" >"$ST/out" 2>&1; rc=$?; }
+t_bluestore_bench_needs_leave() {  # the machine froze while it ran: by default it does nothing, whatever else is asked
+  local v; tc up; echo 3 >"$ST/bs_class"; : >"$ST/calls"
+  for v in "" yes 1 "may-freeze "; do FREEZE=$v bb; expect 3 "NVOSD_BLUESTORE_BENCH='$v'"; says "froze twice"; says "NVOSD_BLUESTORE_BENCH=may-freeze"; done
+  for v in plain flush all; do FREEZE= bb $v; expect 3 "$v"; done
+  (unset NVOSD_BLUESTORE_BENCH; exec "$R/scripts/bluestore-bench.sh") >"$ST/out" 2>&1; rc=$?; expect 3 "not set at all"
+  [[ ! -s $ST/calls ]] || no "it asked the cluster: $(head -3 "$ST/calls")"
+  FREEZE= bb --help; expect 2 "the help"; says "froze twice"
+}
+t_bluestore_bench_refuses() {  # wrong options, no cluster with both stores, and BlueStore with the settings for a hard disk
+  export TMPDIR=$ST/tmp; mkdir "$TMPDIR"
+  local v; for v in --help x "plain flush"; do bb "$v"; expect 2 "$v"; done; bb plain flush; expect 2 "two"
+  for v in 0 -1 x 1.5; do for k in TURNS SECS SIZE; do (export $k=$v; bb; expect 2 "$k=$v"; says "$k is"; exit $bad) || bad=1; done; done
+  bb; expect 1 "no BlueStore OSD"; says "no bluestore OSDs"
+  tc up; echo 0 >"$ST/bs_class"; echo 1 >"$ST/rotational"; : >"$ST/calls"
+  bb; expect 1 "with a hard disk's settings"; says "settings for a hard disk"; ! grep -q "pool create" "$ST/calls" || no "it made a pool"
+  touch "$ST/metadata_fails"; bb; expect 1 "no answer about the settings"; says "cannot read the metadata of osd.0"; ! grep -q "hard disk" "$ST/out" || no "it says hard disk, and does not know"
+  [[ -z $(ls "$TMPDIR") ]] || no "it left $(ls "$TMPDIR")"
+}
+# Three nvosd OSDs, each with CPUs of its own, and one of BlueStore. Only stand-ins: bb-cluster above.
+bb_cluster() {
+  local i; tc up; cp "$top/bin/bb-cluster" "$R/scripts/test-cluster.sh"; echo 3 >"$ST/bs_class"; touch "$ST/no_open"
+  for i in 0 1 2; do "$R/scripts/test-cluster.sh" nvosd-start $i --cpus $((2 * i + 2)),$((2 * i + 3)) --cache-mb "7$i"; done; rm "$ST/again"
+}
+bb_flush() {  # (it runs as a process of its own, so that the signal finds it)
+  (exec timeout --foreground 60 env --default-signal=INT,TERM,HUP TURNS=1 NVOSD_BLUESTORE_BENCH=may-freeze bash -c 'echo $$ >"$ST/bb.pid"; exec "$R/scripts/bluestore-bench.sh" flush') >"$ST/out" 2>&1; rc=$?
+}
+bb_ends() {  # how each was started last: with its own options, without flushes
+  local i; for i in 0 1 2; do [[ $(grep "^osd.$i " "$ST/again" | tail -1) == "osd.$i --cpus $((2 * i + 2)),$((2 * i + 3)) --cache-mb 7$i" ]] || no "$1: osd.$i ends as: $(grep "^osd.$i " "$ST/again" | tail -1)"; done
+  [[ $(grep "^osd.3 " "$ST/again" | tail -1) == "osd.3 bluestore nosync" ]] || no "$1: BlueStore ends as: $(grep "^osd.3 " "$ST/again" | tail -1)"
+}
+t_bluestore_bench_starts_them_as_they_were() {
+  bb_cluster; bb_flush; says "with flushes"; bb_ends "to the end"
+  [[ $(grep -c -- "--durability flush$" "$ST/again") == 3 ]] || no "with flushes: $(cat "$ST/again")"
+  [[ $(grep -oE "^osd.[0-9]" "$ST/again" | tr '\n' ' ') == "osd.0 osd.1 osd.2 osd.3 osd.0 osd.1 osd.2 osd.3 " ]] || no "the order: $(cat "$ST/again")"
+  ! grep -q "did not all start" "$ST/out" || no "it says that some did not start"
+}
+t_bluestore_bench_signal_in_a_stop() {  # that OSD has no pid file and no command line any more
+  local i; for i in 0 1 2; do rm -f "$ST/again"; bb_cluster; echo $i >"$ST/signal_stop"; bb_flush; expect 130 "a signal while osd.$i stops"
+    [[ ! -f $ST/signal_stop ]] || no "no signal came"; bb_ends "a signal while osd.$i stops"; done
+}
+t_bluestore_bench_a_start_fails() {
+  bb_cluster; echo "1 flush" >"$ST/start_fails"; bb_flush; expect 1 "osd.1 does not start with flushes"; says "did not all start with flushes: osd.1$"; bb_ends "osd.1 did not start with flushes"
+  # Nor without: it is named, and the others are not left as they are.
+  rm "$ST/again"; bb_cluster; echo "1 plain" >"$ST/start_fails"; bb_flush; says "again without flushes: osd.1\. Do not measure"; bb_ends "osd.1 does not start again"
+  rm "$ST/again" "$ST/start_fails"; bb_cluster; echo "3 bluestore" >"$ST/start_fails"; touch "$ST/stop_fails"; echo 2 >"$ST/signal_stop"; bb_flush
+  expect 130 "BlueStore's container is gone"; says "again without flushes: osd.3\."; bb_ends "BlueStore's container is gone"
+}
+t_bluestore_bench_no_options() {  # one whose options cannot be read: nothing is stopped, no pool is made
+  bb_cluster; rm "$R/build/osd1.pid"; : >"$ST/calls"; bb_flush; expect 1 "no pid file of osd.1"; says "options of osd.1"
+  echo 1 >"$R/build/osd1.pid"; bb_flush; expect 1 "the pid of something else"; says "options of osd.1"; echo 99999999 >"$R/build/osd1.pid"; bb_flush; expect 1 "a pid that is gone"; says "options of osd.1"
+  [[ ! -e $ST/again ]] || no "it stopped some: $(cat "$ST/again")"; ! grep -q "pool create" "$ST/calls" || no "it made a pool"
+}
+# The head of this script, where /tmp is full. (Its trap kills by the name of that directory: here pkill, kill and rm only note it.)
+t_scripts_test_without_tmp() {
+  (pkill() { echo "pkill $*" >>"$ST/killed"; }; kill() { echo "kill $*" >>"$ST/killed"; }; rm() { echo "rm $*" >>"$ST/killed"; }; export -f pkill kill rm
+   TMPDIR=$ST/none bash -c "$(sed -n '1,/^trap /p' "$src/tests/scripts_test.sh")" "$src/tests/scripts_test.sh") >"$ST/out" 2>&1; rc=$?
+  expect 1 "no directory for it"; [[ ! -e $ST/killed ]] || no "it would do: $(cat "$ST/killed")"
+}
+t_bluestore_bench_signal_in_the_cleanup() {  # it fails (the stub's fio writes nothing), and a signal comes just as it cleans up
+  tc up; echo 0 >"$ST/bs_class"; sed -i 's/^clean_up() { /&touch "$ST\/ending"; for ((k = 0; k < 300000; k++)); do :; done; /' "$R/scripts/bluestore-bench.sh"
+  (echo "$BASHPID" >"$ST/bb.pid"; exec timeout --foreground 60 env --default-signal=INT,TERM,HUP bash -c 'echo $$ >"$ST/bb.pid"; NVOSD_BLUESTORE_BENCH=may-freeze exec "$R/scripts/bluestore-bench.sh" plain') >"$ST/out" 2>&1 &
+  soon test -e "$ST/ending"; kill -TERM "$(<"$ST/bb.pid")"; wait $!
+  says "the image in"; [[ $(grep -o "osd pool create bsbench-[^ ]*" "$ST/calls" | sort -u | wc -l) == 4 ]] || no "it made no pools"
+  [[ $(grep -o "osd pool rm bsbench-[^ ]*" "$ST/calls" | sort -u | wc -l) == 4 ]] || no "it left pools: $(grep "pool rm" "$ST/calls")"
 }
 t_bluestore_start_never_up() {
   touch "$ST/osd_never"
@@ -931,6 +1040,13 @@ t_write_cost_interrupted() {
   DEPTHS=1 cost iops 3; expect 130 "in round 2"; says "-10.0 %  1 round$"
   wc_clean "in round 2"
 }
+t_write_cost_interrupted_twice() {  # timeout signals the script, and then its group: the second comes just as finish begins
+  wc_setup; sed -i '/^finish() {/,/^}/ s/^  local r=.*/&; touch "$ST\/ending"; for ((k = 0; k < 300000; k++)); do :; done/' "$R/bench/write-cost.sh"
+  grep -q 'ST/ending' "$R/bench/write-cost.sh" || no "the test does not fit write-cost.sh"
+  local sig; for sig in TERM INT HUP; do rm -f "$ST/ending"
+    cost iops 2 & soon test -e "$ST/bench"; kill -$sig "$(<"$ST/wc.pid")"; soon test -e "$ST/ending"; kill -$sig -- "-$(<"$ST/wc.pid")"; wait $!
+    wc_clean "$sig twice"; done
+}
 t_write_cost_build_does_not_start() {
   wc_setup
   printf '#!/bin/sh\necho no; exit 1\n' >"$ST/builds/after"
@@ -1258,7 +1374,7 @@ kl_setup() {
   mkdir -p "$R/bench" "$W/lib" "$R/build/nvosd/tools/store"; cp -r "$MODEL_LOAD" "$R/bench/model-load"; cp -r "$KEY_LENGTH" "$C"
   cp "$top/bin/key-client" "$W/client"; touch "$W/lib/librados.so.2"; cp "$top/bin/key-store" "$R/build/nvosd/tools/store/nvosd-store"
 }
-kl() { PGS=7 SECS=${SECS-1} OSD_CPUS=${OSD_CPUS-} TURNS=${TURNS-1} CASES=${CASES-obj:16:differ:100:10 obj:512:differ:100:10} ml "$C/run.sh" "$@"; }
+kl() { PGS=7 STORES=${STORES-nvosd} SECS=${SECS-1} OSD_CPUS=${OSD_CPUS-} TURNS=${TURNS-1} CASES=${CASES-obj:16:differ:100:10 obj:512:differ:100:10} ml "$C/run.sh" "$@"; }
 kl_clean() {
   ml_clean "$1"; [[ -z $(ls "$ST/ctr") ]] || no "$1: left $(ls "$ST/ctr" | tr '\n' ' ')"
   flock -n "$W/run.lock" true || no "$1: something still holds the run's lock"
@@ -1271,6 +1387,9 @@ t_key_length_options() {
   for k in SMALL LARGE CLIENTS SIZE LIMIT STAGE_LIMIT; do for v in 0 -1 x 1.5; do (export $k=$v; kl; expect 2 "$k=$v"; says "$k is"; exit $bad) || bad=1; done; done
   for k in OSD_CPUS CLIENT_CPUS; do for v in x -1 1, 1-; do (export $k=$v; kl; expect 2 "$k=$v"; says "$k is"; exit $bad) || bad=1; done; done
   for v in 0 -1 x 1.5; do BELOW=$v kl; expect 2 "BELOW=$v"; done
+  for v in "" x "nvosd x" "nvosd nvosd" "bluestore nvosd bluestore" "*"; do STORES=$v kl; expect 2 "STORES=$v"; says "STORES is"; done
+  for v in obj:16:differ:100:10: obj:16:differ:100:10:half obj:16:differ:100:10:full:full; do CASES=$v kl; expect 2 "CASES=$v"; says "not a case: '$v'"; done
+  FILE=$C/fits.sh STORES="nvosd bluestore" kl; expect 2 "fits.sh with BlueStore"; says "nvosd only"
   kl --help; expect 2 "--help"; says "run.sh \[NAME\]"
   FILE=$ST/none kl; expect 2 "no such FILE"
   rm "$W/client"; kl; expect 2 "without a client"; says "run prepare.sh"
@@ -1283,8 +1402,43 @@ t_key_length_turns() {
   # Each turn has every case, and the second begins with the last one.
   [[ $(grep -o "keys obj [0-9]* .* fill" "$ST/key_calls" | cut -d' ' -f3 | tr '\n' ' ') == "16 512 512 16 512 16 " ]] || no "the order: $(grep -o "keys obj [0-9]* .* fill" "$ST/key_calls" | cut -d' ' -f3 | tr '\n' ' ')"
   rm "$ST/key_calls"; CASES="obj:16:differ:100:10" TURNS=1 BELOW=9999 kl; expect 0 "the load is low enough"; says "turn 1 starts, load [0-9.]"
-  rm "$ST/key_calls"; CASES= kl; [[ $(grep -c " fill:16" "$ST/key_calls") == 22 ]] || no "all cases: $(grep -c " fill:16" "$ST/key_calls"), not 22"
-  FILE=$C/limit.sh kl; expect 0 "limit.sh"; says "| | 1 | 2 | 4 | 8 |"; kl_clean limit.sh
+  rm "$ST/key_calls"; CASES= kl; [[ $(grep -c " fill:16" "$ST/key_calls") == 26 ]] || no "all cases: $(grep -c " fill:16" "$ST/key_calls"), not 26"
+  FILE=$C/limit.sh kl; expect 0 "limit.sh"; says "| | 1 | 2 | 4 | 8 |"; kl_clean limit.sh; says "^| obj, keys of 16"
+  STORES="nvosd bluestore" FILE=$C/limit.sh kl; expect 0 "limit.sh, two stores"; kl_clean "limit.sh, two stores"
+  says "^| nvosd: obj, keys of 16, values of 100, read |"; says "^| BlueStore: obj, keys of 16, values of 100, read |"
+  STORES=bluestore FILE=$C/limit.sh kl; expect 0 "limit.sh, BlueStore"; says "^| BlueStore: obj, keys of 16"
+}
+t_key_length_limit_two_stores() {  # their numbers are not mixed
+  local s i; for s in "nvosd 200000" "bluestore 90000"; do for i in 1 2; do
+    echo "R {\"store\": \"${s% *}\", \"mem\": \"small\", \"kind\": \"obj\", \"klen\": 16, \"shape\": \"differ\", \"value\": 100, \"entries\": 10, \"clients\": $i, \"turn\": 1, \"stage\": \"read\", \"depth\": 16, \"iops\": $((${s#* } + i)), \"p50\": 1, \"p99\": 1}"; done; done >"$ST/lines"
+  sum() { python3 -I "$KEY_LENGTH/sum.py" "$@" >"$ST/out" 2>&1; rc=$?; }
+  sum "$ST/lines"; expect 0 "both"; says "^| nvosd: obj, keys of 16, values of 100, read | 200001 | 200002 |$"; says "^| BlueStore: obj, keys of 16, values of 100, read | 90001 | 90002 |$"
+  sed 's/"store": "[a-z]*", //' "$ST/lines" | head -2 >"$ST/old"; sum "$ST/old"; expect 0 "from before #202"; says "^| obj, keys of 16, values of 100, read | 200001 | 200002 |$"
+  sed 3d "$ST/lines" >"$ST/part"; sum "$ST/part"; expect 0 "one is missing"; says "^| BlueStore: .* | - | 90002 |$"
+}
+t_key_length_two_stores() {
+  kl_setup; TURNS=2 STORES="nvosd bluestore" CASES="obj:16:differ:100:10 obj:512:differ:100:10:full" kl; expect 0 "two stores"; kl_clean "two stores"
+  [[ $(grep -oE "turn [12] (nvosd|bluestore) rc 0" "$ST/out" | cut -d' ' -f2,3 | tr '\n' ',') == "1 nvosd,1 bluestore,2 bluestore,2 nvosd," ]] || no "the order: $(grep " rc " "$ST/out")"
+  says "## nvosd next to BlueStore"; says "| index, MiB | 2.00 / 3.00 -33% |"; says "| read, 1: a second | 6250 / 6250 ~ |"
+  # (Of the list of what is worse only what the stubs say themselves: memory is that of their real processes.)
+  ! grep -E "^\| Object names.*\| (index, MiB|[a-z]+, [0-9]+: (a second|p50, us|p99, us)) \|" "$ST/out" || no "it calls nvosd worse in what is the same"
+  says "### Object names, values of 100 bytes, 10 entries, BlueStore, 64 MiB for metadata"; says "entries, nvosd, 4 GiB in all"; says "the most memory it had"
+  # Each case gets an empty store of the same OSD, and its own settings; nothing of the last case's.
+  # (And once for the helper OSD of each of the four clusters.)
+  [[ $(grep -c "^fsid keyring $" "$ST/mkfs_dir") == 8 ]] || no "what mkfs found: $(sort "$ST/mkfs_dir" | uniq -c)"
+  [[ $(grep -c "autotune = false;bluestore_cache_size = 4345298944;" "$ST/mkfs_conf") == 2 ]] || no "small: $(sort "$ST/mkfs_conf" | uniq -c)"
+  [[ $(grep -c "^\[osd.0\];osd_memory_target = 4294967296;bluefs_buffered_io = false;osd_mclock_skip_benchmark = true;$" "$ST/mkfs_conf") == 2 ]] || no "full: $(sort "$ST/mkfs_conf" | uniq -c)"
+  [[ $(grep -c "nosync.so .*--name nvkeys-osd0\|--name nvkeys-osd0 .*nosync.so" "$ST/calls") -ge 8 ]] || no "BlueStore with flushes"
+}
+t_key_length_mgr_pool() {  # nothing is emptied while the manager's pool is still there
+  kl_setup; echo 5 >"$ST/mgr_moves"; STORES=bluestore CASES=obj:16:differ:100:10 kl; expect 0 "it moves"; kl_clean "it moves"
+  [[ $(uniq "$ST/mkfs_dir" | tail -2 | tr '\n' ',') == "moving,fsid keyring ," ]] || no "the order: $(tr '\n' ',' <"$ST/mkfs_dir")"
+  echo 9999 >"$ST/mgr_moves"; kl; expect 1 "it never moves"; says "no empty store"; kl_clean "it never moves"
+}
+t_key_length_bluestore_fails() {
+  kl_setup; touch "$ST/compact_fails"; STORES=bluestore kl; expect 1 "no compaction"; says "FAILED: obj:16:differ:100:10: the restart"; kl_clean "no compaction"; rm "$ST/compact_fails"
+  echo "16 cold" >"$ST/key_fails"; STORES=bluestore kl; expect 1 "cold fails"; says "FAILED: obj:16:differ:100:10, .*cold:.* -5"; says "| | .*512 |"; kl_clean "cold fails"; rm "$ST/key_fails"
+  local at; for at in fill cold write; do echo "$at:" >"$ST/hang"; rm -f "$ST/hanging"; STORES=bluestore kl & ml_signalled TERM - "$ST/hanging" 10; kl_clean "TERM in BlueStore's $at"; done
 }
 t_key_length_a_case_fails() {  # it is named, and the others go on
   kl_setup; local s
@@ -1304,7 +1458,7 @@ t_key_length_stopped() {
 }
 t_key_length_cpus() {  # each of the two set alone, both, and none
   kl_setup; local v cores others
-  about() { grep -h "^SECS=" "$W"/results/*/about; rm -r "$W/results"; }
+  about() { grep -ho "SECS=.*" "$W"/results/*/about; rm -r "$W/results"; }
   klc() { (unset OSD_CPUS CLIENT_CPUS; export PGS=7 TURNS=1 CASES=obj:16:differ:100:10 "$@"; ml "$C/run.sh"; expect 0 "$*"; exit $bad) || bad=1; }
   cores=$(lscpu -p=CORE | grep -v "^#" | sort -u | wc -l)
   klc CLIENT_CPUS=0; [[ $(about) == *" CLIENT_CPUS=0" ]] || no "CLIENT_CPUS alone is not kept"
@@ -1316,7 +1470,7 @@ t_key_length_cpus() {  # each of the two set alone, both, and none
 }
 t_key_length_long_stages() {  # the time limits grow with SECS, and one that is set is kept
   kl_setup; sed -i 's/^exec 3>&2/echo "limits $LIMIT $STAGE_LIMIT"; exit; &/' "$C/run.sh"
-  SECS=1 kl; says "limits 988 124"; SECS=0.5 kl; says "limits 900 122"; SECS=60 kl; says "limits 6180 242"; SECS=0090.5 kl; says "limits 8820 302"
+  SECS=1 kl; says "limits 1920 124"; SECS=0.5 kl; says "limits 1800 122"; SECS=60 kl; says "limits 9000 242"; SECS=0090.5 kl; says "limits 12600 302"
   SECS=60 LIMIT=7 STAGE_LIMIT=8 kl; says "limits 7 8"
 }
 t_key_length_fits() {
@@ -1335,6 +1489,26 @@ t_key_length_tables() {  # no difference is claimed where the turns overlap, nor
   sums 16,100 16,120 16,110 512,100 512,80 512,90; says "a second | 110 (100 to 120) | 90.0 (80.0 to 100) ~ |"
   sums 16,100 512,50; says "a second | 100 | 50.0 |"
   sums 512,50 512,60; says "a second | 55.0 (50.0 to 60.0) |"
+  both() { sums "$@"; python3 -I -c 'import json, sys
+for i, l in enumerate(open(sys.argv[1])):
+    r = json.loads(l[2:]); r["store"] = "bluestore" if r["klen"] == 512 else "nvosd"; r["klen"] = 16; print("R " + json.dumps(r))' "$ST/in" >"$ST/in2"; python3 -I "$KEY_LENGTH/sum.py" "$ST/in2" >"$ST/out" 2>&1; }
+  both 16,50 16,60 512,70 512,80; says "| Object names, values of 100 bytes, 9 entries | 16 | 64 MiB for metadata | read, 1: a second | 55.0 | 75.0 | -27% |"; says "read, 1: a second | 55.0 / 75.0 -27% |"
+  both 16,50 16,70 512,70 512,80; says "nowhere is nvosd worse"; says "read, 1: a second | 60.0 / 75.0 ~ |"
+  both 16,50 512,70; says "nowhere is nvosd worse"; says "| 50.0 / 70.0 ~ |"
+  both 16,90 16,95 512,70 512,80; says "nowhere is nvosd worse"; says "+23% |"
+  # More requests a second, but a p99 that is higher, and a larger index: it says so. A turn's range that touches the other's does not count, nor less than 0.5 %.
+  worse() { python3 -I - "$@" >"$ST/in" <<'PY'
+import json, sys
+for t in 0, 1:
+    for store, iops, p99, index in ("nvosd", 200, float(sys.argv[1]), 3 << 20), ("bluestore", 100, 30, int(sys.argv[2])):
+        at = {"store": store, "kind": "obj", "klen": 16, "shape": "differ", "value": 100, "entries": 9, "turn": t}
+        print("R " + json.dumps(dict(at, stage="read", depth=1, ops=1, iops=iops + t, p50=5, p99=p99 + t)))
+        print("R " + json.dumps(dict(at, stage="index", depth=0, bytes=index, objects=1)))
+PY
+    python3 -I "$KEY_LENGTH/sum.py" "$ST/in" >"$ST/out" 2>&1; }
+  worse 60 $((2 << 20)); says "Where nvosd is worse"; says "| read, 1: p99, us | 60.5 | 30.5 | +98% |"; says "| index, MiB | 3.00 | 2.00 | +50% |"; ! grep -q "read, 1: a second | [0-9.]* | " "$ST/out" || no "it calls more requests worse"
+  worse 60 0; says "| index, MiB | 3.00 | 0.00 | +inf% |"
+  worse 31 $(((3 << 20) - 9)); says "nowhere is nvosd worse"
   sums; [[ $rc == 1 ]] || no "no results, exit $rc"; says "no results"
 }
 

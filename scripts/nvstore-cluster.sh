@@ -100,6 +100,8 @@ nvstore_durability = flush
 bluestore_block_size = $(size_bytes "$osd_size")
 bluestore_block_create = true
 bluestore_fsck_on_mount = false
+# A store in a file counts as a hard disk for BlueStore, and not for nvstore: the same settings for both (#204).
+bluestore_debug_enforce_settings = ssd
 debug_ms = 0
 EOF
 }
