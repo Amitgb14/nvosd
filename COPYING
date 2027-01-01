@@ -20,6 +20,11 @@ Parts under other terms:
 - ceph-patches/ and bench/model-load/rbd-fuse-lock.patch: changes to Ceph,
   each under the licence of the files that it changes.
 
+- The container image (deploy/) adds to Ceph's v21.2.0 image the nvosd-osd
+  binary, the libceph-common it was built against, and, when the base image
+  lacks it, the GCC runtime library libatomic (GPL-3 with the GCC Runtime
+  Library Exception). The image's other contents keep their own licences.
+
 nvosd comes with NO WARRANTY, to the extent permitted by law; see the
 licence texts. It is lab software: do not keep data on it that you cannot
 lose.

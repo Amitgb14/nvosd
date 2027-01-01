@@ -64,8 +64,9 @@ class BackfillReach {
     pending_.insert(heads.begin(), heads.end());
     return heads;
   }
-  // The head is sent now (or its removal): the next write follows it.
-  void sent(const hobject_t& head) { pending_.erase(head); }
+  // The head is sent now (or its removal): the next write follows it. False: the target
+  // has it, by the writes that made it after the listing.
+  bool sent(const hobject_t& head) { return pending_.erase(head) > 0; }
   // The target could not store it.
   void refused(const hobject_t& head) { pending_.insert(head); }
 
@@ -75,6 +76,10 @@ class BackfillReach {
   bool gets_writes(const hobject_t& o, const hobject_t& last_backfill) const {
     return o <= last_backfill || (o <= started_ && !pending_.count(head_of(o)));
   }
+
+  // Of what the target's statistics count, the objects after last_backfill: they are there,
+  // but it begins again before them if it is stopped.
+  object_stat_sum_t ahead;
 
  private:
   hobject_t started_;            // listed up to here

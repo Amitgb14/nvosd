@@ -109,6 +109,10 @@ class Peers {
     auto it = peers_.find(osd);
     return it == peers_.end() || !it->second.ch[ch].out ? 0 : it->second.ch[ch].out->held();
   }
+  ceph::ref_t<Message> last_held(int osd) const {  // (for tests)
+    auto it = peers_.find(osd);
+    return it == peers_.end() || !it->second.ch[kCluster].out ? nullptr : it->second.ch[kCluster].out->last_held();
+  }
 
  private:
   struct Chan {
