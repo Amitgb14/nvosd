@@ -4736,7 +4736,8 @@ TEST_F(RecordsTest, AFullLog) {
     bool waits = false;
     while (!waits && tid < 200) {
       const uint64_t n = osd->stats().ops;
-      send(++tid, "o" + std::to_string(tid), CEPH_OSD_OP_OMAPSETVALS, [](OSDOp& o) {
+      ++tid;
+      send(tid, "o" + std::to_string(tid), CEPH_OSD_OP_OMAPSETVALS, [](OSDOp& o) {
         ceph::bufferlist v;
         v.append(std::string(100000, 'v'));
         encode(std::map<std::string, ceph::bufferlist>{{"k", v}}, o.indata);
@@ -4753,7 +4754,7 @@ TEST_F(RecordsTest, AFullLog) {
     const Shown w = co_await past(tid), before = co_await past(tid - 1);
     EXPECT_EQ(w.events, (Texts{"initiated", "reached_pg", "started", "op_commit", "commit_sent"}));
     EXPECT_EQ(std::count(w.store.begin(), w.store.end(), "waiting, log_wait"), 1);
-    EXPECT_EQ(w.store.back(), "durable");
+    EXPECT_TRUE(!w.store.empty() && w.store.back() == "durable") << w.store.size();
     EXPECT_TRUE(w.tags.count("log_wait"));
     if (w.tags.count("log_wait")) {
       EXPECT_GE(w.tags.at("log_wait").first, 1);
