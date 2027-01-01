@@ -51,6 +51,7 @@
 #include "rt/reactor.h"
 #include "rt/sync.h"
 #include "rt/task.h"
+#include "store/commit_track.h"
 
 namespace nvosd::store {
 
@@ -221,6 +222,11 @@ class Txn {
   // What it was let in with (Store::need(), with the PG log's part): others are
   // not let in on the same room before commit() has looked for itself.
   std::optional<Need> need;
+  // Filled in while it commits, on the store's core. None: nobody wants to know. A new one for each transaction,
+  // and the same for each try of it.
+  std::shared_ptr<CommitTrack> track;
+  // One of several commits for a transaction, and not the last: `track` gets what it waits for, not its times.
+  bool step = false;
 
   // Objects are named as Ceph names them, by ghobject_t (an hobject_t, a
   // shard id and a generation); the hobject_t forms name the object with no
@@ -465,8 +471,16 @@ struct StoreStats {
   // out of the log; and how long, with those that waited for memory.
   uint64_t log_waits = 0, log_wait_us = 0;
   uint64_t memory_waits = 0;                // ... as the changes took too much memory
+  uint64_t memory_wait_us = 0;              // (a part of log_wait_us)
+  // Commits: how many went into the index, how many of them while a checkpoint ran, and how many
+  // cloned or renamed objects. Waits for the commits before, and for index pages from the disk (a commit can have
+  // several of these), and how long. What one waited for is in its CommitTrack.
+  uint64_t commits = 0, commits_beside_ckpt = 0, clone_commits = 0;
+  uint64_t turn_waits = 0, turn_wait_us = 0;
+  uint64_t index_waits = 0, index_wait_us = 0;
+  uint64_t space_waits = 0, space_wait_us = 0;  // commits that waited for free space (a part of room_waits)
   uint64_t waiting = 0;  // that wait for any of this now (of commits one: the others are behind it)
-  uint64_t room_waits = 0, room_wait_us = 0;  // transactions that waited for free space, and how long
+  uint64_t room_waits = 0, room_wait_us = 0;  // commits, and admit(), that waited for free space, and how long
 
   double fullness = 0;                      // Store::fullness()
   // Blocks, at most, and more than 0 is a bug: that a checkpoint took past what was kept
@@ -531,7 +545,8 @@ class Store {
   // has_room() goes by the store as it is, admit() first waits for what
   // checkpoints free: 0, or -ENOSPC (-EIO, -ESHUTDOWN). They may change the tree:
   // ask need() again.
-  rt::Task<int> admit(Need n);
+  // commit: it is for a commit that follows (commit_staged()): its wait counts as that one's, and is in `track`.
+  rt::Task<int> admit(Need n, bool commit = false, CommitTrack* track = nullptr);
   bool has_room(const Need& n) const;
   // The same as commit() goes by, without what the others keep to spare. For the
   // OSD's own, which may use the last of the room.
@@ -683,6 +698,8 @@ class Store {
   double used_ratio() const;
   // For commit_staged(): one at a time in a store.
   rt::Mutex& staged_turn();
+  // Locks it. The wait counts as a commit's for its turn.
+  rt::Task<void> take_staged_turn(CommitTrack* track);
   // The bytes, about, that the commit_staged() calls under way have still to write, 0
   // without one. Others leave them free. Not in fullness(): it is soon over. Of those in line
   // for their turn: what each adds in the end, and once what the largest takes meanwhile.
